@@ -1,3 +1,5 @@
+import { renderMarkdown } from '../markdown.mjs';
+
 const ANSI = {
   reset: '\x1b[0m',
   bold: '\x1b[1m',
@@ -99,7 +101,7 @@ export function buildTranscriptLines(turns, width = DEFAULT_WIDTH) {
   for (let i = 0; i < list.length; i += 1) {
     const turn = list[i] ?? {};
     lines.push(formatRoleLabel(turn.role));
-    const wrapped = wrapText(turn.text ?? '', contentWidth);
+    const wrapped = renderMarkdown(turn.text ?? '', contentWidth).split('\n');
     for (const w of wrapped) {
       lines.push(w === '' ? '' : `  ${w}`);
     }
@@ -155,9 +157,10 @@ export function renderTranscript({
     visibleBody.push('');
   }
 
+  const footerHint = truncatePlain('↑/↓ PgUp/PgDn scroll · X close session · Esc back', w);
   const footer = [
     rule,
-    `${ANSI.dim}↑/↓ PgUp/PgDn scroll · Esc back${ANSI.reset}`,
+    `${ANSI.dim}${footerHint}${ANSI.reset}`,
   ];
 
   return [...header, ...visibleBody, ...footer].join('\n');
@@ -165,14 +168,18 @@ export function renderTranscript({
 
 /**
  * Pure key handler for the transcript view.
- * Returns the next state, or `{ back: true }` on Escape.
+ * Returns the next state, `{ back: true }` on Escape, or `{ closeSession: true }` on `X`.
  */
 export function transcriptKey(state = {}, key = {}) {
   const name = typeof key === 'string' ? key : key?.name;
-  const sequence = typeof key === 'object' && key !== null ? key.sequence : undefined;
+  const sequence = typeof key === 'string' ? key : (typeof key === 'object' && key !== null ? key.sequence : undefined);
+  const shift = typeof key === 'object' && key !== null ? Boolean(key.shift) : false;
 
   if (name === 'escape' || sequence === '\x1b') {
     return { back: true };
+  }
+  if (sequence === 'X' || name === 'X' || (name === 'x' && shift)) {
+    return { closeSession: true };
   }
 
   const currentScroll = Math.max(0, Math.floor(state?.scroll ?? 0));
