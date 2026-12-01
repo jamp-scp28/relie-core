@@ -1,8 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { createFixture } from './fixtures/schema.mjs';
+import { readActivity } from '../src/infra/activity.mjs';
 import { createSession, getSession, getTurns, setCliId, setStatus } from '../src/infra/db/sessions.mjs';
 import { buildClaudeArgs, createRunner } from '../src/infra/runner.mjs';
 
@@ -257,5 +261,49 @@ describe('createRunner', () => {
     assert.equal(res.stopped, true);
     assert.equal(res.status, 'idle');
     assert.equal(getSession(db, 's-stop').status, 'idle');
+  });
+
+  it('writes sidecar activity during tool_use events and clears it when the turn ends', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-act', title: 'Activity', engine: 'claude' });
+    const ws = mkdtempSync(join(tmpdir(), 'relie-runner-act-'));
+
+    try {
+      const { spawn, children } = makeFakeSpawn();
+      const runner = createRunner({ db, workspace: ws, spawn, env: {} });
+
+      const p = runner.send('s-act', 'Update cockpit');
+      assert.equal(readActivity(ws, 's-act'), null);
+
+      children[0].stdout.write(
+        `${JSON.stringify({
+          type: 'assistant',
+          message: {
+            content: [{ type: 'tool_use', name: 'Edit', input: { file_path: 'src/app/cockpit.mjs' } }],
+          },
+        })}\n`,
+      );
+      children[0].stdout.write(
+        `${JSON.stringify({
+          type: 'assistant',
+          message: {
+            content: [{ type: 'tool_use', name: 'Bash', input: { command: 'npm test' } }],
+          },
+        })}\n`,
+      );
+
+      await new Promise((r) => setImmediate(r));
+      const mid = readActivity(ws, 's-act');
+      assert.ok(mid);
+      assert.equal(mid.activeStep, 'Running npm test');
+      assert.deepEqual(mid.bullets, ['Editing cockpit.mjs', 'Running npm test']);
+      assert.deepEqual(mid.filesChanged, ['src/app/cockpit.mjs']);
+
+      finishChild(children[0], [{ type: 'result', result: 'Done' }], 0);
+      await p;
+      assert.equal(readActivity(ws, 's-act'), null);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
   });
 });

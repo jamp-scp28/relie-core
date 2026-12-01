@@ -1,0 +1,99 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import {
+  activityPath,
+  clearActivity,
+  parseActivityEvent,
+  readActivity,
+  writeActivity,
+} from '../src/infra/activity.mjs';
+
+describe('parseActivityEvent', () => {
+  it('maps assistant tool_use blocks and accumulates bullets and filesChanged', () => {
+    const ev1 = {
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'text', text: 'Let me inspect that.' },
+          { type: 'tool_use', name: 'Read', input: { file_path: 'src/app/cockpit.mjs' } },
+        ],
+      },
+    };
+    const act1 = parseActivityEvent(ev1);
+    assert.equal(act1.activeStep, 'Reading cockpit.mjs');
+    assert.deepEqual(act1.bullets, ['Reading cockpit.mjs']);
+    assert.deepEqual(act1.filesChanged, []);
+    assert.ok(typeof act1.updatedAt === 'string' && !Number.isNaN(Date.parse(act1.updatedAt)));
+
+    const ev2 = {
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'tool_use', name: 'Edit', input: { file_path: 'C:\\repos\\relie-core\\src\\app\\cockpit.mjs' } },
+          { type: 'tool_use', name: 'Bash', input: { command: 'npm test' } },
+        ],
+      },
+    };
+    const act2 = parseActivityEvent(ev2, act1);
+    assert.equal(act2.activeStep, 'Running npm test');
+    assert.deepEqual(act2.bullets, ['Reading cockpit.mjs', 'Editing cockpit.mjs', 'Running npm test']);
+    assert.deepEqual(act2.filesChanged, ['C:\\repos\\relie-core\\src\\app\\cockpit.mjs']);
+
+    const ev3 = {
+      type: 'tool_use',
+      name: 'Write',
+      input: { file_path: 'src/infra/activity.mjs' },
+    };
+    const act3 = parseActivityEvent(ev3, act2);
+    assert.equal(act3.activeStep, 'Writing activity.mjs');
+    assert.deepEqual(act3.filesChanged, [
+      'C:\\repos\\relie-core\\src\\app\\cockpit.mjs',
+      'src/infra/activity.mjs',
+    ]);
+  });
+
+  it('returns null for events without tool_use blocks', () => {
+    assert.equal(parseActivityEvent(null), null);
+    assert.equal(parseActivityEvent({ type: 'system', subtype: 'init' }), null);
+    assert.equal(
+      parseActivityEvent({ type: 'assistant', message: { content: [{ type: 'text', text: 'Done' }] } }),
+      null,
+    );
+    assert.equal(parseActivityEvent({ type: 'result', result: 'ok' }), null);
+  });
+});
+
+describe('readActivity / writeActivity / clearActivity', () => {
+  it('writes, reads, and clears sidecar JSON at <workspace>/.relie-core/activity/<id>.json', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'relie-activity-'));
+    try {
+      assert.equal(readActivity(ws, 'sess-1'), null);
+      const expectedPath = join(ws, '.relie-core', 'activity', 'sess-1.json');
+      assert.equal(activityPath(ws, 'sess-1'), expectedPath);
+
+      const payload = {
+        activeStep: 'Editing cockpit.mjs',
+        bullets: ['Editing cockpit.mjs'],
+        filesChanged: ['src/app/cockpit.mjs'],
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      };
+      assert.equal(writeActivity(ws, 'sess-1', payload), true);
+      assert.equal(existsSync(expectedPath), true);
+      assert.deepEqual(readActivity(ws, 'sess-1'), payload);
+
+      assert.equal(writeActivity(ws, 'sess-1', null), true);
+      assert.equal(existsSync(expectedPath), false);
+      assert.equal(readActivity(ws, 'sess-1'), null);
+
+      writeActivity(ws, 'sess-1', payload);
+      assert.equal(clearActivity(ws, 'sess-1'), true);
+      assert.equal(existsSync(expectedPath), false);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});

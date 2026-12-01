@@ -105,6 +105,8 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     closeSession: (id) => call('POST', `/sessions/${encodeURIComponent(id)}/close`, {}),
     /** Lists queued prompts for a session. */
     getQueue: async (id) => (await call('GET', `/sessions/${encodeURIComponent(id)}/queue`))?.queue ?? [],
+    /** Returns current turn activity for a session, or null when idle. */
+    getActivity: async (id) => (await call('GET', `/sessions/${encodeURIComponent(id)}`))?.activity ?? null,
     /** Removes a queued prompt at `index` and returns the remaining queue. */
     removeQueueItem: async (id, index) =>
       (await call('DELETE', `/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(index)}`))?.queue ?? [],

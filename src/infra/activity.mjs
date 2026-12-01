@@ -1,0 +1,227 @@
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+const MAX_BULLETS = 20;
+
+const EDIT_TOOLS = new Set([
+  'edit',
+  'multiedit',
+  'notebookedit',
+  'str_replace_editor',
+  'str_replace_based_edit_tool',
+]);
+
+const WRITE_TOOLS = new Set(['write', 'write_file', 'create_file']);
+const READ_TOOLS = new Set(['read', 'read_file', 'view', 'view_file']);
+const BASH_TOOLS = new Set(['bash', 'run_command', 'shell', 'execute']);
+const SEARCH_TOOLS = new Set(['grep', 'ripgrep', 'grep_search', 'search']);
+const FIND_TOOLS = new Set(['glob', 'find', 'find_by_name', 'list_dir']);
+const WEB_TOOLS = new Set(['webfetch', 'websearch', 'search_web', 'read_url_content']);
+const AGENT_TOOLS = new Set(['agent', 'task', 'invoke_subagent']);
+
+function baseName(filePath) {
+  const parts = String(filePath).trim().split(/[\\/]/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : String(filePath).trim();
+}
+
+function pickString(obj, keys) {
+  if (!obj || typeof obj !== 'object') return '';
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim() !== '') {
+      return val.trim();
+    }
+  }
+  return '';
+}
+
+function firstLine(text) {
+  if (!text) return '';
+  return text.split(/\r?\n/)[0].replace(/\s+/g, ' ').trim();
+}
+
+function truncate(text, max) {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max - 3)}...`;
+}
+
+function formatToolStep(name, input) {
+  const key = String(name ?? '').trim().toLowerCase();
+
+  if (EDIT_TOOLS.has(key)) {
+    const file = pickString(input, ['file_path', 'path', 'notebook_path', 'target_file']);
+    return {
+      label: file ? `Editing ${baseName(file)}` : 'Editing file',
+      fileChanged: file || null,
+    };
+  }
+
+  if (WRITE_TOOLS.has(key)) {
+    const file = pickString(input, ['file_path', 'path', 'target_file']);
+    return {
+      label: file ? `Writing ${baseName(file)}` : 'Writing file',
+      fileChanged: file || null,
+    };
+  }
+
+  if (READ_TOOLS.has(key)) {
+    const file = pickString(input, ['file_path', 'path', 'target_file']);
+    return {
+      label: file ? `Reading ${baseName(file)}` : 'Reading file',
+      fileChanged: null,
+    };
+  }
+
+  if (BASH_TOOLS.has(key)) {
+    const cmd = firstLine(pickString(input, ['command', 'cmd', 'CommandLine']));
+    return {
+      label: cmd ? `Running ${truncate(cmd, 60)}` : 'Running command',
+      fileChanged: null,
+    };
+  }
+
+  if (SEARCH_TOOLS.has(key)) {
+    const q = firstLine(pickString(input, ['pattern', 'query', 'Query']));
+    return {
+      label: q ? `Searching ${truncate(q, 50)}` : 'Searching codebase',
+      fileChanged: null,
+    };
+  }
+
+  if (FIND_TOOLS.has(key)) {
+    const p = firstLine(pickString(input, ['pattern', 'path', 'Pattern', 'SearchPath']));
+    return {
+      label: p ? `Finding ${truncate(p, 50)}` : 'Finding files',
+      fileChanged: null,
+    };
+  }
+
+  if (WEB_TOOLS.has(key)) {
+    const q = firstLine(pickString(input, ['query', 'url', 'Url']));
+    return {
+      label: q ? `Fetching ${truncate(q, 50)}` : 'Searching web',
+      fileChanged: null,
+    };
+  }
+
+  if (AGENT_TOOLS.has(key)) {
+    const desc = firstLine(pickString(input, ['description', 'Role', 'subagent_type']));
+    return {
+      label: desc ? `Running ${truncate(desc, 50)}` : 'Running subagent',
+      fileChanged: null,
+    };
+  }
+
+  return {
+    label: `Using ${String(name).trim()}`,
+    fileChanged: null,
+  };
+}
+
+function extractToolUses(event) {
+  if (!event || typeof event !== 'object') return [];
+  if (event.type === 'stream_event' && event.event) {
+    return extractToolUses(event.event);
+  }
+  if (event.type === 'tool_use' && typeof event.name === 'string' && event.name.trim() !== '') {
+    return [event];
+  }
+  if (
+    event.type === 'content_block_start' &&
+    event.content_block?.type === 'tool_use' &&
+    typeof event.content_block.name === 'string' &&
+    event.content_block.name.trim() !== ''
+  ) {
+    return [event.content_block];
+  }
+  const content = Array.isArray(event?.message?.content)
+    ? event.message.content
+    : Array.isArray(event?.content)
+      ? event.content
+      : null;
+  if (!content) return [];
+  return content.filter((b) => b?.type === 'tool_use' && typeof b.name === 'string' && b.name.trim() !== '');
+}
+
+/**
+ * Maps a Claude `stream-json` event containing one or more `tool_use` blocks
+ * into `{ activeStep, bullets, filesChanged, updatedAt }`.
+ * Returns `null` when the event has no `tool_use` blocks.
+ */
+export function parseActivityEvent(streamJsonEvent, prev = null) {
+  const toolUses = extractToolUses(streamJsonEvent);
+  if (toolUses.length === 0) return null;
+
+  const bullets = Array.isArray(prev?.bullets) ? [...prev.bullets] : [];
+  const filesChanged = Array.isArray(prev?.filesChanged) ? [...prev.filesChanged] : [];
+  let activeStep = typeof prev?.activeStep === 'string' ? prev.activeStep : '';
+
+  for (const tool of toolUses) {
+    const { label, fileChanged } = formatToolStep(tool.name, tool.input);
+    activeStep = label;
+    if (bullets[bullets.length - 1] !== label) {
+      bullets.push(label);
+    }
+    if (fileChanged && !filesChanged.includes(fileChanged)) {
+      filesChanged.push(fileChanged);
+    }
+  }
+
+  return {
+    activeStep,
+    bullets: bullets.slice(-MAX_BULLETS),
+    filesChanged,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Resolves the sidecar activity JSON path at `<workspace>/.relie-core/activity/<id>.json`.
+ */
+export function activityPath(workspace, id) {
+  if (!workspace || !id) return null;
+  const safeId = String(id).replace(/[\\/]/g, '_');
+  return join(workspace, '.relie-core', 'activity', `${safeId}.json`);
+}
+
+/**
+ * Reads the sidecar activity JSON for `id` from `workspace`, or returns `null`.
+ */
+export function readActivity(workspace, id) {
+  const filePath = activityPath(workspace, id);
+  if (!filePath) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Removes the sidecar activity JSON for `id` if present.
+ */
+export function clearActivity(workspace, id) {
+  const filePath = activityPath(workspace, id);
+  if (!filePath) return false;
+  try {
+    rmSync(filePath, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Writes the sidecar activity JSON for `id` (or clears it when `activity` is `null`).
+ */
+export function writeActivity(workspace, id, activity) {
+  if (activity == null) {
+    return clearActivity(workspace, id);
+  }
+  const filePath = activityPath(workspace, id);
+  if (!filePath) return false;
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, JSON.stringify(activity), 'utf8');
+  return true;
+}

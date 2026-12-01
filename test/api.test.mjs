@@ -85,6 +85,24 @@ describe('createApi', () => {
     assert.equal(calls[1].url, 'http://127.0.0.1:4321/api/sessions/s1/queue/0');
   });
 
+  it('getActivity reads .activity from GET /sessions/:id', async () => {
+    const activity = {
+      activeStep: 'Editing cockpit.mjs',
+      bullets: ['Editing cockpit.mjs'],
+      filesChanged: ['src/app/cockpit.mjs'],
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+    const { fetchImpl, calls } = mockFetch(({ url }) =>
+      url.endsWith('/sessions/s1') ? { json: { id: 's1', activity } } : { json: { id: 's2' } },
+    );
+    const api = createApi({ access: ACCESS, fetchImpl });
+
+    assert.deepEqual(await api.getActivity('s1'), activity);
+    assert.equal(calls[0].method, 'GET');
+    assert.equal(calls[0].url, 'http://127.0.0.1:4321/api/sessions/s1');
+    assert.equal(await api.getActivity('s2'), null);
+  });
+
   it('setSessionGoal links and unlinks via POST /sessions/:id/goal', async () => {
     const { fetchImpl, calls } = mockFetch(() => ({ json: { ok: true } }));
     const api = createApi({ access: ACCESS, fetchImpl });
