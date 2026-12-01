@@ -41,6 +41,7 @@ describe('e2e cockpit snapshot', () => {
         );
         assert.match(sessionsOut, /Relie Cockpit/);
         assert.match(sessionsOut, /Enter resume/);
+        assert.match(sessionsOut, /A approvals/);
 
         const boardOut = stripAnsi(
           execFileSync(
@@ -52,6 +53,7 @@ describe('e2e cockpit snapshot', () => {
         assert.match(boardOut, /Relie Board/);
         assert.match(boardOut, /Goals/);
         assert.match(boardOut, /Proposals/);
+        assert.match(boardOut, /Priorities/);
         assert.match(boardOut, /Parked/);
       } finally {
         rmSync(dir, { recursive: true, force: true });
