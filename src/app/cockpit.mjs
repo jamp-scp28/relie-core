@@ -8,6 +8,7 @@ import { connectApi } from '../infra/standalone-api.mjs';
 import {
   addNote,
   getGoal,
+  lastGoalDefaults,
   listGoalClaims,
   listGoalGates,
   listGoals,
@@ -252,7 +253,6 @@ export const HELP = [
   ['↑ ↓ / k j', 'move (grouped by project; ! = needs you, listed first)'],
   ['d f / [ ]', 'previous / next project'],
   ['Enter / →', 'open the goal'],
-  ['n', 'start a new session for the goal'],
   ['Sessions', ''],
   ['↑ ↓ / k j', 'move'],
   ['PgUp PgDn', 'page'],
@@ -371,7 +371,7 @@ export function render(state = {}) {
     ];
     const extra = renderPromptOrStatus(prompt, statusMessage);
     if (extra) lines.push(extra);
-    lines.push(`${ANSI.dim}↑/↓ move · d/f project · Enter open goal · n new session for it · A approvals · ? help · Tab/1-2 tabs · q quit${ANSI.reset}`);
+    lines.push(`${ANSI.dim}↑/↓ move · d/f project · Enter open goal · n new session · A approvals · ? help · Tab/1-2 tabs · q quit${ANSI.reset}`);
     return lines.join('\n');
   }
 
@@ -913,10 +913,18 @@ export async function runCockpit({
   };
 
   const openComposer = ({ goal = null } = {}) => {
+    const defaults = safe(() => lastGoalDefaults(db, goal?.id ?? null), {});
+    const fallback = goal ? safe(() => lastGoalDefaults(db), {}) : {};
     const it = tab === 'sessions' ? selectedItem() : null;
-    const prefer = goal?.project ?? (it && it.project !== NO_PROJECT ? it.project : null);
+    const defaultProject = goal?.project ?? defaults.project ?? null;
+    const prefer = defaultProject ?? (it && it.project !== NO_PROJECT ? it.project : null);
+    const defaultEngine = defaults.engine || fallback.engine || 'claude';
+    const defaultModel = defaults.model || fallback.model || '';
     composer = newComposer({
+      engine: defaultEngine,
+      model: defaultModel,
       projects: safe(() => listProjects(db), []),
+      project: defaultProject,
       preferProject: prefer,
       ...(goal ? { goalId: goal.id, goalLabel: goal.shortTitle || goal.title } : {}),
     });
@@ -931,8 +939,18 @@ export async function runCockpit({
     ]).then(([models, skills, links, plugins]) => {
       sources = buildSources({ skills, links, plugins, projects: safe(() => listProjects(db), []) });
       if (composer && models) {
-        const fresh = newComposer({ projects: [], models });
-        composer = { ...composer, models: fresh.models };
+        const keepDefaultModel = composer.modelIdx === 0 && composer.engine === defaultEngine;
+        const fresh = newComposer({
+          engine: composer.engine,
+          model: keepDefaultModel ? defaultModel : '',
+          projects: [],
+          models,
+        });
+        composer = {
+          ...composer,
+          models: fresh.models,
+          ...(keepDefaultModel ? { modelIdx: fresh.modelIdx } : {}),
+        };
       }
       if (composer) draw();
     });
@@ -994,8 +1012,12 @@ export async function runCockpit({
         opened = openChatWindow(session, { workspace, ...(spawn ? { spawn } : {}) });
       }
       if (opened === null) {
-        // Never take over the cockpit's terminal silently: R / Enter do that on purpose.
-        statusMessage = `No terminal to open a new window (install Windows Terminal). Press ${resume ? 'R' : 'Enter'} to open it here instead`;
+        if (!resume) {
+          await openChatSession(session);
+          return;
+        }
+        // Never take over the cockpit's terminal silently with the raw CLI: R does that on purpose.
+        statusMessage = 'No terminal to open a new window (install Windows Terminal). Press R to open it here instead';
         return draw();
       }
       markSeen(session);
@@ -1255,6 +1277,8 @@ export async function runCockpit({
         }
         if (str === 'w') {
           await openWindowFor(transcript.session);
+          if (transcript) transcript = { ...transcript, turns: getTurns(db, transcript.session.id) };
+          draw();
           return;
         }
         if (key.name === 'return' || key.name === 'enter') {
@@ -1590,13 +1614,6 @@ export async function runCockpit({
       }
 
       if (str === 'n') {
-        if (tab === 'goals') {
-          const { intent } = goalsKey(goalsState, keyInput);
-          if (intent?.type === 'newForGoal') {
-            openComposer({ goal: intent.goal });
-            return;
-          }
-        }
         openComposer();
         return;
       }

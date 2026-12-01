@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
 import { SPINNER_FRAMES, reconcilePendingTurns, renderChat, runChat } from '../src/app/chat.mjs';
+import { emptyInput, renderInputLines } from '../src/app/input.mjs';
 import { openDb, SUPPORTED_SCHEMA } from '../src/infra/db/mod.mjs';
 import { addTurn, createSession } from '../src/infra/db/sessions.mjs';
 import { createFixture, SCHEMA_SQL } from './fixtures/schema.mjs';
@@ -427,5 +428,92 @@ describe('chat immediate running feedback', () => {
 
     stdin.write('\x03');
     await chatPromise;
+  });
+
+  it('renders activity bullets, active step, and changed files in live running block and redraws on bullet updates', async () => {
+    const frame = stripAnsi(
+      renderChat({
+        session: { id: 's-prog', title: 'Progress Chat', engine: 'claude', project: 'Relie', status: 'running' },
+        turns: [{ role: 'user', text: 'Fix it' }],
+        activity: {
+          activeStep: 'Editing chat.mjs',
+          bullets: ['Reading chat.mjs', 'Searching renderChat', 'Editing chat.mjs'],
+          filesChanged: ['src/app/chat.mjs', 'src/app/input.mjs'],
+        },
+        width: 80,
+        height: 20,
+      }),
+    );
+    assert.match(frame, /↳ Editing chat\.mjs \(\+2 files\)/);
+    assert.match(frame, /• Reading chat\.mjs/);
+    assert.match(frame, /• Searching renderChat/);
+    assert.match(frame, /  ↳ Editing chat\.mjs/);
+    assert.match(frame, /files: chat\.mjs, input\.mjs/);
+
+    const db = createFixture();
+    const now = '2026-12-01T10:00:00.000Z';
+    createSession(db, { id: 'sess-bul', title: 'Bullets Live', engine: 'claude', project: 'Engineering', now });
+    db.prepare("UPDATE sessions SET status = 'running' WHERE id = ?").run('sess-bul');
+
+    let bullets = ['Reading chat.mjs'];
+    const api = {
+      available: () => true,
+      skills: async () => [],
+      links: async () => [],
+      plugins: async () => [],
+      listApprovals: async () => [],
+      getActivity: async () => ({ activeStep: 'Working', bullets }),
+    };
+
+    const stdin = new PassThrough();
+    const stdout = makeCaptureStream();
+    const chatPromise = runChat({
+      db,
+      id: 'sess-bul',
+      api,
+      stdin,
+      stdout,
+      refreshMs: 500,
+      activeRefreshMs: 25,
+      spinnerMs: 0,
+    });
+
+    await delay(30);
+    assert.match(stdout.lastPlain(), /• Reading chat\.mjs/);
+
+    bullets = ['Reading chat.mjs', 'Running tests'];
+    await delay(50);
+    assert.match(stdout.lastPlain(), /• Running tests/);
+
+    stdin.write('\x03');
+    await chatPromise;
+  });
+
+  it('wraps chat input into multiple rows on long lines and newlines without overflowing terminal height', () => {
+    const wrapped = renderInputLines(emptyInput('alpha beta gamma delta\nsecond line'), { width: 20 }).map(stripAnsi);
+    assert.ok(wrapped.length >= 3, `expected >=3 wrapped rows, got ${JSON.stringify(wrapped)}`);
+    assert.ok(wrapped[0].startsWith('› '));
+    assert.ok(wrapped[1].startsWith('  '));
+    assert.match(wrapped.at(-1), /second line/);
+
+    const capped = renderInputLines(emptyInput('1\n2\n3\n4\n5\n6\n7\n8'), { width: 30, maxRows: 4 }).map(stripAnsi);
+    assert.equal(capped.length, 4);
+    assert.ok(capped[0].startsWith('↑ '));
+    assert.match(capped[3], /8/);
+
+    const chatFrame = stripAnsi(
+      renderChat({
+        session: { id: 's-wrap', title: 'Wrap Chat', engine: 'claude', project: 'Relie', status: 'waiting' },
+        turns: [{ role: 'user', text: 'hi' }],
+        input: emptyInput('first row of text\nsecond row of text\nthird row of text'),
+        width: 40,
+        height: 14,
+      }),
+    );
+    const chatLines = chatFrame.split('\n');
+    assert.equal(chatLines.length, 14);
+    assert.match(chatFrame, /› first row of text/);
+    assert.match(chatFrame, /  second row of text/);
+    assert.match(chatFrame, /  third row of text/);
   });
 });

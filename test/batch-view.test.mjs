@@ -266,4 +266,17 @@ describe('Batch Draft agent and model', () => {
     assert.equal(req.tasks[0].engine, 'claude');
     assert.ok(!('model' in req.tasks[0]));
   });
+
+  it('launch request includes proposalIdsToConsume for active tasks only', () => {
+    const req = batchLaunchRequest({
+      goalId: 110,
+      title: 'Goal #110 batch',
+      tasks: [
+        { proposalId: 1920, title: 'Create grants.mjs', prompt: 'Create grants.mjs', wave: 1, skip: false },
+        { proposalId: 1921, title: 'Skipped step', prompt: 'Skipped step', wave: 1, skip: true },
+        { proposalId: 1922, title: 'Update runner.mjs', prompt: 'Update runner.mjs', wave: 2, skip: false },
+      ],
+    });
+    assert.deepEqual(req.proposalIdsToConsume, [1920, 1922]);
+  });
 });

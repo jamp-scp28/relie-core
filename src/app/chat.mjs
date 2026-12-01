@@ -3,7 +3,7 @@ import { getDataVersion } from '../infra/db/mod.mjs';
 import { listProjects } from '../infra/db/projects.mjs';
 import { getSession, getTurns } from '../infra/db/sessions.mjs';
 import { connectApi } from '../infra/standalone-api.mjs';
-import { buildSources, decodeExtendedKey, emptyInput, inputKey, RESET_KEY_MODES, renderInputLine, renderSuggestions, suggestions } from './input.mjs';
+import { buildSources, decodeExtendedKey, emptyInput, inputKey, RESET_KEY_MODES, renderInputLines, renderSuggestions, suggestions } from './input.mjs';
 import {
   createPasteCollector,
   DISABLE_BRACKETED_PASTE,
@@ -34,7 +34,7 @@ const ANSI = {
 const BUILTIN_COMMANDS = [
   { name: 'stop', description: 'Stop the current running turn.' },
   { name: 'close', description: 'Close and archive this session.' },
-  { name: 'queue', description: 'List or remove queued prompts (/queue [rm <index>]).' },
+  { name: 'queue', description: 'Queue a prompt, list, or remove queued prompts (/queue [<prompt> | rm <index>]).' },
   { name: 'goal', description: 'Link or unlink a goal (/goal <id> | none).' },
   { name: 'approvals', description: 'Review pending approvals or questions.' },
 ];
@@ -70,7 +70,7 @@ export function parseChatCommand(text) {
     if (!rest || rest.toLowerCase() === 'list') return { type: 'queue-list' };
     const rmMatch = /^(?:rm|remove|del|delete)\s+(\d+)$/i.exec(rest);
     if (rmMatch) return { type: 'queue-remove', index: Number.parseInt(rmMatch[1], 10) };
-    return { type: 'queue-usage' };
+    return { type: 'queue-add', prompt: rest };
   }
 
   if (cmd === 'goal') {
@@ -125,6 +125,27 @@ function isEscapeKey(str, key) {
   return key?.name === 'escape' || str === '\x1b' || key?.sequence === '\x1b';
 }
 
+function normalizeActivity(activity) {
+  if (!activity || typeof activity !== 'object') return null;
+  const step = String(activity.activeStep ?? activity.step ?? '').trim().replace(/\s+/g, ' ');
+  const bullets = Array.isArray(activity.bullets)
+    ? activity.bullets.map((b) => String(b ?? '').trim().replace(/\s+/g, ' ')).filter(Boolean)
+    : [];
+  const rawFiles = Array.isArray(activity.filesChanged)
+    ? activity.filesChanged
+    : Array.isArray(activity.files)
+      ? activity.files
+      : [];
+  const files = rawFiles.map((f) => String(f ?? '').trim()).filter(Boolean);
+  if (!step && bullets.length === 0 && files.length === 0) return null;
+  return { step, bullets, files };
+}
+
+function activitySignature(activity) {
+  const norm = normalizeActivity(activity);
+  return norm ? JSON.stringify([norm.step, norm.bullets, norm.files]) : '';
+}
+
 /** Pure frame renderer. `scroll` = lines up from the bottom (0 = follow the newest turn). */
 export function renderChat({
   session = {},
@@ -148,11 +169,9 @@ export function renderChat({
   const title = session.shortTitle || session.title || session.id || 'Chat';
   const running = Boolean(starting || session.status === 'running');
   const head = `${ANSI.bold}${title}${ANSI.reset} ${ANSI.dim}[${session.engine ?? '?'}] ${session.project ?? 'General'}${session.goalId ? ` · goal #${session.goalId}` : ''}${ANSI.reset} ${running ? `${ANSI.green}● running${ANSI.reset}` : `${ANSI.dim}(${session.status ?? '?'})${ANSI.reset}`}`;
-  const step =
-    running && activity && typeof activity === 'object'
-      ? String(activity.activeStep ?? activity.step ?? '').trim().replace(/\s+/g, ' ')
-      : '';
-  const activityLine = step ? `${ANSI.dim}${clip(`↳ ${step}`, w)}${ANSI.reset}` : null;
+  const act = running ? normalizeActivity(activity) : null;
+  const filesBadge = act && act.files.length > 0 ? ` (+${act.files.length} ${act.files.length === 1 ? 'file' : 'files'})` : '';
+  const activityLine = act?.step ? `${ANSI.dim}${clip(`↳ ${act.step}${filesBadge}`, w)}${ANSI.reset}` : null;
   const rule = `${ANSI.dim}${'─'.repeat(w)}${ANSI.reset}`;
   const header = activityLine ? [head, activityLine, rule] : [head, rule];
 
@@ -174,9 +193,10 @@ export function renderChat({
 
   const queueLines = [];
   if (queue.length > 0) {
+    queueLines.push(`${ANSI.cyan}  Queue (${queue.length} next — /queue rm <n> to cancel):${ANSI.reset}`);
     const shown = queue.slice(0, 3);
     shown.forEach((item, idx) => {
-      queueLines.push(`${ANSI.dim}  queued [${idx}] ${clip(queueItemLabel(item), w - 16)}${ANSI.reset}`);
+      queueLines.push(`${ANSI.yellow}  queued [${idx}]${ANSI.reset} ${clip(queueItemLabel(item), w - 16)}`);
     });
     if (queue.length > shown.length) {
       queueLines.push(`${ANSI.dim}  … +${queue.length - shown.length} more (/queue)${ANSI.reset}`);
@@ -197,7 +217,7 @@ export function renderChat({
     rule,
     ...queueLines,
     ...approvalBanner,
-    renderInputLine(input, { width: w, placeholder: running ? 'Message (queues after the current turn)…' : 'Message…  /skill  @repo' }),
+    ...renderInputLines(input, { width: w, placeholder: running ? 'Message (queues after the current turn)…' : 'Message…  /skill  @repo' }),
     ...popup,
     status
       ? `${ANSI.yellow}${status}${ANSI.reset}`
@@ -209,6 +229,21 @@ export function renderChat({
     const frame = SPINNER_FRAMES[((spinnerIndex % SPINNER_FRAMES.length) + SPINNER_FRAMES.length) % SPINNER_FRAMES.length];
     if (turns.length > 0) all.push('');
     all.push(`${ANSI.cyan}${frame} Running…${ANSI.reset}`);
+    if (act) {
+      const prevBullets = act.step && act.bullets.at(-1) === act.step
+        ? act.bullets.slice(0, -1)
+        : act.bullets;
+      for (const b of prevBullets.slice(-4)) {
+        all.push(`  ${ANSI.dim}• ${clip(b, Math.max(10, w - 4))}${ANSI.reset}`);
+      }
+      if (act.step) {
+        all.push(`  ${ANSI.cyan}↳ ${clip(act.step, Math.max(10, w - 4))}${ANSI.reset}`);
+      }
+      if (act.files.length > 0) {
+        const names = act.files.map((f) => String(f).split(/[\\/]/).filter(Boolean).pop() || f);
+        all.push(`  ${ANSI.dim}files: ${clip(names.join(', '), Math.max(10, w - 9))}${ANSI.reset}`);
+      }
+    }
   }
   const maxScroll = Math.max(0, all.length - bodyHeight);
   const s = Math.max(0, Math.min(scroll, maxScroll));
@@ -327,10 +362,24 @@ export async function runChat({
     if (!api?.available?.() || typeof api.getActivity !== 'function') return false;
     try {
       const next = await api.getActivity(id);
-      const prevStep = activity?.activeStep ?? activity?.step ?? '';
-      const nextStep = next?.activeStep ?? next?.step ?? '';
+      const prevSig = activitySignature(activity);
+      const nextSig = activitySignature(next);
       activity = next ?? null;
-      return prevStep !== nextStep;
+      return prevSig !== nextSig;
+    } catch {
+      return false;
+    }
+  };
+
+  const syncQueue = async () => {
+    if (!api?.available?.() || typeof api.getQueue !== 'function') return false;
+    try {
+      const next = await api.getQueue(id);
+      const nextList = Array.isArray(next) ? next : [];
+      const prevSig = JSON.stringify(queue);
+      const nextSig = JSON.stringify(nextList);
+      queue = nextList;
+      return prevSig !== nextSig;
     } catch {
       return false;
     }
@@ -344,6 +393,7 @@ export async function runChat({
       api.plugins?.().catch(() => []) ?? [],
       syncApprovals(),
       syncActivity(),
+      syncQueue(),
     ]).then(([skills, links, plugins]) => {
       sources = buildSources({
         skills: [...BUILTIN_COMMANDS, ...(Array.isArray(skills) ? skills : [])],
@@ -479,7 +529,8 @@ export async function runChat({
         }
         const approvalsChanged = api?.isStandalone ? false : await syncApprovals();
         const activityChanged = await syncActivity();
-        if (!stopped && (dbChanged || approvalsChanged || activityChanged)) draw();
+        const queueChanged = isActive() || queue.length > 0 ? await syncQueue() : false;
+        if (!stopped && (dbChanged || approvalsChanged || activityChanged || queueChanged)) draw();
         schedulePoll();
       }, currentPollMs());
     };
@@ -505,9 +556,9 @@ export async function runChat({
       resolve();
     };
 
-    const runCommand = async (cmd) => {
+    const runCommand = async (cmd, rawText = '') => {
       if (cmd.type === 'queue-usage') {
-        status = 'Usage: /queue [rm <index>]';
+        status = 'Usage: /queue [<prompt> | rm <index>]';
         return draw();
       }
       if (cmd.type === 'goal-usage') {
@@ -521,20 +572,46 @@ export async function runChat({
         return draw();
       }
       if (!api?.available?.()) {
+        if (cmd.type === 'queue-add' && rawText) input = emptyInput(rawText);
         status = 'Relie is not running: start the app to control this session';
         return draw();
       }
       if (sending) return;
       sending = true;
       status = 'Working…';
+      let optimisticTurn = null;
+      const wasActive = isActive();
+      if (cmd.type === 'queue-add' && !wasActive) {
+        optimisticTurn = { role: 'user', text: cmd.prompt, afterIndex: dbTurns.length };
+        pendingTurns = [...pendingTurns, optimisticTurn];
+        displayedTurns = [...dbTurns, ...pendingTurns];
+        startingTurnCount = dbTurns.length;
+        setStarting(true);
+        schedulePoll();
+        scroll = 0;
+      }
       draw();
       try {
         if (cmd.type === 'stop') {
           await api.stopSession(id);
+          queue = [];
           status = 'Stopped current turn';
         } else if (cmd.type === 'close') {
           await api.closeSession(id);
+          queue = [];
           status = 'Session closed';
+        } else if (cmd.type === 'queue-add') {
+          await api.sendMessage(id, cmd.prompt, { queue: true });
+          await syncQueue();
+          if (queue.length > 0) {
+            if (optimisticTurn) {
+              pendingTurns = pendingTurns.filter((p) => p !== optimisticTurn);
+              displayedTurns = [...dbTurns, ...pendingTurns];
+            }
+            status = `Queued (#${queue.length - 1} next)`;
+          } else {
+            status = '';
+          }
         } else if (cmd.type === 'queue-list') {
           queue = await api.getQueue(id);
           status = queue.length > 0 ? `Queue (${queue.length})` : 'Queue is empty';
@@ -554,6 +631,12 @@ export async function runChat({
           }
         }
       } catch (err) {
+        if (optimisticTurn) {
+          pendingTurns = pendingTurns.filter((p) => p !== optimisticTurn);
+          setStarting(false);
+          schedulePoll();
+        }
+        if (cmd.type === 'queue-add' && rawText) input = emptyInput(rawText);
         status = `Command failed: ${err?.message ?? err}`;
       } finally {
         sending = false;
@@ -695,7 +778,7 @@ export async function runChat({
         const cmd = parseChatCommand(text);
         if (cmd) {
           input = emptyInput();
-          return runCommand(cmd);
+          return runCommand(cmd, text);
         }
         if (!api?.available?.()) {
           status = 'Relie is not running: start the app to send messages';
@@ -703,24 +786,31 @@ export async function runChat({
         }
         if (sending) return;
         sending = true;
-        const optimisticTurn = { role: 'user', text, afterIndex: dbTurns.length };
-        pendingTurns = [...pendingTurns, optimisticTurn];
-        displayedTurns = [...dbTurns, ...pendingTurns];
-        startingTurnCount = dbTurns.length;
-        setStarting(true);
-        schedulePoll();
+        const wasActive = isActive();
+        const canQueue = wasActive && typeof api.getQueue === 'function';
+        const optimisticTurn = canQueue ? null : { role: 'user', text, afterIndex: dbTurns.length };
+        if (optimisticTurn) {
+          pendingTurns = [...pendingTurns, optimisticTurn];
+          displayedTurns = [...dbTurns, ...pendingTurns];
+          startingTurnCount = dbTurns.length;
+          setStarting(true);
+          schedulePoll();
+        }
         input = emptyInput();
-        status = '';
+        status = canQueue ? 'Queueing…' : '';
         scroll = 0;
         draw();
         try {
           await api.sendMessage(id, text);
-          status = '';
+          await syncQueue();
+          status = canQueue && queue.length > 0 ? `Queued (#${queue.length - 1} next)` : '';
           scroll = 0;
         } catch (err) {
-          pendingTurns = pendingTurns.filter((p) => p !== optimisticTurn);
-          setStarting(false);
-          schedulePoll();
+          if (optimisticTurn) {
+            pendingTurns = pendingTurns.filter((p) => p !== optimisticTurn);
+            setStarting(false);
+            schedulePoll();
+          }
           input = emptyInput(text);
           status = `Not sent: ${err?.message ?? err}`;
         } finally {

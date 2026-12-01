@@ -109,6 +109,27 @@ describe('new-session composer', () => {
     assert.equal(noGoal.launch, undefined);
     assert.match(noGoal.state.error, /goal/);
   });
+
+  it('pre-selects engine, model, and project when defaults are supplied', () => {
+    const c = newComposer({
+      engine: 'agy',
+      model: 'flash',
+      projects: ['Alpha', 'Engineering'],
+      project: 'Engineering',
+      models: { claude: [{ id: 'opus', label: 'Opus' }], agy: [{ id: 'flash', label: 'Flash' }] },
+      text: 'hello',
+    });
+    assert.equal(c.engine, 'agy');
+    assert.equal(c.modelIdx, 1);
+    assert.equal(c.projectIdx, 1);
+    assert.equal(c.goalId, null);
+    assert.deepEqual(composeKey(c, undefined, k('return')).launch, {
+      prompt: 'hello',
+      engine: 'agy',
+      model: 'flash',
+      project: 'Engineering',
+    });
+  });
 });
 
 describe('sessions list', () => {
@@ -351,16 +372,35 @@ describe('cockpit w / W never open in the cockpit window', () => {
     await done;
   });
 
-  it('w / W without a terminal to open does not run the CLI inside the cockpit', async () => {
+  it('W without a terminal does not run raw CLI inside cockpit, while w opens chat directly', async () => {
     const spawned = [];
-    const { stdin, done, out } = setup(() => null, (...a) => (spawned.push(a), null));
+    const chatted = [];
+    const db = createFixture();
+    createSession(db, { id: 's-1', title: 'Raw one', engine: 'claude', project: 'Relie', now: '2026-01-02T10:00:00Z' });
+    db.prepare("UPDATE sessions SET cli_id = 'cli-1' WHERE id = 's-1'").run();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (c) => (output += c.toString('utf8')));
+    const done = runCockpit({
+      tab: 'sessions',
+      db,
+      stdin,
+      stdout,
+      openWindow: () => null,
+      spawn: (...a) => (spawned.push(a), null),
+      chat: async ({ id }) => chatted.push(id),
+      refreshMs: 0,
+    });
+    const out = () => stripAnsi(output);
     await tick();
     stdin.write('W');
     await tick();
-    stdin.write('w');
-    await tick();
     assert.deepEqual(spawned, []);
     assert.match(out(), /No terminal to open a new window/);
+    stdin.write('w');
+    await tick();
+    assert.deepEqual(chatted, ['s-1']);
     stdin.write('q');
     await done;
   });

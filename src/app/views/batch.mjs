@@ -29,11 +29,15 @@ function draftModelLabel(draft) {
 export function batchLaunchRequest(draft) {
   const activeTasks = (draft?.tasks ?? []).filter((t) => !isTaskSkipped(t));
   const tasks = applyRunOptions(activeTasks, { engine: draftEngine(draft), model: draft?.model ?? '' });
+  const proposalIdsToConsume = activeTasks
+    .map((t) => t.proposalId)
+    .filter((id) => id != null);
   return {
     goalId: draft?.goalId ?? null,
     sourceSessionId: draft?.sourceSessionId ?? null,
     title: draft?.title ?? '',
     maxConcurrency: Math.max(1, Number(draft?.concurrency ?? draft?.maxConcurrency) || 3),
+    ...(proposalIdsToConsume.length > 0 ? { proposalIdsToConsume } : {}),
     tasks: tasks.map((t) => ({
       ...(t.proposalId != null ? { proposalId: t.proposalId } : {}),
       title: t.title,

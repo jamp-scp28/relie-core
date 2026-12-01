@@ -366,7 +366,7 @@ describe('chat session controls and approvals', () => {
     assert.deepEqual(parseChatCommand('/queue'), { type: 'queue-list' });
     assert.deepEqual(parseChatCommand('/queue list'), { type: 'queue-list' });
     assert.deepEqual(parseChatCommand('/queue rm 2'), { type: 'queue-remove', index: 2 });
-    assert.deepEqual(parseChatCommand('/queue nope'), { type: 'queue-usage' });
+    assert.deepEqual(parseChatCommand('/queue check the tests'), { type: 'queue-add', prompt: 'check the tests' });
     assert.deepEqual(parseChatCommand('/goal'), { type: 'goal-show' });
     assert.deepEqual(parseChatCommand('/goal 42'), { type: 'goal-set', goalId: 42 });
     assert.deepEqual(parseChatCommand('/goal #7'), { type: 'goal-set', goalId: 7 });
@@ -529,9 +529,58 @@ describe('chat session controls and approvals', () => {
     assert.ok(calls.some((c) => c.op === 'closeSession' && c.id === 'sess-chat'));
 
     const output = stripAnsi(stdout.toString());
+    assert.match(output, /Queue \(2 next/);
     assert.match(output, /queued \[1\] queued two/);
     assert.match(output, /goal #42/);
     assert.match(output, /\(closed\)/);
+  });
+
+  it('queues prompts via /queue <message> and displays them immediately', async () => {
+    const db = createFixture();
+    const now = '2026-12-01T10:00:00.000Z';
+    createSession(db, { id: 'sess-q', title: 'Queue Chat', engine: 'claude', project: 'Engineering', now });
+    db.prepare("UPDATE sessions SET status = 'running' WHERE id = 'sess-q'").run();
+
+    const queue = [];
+    const sent = [];
+    const api = {
+      available: () => true,
+      skills: async () => [],
+      links: async () => [],
+      plugins: async () => [],
+      listApprovals: async () => [],
+      getQueue: async () => [...queue],
+      sendMessage: async (id, prompt, opts) => {
+        sent.push({ id, prompt, opts });
+        queue.push(prompt);
+        return { ok: true, id };
+      },
+    };
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let out = '';
+    stdout.on('data', (c) => (out += c.toString('utf8')));
+    stdout.columns = 100;
+    stdout.rows = 24;
+
+    const chatPromise = runChat({ db, id: 'sess-q', api, stdin, stdout, refreshMs: 0, spinnerMs: 0 });
+    const tick = () => new Promise((r) => setTimeout(r, 10));
+    await tick();
+
+    for (const ch of '/queue run tests next') {
+      stdin.write(ch);
+    }
+    stdin.write('\r');
+    await tick();
+
+    stdin.write('\x03');
+    await chatPromise;
+
+    assert.deepEqual(sent, [{ id: 'sess-q', prompt: 'run tests next', opts: { queue: true } }]);
+    const plain = stripAnsi(out);
+    assert.match(plain, /Queue \(1 next/);
+    assert.match(plain, /queued \[0\] run tests next/);
   });
 });
 

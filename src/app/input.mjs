@@ -218,16 +218,59 @@ function clip(text, width) {
   return `${s.slice(0, Math.max(0, width - 1))}…`;
 }
 
-/** Renders the input line (with a block cursor) wrapped to `width`, keeping the tail visible. */
-export function renderInputLine(state, { width = 80, prompt = '› ', placeholder = '' } = {}) {
-  const text = state?.text ?? '';
-  const avail = Math.max(10, width - prompt.length - 1);
-  if (!text && placeholder) {
-    return `${ANSI.bold}${prompt}${ANSI.reset}${ANSI.reverse} ${ANSI.reset}${ANSI.dim}${clip(placeholder, avail - 1)}${ANSI.reset}`;
+function wrapInputParagraph(line, avail) {
+  if (line.length <= avail) return [line];
+  const rows = [];
+  let rest = line;
+  while (rest.length > avail) {
+    const slice = rest.slice(0, avail);
+    const spaceIdx = slice.lastIndexOf(' ');
+    if (spaceIdx > 0) {
+      rows.push(rest.slice(0, spaceIdx));
+      rest = rest.slice(spaceIdx + 1);
+    } else {
+      rows.push(slice);
+      rest = rest.slice(avail);
+    }
   }
-  const display = text.replace(/\r?\n/g, ' ↵ ');
-  const visible = display.length > avail ? `…${display.slice(display.length - avail + 1)}` : display;
-  return `${ANSI.bold}${prompt}${ANSI.reset}${visible}${ANSI.reverse} ${ANSI.reset}`;
+  rows.push(rest);
+  return rows;
+}
+
+/**
+ * Renders the input box wrapped across multiple rows (up to `maxRows`) with a block cursor
+ * on the last row, keeping the bottom rows visible when the input exceeds `maxRows`.
+ */
+export function renderInputLines(state, { width = 80, prompt = '› ', placeholder = '', maxRows = 6 } = {}) {
+  const text = state?.text ?? '';
+  const promptStr = String(prompt ?? '› ');
+  const avail = Math.max(10, Math.floor(width || 80) - promptStr.length - 1);
+  if (!text && placeholder) {
+    return [`${ANSI.bold}${promptStr}${ANSI.reset}${ANSI.reverse} ${ANSI.reset}${ANSI.dim}${clip(placeholder, avail - 1)}${ANSI.reset}`];
+  }
+  const paragraphs = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const allRows = paragraphs.flatMap((p) => wrapInputParagraph(p, avail));
+  const limit = Number.isFinite(maxRows) && maxRows > 0 ? Math.floor(maxRows) : allRows.length;
+  const hidden = Math.max(0, allRows.length - limit);
+  const visible = hidden > 0 ? allRows.slice(hidden) : allRows;
+  const indent = ' '.repeat(promptStr.length);
+  const scrollPrompt = `↑${' '.repeat(Math.max(0, promptStr.length - 1))}`;
+
+  return visible.map((row, idx) => {
+    const prefix =
+      idx === 0
+        ? hidden > 0
+          ? `${ANSI.dim}${scrollPrompt}${ANSI.reset}`
+          : `${ANSI.bold}${promptStr}${ANSI.reset}`
+        : indent;
+    const cursor = idx === visible.length - 1 ? `${ANSI.reverse} ${ANSI.reset}` : '';
+    return `${prefix}${row}${cursor}`;
+  });
+}
+
+/** Renders the input line(s) (with a block cursor) wrapped to `width`. */
+export function renderInputLine(state, opts = {}) {
+  return renderInputLines(state, opts).join('\n');
 }
 
 /** Renders the suggestion popup lines (empty array when closed). */

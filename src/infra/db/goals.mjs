@@ -323,3 +323,37 @@ export function listGoalGates(db, goalId) {
     createdAt: r.created_at,
   }));
 }
+
+/** Returns `{ engine, model, project }` from the latest goal (or `goalId` when given) and its latest session. */
+export function lastGoalDefaults(db, goalId = null) {
+  const goalRow =
+    goalId != null
+      ? db.prepare(`SELECT id, project FROM goals WHERE id = ?`).get(goalId)
+      : db.prepare(`SELECT id, project FROM goals WHERE kind = 'goal' ORDER BY id DESC LIMIT 1`).get();
+  const sessRow =
+    goalId != null
+      ? db
+          .prepare(
+            `SELECT engine, model, project
+             FROM sessions
+             WHERE goal_id = ?
+             ORDER BY updated_at DESC, created_at DESC
+             LIMIT 1`,
+          )
+          .get(goalId)
+      : db
+          .prepare(
+            `SELECT s.engine, s.model, s.project
+             FROM sessions s
+             JOIN goals g ON g.id = s.goal_id
+             WHERE g.kind = 'goal'
+             ORDER BY g.id DESC, s.updated_at DESC, s.created_at DESC
+             LIMIT 1`,
+          )
+          .get();
+  return {
+    engine: sessRow?.engine ?? null,
+    model: sessRow?.model ?? null,
+    project: goalRow?.project ?? sessRow?.project ?? null,
+  };
+}

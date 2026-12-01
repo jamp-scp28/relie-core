@@ -17,6 +17,7 @@ import {
   closeGoal,
   getGoal,
   goalEvents,
+  lastGoalDefaults,
   lessons,
   listGoalClaims,
   listGoalGates,
@@ -294,5 +295,22 @@ describe('infra/db/goals', () => {
       { id: p2, session: 's2', text: '[Gate] Push branch', createdAt: '2026-12-01T10:03:00Z' },
     ]);
     assert.deepEqual(listGoalGates(db, 9999), []);
+  });
+
+  it('lastGoalDefaults returns engine, model, and project from the last goal', () => {
+    const db = createFixture();
+    assert.deepEqual(lastGoalDefaults(db), { engine: null, model: null, project: null });
+
+    const g1 = addGoal(db, { project: 'Relie', title: 'First goal', now: '2026-12-01T10:00:00Z' });
+    db.prepare(
+      `INSERT INTO sessions (id, title, engine, status, created_at, updated_at, project, goal_id, model)
+       VALUES ('s1', 'Run 1', 'agy', 'idle', '2026-12-01T10:01:00Z', '2026-12-01T10:02:00Z', 'Relie', ?, 'gemini-2.5-pro')`,
+    ).run(g1);
+    assert.deepEqual(lastGoalDefaults(db), { engine: 'agy', model: 'gemini-2.5-pro', project: 'Relie' });
+
+    // A newer goal without sessions yet still provides its project and falls back to the last goal session's engine/model
+    const g2 = addGoal(db, { project: 'Engineering', title: 'Second goal', now: '2026-12-01T11:00:00Z' });
+    assert.deepEqual(lastGoalDefaults(db), { engine: 'agy', model: 'gemini-2.5-pro', project: 'Engineering' });
+    assert.deepEqual(lastGoalDefaults(db, g2), { engine: null, model: null, project: 'Engineering' });
   });
 });

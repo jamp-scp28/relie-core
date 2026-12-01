@@ -9,12 +9,14 @@ import { runCockpit } from '../src/app/cockpit.mjs';
 import { emptyInput, inputKey, renderInputLine } from '../src/app/input.mjs';
 import {
   createPasteCollector,
+  dibToPng,
   extractLocalImagePath,
   handleClipboardPaste,
   handlePastedText,
   insertAttachmentRef,
   OFFLOAD_PASTE_BYTES,
   OFFLOAD_PASTE_CHARS,
+  readSystemClipboard,
   shouldOffloadPaste,
 } from '../src/app/paste.mjs';
 import { createApi, RelieApiError } from '../src/infra/api.mjs';
@@ -101,10 +103,9 @@ describe('paste helpers (Relie parity)', () => {
     }
   });
 
-  it('renderInputLine renders multiline text on a single line with ↵ markers', () => {
-    const line = stripAnsi(renderInputLine(emptyInput('first\nsecond\nthird'), { width: 80 }));
-    assert.equal(line.includes('\n'), false);
-    assert.match(line, /first ↵ second ↵ third/);
+  it('renderInputLine wraps multiline text into aligned rows', () => {
+    const rows = stripAnsi(renderInputLine(emptyInput('first\nsecond\nthird'), { width: 80 })).split('\n');
+    assert.deepEqual(rows, ['› first', '  second', '  third ']);
   });
 
   it('inputKey inserts newline on Shift+Enter and Ctrl+J', () => {
@@ -285,7 +286,7 @@ describe('integrated chat & cockpit paste E2E', () => {
       stdin.write('\x1b[200~line one\r\nline two\x1b[201~');
       await delay(25);
       assert.equal(sent.length, 0);
-      assert.match(stdout.lastPlain(), /line one ↵ line two/);
+      assert.match(stdout.lastPlain(), /› line one\n  line two/);
       stdin.write('\r');
       await delay(25);
       assert.deepEqual(sent, ['line one\nline two']);
@@ -374,5 +375,76 @@ describe('integrated chat & cockpit paste E2E', () => {
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Windows clipboard & dibToPng', () => {
+  it('dibToPng converts 24-bit and 32-bit DIBs into valid PNGs and rejects invalid buffers', () => {
+    assert.equal(dibToPng(null), null);
+    assert.equal(dibToPng(Buffer.alloc(16)), null);
+
+    // 2x1 32-bit bottom-up BGRA DIB (all-zero alpha -> treated as opaque)
+    const dib32 = Buffer.alloc(40 + 8);
+    dib32.writeUInt32LE(40, 0);
+    dib32.writeInt32LE(2, 4);
+    dib32.writeInt32LE(1, 8);
+    dib32.writeUInt16LE(1, 12);
+    dib32.writeUInt16LE(32, 14);
+    dib32.writeUInt32LE(0, 16);
+    dib32.set([10, 20, 30, 0, 40, 50, 60, 0], 40);
+    const png32 = dibToPng(dib32);
+    assert.ok(Buffer.isBuffer(png32));
+    assert.deepEqual(png32.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    assert.equal(png32.subarray(12, 16).toString('ascii'), 'IHDR');
+    assert.equal(png32.readUInt32BE(16), 2);
+    assert.equal(png32.readUInt32BE(20), 1);
+
+    // 1x1 24-bit BGR DIB (row padded to 4 bytes)
+    const dib24 = Buffer.alloc(40 + 4);
+    dib24.writeUInt32LE(40, 0);
+    dib24.writeInt32LE(1, 4);
+    dib24.writeInt32LE(1, 8);
+    dib24.writeUInt16LE(1, 12);
+    dib24.writeUInt16LE(24, 14);
+    dib24.set([0xff, 0x00, 0x00, 0x00], 40);
+    const png24 = dibToPng(dib24);
+    assert.ok(Buffer.isBuffer(png24));
+    assert.equal(png24.readUInt32BE(16), 1);
+    assert.equal(png24.readUInt32BE(20), 1);
+  });
+
+  it('readSystemClipboard on win32 parses PNG, DIB, and TEXT payloads and falls back from python to py', async () => {
+    const pngSample = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+    const resPng = await readSystemClipboard({
+      platform: 'win32',
+      exec: async () => ({ stdout: `PNG:${pngSample.toString('base64')}\n` }),
+    });
+    assert.deepEqual(resPng, { kind: 'image', bytes: pngSample, ext: 'png' });
+
+    const dib = Buffer.alloc(40 + 4);
+    dib.writeUInt32LE(40, 0);
+    dib.writeInt32LE(1, 4);
+    dib.writeInt32LE(1, 8);
+    dib.writeUInt16LE(1, 12);
+    dib.writeUInt16LE(32, 14);
+    const calls = [];
+    const resDib = await readSystemClipboard({
+      platform: 'win32',
+      exec: async (cmd) => {
+        calls.push(cmd);
+        if (cmd === 'python') throw new Error('ENOENT');
+        return { stdout: `DIB:${dib.toString('base64')}\n` };
+      },
+    });
+    assert.deepEqual(calls, ['python', 'py']);
+    assert.equal(resDib?.kind, 'image');
+    assert.equal(resDib?.ext, 'png');
+    assert.deepEqual(resDib?.bytes.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+    const resText = await readSystemClipboard({
+      platform: 'win32',
+      exec: async () => ({ stdout: `TEXT:${Buffer.from('hello world', 'utf8').toString('base64')}\n` }),
+    });
+    assert.deepEqual(resText, { kind: 'text', text: 'hello world' });
   });
 });

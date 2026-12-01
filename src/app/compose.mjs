@@ -1,4 +1,4 @@
-import { emptyInput, inputKey, renderInputLine, renderSuggestions } from './input.mjs';
+import { emptyInput, inputKey, renderInputLines, renderSuggestions } from './input.mjs';
 
 /**
  * The cockpit's New-session composer: prompt (with /skill and @mention completion),
@@ -21,29 +21,47 @@ const GOAL_RE = /^\s*goal:\s*/i;
 /**
  * Creates composer state.
  * `projects`: project names; `preferProject` (e.g. the highlighted row's project) is listed right after "auto".
+ * `project`: project name to pre-select (defaults to "auto" unless `goalId` is set with `preferProject`).
  * `models`: { claude: [{id,label}], agy: [...] } from the Relie API ("" = the CLI's default is always first).
  */
 export function newComposer({
   engine = 'claude',
+  model = '',
   projects = [],
+  project = null,
   preferProject = null,
   models = {},
   text = '',
   goalId = null,
   goalLabel = '',
 } = {}) {
+  const resolvedEngine = ENGINES.includes(engine) ? engine : 'claude';
+  const mergedModels = {
+    claude: [{ id: '', label: 'Default (CLI)' }, ...(models.claude ?? [])],
+    agy: [{ id: '', label: 'Default (CLI)' }, ...(models.agy ?? [])],
+  };
+  const modelList = mergedModels[resolvedEngine] ?? [];
+  const wantedModel = model ?? '';
+  const matchedModelIdx = wantedModel ? modelList.findIndex((m) => m.id === wantedModel) : 0;
+  const modelIdx = matchedModelIdx >= 0 ? matchedModelIdx : 0;
+
+  const prefer = preferProject ?? project ?? null;
   const rest = [...new Set(projects.filter(Boolean))].sort((a, b) => a.localeCompare(b));
-  const ordered = preferProject ? [preferProject, ...rest.filter((p) => p.toLowerCase() !== preferProject.toLowerCase())] : rest;
-  const projectIdx = goalId != null && preferProject ? 1 : 0;
+  const ordered = prefer ? [prefer, ...rest.filter((p) => p.toLowerCase() !== prefer.toLowerCase())] : rest;
+  const allProjects = [AUTO_PROJECT, ...ordered];
+  let projectIdx = 0;
+  if (project) {
+    const idx = allProjects.findIndex((p) => p.toLowerCase() === project.toLowerCase());
+    if (idx >= 0) projectIdx = idx;
+  } else if (goalId != null && preferProject) {
+    projectIdx = 1;
+  }
   return {
     input: emptyInput(text),
-    engine: ENGINES.includes(engine) ? engine : 'claude',
-    models: {
-      claude: [{ id: '', label: 'Default (CLI)' }, ...(models.claude ?? [])],
-      agy: [{ id: '', label: 'Default (CLI)' }, ...(models.agy ?? [])],
-    },
-    modelIdx: 0,
-    projects: [AUTO_PROJECT, ...ordered],
+    engine: resolvedEngine,
+    models: mergedModels,
+    modelIdx,
+    projects: allProjects,
     projectIdx,
     goalId: goalId ?? null,
     goalLabel: goalLabel ?? '',
@@ -154,7 +172,7 @@ export function renderComposer(c, { width = 80, sources = {}, status = '' } = {}
       c.goalId != null ? 'Ctrl+G detaches' : 'Ctrl+G toggles "goal:"',
     ),
     '',
-    renderInputLine(c.input, {
+    ...renderInputLines(c.input, {
       width: w,
       placeholder:
         c.goalId != null

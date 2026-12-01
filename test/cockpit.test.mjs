@@ -1217,4 +1217,58 @@ describe('runCockpit', () => {
     stdin.write('q');
     await done;
   });
+
+  it('new session (n) on Goals tab does not suggest a goal and defaults engine, model, project from last goal', async () => {
+    const db = createFixture();
+    db.prepare(`INSERT INTO projects (name, category) VALUES ('Engineering', 'Work'), ('Other', 'Work')`).run();
+    const gId = addGoal(db, { project: 'Engineering', title: 'Last goal', now: '2026-12-01T10:00:00Z' });
+    db.prepare(
+      `INSERT INTO sessions (id, title, engine, status, created_at, updated_at, project, goal_id, model)
+       VALUES ('s-last', 'Last run', 'agy', 'idle', '2026-12-01T10:01:00Z', '2026-12-01T10:02:00Z', 'Engineering', ?, 'gemini-2.5-pro')`,
+    ).run(gId);
+
+    const stdin = new PassThrough();
+    stdin.isTTY = true;
+    stdin.setRawMode = () => {};
+    const stdout = new PassThrough();
+    stdout.isTTY = true;
+    stdout.columns = 100;
+    stdout.rows = 30;
+    const frames = [];
+    stdout.on('data', (chunk) => frames.push(stripAnsi(String(chunk))));
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    const done = runCockpit({
+      db,
+      tab: 'goals',
+      stdin,
+      stdout,
+      pollMs: 10_000,
+      api: {
+        available: () => true,
+        models: async () => ({
+          claude: [{ id: 'opus', label: 'Claude Opus' }],
+          agy: [{ id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' }],
+        }),
+        skills: async () => [],
+        links: async () => [],
+        plugins: async () => [],
+      },
+    });
+
+    await wait(25);
+    stdin.write('n');
+    await wait(40);
+    const frame = frames.at(-1) ?? '';
+    assert.match(frame, /New session/);
+    assert.match(frame, /Engine\s+agy/);
+    assert.match(frame, /Model\s+Gemini 2\.5 Pro/);
+    assert.match(frame, /Project\s+Engineering/);
+    assert.match(frame, /Goal\s+none/);
+
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await wait(25);
+    stdin.write('q');
+    await done;
+  });
 });
