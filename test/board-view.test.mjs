@@ -65,10 +65,30 @@ describe('board view', () => {
   });
 
   it('renders empty state cleanly', () => {
-    const plain = stripAnsi(renderBoardView({ goals: [], proposals: [], parked: [], cursor: 0 }));
+    const plain = stripAnsi(renderBoardView({ goals: [], proposals: [], tasks: [], parked: [], cursor: 0 }));
     assert.match(plain, /\(no goals\)/);
     assert.match(plain, /\(no pending proposals\)/);
+    assert.match(plain, /\(no priorities\)/);
     assert.match(plain, /\(no parked ideas\)/);
+  });
+
+  it('renders Priorities (tasks) section and highlights selected priority or parked item', () => {
+    const tasks = [
+      { id: 5, title: 'Ship board view', priority: 1, project: 'Relie', goal: 2, due: '2026-01-10', due_time: '09:00' },
+      { id: 6, title: 'Clean logs' },
+    ];
+    const parked = [{ id: 9, text: 'Explore caching', project: 'Relie' }];
+
+    const frameTask = renderBoardView({ goals: [], proposals: [{ id: 1, text: 'Step 1' }], tasks, parked, cursor: 1 });
+    assert.match(frameTask, /\x1b\[7m/);
+    const plainTask = stripAnsi(frameTask);
+    assert.match(plainTask, /Priorities/);
+    assert.match(plainTask, /> #5 \[P1\] Ship board view \(Relie\) goal:#2 due:2026-01-10 09:00/);
+    assert.match(plainTask, /    #6 Clean logs/);
+
+    const frameParked = renderBoardView({ goals: [], proposals: [{ id: 1, text: 'Step 1' }], tasks, parked, cursor: 3 });
+    const plainParked = stripAnsi(frameParked);
+    assert.match(plainParked, /> #9 Explore caching \(Relie\)/);
   });
 
   it('boardKey moves cursor with up/down and wraps around without mutating state', () => {
@@ -123,11 +143,55 @@ describe('board view', () => {
     assert.deepEqual(boardKey(state, 'x'), { state, intent: null });
 
     // Empty proposals or out-of-bounds cursor returns null intent
-    const empty = { goals: [], proposals: [], parked: [], cursor: 0 };
+    const empty = { goals: [], proposals: [], tasks: [], parked: [], cursor: 0 };
     assert.deepEqual(boardKey(empty, 'a'), { state: empty, intent: null });
     assert.deepEqual(boardKey({ ...state, cursor: -1 }, 'a'), {
       state: { ...state, cursor: -1 },
       intent: null,
     });
+  });
+
+  it('boardKey navigates across proposals, tasks, and parked and emits g/x/d intents per section', () => {
+    const state = {
+      goals: [],
+      proposals: [{ id: 10 }],
+      tasks: [{ id: 20 }],
+      parked: [{ id: 30 }],
+      cursor: 0,
+    };
+
+    // Proposal selected (cursor 0): g promotes to goal, x is ignored
+    assert.deepEqual(boardKey(state, 'g'), {
+      state,
+      intent: { type: 'promote', id: 10 },
+    });
+    assert.deepEqual(boardKey(state, 'x'), { state, intent: null });
+
+    // Move down to Priorities/tasks (cursor 1): x completes, g/d/a/p ignored
+    const sTask = boardKey(state, 'down').state;
+    assert.equal(sTask.cursor, 1);
+    assert.deepEqual(boardKey(sTask, 'x'), {
+      state: sTask,
+      intent: { type: 'complete', id: 20 },
+    });
+    assert.deepEqual(boardKey(sTask, 'd'), { state: sTask, intent: null });
+    assert.deepEqual(boardKey(sTask, 'g'), { state: sTask, intent: null });
+
+    // Move down to Parked (cursor 2): d or x dismisses, a/p/g ignored
+    const sParked = boardKey(sTask, 'j').state;
+    assert.equal(sParked.cursor, 2);
+    assert.deepEqual(boardKey(sParked, 'd'), {
+      state: sParked,
+      intent: { type: 'dismiss', id: 30 },
+    });
+    assert.deepEqual(boardKey(sParked, 'x'), {
+      state: sParked,
+      intent: { type: 'dismiss', id: 30 },
+    });
+    assert.deepEqual(boardKey(sParked, 'g'), { state: sParked, intent: null });
+
+    // Wrapping from parked (2) down goes back to proposal (0), and up from 0 goes to 2
+    assert.equal(boardKey(sParked, 'down').state.cursor, 0);
+    assert.equal(boardKey(state, 'up').state.cursor, 2);
   });
 });

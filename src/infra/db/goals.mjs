@@ -286,3 +286,40 @@ export function reopenGoal(db, id, reasonOrOpts = {}, maybeOpts = {}) {
   setGoalStatus(db, id, 'reopened', { session, now });
   return true;
 }
+
+/** Lists active file claims held by non-closed sessions under a goal, newest first. */
+export function listGoalClaims(db, goalId) {
+  const rows = db
+    .prepare(
+      `SELECT cl.session_id, cl.repo, cl.path, cl.at
+       FROM claims cl
+       JOIN sessions s ON s.id = cl.session_id
+       WHERE s.goal_id = ? AND s.status != 'closed'
+       ORDER BY cl.at DESC, cl.repo, cl.path`,
+    )
+    .all(goalId);
+  return rows.map((r) => ({
+    session: r.session_id,
+    repo: r.repo,
+    path: r.path,
+    at: r.at,
+  }));
+}
+
+/** Lists open gate proposals under a goal, in creation order. */
+export function listGoalGates(db, goalId) {
+  const rows = db
+    .prepare(
+      `SELECT id, session_id, text, created_at
+       FROM proposals
+       WHERE goal_id = ? AND kind = 'gate'
+       ORDER BY id`,
+    )
+    .all(goalId);
+  return rows.map((r) => ({
+    id: r.id,
+    session: r.session_id,
+    text: r.text,
+    createdAt: r.created_at,
+  }));
+}

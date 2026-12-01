@@ -50,13 +50,36 @@ function normalizeKey(key) {
   return '';
 }
 
+function renderSelectableRow(selected, id, body) {
+  const marker = selected ? '>' : ' ';
+  const row = `  ${marker} #${id} ${body}`;
+  return selected ? `${ANSI.reverse}${row}${ANSI.reset}` : row;
+}
+
+function resolveSelection(proposals, tasks, parked, cursor) {
+  if (cursor < 0) return null;
+  if (cursor < proposals.length) {
+    return { section: 'proposals', item: proposals[cursor] };
+  }
+  const taskIdx = cursor - proposals.length;
+  if (taskIdx < tasks.length) {
+    return { section: 'tasks', item: tasks[taskIdx] };
+  }
+  const parkedIdx = taskIdx - tasks.length;
+  if (parkedIdx < parked.length) {
+    return { section: 'parked', item: parked[parkedIdx] };
+  }
+  return null;
+}
+
 /**
  * Pure renderer for the board view.
- * Takes `{ goals, proposals, parked, cursor }` using `listGoals`/`listProposals`/`listParked` shapes.
+ * Takes `{ goals, proposals, tasks, parked, cursor }` using DB shapes.
  */
 export function renderBoardView(state = {}) {
   const goals = state?.goals ?? [];
   const proposals = state?.proposals ?? [];
+  const tasks = state?.tasks ?? [];
   const parked = state?.parked ?? [];
   const cursor = state?.cursor ?? 0;
   const lines = [];
@@ -87,14 +110,31 @@ export function renderBoardView(state = {}) {
   } else {
     for (let i = 0; i < proposals.length; i += 1) {
       const p = proposals[i];
-      const selected = i === cursor;
-      const marker = selected ? '>' : ' ';
       const kind = p.kind ? `[${p.kind}] ` : '';
       const proj = p.project ? ` ${ANSI.dim}(${p.project})${ANSI.reset}` : '';
       const goal = p.goal != null ? ` ${ANSI.dim}goal:#${p.goal}${ANSI.reset}` : '';
       const label = oneLine(p.shortTitle || p.text, 80);
-      const row = `  ${marker} #${p.id} ${kind}${label}${proj}${goal}`;
-      lines.push(selected ? `${ANSI.reverse}${row}${ANSI.reset}` : row);
+      lines.push(renderSelectableRow(i === cursor, p.id, `${kind}${label}${proj}${goal}`));
+    }
+  }
+
+  lines.push('');
+  lines.push(`${ANSI.bold}${ANSI.cyan}Priorities${ANSI.reset}`);
+  if (tasks.length === 0) {
+    lines.push(`  ${ANSI.dim}(no priorities)${ANSI.reset}`);
+  } else {
+    for (let i = 0; i < tasks.length; i += 1) {
+      const t = tasks[i];
+      const prio = t.priority != null ? `[P${t.priority}] ` : '';
+      const title = oneLine(t.title ?? t.text, 80);
+      const proj = t.project ? ` ${ANSI.dim}(${t.project})${ANSI.reset}` : '';
+      const goalRef = t.goal ?? t.goal_id;
+      const goal = goalRef != null ? ` ${ANSI.dim}goal:#${goalRef}${ANSI.reset}` : '';
+      const dueTime = t.due_time ?? t.dueTime;
+      const due = t.due ? ` ${ANSI.dim}due:${t.due}${dueTime ? ` ${dueTime}` : ''}${ANSI.reset}` : '';
+      lines.push(
+        renderSelectableRow(proposals.length + i === cursor, t.id, `${prio}${title}${proj}${goal}${due}`)
+      );
     }
   }
 
@@ -103,55 +143,85 @@ export function renderBoardView(state = {}) {
   if (parked.length === 0) {
     lines.push(`  ${ANSI.dim}(no parked ideas)${ANSI.reset}`);
   } else {
-    for (const k of parked) {
+    const offset = proposals.length + tasks.length;
+    for (let i = 0; i < parked.length; i += 1) {
+      const k = parked[i];
       const proj = k.project ? ` ${ANSI.dim}(${k.project})${ANSI.reset}` : '';
       const goal = k.goal != null ? ` ${ANSI.dim}goal:#${k.goal}${ANSI.reset}` : '';
       const text = oneLine(k.text, 80);
-      lines.push(`    #${k.id} ${text}${proj}${goal}`);
+      lines.push(renderSelectableRow(offset + i === cursor, k.id, `${text}${proj}${goal}`));
     }
   }
 
   lines.push('');
-  lines.push(`${ANSI.dim}\u2191/\u2193 move \u00b7 a accept \u00b7 d decline \u00b7 p park${ANSI.reset}`);
+  lines.push(
+    `${ANSI.dim}\u2191/\u2193 move \u00b7 a accept \u00b7 d decline/dismiss \u00b7 p park \u00b7 g goal \u00b7 x complete/dismiss${ANSI.reset}`
+  );
 
   return lines.join('\n');
 }
 
 /**
  * Pure key handler for the board view.
- * Returns `{ state, intent }` where `intent` is `{ type: 'decide', id, action }` or `null`.
+ * Returns `{ state, intent }` where `intent` is:
+ * - `{ type: 'decide', id, action }` (`'accept' | 'decline' | 'park'`) on proposals
+ * - `{ type: 'promote', id }` on proposals (`g`)
+ * - `{ type: 'complete', id }` on priorities/tasks (`x`)
+ * - `{ type: 'dismiss', id }` on parked items (`d` or `x`)
+ * - `null` otherwise
  */
 export function boardKey(state = {}, key) {
   const proposals = state?.proposals ?? [];
+  const tasks = state?.tasks ?? [];
+  const parked = state?.parked ?? [];
+  const total = proposals.length + tasks.length + parked.length;
   const cur = Number.isInteger(state?.cursor) ? state.cursor : 0;
   const name = normalizeKey(key);
 
   if (name === 'up' || name === 'k') {
-    if (proposals.length === 0) {
+    if (total === 0) {
       return { state: { ...state, cursor: -1 }, intent: null };
     }
-    const next = cur <= 0 || cur >= proposals.length ? proposals.length - 1 : cur - 1;
+    const next = cur <= 0 || cur >= total ? total - 1 : cur - 1;
     return { state: { ...state, cursor: next }, intent: null };
   }
 
   if (name === 'down' || name === 'j') {
-    if (proposals.length === 0) {
+    if (total === 0) {
       return { state: { ...state, cursor: -1 }, intent: null };
     }
-    const next = cur < 0 || cur >= proposals.length - 1 ? 0 : cur + 1;
+    const next = cur < 0 || cur >= total - 1 ? 0 : cur + 1;
     return { state: { ...state, cursor: next }, intent: null };
   }
 
-  const action = DECIDE_KEYS[name];
-  if (action) {
-    const selected = cur >= 0 && cur < proposals.length ? proposals[cur] : null;
-    if (!selected) {
-      return { state, intent: null };
+  const selection = resolveSelection(proposals, tasks, parked, cur);
+  if (!selection) {
+    return { state, intent: null };
+  }
+
+  if (selection.section === 'proposals') {
+    const action = DECIDE_KEYS[name];
+    if (action) {
+      return { state, intent: { type: 'decide', id: selection.item.id, action } };
     }
-    return {
-      state,
-      intent: { type: 'decide', id: selected.id, action },
-    };
+    if (name === 'g') {
+      return { state, intent: { type: 'promote', id: selection.item.id } };
+    }
+    return { state, intent: null };
+  }
+
+  if (selection.section === 'tasks') {
+    if (name === 'x') {
+      return { state, intent: { type: 'complete', id: selection.item.id } };
+    }
+    return { state, intent: null };
+  }
+
+  if (selection.section === 'parked') {
+    if (name === 'd' || name === 'x') {
+      return { state, intent: { type: 'dismiss', id: selection.item.id } };
+    }
+    return { state, intent: null };
   }
 
   return { state, intent: null };
