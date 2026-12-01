@@ -4,7 +4,7 @@
   "description": "Relie's brain as a Node CLI: reads and writes the same relie.db as the desktop app.",
   "type": "module",
   "bin": { "relie": "bin/relie.mjs" },
-  "engines": { "node": ">=22.5" },
+  "engines": { "node": ">=22.13" },
   "scripts": { "test": "node --test" },
   "license": "UNLICENSED",
   "private": true
