@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { isClosed, isOpen } from '../domain/goals.mjs';
 import { clearActivity, readActivity } from './activity.mjs';
 import { RelieApiError } from './api.mjs';
+import { getBatch as getBatchDb, listBatches as listBatchesDb } from './db/batches.mjs';
 import { completeTask, listTasks, takeParked, takeProposal } from './db/board.mjs';
 import {
   addGoal,
@@ -135,6 +136,18 @@ function requireGoal(db, id) {
   return goal;
 }
 
+function takeProposalOrThrow(db, id) {
+  const pid = Number(id);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    throw new RelieApiError(`Invalid proposal id: ${id}`, 400);
+  }
+  const taken = takeProposal(db, pid);
+  if (!taken) {
+    throw new RelieApiError(`Proposal #${id} not found`, 404);
+  }
+  return taken;
+}
+
 /**
  * Creates a standalone, zero-HTTP implementation of the `createApi` interface
  * backed directly by `relie.db` and a headless `runner`.
@@ -151,7 +164,44 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
     return p;
   };
 
-  return {
+  const batchAppRequired = async () => {
+    throw new RelieApiError('Batches need the Relie desktop app running', 501);
+  };
+
+  const startGoalSession = async (goalId, { prompt = '', engine = null, model = null } = {}) => {
+    const goal = requireGoal(db, goalId);
+    if (!isOpen(goal)) {
+      throw new RelieApiError(`Goal #${goal.id} is not open (${goal.status})`, 400);
+    }
+
+    const now = new Date().toISOString();
+    const id = `sess-${randomUUID()}`;
+    const resolvedEngine = engine || 'claude';
+    const effectivePrompt =
+      typeof prompt === 'string' && prompt.trim() !== ''
+        ? prompt
+        : `Work on goal #${goal.id}: ${goal.title}`;
+
+    createSessionDb(db, {
+      id,
+      title: goal.title,
+      engine: resolvedEngine,
+      project: goal.project ?? null,
+      goalId: goal.id,
+      now,
+    });
+    if (model) {
+      db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run(model, id);
+    }
+    autoStatus(db, goal.id, 'working', { session: id, now });
+
+    dispatchTurn(id, effectivePrompt, model ? { model } : {});
+
+    const session = getSession(db, id);
+    return { id, project: goal.project ?? null, raw: { session, goalId: goal.id } };
+  };
+
+  const api = {
     isStandalone: true,
     available: () => true,
 
@@ -208,38 +258,7 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
       return { id, project: session?.project ?? project ?? null, raw: { session, goalId } };
     },
 
-    startForGoal: async (goalId, { prompt = '', engine = null, model = null } = {}) => {
-      const goal = requireGoal(db, goalId);
-      if (!isOpen(goal)) {
-        throw new RelieApiError(`Goal #${goal.id} is not open (${goal.status})`, 400);
-      }
-
-      const now = new Date().toISOString();
-      const id = `sess-${randomUUID()}`;
-      const resolvedEngine = engine || 'claude';
-      const effectivePrompt =
-        typeof prompt === 'string' && prompt.trim() !== ''
-          ? prompt
-          : `Work on goal #${goal.id}: ${goal.title}`;
-
-      createSessionDb(db, {
-        id,
-        title: goal.title,
-        engine: resolvedEngine,
-        project: goal.project ?? null,
-        goalId: goal.id,
-        now,
-      });
-      if (model) {
-        db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run(model, id);
-      }
-      autoStatus(db, goal.id, 'working', { session: id, now });
-
-      dispatchTurn(id, effectivePrompt, model ? { model } : {});
-
-      const session = getSession(db, id);
-      return { id, project: goal.project ?? null, raw: { session, goalId: goal.id } };
-    },
+    startForGoal: startGoalSession,
 
     sendMessage: async (id, prompt, { queue = null } = {}) => {
       requireSession(db, id);
@@ -329,15 +348,28 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
       return { ok: true, goal: getGoal(db, goal.id) };
     },
 
+    approveProposal: async (id, { details = null, engine = null } = {}) => {
+      const taken = takeProposalOrThrow(db, id);
+      const session = taken.session ? getSession(db, taken.session) : null;
+      const prompt =
+        typeof details === 'string' && details.trim() !== ''
+          ? `${taken.text}\n\n${details.trim()}`
+          : taken.text;
+      const resolvedEngine = engine || session?.engine || null;
+      const started =
+        taken.goal != null
+          ? await startGoalSession(taken.goal, { prompt, engine: resolvedEngine })
+          : await api.createSession({ prompt, engine: resolvedEngine, project: session?.project ?? null });
+      return { ok: true, id: started.id, session: started.id, project: started.project, raw: started.raw };
+    },
+
+    dismissProposal: async (id) => {
+      takeProposalOrThrow(db, id);
+      return { ok: true };
+    },
+
     promoteProposal: async (id, { doneWhen = '', nonGoals = '' } = {}) => {
-      const pid = Number(id);
-      if (!Number.isInteger(pid) || pid <= 0) {
-        throw new RelieApiError(`Invalid proposal id: ${id}`, 400);
-      }
-      const taken = takeProposal(db, pid);
-      if (!taken) {
-        throw new RelieApiError(`Proposal #${id} not found`, 404);
-      }
+      const taken = takeProposalOrThrow(db, id);
       const session = taken.session ? getSession(db, taken.session) : null;
       const goalId = addGoal(db, {
         project: session?.project ?? null,
@@ -347,6 +379,38 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
       });
       return { goalId };
     },
+
+    listBatches: async (goalId = null) => listBatchesDb(db, goalId),
+
+    getBatch: async (id) => getBatchDb(db, id),
+
+    startBatch: batchAppRequired,
+
+    mergeBatch: batchAppRequired,
+
+    cancelBatch: batchAppRequired,
+
+    resolveBatch: batchAppRequired,
+
+    listReviews: async (id) => {
+      const batch = getBatchDb(db, id);
+      if (!batch) {
+        throw new RelieApiError(`Batch #${id} not found`, 404);
+      }
+      return {
+        batchId: batch.id,
+        status: batch.status,
+        riskTier: batch.riskTier,
+        preflight: batch.preflight,
+        reviews: batch.reviews,
+      };
+    },
+
+    startReview: batchAppRequired,
+
+    fixWave: batchAppRequired,
+
+    reviewProfiles: async () => [],
 
     gateDiff: async () => {
       throw new RelieApiError('Gate diff is not available in standalone mode', 501);
@@ -425,4 +489,6 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
       }
     },
   };
+
+  return api;
 }
