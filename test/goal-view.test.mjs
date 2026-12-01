@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { goalViewKey, renderGoalView } from '../src/app/views/goal.mjs';
+import { isEscapeKey, KEYPRESS_OPTS } from '../src/app/input.mjs';
 
 function stripAnsi(str) {
   return str.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
@@ -96,6 +97,7 @@ describe('renderGoalView', () => {
 
     assert.match(plain, /Saved note/);
     assert.match(plain, /s status · c close · r reopen · A autopilot · N note · G gate/);
+    assert.match(plain, /X close session/);
   });
 
   it('renders autopilot:off and empty sessions cleanly', () => {
@@ -214,5 +216,52 @@ describe('goalViewKey', () => {
       type: 'resume',
       session: s0,
     });
+  });
+
+  it('X closes the selected session; lowercase x does nothing', () => {
+    const s0 = { id: 's0', title: 'Zero' };
+    const s1 = { id: 's1', title: 'One' };
+    const state = { goal: BASE_GOAL, sessions: [s0, s1], cursor: 1 };
+
+    assert.deepEqual(goalViewKey(state, 'X').intent, { type: 'closeSession', session: s1 });
+    assert.deepEqual(
+      goalViewKey(state, { name: 'x', sequence: 'X', shift: true }).intent,
+      { type: 'closeSession', session: s1 },
+    );
+    assert.equal(goalViewKey(state, 'x').intent, null);
+    assert.equal(goalViewKey({ ...state, sessions: [] }, 'X').intent, null);
+  });
+
+  it('treats every form of bare Esc as back, and ignores other escape sequences', () => {
+    const state = { goal: BASE_GOAL, sessions: [{ id: 's0' }], cursor: 0 };
+    const back = { type: 'back' };
+    assert.deepEqual(goalViewKey(state, '\x1b').intent, back);
+    assert.deepEqual(goalViewKey(state, '\x1b\x1b').intent, back);
+    assert.deepEqual(goalViewKey(state, { name: 'escape', sequence: '\x1b' }).intent, back);
+    assert.deepEqual(goalViewKey(state, { name: 'escape', sequence: '\x1b\x1b', meta: true }).intent, back);
+    assert.deepEqual(goalViewKey(state, { sequence: '\x1b' }).intent, back);
+
+    // SS3 arrows navigate; unknown sequences and Alt+letter are no-ops.
+    assert.equal(goalViewKey({ ...state, sessions: [{ id: 'a' }, { id: 'b' }] }, '\x1bOB').state.cursor, 1);
+    assert.equal(goalViewKey(state, '\x1bc').intent, null);
+    assert.equal(goalViewKey(state, '\x1b[1;5C').intent, null);
+    assert.equal(goalViewKey(state, { name: 'c', sequence: '\x1bc', meta: true }).intent, null);
+  });
+});
+
+describe('isEscapeKey / KEYPRESS_OPTS', () => {
+  it('recognises bare Esc only', () => {
+    assert.equal(isEscapeKey('\x1b', {}), true);
+    assert.equal(isEscapeKey('\x1b\x1b', undefined), true);
+    assert.equal(isEscapeKey(undefined, { name: 'escape', meta: true }), true);
+    assert.equal(isEscapeKey(undefined, { sequence: '\x1b' }), true);
+    assert.equal(isEscapeKey('\x1b[A', { name: 'up', sequence: '\x1b[A' }), false);
+    assert.equal(isEscapeKey('\x1bOA', {}), false);
+    assert.equal(isEscapeKey('x', { name: 'x', sequence: 'x' }), false);
+    assert.equal(isEscapeKey(undefined, undefined), false);
+  });
+
+  it('uses a short escape timeout', () => {
+    assert.equal(KEYPRESS_OPTS.escapeCodeTimeout, 50);
   });
 });

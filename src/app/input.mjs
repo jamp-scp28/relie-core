@@ -18,6 +18,31 @@ const ANSI = {
 
 export const MAX_SUGGESTIONS = 8;
 
+/**
+ * Options for `readline.emitKeypressEvents(stream, { ...KEYPRESS_OPTS })`.
+ * Node waits 500ms by default to tell a bare Esc from the start of an escape
+ * sequence, which makes Esc feel laggy; 50ms is plenty for terminal sequences.
+ * Pass a copy: readline mutates the object it is given.
+ */
+export const KEYPRESS_OPTS = Object.freeze({ escapeCodeTimeout: 50 });
+
+/**
+ * True when a keypress is a bare Escape, however it arrived: readline's
+ * `{ name: 'escape' }` (with or without `meta`, which Node sets on a doubled
+ * `\x1b\x1b`), or the raw `\x1b` / `\x1b\x1b` string. Arrow keys and other
+ * CSI/SS3 sequences (`\x1b[A`, `\x1bOA`) are not Escape.
+ */
+export function isEscapeKey(str, key) {
+  if (key && typeof key === 'object') {
+    if (key.name === 'escape') return true;
+    const seq = typeof key.sequence === 'string' ? key.sequence : '';
+    if (seq === '\x1b' || seq === '\x1b\x1b') return true;
+    if (key.name || seq) return false;
+  }
+  if (typeof key === 'string' && (key === '\x1b' || key === '\x1b\x1b' || key === 'escape')) return true;
+  return str === '\x1b' || str === '\x1b\x1b';
+}
+
 export function emptyInput(text = '') {
   return { text, sel: 0, dismissed: -1 };
 }
@@ -96,7 +121,7 @@ export function inputKey(state, str, key = {}, sources = {}) {
   const st = state ?? emptyInput();
   const { token, items } = suggestions(st, sources);
   const popup = items.length > 0;
-  const name = key?.name;
+  const name = isEscapeKey(str, key) ? 'escape' : key?.name;
 
   if (popup) {
     if (name === 'up') {
