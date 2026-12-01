@@ -151,7 +151,7 @@ describe('board view', () => {
     });
   });
 
-  it('boardKey navigates across proposals, tasks, and parked and emits g/x/d intents per section', () => {
+  it('boardKey navigates across proposals, tasks, and parked and emits G/x/d intents per section', () => {
     const state = {
       goals: [],
       proposals: [{ id: 10 }],
@@ -160,14 +160,14 @@ describe('board view', () => {
       cursor: 0,
     };
 
-    // Proposal selected (cursor 0): g promotes to goal, x is ignored
-    assert.deepEqual(boardKey(state, 'g'), {
+    // Proposal selected (cursor 0): G promotes to goal, x is ignored
+    assert.deepEqual(boardKey(state, 'G'), {
       state,
       intent: { type: 'promote', id: 10 },
     });
     assert.deepEqual(boardKey(state, 'x'), { state, intent: null });
 
-    // Move down to Priorities/tasks (cursor 1): x completes, g/d/a/p ignored
+    // Move down to Priorities/tasks (cursor 1): x completes, G/d/a/p ignored
     const sTask = boardKey(state, 'down').state;
     assert.equal(sTask.cursor, 1);
     assert.deepEqual(boardKey(sTask, 'x'), {
@@ -175,9 +175,9 @@ describe('board view', () => {
       intent: { type: 'complete', id: 20 },
     });
     assert.deepEqual(boardKey(sTask, 'd'), { state: sTask, intent: null });
-    assert.deepEqual(boardKey(sTask, 'g'), { state: sTask, intent: null });
+    assert.deepEqual(boardKey(sTask, 'G'), { state: sTask, intent: null });
 
-    // Move down to Parked (cursor 2): d or x dismisses, a/p/g ignored
+    // Move down to Parked (cursor 2): d or x dismisses, a/p/G ignored
     const sParked = boardKey(sTask, 'j').state;
     assert.equal(sParked.cursor, 2);
     assert.deepEqual(boardKey(sParked, 'd'), {
@@ -188,10 +188,29 @@ describe('board view', () => {
       state: sParked,
       intent: { type: 'dismiss', id: 30 },
     });
-    assert.deepEqual(boardKey(sParked, 'g'), { state: sParked, intent: null });
+    assert.deepEqual(boardKey(sParked, 'G'), { state: sParked, intent: null });
 
     // Wrapping from parked (2) down goes back to proposal (0), and up from 0 goes to 2
     assert.equal(boardKey(sParked, 'down').state.cursor, 0);
     assert.equal(boardKey(state, 'up').state.cursor, 2);
+  });
+
+  it('boardKey switches focus to goals with g, navigates goals, and emits openGoal/newForGoal', () => {
+    const goals = [
+      { id: 1, title: 'Open one', status: 'open', project: 'Relie' },
+      { id: 2, title: 'Work one', status: 'working', project: 'Relie', liveSessions: 2 },
+    ];
+    let state = { goals, proposals: [{ id: 10 }], parked: [], cursor: 0, focus: 'proposals', goalCursor: 0 };
+    state = boardKey(state, 'g').state;
+    assert.equal(state.focus, 'goals');
+
+    state = boardKey(state, 'down').state;
+    assert.equal(state.goalCursor, 1);
+
+    const frame = stripAnsi(renderBoardView(state));
+    assert.match(frame, /> #2 Work one \(Relie\) 2 running/);
+
+    assert.deepEqual(boardKey(state, { name: 'return' }).intent, { type: 'openGoal', goal: goals[1] });
+    assert.deepEqual(boardKey(state, 'n').intent, { type: 'newForGoal', goal: goals[1] });
   });
 });

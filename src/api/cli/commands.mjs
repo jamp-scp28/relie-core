@@ -1,6 +1,8 @@
 import { GOAL_STATUSES, isValidStatus } from '../../domain/goals.mjs';
 import { buildBrief } from '../../app/brief.mjs';
+import { runChat } from '../../app/chat.mjs';
 import { runCockpit, snapshotCockpit } from '../../app/cockpit.mjs';
+import { createApi } from '../../infra/api.mjs';
 import { runResume } from '../../app/resume.mjs';
 import { decide, listParked, listProposals } from '../../infra/db/board.mjs';
 import {
@@ -207,6 +209,20 @@ async function handleCockpit(db, _positionals, values, _json, ctx = {}) {
   return '';
 }
 
+async function handleChat(db, positionals, _values, _json, ctx = {}) {
+  const id = positionals[1];
+  if (!id) throw new CliError('Usage: relie chat <id>');
+  if (!getSession(db, id)) throw new CliError(`Session not found: ${id}`);
+  await runChat({
+    db,
+    id,
+    api: ctx.api ?? createApi({ workspace: ctx.workspace }),
+    stdin: ctx.stdin,
+    stdout: ctx.stdout,
+  });
+  return '';
+}
+
 async function handleResume(db, positionals, _values, _json, ctx = {}) {
   const id = positionals[1];
   if (!id) throw new CliError('Usage: relie resume <id>');
@@ -227,6 +243,7 @@ const HANDLERS = {
   sessions: handleSessions,
   session: handleSession,
   cockpit: handleCockpit,
+  chat: handleChat,
   resume: handleResume,
   goal: handleGoal,
   board: handleBoard,

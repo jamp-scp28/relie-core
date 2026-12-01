@@ -95,14 +95,15 @@ describe('cockpit render', () => {
         '  Relie',
         '  > ● [RUNNING] Fix bug [claude] (running)',
         '    ○ [IDLE] Write tests [codex] (idle)',
-        'Uncategorized',
-        '  OldProj (archived)',
-        '    (no open sessions)',
         '',
         'Ready',
-        '↑/↓ move · →/v view · Enter resume · x stop · X close · g link · G goal · A approvals · c closed (off) · Tab/1-2 tabs · q quit',
+        '↑/↓ move · / filter · f all · b by-goal (off) · o/G goal · g link · x stop · X close · A approvals · n new · w window · Enter resume · c closed (off) · e 1 empty · ? help · q quit',
       ].join('\n')
     );
+
+    // `e` lists empty projects again
+    const withEmpty = stripAnsi(render({ tree, cursor: 0, showEmpty: true }));
+    assert.match(withEmpty, /Uncategorized\n {2}OldProj \(archived\)\n {4}\(no open sessions\)/);
   });
 
   it('renders board tab with active tab indicator', () => {
@@ -701,12 +702,16 @@ describe('runCockpit', () => {
     await tick();
     assert.match(stripAnsi(output), /Added note to Goal #/);
 
-    // 'n' starts a new session via prompt
+    // 'n' starts a new session via composer
     stdin.write('n');
     await tick();
     stdin.write('Run tests\r');
     await tick();
-    assert.deepEqual(apiCalls[4], { fn: 'startForGoal', id: goalId, opts: { prompt: 'Run tests' } });
+    assert.deepEqual(apiCalls[4], {
+      fn: 'startForGoal',
+      id: goalId,
+      opts: { prompt: 'Run tests', engine: 'claude', model: null },
+    });
 
     // Esc returns to Sessions, then Tab switches to Board
     stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
@@ -714,8 +719,8 @@ describe('runCockpit', () => {
     stdin.write('\t');
     await tick();
 
-    // First proposal is 'Promote me' (newest id DESC), 'g' promotes it
-    stdin.write('g');
+    // First proposal is 'Promote me' (newest id DESC), 'G' promotes it
+    stdin.write('G');
     await tick();
     assert.equal(apiCalls[5].fn, 'promoteProposal');
 

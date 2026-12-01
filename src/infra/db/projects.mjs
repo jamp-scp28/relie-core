@@ -151,3 +151,16 @@ export function tagProjectItem(db, { kind, ref, project }) {
     db.prepare('DELETE FROM project_items WHERE kind = ?1 AND ref = ?2').run(kind, ref);
   }
 }
+
+/** Sessions not filed under any project (newest first); the cockpit lists them under "General". */
+export function unfiledSessions(db, { includeClosed = false } = {}) {
+  const statusFilter = includeClosed ? '' : "status != 'closed' AND ";
+  return db
+    .prepare(
+      `SELECT ${SESSION_COLS} FROM sessions s
+       WHERE ${statusFilter}(project IS NULL OR project = '')
+       ORDER BY updated_at DESC, created_at DESC`
+    )
+    .all()
+    .map(mapSession);
+}

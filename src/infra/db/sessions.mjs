@@ -42,11 +42,11 @@ export function mapSession(row) {
 }
 
 /** Creates a new session in 'idle' status. */
-export function createSession(db, { id, title, engine, project = null, now = new Date().toISOString() }) {
+export function createSession(db, { id, title, engine, project = null, goalId = null, now = new Date().toISOString() }) {
   db.prepare(
-    `INSERT INTO sessions (id, title, engine, status, created_at, updated_at, project)
-     VALUES (?1, ?2, ?3, 'idle', ?4, ?4, ?5)`
-  ).run(id, title, engine, now, project ?? null);
+    `INSERT INTO sessions (id, title, engine, status, created_at, updated_at, project, goal_id)
+     VALUES (?1, ?2, ?3, 'idle', ?4, ?4, ?5, ?6)`
+  ).run(id, title, engine, now, project ?? null, goalId ?? null);
 }
 
 /** Returns a single session by id, or null if not found. */
@@ -63,6 +63,17 @@ export function listSessions(db, { open = true, q = '', limit = 50 } = {}) {
      WHERE status ${op} 'closed' AND title LIKE ?1
      ORDER BY created_at DESC LIMIT ?2`
   ).all(`%${q ?? ''}%`, limit);
+  return rows.map(mapSession);
+}
+
+/** Lists all sessions linked to a goal, running first then newest updated. */
+export function listGoalSessions(db, goalId, { includeClosed = true } = {}) {
+  const clause = includeClosed ? '' : "AND status != 'closed'";
+  const rows = db.prepare(
+    `SELECT ${SESSION_COLS} FROM sessions s
+     WHERE goal_id = ?1 ${clause}
+     ORDER BY (status = 'running') DESC, updated_at DESC, created_at DESC`
+  ).all(goalId);
   return rows.map(mapSession);
 }
 
