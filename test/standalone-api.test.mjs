@@ -283,4 +283,123 @@ describe('createStandaloneApi', () => {
       rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  it('approveProposal and dismissProposal take steps and dispatch on goal or session', async () => {
+    const db = createFixture();
+    const runner = makeFakeRunner();
+    const api = createStandaloneApi({ db, runner });
+
+    const goalId = addGoal(db, { project: 'Engineering', title: 'Wire batch APIs' });
+    createSessionDb(db, { id: 's-prop', title: 'Planner', engine: 'claude', project: 'Engineering', goalId });
+
+    const p1 = Number(
+      db
+        .prepare(
+          "INSERT INTO proposals (session_id, goal_id, text, created_at, kind) VALUES ('s-prop', ?, 'Add standalone tests', '2026-12-01T00:00:00Z', 'step')",
+        )
+        .run(goalId).lastInsertRowid,
+    );
+    const p2 = Number(
+      db
+        .prepare(
+          "INSERT INTO proposals (session_id, goal_id, text, created_at, kind) VALUES ('s-prop', ?, 'Dismissed step', '2026-12-01T00:01:00Z', 'step')",
+        )
+        .run(goalId).lastInsertRowid,
+    );
+    const p3 = Number(
+      db
+        .prepare(
+          "INSERT INTO proposals (session_id, goal_id, text, created_at, kind) VALUES ('s-prop', NULL, 'Standalone step without goal', '2026-12-01T00:02:00Z', 'step')",
+        )
+        .run().lastInsertRowid,
+    );
+
+    const approved = await api.approveProposal(p1, { details: 'Verify edge cases', engine: 'agy' });
+    assert.equal(approved.ok, true);
+    assert.ok(approved.id.startsWith('sess-'));
+    assert.equal(approved.project, 'Engineering');
+    const sApproved = getSession(db, approved.id);
+    assert.equal(sApproved.goalId, goalId);
+    assert.equal(sApproved.engine, 'agy');
+    assert.equal(getGoal(db, goalId).status, 'working');
+    assert.equal(runner.sent[0].id, approved.id);
+    assert.equal(runner.sent[0].prompt, 'Add standalone tests\n\nVerify edge cases');
+
+    const dismissed = await api.dismissProposal(p2);
+    assert.deepEqual(dismissed, { ok: true });
+
+    const approvedNoGoal = await api.approveProposal(p3);
+    assert.equal(approvedNoGoal.ok, true);
+    assert.equal(getSession(db, approvedNoGoal.id).goalId, null);
+    assert.equal(runner.sent[1].prompt, 'Standalone step without goal');
+
+    assert.equal(listProposals(db).length, 0);
+    await assert.rejects(() => api.dismissProposal(p2), RelieApiError);
+    await assert.rejects(() => api.approveProposal(99999), RelieApiError);
+  });
+
+  it('batch read methods query SQLite and batch mutations throw RelieApiError', async () => {
+    const db = createFixture();
+    const api = createStandaloneApi({ db, runner: makeFakeRunner() });
+
+    const g1 = addGoal(db, { project: 'Engineering', title: 'Batch goal' });
+    const b1 = Number(
+      db
+        .prepare(
+          `INSERT INTO batches (
+             goal_id, source_session_id, title, project, repo_root, base_branch,
+             integration_branch, integration_worktree, status, max_concurrency,
+             preflight_json, risk_tier, created_at, updated_at
+           ) VALUES (?, 's1', 'Wave 2', 'Engineering', 'C:/repo', 'main', 'relie/b1', 'C:/wt/b1', 'completed', 3, '{"score":2}', 'low', '2026-12-01T00:00:00Z', '2026-12-01T00:05:00Z')`,
+        )
+        .run(g1).lastInsertRowid,
+    );
+    db.prepare(
+      `INSERT INTO batch_tasks (
+         batch_id, ord, wave, title, prompt, extra_context, status,
+         worktree_path, branch_name, owned_files, expected_outcome, created_at, updated_at
+       ) VALUES (?, 0, 1, 'Task A', 'Do A', '', 'done', 'C:/wt/t1', 'relie/b1-t1', '["a.mjs"]', 'A passes', '2026-12-01T00:00:00Z', '2026-12-01T00:05:00Z')`,
+    ).run(b1);
+    db.prepare(
+      `INSERT INTO batch_reviews (
+         batch_id, round, profile, session_id, status, verdict, summary, result_json, created_at, updated_at
+       ) VALUES (?, 1, 'default', 's-rev', 'completed', 'pass', 'Looks good', '{"issues":[]}', '2026-12-01T00:06:00Z', '2026-12-01T00:07:00Z')`,
+    ).run(b1);
+
+    const batches = await api.listBatches(g1);
+    assert.equal(batches.length, 1);
+    assert.equal(batches[0].id, b1);
+    assert.equal(batches[0].tasks.length, 1);
+    assert.equal(batches[0].reviews.length, 1);
+    assert.deepEqual(await api.listBatches(99999), []);
+
+    const fetched = await api.getBatch(b1);
+    assert.equal(fetched.title, 'Wave 2');
+    assert.equal(await api.getBatch(99999), null);
+
+    const reviews = await api.listReviews(b1);
+    assert.equal(reviews.batchId, b1);
+    assert.equal(reviews.status, 'completed');
+    assert.equal(reviews.riskTier, 'low');
+    assert.deepEqual(reviews.preflight, { score: 2 });
+    assert.equal(reviews.reviews.length, 1);
+    assert.equal(reviews.reviews[0].verdict, 'pass');
+    await assert.rejects(() => api.listReviews(99999), (err) => err instanceof RelieApiError && err.status === 404);
+
+    assert.deepEqual(await api.reviewProfiles(), []);
+
+    for (const call of [
+      () => api.startBatch({ goalId: g1, tasks: [] }),
+      () => api.mergeBatch(b1),
+      () => api.cancelBatch(b1),
+      () => api.resolveBatch(b1),
+      () => api.startReview(b1),
+      () => api.fixWave(b1),
+    ]) {
+      await assert.rejects(
+        call,
+        (err) => err instanceof RelieApiError && err.message === 'Batches need the Relie desktop app running',
+      );
+    }
+  });
 });
