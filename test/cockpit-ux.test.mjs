@@ -323,6 +323,49 @@ describe('runCockpit: composer and windows', () => {
   });
 });
 
+describe('cockpit w / W never open in the cockpit window', () => {
+  const setup = (openWindow, spawn) => {
+    const db = createFixture();
+    createSession(db, { id: 's-1', title: 'Raw one', engine: 'claude', project: 'Relie', now: '2026-01-02T10:00:00Z' });
+    db.prepare("UPDATE sessions SET cli_id = 'cli-1' WHERE id = 's-1'").run();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (c) => (output += c.toString('utf8')));
+    const done = runCockpit({ tab: 'sessions', db, stdin, stdout, openWindow, spawn, refreshMs: 0 });
+    return { stdin, done, out: () => stripAnsi(output) };
+  };
+
+  it('W resumes the raw CLI in its own window, not a tab of the cockpit window', async () => {
+    const specs = [];
+    const { stdin, done, out } = setup((spec) => (specs.push(spec), { cmd: 'wt.exe', args: [] }));
+    await tick();
+    stdin.write('W');
+    await tick();
+    assert.equal(specs.length, 1);
+    assert.equal(specs[0].cmd, 'claude');
+    assert.notEqual(specs[0].tab, true, 'must not open as a tab in the cockpit window');
+    assert.deepEqual(windowCommand(specs[0], { platform: 'win32', wt: true }).args.slice(0, 2), ['-w', 'new']);
+    assert.match(out(), /in a new window/);
+    stdin.write('q');
+    await done;
+  });
+
+  it('w / W without a terminal to open does not run the CLI inside the cockpit', async () => {
+    const spawned = [];
+    const { stdin, done, out } = setup(() => null, (...a) => (spawned.push(a), null));
+    await tick();
+    stdin.write('W');
+    await tick();
+    stdin.write('w');
+    await tick();
+    assert.deepEqual(spawned, []);
+    assert.match(out(), /No terminal to open a new window/);
+    stdin.write('q');
+    await done;
+  });
+});
+
 describe('goal folding', () => {
   const s = (id, extra = {}) => ({ id, title: `T ${id}`, engine: 'agy', status: 'idle', goalId: 100, ...extra });
   const tree = [{ category: 'C', projects: [{ name: 'P', sessions: [s('n1'), s('n2'), s('old1', { status: 'running' }), s('old2'), s('old3'), s('x', { goalId: 7 })] }] }];
