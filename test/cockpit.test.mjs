@@ -93,14 +93,14 @@ describe('cockpit render', () => {
         '',
         'Engineering',
         '  Relie',
-        '  > ● Fix bug [claude] (running)',
-        '    ○ Write tests [codex] (idle)',
+        '  > ● [RUNNING] Fix bug [claude] (running)',
+        '    ○ [IDLE] Write tests [codex] (idle)',
         'Uncategorized',
         '  OldProj (archived)',
         '    (no open sessions)',
         '',
         'Ready',
-        '↑/↓ move · →/v view · Enter resume · c closed (off) · Tab/1-2 tabs · q quit',
+        '↑/↓ move · →/v view · Enter resume · x stop · X close · g link · G goal · A approvals · c closed (off) · Tab/1-2 tabs · q quit',
       ].join('\n')
     );
   });
@@ -145,7 +145,7 @@ describe('snapshot', () => {
 
     const sessionsFrame = stripAnsi(snapshot({ db, tab: 'sessions' }));
     assert.match(sessionsFrame, /\[1: Sessions\]/);
-    assert.match(sessionsFrame, /> ○ Session One \[claude\] \(idle\)/);
+    assert.match(sessionsFrame, /> ○ \[IDLE\] Session One \[claude\] \(idle\)/);
 
     const boardFrame = stripAnsi(snapshot({ db, tab: 'board' }));
     assert.match(boardFrame, /\[2: Board\]/);
@@ -191,8 +191,8 @@ describe('runCockpit', () => {
     await tick();
 
     // Initial render shows both sessions, first is s-codex (newest updatedAt), s-running has ●
-    assert.match(stripAnsi(output), /> ○ Idle Codex \[codex\] \(idle\)/);
-    assert.match(stripAnsi(output), /● Running Claude \[claude\] \(running\)/);
+    assert.match(stripAnsi(output), /> ○ \[IDLE\] Idle Codex \[codex\] \(idle\)/);
+    assert.match(stripAnsi(output), /● \[RUNNING\] Running Claude \[claude\] \(running\)/);
 
     // Pressing Enter on codex session does not spawn and shows message
     stdin.write('\r');
@@ -203,7 +203,7 @@ describe('runCockpit', () => {
     // Down arrow moves to s-running
     stdin.write('\x1b[B');
     await tick();
-    assert.match(stripAnsi(output), /> ● Running Claude \[claude\] \(running\)/);
+    assert.match(stripAnsi(output), /> ● \[RUNNING\] Running Claude \[claude\] \(running\)/);
 
     // Up arrow wraps/moves back, Down arrow returns to s-running
     stdin.write('\x1b[A');
@@ -399,7 +399,7 @@ describe('runCockpit', () => {
     const done = runCockpit({ db, stdin, stdout, refreshMs: 25 });
     const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
     await tick();
-    assert.match(stripAnsi(output), /> ○ Target Session/);
+    assert.match(stripAnsi(output), /> ○ \[IDLE\] Target Session/);
 
     // Insert a newer session that sorts above s-first
     createSession(db, {
@@ -413,8 +413,8 @@ describe('runCockpit', () => {
     output = '';
     await tick(60);
     const plain = stripAnsi(output);
-    assert.match(plain, /  ○ Newer Session/);
-    assert.match(plain, /> ○ Target Session/);
+    assert.match(plain, /  ○ \[IDLE\] Newer Session/);
+    assert.match(plain, /> ○ \[IDLE\] Target Session/);
 
     stdin.write('q');
     await done;
@@ -458,6 +458,279 @@ describe('runCockpit', () => {
     stdin.write('\t');
     await tick();
     assert.match(stripAnsi(output), /\[1: Sessions\]/);
+
+    stdin.write('q');
+    await done;
+  });
+
+  it('renders /limits header, approvals count badge, and session triage badges from approvals', () => {
+    const tree = [
+      {
+        category: 'Engineering',
+        projects: [
+          {
+            name: 'Relie',
+            archived: false,
+            sessions: [
+              { id: 's1', title: 'Tool Wait', engine: 'claude', status: 'running', goalId: 7 },
+              {
+                id: 's2',
+                title: 'Question Wait',
+                engine: 'agy',
+                status: 'idle',
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    const approvals = [
+      { id: 'apr-1', sessionId: 's1', tool: 'Bash', summary: 'Run tests' },
+      {
+        id: 'apr-2',
+        sessionId: 's2',
+        tool: 'AskUserQuestion',
+        questions: [{ question: 'Proceed?', options: [{ label: 'Yes' }] }],
+      },
+    ];
+    const limits = { claude: { remaining: 0.8 }, agy: { remaining: 0.45 } };
+
+    const plain = stripAnsi(render({ tree, cursor: 0, approvals, limits }));
+    assert.match(plain, /\[A: Approvals \(2\)\]/);
+    assert.match(plain, /limits: claude 80% · agy 45%/);
+    assert.match(plain, /> ● \[APPROVE\] Tool Wait \[claude\] \(running\) goal:#7/);
+    assert.match(plain, /  ○ \[ANSWER\] Question Wait \[agy\] \(idle\)/);
+  });
+
+  it('handles approvals overlay, session stop/close/goal-link keys, and /limits refresh', async () => {
+    const db = createFixture();
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
+    createSession(db, {
+      id: 's1',
+      title: 'Worker One',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T10:00:00Z',
+    });
+    const goalId = addGoal(db, { project: 'Relie', title: 'Wire cockpit', now: '2026-01-01T10:00:00Z' });
+
+    const apiCalls = [];
+    let pendingApprovals = [
+      { id: 'apr-1', sessionId: 's1', tool: 'Bash', summary: 'npm test', input: { command: 'npm test' } },
+    ];
+    const api = {
+      available: () => true,
+      listApprovals: async () => pendingApprovals,
+      limits: async () => ({ claude: { remaining: 0.75 }, agy: { remaining: 0.9 } }),
+      answerApproval: async (id, payload) => {
+        apiCalls.push({ fn: 'answerApproval', id, payload });
+        pendingApprovals = pendingApprovals.filter((a) => a.id !== id);
+        return { ok: true };
+      },
+      stopSession: async (id) => {
+        apiCalls.push({ fn: 'stopSession', id });
+        return { ok: true };
+      },
+      closeSession: async (id) => {
+        apiCalls.push({ fn: 'closeSession', id });
+        return { ok: true };
+      },
+      setSessionGoal: async (id, gId) => {
+        apiCalls.push({ fn: 'setSessionGoal', id, gId });
+        return { ok: true };
+      },
+    };
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (chunk) => {
+      output += chunk.toString('utf8');
+    });
+
+    const done = runCockpit({ db, api, stdin, stdout, refreshMs: 0 });
+    const tick = () => new Promise((r) => setTimeout(r, 15));
+    await tick();
+
+    // Header shows /limits and pending approvals badge + [APPROVE] triage badge
+    const initial = stripAnsi(output);
+    assert.match(initial, /limits: claude 75% · agy 90%/);
+    assert.match(initial, /\[A: Approvals \(1\)\]/);
+    assert.match(initial, /\[APPROVE\] Worker One/);
+
+    // 'A' opens approvals overlay, 'a' approves apr-1, Esc closes overlay
+    output = '';
+    stdin.write('A');
+    await tick();
+    assert.match(stripAnsi(output), /Pending Approvals \(1\)/);
+    assert.match(stripAnsi(output), /npm test/);
+
+    output = '';
+    stdin.write('a');
+    await tick();
+    assert.deepEqual(apiCalls[0], { fn: 'answerApproval', id: 'apr-1', payload: { allow: true } });
+    assert.match(stripAnsi(output), /\(no pending approvals\)/);
+
+    output = '';
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await tick();
+    assert.match(stripAnsi(output), /\[1: Sessions\]/);
+
+    // 'x' stops session, 'X' closes session
+    stdin.write('x');
+    await tick();
+    assert.deepEqual(apiCalls[1], { fn: 'stopSession', id: 's1' });
+
+    stdin.write('X');
+    await tick();
+    assert.deepEqual(apiCalls[2], { fn: 'closeSession', id: 's1' });
+
+    // 'g' prompts to link session to goal, typing goalId + Enter calls setSessionGoal
+    output = '';
+    stdin.write('g');
+    await tick();
+    assert.match(stripAnsi(output), /Link s1 to goal #/);
+    stdin.write(String(goalId));
+    stdin.write('\r');
+    await tick();
+    assert.deepEqual(apiCalls[3], { fn: 'setSessionGoal', id: 's1', gId: goalId });
+
+    stdin.write('q');
+    await done;
+  });
+
+  it('opens Goal Detail view with G and runs goal actions and Board tasks/parked/promote actions', async () => {
+    const db = createFixture();
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
+    createSession(db, {
+      id: 's1',
+      title: 'Goal Worker',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T10:00:00Z',
+    });
+    const goalId = addGoal(db, { project: 'Relie', title: 'Ship v2', now: '2026-01-01T10:00:00Z' });
+    db.prepare('UPDATE sessions SET goal_id = ? WHERE id = ?').run(goalId, 's1');
+    db.prepare(
+      "INSERT INTO proposals (session_id, goal_id, kind, text, created_at) VALUES ('s1', ?, 'gate', '[Gate] Commit changes', '2026-01-01T10:05:00Z')"
+    ).run(goalId);
+    db.prepare(
+      "INSERT INTO proposals (session_id, goal_id, kind, text, created_at) VALUES ('s1', NULL, 'next', 'Promote me', '2026-01-01T10:06:00Z')"
+    ).run();
+    db.prepare(
+      "INSERT INTO tasks (title, priority, project, goal_id, created_at) VALUES ('Finish task', 1, 'Relie', ?, '2026-01-01T10:07:00Z')"
+    ).run(goalId);
+    db.prepare(
+      "INSERT INTO parked (project, goal_id, session_id, text, created_at) VALUES ('Relie', ?, 's1', 'Parked idea', '2026-01-01T10:08:00Z')"
+    ).run(goalId);
+
+    const apiCalls = [];
+    const api = {
+      available: () => true,
+      listApprovals: async () => [],
+      limits: async () => null,
+      updateGoal: async (id, patch) => {
+        apiCalls.push({ fn: 'updateGoal', id, patch });
+        return { ok: true };
+      },
+      reopenGoal: async (id) => {
+        apiCalls.push({ fn: 'reopenGoal', id });
+        return { ok: true };
+      },
+      gateCommit: async (id) => {
+        apiCalls.push({ fn: 'gateCommit', id });
+        return { ok: true };
+      },
+      startForGoal: async (id, opts) => {
+        apiCalls.push({ fn: 'startForGoal', id, opts });
+        return { id: 's-new' };
+      },
+      promoteProposal: async (id) => {
+        apiCalls.push({ fn: 'promoteProposal', id });
+        db.prepare('DELETE FROM proposals WHERE id = ?').run(id);
+        return { ok: true };
+      },
+      dismissParked: async (id) => {
+        apiCalls.push({ fn: 'dismissParked', id });
+        db.prepare('DELETE FROM parked WHERE id = ?').run(id);
+        return { ok: true };
+      },
+    };
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (chunk) => {
+      output += chunk.toString('utf8');
+    });
+
+    const done = runCockpit({ db, api, stdin, stdout, refreshMs: 0 });
+    const tick = () => new Promise((r) => setTimeout(r, 15));
+    await tick();
+
+    // 'G' from Sessions opens Goal Detail for linked goal
+    output = '';
+    stdin.write('G');
+    await tick();
+    const goalOut = stripAnsi(output);
+    assert.match(goalOut, new RegExp(`Goal #${goalId}`));
+    assert.match(goalOut, /Ship v2/);
+    assert.match(goalOut, /Commit changes/);
+
+    // 'A' toggles autopilot, 'G' commits gate, 'c' closes goal, 'r' reopens goal
+    stdin.write('A');
+    await tick();
+    assert.deepEqual(apiCalls[0], { fn: 'updateGoal', id: goalId, patch: { autopilot: true } });
+
+    stdin.write('G');
+    await tick();
+    assert.equal(apiCalls[1].fn, 'gateCommit');
+
+    stdin.write('c');
+    await tick();
+    assert.deepEqual(apiCalls[2], { fn: 'updateGoal', id: goalId, patch: { status: 'done' } });
+
+    stdin.write('r');
+    await tick();
+    assert.deepEqual(apiCalls[3], { fn: 'reopenGoal', id: goalId });
+
+    // 'N' adds a note via prompt
+    stdin.write('N');
+    await tick();
+    stdin.write('Checked logs\r');
+    await tick();
+    assert.match(stripAnsi(output), /Added note to Goal #/);
+
+    // 'n' starts a new session via prompt
+    stdin.write('n');
+    await tick();
+    stdin.write('Run tests\r');
+    await tick();
+    assert.deepEqual(apiCalls[4], { fn: 'startForGoal', id: goalId, opts: { prompt: 'Run tests' } });
+
+    // Esc returns to Sessions, then Tab switches to Board
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await tick();
+    stdin.write('\t');
+    await tick();
+
+    // First proposal is 'Promote me' (newest id DESC), 'g' promotes it
+    stdin.write('g');
+    await tick();
+    assert.equal(apiCalls[5].fn, 'promoteProposal');
+
+    // Move down past remaining proposal to task 'Finish task' and press 'x' to complete it
+    stdin.write('\x1b[B');
+    await tick();
+    stdin.write('x');
+    await tick();
+    assert.equal(db.prepare('SELECT done_at FROM tasks').get().done_at != null, true);
+
+    // Cursor is now on the parked item; press 'd' to dismiss it
+    stdin.write('d');
+    await tick();
+    assert.equal(apiCalls[6].fn, 'dismissParked');
+    assert.equal(listParked(db).length, 0);
 
     stdin.write('q');
     await done;
