@@ -20,9 +20,9 @@ import {
   updateGoal,
 } from '../infra/db/goals.mjs';
 import { listProjects, projectTree, unfiledSessions } from '../infra/db/projects.mjs';
-import { getSession, getTurns, listGoalSessions, mapSession, SESSION_COLS } from '../infra/db/sessions.mjs';
+import { getSession, getTurns, listGoalSessions, mapSession, setStatus, SESSION_COLS } from '../infra/db/sessions.mjs';
 import { composeKey, newComposer, renderComposer } from './compose.mjs';
-import { buildSources } from './input.mjs';
+import { buildSources, isEscapeKey, KEYPRESS_OPTS } from './input.mjs';
 import { resumeCommand, runResume } from './resume.mjs';
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
 import { boardKey, renderBoardView } from './views/board.mjs';
@@ -208,9 +208,13 @@ function findApprovalForSession(approvals, sessionId) {
   return approvals.find((a) => (a?.sessionId ?? a?.session) === sessionId) ?? null;
 }
 
+function formatPrompt(prompt) {
+  return prompt.confirm ? prompt.label : `${prompt.label}: ${prompt.text ?? ''}_`;
+}
+
 function renderPromptOrStatus(prompt, statusMessage) {
   if (prompt) {
-    return `${ANSI.bold}${prompt.label}:${ANSI.reset} ${prompt.text ?? ''}_`;
+    return `${ANSI.bold}${formatPrompt(prompt)}${ANSI.reset}`;
   }
   if (statusMessage) {
     return `${ANSI.yellow}${statusMessage}${ANSI.reset}`;
@@ -240,11 +244,16 @@ export const HELP = [
   ['f', 'cycle goal filter: all -> goals -> no-goal'],
   ['b', 'group sessions by goal (◈ #id / ◇ No goal)'],
   ['o', "open the highlighted session's goal (sessions & new chat)"],
+  ['x / X', 'stop session / close session (y/N confirm)'],
   ['c / e', 'show closed sessions / empty projects'],
   ['Board', ''],
   ['g', 'switch focus between Goals and Proposals'],
   ['Enter / n', 'open selected goal / start a new session for it'],
   ['a / d / p', 'accept / decline / park selected proposal'],
+  ['Esc', 'return to Sessions'],
+  ['Goal / Transcript', ''],
+  ['X', 'close session (y/N confirm)'],
+  ['Esc', 'back to previous view'],
   ['New session', ''],
   ['/  @', 'complete skills / repos, plugins and projects'],
   ['Ctrl+E Ctrl+O Ctrl+P', 'engine · model · project'],
@@ -280,11 +289,13 @@ export function render(state = {}) {
     });
   }
   if (state?.transcript) {
-    return renderTranscript({
+    const frame = renderTranscript({
       ...state.transcript,
       height: state.height,
       width: state.width,
     });
+    const extra = renderPromptOrStatus(state?.prompt, state?.statusMessage);
+    return extra ? `${frame}\n${extra}` : frame;
   }
   if (state?.goalDetail) {
     return renderGoalView({
@@ -292,7 +303,7 @@ export function render(state = {}) {
       height: state.height,
       now: state.now ?? null,
       statusMessage: state.prompt
-        ? `${state.prompt.label}: ${state.prompt.text ?? ''}_`
+        ? formatPrompt(state.prompt)
         : (state.statusMessage ?? ''),
     });
   }
@@ -317,7 +328,7 @@ export function render(state = {}) {
     const lines = [header, '', boardFrame];
     const extra = renderPromptOrStatus(prompt, statusMessage);
     if (extra) lines.push('', extra);
-    lines.push(`${ANSI.dim}G goal · A approvals · n new session · ? help · Tab/1-2 tabs · q quit${ANSI.reset}`);
+    lines.push(`${ANSI.dim}G goal · A approvals · n new session · ? help · Tab/1-2 tabs · Esc sessions · q quit${ANSI.reset}`);
     return lines.join('\n');
   }
 
@@ -425,9 +436,16 @@ export function snapshotCockpit({ db, tab = 'sessions' } = {}) {
 }
 
 function handlePromptKey(prompt, str, key) {
+  if (prompt?.confirm) {
+    const ch = typeof str === 'string' && str.length > 0 ? str : (typeof key?.sequence === 'string' ? key.sequence : '');
+    if (ch === 'y' || ch === 'Y') {
+      return { action: 'submit', text: 'y' };
+    }
+    return { action: 'cancel' };
+  }
   const name = String(key?.name ?? '').toLowerCase();
   const seq = typeof key?.sequence === 'string' ? key.sequence : '';
-  if (name === 'escape' || seq === '\x1b') {
+  if (isEscapeKey(str, key)) {
     return { action: 'cancel' };
   }
   if (name === 'return' || name === 'enter' || seq === '\r' || seq === '\n') {
@@ -570,10 +588,10 @@ export async function runCockpit({
       frame = render({ composer, sources, statusMessage, ...size });
     } else if (showApprovals) {
       frame = render({ approvalsOverlay: approvalsState, statusMessage });
+    } else if (transcript) {
+      frame = render({ transcript, statusMessage, prompt, ...size });
     } else if (goalDetail) {
       frame = render({ goalDetail, statusMessage, prompt, now: Date.now(), ...size });
-    } else if (transcript) {
-      frame = render({ transcript, ...size });
     } else if (tab === 'board') {
       frame = render({
         tab: 'board',
@@ -600,6 +618,27 @@ export async function runCockpit({
     stdout.write(`${ANSI.clearScreen}${frame}\n`);
   };
 
+  let activeKeypress = null;
+
+  const confirmCloseSession = (session) => {
+    if (!session) return;
+    const label = session.shortTitle || session.title || session.id;
+    prompt = {
+      confirm: true,
+      label: `Close session ${session.id} (${label})? [y/N]`,
+      text: '',
+      onSubmit: async () => {
+        if (apiReady()) {
+          await api.closeSession(session.id);
+        } else {
+          setStatus(db, session.id, 'closed');
+        }
+        statusMessage = `Closed ${session.id}`;
+      },
+    };
+    draw();
+  };
+
   const resumeSession = async (selected) => {
     if (!resumeCommand(selected, { workspace })) {
       statusMessage = `Cannot resume ${selected.id}: requires claude/agy session with cliId`;
@@ -608,7 +647,11 @@ export async function runCockpit({
     }
 
     busy = true;
+    if (activeKeypress) stdin.off('keypress', activeKeypress);
     setRaw(stdin, false);
+    if (typeof stdin.pause === 'function') {
+      stdin.pause();
+    }
     try {
       await runResume(selected, {
         ...(spawn ? { spawn } : {}),
@@ -621,6 +664,10 @@ export async function runCockpit({
       refreshDb();
       await refreshRemote();
       setRaw(stdin, true);
+      if (typeof stdin.resume === 'function') {
+        stdin.resume();
+      }
+      if (activeKeypress) stdin.on('keypress', activeKeypress);
       busy = false;
       draw();
     }
@@ -738,7 +785,7 @@ export async function runCockpit({
   };
 
   await refreshRemote();
-  readline.emitKeypressEvents(stdin);
+  readline.emitKeypressEvents(stdin, { ...KEYPRESS_OPTS });
   setRaw(stdin, true);
   if (typeof stdin.resume === 'function') {
     stdin.resume();
@@ -760,7 +807,8 @@ export async function runCockpit({
 
     const cleanup = () => {
       if (timer) clearInterval(timer);
-      stdin.off('keypress', onKeypress);
+      if (activeKeypress) stdin.off('keypress', activeKeypress);
+      activeKeypress = null;
       setRaw(stdin, false);
       if (stdin === process.stdin && typeof stdin.pause === 'function') {
         stdin.pause();
@@ -801,7 +849,7 @@ export async function runCockpit({
       }
 
       if (filterTyping) {
-        if (key.name === 'escape') {
+        if (isEscapeKey(str, key)) {
           view.filter = '';
           filterTyping = false;
         } else if (key.name === 'return' || key.name === 'enter') {
@@ -861,10 +909,12 @@ export async function runCockpit({
         return;
       }
 
-      const keyInput = key && (key.name || key.sequence) ? key : str;
+      const keyInput = isEscapeKey(str, key)
+        ? { ...key, name: 'escape', sequence: '\x1b' }
+        : (key && (key.name || key.sequence) ? key : str);
 
       if (showApprovals) {
-        if (!approvalsState.replyMode && (key.name === 'escape' || str === '\x1b' || str === 'q' || key.name === 'q')) {
+        if (!approvalsState.replyMode && (isEscapeKey(str, key) || str === 'q' || key.name === 'q')) {
           showApprovals = false;
           statusMessage = '';
           draw();
@@ -905,6 +955,10 @@ export async function runCockpit({
       }
 
       if (transcript) {
+        if (str === 'X') {
+          confirmCloseSession(transcript.session);
+          return;
+        }
         if (str === 'w') {
           openWindowFor(transcript.session);
           return;
@@ -960,6 +1014,10 @@ export async function runCockpit({
         }
         if (intent.type === 'newSession') {
           openComposer({ goal: goalDetail.goal });
+          return;
+        }
+        if (intent.type === 'closeSession') {
+          confirmCloseSession(intent.session);
           return;
         }
         if (intent.type === 'setStatus') {
@@ -1093,6 +1151,13 @@ export async function runCockpit({
       }
 
       if (tab === 'board') {
+        if (isEscapeKey(str, key)) {
+          tab = 'sessions';
+          statusMessage = '';
+          refreshDb();
+          draw();
+          return;
+        }
         const { state: nextBoard, intent } = boardKey(boardState, keyInput);
         if (intent?.type === 'openGoal') {
           openGoalDetail(intent.goal);
@@ -1222,7 +1287,7 @@ export async function runCockpit({
         return;
       }
 
-      if (key.name === 'escape') {
+      if (isEscapeKey(str, key)) {
         if (view.filter) {
           view.filter = '';
           reread();
@@ -1366,23 +1431,7 @@ export async function runCockpit({
       }
 
       if (str === 'X') {
-        if (!apiReady()) {
-          statusMessage = 'Relie server is not running (no API connection)';
-          draw();
-          return;
-        }
-        busy = true;
-        try {
-          await api.closeSession(selected.id);
-          statusMessage = `Closed ${selected.id}`;
-          refreshDb();
-          await refreshRemote();
-        } catch (err) {
-          statusMessage = `Close failed: ${err?.message ?? err}`;
-        } finally {
-          busy = false;
-          draw();
-        }
+        confirmCloseSession(selected);
         return;
       }
 
@@ -1435,6 +1484,7 @@ export async function runCockpit({
       }
     };
 
+    activeKeypress = onKeypress;
     stdin.on('keypress', onKeypress);
   });
 }

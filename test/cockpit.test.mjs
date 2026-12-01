@@ -577,12 +577,26 @@ describe('runCockpit', () => {
     await tick();
     assert.match(stripAnsi(output), /\[1: Sessions\]/);
 
-    // 'x' stops session, 'X' closes session
+    // 'x' stops session, 'X' prompts y/N before closing session
     stdin.write('x');
     await tick();
     assert.deepEqual(apiCalls[1], { fn: 'stopSession', id: 's1' });
 
+    output = '';
     stdin.write('X');
+    await tick();
+    assert.match(stripAnsi(output), /Close session s1.*\? \[y\/N\]/);
+    assert.equal(apiCalls.length, 2);
+
+    // 'n' cancels close
+    stdin.write('n');
+    await tick();
+    assert.equal(apiCalls.length, 2);
+
+    // 'X' then 'y' confirms close
+    stdin.write('X');
+    await tick();
+    stdin.write('y');
     await tick();
     assert.deepEqual(apiCalls[2], { fn: 'closeSession', id: 's1' });
 
@@ -736,6 +750,135 @@ describe('runCockpit', () => {
     await tick();
     assert.equal(apiCalls[6].fn, 'dismissParked');
     assert.equal(listParked(db).length, 0);
+
+    stdin.write('q');
+    await done;
+  });
+
+  it('renders transcript from Goal Detail, closes session with y/N offline across views, returns from Board on Esc, and pauses stdin during runResume', async () => {
+    const db = createFixture();
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
+    createSession(db, {
+      id: 's1',
+      title: 'Goal Transcript',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T10:00:00Z',
+    });
+    setCliId(db, 's1', 'cli-s1');
+    addTurn(db, { session: 's1', role: 'user', text: 'Inspect bug', now: '2026-01-01T10:01:00Z' });
+    const goalId = addGoal(db, { project: 'Relie', title: 'Fix cockpit', now: '2026-01-01T10:00:00Z' });
+    db.prepare('UPDATE sessions SET goal_id = ? WHERE id = ?').run(goalId, 's1');
+
+    createSession(db, {
+      id: 's2',
+      title: 'Goal Second',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T10:02:00Z',
+    });
+    db.prepare('UPDATE sessions SET goal_id = ? WHERE id = ?').run(goalId, 's2');
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (chunk) => {
+      output += chunk.toString('utf8');
+    });
+
+    let resumeListenerCount = null;
+    let resumeStdinPaused = null;
+    let releaseSpawn;
+    const spawn = () => {
+      resumeListenerCount = stdin.listenerCount('keypress');
+      resumeStdinPaused = stdin.isPaused();
+      return {
+        on(event, fn) {
+          if (event === 'close') {
+            releaseSpawn = () => fn(0);
+          }
+        },
+      };
+    };
+
+    const done = runCockpit({ db, stdin, stdout, spawn, refreshMs: 0 });
+    const tick = () => new Promise((r) => setTimeout(r, 15));
+    await tick();
+
+    // '?' renders HELP including close-session y/N and Esc docs
+    output = '';
+    stdin.write('?');
+    await tick();
+    const helpOut = stripAnsi(output);
+    assert.match(helpOut, /y\/N confirm/);
+    assert.match(helpOut, /return to Sessions/);
+    stdin.write(' ');
+    await tick();
+
+    // Tab to Board, then Esc (including meta escape) returns to Sessions
+    stdin.write('\t');
+    await tick();
+    assert.match(stripAnsi(output), /\[2: Board\]/);
+    output = '';
+    stdin.emit('keypress', '\x1b\x1b', { name: 'escape', meta: true, sequence: '\x1b\x1b' });
+    await tick();
+    assert.match(stripAnsi(output), /\[1: Sessions\]/);
+
+    // Open Goal Detail with G, then open Transcript with v -> transcript renders over goalDetail
+    stdin.write('G');
+    await tick();
+    assert.match(stripAnsi(output), new RegExp(`Goal #${goalId}`));
+
+    output = '';
+    stdin.write('v');
+    await tick();
+    const trOut = stripAnsi(output);
+    assert.match(trOut, /Goal Second \[claude\] \(idle\)|Goal Transcript \[claude\] \(idle\)/);
+    assert.match(trOut, /↑\/↓ PgUp\/PgDn scroll · Esc back/);
+
+    // 'X' then 'y' in Transcript closes the session via offline setStatus fallback
+    output = '';
+    stdin.write('X');
+    await tick();
+    assert.match(stripAnsi(output), /Close session s2.*\? \[y\/N\]/);
+    stdin.write('y');
+    await tick();
+    assert.equal(db.prepare('SELECT status FROM sessions WHERE id = ?').get('s2').status, 'closed');
+    assert.match(stripAnsi(output), /Closed s2/);
+
+    // Esc returns from Transcript to Goal Detail
+    output = '';
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await tick();
+    assert.match(stripAnsi(output), new RegExp(`Goal #${goalId}`));
+
+    // Move to s1 in Goal Detail, 'X' + 'n' cancels, 'X' + 'y' closes s1 offline
+    stdin.write('\x1b[B');
+    await tick();
+    stdin.write('X');
+    await tick();
+    stdin.write('n');
+    await tick();
+    assert.equal(db.prepare('SELECT status FROM sessions WHERE id = ?').get('s1').status, 'idle');
+    stdin.write('X');
+    await tick();
+    stdin.write('y');
+    await tick();
+    assert.equal(db.prepare('SELECT status FROM sessions WHERE id = ?').get('s1').status, 'closed');
+
+    // Esc back to Sessions, toggle closed on, Enter resumes s1 -> stdin paused & keypress detached during runResume
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await tick();
+    stdin.write('c');
+    await tick();
+    stdin.write('\r');
+    await tick();
+    assert.equal(resumeListenerCount, 0);
+    assert.equal(resumeStdinPaused, true);
+    releaseSpawn();
+    await tick();
+    assert.equal(stdin.listenerCount('keypress') > 0, true);
+    assert.equal(stdin.isPaused(), false);
 
     stdin.write('q');
     await done;
