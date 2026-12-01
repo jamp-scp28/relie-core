@@ -18,6 +18,8 @@ import {
   getGoal,
   goalEvents,
   lessons,
+  listGoalClaims,
+  listGoalGates,
   listGoals,
   reopenGoal,
   setGoalStatus,
@@ -225,5 +227,72 @@ describe('infra/db/goals', () => {
 
     assert.deepEqual(lessons(db, 'engineering', 10), ['lesson: second', 'lesson: first']);
     assert.deepEqual(lessons(db, 'engineering', 1), ['lesson: second']);
+  });
+
+  it('listGoalClaims returns active claims for non-closed sessions under a goal', () => {
+    const db = createFixture();
+    const g1 = addGoal(db, { project: 'relie', title: 'G1', now: '2026-12-01T10:00:00Z' });
+    const g2 = addGoal(db, { project: 'relie', title: 'G2', now: '2026-12-01T10:00:00Z' });
+
+    db.prepare(
+      `INSERT INTO sessions (id, title, engine, status, created_at, updated_at, goal_id)
+       VALUES ('s-open', 'Open', 'claude', 'running', '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z', ?),
+              ('s-closed', 'Closed', 'claude', 'closed', '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z', ?),
+              ('s-other', 'Other', 'claude', 'running', '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z', ?)`,
+    ).run(g1, g1, g2);
+
+    db.prepare(
+      `INSERT INTO claims (session_id, repo, path, at)
+       VALUES ('s-open', 'relie-core', 'src/a.mjs', '2026-12-01T10:01:00Z'),
+              ('s-open', 'relie-core', 'src/b.mjs', '2026-12-01T10:02:00Z'),
+              ('s-closed', 'relie-core', 'src/c.mjs', '2026-12-01T10:03:00Z'),
+              ('s-other', 'relie-core', 'src/d.mjs', '2026-12-01T10:04:00Z')`,
+    ).run();
+
+    assert.deepEqual(listGoalClaims(db, g1), [
+      { session: 's-open', repo: 'relie-core', path: 'src/b.mjs', at: '2026-12-01T10:02:00Z' },
+      { session: 's-open', repo: 'relie-core', path: 'src/a.mjs', at: '2026-12-01T10:01:00Z' },
+    ]);
+    assert.deepEqual(listGoalClaims(db, g2), [
+      { session: 's-other', repo: 'relie-core', path: 'src/d.mjs', at: '2026-12-01T10:04:00Z' },
+    ]);
+    assert.deepEqual(listGoalClaims(db, 9999), []);
+  });
+
+  it('listGoalGates returns gate proposals for a goal in creation order', () => {
+    const db = createFixture();
+    const g1 = addGoal(db, { project: 'relie', title: 'G1', now: '2026-12-01T10:00:00Z' });
+    const g2 = addGoal(db, { project: 'relie', title: 'G2', now: '2026-12-01T10:00:00Z' });
+
+    const p1 = Number(
+      db
+        .prepare(
+          `INSERT INTO proposals (session_id, text, created_at, goal_id, kind)
+           VALUES ('s1', '[Gate] Commit changes', '2026-12-01T10:01:00Z', ?, 'gate')`,
+        )
+        .run(g1).lastInsertRowid,
+    );
+    db.prepare(
+      `INSERT INTO proposals (session_id, text, created_at, goal_id, kind)
+       VALUES ('s1', 'Regular step', '2026-12-01T10:02:00Z', ?, 'step')`,
+    ).run(g1);
+    const p2 = Number(
+      db
+        .prepare(
+          `INSERT INTO proposals (session_id, text, created_at, goal_id, kind)
+           VALUES ('s2', '[Gate] Push branch', '2026-12-01T10:03:00Z', ?, 'gate')`,
+        )
+        .run(g1).lastInsertRowid,
+    );
+    db.prepare(
+      `INSERT INTO proposals (session_id, text, created_at, goal_id, kind)
+       VALUES ('s3', '[Gate] Other goal gate', '2026-12-01T10:04:00Z', ?, 'gate')`,
+    ).run(g2);
+
+    assert.deepEqual(listGoalGates(db, g1), [
+      { id: p1, session: 's1', text: '[Gate] Commit changes', createdAt: '2026-12-01T10:01:00Z' },
+      { id: p2, session: 's2', text: '[Gate] Push branch', createdAt: '2026-12-01T10:03:00Z' },
+    ]);
+    assert.deepEqual(listGoalGates(db, 9999), []);
   });
 });

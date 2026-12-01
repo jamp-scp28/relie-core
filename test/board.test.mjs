@@ -12,6 +12,8 @@ import {
   listParked,
   takeParked,
   decide,
+  listTasks,
+  completeTask,
 } from '../src/infra/db/board.mjs';
 
 function seedSession(db, { id, title = 'Session', engine = 'claude', status = 'idle', project = 'Relie', depth = 0, now = '2026-12-01T10:00:00Z' }) {
@@ -170,5 +172,75 @@ describe('board', () => {
 
     assert.equal(decide(db, 99999, 'accept'), null);
     assert.throws(() => decide(db, 99999, 'invalid'), /Unknown decision/);
+  });
+
+  it('listTasks returns open unarchived tasks due-first and completeTask marks done', () => {
+    const db = createFixture();
+    const g1 = seedGoal(db, { title: 'Goal 1' });
+
+    const tNoDueLow = Number(
+      db
+        .prepare(
+          "INSERT INTO tasks (title, priority, project, created_at) VALUES ('Low no due', 1, 'Relie', '2026-12-01T10:00:00Z')",
+        )
+        .run().lastInsertRowid,
+    );
+    const tNoDueHigh = Number(
+      db
+        .prepare(
+          "INSERT INTO tasks (title, priority, session_id, goal_id, created_at) VALUES ('High no due', 3, 's1', ?, '2026-12-01T10:00:00Z')",
+        )
+        .run(g1).lastInsertRowid,
+    );
+    const tDueLater = Number(
+      db
+        .prepare(
+          "INSERT INTO tasks (title, due, due_time, priority, created_at) VALUES ('Due later', '2026-12-05', '09:00', 2, '2026-12-01T10:00:00Z')",
+        )
+        .run().lastInsertRowid,
+    );
+    const tDueSoon = Number(
+      db
+        .prepare(
+          "INSERT INTO tasks (title, due, priority, created_at) VALUES ('Due soon', '2026-12-02', 2, '2026-12-01T10:00:00Z')",
+        )
+        .run().lastInsertRowid,
+    );
+    db.prepare(
+      "INSERT INTO tasks (title, done_at, created_at) VALUES ('Already done', '2026-12-01T09:00:00Z', '2026-12-01T08:00:00Z')",
+    ).run();
+    db.prepare(
+      "INSERT INTO tasks (title, archived, created_at) VALUES ('Archived task', 1, '2026-12-01T08:00:00Z')",
+    ).run();
+
+    const tasks = listTasks(db);
+    assert.deepEqual(
+      tasks.map((t) => t.id),
+      [tDueSoon, tDueLater, tNoDueHigh, tNoDueLow],
+    );
+    assert.deepEqual(tasks[1], {
+      id: tDueLater,
+      title: 'Due later',
+      due: '2026-12-05',
+      dueTime: '09:00',
+      priority: 2,
+      session: null,
+      project: null,
+      goal: null,
+      createdAt: '2026-12-01T10:00:00Z',
+    });
+    assert.equal(tasks[2].session, 's1');
+    assert.equal(tasks[2].goal, g1);
+
+    assert.equal(completeTask(db, tDueSoon, '2026-12-01T12:00:00Z'), true);
+    assert.equal(completeTask(db, tDueSoon, '2026-12-01T13:00:00Z'), false);
+    assert.equal(completeTask(db, 99999), false);
+
+    const row = db.prepare('SELECT done_at FROM tasks WHERE id = ?').get(tDueSoon);
+    assert.equal(row.done_at, '2026-12-01T12:00:00Z');
+    assert.deepEqual(
+      listTasks(db).map((t) => t.id),
+      [tDueLater, tNoDueHigh, tNoDueLow],
+    );
   });
 });
