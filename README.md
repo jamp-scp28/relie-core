@@ -8,3 +8,47 @@ Relie's brain as a dependency-free Node CLI (`node:sqlite`, Node >= 22.5). It sh
 - Tests: `node --test` (each test builds an in-memory DB from `test/fixtures/schema.mjs`).
 
 Spec: `relie-workspace/library/Relie/research/2026-12-01-relie-lite-and-cli-spec.md`.
+
+## Cockpit
+
+Run the interactive terminal cockpit or print a single frame:
+
+```sh
+relie cockpit
+relie cockpit --snapshot [--tab sessions|board]
+```
+
+### Keys
+
+- `↑` / `↓` (or `j` / `k` on the Board tab): move selection cursor
+- `Tab`: switch between `sessions` and `board` tabs
+- `Enter` (Sessions tab): resume the selected session in this terminal
+- `a` / `d` / `p` (Board tab): accept, decline, or park the selected proposal
+- `q` / `Ctrl+C`: quit
+
+### Resume behaviour
+
+Pressing `Enter` on a session in the cockpit (or running `relie resume <id>`) spawns the underlying CLI directly in the current terminal (`stdio: 'inherit'`, `shell: false`, `cwd` set to the workspace):
+
+- `claude` sessions with a `cli_id` run `claude --resume <cliId>` with `--add-dir <dir>` for each directory in `dirs`.
+- `agy` sessions with a `cli_id` run `agy --conversation <cliId>`.
+- Sessions without a `cli_id` or using other engines cannot be resumed and show a status message instead.
+
+When the resumed CLI exits, the cockpit reloads state from `relie.db` and returns control to the TUI.
+
+### Setup (`npm link` or PowerShell profile function)
+
+Link the `relie` binary globally from the `relie-core` directory:
+
+```sh
+npm link
+```
+
+Or add a function to your PowerShell `$PROFILE` without a global link:
+
+```powershell
+function relie { node --no-warnings "C:\path\to\relie-core\bin\relie.mjs" @args }
+```
+
+Set `RELIE_WORKSPACE` (or pass `--workspace <path>` / `--db <path>`) so `relie` can locate `relie.db`.
+

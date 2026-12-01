@@ -7,7 +7,7 @@ import { createSession, addTurn, setCliId, setStatus } from '../src/infra/db/ses
 import { addGoal } from '../src/infra/db/goals.mjs';
 import { listParked, listProposals } from '../src/infra/db/board.mjs';
 import { resumeCommand, runResume } from '../src/app/resume.mjs';
-import { render, runCockpit, snapshot } from '../src/app/cockpit.mjs';
+import { render, runCockpit, snapshot, snapshotCockpit } from '../src/app/cockpit.mjs';
 
 function stripAnsi(str) {
   return str.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
@@ -415,6 +415,49 @@ describe('runCockpit', () => {
     const plain = stripAnsi(output);
     assert.match(plain, /  ○ Newer Session/);
     assert.match(plain, /> ○ Target Session/);
+
+    stdin.write('q');
+    await done;
+  });
+
+  it('supports snapshotCockpit and runCockpit snapshot mode with initial tab', async () => {
+    const db = createFixture();
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
+    createSession(db, {
+      id: 's1',
+      title: 'Session One',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T10:00:00Z',
+    });
+
+    const snapSessions = stripAnsi(snapshotCockpit({ db, tab: 'sessions' }));
+    assert.match(snapSessions, /Relie Cockpit/);
+    assert.match(snapSessions, /Session One/);
+
+    const snapBoard = stripAnsi(snapshotCockpit({ db, tab: 'board' }));
+    assert.match(snapBoard, /Relie Board/);
+    assert.match(snapBoard, /Goals/);
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (chunk) => {
+      output += chunk.toString('utf8');
+    });
+
+    await runCockpit({ db, stdin, stdout, snapshot: true, tab: 'board', refreshMs: 0 });
+    assert.match(stripAnsi(output), /Relie Board/);
+
+    output = '';
+    const done = runCockpit({ db, stdin, stdout, tab: 'board', refreshMs: 0 });
+    const tick = () => new Promise((r) => setTimeout(r, 15));
+    await tick();
+    assert.match(stripAnsi(output), /Relie Board/);
+
+    stdin.write('\t');
+    await tick();
+    assert.match(stripAnsi(output), /\[1: Sessions\]/);
 
     stdin.write('q');
     await done;

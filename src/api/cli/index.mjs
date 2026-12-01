@@ -36,7 +36,7 @@ export async function runCli(
         env,
         cwd,
       });
-      const readonly = isReadOnlyCommand(parsed.positionals);
+      const readonly = isReadOnlyCommand(parsed.positionals, parsed.values);
       openedDb = openDb(path, { readonly });
       db = openedDb;
       workspace = dirname(path);

@@ -1,8 +1,8 @@
 import readline from 'node:readline';
+import { decide, listParked, listProposals } from '../infra/db/board.mjs';
+import { listGoals } from '../infra/db/goals.mjs';
 import { projectTree } from '../infra/db/projects.mjs';
 import { getSession, getTurns } from '../infra/db/sessions.mjs';
-import { listGoals } from '../infra/db/goals.mjs';
-import { decide, listParked, listProposals } from '../infra/db/board.mjs';
 import { resumeCommand, runResume } from './resume.mjs';
 import { boardKey, renderBoardView } from './views/board.mjs';
 import { renderTranscript, transcriptKey } from './views/transcript.mjs';
@@ -180,7 +180,15 @@ function setRaw(stdin, enabled) {
 }
 
 /**
- * Runs the interactive cockpit loop using readline keypresses and ANSI rendering.
+ * Renders a single non-interactive cockpit frame for the given tab (`sessions` or `board`).
+ */
+export function snapshotCockpit({ db, tab = 'sessions' } = {}) {
+  return snapshot({ db, tab });
+}
+
+/**
+ * Runs the interactive cockpit loop using readline keypresses and ANSI rendering,
+ * or prints a single frame when `snapshot` is true.
  */
 export async function runCockpit({
   db,
@@ -189,8 +197,16 @@ export async function runCockpit({
   stdout = process.stdout,
   spawn,
   refreshMs = 2000,
+  snapshot: isSnapshot = false,
+  tab: initialTab = 'sessions',
 } = {}) {
-  let tab = 'sessions';
+  let tab = initialTab === 'board' ? 'board' : 'sessions';
+
+  if (isSnapshot) {
+    stdout.write(`${snapshot({ db, tab })}\n`);
+    return;
+  }
+
   let showClosed = false;
   let sessionsState = readSessionsState(db, showClosed);
   let boardState = readBoardState(db);
@@ -378,7 +394,10 @@ export async function runCockpit({
         busy = true;
         setRaw(stdin, false);
         try {
-          await runResume(selected, { workspace, ...(spawn ? { spawn } : {}) });
+          await runResume(selected, {
+            ...(spawn ? { spawn } : {}),
+            ...(workspace ? { workspace } : {}),
+          });
           statusMessage = '';
         } catch (err) {
           statusMessage = `Resume failed: ${err?.message ?? err}`;

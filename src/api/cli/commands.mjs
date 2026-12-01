@@ -1,6 +1,6 @@
 import { GOAL_STATUSES, isValidStatus } from '../../domain/goals.mjs';
 import { buildBrief } from '../../app/brief.mjs';
-import { runCockpit } from '../../app/cockpit.mjs';
+import { runCockpit, snapshotCockpit } from '../../app/cockpit.mjs';
 import { runResume } from '../../app/resume.mjs';
 import { decide, listParked, listProposals } from '../../infra/db/board.mjs';
 import {
@@ -32,9 +32,10 @@ function parsePositiveInt(raw, label) {
 }
 
 /** Returns whether a parsed command only reads from the database. */
-export function isReadOnlyCommand(positionals) {
+export function isReadOnlyCommand(positionals, values = {}) {
   const [cmd, sub] = positionals;
-  if (cmd === 'cockpit' || cmd === 'decide') return false;
+  if (cmd === 'cockpit') return Boolean(values?.snapshot);
+  if (cmd === 'decide') return false;
   if (cmd === 'goal' && (sub === 'add' || sub === 'status' || sub === 'note')) {
     return false;
   }
@@ -187,13 +188,21 @@ function handleBrief(db, _positionals, values, json) {
   return text ? `${text}\n` : '';
 }
 
-async function handleCockpit(db, _positionals, _values, _json, ctx = {}) {
+async function handleCockpit(db, _positionals, values, _json, ctx = {}) {
+  const tab = values.tab ?? 'sessions';
+  if (tab !== 'sessions' && tab !== 'board') {
+    throw new CliError(`Invalid tab "${tab}". Expected sessions or board.`);
+  }
+  if (values.snapshot) {
+    return `${snapshotCockpit({ db, tab })}\n`;
+  }
   await runCockpit({
     db,
     workspace: ctx.workspace,
     stdin: ctx.stdin,
     stdout: ctx.stdout,
     spawn: ctx.spawn,
+    tab,
   });
   return '';
 }
