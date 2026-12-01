@@ -2,3 +2,10 @@ node_modules/
 *.db
 *.db-wal
 *.db-shm
+.env
+.env.*
+secrets/
+.relie-core/
+*.log
+.DS_Store
+Thumbs.db

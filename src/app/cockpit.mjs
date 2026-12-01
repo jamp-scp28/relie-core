@@ -254,7 +254,7 @@ export const HELP = [
   ['Enter on ⋯', "show a goal's older chats"],
   ['→ / v', 'read the transcript (expands a collapsed project)'],
   ['w', 'open the chat in its own window (send messages there)'],
-  ['W', 'resume the CLI session in a new terminal tab'],
+  ['W', 'resume the raw CLI session in its own window'],
   ['Enter', 'open the wrapper chat here (Enter chat)'],
   ['R', 'resume the raw CLI session here (R raw CLI)'],
   ['/', 'filter (words match title, project, #goal, engine, status)'],
@@ -972,7 +972,8 @@ export async function runCockpit({
           return draw();
         }
         opened = (openWindow ?? openInNewWindow)(
-          { title: session.shortTitle || session.title || session.id, ...spec, tab: true },
+          // Always its own window: a tab in the cockpit's window (`wt -w 0`) dies with it when that window is closed.
+          { title: session.shortTitle || session.title || session.id, ...spec },
           spawn ? { spawn } : {},
         );
       } else if (openWindow) {
@@ -981,11 +982,12 @@ export async function runCockpit({
         opened = openChatWindow(session, { workspace, ...(spawn ? { spawn } : {}) });
       }
       if (opened === null) {
-        await resumeSession(session);
-        return;
+        // Never take over the cockpit's terminal silently: R / Enter do that on purpose.
+        statusMessage = `No terminal to open a new window (install Windows Terminal). Press ${resume ? 'R' : 'Enter'} to open it here instead`;
+        return draw();
       }
       markSeen(session);
-      statusMessage = `Opened ${session.shortTitle || session.title || session.id} in a new ${resume ? 'tab' : 'window'}`;
+      statusMessage = `Opened ${session.shortTitle || session.title || session.id} in a new window`;
     } catch (err) {
       statusMessage = `Could not open a window: ${err?.message ?? err}`;
     }
