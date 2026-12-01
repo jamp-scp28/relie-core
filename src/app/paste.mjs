@@ -71,7 +71,7 @@ export function isPasteShortcut(str, key = {}) {
   const name = key?.name;
   if (key?.ctrl && name === 'v') return true;
   if (key?.meta && name === 'v') return true;
-  if (str === '\x16') return true;
+  if (str === '\x16' || str === '\x1bv' || str === '\x1bV') return true;
   return false;
 }
 
@@ -118,6 +118,9 @@ export function createPasteCollector() {
 
 function unquotePath(raw) {
   let s = String(raw ?? '').trim();
+  if (s.startsWith('& ')) {
+    s = s.slice(2).trim();
+  }
   if (
     (s.startsWith('"') && s.endsWith('"') && s.length >= 2) ||
     (s.startsWith("'") && s.endsWith("'") && s.length >= 2)
@@ -335,6 +338,7 @@ export async function handleClipboardPaste({
   now = Date.now,
   fsDeps = {},
 } = {}) {
+  let serverStatus = null;
   if (api?.available?.() && typeof api.attachFromClipboard === 'function') {
     try {
       const res = await api.attachFromClipboard();
@@ -351,6 +355,7 @@ export async function handleClipboardPaste({
       if (err?.status && ![204, 400, 404, 501].includes(err.status)) {
         throw err;
       }
+      serverStatus = err?.status ?? null;
     }
   }
 
@@ -370,12 +375,20 @@ export async function handleClipboardPaste({
     return handlePastedText({ text: clip.text, currentText, api, workspace, now, fsDeps });
   }
 
+  let status = 'Clipboard has no image or text';
+  if (platform === 'win32') {
+    if (serverStatus === 404) {
+      status = 'Clipboard image capture requires updating/restarting the Relie app (or drag/paste an image file path)';
+    } else if (serverStatus === 501) {
+      status = 'Clipboard image capture requires the Relie desktop app (or drag/paste an image file path)';
+    } else {
+      status = 'No clipboard image available (drag or paste an image file path)';
+    }
+  }
+
   return {
     kind: 'none',
     nextText: currentText,
-    status:
-      platform === 'win32'
-        ? 'No clipboard image available (drag or paste an image file path)'
-        : 'Clipboard has no image or text',
+    status,
   };
 }

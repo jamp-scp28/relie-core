@@ -211,9 +211,32 @@ describe('handlePastedText & handleClipboardPaste', () => {
       });
       assert.equal(res2.kind, 'image');
       assert.equal(res2.nextText, '[image: downloads/attachments/pasted-777.png] ');
+
+      const res404 = await handleClipboardPaste({
+        currentText: '',
+        platform: 'win32',
+        api: {
+          available: () => true,
+          attachFromClipboard: async () => {
+            throw new RelieApiError('not found', 404);
+          },
+        },
+        readClipboard: async () => null,
+      });
+      assert.equal(res404.kind, 'none');
+      assert.match(res404.status, /updating\/restarting the Relie app/i);
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
+  });
+
+  it('extractLocalImagePath handles PowerShell-style & quoted paths', () => {
+    const fakeFs = {
+      existsSync: (p) => p === 'C:\\shot 1.png',
+      statSync: () => ({ isFile: () => true }),
+    };
+    const hit = extractLocalImagePath("& 'C:\\shot 1.png'", fakeFs);
+    assert.deepEqual(hit, { filePath: 'C:\\shot 1.png', ext: 'png' });
   });
 });
 
