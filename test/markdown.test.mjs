@@ -1,0 +1,172 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  renderMarkdown, renderInline, wrapAnsi, visibleLength, stripAnsi,
+} from '../src/app/markdown.mjs';
+
+const plain = (md, width = 40) => renderMarkdown(md, width, { ansi: false });
+const lines = (md, width = 40) => plain(md, width).split('\n');
+
+describe('visibleLength / stripAnsi', () => {
+  it('ignores SGR sequences', () => {
+    assert.equal(visibleLength('\x1b[1mbold\x1b[22m'), 4);
+    assert.equal(stripAnsi('\x1b[36;1mx\x1b[0m'), 'x');
+  });
+  it('counts code points, not UTF-16 units', () => {
+    assert.equal(visibleLength('a😀b'), 3);
+  });
+});
+
+describe('wrapAnsi', () => {
+  it('wraps on word boundaries within width', () => {
+    assert.deepEqual(wrapAnsi('one two three four', 9), ['one two', 'three', 'four']);
+  });
+  it('hard-breaks words longer than width', () => {
+    assert.deepEqual(wrapAnsi('abcdefghij', 4), ['abcd', 'efgh', 'ij']);
+  });
+  it('does not count escape codes toward width', () => {
+    const out = wrapAnsi('\x1b[1maaaa\x1b[22m bbbb', 9);
+    assert.equal(out.length, 1);
+    assert.equal(stripAnsi(out[0]), 'aaaa bbbb');
+  });
+  it('closes styles at line end and reopens them on the next line', () => {
+    const out = wrapAnsi('\x1b[1maaa bbb ccc\x1b[22m', 7);
+    assert.deepEqual(out.map(stripAnsi), ['aaa bbb', 'ccc']);
+    assert.ok(out[0].endsWith('\x1b[0m'), 'first line resets');
+    assert.ok(out[1].startsWith('\x1b[1m'), 'second line reopens bold');
+    for (const l of out) assert.ok(visibleLength(l) <= 7);
+  });
+  it('returns one empty line for empty input', () => {
+    assert.deepEqual(wrapAnsi('', 10), ['']);
+  });
+});
+
+describe('renderInline', () => {
+  it('styles bold, italic, strike and inline code', () => {
+    const s = renderInline('**b** *i* _u_ ~~s~~ `c`');
+    assert.ok(s.includes('\x1b[1mb\x1b[22m'));
+    assert.ok(s.includes('\x1b[3mi\x1b[23m'));
+    assert.ok(s.includes('\x1b[3mu\x1b[23m'));
+    assert.ok(s.includes('\x1b[9ms\x1b[29m'));
+    assert.ok(s.includes('\x1b[36mc\x1b[39m'));
+    assert.equal(stripAnsi(s), 'b i u s c');
+  });
+  it('leaves markup inside code spans untouched', () => {
+    assert.equal(renderInline('`**not bold**`', { ansi: false }), '**not bold**');
+  });
+  it('renders links with their url and protects url characters', () => {
+    const s = renderInline('[docs](https://x.io/a_b_c*d)', { ansi: false });
+    assert.equal(s, 'docs (https://x.io/a_b_c*d)');
+    assert.equal(renderInline('<https://x.io>', { ansi: false }), 'https://x.io');
+    assert.ok(renderInline('[docs](u)').includes('\x1b[4m'));
+  });
+  it('honors backslash escapes and intraword underscores', () => {
+    assert.equal(renderInline('\\*lit\\* snake_case_name', { ansi: false }), '*lit* snake_case_name');
+  });
+});
+
+describe('renderMarkdown blocks', () => {
+  it('renders headings (ATX and setext) without markers', () => {
+    assert.deepEqual(lines('# Title\n\n### Sub ###'), ['Title', '', 'Sub']);
+    assert.deepEqual(lines('Big\n==='), ['Big']);
+    const ansi = renderMarkdown('# T', 40);
+    assert.ok(ansi.includes('\x1b[1m') && ansi.includes('\x1b[4m'));
+  });
+
+  it('wraps paragraphs and joins soft line breaks', () => {
+    assert.deepEqual(lines('alpha beta\ngamma delta epsilon', 16), ['alpha beta gamma', 'delta epsilon']);
+  });
+
+  it('separates blocks with exactly one blank line', () => {
+    assert.deepEqual(lines('a\n\n\n\nb'), ['a', '', 'b']);
+  });
+
+  it('indents fenced code and never reflows it', () => {
+    const out = lines('```js\nif (x) {\n  y  =  1;\n}\n```\nafter');
+    assert.deepEqual(out, ['    if (x) {', '      y  =  1;', '    }', '', 'after']);
+  });
+
+  it('supports ~~~ fences and unclosed fences run to the end', () => {
+    assert.deepEqual(lines('~~~\n# not a heading\n~~~'), ['    # not a heading']);
+    assert.deepEqual(lines('```\nopen'), ['    open']);
+  });
+
+  it('hard-breaks overlong code lines inside the width', () => {
+    const out = lines('```\n' + 'x'.repeat(20) + '\n```', 14);
+    assert.deepEqual(out, ['    xxxxxxxxxx', '    xxxxxxxxxx']);
+  });
+
+  it('renders horizontal rules at full width', () => {
+    assert.deepEqual(lines('---', 12), ['─'.repeat(12)]);
+    assert.deepEqual(lines('* * *', 12), ['─'.repeat(12)]);
+  });
+
+  it('renders bullet lists with hanging indents', () => {
+    const out = lines('- first item wraps here\n- second', 14);
+    assert.deepEqual(out, ['• first item', '  wraps here', '• second']);
+  });
+
+  it('renders ordered lists, keeping the start number and aligning markers', () => {
+    const md = Array.from({ length: 10 }, (_, k) => `${k + 1}. i${k + 1}`).join('\n');
+    const out = lines(md);
+    assert.equal(out[0], ' 1. i1');
+    assert.equal(out[9], '10. i10');
+    assert.deepEqual(lines('3. a\n4. b'), ['3. a', '4. b']);
+  });
+
+  it('nests lists with a different bullet and deeper hanging indent', () => {
+    const out = lines('- top\n  - child wraps around here\n- next', 18);
+    assert.deepEqual(out, ['• top', '  ◦ child wraps', '    around here', '• next']);
+  });
+
+  it('starts a new list when the marker kind changes', () => {
+    assert.deepEqual(lines('- a\n1. b'), ['• a', '', '1. b']);
+  });
+
+  it('keeps fenced code inside list items', () => {
+    const out = lines('- run:\n  ```\n  npm test\n  ```');
+    assert.deepEqual(out, ['• run:', '      npm test']);
+  });
+
+  it('accepts lazy continuation lines in list items', () => {
+    assert.deepEqual(lines('- one\ntwo'), ['• one two']);
+  });
+
+  it('renders blockquotes with a bar, wrapping inside the reduced width', () => {
+    const out = lines('> quoted text that wraps', 14);
+    assert.deepEqual(out, ['│ quoted text', '│ that wraps']);
+  });
+
+  it('nests blockquotes and allows lists inside them', () => {
+    assert.deepEqual(lines('> a\n>\n> > b'), ['│ a', '│', '│ │ b']);
+    assert.deepEqual(lines('> - x\n> - y'), ['│ • x', '│ • y']);
+  });
+
+  it('keeps every line within width, including styled ones', () => {
+    const md = '# A heading that is quite long indeed\n\nSome **bold text that runs** on and *on* with `code` and [a link](https://example.com/very/long/path) too.\n\n> - quoted **list** item that is long\n\n```\n' + 'z'.repeat(80) + '\n```';
+    for (const w of [20, 33, 50]) {
+      for (const l of renderMarkdown(md, w).split('\n')) {
+        assert.ok(visibleLength(l) <= w, `width ${w}: ${JSON.stringify(l)}`);
+      }
+    }
+  });
+
+  it('handles empty/nullish input, CRLF and tabs', () => {
+    assert.equal(renderMarkdown('', 40), '');
+    assert.equal(renderMarkdown(undefined, 40), '');
+    assert.deepEqual(lines('a\r\nb\r\n\r\nc'), ['a b', '', 'c']);
+    assert.deepEqual(lines('```\n\tx\n```'), ['        x']);
+  });
+
+  it('defaults width to 80 and clamps tiny widths', () => {
+    assert.equal(renderMarkdown('---', undefined, { ansi: false }).length, 80);
+    assert.equal(renderMarkdown('---').length > 80, true); // ANSI dim wrapper around 80 cols
+    assert.equal(visibleLength(renderMarkdown('---')), 80);
+    assert.equal(plain('---', 2).length, 10);
+  });
+
+  it('emits no escape codes with ansi:false', () => {
+    const s = plain('# h\n\n**b** `c` [l](u)\n\n> q\n\n---\n\n```\nx\n```');
+    assert.ok(!s.includes('\x1b'));
+  });
+});

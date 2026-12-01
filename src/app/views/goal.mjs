@@ -1,3 +1,5 @@
+import { isEscapeKey } from '../input.mjs';
+
 const ANSI = {
   reset: '\x1b[0m',
   bold: '\x1b[1m',
@@ -27,13 +29,23 @@ function oneLine(s, max = 100) {
   return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : collapsed;
 }
 
+const RAW_ARROWS = {
+  '\x1b[A': 'up',
+  '\x1b[B': 'down',
+  '\x1b[C': 'right',
+  '\x1b[D': 'left',
+  '\x1bOA': 'up',
+  '\x1bOB': 'down',
+  '\x1bOC': 'right',
+  '\x1bOD': 'left',
+};
+
 function normalizeKey(key) {
+  if (isEscapeKey(typeof key === 'string' ? key : undefined, key)) return 'escape';
   if (typeof key === 'string') {
-    if (key === '\x1b[A') return 'up';
-    if (key === '\x1b[B') return 'down';
-    if (key === '\x1b[D') return 'left';
-    if (key === '\x1b[C') return 'right';
-    if (key === '\x1b') return 'escape';
+    if (RAW_ARROWS[key]) return RAW_ARROWS[key];
+    // Any other escape sequence (F-keys, modified arrows, Alt+letter) is ignored.
+    if (key.startsWith('\x1b')) return '';
     return key;
   }
   if (key && typeof key === 'object') {
@@ -200,7 +212,7 @@ export function renderGoalView({
     lines.push(`${ANSI.yellow}${statusMessage}${ANSI.reset}`);
   }
   lines.push(
-    `${ANSI.dim}↑/↓ move · n new session · s status · c close · r reopen · A autopilot · N note · G gate · v/→ transcript · w window · Enter resume · Esc back${ANSI.reset}`,
+    `${ANSI.dim}↑/↓ move · n new session · s status · c close · r reopen · A autopilot · N note · G gate · v/→ transcript · w window · X close session · Enter resume · Esc back${ANSI.reset}`,
   );
   return lines.join('\n');
 }
@@ -259,6 +271,9 @@ export function goalViewKey(state = {}, key) {
 
   if (name === 'v' || name === 'right' || name === 'l') {
     return { state, intent: { type: 'viewTranscript', session: selected } };
+  }
+  if (raw === 'X') {
+    return { state, intent: { type: 'closeSession', session: selected } };
   }
   if (raw === 'w' || raw === 'W') {
     return { state, intent: { type: 'openWindow', session: selected, resume: raw === 'W' } };
