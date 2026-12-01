@@ -180,7 +180,7 @@ export function renderTranscript({
     visibleBody.push('');
   }
 
-  const footerHint = truncatePlain('↑/↓ PgUp/PgDn scroll · X close session · Esc back', w);
+  const footerHint = truncatePlain('↑/↓ scroll · Enter chat · w window · X close · Esc', w);
   const footer = [
     rule,
     `${ANSI.dim}${footerHint}${ANSI.reset}`,

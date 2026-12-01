@@ -239,9 +239,20 @@ describe('goalViewKey', () => {
       resume: true,
     });
     assert.deepEqual(goalViewKey(state, { name: 'return', sequence: '\r' }).intent, {
-      type: 'resume',
+      type: 'chat',
       session: s0,
     });
+    assert.deepEqual(goalViewKey(state, 'R').intent, { type: 'resume', session: s0 });
+  });
+
+  it('reads shifted letters from real readline keypress objects (name lowercased, shift flag)', () => {
+    const s0 = { id: 's0', title: 'Zero' };
+    const state = { goal: BASE_GOAL, sessions: [s0], cursor: 0 };
+    assert.equal(goalViewKey(state, { name: 'x', sequence: 'X', shift: true }).intent?.type, 'closeSession');
+    assert.equal(goalViewKey(state, { name: 'x', sequence: 'X', shift: false }).intent?.type, 'closeSession', 'Caps Lock X');
+    assert.equal(goalViewKey(state, { name: 'x', sequence: 'x', shift: false }).intent, null);
+    assert.equal(goalViewKey(state, { name: 'r', sequence: 'R', shift: true }).intent?.type, 'resume');
+    assert.equal(goalViewKey(state, { name: 'w', sequence: 'W', shift: true }).intent?.resume, true);
   });
 
   it('X closes the selected session; lowercase x does nothing', () => {

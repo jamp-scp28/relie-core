@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyRunOptions,
   buildBatchDraft,
   isWaveStep,
   parseWaveTag,
@@ -170,5 +171,21 @@ describe('domain/batches: summarizeBatch', () => {
     assert.equal(summarizeBatch({ ...batch, status: 'merged' }).canResolve, false);
     assert.equal(summarizeBatch({ status: 'completed', tasks: [] }).percent, 100);
     assert.equal(summarizeBatch({ status: 'running', tasks: [] }).percent, 0);
+  });
+});
+
+describe('applyRunOptions', () => {
+  it('sets engine and model on every task, dropping a model from another engine', () => {
+    const out = applyRunOptions(
+      [{ title: 'a', engine: 'claude', model: 'opus' }, { title: 'b', engine: 'agy' }],
+      { engine: 'agy', model: '' },
+    );
+    assert.deepEqual(out, [{ title: 'a', engine: 'agy' }, { title: 'b', engine: 'agy' }]);
+  });
+
+  it('keeps each task choice when no options are given', () => {
+    const tasks = [{ title: 'a', engine: 'claude', model: 'opus' }];
+    assert.deepEqual(applyRunOptions(tasks, {}), tasks);
+    assert.deepEqual(applyRunOptions(tasks, { model: 'haiku' }), [{ title: 'a', engine: 'claude', model: 'haiku' }]);
   });
 });

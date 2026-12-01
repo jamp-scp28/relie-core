@@ -52,7 +52,10 @@ function normalizeKey(key) {
   }
   if (key && typeof key === 'object') {
     if (key.ctrl || key.meta) return '';
-    const base = String(key.name ?? key.sequence ?? '');
+    // A typed character is the truth (handles Shift and Caps Lock alike); names are for Enter, arrows...
+    const seq = typeof key.sequence === 'string' ? key.sequence : '';
+    if (seq.length === 1 && seq > ' ' && seq !== '') return seq;
+    const base = String(key.name ?? seq);
     if (key.shift && base.length === 1) return base.toUpperCase();
     return base;
   }
@@ -291,7 +294,7 @@ export function goalViewKey(state = {}, key) {
     if (name === 'c') {
       return { state, intent: { type: 'closeGoal', goal } };
     }
-    if (name === 'r') {
+    if (raw === 'r') {
       return { state, intent: { type: 'reopenGoal', goal } };
     }
     if (raw === 'A') {
@@ -354,7 +357,11 @@ export function goalViewKey(state = {}, key) {
   if (raw === 'w' || raw === 'W') {
     return { state, intent: { type: 'openWindow', session: selected, resume: raw === 'W' } };
   }
+  // Enter = Relie's own chat (send, queue, /stop, approvals); the raw CLI only on an explicit R.
   if (name === 'return' || name === 'enter') {
+    return { state, intent: { type: 'chat', session: selected } };
+  }
+  if (raw === 'R') {
     return { state, intent: { type: 'resume', session: selected } };
   }
   return { state, intent: null };

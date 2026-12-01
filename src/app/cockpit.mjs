@@ -19,11 +19,19 @@ import { listProjectMeta, listProjects, projectTree, unfiledSessions } from '../
 import { getSession, getTurns, listGoalSessions, mapSession, setStatus, SESSION_COLS } from '../infra/db/sessions.mjs';
 import { runChat } from './chat.mjs';
 import { composeKey, newComposer, renderComposer } from './compose.mjs';
-import { buildSources, isEscapeKey, KEYPRESS_OPTS } from './input.mjs';
+import { buildSources, decodeExtendedKey, isEscapeKey, KEYPRESS_OPTS, RESET_KEY_MODES } from './input.mjs';
+import {
+  createPasteCollector,
+  DISABLE_BRACKETED_PASTE,
+  ENABLE_BRACKETED_PASTE,
+  handleClipboardPaste,
+  handlePastedText,
+  isPasteShortcut,
+} from './paste.mjs';
 import { resumeCommand, runResume } from './resume.mjs';
 import { createSeenStore } from './seen.mjs';
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
-import { batchDraftKey, batchViewKey, renderBatchDraft, renderBatchView } from './views/batch.mjs';
+import { batchDraftKey, batchLaunchRequest, batchViewKey, draftEngine, renderBatchDraft, renderBatchView } from './views/batch.mjs';
 import { activeGoals, goalsKey, renderGoalsView } from './views/goals.mjs';
 import { goalViewKey, isPushGate, renderGoalView } from './views/goal.mjs';
 import { GENERAL, buildSessionList, jumpProject, nextGoalFilter, renderSessionList } from './views/sessions.mjs';
@@ -253,10 +261,9 @@ export const HELP = [
   ['← / z', "fold a goal's older chats, else collapse the project · Z all"],
   ['Enter on ⋯', "show a goal's older chats"],
   ['→ / v', 'read the transcript (expands a collapsed project)'],
-  ['w', 'open the chat in its own window (send messages there)'],
-  ['W', 'resume the raw CLI session in its own window'],
-  ['Enter', 'open the wrapper chat here (Enter chat)'],
-  ['R', 'resume the raw CLI session here (R raw CLI)'],
+  ['Enter', 'Enter chat here: send, queue, /stop, approvals (default)'],
+  ['w', 'same chat in its own window'],
+  ['R / W', 'R raw CLI here / W in its own window (claude/agy itself: no queue or status)'],
   ['/', 'filter (words match title, project, #goal, engine, status)'],
   ['Esc', 'clear the filter, else back to Goals'],
   ['green ●', 'finished since you last opened it (opening it clears it)'],
@@ -266,6 +273,7 @@ export const HELP = [
   ['x / X', 'stop session / close session (y/N confirm)'],
   ['c / e', 'show closed sessions / empty projects'],
   ['Goal / Transcript', ''],
+  ['Enter / w', 'chat here / in its own window'],
   ['X', 'close session (y/N confirm)'],
   ['Esc', 'back to previous view'],
   ['New session', ''],
@@ -529,6 +537,7 @@ export async function runCockpit({
   tab: initialTab = 'goals',
   seenFile = null,
   seen = createSeenStore({ file: seenFile }),
+  readClipboard = null,
 } = {}) {
   let tab = normalizeTab(initialTab);
   const isUnseen = (s) => seen.isUnseen(s);
@@ -814,6 +823,7 @@ export async function runCockpit({
     markSeen(selected);
     busy = true;
     if (activeKeypress) stdin.off('keypress', activeKeypress);
+    if (stdout.isTTY) stdout.write(DISABLE_BRACKETED_PASTE);
     setRaw(stdin, false);
     if (typeof stdin.pause === 'function') {
       stdin.pause();
@@ -827,6 +837,8 @@ export async function runCockpit({
       markSeen(getSession(db, selected.id) ?? selected);
       refreshDb();
       await refreshRemote();
+      // A CLI that ran here may have left extended key reporting on (Shift+X -> ESC[120;2u).
+      if (stdout.isTTY) stdout.write(`${RESET_KEY_MODES}${ENABLE_BRACKETED_PASTE}`);
       setRaw(stdin, true);
       if (typeof stdin.resume === 'function') {
         stdin.resume();
@@ -1001,10 +1013,13 @@ export async function runCockpit({
     stdin.resume();
   }
 
+  if (stdout.isTTY) stdout.write(`${RESET_KEY_MODES}${ENABLE_BRACKETED_PASTE}`);
   draw();
   syncSpinner();
 
   return await new Promise((resolve) => {
+    const pasteCollector = createPasteCollector();
+    let pasting = false;
     const timer =
       refreshMs > 0
         ? setInterval(async () => {
@@ -1031,14 +1046,58 @@ export async function runCockpit({
       stopSpinner();
       if (activeKeypress) stdin.off('keypress', activeKeypress);
       activeKeypress = null;
+      if (stdout.isTTY) stdout.write(DISABLE_BRACKETED_PASTE);
       setRaw(stdin, false);
       if (stdin === process.stdin && typeof stdin.pause === 'function') {
         stdin.pause();
       }
     };
 
-    const onKeypress = async (str, key = {}) => {
+    const applyComposerPaste = async (pasteFn) => {
+      if (!composer || pasting) return;
+      pasting = true;
+      try {
+        const res = await pasteFn(composer.input.text);
+        if (composer) {
+          composer = { ...composer, input: { ...composer.input, text: res.nextText, sel: 0 }, error: '' };
+          statusMessage = res.status || '';
+        }
+      } catch (err) {
+        statusMessage = `Paste failed: ${err?.message ?? err}`;
+      } finally {
+        pasting = false;
+        draw();
+      }
+    };
+
+    const onKeypress = async (rawStr, rawKey = {}) => {
       if (busy) return;
+      const collected = pasteCollector.feed(rawStr, rawKey);
+      if (collected.type === 'buffering') return;
+      if (collected.type === 'paste') {
+        if (composer) {
+          await applyComposerPaste((currentText) =>
+            handlePastedText({ text: collected.text, currentText, api, workspace }),
+          );
+          return;
+        }
+        if (filterTyping) {
+          view.filter += collected.text.replace(/\r?\n/g, ' ');
+          reread();
+          sessionsState = { ...sessionsState, cursor: sessionsState.items.length ? 0 : -1 };
+          draw();
+          return;
+        }
+        if (prompt && !prompt.confirm) {
+          prompt = { ...prompt, text: `${prompt.text ?? ''}${collected.text.replace(/\r?\n/g, ' ')}` };
+          draw();
+          return;
+        }
+        return;
+      }
+
+      const [str, decodedKey] = decodeExtendedKey(rawStr, rawKey);
+      const key = decodedKey ?? {};
 
       if (key.ctrl && key.name === 'c') {
         cleanup();
@@ -1053,6 +1112,19 @@ export async function runCockpit({
       }
 
       if (composer) {
+        if (isPasteShortcut(str, key)) {
+          statusMessage = 'Pasting from clipboard…';
+          draw();
+          await applyComposerPaste((currentText) =>
+            handleClipboardPaste({
+              currentText,
+              api,
+              workspace,
+              ...(readClipboard ? { readClipboard } : {}),
+            }),
+          );
+          return;
+        }
         const res = composeKey(composer, str, key, sources);
         composer = res.state;
         if (res.cancel) {
@@ -1185,6 +1257,14 @@ export async function runCockpit({
           await openWindowFor(transcript.session);
           return;
         }
+        if (key.name === 'return' || key.name === 'enter') {
+          // Reply / queue / steer from here without leaving the cockpit.
+          const session = transcript.session;
+          await openChatSession(session);
+          if (transcript) transcript = { ...transcript, turns: getTurns(db, session.id) };
+          draw();
+          return;
+        }
         const next = transcriptKey(
           { ...transcript, height: stdout.rows, width: stdout.columns },
           keyInput
@@ -1231,19 +1311,7 @@ export async function runCockpit({
           }
           busy = true;
           try {
-            const created = await api.startBatch({
-              goalId: draft.goalId ?? null,
-              sourceSessionId: draft.sourceSessionId ?? null,
-              title: draft.title ?? '',
-              maxConcurrency: Math.max(1, Number(draft.concurrency ?? draft.maxConcurrency) || 3),
-              tasks: activeTasks.map((t) => ({
-                ...(t.proposalId != null ? { proposalId: t.proposalId } : {}),
-                title: t.title,
-                prompt: t.prompt,
-                wave: Math.max(1, Number(t.wave) || 1),
-                ...(t.engine ? { engine: t.engine } : {}),
-              })),
-            });
+            const created = await api.startBatch(batchLaunchRequest(draft));
             const startedBatch = created?.batch ?? (created?.id != null ? safe(() => getBatch(db, created.id), null) : null);
             batchDraft = null;
             if (startedBatch) {
@@ -1359,6 +1427,10 @@ export async function runCockpit({
           draw();
           return;
         }
+        if (intent.type === 'chat') {
+          await openChatSession(intent.session);
+          return;
+        }
         if (intent.type === 'resume') {
           await resumeSession(intent.session);
           return;
@@ -1381,11 +1453,21 @@ export async function runCockpit({
             draft: {
               ...rawDraft,
               concurrency: rawDraft.maxConcurrency ?? 3,
+              engine: draftEngine(rawDraft),
+              model: '',
+              models: {},
             },
             cursor: 0,
           };
           statusMessage = '';
           draw();
+          if (apiReady() && typeof api.models === 'function') {
+            api.models().then((models) => {
+              if (!batchDraft?.draft || !models) return;
+              batchDraft = { ...batchDraft, draft: { ...batchDraft.draft, models } };
+              draw();
+            }).catch(() => {});
+          }
           return;
         }
         if (intent.type === 'openBatch') {

@@ -1,0 +1,381 @@
+import { execFile } from 'node:child_process';
+import { existsSync as fsExistsSync, readFileSync as fsReadFileSync, rmSync, statSync as fsStatSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { extname, join } from 'node:path';
+import { promisify } from 'node:util';
+import { saveWorkspaceAttachment } from '../infra/standalone-api.mjs';
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Paste & attachment helpers shared by the integrated chat (`chat.mjs`) and the
+ * cockpit's New-session composer (`cockpit.mjs` / `compose.mjs`).
+ *
+ * Matches Relie desktop's attachment conventions:
+ *  - Images -> `downloads/attachments/pasted-<ts>.<ext>` referenced as `[image: <path>]`
+ *  - Large text (> 30k chars / 100KB) -> `downloads/attachments/pasted-<ts>.md`
+ *    referenced as `[pasted text (<chars> chars, <lines> lines): <path>]`
+ */
+
+/** Matches Relie's `OFFLOAD_PASTE_CHARS` / `INLINE_PROMPT_LIMIT`. */
+export const OFFLOAD_PASTE_CHARS = 30_000;
+/** Matches Relie's `OFFLOAD_PASTE_BYTES`. */
+export const OFFLOAD_PASTE_BYTES = 100_000;
+
+/** Terminal escape sequences to enable/disable bracketed paste mode. */
+export const ENABLE_BRACKETED_PASTE = '\x1b[?2004h';
+export const DISABLE_BRACKETED_PASTE = '\x1b[?2004l';
+
+export const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp']);
+
+/**
+ * Returns true when pasting `text` into a prompt buffer that already holds `currentChars`
+ * should offload to `downloads/attachments/` rather than inserting inline.
+ */
+export function shouldOffloadPaste(currentChars, text) {
+  const s = String(text ?? '');
+  const pastedChars = s.length;
+  const pastedBytes = Buffer.byteLength(s, 'utf8');
+  return (
+    pastedChars > OFFLOAD_PASTE_CHARS ||
+    pastedBytes > OFFLOAD_PASTE_BYTES ||
+    (pastedChars > 1_000 && currentChars + pastedChars > OFFLOAD_PASTE_CHARS)
+  );
+}
+
+/** Normalizes `\r\n` and bare `\r` line endings to `\n`. */
+export function normalizeNewlines(text) {
+  return String(text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+export function formatImageRef(path) {
+  return `[image: ${path}]`;
+}
+
+export function formatPastedTextRef(path, chars, lines) {
+  return `[pasted text (${chars} chars, ${lines} lines): ${path}]`;
+}
+
+/**
+ * Appends an attachment reference (`[image: ...]` or `[pasted text ...: ...]`) to `currentText`
+ * with clean surrounding spacing, matching Relie desktop's `insert_attachment_ref`.
+ */
+export function insertAttachmentRef(currentText, ref) {
+  const base = String(currentText ?? '');
+  const needsLead = base.length > 0 && !/\s$/.test(base);
+  return `${base}${needsLead ? ' ' : ''}${ref} `;
+}
+
+/** True when the keypress is a clipboard-paste shortcut (`Ctrl+V` or `Alt+V`). */
+export function isPasteShortcut(str, key = {}) {
+  const name = key?.name;
+  if (key?.ctrl && name === 'v') return true;
+  if (key?.meta && name === 'v') return true;
+  if (str === '\x16') return true;
+  return false;
+}
+
+/**
+ * Collects terminal bracketed-paste sequences (`\x1b[200~` ... `\x1b[201~`) that Node's
+ * `readline.emitKeypressEvents` splits into `paste-start`, individual characters, and `paste-end`.
+ */
+export function createPasteCollector() {
+  let buffering = false;
+  let chunks = [];
+
+  return {
+    isBuffering: () => buffering,
+    reset: () => {
+      buffering = false;
+      chunks = [];
+    },
+    feed(str, key = {}) {
+      const seq = typeof key?.sequence === 'string' ? key.sequence : '';
+      const name = key?.name;
+      if (name === 'paste-start' || seq === '\x1b[200~') {
+        buffering = true;
+        chunks = [];
+        return { type: 'buffering' };
+      }
+      if (buffering) {
+        if (name === 'paste-end' || seq === '\x1b[201~') {
+          const text = normalizeNewlines(chunks.join(''));
+          buffering = false;
+          chunks = [];
+          return { type: 'paste', text };
+        }
+        if (typeof str === 'string' && str.length > 0) {
+          chunks.push(str);
+        } else if (seq) {
+          chunks.push(seq);
+        }
+        return { type: 'buffering' };
+      }
+      return { type: 'key' };
+    },
+  };
+}
+
+function unquotePath(raw) {
+  let s = String(raw ?? '').trim();
+  if (
+    (s.startsWith('"') && s.endsWith('"') && s.length >= 2) ||
+    (s.startsWith("'") && s.endsWith("'") && s.length >= 2)
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  if (/^file:\/\//i.test(s)) {
+    try {
+      const url = new URL(s);
+      s = decodeURIComponent(url.pathname);
+      if (/^\/[A-Za-z]:\//.test(s)) s = s.slice(1);
+    } catch {
+      // Fall through with original string.
+    }
+  }
+  return s;
+}
+
+/**
+ * If `pastedText` is a single local path to an existing image file (e.g. dragged into a terminal
+ * or copied via "Copy as path"), returns `{ filePath, ext }`, otherwise `null`.
+ */
+export function extractLocalImagePath(pastedText, { existsSync = fsExistsSync, statSync = fsStatSync } = {}) {
+  const trimmed = String(pastedText ?? '').trim();
+  if (!trimmed || trimmed.includes('\n') || trimmed.includes('\r')) return null;
+
+  const candidates = [];
+  const primary = unquotePath(trimmed);
+  if (primary) candidates.push(primary);
+  // POSIX terminals often backslash-escape spaces when dragging files in.
+  if (primary.includes('\\ ')) {
+    candidates.push(primary.replace(/\\ /g, ' '));
+  }
+
+  for (const candidate of candidates) {
+    const ext = extname(candidate).slice(1).toLowerCase();
+    if (!IMAGE_EXTS.has(ext)) continue;
+    try {
+      if (existsSync(candidate) && statSync(candidate).isFile()) {
+        return { filePath: candidate, ext: ext === 'jpeg' ? 'jpg' : ext };
+      }
+    } catch {
+      // Not accessible; try next candidate.
+    }
+  }
+  return null;
+}
+
+/**
+ * Uploads an attachment via the Relie server (`api.attach`) when available, falling back to
+ * saving directly in `<workspace>/downloads/attachments/` when a workspace path is provided.
+ */
+export async function uploadAttachment({ api = null, workspace = null, name, bytes }) {
+  if (api?.available?.() && typeof api.attach === 'function') {
+    const res = await api.attach(name, bytes);
+    if (res?.path) return res.path;
+  }
+  if (workspace) {
+    return saveWorkspaceAttachment(workspace, name, bytes).path;
+  }
+  throw new Error('Cannot save attachment: Relie is not running and no workspace is set');
+}
+
+/**
+ * Processes pasted text (from bracketed paste or system clipboard):
+ *  1. Local image file path -> uploads bytes and inserts `[image: downloads/attachments/...]`.
+ *  2. Large text (> 30k chars or > 100KB) -> offloads to `.md` and inserts `[pasted text (...): ...]`.
+ *  3. Normal text (including multi-line prompts) -> inserts inline preserving newlines.
+ */
+export async function handlePastedText({
+  text,
+  currentText = '',
+  api = null,
+  workspace = null,
+  now = Date.now,
+  fsDeps = {},
+} = {}) {
+  const normalized = normalizeNewlines(text);
+  if (!normalized) {
+    return { kind: 'empty', nextText: currentText, status: '' };
+  }
+
+  const readFileSync = fsDeps.readFileSync ?? fsReadFileSync;
+  const img = extractLocalImagePath(normalized, fsDeps);
+  if (img) {
+    const bytes = readFileSync(img.filePath);
+    const name = `pasted-${now()}.${img.ext}`;
+    const path = await uploadAttachment({ api, workspace, name, bytes });
+    return {
+      kind: 'image',
+      path,
+      nextText: insertAttachmentRef(currentText, formatImageRef(path)),
+      status: `Attached image: ${path}`,
+    };
+  }
+
+  if (shouldOffloadPaste(String(currentText ?? '').length, normalized)) {
+    const chars = normalized.length;
+    const lines = Math.max(1, normalized.split('\n').length);
+    const name = `pasted-${now()}.md`;
+    const path = await uploadAttachment({ api, workspace, name, bytes: Buffer.from(normalized, 'utf8') });
+    return {
+      kind: 'offloaded-text',
+      path,
+      chars,
+      lines,
+      nextText: insertAttachmentRef(currentText, formatPastedTextRef(path, chars, lines)),
+      status: `Attached large paste (${chars.toLocaleString('en-US')} chars, ${lines} lines): ${path}`,
+    };
+  }
+
+  const nextText = `${currentText}${normalized}`;
+  const lineCount = normalized.split('\n').length;
+  return {
+    kind: 'inline',
+    text: normalized,
+    nextText,
+    status: lineCount > 1 ? `Pasted ${lineCount} lines` : '',
+  };
+}
+
+/**
+ * Reads an image or text from the OS clipboard without shell spawns (EDR-safe).
+ * On macOS uses `osascript`/`pbpaste`; on Linux uses `wl-paste`/`xclip`.
+ * On Windows, clipboard images come from the Relie server's `/api/attachments/clipboard`
+ * (or by pasting/dragging an image file path) so `relie-core` never spawns shell processes.
+ */
+export async function readSystemClipboard({ platform = process.platform } = {}) {
+  if (platform === 'darwin') {
+    const tmpPath = join(tmpdir(), `relie-clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`);
+    try {
+      const script = [
+        'try',
+        '  set imgData to the clipboard as «class PNGf»',
+        `  set f to open for access POSIX file "${tmpPath}" with write permission`,
+        '  write imgData to f',
+        '  close access f',
+        '  return "ok"',
+        'on error',
+        '  return "none"',
+        'end try',
+      ].join('\n');
+      const { stdout } = await execFileAsync('osascript', ['-e', script], { timeout: 4000 });
+      if (stdout.trim() === 'ok' && fsExistsSync(tmpPath)) {
+        const bytes = fsReadFileSync(tmpPath);
+        if (bytes.length > 0) return { kind: 'image', bytes, ext: 'png' };
+      }
+    } catch {
+      // Ignore and try text clipboard.
+    } finally {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    try {
+      const { stdout } = await execFileAsync('pbpaste', [], { timeout: 4000, maxBuffer: 20 * 1024 * 1024 });
+      if (stdout) return { kind: 'text', text: stdout };
+    } catch {
+      // Ignore.
+    }
+    return null;
+  }
+
+  if (platform === 'linux') {
+    for (const [cmd, args] of [
+      ['wl-paste', ['--no-newline', '--type', 'image/png']],
+      ['xclip', ['-selection', 'clipboard', '-t', 'image/png', '-o']],
+    ]) {
+      try {
+        const { stdout } = await execFileAsync(cmd, args, {
+          encoding: 'buffer',
+          timeout: 4000,
+          maxBuffer: 25 * 1024 * 1024,
+        });
+        if (stdout && stdout.length > 0) return { kind: 'image', bytes: stdout, ext: 'png' };
+      } catch {
+        // Try next tool.
+      }
+    }
+    for (const [cmd, args] of [
+      ['wl-paste', ['--no-newline']],
+      ['xclip', ['-selection', 'clipboard', '-o']],
+    ]) {
+      try {
+        const { stdout } = await execFileAsync(cmd, args, {
+          encoding: 'utf8',
+          timeout: 4000,
+          maxBuffer: 20 * 1024 * 1024,
+        });
+        if (stdout) return { kind: 'text', text: stdout };
+      } catch {
+        // Try next tool.
+      }
+    }
+    return null;
+  }
+
+  return null;
+}
+
+/**
+ * Handles an explicit clipboard paste shortcut (`Alt+V` / `Ctrl+V`):
+ *  1. Tries `api.attachFromClipboard()` if the Relie server supports it.
+ *  2. Tries OS clipboard reader (`readClipboard`) for image or text.
+ *  3. Returns a clear status message if nothing could be read.
+ */
+export async function handleClipboardPaste({
+  currentText = '',
+  api = null,
+  workspace = null,
+  platform = process.platform,
+  readClipboard = readSystemClipboard,
+  now = Date.now,
+  fsDeps = {},
+} = {}) {
+  if (api?.available?.() && typeof api.attachFromClipboard === 'function') {
+    try {
+      const res = await api.attachFromClipboard();
+      if (res?.path) {
+        return {
+          kind: 'image',
+          path: res.path,
+          nextText: insertAttachmentRef(currentText, formatImageRef(res.path)),
+          status: `Attached image: ${res.path}`,
+        };
+      }
+    } catch (err) {
+      // 404/501 means server doesn't expose /attachments/clipboard; 400/204 means no image in clipboard.
+      if (err?.status && ![204, 400, 404, 501].includes(err.status)) {
+        throw err;
+      }
+    }
+  }
+
+  const clip = await readClipboard({ platform });
+  if (clip?.kind === 'image' && clip.bytes?.length > 0) {
+    const ext = clip.ext || 'png';
+    const name = `pasted-${now()}.${ext}`;
+    const path = await uploadAttachment({ api, workspace, name, bytes: clip.bytes });
+    return {
+      kind: 'image',
+      path,
+      nextText: insertAttachmentRef(currentText, formatImageRef(path)),
+      status: `Attached image: ${path}`,
+    };
+  }
+  if (clip?.kind === 'text' && clip.text) {
+    return handlePastedText({ text: clip.text, currentText, api, workspace, now, fsDeps });
+  }
+
+  return {
+    kind: 'none',
+    nextText: currentText,
+    status:
+      platform === 'win32'
+        ? 'No clipboard image available (drag or paste an image file path)'
+        : 'Clipboard has no image or text',
+  };
+}

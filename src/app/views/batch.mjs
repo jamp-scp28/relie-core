@@ -1,5 +1,49 @@
+import { ENGINES } from '../compose.mjs';
+import { applyRunOptions } from '../../domain/batches.mjs';
 import { isEscapeKey } from '../input.mjs';
 import { spinnerChar } from './sessions.mjs';
+
+const DEFAULT_MODEL = Object.freeze({ id: '', label: 'Default (CLI)' });
+
+/** Model choices for an engine: "Default (CLI)" first, then the API's list (`models` = { claude: [{id,label}], ... }). */
+export function batchModelChoices(models, engine) {
+  const list = Array.isArray(models?.[engine]) ? models[engine] : [];
+  return [DEFAULT_MODEL, ...list.filter((m) => m && m.id)];
+}
+
+/** The draft's agent (engine): its own pick, else the first task's engine, else claude. */
+export function draftEngine(draft) {
+  const own = draft?.engine;
+  if (ENGINES.includes(own)) return own;
+  const fromTask = (draft?.tasks ?? []).find((t) => ENGINES.includes(t?.engine))?.engine;
+  return fromTask ?? ENGINES[0];
+}
+
+function draftModelLabel(draft) {
+  const id = draft?.model ?? '';
+  if (!id) return DEFAULT_MODEL.label;
+  return batchModelChoices(draft?.models, draftEngine(draft)).find((m) => m.id === id)?.label ?? id;
+}
+
+/** The POST /batches body for a draft: active tasks only, each run with the draft's agent and model. */
+export function batchLaunchRequest(draft) {
+  const activeTasks = (draft?.tasks ?? []).filter((t) => !isTaskSkipped(t));
+  const tasks = applyRunOptions(activeTasks, { engine: draftEngine(draft), model: draft?.model ?? '' });
+  return {
+    goalId: draft?.goalId ?? null,
+    sourceSessionId: draft?.sourceSessionId ?? null,
+    title: draft?.title ?? '',
+    maxConcurrency: Math.max(1, Number(draft?.concurrency ?? draft?.maxConcurrency) || 3),
+    tasks: tasks.map((t) => ({
+      ...(t.proposalId != null ? { proposalId: t.proposalId } : {}),
+      title: t.title,
+      prompt: t.prompt,
+      wave: Math.max(1, Number(t.wave) || 1),
+      ...(t.engine ? { engine: t.engine } : {}),
+      ...(t.model ? { model: t.model } : {}),
+    })),
+  };
+}
 
 const ANSI = {
   reset: '\x1b[0m',
@@ -102,6 +146,7 @@ export function renderBatchDraft({
   if (title) header.push(`  ${ANSI.bold}${oneLine(title, 100)}${ANSI.reset}`);
   header.push(
     `  ${ANSI.cyan}concurrency:${ANSI.reset} ${concurrency} ${ANSI.dim}· ${activeCount} active · ${skippedCount} skipped · ${maxWave} wave(s)${ANSI.reset}`,
+    `  ${ANSI.cyan}agent:${ANSI.reset} ${draftEngine(draft)} ${ANSI.dim}·${ANSI.reset} ${ANSI.cyan}model:${ANSI.reset} ${draftModelLabel(draft)}`,
   );
 
   const tasksHeader = ['', `${ANSI.bold}${ANSI.cyan}Planned tasks (${tasks.length})${ANSI.reset}`];
@@ -135,7 +180,7 @@ export function renderBatchDraft({
     lines.push(`${ANSI.yellow}${statusMessage}${ANSI.reset}`);
   }
   lines.push(
-    `${ANSI.dim}↑/↓ move · Space skip · +/- wave · [/] concurrency · Enter launch · Esc cancel${ANSI.reset}`,
+    `${ANSI.dim}↑/↓ move · Space skip · +/- wave · [/] concurrency · e agent · m/M model · Enter launch · Esc cancel${ANSI.reset}`,
   );
   return lines.join('\n');
 }
@@ -167,6 +212,17 @@ export function batchDraftKey(state = {}, key) {
       state: { ...state, draft: { ...draft, concurrency: nextConc } },
       intent: null,
     };
+  }
+
+  if (raw === 'e') {
+    const engine = ENGINES[(ENGINES.indexOf(draftEngine(draft)) + 1) % ENGINES.length];
+    return { state: { ...state, draft: { ...draft, engine, model: '' } }, intent: null };
+  }
+  if (raw === 'm' || raw === 'M') {
+    const choices = batchModelChoices(draft.models, draftEngine(draft));
+    const at = Math.max(0, choices.findIndex((m) => m.id === (draft.model ?? '')));
+    const next = choices[(at + (raw === 'M' ? -1 : 1) + choices.length) % choices.length];
+    return { state: { ...state, draft: { ...draft, model: next.id } }, intent: null };
   }
 
   if (name === 'up' || name === 'k') {

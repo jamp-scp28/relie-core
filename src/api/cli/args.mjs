@@ -28,7 +28,7 @@ Commands:
   decide <id> accept|decline|park        Act on a proposal
   batch list [--goal <id>]               List parallel batches
   batch show <id>                        Show batch details, tasks, and reviews
-  batch start --goal <id> [--concurrency <n>]
+  batch start --goal <id> [--concurrency <n>] [--engine <claude|agy>] [--model <id>]
                                          Start a batch from a goal's step proposals
   batch merge|cancel|resolve <id>        Merge, cancel, or resolve a batch
   batch review <id> [--profile <name>]   Start a review on a batch
@@ -65,6 +65,8 @@ const CLI_OPTIONS = {
   snapshot: { type: 'boolean', default: false },
   tab: { type: 'string' },
   concurrency: { type: 'string' },
+  engine: { type: 'string' },
+  model: { type: 'string' },
   profile: { type: 'string' },
   review: { type: 'string' },
 };

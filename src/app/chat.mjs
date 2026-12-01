@@ -3,7 +3,15 @@ import { getDataVersion } from '../infra/db/mod.mjs';
 import { listProjects } from '../infra/db/projects.mjs';
 import { getSession, getTurns } from '../infra/db/sessions.mjs';
 import { connectApi } from '../infra/standalone-api.mjs';
-import { buildSources, emptyInput, inputKey, renderInputLine, renderSuggestions, suggestions } from './input.mjs';
+import { buildSources, decodeExtendedKey, emptyInput, inputKey, RESET_KEY_MODES, renderInputLine, renderSuggestions, suggestions } from './input.mjs';
+import {
+  createPasteCollector,
+  DISABLE_BRACKETED_PASTE,
+  ENABLE_BRACKETED_PASTE,
+  handleClipboardPaste,
+  handlePastedText,
+  isPasteShortcut,
+} from './paste.mjs';
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
 import { buildTranscriptLines } from './views/transcript.mjs';
 
@@ -193,7 +201,7 @@ export function renderChat({
     ...popup,
     status
       ? `${ANSI.yellow}${status}${ANSI.reset}`
-      : `${ANSI.dim}Enter send · /stop /close /queue /goal · PgUp/PgDn scroll · Esc/Ctrl+C close${ANSI.reset}`,
+      : `${ANSI.dim}Enter send · Alt+V/Ctrl+V paste image · /stop /close /queue /goal · PgUp/PgDn scroll · Esc close${ANSI.reset}`,
   ];
   const bodyHeight = Math.max(1, h - header.length - footer.length);
   const all = buildTranscriptLines(turns, w);
@@ -231,6 +239,7 @@ export async function runChat({
   activeRefreshMs = 250,
   spinnerMs = 80,
   startingTimeoutMs = 5000,
+  readClipboard = null,
 } = {}) {
   let api = injectedApi;
   if (!api) {
@@ -349,6 +358,7 @@ export async function runChat({
   readline.emitKeypressEvents(stdin, { escapeCodeTimeout: 50 });
   setRaw(stdin, true);
   stdin.resume?.();
+  if (stdout.isTTY) stdout.write(`${RESET_KEY_MODES}${ENABLE_BRACKETED_PASTE}`);
   draw();
 
   await new Promise((resolve) => {
@@ -489,6 +499,7 @@ export async function runChat({
         startingTimer = null;
       }
       stdin.off('keypress', onKey);
+      if (stdout.isTTY) stdout.write(DISABLE_BRACKETED_PASTE);
       setRaw(stdin, false);
       if (stdin === process.stdin) stdin.pause?.();
       resolve();
@@ -559,7 +570,58 @@ export async function runChat({
       }
     };
 
-    const onKey = async (str, key = {}) => {
+    const pasteCollector = createPasteCollector();
+    let pasting = false;
+
+    const applyPastedText = async (text) => {
+      if (pasting) return;
+      pasting = true;
+      try {
+        const res = await handlePastedText({ text, currentText: input.text, api, workspace });
+        input = { ...input, text: res.nextText, sel: 0 };
+        status = res.status || (status.startsWith('Relie is not running') ? status : '');
+      } catch (err) {
+        status = `Paste failed: ${err?.message ?? err}`;
+      } finally {
+        pasting = false;
+        draw();
+      }
+    };
+
+    const applyClipboardPaste = async () => {
+      if (pasting || sending) return;
+      pasting = true;
+      status = 'Pasting from clipboard…';
+      draw();
+      try {
+        const res = await handleClipboardPaste({
+          currentText: input.text,
+          api,
+          workspace,
+          ...(readClipboard ? { readClipboard } : {}),
+        });
+        input = { ...input, text: res.nextText, sel: 0 };
+        status = res.status || '';
+      } catch (err) {
+        status = `Paste failed: ${err?.message ?? err}`;
+      } finally {
+        pasting = false;
+        draw();
+      }
+    };
+
+    const onKey = async (rawStr, rawKey = {}) => {
+      const collected = pasteCollector.feed(rawStr, rawKey);
+      if (collected.type === 'buffering') return;
+      if (collected.type === 'paste') {
+        if (!approvalMode) {
+          await applyPastedText(collected.text);
+        }
+        return;
+      }
+
+      const [str, decodedKey] = decodeExtendedKey(rawStr, rawKey);
+      const key = decodedKey ?? {};
       const normKey = isEscapeKey(str, key) && key?.name !== 'escape' ? { ...key, name: 'escape' } : key;
       if (normKey.ctrl && normKey.name === 'c') return stop();
 
@@ -604,6 +666,11 @@ export async function runChat({
           return;
         }
         return draw();
+      }
+
+      if (isPasteShortcut(str, normKey)) {
+        await applyClipboardPaste();
+        return;
       }
 
       const open = suggestions(input, sources).items.length > 0;

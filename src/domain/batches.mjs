@@ -208,6 +208,26 @@ export function buildBatchDraft(goal, steps = []) {
 }
 
 /**
+ * Sets the agent (engine) and model every task runs with. Empty values leave each task's own choice;
+ * a task whose engine changes drops its old model (it belonged to the other engine).
+ * @param {Array<{ engine?: string, model?: string }>} tasks
+ * @param {{ engine?: string, model?: string }} opts
+ */
+export function applyRunOptions(tasks, { engine = '', model = '' } = {}) {
+  const eng = String(engine ?? '').trim();
+  const mod = String(model ?? '').trim();
+  return (tasks ?? []).map((t) => {
+    const next = { ...t };
+    if (eng) {
+      if (next.engine && next.engine !== eng) delete next.model;
+      next.engine = eng;
+    }
+    if (mod) next.model = mod;
+    return next;
+  });
+}
+
+/**
  * Computes progress metrics, control flags, and per-wave counts for a batch.
  * @param {{ status?: string, integrationBranch?: string, integration_branch?: string, tasks?: Array<{ wave?: number, status?: string }> }} batch
  * @returns {{

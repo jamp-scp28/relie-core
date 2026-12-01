@@ -830,7 +830,7 @@ describe('runCockpit', () => {
     await tick();
     const trOut = stripAnsi(output);
     assert.match(trOut, /Goal Second \[claude\]|Goal Transcript \[claude\]/);
-    assert.match(trOut, /↑\/↓ PgUp\/PgDn scroll · X close session · Esc back/);
+    assert.match(trOut, /↑\/↓ scroll · Enter chat · w window · X close · Esc/);
 
     // 'X' then 'y' in Transcript closes the session via offline setStatus fallback
     output = '';

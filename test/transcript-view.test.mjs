@@ -48,7 +48,7 @@ describe('renderTranscript', () => {
 
     assert.equal(lines.length, 20);
     assert.match(lines[0], /Auth middleware \[claude\] \(running\)/);
-    assert.match(lines[19], /^↑\/↓ PgUp\/PgDn scroll · X close/);
+    assert.match(lines[19], /^↑\/↓ scroll · Enter chat/);
 
     assert.ok(lines.some((l) => l === 'user:'));
     assert.ok(lines.some((l) => l === 'assistant:'));
@@ -73,7 +73,7 @@ describe('renderTranscript', () => {
     assert.equal(lines.length, 10);
     assert.match(lines[0], /Short \[codex\] \(idle\)/);
     assert.ok(lines.some((l) => l === '(no turns)'));
-    assert.equal(lines[9], '↑/↓ PgUp/PgDn scroll · X close session · Esc back');
+    assert.equal(lines[9], '↑/↓ scroll · Enter chat · w window · X close · Esc');
   });
 
   it('scrolls through wrapped lines and clamps out-of-bounds scroll', () => {

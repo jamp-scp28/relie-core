@@ -5,7 +5,7 @@ import { createFixture } from './fixtures/schema.mjs';
 import { createSession, addTurn } from '../src/infra/db/sessions.mjs';
 import { addGoal } from '../src/infra/db/goals.mjs';
 import { createApi, modelSettingKey } from '../src/infra/api.mjs';
-import { buildSources, currentToken, emptyInput, fuzzyScore, inputKey, renderSuggestions, suggestions } from '../src/app/input.mjs';
+import { buildSources, currentToken, decodeExtendedKey, emptyInput, fuzzyScore, inputKey, renderSuggestions, suggestions } from '../src/app/input.mjs';
 import { composeKey, goalTitle, newComposer, renderComposer, toggleGoal } from '../src/app/compose.mjs';
 import { buildSessionList, jumpProject, matchesFilter, renderSessionList } from '../src/app/views/sessions.mjs';
 import { windowCommand, openInNewWindow } from '../src/app/windows.mjs';
@@ -363,6 +363,37 @@ describe('cockpit w / W never open in the cockpit window', () => {
     assert.match(out(), /No terminal to open a new window/);
     stdin.write('q');
     await done;
+  });
+
+  it('Shift shortcuts still work when the terminal reports keys as CSI-u (left on by a CLI)', async () => {
+    const specs = [];
+    const { stdin, done, out } = setup((spec) => (specs.push(spec), { cmd: 'wt.exe', args: [] }));
+    await tick();
+    stdin.write('\x1b[120;2u'); // Shift+X in the kitty keyboard protocol
+    await tick();
+    assert.match(out(), /Close session s-1 \(Raw one\)\? \[y\/N\]/);
+    stdin.write('\x1b[110u'); // 'n' -> cancel
+    await tick();
+    stdin.write('\x1b[119;2u'); // Shift+W
+    await tick();
+    assert.equal(specs[0]?.cmd, 'claude');
+    stdin.write('q');
+    await done;
+  });
+});
+
+describe('decodeExtendedKey', () => {
+  it('maps CSI-u reports to plain keys and leaves everything else alone', () => {
+    assert.deepEqual(decodeExtendedKey(undefined, { sequence: '\x1b[120;2u' })[0], 'X');
+    assert.deepEqual(decodeExtendedKey(undefined, { sequence: '\x1b[120u' })[0], 'x');
+    assert.equal(decodeExtendedKey(undefined, { sequence: '\x1b[13u' })[1].name, 'return');
+    assert.equal(decodeExtendedKey(undefined, { sequence: '\x1b[27u' })[1].name, 'escape');
+    const [str, key] = decodeExtendedKey(undefined, { sequence: '\x1b[99;5u' });
+    assert.equal(str, undefined);
+    assert.deepEqual([key.name, key.ctrl], ['c', true]);
+    const arrow = { name: 'up', sequence: '\x1b[A' };
+    assert.deepEqual(decodeExtendedKey(undefined, arrow), [undefined, arrow]);
+    assert.deepEqual(decodeExtendedKey('X', { name: 'x', shift: true, sequence: 'X' })[0], 'X');
   });
 });
 

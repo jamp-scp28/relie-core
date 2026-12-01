@@ -43,6 +43,49 @@ export function isEscapeKey(str, key) {
   return str === '\x1b' || str === '\x1b\x1b';
 }
 
+const CSI_U_SPECIAL = {
+  9: ['tab', '\t'],
+  13: ['return', '\r'],
+  27: ['escape', '\x1b'],
+  32: ['space', ' '],
+  127: ['backspace', '\x7f'],
+};
+
+/**
+ * Turns terminal "extended key" reports back into the plain (str, key) pair readline gives
+ * for ordinary typing. A claude/agy CLI that ran in this terminal can leave it in the kitty
+ * keyboard protocol (CSI-u), where Shift+X arrives as `ESC[120;2u`; readline cannot parse
+ * that, so shifted shortcuts (X, W, R...) silently stopped working.
+ * Anything that is not a CSI-u report is returned unchanged.
+ */
+export function decodeExtendedKey(str, key) {
+  const seq = typeof key?.sequence === 'string' ? key.sequence : (typeof str === 'string' ? str : '');
+  const m = /^\x1b\[(\d+)(?::\d*)*(?:;(\d+)(?::\d+)?)?(?:;[\d:]*)?u$/.exec(seq);
+  if (!m) return [str, key];
+  const code = Number.parseInt(m[1], 10);
+  const mods = Math.max(0, (Number.parseInt(m[2] ?? '1', 10) || 1) - 1);
+  const shift = Boolean(mods & 1);
+  const meta = Boolean(mods & 2);
+  const ctrl = Boolean(mods & 4);
+  const special = CSI_U_SPECIAL[code];
+  if (special) {
+    return [special[1], { name: special[0], sequence: special[1], shift, ctrl, meta }];
+  }
+  if (!Number.isFinite(code) || code < 32 || code > 0x10ffff) return [str, key];
+  let ch = String.fromCodePoint(code);
+  if (shift && ch.toLowerCase() !== ch.toUpperCase()) ch = ch.toUpperCase();
+  const lower = ch.toLowerCase();
+  const name = /^[a-z0-9]$/.test(lower) ? lower : undefined;
+  return [ctrl || meta ? undefined : ch, { name, sequence: ch, shift: shift || ch !== lower, ctrl, meta }];
+}
+
+/**
+ * Written when a TUI takes (or takes back) the terminal: turns off the kitty keyboard
+ * protocol (`CSI = 0 ; 1 u`, plus a few stack pops) and xterm modifyOtherKeys (`CSI > 4 m`)
+ * in case a CLI that ran here left them on. Terminals that don't know them ignore them.
+ */
+export const RESET_KEY_MODES = '\x1b[=0;1u\x1b[<u\x1b[<u\x1b[<u\x1b[>4m';
+
 export function emptyInput(text = '') {
   return { text, sel: 0, dismissed: -1 };
 }
@@ -140,7 +183,13 @@ export function inputKey(state, str, key = {}, sources = {}) {
   }
 
   if (name === 'return' || name === 'enter') {
+    if (key?.shift || key?.meta) {
+      return { state: { ...st, text: `${st.text}\n`, sel: 0 }, handled: true };
+    }
     return { state: st, submit: st.text.trim(), handled: true };
+  }
+  if (key?.ctrl && name === 'j') {
+    return { state: { ...st, text: `${st.text}\n`, sel: 0 }, handled: true };
   }
   if (name === 'escape') {
     return { state: st, cancel: true, handled: true };
@@ -156,7 +205,7 @@ export function inputKey(state, str, key = {}, sources = {}) {
     return { state: { ...st, text, sel: 0 }, handled: true };
   }
   if (isPrintable(str, key)) {
-    const text = st.text + str.replace(/\r?\n/g, ' ');
+    const text = st.text + str.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     // Typing past a dismissed token re-enables completion for the next one.
     return { state: { ...st, text, sel: 0 }, handled: true };
   }
@@ -176,7 +225,8 @@ export function renderInputLine(state, { width = 80, prompt = '› ', placeholde
   if (!text && placeholder) {
     return `${ANSI.bold}${prompt}${ANSI.reset}${ANSI.reverse} ${ANSI.reset}${ANSI.dim}${clip(placeholder, avail - 1)}${ANSI.reset}`;
   }
-  const visible = text.length > avail ? `…${text.slice(text.length - avail + 1)}` : text;
+  const display = text.replace(/\r?\n/g, ' ↵ ');
+  const visible = display.length > avail ? `…${display.slice(display.length - avail + 1)}` : display;
   return `${ANSI.bold}${prompt}${ANSI.reset}${visible}${ANSI.reverse} ${ANSI.reset}`;
 }
 

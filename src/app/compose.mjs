@@ -166,6 +166,6 @@ export function renderComposer(c, { width = 80, sources = {}, status = '' } = {}
   ];
   if (c.error) lines.push(`${ANSI.yellow}${c.error}${ANSI.reset}`);
   if (status) lines.push(`${ANSI.yellow}${status}${ANSI.reset}`);
-  lines.push(`${ANSI.dim}Enter launch · Esc cancel · Ctrl+U clear · Ctrl+W delete word${ANSI.reset}`);
+  lines.push(`${ANSI.dim}Enter launch · Alt+V/Ctrl+V paste image · Esc cancel · Ctrl+U clear · Ctrl+W delete word${ANSI.reset}`);
   return lines.join('\n');
 }

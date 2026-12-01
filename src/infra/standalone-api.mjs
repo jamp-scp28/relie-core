@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, extname, join } from 'node:path';
 import { isClosed, isOpen } from '../domain/goals.mjs';
 import { clearActivity, readActivity } from './activity.mjs';
 import { createApi, RelieApiError } from './api.mjs';
@@ -157,6 +157,35 @@ export async function connectApi({ db, workspace = null, env = process.env } = {
   const httpApi = createApi({ workspace });
   if (await httpApi.reachable()) return httpApi;
   return createStandaloneApi({ db, workspace, env });
+}
+
+const ALLOWED_ATTACHMENT_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'txt', 'md']);
+
+/**
+ * Saves an image or offloaded text attachment to `<workspace>/downloads/attachments/<name>`,
+ * matching Relie server's `save_attachment` rules, and returns `{ path }`.
+ */
+export function saveWorkspaceAttachment(workspace, name, bytes) {
+  if (!workspace) {
+    throw new RelieApiError('Workspace path is required to save attachments', 400);
+  }
+  const rawName = basename(String(name ?? '').replace(/\\/g, '/')).replace(/[^\w.\-]/g, '_');
+  const ext = extname(rawName).slice(1).toLowerCase();
+  if (!ALLOWED_ATTACHMENT_EXTS.has(ext)) {
+    throw new RelieApiError('Only images (png, jpg, gif, webp) or text (txt, md) can be attached', 400);
+  }
+  const stem = rawName.slice(0, rawName.length - ext.length - 1) || 'attachment';
+  const dir = join(workspace, 'downloads', 'attachments');
+  mkdirSync(dir, { recursive: true });
+  let candidate = `${stem}.${ext}`;
+  let idx = 1;
+  while (existsSync(join(dir, candidate))) {
+    candidate = `${stem}-${idx}.${ext}`;
+    idx += 1;
+  }
+  const data = typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : bytes;
+  writeFileSync(join(dir, candidate), data);
+  return { path: `downloads/attachments/${candidate}` };
 }
 
 /**
@@ -499,6 +528,12 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
       } catch {
         return {};
       }
+    },
+
+    attach: async (name, bytes) => saveWorkspaceAttachment(workspace, name, bytes),
+
+    attachFromClipboard: async () => {
+      throw new RelieApiError('Clipboard image capture requires the Relie desktop app', 501);
     },
   };
 

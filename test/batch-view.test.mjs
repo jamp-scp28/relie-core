@@ -5,6 +5,7 @@ import {
   batchDraftKey,
   renderBatchView,
   batchViewKey,
+  batchLaunchRequest,
 } from '../src/app/views/batch.mjs';
 
 function stripAnsi(str) {
@@ -54,7 +55,7 @@ describe('renderBatchDraft', () => {
     assert.match(plain, /> \[run\]\s+W1 Create batch view \(relie-core\)/);
     assert.match(plain, /  \[skip\] W2 Wire cockpit handlers \(relie-core\)/);
     assert.match(plain, /Adjusted wave/);
-    assert.match(plain, /Space skip · \+\/- wave · \[\/\] concurrency · Enter launch · Esc cancel/);
+    assert.match(plain, /Space skip · \+\/- wave · \[\/\] concurrency · e agent · m\/M model · Enter launch · Esc cancel/);
   });
 
   it('renders empty tasks placeholder and truncates when height is constrained', () => {
@@ -208,5 +209,61 @@ describe('batchViewKey', () => {
     assert.equal(batchViewKey({ batch: null, cursor: 0 }, 'M').intent, null);
     assert.equal(batchViewKey({ batch: { id: 1, tasks: [] }, cursor: 0 }, 'v').intent, null);
     assert.deepEqual(batchViewKey({ batch: null, cursor: 0 }, '\x1b').intent, { type: 'back' });
+  });
+});
+
+describe('Batch Draft agent and model', () => {
+  const MODELS = { claude: [{ id: 'sonnet', label: 'Sonnet' }, { id: 'opus', label: 'Opus' }], agy: [{ id: 'gemini-pro', label: 'Gemini Pro' }] };
+  const draft = {
+    ...BASE_DRAFT,
+    models: MODELS,
+    tasks: BASE_DRAFT.tasks.map((t) => ({ ...t, prompt: t.title, engine: 'claude' })),
+  };
+
+  it('shows the agent and model, defaulting to the tasks engine and the CLI default', () => {
+    const out = stripAnsi(renderBatchDraft({ draft }));
+    assert.ok(out.includes('agent: claude'));
+    assert.ok(out.includes('model: Default (CLI)'));
+    assert.ok(out.includes('e agent'));
+    assert.ok(out.includes('m/M model'));
+  });
+
+  it('m / M cycle the model forward and back, wrapping around', () => {
+    let state = { draft, cursor: 0 };
+    state = batchDraftKey(state, 'm').state;
+    assert.equal(state.draft.model, 'sonnet');
+    state = batchDraftKey(state, 'm').state;
+    assert.equal(state.draft.model, 'opus');
+    state = batchDraftKey(state, 'm').state;
+    assert.equal(state.draft.model, '');
+    state = batchDraftKey(state, { name: 'm', shift: true, sequence: 'M' }).state;
+    assert.equal(state.draft.model, 'opus');
+    assert.ok(stripAnsi(renderBatchDraft(state)).includes('model: Opus'));
+  });
+
+  it('e cycles the agent and resets the model', () => {
+    let state = { draft: { ...draft, model: 'opus' }, cursor: 0 };
+    state = batchDraftKey(state, 'e').state;
+    assert.equal(state.draft.engine, 'agy');
+    assert.equal(state.draft.model, '');
+    state = batchDraftKey(state, 'm').state;
+    assert.equal(state.draft.model, 'gemini-pro');
+    state = batchDraftKey(state, 'e').state;
+    assert.equal(state.draft.engine, 'claude');
+  });
+
+  it('launch request runs active tasks with the chosen agent and model', () => {
+    const req = batchLaunchRequest({ ...draft, engine: 'agy', model: 'gemini-pro' });
+    assert.equal(req.goalId, 108);
+    assert.equal(req.maxConcurrency, 2);
+    assert.equal(req.tasks.length, 1);
+    assert.equal(req.tasks[0].engine, 'agy');
+    assert.equal(req.tasks[0].model, 'gemini-pro');
+  });
+
+  it('launch request leaves the model out when it is the CLI default', () => {
+    const req = batchLaunchRequest(draft);
+    assert.equal(req.tasks[0].engine, 'claude');
+    assert.ok(!('model' in req.tasks[0]));
   });
 });

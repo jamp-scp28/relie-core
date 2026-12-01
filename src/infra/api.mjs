@@ -56,7 +56,7 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     return a;
   };
 
-  const call = async (method, path, body) => {
+  const request = async (method, path, { body, contentType } = {}) => {
     const { port, token } = resolved();
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -65,8 +65,8 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     try {
       res = await fetchImpl(`http://127.0.0.1:${port}/api${path}`, {
         method,
-        headers: { 'x-relie-token': token, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
+        headers: { 'x-relie-token': token, ...(contentType ? { 'content-type': contentType } : {}) },
+        body,
         signal: ctrl.signal,
       });
     } catch (err) {
@@ -89,6 +89,18 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     }
     return json;
   };
+
+  const call = (method, path, body) =>
+    request(method, path, {
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      contentType: body !== undefined ? 'application/json' : undefined,
+    });
+
+  const callRaw = (method, path, bytes) =>
+    request(method, path, {
+      body: bytes,
+      contentType: 'application/octet-stream',
+    });
 
   const batchAction = (id, action) => call('POST', `/batches/${encodeURIComponent(id)}/${action}`, {});
 
@@ -207,6 +219,10 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
       call('PATCH', `/tasks/${encodeURIComponent(id)}`, { done: Boolean(done) }),
     /** Returns usage pool status for every engine (`claude`, `agy`). */
     limits: () => call('GET', '/limits'),
+    /** Uploads raw image or text bytes to `downloads/attachments/` and returns `{ path }`. */
+    attach: (name, bytes) => callRaw('POST', `/attachments?name=${encodeURIComponent(name)}`, bytes),
+    /** Asks the Relie server to capture an image from the OS clipboard into `downloads/attachments/`. */
+    attachFromClipboard: () => call('POST', '/attachments/clipboard', {}),
   };
 }
 

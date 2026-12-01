@@ -691,6 +691,21 @@ describe('CLI batch and step commands', () => {
     assert.equal(calls[0].req.tasks.length, 2);
     assert.equal(calls[0].req.tasks[0].wave, 1);
     assert.equal(calls[0].req.tasks[1].wave, 2);
+    assert.ok(calls[0].req.tasks.every((t) => t.model === undefined));
+
+    // batch start --engine/--model: every task runs with the chosen agent and model
+    const pickRes = await invoke(
+      db,
+      ['batch', 'start', '--goal', String(goalId), '--engine', 'agy', '--model', 'gemini-pro'],
+      { api },
+    );
+    assert.equal(pickRes.code, 0);
+    const picked = calls.filter((c) => c.op === 'startBatch').at(-1).req;
+    assert.ok(picked.tasks.every((t) => t.engine === 'agy' && t.model === 'gemini-pro'));
+
+    const badEngine = await invoke(db, ['batch', 'start', '--goal', String(goalId), '--engine', 'gpt'], { api });
+    assert.equal(badEngine.code, 1);
+    assert.ok(badEngine.stderr.includes('Invalid engine'));
 
     // batch merge|cancel|resolve
     const mergeRes = await invoke(db, ['batch', 'merge', '10'], { api });

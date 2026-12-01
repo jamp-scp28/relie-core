@@ -1,4 +1,5 @@
-import { buildBatchDraft } from '../../domain/batches.mjs';
+import { applyRunOptions, buildBatchDraft } from '../../domain/batches.mjs';
+import { ENGINES } from '../../app/compose.mjs';
 import { GOAL_STATUSES, isValidStatus } from '../../domain/goals.mjs';
 import { buildBrief } from '../../app/brief.mjs';
 import { runChat } from '../../app/chat.mjs';
@@ -294,7 +295,7 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
 
   if (sub === 'start') {
     if (values.goal == null) {
-      throw new CliError('Usage: relie batch start --goal <id> [--concurrency 3]');
+      throw new CliError('Usage: relie batch start --goal <id> [--concurrency 3] [--engine claude|agy] [--model <id>]');
     }
     const goalId = parsePositiveInt(values.goal, 'goal id');
     const maxConcurrency =
@@ -308,7 +309,13 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
     if (steps.length === 0) {
       throw new CliError(`Goal #${goalId} has no open step proposals`);
     }
-    const draft = { ...buildBatchDraft(goal, steps), maxConcurrency };
+    const engine = values.engine != null ? String(values.engine).trim().toLowerCase() : '';
+    if (engine && !ENGINES.includes(engine)) {
+      throw new CliError(`Invalid engine: ${values.engine} (use ${ENGINES.join(' or ')})`);
+    }
+    const model = values.model != null ? String(values.model).trim() : '';
+    const base = buildBatchDraft(goal, steps);
+    const draft = { ...base, maxConcurrency, tasks: applyRunOptions(base.tasks, { engine, model }) };
     const api = requireDesktopApi(ctx);
     const result = await api.startBatch(draft);
     const batch = result?.batch ?? result;
