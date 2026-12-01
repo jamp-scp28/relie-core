@@ -132,6 +132,7 @@ export function renderChat({
   approvalMode = false,
   starting = false,
   spinnerIndex = 0,
+  activity = null,
   width = 80,
   height = 24,
 } = {}) {
@@ -140,7 +141,13 @@ export function renderChat({
   const title = session.shortTitle || session.title || session.id || 'Chat';
   const running = Boolean(starting || session.status === 'running');
   const head = `${ANSI.bold}${title}${ANSI.reset} ${ANSI.dim}[${session.engine ?? '?'}] ${session.project ?? 'General'}${session.goalId ? ` · goal #${session.goalId}` : ''}${ANSI.reset} ${running ? `${ANSI.green}● running${ANSI.reset}` : `${ANSI.dim}(${session.status ?? '?'})${ANSI.reset}`}`;
+  const step =
+    running && activity && typeof activity === 'object'
+      ? String(activity.activeStep ?? activity.step ?? '').trim().replace(/\s+/g, ' ')
+      : '';
+  const activityLine = step ? `${ANSI.dim}${clip(`↳ ${step}`, w)}${ANSI.reset}` : null;
   const rule = `${ANSI.dim}${'─'.repeat(w)}${ANSI.reset}`;
+  const header = activityLine ? [head, activityLine, rule] : [head, rule];
 
   if (approvalMode && approvals.length > 0) {
     const panelLines = renderApprovalsView({
@@ -152,10 +159,10 @@ export function renderChat({
       rule,
       `${ANSI.dim}Ctrl+A / Esc back to chat · Ctrl+C exit${ANSI.reset}`,
     ];
-    const bodyHeight = Math.max(1, h - 2 - footer.length);
+    const bodyHeight = Math.max(1, h - header.length - footer.length);
     const body = panelLines.slice(0, bodyHeight);
     while (body.length < bodyHeight) body.push('');
-    return [head, rule, ...body, ...footer].join('\n');
+    return [...header, ...body, ...footer].join('\n');
   }
 
   const queueLines = [];
@@ -189,7 +196,7 @@ export function renderChat({
       ? `${ANSI.yellow}${status}${ANSI.reset}`
       : `${ANSI.dim}Enter send · /stop /close /queue /goal · PgUp/PgDn scroll · Esc/Ctrl+C close${ANSI.reset}`,
   ];
-  const bodyHeight = Math.max(1, h - 2 - footer.length);
+  const bodyHeight = Math.max(1, h - header.length - footer.length);
   const all = buildTranscriptLines(turns, w);
   if (running) {
     const frame = SPINNER_FRAMES[((spinnerIndex % SPINNER_FRAMES.length) + SPINNER_FRAMES.length) % SPINNER_FRAMES.length];
@@ -201,7 +208,7 @@ export function renderChat({
   const end = all.length - s;
   const body = all.slice(Math.max(0, end - bodyHeight), end);
   while (body.length < bodyHeight) body.unshift('');
-  return [head, rule, ...body, ...footer].join('\n');
+  return [...header, ...body, ...footer].join('\n');
 }
 
 function setRaw(stdin, on) {
@@ -244,6 +251,7 @@ export async function runChat({
   let starting = false;
   let startingTurnCount = dbTurns.length;
   let spinnerIndex = 0;
+  let activity = null;
   let queue = [];
   let approvals = [];
   let approvalMode = false;
@@ -276,6 +284,7 @@ export async function runChat({
         approvalMode,
         starting,
         spinnerIndex,
+        activity,
         width: stdout.columns,
         height: stdout.rows,
       })}`,
@@ -302,6 +311,24 @@ export async function runChat({
     }
   };
 
+  const syncActivity = async () => {
+    if (!isActive()) {
+      const had = activity !== null;
+      activity = null;
+      return had;
+    }
+    if (!api?.available?.() || typeof api.getActivity !== 'function') return false;
+    try {
+      const next = await api.getActivity(id);
+      const prevStep = activity?.activeStep ?? activity?.step ?? '';
+      const nextStep = next?.activeStep ?? next?.step ?? '';
+      activity = next ?? null;
+      return prevStep !== nextStep;
+    } catch {
+      return false;
+    }
+  };
+
   // Completion lists and pending approvals come from the server; the window works without them.
   if (api?.available?.()) {
     Promise.all([
@@ -309,6 +336,7 @@ export async function runChat({
       api.links?.().catch(() => []) ?? [],
       api.plugins?.().catch(() => []) ?? [],
       syncApprovals(),
+      syncActivity(),
     ]).then(([skills, links, plugins]) => {
       sources = buildSources({
         skills: [...BUILTIN_COMMANDS, ...(Array.isArray(skills) ? skills : [])],
@@ -403,15 +431,20 @@ export async function runChat({
       }
 
       const nowActive = isActive();
+      const hadActivity = !nowActive && activity !== null;
       if (nowActive) ensureSpinner();
-      else stopSpinner();
+      else {
+        stopSpinner();
+        activity = null;
+      }
 
       return (
         nextDbTurns.length !== prevDbLen ||
         nextDisplayed.length !== prevDisplayedLen ||
         nextDbTurns.at(-1)?.text !== prevLastText ||
         session.status !== prevStatus ||
-        nowActive !== wasActive
+        nowActive !== wasActive ||
+        hadActivity
       );
     };
 
@@ -437,7 +470,8 @@ export async function runChat({
           dbChanged = syncFromDb();
         }
         const approvalsChanged = api?.isStandalone ? false : await syncApprovals();
-        if (!stopped && (dbChanged || approvalsChanged)) draw();
+        const activityChanged = await syncActivity();
+        if (!stopped && (dbChanged || approvalsChanged || activityChanged)) draw();
         schedulePoll();
       }, currentPollMs());
     };
