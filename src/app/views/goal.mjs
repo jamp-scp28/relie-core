@@ -1,4 +1,5 @@
 import { isEscapeKey } from '../input.mjs';
+import { parseWaveTag, shouldOfferBatchRun, stepSummary, summarizeBatch } from '../../domain/batches.mjs';
 import { formatActivityLine, spinnerChar } from './sessions.mjs';
 
 const ANSI = {
@@ -58,6 +59,15 @@ function normalizeKey(key) {
   return '';
 }
 
+/** Returns true when a gate proposal represents a push gate (handled via approveProposal). */
+export function isPushGate(gate) {
+  if (!gate) return false;
+  if (typeof gate === 'object' && (gate.gateKind === 'push' || gate.kind === 'push')) return true;
+  const raw = typeof gate === 'string' ? gate : (gate.text ?? gate.title ?? gate.summary ?? '');
+  const clean = String(raw).replace(/^(\[Gate\])+\s*/i, '').trim();
+  return /^push\b/i.test(clean);
+}
+
 function formatGate(g) {
   if (typeof g === 'string') return g;
   if (!g || typeof g !== 'object') return '';
@@ -66,6 +76,37 @@ function formatGate(g) {
     .trim();
   const idPrefix = g.id != null ? `#${g.id} ` : '';
   return `${idPrefix}${raw}`.trim();
+}
+
+function formatStepLine(step, selected) {
+  const marker = selected ? '>' : ' ';
+  const rawText = typeof step === 'string' ? step : (step?.text ?? step?.shortTitle ?? step?.title ?? '');
+  const titleText = typeof step === 'object' && step !== null ? (step.title ?? '') : '';
+  const wave = parseWaveTag(rawText).wave ?? (titleText ? parseWaveTag(titleText).wave : null) ?? step?.wave ?? null;
+  const { headline } = stepSummary(rawText);
+  const label = oneLine(headline || rawText, 85);
+  const waveTag = wave != null ? `${ANSI.cyan}[W${wave}]${ANSI.reset} ` : '';
+  const idTag = step?.id != null ? `${ANSI.dim}#${step.id}${ANSI.reset} ` : '';
+  return `  ${marker} ${waveTag}${idTag}${label}`;
+}
+
+function formatBatchLine(batch) {
+  const sum = summarizeBatch(batch);
+  const status = batch?.status ?? 'running';
+  const idTag = batch?.id != null ? `#${batch.id} ` : '';
+  const title = batch?.title ? `${oneLine(batch.title, 40)} · ` : '';
+  const extras = [
+    sum.running > 0 ? `${ANSI.green}${sum.running} running${ANSI.reset}` : '',
+    sum.failed > 0 ? `${ANSI.yellow}${sum.failed} failed${ANSI.reset}` : '',
+  ]
+    .filter(Boolean)
+    .join(` ${ANSI.dim}·${ANSI.reset} `);
+  const extraStr = extras ? ` ${ANSI.dim}·${ANSI.reset} ${extras}` : '';
+  const waveSummary =
+    sum.waves.length > 0
+      ? ` ${ANSI.dim}· ${sum.waves.map((w) => `W${w.wave}:${w.completed}/${w.total}`).join(' ')}${ANSI.reset}`
+      : '';
+  return `  ${ANSI.magenta}•${ANSI.reset} ${idTag}[${status}] ${title}${sum.completed}/${sum.total} (${sum.percent}%)${extraStr}${waveSummary}`;
 }
 
 function formatClaim(c) {
@@ -78,7 +119,7 @@ function formatClaim(c) {
 
 /**
  * Pure renderer for the Goal Detail sub-view:
- * shows goal metadata (including autopilot), gates, claims, related/running sessions,
+ * shows goal metadata (including autopilot), gates, steps, batches, claims, related/running sessions,
  * and keybinding hints.
  */
 export function renderGoalView({
@@ -86,7 +127,11 @@ export function renderGoalView({
   sessions = [],
   claims = [],
   gates = [],
+  steps = [],
+  batches = [],
   cursor = 0,
+  stepCursor = 0,
+  gateCursor = 0,
   height = null,
   width = null,
   now = null,
@@ -113,10 +158,32 @@ export function renderGoalView({
 
   const gatesLines = [];
   if (gates.length > 0) {
+    const safeGateCur = Math.max(0, Math.min(gates.length - 1, Number.isInteger(gateCursor) ? gateCursor : 0));
     gatesLines.push('', `${ANSI.bold}${ANSI.yellow}Gates (${gates.length})${ANSI.reset}`);
-    for (const g of gates) {
-      const text = formatGate(g);
-      if (text) gatesLines.push(`  ${ANSI.yellow}•${ANSI.reset} ${oneLine(text, 95)}`);
+    for (let i = 0; i < gates.length; i += 1) {
+      const text = formatGate(gates[i]);
+      if (text) {
+        const marker = gates.length > 1 && i === safeGateCur ? `${ANSI.yellow}>${ANSI.reset}` : `${ANSI.yellow}•${ANSI.reset}`;
+        gatesLines.push(`  ${marker} ${oneLine(text, 95)}`);
+      }
+    }
+  }
+
+  const stepsLines = [];
+  if (steps.length > 0) {
+    const safeStepCur = Math.max(0, Math.min(steps.length - 1, Number.isInteger(stepCursor) ? stepCursor : 0));
+    const draftHint = shouldOfferBatchRun(steps) ? ` ${ANSI.dim}(B batch draft)${ANSI.reset}` : '';
+    stepsLines.push('', `${ANSI.bold}${ANSI.green}Steps (${steps.length})${ANSI.reset}${draftHint}`);
+    for (let i = 0; i < steps.length; i += 1) {
+      stepsLines.push(formatStepLine(steps[i], i === safeStepCur));
+    }
+  }
+
+  const batchesLines = [];
+  if (batches.length > 0) {
+    batchesLines.push('', `${ANSI.bold}${ANSI.magenta}Batches (${batches.length})${ANSI.reset} ${ANSI.dim}(b latest)${ANSI.reset}`);
+    for (const b of batches) {
+      batchesLines.push(formatBatchLine(b));
     }
   }
 
@@ -135,6 +202,8 @@ export function renderGoalView({
   const overhead =
     header.length +
     gatesLines.length +
+    stepsLines.length +
+    batchesLines.length +
     claimsLines.length +
     sessionsHeader.length +
     footerLines;
@@ -182,6 +251,8 @@ export function renderGoalView({
   const lines = [
     ...header,
     ...gatesLines,
+    ...stepsLines,
+    ...batchesLines,
     ...claimsLines,
     ...sessionsHeader,
     ...body,
@@ -191,7 +262,7 @@ export function renderGoalView({
     lines.push(`${ANSI.yellow}${statusMessage}${ANSI.reset}`);
   }
   lines.push(
-    `${ANSI.dim}↑/↓ move · n new session · s status · c close · r reopen · A autopilot · N note · G gate · v/→ transcript · w window · X close session · Enter chat · R raw CLI · Esc back${ANSI.reset}`,
+    `${ANSI.dim}↑/↓ move · n new session · s status · c close · r reopen · A autopilot · N note · G gate · a approve · D dismiss · B batch draft · b batch · v/→ transcript · w window · X close session · Enter chat · R raw CLI · Esc back${ANSI.reset}`,
   );
   return lines.join('\n');
 }
@@ -230,7 +301,33 @@ export function goalViewKey(state = {}, key) {
       return { state, intent: { type: 'addNote', goal } };
     }
     if (raw === 'G') {
-      return { state, intent: { type: 'gateAction', goal, gates: state?.gates ?? [] } };
+      const gates = state?.gates ?? [];
+      const gateCur = Number.isInteger(state?.gateCursor) ? state.gateCursor : 0;
+      const safeGateCur = gates.length > 0 ? Math.max(0, Math.min(gates.length - 1, gateCur)) : -1;
+      const gate = safeGateCur >= 0 ? gates[safeGateCur] : null;
+      return { state, intent: { type: 'gateAction', goal, gates, gate } };
+    }
+    const steps = state?.steps ?? [];
+    const stepCur = Number.isInteger(state?.stepCursor) ? state.stepCursor : 0;
+    const safeStepCur = steps.length > 0 ? Math.max(0, Math.min(steps.length - 1, stepCur)) : -1;
+    const selectedStep = safeStepCur >= 0 ? steps[safeStepCur] : null;
+    if (raw === 'a') {
+      if (!selectedStep) return { state, intent: null };
+      return { state, intent: { type: 'approveStep', goal, step: selectedStep } };
+    }
+    if (raw === 'D') {
+      if (!selectedStep) return { state, intent: null };
+      return { state, intent: { type: 'dismissStep', goal, step: selectedStep } };
+    }
+    if (raw === 'B') {
+      if (!shouldOfferBatchRun(steps)) return { state, intent: null };
+      return { state, intent: { type: 'openBatchDraft', goal, steps } };
+    }
+    if (raw === 'b') {
+      const batches = state?.batches ?? [];
+      const latest = batches[0] ?? null;
+      if (!latest) return { state, intent: null };
+      return { state, intent: { type: 'openBatch', goal, batch: latest } };
     }
   }
 

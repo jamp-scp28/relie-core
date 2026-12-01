@@ -1030,4 +1030,185 @@ describe('runCockpit', () => {
     stdin.write('q');
     await done;
   });
+
+  it('loads proposals and batches in goal view, routes step/gate/batch intents to api.*, and refreshes while a batch is running', async () => {
+    const db = createFixture();
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
+    const goalId = addGoal(db, { project: 'Relie', title: 'Wire batch cockpit', now: '2026-01-01T10:00:00Z' });
+    createSession(db, {
+      id: 's-goal',
+      title: 'Goal session',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T10:00:00Z',
+    });
+    db.prepare('UPDATE sessions SET goal_id = ? WHERE id = ?').run(goalId, 's-goal');
+    addTurn(db, { session: 's-goal', role: 'user', text: 'Run batch', now: '2026-01-01T10:00:05Z' });
+
+    // Seed pending step proposals and a push gate
+    db.prepare(
+      "INSERT INTO proposals (id, session_id, text, created_at, goal_id, kind) VALUES (101, 's-goal', '[Wave 1] First step', '2026-01-01T10:01:00Z', ?, 'step')",
+    ).run(goalId);
+    db.prepare(
+      "INSERT INTO proposals (id, session_id, text, created_at, goal_id, kind) VALUES (102, 's-goal', '[Wave 2] Second step', '2026-01-01T10:02:00Z', ?, 'step')",
+    ).run(goalId);
+    db.prepare(
+      "INSERT INTO proposals (id, session_id, text, created_at, goal_id, kind) VALUES (201, 's-goal', '[Gate] Push relie-core: 1 commit(s) ahead of origin/main.', '2026-01-01T10:03:00Z', ?, 'gate')",
+    ).run(goalId);
+
+    // Seed a running batch with a task linked to s-goal
+    db.prepare(
+      `INSERT INTO batches (id, goal_id, source_session_id, title, project, status, max_concurrency, created_at, updated_at)
+       VALUES (42, ?, 's-goal', 'Batch 42', 'Relie', 'running', 3, '2026-01-01T10:04:00Z', '2026-01-01T10:04:00Z')`,
+    ).run(goalId);
+    db.prepare(
+      `INSERT INTO batch_tasks (id, batch_id, ord, wave, title, prompt, engine, status, session_id, created_at, updated_at)
+       VALUES (501, 42, 0, 1, 'Task 1', 'Do task 1', 'claude', 'running', 's-goal', '2026-01-01T10:04:00Z', '2026-01-01T10:04:00Z')`,
+    ).run();
+
+    const calls = [];
+    const fakeApi = {
+      available: () => true,
+      listApprovals: async () => [],
+      limits: async () => null,
+      listBatches: async () => [],
+      getBatch: async (id) => {
+        calls.push(['getBatch', id]);
+        return null;
+      },
+      listReviews: async (id) => {
+        calls.push(['listReviews', id]);
+        return { reviews: [] };
+      },
+      approveProposal: async (id) => {
+        calls.push(['approveProposal', id]);
+        return { ok: true };
+      },
+      dismissProposal: async (id) => {
+        calls.push(['dismissProposal', id]);
+        return { ok: true };
+      },
+      gateCommit: async (id) => {
+        calls.push(['gateCommit', id]);
+        return { ok: true };
+      },
+      startBatch: async (req) => {
+        calls.push(['startBatch', req]);
+        return { id: 43, batch: { id: 43, goalId, status: 'running', title: req.title, tasks: req.tasks.map((t, i) => ({ id: 600 + i, ...t, status: 'queued' })) } };
+      },
+      mergeBatch: async (id) => {
+        calls.push(['mergeBatch', id]);
+        return { ok: true };
+      },
+      cancelBatch: async (id) => {
+        calls.push(['cancelBatch', id]);
+        return { ok: true };
+      },
+      resolveBatch: async (id) => {
+        calls.push(['resolveBatch', id]);
+        return { ok: true };
+      },
+      startReview: async (id) => {
+        calls.push(['startReview', id]);
+        return { ok: true };
+      },
+      fixWave: async (id, reviewId) => {
+        calls.push(['fixWave', id, reviewId]);
+        return { ok: true };
+      },
+    };
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const frames = [];
+    stdout.on('data', (chunk) => {
+      frames.push(stripAnsi(chunk.toString('utf8')));
+    });
+
+    const done = runCockpit({ db, api: fakeApi, stdin, stdout, refreshMs: 40 });
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    await wait(25);
+
+    // Open Goal Detail with G
+    stdin.write('G');
+    await wait(25);
+    const goalOut = frames.at(-1) ?? '';
+    assert.match(goalOut, /Steps \(2\) \(B batch draft\)/);
+    assert.match(goalOut, /\[W2\] #102 Second step/);
+    assert.match(goalOut, /Batches \(1\) \(b latest\)/);
+    assert.match(goalOut, /#42 \[running\] Batch 42 · 0\/1 \(0%\) · 1 running/);
+
+    // Push gate G calls approveProposal (not gateCommit)
+    stdin.write('G');
+    await wait(25);
+    assert.deepEqual(calls.find((c) => c[0] === 'approveProposal'), ['approveProposal', 201]);
+
+    // 'a' approves first step (listProposals is newest-first: #102)
+    stdin.write('a');
+    await wait(25);
+    assert.ok(calls.some((c) => c[0] === 'approveProposal' && c[1] === 102));
+
+    // 'D' dismisses step
+    stdin.write('D');
+    await wait(25);
+    assert.ok(calls.some((c) => c[0] === 'dismissProposal' && c[1] === 102));
+
+    // 'B' opens Batch Draft, Enter launches startBatch and opens Batch Detail
+    stdin.write('B');
+    await wait(25);
+    assert.match(frames.at(-1) ?? '', /Batch Draft \(Goal #/);
+    stdin.write('\r');
+    await wait(25);
+    assert.ok(calls.some((c) => c[0] === 'startBatch'));
+    assert.match(frames.at(-1) ?? '', /Batch #43 \[running\]/);
+
+    // Esc back to Goal Detail, then 'b' opens latest batch (#42 from DB)
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await wait(25);
+    stdin.write('b');
+    await wait(25);
+    assert.match(frames.at(-1) ?? '', /Batch #42 \[running\]/);
+
+    // Batch actions route to api.*
+    stdin.write('M');
+    await wait(25);
+    stdin.write('x');
+    await wait(25);
+    stdin.write('R');
+    await wait(25);
+    stdin.write('r');
+    await wait(25);
+    stdin.write('F');
+    await wait(25);
+    assert.ok(calls.some((c) => c[0] === 'mergeBatch' && c[1] === 42));
+    assert.ok(calls.some((c) => c[0] === 'cancelBatch' && c[1] === 42));
+    assert.ok(calls.some((c) => c[0] === 'resolveBatch' && c[1] === 42));
+    assert.ok(calls.some((c) => c[0] === 'startReview' && c[1] === 42));
+    assert.ok(calls.some((c) => c[0] === 'fixWave' && c[1] === 42));
+
+    // 'v' opens task transcript, Esc returns to Batch Detail
+    stdin.write('v');
+    await wait(25);
+    assert.match(frames.at(-1) ?? '', /Run batch/);
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await wait(25);
+    assert.match(frames.at(-1) ?? '', /Batch #42 \[running\]/);
+
+    // Refresh timer updates batchDetail when DB changes while batch is running
+    const getBatchCallsBefore = calls.filter((c) => c[0] === 'getBatch').length;
+    db.prepare("UPDATE batch_tasks SET status = 'done' WHERE id = 501").run();
+    db.prepare("UPDATE batches SET status = 'completed' WHERE id = 42").run();
+    await wait(80);
+    const getBatchCallsAfter = calls.filter((c) => c[0] === 'getBatch').length;
+    assert.ok(getBatchCallsAfter > getBatchCallsBefore, 'expected refresh timer to poll running batch');
+    assert.match(frames.at(-1) ?? '', /Batch #42 \[completed\]/);
+
+    // Esc out of Batch Detail and Goal Detail, then quit
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await wait(25);
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await wait(25);
+    stdin.write('q');
+    await done;
+  });
 });
