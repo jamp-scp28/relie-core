@@ -1,56 +1,209 @@
 # relie-core
 
-Relie's brain as a dependency-free Node CLI (`node:sqlite`, Node >= 22.5). It shares `relie.db` with the desktop app.
+**Relie's brain as a dependency-free Node.js CLI and terminal cockpit.** Manage Claude Code and Antigravity (`agy`) sessions, goals, proposals, live chats, and parallel batches from any terminal—using the exact same `relie.db` as [Relie Desktop](https://github.com/jamp-scp28/relie), or completely standalone.
 
-- Layout mirrors `relie/server/src`: `src/domain`, `src/infra/db`, `src/app`, `src/api/cli`.
-- Never changes the DB layout: the desktop owns migrations. Refuses to write when `PRAGMA user_version` is newer than `SUPPORTED_SCHEMA` (1).
-- Opens the DB with `busy_timeout = 5000`.
-- Tests: `node --test` (each test builds an in-memory DB from `test/fixtures/schema.mjs`).
+![Node.js: >=22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13-339933.svg)
+![Dependencies: 0](https://img.shields.io/badge/Dependencies-0-blue.svg)
+![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)
 
-Spec: `relie-workspace/library/Relie/research/2026-12-01-relie-lite-and-cli-spec.md`.
+---
 
-## Cockpit
+## Why `relie-core`?
 
-Run the interactive terminal cockpit or print a single frame:
+[Relie Desktop](https://github.com/jamp-scp28/relie) is a native Windows application (Rust + GPUI) with an Ops Radar, Omnibar, tray Island, and local GPU voice. However, there are many environments where installing or running a `.exe` / desktop installer isn't permitted or practical:
+
+- **Locked-down corporate workstations** where endpoint policies block unsigned executables or `.msi`/`.exe` installers.
+- **Remote & headless environments** such as SSH sessions, jump boxes, devcontainers, WSL, or CI/build servers where only a terminal and Node.js are available.
+- **Terminal-first workflows** where you want keyboard-driven mission control directly inside your shell or multiplexer without leaving the terminal.
+
+`relie-core` solves this by packaging Relie's core orchestration—goals, sessions, live chat, message queuing, briefs, proposals, and parallel batches—into a **zero-dependency Node.js CLI** (`node:sqlite`, `node:util`, `node:test`). Clone the repository and run it with `node`; there is no build step, no native binary, and no `npm install` required.
+
+---
+
+## How it relates to Relie Desktop
+
+`relie-core` and **Relie Desktop** share the same SQLite database (`relie.db`) and domain model:
+
+- **Shared `relie.db`:** Both tools read and write the same workspace database (opened with `busy_timeout = 5000`). Relie Desktop owns schema migrations; `relie-core` never alters the schema and refuses to write if `PRAGMA user_version` is newer than its `SUPPORTED_SCHEMA` (`1`).
+- **Desktop-connected or standalone:** When the Relie Desktop server is running, mutations (starting batches, approving steps, sending chat turns) can route through its local HTTP API. When the desktop app is **not** installed or running, `relie-core` automatically falls back to its built-in standalone engine (`standalone-api.mjs` + `runner.mjs`), spawning `claude` / `agy` directly and updating `relie.db` itself.
+
+| Capability | Relie Desktop | `relie-core` |
+| :--- | :--- | :--- |
+| **Distribution** | Windows `.exe` / `.msi` installer | Clone & run with Node.js `>= 22.13` (0 deps) |
+| **Environments** | Windows 10/11 desktop | Any terminal (Windows, macOS, Linux, SSH, containers) |
+| **UI** | Native GPUI windows (Ops Radar, Omnibar, Console, Island) | Interactive terminal Cockpit (`relie cockpit`) & Chat TUI |
+| **Goals, Sessions & Briefs** | Full support (`relie.db`) | Full support (shared `relie.db`) |
+| **Live Chat, Queue & Approvals** | Console & Island | Terminal Chat (`Enter` / `relie chat <id>`) with `/queue`, `/stop`, `/approvals` |
+| **Parallel Batches** | Worktrees, preflight security/codemap, Decision Packets | Batch inspection & orchestration (`relie batch ...`) |
+| **CLI Resume** | Integrated | Direct handoff (`claude --resume`, `agy --conversation`) |
+| **Local GPU Voice, Tray & Hotkeys** | Built-in (Parakeet STT, Kokoro TTS, `Ctrl+Alt+K/S`) | Not included (terminal-only) |
+
+---
+
+## Features
+
+- **Zero-install, zero-dependency:** Uses Node.js built-ins (`node:sqlite`, `node:util` `parseArgs`, `node:test`). Nothing to compile or install.
+- **Interactive Terminal Cockpit (`relie cockpit`):**
+  - **Goals tab** (default): Goals grouped by category and project; goals waiting on you are marked `!` and listed first.
+  - **Sessions tab:** Project-grouped sessions with live status markers—cyan `●` running, green `●` finished since you last opened it, `○` seen—plus collapsed-project unread counts (`N new`). Seen state is stored in `~/.relie-core/cockpit-seen.json`.
+  - **Filtering & grouping:** Filter live with `/` (matches title, project, `#goal`, engine, status), cycle goal filters (`F`: `all` → `goals` → `no-goal`), or group sessions by goal (`b`).
+  - **New session composer (`n`):** Pick engine (`Ctrl+E`), model (`Ctrl+O`), project (`Ctrl+P`), or toggle `goal:` mode (`Ctrl+G`), with `/` skill and `@` repo/plugin/project completions.
+- **Live Chat Window (`relie chat <id>` or `Enter` in Cockpit):**
+  - Stream live agent transcripts and send follow-up turns without leaving the cockpit (or open in a dedicated window with `w`).
+  - Queue upcoming prompts while a turn is running (`/queue <prompt>`, `/queue rm <index>`).
+  - Control the session inline with `/stop`, `/close`, `/goal <id>`, and `/approvals` (`Ctrl+A`).
+  - Multi-line input wrapping and clipboard image paste (`Alt+V` / `Ctrl+V`).
+- **Direct CLI Resume (`relie resume <id>`, `R`, `W`):**
+  - Spawns the underlying CLI directly (`stdio: 'inherit'`, `shell: false`, `cwd` set to the workspace):
+    - `claude` sessions with a `cli_id` run `claude --resume <cliId>` with `--add-dir <dir>` for each granted directory.
+    - `agy` sessions with a `cli_id` run `agy --conversation <cliId>`.
+  - When the resumed CLI exits, the cockpit reloads `relie.db` and returns control to the TUI.
+- **Goals, Proposals & Briefs:**
+  - Create and transition goals (`goal add`, `goal status`, `goal note`), review open proposals and parked items (`board`, `decide`, `step approve|dismiss`), and print compact project briefs (`relie brief`) built directly from `relie.db`.
+- **Parallel Batches:**
+  - List, inspect, start, merge, cancel, resolve, review, and trigger fix waves for parallel worktree batches (`relie batch ...`).
+- **Automation-friendly:**
+  - `--json` output across CLI commands and `relie cockpit --snapshot` for single-frame rendering in scripts and tests.
+
+---
+
+## Requirements
+
+- **Node.js `>= 22.13`** (required for built-in `node:sqlite`).
+- **`claude` and/or `agy` CLI** installed on `PATH` if you plan to run, chat with, or resume agent sessions.
+- A **Relie workspace** containing `relie.db` (created by Relie Desktop or initialized in your workspace).
+
+---
+
+## Quick Start
+
+Clone the repository anywhere (no `npm install` needed):
 
 ```sh
-relie cockpit
-relie cockpit --snapshot [--tab goals|sessions]
+git clone https://github.com/jamp-scp28/relie-core.git
+cd relie-core
 ```
 
-### Keys
-
-- `↑` / `↓` (or `j` / `k`): move selection cursor
-- `Tab` / `1` / `2`: switch between the Goals tab (first, and where the cockpit opens) and the Sessions tab
-- Goals tab: goals are grouped by category and project, like Sessions; goals that need you are marked `!` and listed first in their project. `d` / `f` jump between projects, `Enter` opens the goal, `n` starts a new session for it
-- Sessions tab: `Enter` resumes the selected session in this terminal; `Esc` clears the filter, or goes back to Goals
-- Session markers: cyan `●` running, green `●` (green title) finished since you last opened it, `○` seen. Opening a session (`v`, `w`, `W`, `Enter`) marks it seen; collapsed projects show `N new`. Seen state lives in `~/.relie-core/cockpit-seen.json`
-- `?`: all shortcuts
-- `q` / `Ctrl+C`: quit
-
-### Resume behaviour
-
-Pressing `Enter` on a session in the cockpit (or running `relie resume <id>`) spawns the underlying CLI directly in the current terminal (`stdio: 'inherit'`, `shell: false`, `cwd` set to the workspace):
-
-- `claude` sessions with a `cli_id` run `claude --resume <cliId>` with `--add-dir <dir>` for each directory in `dirs`.
-- `agy` sessions with a `cli_id` run `agy --conversation <cliId>`.
-- Sessions without a `cli_id` or using other engines cannot be resumed and show a status message instead.
-
-When the resumed CLI exits, the cockpit reloads state from `relie.db` and returns control to the TUI.
-
-### Setup (`npm link` or PowerShell profile function)
-
-Link the `relie` binary globally from the `relie-core` directory:
+Run directly with Node, link globally, or add a shell function:
 
 ```sh
+# Run directly
+node --no-warnings bin/relie.mjs --help
+
+# Or link `relie` globally from the relie-core directory
 npm link
+relie cockpit
 ```
 
-Or add a function to your PowerShell `$PROFILE` without a global link:
+On Windows PowerShell, if global `npm link` isn't permitted, add a function to your `$PROFILE`:
 
 ```powershell
 function relie { node --no-warnings "C:\path\to\relie-core\bin\relie.mjs" @args }
 ```
 
-Set `RELIE_WORKSPACE` (or pass `--workspace <path>` / `--db <path>`) so `relie` can locate `relie.db`.
+### Pointing to your workspace
 
+`relie` locates `relie.db` using (in order):
+
+1. `--db <path>` (explicit path to `relie.db`)
+2. `--workspace <path>` (path to a workspace folder containing `relie.db`)
+3. `RELIE_WORKSPACE` environment variable, or auto-discovery from the current directory.
+
+---
+
+## CLI Reference
+
+```text
+Usage: relie <command> [options]
+```
+
+| Command | Description |
+| :--- | :--- |
+| `ls` | Show category → project → session tree |
+| `sessions [--open\|--closed] [-q <text>]` | List sessions |
+| `session <id>` | Show session details and turns |
+| `cockpit [--snapshot] [--tab <goals\|sessions>]` | Open the interactive terminal cockpit (or print one frame) |
+| `chat <id>` | Open the live chat window for a session |
+| `resume <id>` | Resume a `claude` or `agy` session directly in this terminal |
+| `goal list` | List goals and groups |
+| `goal show <id>` | Show goal details and recent events |
+| `goal add <title> [--project <name>]` | Create a new goal |
+| `goal status <id> <to> [--reason <txt>]` | Transition goal status |
+| `goal note <id> <text>` | Add a note event to a goal |
+| `board` | Show open proposals and parked items |
+| `decide <id> accept\|decline\|park` | Act on a proposal |
+| `step approve\|dismiss <id>` | Approve or dismiss a step proposal |
+| `batch list [--goal <id>]` | List parallel batches |
+| `batch show <id>` | Show batch details, tasks, and reviews |
+| `batch start --goal <id> [--concurrency <n>] [--engine <claude\|agy>] [--model <id>]` | Start a batch from a goal's step proposals |
+| `batch merge\|cancel\|resolve <id>` | Merge, cancel, or resolve a batch |
+| `batch review <id> [--profile <name>]` | Start a review on a batch |
+| `batch fix <id> [--review <id>]` | Spawn a fix wave for a batch |
+| `brief [--project <p>] [--goal <id>] [--only <list>] [--since <days>] [--all] [--tldr]` | Print the agent brief |
+
+**Global options:** `--json`, `--db <path>`, `--workspace <path>`, `-h` / `--help`.
+
+---
+
+## Cockpit & Chat Shortcuts
+
+Press `?` inside `relie cockpit` at any time for the full shortcut reference.
+
+| Context | Keys | Action |
+| :--- | :--- | :--- |
+| **Anywhere** | `Tab` / `1` / `2` | Switch between Goals and Sessions tabs |
+| | `n` | Open new-session composer (`Ctrl+E` engine, `Ctrl+O` model, `Ctrl+P` project, `Ctrl+G` goal mode) |
+| | `?` / `q` / `Ctrl+C` | Toggle help / quit |
+| **Goals** | `↑` `↓` / `k` `j` | Move selection (`!` = needs you) |
+| | `d` `f` / `[` `]` | Jump to previous / next project |
+| | `Enter` / `→` | Open goal |
+| **Sessions** | `↑` `↓` / `k` `j` / `PgUp` `PgDn` | Move selection / page |
+| | `Enter` / `w` | Open live chat here / in its own window |
+| | `→` / `v` | View transcript (expands collapsed project) |
+| | `R` / `W` | Resume raw CLI (`claude`/`agy`) here / in its own window |
+| | `/` / `Esc` | Filter sessions / clear filter (or return to Goals) |
+| | `F` / `b` | Cycle goal filter (`all` → `goals` → `no-goal`) / group by goal |
+| | `←` / `z` / `Z` | Fold goal's older chats or collapse project / collapse all |
+| | `x` / `X` | Stop session / close session (`y/N` confirm) |
+| | `c` / `e` | Toggle closed sessions / empty projects |
+| **Chat** | `Enter` | Send prompt |
+| | `Alt+V` / `Ctrl+V` | Paste clipboard image |
+| | `/queue`, `/stop`, `/close`, `/goal`, `/approvals` (`Ctrl+A`) | Inline session controls |
+
+---
+
+## Architecture & Tests
+
+The codebase mirrors `relie/server/src` in Relie Desktop:
+
+```text
+relie-core/
+├── bin/
+│   └── relie.mjs              CLI entry point
+├── src/
+│   ├── domain/                Pure rules (goals, batches, paths)
+│   ├── infra/
+│   │   ├── db/                SQLite adapters (mod, goals, sessions, batches, board, projects)
+│   │   ├── api.mjs            Relie Desktop HTTP API client
+│   │   ├── standalone-api.mjs Standalone fallback engine when Desktop isn't running
+│   │   └── runner.mjs         Direct CLI process spawner (claude / agy)
+│   ├── app/                   Use cases & TUIs (cockpit, chat, compose, brief, resume, views/)
+│   └── api/cli/               Argument parsing, command dispatch, and formatting
+└── test/                      Unit & integration tests using in-memory SQLite fixtures
+```
+
+Run the test suite (no external dependencies required):
+
+```sh
+npm test
+```
+
+---
+
+## License
+
+`relie-core` is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License v3.0 or later**. See [`LICENSE`](LICENSE).
+
+In short, you can use, study, change, and share it. If you distribute a modified version, you must share its source under the same license.
+
+© 2026 Jorge Molano

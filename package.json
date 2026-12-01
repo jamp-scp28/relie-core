@@ -1,11 +1,35 @@
 {
   "name": "relie-core",
   "version": "0.1.0",
-  "description": "Relie's brain as a Node CLI: reads and writes the same relie.db as the desktop app.",
+  "description": "Dependency-free Node.js CLI and terminal cockpit for Relie: manage AI coding agent goals, sessions, chats, and batches in restricted or headless environments.",
   "type": "module",
-  "bin": { "relie": "bin/relie.mjs" },
-  "engines": { "node": ">=22.13" },
-  "scripts": { "test": "node --test" },
-  "license": "UNLICENSED",
+  "bin": {
+    "relie": "bin/relie.mjs"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "relie",
+    "ai-agents",
+    "claude-code",
+    "cli",
+    "tui",
+    "sqlite",
+    "nodejs"
+  ],
+  "author": "Jorge Molano",
+  "license": "GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jamp-scp28/relie-core.git"
+  },
+  "homepage": "https://github.com/jamp-scp28/relie-core#readme",
+  "bugs": {
+    "url": "https://github.com/jamp-scp28/relie-core/issues"
+  },
   "private": true
 }
