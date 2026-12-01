@@ -37,3 +37,11 @@ export function openDb(path, { readonly = false } = {}) {
     throw err;
   }
 }
+
+/**
+ * Returns SQLite's `PRAGMA data_version` counter for change detection across connections.
+ */
+export function getDataVersion(db) {
+  const row = db.prepare('PRAGMA data_version').get();
+  return row?.data_version ?? 0;
+}

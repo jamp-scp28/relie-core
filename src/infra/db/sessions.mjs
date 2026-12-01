@@ -130,6 +130,12 @@ export function setSessionProject(db, id, project) {
   return res.changes === 1;
 }
 
+/** Assigns a session to a goal (null = unassign). Returns true if the session existed. */
+export function setSessionGoal(db, id, goalId) {
+  const res = db.prepare('UPDATE sessions SET goal_id = ?2 WHERE id = ?1').run(id, goalId ?? null);
+  return res.changes === 1;
+}
+
 /** Returns { open, closed, documents } counts. */
 export function counts(db) {
   const open = db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE status != 'closed'").get().n;
