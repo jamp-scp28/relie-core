@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { createFixture } from './fixtures/schema.mjs';
-import { createSession, setCliId, setStatus } from '../src/infra/db/sessions.mjs';
+import { createSession, addTurn, setCliId, setStatus } from '../src/infra/db/sessions.mjs';
+import { addGoal } from '../src/infra/db/goals.mjs';
+import { listParked, listProposals } from '../src/infra/db/board.mjs';
 import { resumeCommand, runResume } from '../src/app/resume.mjs';
-import { render, runCockpit } from '../src/app/cockpit.mjs';
+import { render, runCockpit, snapshot } from '../src/app/cockpit.mjs';
 
 function stripAnsi(str) {
   return str.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
@@ -87,7 +89,7 @@ describe('cockpit render', () => {
     assert.equal(
       plain,
       [
-        'Relie Cockpit',
+        'Relie Cockpit  [1: Sessions]  2: Board',
         '',
         'Engineering',
         '  Relie',
@@ -98,14 +100,57 @@ describe('cockpit render', () => {
         '    (no open sessions)',
         '',
         'Ready',
-        '↑/↓ move · Enter resume · q quit',
+        '↑/↓ move · →/v view · Enter resume · c closed (off) · Tab/1-2 tabs · q quit',
       ].join('\n')
     );
+  });
+
+  it('renders board tab with active tab indicator', () => {
+    const plain = stripAnsi(
+      render({
+        tab: 'board',
+        goals: [{ id: 1, title: 'Ship cockpit', status: 'working', kind: 'goal', project: 'Relie' }],
+        proposals: [{ id: 10, text: 'Run tests', kind: 'next', project: 'Relie' }],
+        parked: [],
+        cursor: 0,
+      })
+    );
+    assert.match(plain, /Relie Cockpit  1: Sessions  \[2: Board\]/);
+    assert.match(plain, /Relie Board/);
+    assert.match(plain, /#1 Ship cockpit/);
+    assert.match(plain, /> #10 \[next\] Run tests/);
   });
 
   it('renders empty state cleanly', () => {
     const plain = stripAnsi(render({ tree: [], cursor: -1 }));
     assert.match(plain, /\(no projects\)/);
+  });
+});
+
+describe('snapshot', () => {
+  it('returns one rendered frame for sessions and board tabs from db', () => {
+    const db = createFixture();
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
+    createSession(db, {
+      id: 's1',
+      title: 'Session One',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T10:00:00Z',
+    });
+    const goalId = addGoal(db, { project: 'Relie', title: 'Goal Alpha', now: '2026-01-01T10:00:00Z' });
+    db.prepare(
+      "INSERT INTO proposals (session_id, goal_id, kind, text, created_at) VALUES ('s1', ?, 'next', 'Verify build', '2026-01-01T10:05:00Z')"
+    ).run(goalId);
+
+    const sessionsFrame = stripAnsi(snapshot({ db, tab: 'sessions' }));
+    assert.match(sessionsFrame, /\[1: Sessions\]/);
+    assert.match(sessionsFrame, /> ○ Session One \[claude\] \(idle\)/);
+
+    const boardFrame = stripAnsi(snapshot({ db, tab: 'board' }));
+    assert.match(boardFrame, /\[2: Board\]/);
+    assert.match(boardFrame, /#1 Goal Alpha/);
+    assert.match(boardFrame, /> #1 \[next\] Verify build/);
   });
 });
 
@@ -176,6 +221,201 @@ describe('runCockpit', () => {
     assert.equal(calls[0].opts.shell, false);
 
     // q quits
+    stdin.write('q');
+    await done;
+  });
+
+  it('opens transcript with v/right and returns with Esc, toggles closed with c, and resumes with workspace', async () => {
+    const db = createFixture();
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
+
+    createSession(db, {
+      id: 's-open',
+      title: 'Open Session',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T11:00:00Z',
+    });
+    setCliId(db, 's-open', 'cli-open');
+    addTurn(db, { session: 's-open', role: 'user', text: 'Hello cockpit', now: '2026-01-01T11:01:00Z' });
+    addTurn(db, { session: 's-open', role: 'assistant', text: 'Hi there!', now: '2026-01-01T11:02:00Z' });
+
+    createSession(db, {
+      id: 's-closed',
+      title: 'Closed Session',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T09:00:00Z',
+    });
+    setStatus(db, 's-closed', 'closed', '2026-01-01T09:05:00Z');
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (chunk) => {
+      output += chunk.toString('utf8');
+    });
+
+    const { spawn, calls } = makeFakeSpawn(0);
+    const done = runCockpit({ db, workspace: 'C:\\ws\\relie', stdin, stdout, spawn, refreshMs: 0 });
+    const tick = () => new Promise((r) => setTimeout(r, 15));
+    await tick();
+
+    // Closed session is hidden initially
+    assert.doesNotMatch(stripAnsi(output), /Closed Session/);
+
+    // c toggles closed sessions on
+    output = '';
+    stdin.write('c');
+    await tick();
+    assert.match(stripAnsi(output), /Closed Session \[claude\] \(closed\)/);
+    assert.match(stripAnsi(output), /c closed \(on\)/);
+
+    // c toggles closed sessions off
+    output = '';
+    stdin.write('c');
+    await tick();
+    assert.doesNotMatch(stripAnsi(output), /Closed Session/);
+
+    // v opens transcript
+    output = '';
+    stdin.write('v');
+    await tick();
+    assert.match(stripAnsi(output), /Open Session \[claude\] \(idle\)/);
+    assert.match(stripAnsi(output), /user:/);
+    assert.match(stripAnsi(output), /Hello cockpit/);
+    assert.match(stripAnsi(output), /assistant:/);
+    assert.match(stripAnsi(output), /Hi there!/);
+
+    // Esc returns to Sessions
+    output = '';
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await tick();
+    assert.match(stripAnsi(output), /\[1: Sessions\]/);
+
+    // Right arrow also opens transcript
+    output = '';
+    stdin.write('\x1b[C');
+    await tick();
+    assert.match(stripAnsi(output), /Hello cockpit/);
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await tick();
+
+    // Enter resumes with workspace as cwd
+    stdin.write('\r');
+    await tick();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].opts.cwd, 'C:\\ws\\relie');
+
+    stdin.write('q');
+    await done;
+  });
+
+  it('switches tabs with Tab/1/2 and runs boardKey intents through decide()', async () => {
+    const db = createFixture();
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
+    createSession(db, {
+      id: 's1',
+      title: 'Session One',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T10:00:00Z',
+    });
+    const goalId = addGoal(db, { project: 'Relie', title: 'Board Goal', now: '2026-01-01T10:00:00Z' });
+    db.prepare(
+      "INSERT INTO proposals (session_id, goal_id, kind, text, created_at) VALUES ('s1', ?, 'next', 'Park me', '2026-01-01T10:05:00Z')"
+    ).run(goalId);
+    db.prepare(
+      "INSERT INTO proposals (session_id, goal_id, kind, text, created_at) VALUES ('s1', ?, 'next', 'Accept me', '2026-01-01T10:06:00Z')"
+    ).run(goalId);
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (chunk) => {
+      output += chunk.toString('utf8');
+    });
+
+    const done = runCockpit({ db, stdin, stdout, refreshMs: 0 });
+    const tick = () => new Promise((r) => setTimeout(r, 15));
+    await tick();
+
+    // Tab switches to Board
+    output = '';
+    stdin.write('\t');
+    await tick();
+    assert.match(stripAnsi(output), /\[2: Board\]/);
+    assert.match(stripAnsi(output), /> #\d+ \[next\] Accept me/);
+
+    // Down arrow selects 'Park me', then 'p' parks it via decide()
+    stdin.write('\x1b[B');
+    await tick();
+    output = '';
+    stdin.write('p');
+    await tick();
+    assert.match(stripAnsi(output), /Decided #\d+ \(park\)/);
+    assert.equal(listParked(db).length, 1);
+    assert.equal(listParked(db)[0].text, 'Park me');
+    assert.equal(listProposals(db).length, 1);
+
+    // 1 switches to Sessions, 2 switches back to Board
+    output = '';
+    stdin.write('1');
+    await tick();
+    assert.match(stripAnsi(output), /\[1: Sessions\]/);
+
+    output = '';
+    stdin.write('2');
+    await tick();
+    assert.match(stripAnsi(output), /\[2: Board\]/);
+
+    // 'a' accepts remaining proposal via decide()
+    stdin.write('a');
+    await tick();
+    assert.equal(listProposals(db).length, 0);
+
+    stdin.write('q');
+    await done;
+  });
+
+  it('re-reads the db periodically and keeps the cursor on the same item', async () => {
+    const db = createFixture();
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
+    createSession(db, {
+      id: 's-first',
+      title: 'Target Session',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T10:00:00Z',
+    });
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (chunk) => {
+      output += chunk.toString('utf8');
+    });
+
+    const done = runCockpit({ db, stdin, stdout, refreshMs: 25 });
+    const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+    await tick();
+    assert.match(stripAnsi(output), /> ○ Target Session/);
+
+    // Insert a newer session that sorts above s-first
+    createSession(db, {
+      id: 's-newer',
+      title: 'Newer Session',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T12:00:00Z',
+    });
+
+    output = '';
+    await tick(60);
+    const plain = stripAnsi(output);
+    assert.match(plain, /  ○ Newer Session/);
+    assert.match(plain, /> ○ Target Session/);
+
     stdin.write('q');
     await done;
   });

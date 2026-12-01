@@ -69,11 +69,11 @@ export function projectActivity(db) {
 }
 
 /**
- * Groups active projects by category with their open sessions.
+ * Groups active projects by category with their open (or all, if `includeClosed`) sessions.
  * Returns [{ category, projects: [{ name, archived, sessions }] }].
  * Empty category shows as 'Uncategorized'.
  */
-export function projectTree(db) {
+export function projectTree(db, { includeClosed = false } = {}) {
   const names = listProjects(db);
   const metaList = listProjectMeta(db);
   const metaByKey = new Map(metaList.map((m) => [m.name.toLowerCase(), m]));
@@ -87,10 +87,11 @@ export function projectTree(db) {
     }
   }
 
+  const statusFilter = includeClosed ? '' : "status != 'closed' AND ";
   const openSessions = db
     .prepare(
       `SELECT ${SESSION_COLS} FROM sessions s
-       WHERE status != 'closed' AND project IS NOT NULL AND project != ''
+       WHERE ${statusFilter}project IS NOT NULL AND project != ''
        ORDER BY updated_at DESC, created_at DESC`
     )
     .all()
