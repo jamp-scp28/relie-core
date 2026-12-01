@@ -1,5 +1,7 @@
 import { GOAL_STATUSES, isValidStatus } from '../../domain/goals.mjs';
 import { buildBrief } from '../../app/brief.mjs';
+import { runCockpit, snapshotCockpit } from '../../app/cockpit.mjs';
+import { runResume } from '../../app/resume.mjs';
 import { decide, listParked, listProposals } from '../../infra/db/board.mjs';
 import {
   addGoal,
@@ -30,8 +32,9 @@ function parsePositiveInt(raw, label) {
 }
 
 /** Returns whether a parsed command only reads from the database. */
-export function isReadOnlyCommand(positionals) {
+export function isReadOnlyCommand(positionals, values = {}) {
   const [cmd, sub] = positionals;
+  if (cmd === 'cockpit') return Boolean(values?.snapshot);
   if (cmd === 'decide') return false;
   if (cmd === 'goal' && (sub === 'add' || sub === 'status' || sub === 'note')) {
     return false;
@@ -185,17 +188,53 @@ function handleBrief(db, _positionals, values, json) {
   return text ? `${text}\n` : '';
 }
 
+async function handleCockpit(db, _positionals, values, _json, ctx = {}) {
+  const tab = values.tab ?? 'sessions';
+  if (tab !== 'sessions' && tab !== 'board') {
+    throw new CliError(`Invalid tab "${tab}". Expected sessions or board.`);
+  }
+  if (values.snapshot) {
+    return `${snapshotCockpit({ db, tab })}\n`;
+  }
+  await runCockpit({
+    db,
+    workspace: ctx.workspace,
+    stdin: ctx.stdin,
+    stdout: ctx.stdout,
+    spawn: ctx.spawn,
+    tab,
+  });
+  return '';
+}
+
+async function handleResume(db, positionals, _values, _json, ctx = {}) {
+  const id = positionals[1];
+  if (!id) throw new CliError('Usage: relie resume <id>');
+  const session = getSession(db, id);
+  if (!session) throw new CliError(`Session not found: ${id}`);
+  const result = await runResume(session, {
+    workspace: ctx.workspace,
+    spawn: ctx.spawn,
+  });
+  if (!result) {
+    throw new CliError(`Cannot resume session ${id}: requires claude session with cliId`);
+  }
+  return '';
+}
+
 const HANDLERS = {
   ls: handleLs,
   sessions: handleSessions,
   session: handleSession,
+  cockpit: handleCockpit,
+  resume: handleResume,
   goal: handleGoal,
   board: handleBoard,
   decide: handleDecide,
   brief: handleBrief,
 };
 
-export function dispatchCommand(db, { positionals, values }) {
+export async function dispatchCommand(db, { positionals, values }, ctx = {}) {
   const cmd = positionals[0];
   if (!cmd) {
     throw new CliError('No command specified. Run with --help for usage.');
@@ -204,5 +243,5 @@ export function dispatchCommand(db, { positionals, values }) {
   if (!handler) {
     throw new CliError(`Unknown command: ${cmd}. Run with --help for usage.`);
   }
-  return handler(db, positionals, values, Boolean(values.json));
+  return await handler(db, positionals, values, Boolean(values.json), ctx);
 }
