@@ -26,6 +26,14 @@ Commands:
   goal note <id> <text>                  Add a note event to a goal
   board                                  Show open proposals and parked items
   decide <id> accept|decline|park        Act on a proposal
+  batch list [--goal <id>]               List parallel batches
+  batch show <id>                        Show batch details, tasks, and reviews
+  batch start --goal <id> [--concurrency <n>]
+                                         Start a batch from a goal's step proposals
+  batch merge|cancel|resolve <id>        Merge, cancel, or resolve a batch
+  batch review <id> [--profile <name>]   Start a review on a batch
+  batch fix <id> [--review <id>]         Spawn a fix wave for a batch
+  step approve|dismiss <id>              Approve or dismiss a step proposal
   brief [--project <p>] [--goal <id>]    Print the agent brief
         [--only <list>] [--since <days>] [--all] [--tldr]
 
@@ -56,6 +64,9 @@ const CLI_OPTIONS = {
   tldr: { type: 'boolean', default: false },
   snapshot: { type: 'boolean', default: false },
   tab: { type: 'string' },
+  concurrency: { type: 'string' },
+  profile: { type: 'string' },
+  review: { type: 'string' },
 };
 
 /** Parses CLI argv using `node:util` `parseArgs`. */

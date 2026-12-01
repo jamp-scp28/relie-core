@@ -1,5 +1,7 @@
 /** Human-readable text formatters for CLI commands. */
 
+import { summarizeBatch } from '../../domain/batches.mjs';
+
 function clip(s, n = 80) {
   const t = String(s ?? '').trim().split(/\s+/).filter(Boolean).join(' ');
   const chars = Array.from(t);
@@ -106,6 +108,49 @@ export function formatBoard({ proposals, parked }) {
     for (const k of parked) {
       const proj = k.project ? ` (${k.project})` : '';
       lines.push(`  #${k.id}${proj}  ${clip(k.text, 90)}`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export function formatBatches(batches) {
+  if (batches.length === 0) return '(no batches)\n';
+  const lines = batches.map((b) => {
+    const s = summarizeBatch(b);
+    const goal = b.goalId != null ? ` goal:#${b.goalId}` : '';
+    const proj = b.project ? ` (${b.project})` : '';
+    return `#${b.id} [${b.status}]${goal}${proj}  ${s.completed}/${s.total} (${s.percent}%)  ${clip(b.title, 70)}`;
+  });
+  return `${lines.join('\n')}\n`;
+}
+
+export function formatBatch(batch) {
+  const s = summarizeBatch(batch);
+  const lines = [
+    `id: #${batch.id}`,
+    `status: ${batch.status}`,
+    `title: ${batch.title}`,
+    `project: ${batch.project ?? '(none)'}`,
+  ];
+  if (batch.goalId != null) lines.push(`goal: #${batch.goalId}`);
+  if (batch.baseBranch) lines.push(`baseBranch: ${batch.baseBranch}`);
+  if (batch.integrationBranch) lines.push(`integrationBranch: ${batch.integrationBranch}`);
+  lines.push(`concurrency: ${batch.maxConcurrency}`);
+  lines.push(`progress: ${s.completed}/${s.total} (${s.percent}%)`);
+  if (batch.riskTier) lines.push(`riskTier: ${batch.riskTier}`);
+  if (Array.isArray(batch.tasks) && batch.tasks.length > 0) {
+    lines.push('tasks:');
+    for (const t of batch.tasks) {
+      const err = t.error ? ` — ${clip(t.error, 60)}` : '';
+      lines.push(`  #${t.id} [w${t.wave}] [${t.status}]  ${clip(t.title, 70)}${err}`);
+    }
+  }
+  if (Array.isArray(batch.reviews) && batch.reviews.length > 0) {
+    lines.push('reviews:');
+    for (const r of batch.reviews) {
+      const verdict = r.verdict ? ` (${r.verdict})` : '';
+      const profile = r.profile ? ` ${r.profile}` : '';
+      lines.push(`  #${r.id} r${r.round} [${r.status}]${verdict}${profile}  ${clip(r.summary, 60)}`);
     }
   }
   return `${lines.join('\n')}\n`;
