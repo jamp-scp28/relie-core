@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { renderTranscript, transcriptKey } from '../src/app/views/transcript.mjs';
+import { buildTranscriptLines, renderTranscript, transcriptKey } from '../src/app/views/transcript.mjs';
 
 function stripAnsi(str) {
   return str.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
@@ -48,7 +48,7 @@ describe('renderTranscript', () => {
 
     assert.equal(lines.length, 20);
     assert.match(lines[0], /Auth middleware \[claude\] \(running\)/);
-    assert.equal(lines[19], '↑/↓ PgUp/PgDn scroll · Esc back');
+    assert.match(lines[19], /^↑\/↓ PgUp\/PgDn scroll · X close/);
 
     assert.ok(lines.some((l) => l === 'user:'));
     assert.ok(lines.some((l) => l === 'assistant:'));
@@ -73,7 +73,7 @@ describe('renderTranscript', () => {
     assert.equal(lines.length, 10);
     assert.match(lines[0], /Short \[codex\] \(idle\)/);
     assert.ok(lines.some((l) => l === '(no turns)'));
-    assert.equal(lines[9], '↑/↓ PgUp/PgDn scroll · Esc back');
+    assert.equal(lines[9], '↑/↓ PgUp/PgDn scroll · X close session · Esc back');
   });
 
   it('scrolls through wrapped lines and clamps out-of-bounds scroll', () => {
@@ -120,6 +120,33 @@ describe('renderTranscript', () => {
     assert.notEqual(scrolled[2], 'user:');
     assert.equal(bottomA, bottomB);
   });
+
+  it('renders Markdown formatting in turn bodies via renderMarkdown', () => {
+    const lines = buildTranscriptLines(
+      [
+        {
+          role: 'assistant',
+          text: '# Summary\n\nUse **bold** and `inline()`.\n\n- first item\n- second item\n\n```js\nconst x = 1;\n```',
+        },
+      ],
+      50
+    );
+
+    const joined = lines.join('\n');
+    assert.match(joined, /\x1b\[1m/);
+    assert.match(joined, /\x1b\[36m/);
+    assert.match(joined, /\x1b\[33m/);
+
+    const plain = stripAnsi(joined).split('\n');
+    assert.equal(plain[0], 'assistant:');
+    assert.ok(plain.includes('  Summary'));
+    assert.ok(plain.includes('  Use bold and inline().'));
+    assert.ok(plain.some((l) => l.includes('• first item')));
+    assert.ok(plain.some((l) => l.includes('const x = 1;')));
+    for (const line of plain) {
+      assert.ok(line.length <= 50, `line exceeded width 50: ${line}`);
+    }
+  });
 });
 
 describe('transcriptKey', () => {
@@ -151,14 +178,19 @@ describe('transcriptKey', () => {
     assert.equal(atMax.scroll, 5);
   });
 
-  it('returns { back: true } on Escape and preserves state on unhandled keys', () => {
+  it('returns { back: true } on Escape (including raw \\x1b), { closeSession: true } on X, and preserves state on unhandled keys', () => {
     const state = { scroll: 1, height: 10, maxScroll: 5 };
 
     assert.deepEqual(transcriptKey(state, { name: 'escape' }), { back: true });
     assert.deepEqual(transcriptKey(state, { sequence: '\x1b' }), { back: true });
     assert.deepEqual(transcriptKey(state, 'escape'), { back: true });
+    assert.deepEqual(transcriptKey(state, '\x1b'), { back: true });
 
-    const unchanged = transcriptKey(state, { name: 'x' });
-    assert.equal(unchanged, state);
+    assert.deepEqual(transcriptKey(state, 'X'), { closeSession: true });
+    assert.deepEqual(transcriptKey(state, { sequence: 'X', name: 'x', shift: true }), { closeSession: true });
+    assert.deepEqual(transcriptKey(state, { name: 'x', shift: true }), { closeSession: true });
+
+    assert.equal(transcriptKey(state, { name: 'x' }), state);
+    assert.equal(transcriptKey(state, 'x'), state);
   });
 });
