@@ -1,0 +1,208 @@
+import { GOAL_STATUSES, isValidStatus } from '../../domain/goals.mjs';
+import { buildBrief } from '../../app/brief.mjs';
+import { decide, listParked, listProposals } from '../../infra/db/board.mjs';
+import {
+  addGoal,
+  addNote,
+  getGoal,
+  goalEvents,
+  listGoals,
+  setGoalStatus,
+} from '../../infra/db/goals.mjs';
+import { projectTree } from '../../infra/db/projects.mjs';
+import { getSession, getTurns, listSessions } from '../../infra/db/sessions.mjs';
+import { CliError } from './args.mjs';
+import {
+  formatBoard,
+  formatGoal,
+  formatGoals,
+  formatSession,
+  formatSessions,
+  formatTree,
+} from './format.mjs';
+
+function parsePositiveInt(raw, label) {
+  const cleaned = String(raw ?? '').trim().replace(/^#/, '');
+  if (!/^\d+$/.test(cleaned)) {
+    throw new CliError(`Invalid ${label}: ${raw}`);
+  }
+  return Number.parseInt(cleaned, 10);
+}
+
+/** Returns whether a parsed command only reads from the database. */
+export function isReadOnlyCommand(positionals) {
+  const [cmd, sub] = positionals;
+  if (cmd === 'decide') return false;
+  if (cmd === 'goal' && (sub === 'add' || sub === 'status' || sub === 'note')) {
+    return false;
+  }
+  return true;
+}
+
+function handleLs(db, _positionals, _values, json) {
+  const tree = projectTree(db);
+  return json ? JSON.stringify(tree, null, 2) + '\n' : formatTree(tree);
+}
+
+function handleSessions(db, _positionals, values, json) {
+  const open = values.closed ? false : true;
+  const limit = values.limit ? parsePositiveInt(values.limit, 'limit') : 50;
+  const sessions = listSessions(db, { open, q: values.q ?? '', limit });
+  return json ? JSON.stringify(sessions, null, 2) + '\n' : formatSessions(sessions);
+}
+
+function handleSession(db, positionals, _values, json) {
+  const id = positionals[1];
+  if (!id) throw new CliError('Usage: relie session <id>');
+  const session = getSession(db, id);
+  if (!session) throw new CliError(`Session not found: ${id}`);
+  const turns = getTurns(db, id);
+  return json
+    ? JSON.stringify({ ...session, turns }, null, 2) + '\n'
+    : formatSession(session, turns);
+}
+
+function handleGoal(db, positionals, values, json) {
+  const sub = positionals[1];
+  if (!sub) {
+    throw new CliError('Usage: relie goal list|show <id>|add <title>|status <id> <to>|note <id> <text>');
+  }
+
+  if (sub === 'list') {
+    const goals = listGoals(db);
+    return json ? JSON.stringify(goals, null, 2) + '\n' : formatGoals(goals);
+  }
+
+  if (sub === 'show') {
+    if (!positionals[2]) throw new CliError('Usage: relie goal show <id>');
+    const id = parsePositiveInt(positionals[2], 'goal id');
+    const goal = getGoal(db, id);
+    if (!goal) throw new CliError(`Goal #${id} not found`);
+    const events = goalEvents(db, id, { limit: 20 });
+    return json
+      ? JSON.stringify({ ...goal, events }, null, 2) + '\n'
+      : formatGoal(goal, events);
+  }
+
+  if (sub === 'add') {
+    const title = positionals.slice(2).join(' ').trim();
+    if (!title) throw new CliError('Usage: relie goal add <title> [--project <name>]');
+    const id = addGoal(db, {
+      project: values.project ?? null,
+      title,
+      doneWhen: values['done-when'] ?? '',
+      nonGoals: values['non-goals'] ?? '',
+    });
+    const goal = getGoal(db, id);
+    if (json) return JSON.stringify(goal, null, 2) + '\n';
+    const proj = goal.project ? ` (${goal.project})` : '';
+    return `Added goal #${id}${proj}: ${goal.title}\n`;
+  }
+
+  if (sub === 'status') {
+    const rawId = positionals[2];
+    const to = positionals[3];
+    if (!rawId || !to) throw new CliError('Usage: relie goal status <id> <to> [--reason <text>]');
+    if (!isValidStatus(to)) {
+      throw new CliError(`Invalid status "${to}". Valid: ${GOAL_STATUSES.join(', ')}`);
+    }
+    const id = parsePositiveInt(rawId, 'goal id');
+    const goal = getGoal(db, id);
+    if (!goal) throw new CliError(`Goal #${id} not found`);
+    const changed = setGoalStatus(db, id, to, { reason: values.reason ?? '' });
+    if (!changed) {
+      throw new CliError(`Cannot transition goal #${id} (${goal.kind}) from ${goal.status} to ${to}`);
+    }
+    return json
+      ? JSON.stringify({ id, from: goal.status, status: to, changed }, null, 2) + '\n'
+      : `Goal #${id}: ${goal.status} -> ${to}\n`;
+  }
+
+  if (sub === 'note') {
+    const rawId = positionals[2];
+    const text = positionals.slice(3).join(' ').trim();
+    if (!rawId || !text) throw new CliError('Usage: relie goal note <id> <text>');
+    const id = parsePositiveInt(rawId, 'goal id');
+    const goal = getGoal(db, id);
+    if (!goal) throw new CliError(`Goal #${id} not found`);
+    addNote(db, id, text);
+    return json
+      ? JSON.stringify({ goal: id, note: text }, null, 2) + '\n'
+      : `Added note to goal #${id}\n`;
+  }
+
+  throw new CliError(`Unknown goal subcommand: ${sub}`);
+}
+
+function handleBoard(db, _positionals, _values, json) {
+  const proposals = listProposals(db);
+  const parked = listParked(db);
+  return json
+    ? JSON.stringify({ proposals, parked }, null, 2) + '\n'
+    : formatBoard({ proposals, parked });
+}
+
+function handleDecide(db, positionals, _values, json) {
+  const rawId = positionals[1];
+  const action = positionals[2];
+  if (!rawId || !action) {
+    throw new CliError('Usage: relie decide <id> accept|decline|park');
+  }
+  if (action !== 'accept' && action !== 'decline' && action !== 'park') {
+    throw new CliError(`Invalid decision "${action}". Expected accept, decline, or park.`);
+  }
+  const id = parsePositiveInt(rawId, 'proposal id');
+  const proposal = decide(db, id, action);
+  if (!proposal) throw new CliError(`Proposal #${id} not found`);
+  return json
+    ? JSON.stringify({ id, action, proposal }, null, 2) + '\n'
+    : `Decided #${id} (${action}): ${proposal.text}\n`;
+}
+
+function handleBrief(db, _positionals, values, json) {
+  const opts = {
+    project: values.project ?? null,
+    goal: values.goal ?? null,
+    only: values.only ?? null,
+    since: values.since ?? 7,
+    all: Boolean(values.all),
+    tldr: Boolean(values.tldr),
+  };
+  const text = buildBrief(db, opts);
+  if (json) {
+    return (
+      JSON.stringify(
+        {
+          project: opts.project,
+          goal: opts.goal != null ? parsePositiveInt(opts.goal, 'goal') : null,
+          text,
+        },
+        null,
+        2,
+      ) + '\n'
+    );
+  }
+  return text ? `${text}\n` : '';
+}
+
+const HANDLERS = {
+  ls: handleLs,
+  sessions: handleSessions,
+  session: handleSession,
+  goal: handleGoal,
+  board: handleBoard,
+  decide: handleDecide,
+  brief: handleBrief,
+};
+
+export function dispatchCommand(db, { positionals, values }) {
+  const cmd = positionals[0];
+  if (!cmd) {
+    throw new CliError('No command specified. Run with --help for usage.');
+  }
+  const handler = HANDLERS[cmd];
+  if (!handler) {
+    throw new CliError(`Unknown command: ${cmd}. Run with --help for usage.`);
+  }
+  return handler(db, positionals, values, Boolean(values.json));
+}

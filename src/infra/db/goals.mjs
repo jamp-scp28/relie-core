@@ -1,0 +1,288 @@
+/**
+ * SQLite persistence for goals and goal_events.
+ * Ported from relie/server/src/infra/db/goals.rs.
+ */
+import { canAutoTransition, canReopen, canTransition, isClosed } from '../../domain/goals.mjs';
+
+function oneLine(s) {
+  const collapsed = String(s ?? '').trim().split(/\s+/).filter(Boolean).join(' ');
+  return Array.from(collapsed).slice(0, 240).join('');
+}
+
+function mapGoalRow(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    project: row.project,
+    kind: row.kind,
+    title: row.title,
+    doneWhen: row.done_when,
+    nonGoals: row.non_goals,
+    status: row.status,
+    maxOpen: row.max_open,
+    maxDepth: row.max_depth,
+    reopenCount: row.reopen_count,
+    createdAt: row.created_at,
+    closedAt: row.closed_at,
+    autopilot: Boolean(row.autopilot),
+  };
+}
+
+/** Creates an open goal and records a `created` event. Returns the new goal id. */
+export function addGoal(
+  db,
+  { project = null, title, doneWhen = '', nonGoals = '', now = new Date().toISOString() },
+) {
+  const info = db
+    .prepare(
+      `INSERT INTO goals (project, kind, title, done_when, non_goals, status, created_at)
+       VALUES (?, 'goal', ?, ?, ?, 'open', ?)`,
+    )
+    .run(project ?? null, String(title).trim(), String(doneWhen).trim(), String(nonGoals).trim(), now);
+  const id = Number(info.lastInsertRowid);
+  addEvent(db, { goal: id, kind: 'created', session: null, data: `title: ${oneLine(title)}`, now });
+  return id;
+}
+
+/** Fetches a single goal by id, or `null` if not found. */
+export function getGoal(db, id) {
+  const row = db
+    .prepare(
+      `SELECT id, project, kind, title, done_when, non_goals, status, max_open, max_depth,
+              reopen_count, created_at, closed_at, autopilot
+       FROM goals WHERE id = ?`,
+    )
+    .get(id);
+  return mapGoalRow(row);
+}
+
+/**
+ * Goals not closed (and the 20 most recently closed) plus groups, with progress counts.
+ */
+export function listGoals(db) {
+  const rows = db
+    .prepare(
+      `SELECT g.id, g.project, g.title, g.done_when, g.non_goals, g.status, g.max_open, g.max_depth,
+              g.created_at, g.closed_at,
+              (SELECT COUNT(*) FROM sessions s WHERE s.goal_id = g.id) AS sessions,
+              (SELECT COALESCE(MAX(s.depth), 0) FROM sessions s WHERE s.goal_id = g.id) AS depth,
+              (SELECT COUNT(*) FROM proposals p WHERE p.goal_id = g.id) AS openProposals,
+              (SELECT COUNT(*) FROM sessions s WHERE s.goal_id = g.id AND s.status = 'running') AS liveSessions,
+              g.kind, g.autopilot, g.reopen_count,
+              (SELECT COUNT(*) FROM tasks t WHERE t.goal_id = g.id AND t.done_at IS NULL) AS tasks,
+              (SELECT COUNT(*) FROM parked k WHERE k.goal_id = g.id) AS parked,
+              (SELECT MAX(e.at) FROM goal_events e WHERE e.goal_id = g.id) AS lastEventAt,
+              (SELECT COUNT(*) FROM proposals p WHERE p.goal_id = g.id AND p.kind = 'gate') AS gates,
+              t.short AS shortTitle
+       FROM goals g
+       LEFT JOIN titles t ON t.kind = 'goal' AND t.ref_id = CAST(g.id AS TEXT)
+       WHERE g.status NOT IN ('done', 'dropped')
+          OR (g.kind = 'goal' AND g.id IN (
+              SELECT id FROM goals WHERE kind = 'goal' AND status IN ('done', 'dropped')
+              ORDER BY closed_at DESC LIMIT 20
+          ))
+       ORDER BY g.status IN ('done', 'dropped'), g.kind = 'group', g.id DESC`,
+    )
+    .all();
+
+  return rows.map((r) => ({
+    id: r.id,
+    project: r.project,
+    title: r.title,
+    doneWhen: r.done_when,
+    nonGoals: r.non_goals,
+    status: r.status,
+    maxOpen: r.max_open,
+    maxDepth: r.max_depth,
+    createdAt: r.created_at,
+    closedAt: r.closed_at,
+    sessions: r.sessions,
+    depth: r.depth,
+    openProposals: r.openProposals,
+    liveSessions: r.liveSessions,
+    kind: r.kind,
+    autopilot: Boolean(r.autopilot),
+    reopenCount: r.reopen_count,
+    tasks: r.tasks,
+    parked: r.parked,
+    lastEventAt: r.lastEventAt,
+    gates: r.gates,
+    shortTitle: r.shortTitle,
+  }));
+}
+
+/** Edits a goal's text, cap, or autopilot; omitted/`undefined` fields are left unchanged. */
+export function updateGoal(db, id, fields = {}) {
+  const {
+    title = null,
+    doneWhen = null,
+    nonGoals = null,
+    maxOpen = null,
+    autopilot = null,
+  } = fields;
+  const info = db
+    .prepare(
+      `UPDATE goals
+       SET title = COALESCE(?, title),
+           done_when = COALESCE(?, done_when),
+           non_goals = COALESCE(?, non_goals),
+           max_open = COALESCE(?, max_open),
+           autopilot = COALESCE(?, autopilot)
+       WHERE id = ?`,
+    )
+    .run(
+      title ?? null,
+      doneWhen ?? null,
+      nonGoals ?? null,
+      maxOpen ?? null,
+      autopilot == null ? null : (autopilot ? 1 : 0),
+      id,
+    );
+  return info.changes === 1;
+}
+
+/** Appends one event to a goal's log. `data` is collapsed to one line (max 240 chars). */
+export function addEvent(
+  db,
+  { goal, kind, session = null, data = '', now = new Date().toISOString() },
+) {
+  db.prepare(
+    `INSERT INTO goal_events (goal_id, at, kind, session_id, data) VALUES (?, ?, ?, ?, ?)`,
+  ).run(goal, now, kind, session ?? null, oneLine(data));
+}
+
+/** Appends a `note` event to a goal's log. */
+export function addNote(db, goal, text, now = new Date().toISOString()) {
+  addEvent(db, { goal, kind: 'note', session: null, data: text, now });
+}
+
+/** A goal's newest events (newest first), at most `limit`, optionally at or after `since`. */
+export function goalEvents(db, goal, { since = null, limit = 50 } = {}) {
+  const rows = db
+    .prepare(
+      `SELECT id, at, kind, session_id, data FROM goal_events
+       WHERE goal_id = ? AND (? IS NULL OR at >= ?)
+       ORDER BY id DESC LIMIT ?`,
+    )
+    .all(goal, since ?? null, since ?? null, limit);
+  return rows.map((r) => ({
+    id: r.id,
+    at: r.at,
+    kind: r.kind,
+    session: r.session_id,
+    data: r.data,
+  }));
+}
+
+/** The `lesson` events of a project's goals, newest first. */
+export function lessons(db, project = null, limit = 20) {
+  const rows = db
+    .prepare(
+      `SELECT e.data FROM goal_events e
+       JOIN goals g ON g.id = e.goal_id
+       WHERE e.kind = 'lesson' AND (g.project IS ? OR g.project = ? COLLATE NOCASE)
+       ORDER BY e.id DESC LIMIT ?`,
+    )
+    .all(project ?? null, project ?? null, limit);
+  return rows.map((r) => r.data);
+}
+
+/**
+ * Moves a goal to `to` and logs a `status` event (`from: <from> to: <to>`).
+ * Returns whether the status changed.
+ */
+export function setGoalStatus(
+  db,
+  id,
+  to,
+  { session = null, reason = '', now = new Date().toISOString() } = {},
+) {
+  const g = getGoal(db, id);
+  if (!g || !canTransition(g, to)) return false;
+
+  const closedAt = isClosed(to) ? now : null;
+  db.prepare(`UPDATE goals SET status = ?, closed_at = ? WHERE id = ?`).run(to, closedAt, id);
+
+  const trimmed = String(reason ?? '').trim();
+  const why = trimmed ? ` reason: ${trimmed}` : '';
+  addEvent(db, {
+    goal: id,
+    kind: 'status',
+    session,
+    data: `from: ${g.status} to: ${to}${why}`,
+    now,
+  });
+  return true;
+}
+
+/** Automatic status transition respecting `blocked` and closed guards. */
+export function autoStatus(
+  db,
+  id,
+  to,
+  { session = null, now = new Date().toISOString() } = {},
+) {
+  const g = getGoal(db, id);
+  if (!g || !canAutoTransition(g, to)) return false;
+  return setGoalStatus(db, id, to, { session, now });
+}
+
+/**
+ * Closes a goal (`done` | `dropped`): clears its open proposals, closes its open sessions,
+ * and releases all file claims under it.
+ */
+export function closeGoal(db, id, status = 'done', now = new Date().toISOString()) {
+  if (!isClosed(status)) return false;
+  setGoalStatus(db, id, status, { now });
+  db.prepare(`DELETE FROM proposals WHERE goal_id = ?`).run(id);
+
+  const openSessions = db
+    .prepare(`SELECT id FROM sessions WHERE goal_id = ? AND status != 'closed'`)
+    .all(id);
+  const closeSess = db.prepare(`UPDATE sessions SET status = 'closed', updated_at = ? WHERE id = ?`);
+  const delClaims = db.prepare(`DELETE FROM claims WHERE session_id = ?`);
+  for (const s of openSessions) {
+    closeSess.run(now, s.id);
+    delClaims.run(s.id);
+  }
+
+  const claimSessions = db
+    .prepare(
+      `SELECT DISTINCT cl.session_id FROM claims cl
+       JOIN sessions s ON s.id = cl.session_id
+       WHERE s.goal_id = ?`,
+    )
+    .all(id);
+  for (const row of claimSessions) {
+    delClaims.run(row.session_id);
+  }
+
+  const after = getGoal(db, id);
+  return Boolean(after && after.status === status);
+}
+
+/**
+ * Reopens a goal: increments `reopen_count`, logs a `reopen` event with the reason,
+ * and sets status to `reopened`.
+ */
+export function reopenGoal(db, id, reasonOrOpts = {}, maybeOpts = {}) {
+  const opts =
+    typeof reasonOrOpts === 'string'
+      ? { reason: reasonOrOpts, ...maybeOpts }
+      : (reasonOrOpts ?? {});
+  const {
+    reason = '',
+    session = null,
+    now = new Date().toISOString(),
+  } = opts;
+
+  const g = getGoal(db, id);
+  if (!g || !canReopen(g)) return false;
+
+  db.prepare(`UPDATE goals SET reopen_count = reopen_count + 1 WHERE id = ?`).run(id);
+  const trimmed = String(reason ?? '').trim();
+  const displayReason = trimmed || '(no reason given)';
+  addEvent(db, { goal: id, kind: 'reopen', session, data: `reason: ${displayReason}`, now });
+  setGoalStatus(db, id, 'reopened', { session, now });
+  return true;
+}
