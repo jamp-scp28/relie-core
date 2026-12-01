@@ -271,3 +271,29 @@ export function decide(db, id, action, now = new Date().toISOString()) {
   addParked(db, { project, goal: taken.goal, session: taken.session, text: taken.text, now });
   return taken;
 }
+
+/**
+ * Lists open (undone, unarchived) tasks, due-first then by priority and id.
+ */
+export function listTasks(db) {
+  return db
+    .prepare(
+      `SELECT id, title, due, due_time AS dueTime, priority,
+              session_id AS session, project, goal_id AS goal, created_at AS createdAt
+       FROM tasks
+       WHERE done_at IS NULL AND archived = 0
+       ORDER BY due IS NULL, due, priority DESC, id`,
+    )
+    .all()
+    .map((r) => ({ ...r }));
+}
+
+/**
+ * Marks an open task as done. Returns `true` if updated, `false` if not found or already done.
+ */
+export function completeTask(db, id, now = new Date().toISOString()) {
+  const res = db
+    .prepare('UPDATE tasks SET done_at = ? WHERE id = ? AND done_at IS NULL')
+    .run(now, id);
+  return res.changes === 1;
+}
