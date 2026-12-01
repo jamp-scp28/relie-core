@@ -228,6 +228,7 @@ describe('CLI commands', () => {
 
   it('supports cockpit and resume with injected spawn and help text', async () => {
     assert.equal(isReadOnlyCommand(['cockpit']), false);
+    assert.equal(isReadOnlyCommand(['cockpit'], { snapshot: true }), true);
     assert.equal(isReadOnlyCommand(['resume', 'sess-1']), true);
 
     const db = createFixture();
@@ -303,6 +304,19 @@ describe('CLI commands', () => {
     assert.equal(stderr.toString(), '');
     assert.equal(cockpitCalls.length, 1);
     assert.deepEqual(cockpitCalls[0].args, ['--resume', 'cli-77']);
+
+    // cockpit --snapshot [--tab sessions|board]
+    const snapDefault = await invoke(db, ['cockpit', '--snapshot']);
+    assert.equal(snapDefault.code, 0);
+    assert.ok(snapDefault.stdout.includes('Relie Cockpit'));
+
+    const snapBoard = await invoke(db, ['cockpit', '--snapshot', '--tab', 'board']);
+    assert.equal(snapBoard.code, 0);
+    assert.ok(snapBoard.stdout.includes('Relie Board'));
+
+    const snapInvalid = await invoke(db, ['cockpit', '--snapshot', '--tab', 'unknown']);
+    assert.equal(snapInvalid.code, 1);
+    assert.ok(snapInvalid.stderr.includes('Invalid tab'));
   });
 
   it('runs bin/relie.mjs against a file DB via --db and --workspace', () => {

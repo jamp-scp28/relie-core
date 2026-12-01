@@ -1,6 +1,9 @@
 import readline from 'node:readline';
+import { decide, listParked, listProposals } from '../infra/db/board.mjs';
+import { listGoals } from '../infra/db/goals.mjs';
 import { projectTree } from '../infra/db/projects.mjs';
 import { resumeCommand, runResume } from './resume.mjs';
+import { boardKey, renderBoardView } from './views/board.mjs';
 
 const ANSI = {
   reset: '\x1b[0m',
@@ -86,18 +89,69 @@ function setRaw(stdin, enabled) {
   }
 }
 
+function loadSessionsState(db) {
+  const tree = projectTree(db);
+  const items = flattenSessions(tree);
+  return {
+    tree,
+    items,
+    cursor: items.length > 0 ? 0 : -1,
+  };
+}
+
+function loadBoardState(db) {
+  const goals = listGoals(db);
+  const proposals = listProposals(db);
+  const parked = listParked(db);
+  return {
+    goals,
+    proposals,
+    parked,
+    cursor: proposals.length > 0 ? 0 : -1,
+  };
+}
+
 /**
- * Runs the interactive cockpit loop using readline keypresses and ANSI rendering.
+ * Renders a single non-interactive cockpit frame for the given tab (`sessions` or `board`).
  */
-export async function runCockpit({ db, stdin = process.stdin, stdout = process.stdout, spawn } = {}) {
-  let tree = projectTree(db);
-  let items = flattenSessions(tree);
-  let cursor = items.length > 0 ? 0 : -1;
+export function snapshotCockpit({ db, tab = 'sessions' } = {}) {
+  if (tab === 'board') {
+    return renderBoardView(loadBoardState(db));
+  }
+  const { tree, cursor } = loadSessionsState(db);
+  return render({ tree, cursor, statusMessage: '' });
+}
+
+/**
+ * Runs the interactive cockpit loop using readline keypresses and ANSI rendering,
+ * or prints a single frame when `snapshot` is true.
+ */
+export async function runCockpit({
+  db,
+  workspace,
+  stdin = process.stdin,
+  stdout = process.stdout,
+  spawn,
+  snapshot = false,
+  tab = 'sessions',
+} = {}) {
+  let activeTab = tab === 'board' ? 'board' : 'sessions';
+
+  if (snapshot) {
+    stdout.write(`${snapshotCockpit({ db, tab: activeTab })}\n`);
+    return;
+  }
+
+  let sessionsState = loadSessionsState(db);
+  let boardState = loadBoardState(db);
   let statusMessage = '';
   let busy = false;
 
   const draw = () => {
-    const frame = render({ tree, cursor, statusMessage });
+    const frame =
+      activeTab === 'board'
+        ? renderBoardView(boardState)
+        : render({ tree: sessionsState.tree, cursor: sessionsState.cursor, statusMessage });
     stdout.write(`${ANSI.clearScreen}${frame}\n`);
   };
 
@@ -127,9 +181,41 @@ export async function runCockpit({ db, stdin = process.stdin, stdout = process.s
         return;
       }
 
+      if (key.name === 'tab') {
+        activeTab = activeTab === 'sessions' ? 'board' : 'sessions';
+        statusMessage = '';
+        if (activeTab === 'board') {
+          boardState = loadBoardState(db);
+        } else {
+          sessionsState = loadSessionsState(db);
+        }
+        draw();
+        return;
+      }
+
+      if (activeTab === 'board') {
+        const { state: nextState, intent } = boardKey(boardState, key.name ? key : str);
+        if (intent?.type === 'decide') {
+          decide(db, intent.id, intent.action);
+          const prevCursor = nextState.cursor;
+          boardState = loadBoardState(db);
+          if (boardState.proposals.length > 0) {
+            boardState.cursor = Math.min(Math.max(prevCursor, 0), boardState.proposals.length - 1);
+          }
+          draw();
+          return;
+        }
+        if (nextState !== boardState) {
+          boardState = nextState;
+          draw();
+        }
+        return;
+      }
+
       if (key.name === 'up') {
+        const { items, cursor } = sessionsState;
         if (items.length > 0) {
-          cursor = (cursor - 1 + items.length) % items.length;
+          sessionsState.cursor = (cursor - 1 + items.length) % items.length;
           statusMessage = '';
           draw();
         }
@@ -137,8 +223,9 @@ export async function runCockpit({ db, stdin = process.stdin, stdout = process.s
       }
 
       if (key.name === 'down') {
+        const { items, cursor } = sessionsState;
         if (items.length > 0) {
-          cursor = (cursor + 1) % items.length;
+          sessionsState.cursor = (cursor + 1) % items.length;
           statusMessage = '';
           draw();
         }
@@ -146,10 +233,11 @@ export async function runCockpit({ db, stdin = process.stdin, stdout = process.s
       }
 
       if (key.name === 'return' || key.name === 'enter') {
+        const { items, cursor } = sessionsState;
         if (cursor < 0 || cursor >= items.length) return;
         const selected = items[cursor].session;
-        if (!resumeCommand(selected)) {
-          statusMessage = `Cannot resume ${selected.id}: requires claude session with cliId`;
+        if (!resumeCommand(selected, { workspace })) {
+          statusMessage = `Cannot resume ${selected.id}: requires claude or agy session with cliId`;
           draw();
           return;
         }
@@ -157,17 +245,20 @@ export async function runCockpit({ db, stdin = process.stdin, stdout = process.s
         busy = true;
         setRaw(stdin, false);
         try {
-          await runResume(selected, spawn ? { spawn } : undefined);
+          await runResume(selected, {
+            ...(spawn ? { spawn } : {}),
+            ...(workspace ? { workspace } : {}),
+          });
           statusMessage = '';
         } catch (err) {
           statusMessage = `Resume failed: ${err?.message ?? err}`;
         } finally {
-          tree = projectTree(db);
-          items = flattenSessions(tree);
-          if (items.length === 0) {
-            cursor = -1;
-          } else if (cursor >= items.length) {
-            cursor = items.length - 1;
+          const prevCursor = sessionsState.cursor;
+          sessionsState = loadSessionsState(db);
+          if (sessionsState.items.length === 0) {
+            sessionsState.cursor = -1;
+          } else {
+            sessionsState.cursor = Math.min(prevCursor, sessionsState.items.length - 1);
           }
           setRaw(stdin, true);
           busy = false;

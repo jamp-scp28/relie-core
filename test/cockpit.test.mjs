@@ -5,7 +5,7 @@ import { PassThrough } from 'node:stream';
 import { createFixture } from './fixtures/schema.mjs';
 import { createSession, setCliId, setStatus } from '../src/infra/db/sessions.mjs';
 import { resumeCommand, runResume } from '../src/app/resume.mjs';
-import { render, runCockpit } from '../src/app/cockpit.mjs';
+import { render, runCockpit, snapshotCockpit } from '../src/app/cockpit.mjs';
 
 function stripAnsi(str) {
   return str.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
@@ -176,6 +176,49 @@ describe('runCockpit', () => {
     assert.equal(calls[0].opts.shell, false);
 
     // q quits
+    stdin.write('q');
+    await done;
+  });
+
+  it('switches between sessions and board tabs with Tab and supports snapshot mode', async () => {
+    const db = createFixture();
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
+    createSession(db, {
+      id: 's1',
+      title: 'Session One',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T10:00:00Z',
+    });
+
+    const snapSessions = stripAnsi(snapshotCockpit({ db, tab: 'sessions' }));
+    assert.match(snapSessions, /Relie Cockpit/);
+    assert.match(snapSessions, /Session One/);
+
+    const snapBoard = stripAnsi(snapshotCockpit({ db, tab: 'board' }));
+    assert.match(snapBoard, /Relie Board/);
+    assert.match(snapBoard, /Goals/);
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (chunk) => {
+      output += chunk.toString('utf8');
+    });
+
+    await runCockpit({ db, stdin, stdout, snapshot: true, tab: 'board' });
+    assert.match(stripAnsi(output), /Relie Board/);
+
+    output = '';
+    const done = runCockpit({ db, stdin, stdout });
+    const tick = () => new Promise((r) => setTimeout(r, 15));
+    await tick();
+    assert.match(stripAnsi(output), /Relie Cockpit/);
+
+    stdin.write('\t');
+    await tick();
+    assert.match(stripAnsi(output), /Relie Board/);
+
     stdin.write('q');
     await done;
   });

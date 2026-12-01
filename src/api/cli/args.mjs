@@ -16,7 +16,7 @@ Commands:
   ls                                     Show category -> project -> session tree
   sessions [--open|--closed] [-q <text>] List sessions
   session <id>                           Show session details and turns
-  cockpit                                Open interactive session cockpit
+  cockpit [--snapshot] [--tab <t>]      Open interactive cockpit (sessions|board)
   resume <id>                            Resume a Claude session in this terminal
   goal list                              List goals and groups
   goal show <id>                         Show goal details and recent events
@@ -53,6 +53,8 @@ const CLI_OPTIONS = {
   since: { type: 'string' },
   all: { type: 'boolean', default: false },
   tldr: { type: 'boolean', default: false },
+  snapshot: { type: 'boolean', default: false },
+  tab: { type: 'string' },
 };
 
 /** Parses CLI argv using `node:util` `parseArgs`. */
