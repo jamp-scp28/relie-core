@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isClosed, isOpen } from '../domain/goals.mjs';
+import { clearActivity, readActivity } from './activity.mjs';
 import { RelieApiError } from './api.mjs';
 import { completeTask, listTasks, takeParked, takeProposal } from './db/board.mjs';
 import {
@@ -262,6 +263,7 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
     closeSession: async (id) => {
       requireSession(db, id);
       activeRunner.stop(id);
+      clearActivity(workspace, id);
       setStatus(db, id, 'closed');
       db.prepare('DELETE FROM claims WHERE session_id = ?1').run(id);
       return { ok: true };
@@ -270,6 +272,11 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
     getQueue: async (id) => {
       requireSession(db, id);
       return activeRunner.getQueue(id);
+    },
+
+    getActivity: async (id) => {
+      requireSession(db, id);
+      return readActivity(workspace, id);
     },
 
     removeQueueItem: async (id, index) => {

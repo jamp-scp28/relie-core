@@ -88,7 +88,7 @@ describe('renderGoalView', () => {
     assert.match(plain, /test\/goal-view\.test\.mjs \(sess-2\)/);
 
     assert.match(plain, /Related sessions/);
-    assert.match(plain, /> ● Worker 1 \[claude\] \(running\) · 5m/);
+    assert.match(plain, /> ⠋ Worker 1 \[claude\] \(running\) · 5m/);
     assert.match(plain, /  ○ Worker 2 \[codex\] \(idle\) · 2h/);
 
     assert.doesNotMatch(plain, /Events/);
@@ -96,7 +96,30 @@ describe('renderGoalView', () => {
 
     assert.match(plain, /Saved note/);
     assert.match(plain, /s status · c close · r reopen · A autopilot · N note · G gate/);
-    assert.match(plain, /X close session/);
+    assert.match(plain, /X close session · Enter chat · R raw CLI · Esc back/);
+  });
+
+  it('renders spinner frame and dim activity line cut to width for running sessions', () => {
+    const activity = new Map([
+      ['sess-1', { activeStep: 'Running unit tests across modules', files: ['a.mjs', 'b.mjs', 'c.mjs'] }],
+      ['sess-2', { activeStep: 'Should not show when idle', files: 2 }],
+    ]);
+    const frame = renderGoalView({
+      goal: BASE_GOAL,
+      sessions: [
+        { id: 'sess-1', title: 'Worker 1', engine: 'claude', status: 'running' },
+        { id: 'sess-2', title: 'Worker 2', engine: 'codex', status: 'idle' },
+      ],
+      activity,
+      frame: 3,
+      width: 32,
+    });
+    assert.match(frame, /\x1b\[32m⠸\x1b\[0m/);
+    assert.match(frame, /\x1b\[2m {4}↳ Running unit tests across…\x1b\[0m/);
+    const plain = stripAnsi(frame);
+    assert.doesNotMatch(plain, /Should not show when idle/);
+    const actLine = plain.split('\n').find((l) => l.includes('↳'));
+    assert.equal(Array.from(actLine).length, 32);
   });
 
   it('renders autopilot:off and empty sessions cleanly', () => {

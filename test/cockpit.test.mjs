@@ -92,11 +92,11 @@ describe('cockpit render', () => {
         '',
         'Engineering',
         '  Relie',
-        '  > ● [RUNNING] Fix bug [claude] (running)',
+        '  > ⠋ [RUNNING] Fix bug [claude] (running)',
         '    ○ [IDLE] Write tests [codex] (idle)',
         '',
         'Ready',
-        'j/k move · d/f project · / filter · F all · b by-goal (off) · o/G goal · g link · x stop · X close · A approvals · n new · w window · Enter resume · c closed (off) · e 1 empty · ? help · q quit',
+        'j/k move · d/f project · / filter · F all · b by-goal (off) · o/G goal · g link · x stop · X close · A approvals · n new · w window · Enter chat · R raw CLI · c closed (off) · e 1 empty · ? help · q quit',
       ].join('\n')
     );
 
@@ -157,7 +157,7 @@ describe('snapshot', () => {
 });
 
 describe('runCockpit', () => {
-  it('navigates with arrow keys, resumes on Enter with fake spawn, and quits on q', async () => {
+  it('navigates with arrow keys, resumes on R with fake spawn, and quits on q', async () => {
     const db = createFixture();
     db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
 
@@ -192,12 +192,12 @@ describe('runCockpit', () => {
     const tick = () => new Promise((r) => setTimeout(r, 15));
     await tick();
 
-    // Initial render shows both sessions, first is s-codex (newest updatedAt), s-running has ●
+    // Initial render shows both sessions, first is s-codex (newest updatedAt), s-running has spinner
     assert.match(stripAnsi(output), /> ○ \[IDLE\] Idle Codex \[codex\] \(idle\)/);
-    assert.match(stripAnsi(output), /● \[RUNNING\] Running Claude \[claude\] \(running\)/);
+    assert.match(stripAnsi(output), /⠋ \[RUNNING\] Running Claude \[claude\] \(running\)/);
 
-    // Pressing Enter on codex session does not spawn and shows message
-    stdin.write('\r');
+    // Pressing R on codex session does not spawn and shows message
+    stdin.write('R');
     await tick();
     assert.equal(calls.length, 0);
     assert.match(stripAnsi(output), /Cannot resume s-codex/);
@@ -205,7 +205,7 @@ describe('runCockpit', () => {
     // Down arrow moves to s-running
     stdin.write('\x1b[B');
     await tick();
-    assert.match(stripAnsi(output), /> ● \[RUNNING\] Running Claude \[claude\] \(running\)/);
+    assert.match(stripAnsi(output), /> ⠋ \[RUNNING\] Running Claude \[claude\] \(running\)/);
 
     // Up arrow wraps/moves back, Down arrow returns to s-running
     stdin.write('\x1b[A');
@@ -213,8 +213,8 @@ describe('runCockpit', () => {
     stdin.write('\x1b[B');
     await tick();
 
-    // Enter resumes s-running via fake spawn
-    stdin.write('\r');
+    // R resumes s-running via raw CLI fake spawn
+    stdin.write('R');
     await tick();
     assert.equal(calls.length, 1);
     assert.equal(calls[0].cmd, 'claude');
@@ -303,8 +303,8 @@ describe('runCockpit', () => {
     stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
     await tick();
 
-    // Enter resumes with workspace as cwd
-    stdin.write('\r');
+    // R resumes with workspace as cwd
+    stdin.write('R');
     await tick();
     assert.equal(calls.length, 1);
     assert.equal(calls[0].opts.cwd, 'C:\\ws\\relie');
@@ -497,7 +497,7 @@ describe('runCockpit', () => {
     const plain = stripAnsi(render({ tree, cursor: 0, approvals, limits, groupByGoal: false }));
     assert.match(plain, /\[A: Approvals \(2\)\]/);
     assert.match(plain, /limits: claude 80% · agy 45%/);
-    assert.match(plain, /> ● \[APPROVE\] Tool Wait \[claude\] \(running\) goal:#7/);
+    assert.match(plain, /> ⠋ \[APPROVE\] Tool Wait \[claude\] \(running\) goal:#7/);
     assert.match(plain, /  ○ \[ANSWER\] Question Wait \[agy\] \(idle\)/);
   });
 
@@ -861,12 +861,14 @@ describe('runCockpit', () => {
     await tick();
     assert.equal(db.prepare('SELECT status FROM sessions WHERE id = ?').get('s1').status, 'closed');
 
-    // Esc back to Sessions, toggle closed on, Enter resumes s1 -> stdin paused & keypress detached during runResume
+    // Esc back to Sessions, toggle closed on, move to s1, R resumes s1 -> stdin paused & keypress detached during runResume
     stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
     await tick();
     stdin.write('c');
     await tick();
-    stdin.write('\r');
+    stdin.write('\x1b[B');
+    await tick();
+    stdin.write('R');
     await tick();
     assert.equal(resumeListenerCount, 0);
     assert.equal(resumeStdinPaused, true);
@@ -874,6 +876,156 @@ describe('runCockpit', () => {
     await tick();
     assert.equal(stdin.listenerCount('keypress') > 0, true);
     assert.equal(stdin.isPaused(), false);
+
+    stdin.write('q');
+    await done;
+  });
+
+  it('opens wrapper chat in the same terminal on Enter and returns to cockpit on Esc', async () => {
+    const db = createFixture();
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
+    createSession(db, {
+      id: 's-chat',
+      title: 'In-Terminal Chat',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T10:00:00Z',
+    });
+    addTurn(db, { session: 's-chat', role: 'user', text: 'Check port 7777', now: '2026-01-01T10:01:00Z' });
+    addTurn(db, { session: 's-chat', role: 'assistant', text: 'Standalone mode ready.', now: '2026-01-01T10:02:00Z' });
+
+    const sent = [];
+    const fakeApi = {
+      available: () => true,
+      listApprovals: async () => [],
+      limits: async () => null,
+      skills: async () => [],
+      links: async () => [],
+      plugins: async () => [],
+      sendMessage: async (id, text) => {
+        sent.push({ id, text });
+      },
+    };
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (chunk) => {
+      output += chunk.toString('utf8');
+    });
+
+    const done = runCockpit({ db, api: fakeApi, stdin, stdout, refreshMs: 0 });
+    const tick = () => new Promise((r) => setTimeout(r, 20));
+    await tick();
+
+    // '?' help documents Enter chat and R raw CLI
+    output = '';
+    stdin.write('?');
+    await tick();
+    const helpOut = stripAnsi(output);
+    assert.match(helpOut, /Enter\s+.*Enter chat/);
+    assert.match(helpOut, /R\s+.*R raw CLI/);
+    stdin.write(' ');
+    await tick();
+
+    // Enter opens runChat in the same terminal
+    output = '';
+    stdin.write('\r');
+    await tick();
+    const chatOut = stripAnsi(output);
+    assert.match(chatOut, /In-Terminal Chat/);
+    assert.match(chatOut, /Check port 7777/);
+    assert.match(chatOut, /Standalone mode ready\./);
+
+    // Can type and submit a message inside the wrapper chat
+    stdin.write('hello\r');
+    await tick();
+    assert.deepEqual(sent, [{ id: 's-chat', text: 'hello' }]);
+
+    // Esc returns to cockpit Sessions view
+    output = '';
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await tick();
+    assert.match(stripAnsi(output), /\[1: Sessions\]/);
+    assert.match(stripAnsi(output), /Enter chat · R raw CLI/);
+
+    stdin.write('q');
+    await done;
+  });
+
+  it('fetches getActivity for running sessions on refresh, passes activity and frame to sessions and goal views, and animates spinner only while running', async () => {
+    const db = createFixture();
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
+    const goalId = addGoal(db, { project: 'Relie', title: 'Live activity', now: '2026-01-01T10:00:00Z' });
+    createSession(db, {
+      id: 's-run',
+      title: 'Running Task',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T10:00:00Z',
+    });
+    setStatus(db, 's-run', 'running', '2026-01-01T10:01:00Z');
+    db.prepare('UPDATE sessions SET goal_id = ? WHERE id = ?').run(goalId, 's-run');
+
+    createSession(db, {
+      id: 's-idle',
+      title: 'Idle Task',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T09:00:00Z',
+    });
+
+    const activityCalls = [];
+    const fakeApi = {
+      available: () => true,
+      listApprovals: async () => [],
+      limits: async () => null,
+      getActivity: async (id) => {
+        activityCalls.push(id);
+        return { activeStep: 'Running tests', files: ['a.mjs', 'b.mjs'] };
+      },
+    };
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const frames = [];
+    stdout.on('data', (chunk) => {
+      frames.push(stripAnsi(chunk.toString('utf8')));
+    });
+
+    const done = runCockpit({ db, api: fakeApi, stdin, stdout, refreshMs: 0 });
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    await wait(20);
+
+    // Only running session was queried for activity, and sessions view shows its activity line
+    assert.deepEqual(activityCalls, ['s-run']);
+    const initial = frames.at(-1) ?? '';
+    assert.match(initial, /⠋ \[RUNNING\] Running Task/);
+    assert.match(initial, /↳ Running tests · \+2 files/);
+
+    // 150ms spinner timer advances the spinner frame while a session is running
+    await wait(190);
+    const afterSpin = frames.at(-1) ?? '';
+    assert.match(afterSpin, /⠙ \[RUNNING\] Running Task/);
+
+    // Open Goal Detail with G -> also receives activity and spinner frame
+    stdin.write('G');
+    await wait(20);
+    const goalOut = frames.at(-1) ?? '';
+    assert.match(goalOut, new RegExp(`Goal #${goalId}`));
+    assert.match(goalOut, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Running Task/);
+    assert.match(goalOut, /↳ Running tests · \+2 files/);
+
+    // Esc back to Sessions, then stop the running session -> spinner stops redrawing
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await wait(20);
+    setStatus(db, 's-run', 'idle', '2026-01-01T10:02:00Z');
+    // Force a DB refresh via 'c' toggle so syncSpinner observes no running sessions
+    stdin.write('c');
+    await wait(20);
+    const countWhenIdle = frames.length;
+    await wait(220);
+    assert.equal(frames.length, countWhenIdle, 'expected spinner timer to stop when no session is running');
 
     stdin.write('q');
     await done;

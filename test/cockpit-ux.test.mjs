@@ -166,6 +166,39 @@ describe('sessions list', () => {
     const general = t.find((c) => c.category === 'General');
     assert.equal(general.projects[0].sessions[0].id, 'loose');
   });
+
+  it('renders spinner frame and dim activity line cut to width for running sessions', () => {
+    const tree = [
+      {
+        category: 'Eng',
+        projects: [
+          {
+            name: 'Relie',
+            sessions: [
+              { id: 's1', title: 'Active', engine: 'claude', status: 'running' },
+              { id: 's2', title: 'Idle', engine: 'codex', status: 'idle' },
+            ],
+          },
+        ],
+      },
+    ];
+    const list = buildSessionList(tree, { groupByGoal: false });
+    const lines = renderSessionList(list, {
+      cursor: 0,
+      frame: 2,
+      width: 28,
+      activity: {
+        s1: { activeStep: 'Editing views', files: 4 },
+        s2: { activeStep: 'Ignored', files: 1 },
+      },
+    });
+    const plain = lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''));
+    assert.match(plain[2], /> ⠹ Active/);
+    assert.equal(plain[3], '    ↳ Editing views · +4 fi…');
+    assert.equal(Array.from(plain[3]).length, 28);
+    assert.match(plain[4], /  ○ Idle/);
+    assert.equal(plain.length, 5);
+  });
 });
 
 describe('windows and chat', () => {
@@ -404,7 +437,7 @@ describe('goal filtering, grouping, and goal detail view', () => {
     const detailText = stripAnsi(output);
     assert.match(detailText, /Goal #1 \[open\]/);
     assert.match(detailText, /1 running · 1 session\(s\)/);
-    assert.match(detailText, /● Running work/);
+    assert.match(detailText, /⠋ Running work/);
 
     // Press 'n' inside Goal Detail to query a new session for this goal
     stdin.write('n');
