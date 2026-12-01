@@ -77,6 +77,44 @@ export function parseChatCommand(text) {
   return null;
 }
 
+export const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/**
+ * Reconciles optimistic user turns against persisted DB turns so a submitted
+ * prompt appears immediately without duplicating once the DB catches up.
+ */
+export function reconcilePendingTurns(dbTurns, pendingTurns) {
+  const base = Array.isArray(dbTurns) ? dbTurns : [];
+  const pending = Array.isArray(pendingTurns) ? pendingTurns : [];
+  const remaining = [];
+  let cursor = 0;
+
+  for (const item of pending) {
+    const start = Math.max(cursor, item?.afterIndex ?? 0);
+    let matchedIdx = -1;
+    for (let i = start; i < base.length; i += 1) {
+      if (base[i]?.role === 'user' && base[i]?.text === item?.text) {
+        matchedIdx = i;
+        break;
+      }
+    }
+    if (matchedIdx >= 0) {
+      cursor = matchedIdx + 1;
+    } else {
+      remaining.push(item);
+    }
+  }
+
+  return {
+    pending: remaining,
+    turns: [...base, ...remaining],
+  };
+}
+
+function isEscapeKey(str, key) {
+  return key?.name === 'escape' || str === '\x1b' || key?.sequence === '\x1b';
+}
+
 /** Pure frame renderer. `scroll` = lines up from the bottom (0 = follow the newest turn). */
 export function renderChat({
   session = {},
@@ -89,13 +127,15 @@ export function renderChat({
   approvals = [],
   approvalState = null,
   approvalMode = false,
+  starting = false,
+  spinnerIndex = 0,
   width = 80,
   height = 24,
 } = {}) {
   const w = Math.max(30, width || 80);
   const h = Math.max(10, height || 24);
   const title = session.shortTitle || session.title || session.id || 'Chat';
-  const running = session.status === 'running';
+  const running = Boolean(starting || session.status === 'running');
   const head = `${ANSI.bold}${title}${ANSI.reset} ${ANSI.dim}[${session.engine ?? '?'}] ${session.project ?? 'General'}${session.goalId ? ` · goal #${session.goalId}` : ''}${ANSI.reset} ${running ? `${ANSI.green}● running${ANSI.reset}` : `${ANSI.dim}(${session.status ?? '?'})${ANSI.reset}`}`;
   const rule = `${ANSI.dim}${'─'.repeat(w)}${ANSI.reset}`;
 
@@ -148,6 +188,11 @@ export function renderChat({
   ];
   const bodyHeight = Math.max(1, h - 2 - footer.length);
   const all = buildTranscriptLines(turns, w);
+  if (running) {
+    const frame = SPINNER_FRAMES[((spinnerIndex % SPINNER_FRAMES.length) + SPINNER_FRAMES.length) % SPINNER_FRAMES.length];
+    if (turns.length > 0) all.push('');
+    all.push(`${ANSI.cyan}${frame} Running…${ANSI.reset}`);
+  }
   const maxScroll = Math.max(0, all.length - bodyHeight);
   const s = Math.max(0, Math.min(scroll, maxScroll));
   const end = all.length - s;
@@ -166,15 +211,30 @@ function sessionMatchesApproval(item, sessionId) {
 }
 
 /** Runs the interactive chat window until Esc / Ctrl+C. */
-export async function runChat({ db, id, api, stdin = process.stdin, stdout = process.stdout, refreshMs = 1500 } = {}) {
+export async function runChat({
+  db,
+  id,
+  api,
+  stdin = process.stdin,
+  stdout = process.stdout,
+  refreshMs = 1500,
+  activeRefreshMs = 250,
+  spinnerMs = 80,
+  startingTimeoutMs = 5000,
+} = {}) {
   let session = getSession(db, id);
   if (!session) throw new Error(`Session not found: ${id}`);
-  let turns = getTurns(db, id);
+  let dbTurns = getTurns(db, id);
+  let pendingTurns = [];
+  let displayedTurns = dbTurns;
   let input = emptyInput();
   let scroll = 0;
   let status = api?.available?.() ? '' : 'Relie is not running: you can read this chat but not send to it';
   let sources = buildSources({ skills: BUILTIN_COMMANDS, projects: safe(() => listProjects(db), []) });
   let sending = false;
+  let starting = false;
+  let startingTurnCount = dbTurns.length;
+  let spinnerIndex = 0;
   let queue = [];
   let approvals = [];
   let approvalMode = false;
@@ -190,11 +250,13 @@ export async function runChat({ db, id, api, stdin = process.stdin, stdout = pro
 
   if (stdout.isTTY) stdout.write(`\x1b]0;${(session.shortTitle || session.title || id).replace(/[\x00-\x1f]/g, '')}\x07`);
 
+  const isActive = () => Boolean(starting || session.status === 'running');
+
   const draw = () => {
     stdout.write(
       `${ANSI.clearScreen}${renderChat({
         session,
-        turns,
+        turns: displayedTurns,
         input,
         sources,
         scroll,
@@ -203,6 +265,8 @@ export async function runChat({ db, id, api, stdin = process.stdin, stdout = pro
         approvals,
         approvalState,
         approvalMode,
+        starting,
+        spinnerIndex,
         width: stdout.columns,
         height: stdout.rows,
       })}`,
@@ -247,26 +311,129 @@ export async function runChat({ db, id, api, stdin = process.stdin, stdout = pro
     });
   }
 
-  readline.emitKeypressEvents(stdin);
+  readline.emitKeypressEvents(stdin, { escapeCodeTimeout: 50 });
   setRaw(stdin, true);
   stdin.resume?.();
   draw();
 
   await new Promise((resolve) => {
-    const timer = refreshMs > 0
-      ? setInterval(async () => {
-          const next = getSession(db, id);
-          const nextTurns = getTurns(db, id);
-          const changed = nextTurns.length !== turns.length || next?.status !== session.status;
-          session = next ?? session;
-          turns = nextTurns;
-          const approvalsChanged = await syncApprovals();
-          if (changed || approvalsChanged) draw();
-        }, refreshMs)
-      : null;
+    let stopped = false;
+    let pollTimer = null;
+    let spinnerTimer = null;
+    let startingTimer = null;
+
+    const stopSpinner = () => {
+      if (spinnerTimer) {
+        clearInterval(spinnerTimer);
+        spinnerTimer = null;
+      }
+    };
+
+    const ensureSpinner = () => {
+      if (stopped || spinnerMs <= 0 || !isActive() || spinnerTimer) return;
+      spinnerTimer = setInterval(() => {
+        if (stopped || !isActive()) {
+          stopSpinner();
+          return;
+        }
+        spinnerIndex = (spinnerIndex + 1) % SPINNER_FRAMES.length;
+        draw();
+      }, spinnerMs);
+    };
+
+    const setStarting = (on) => {
+      if (startingTimer) {
+        clearTimeout(startingTimer);
+        startingTimer = null;
+      }
+      starting = Boolean(on);
+      if (starting && startingTimeoutMs > 0 && !stopped) {
+        startingTimer = setTimeout(() => {
+          startingTimer = null;
+          if (starting) {
+            starting = false;
+            if (!isActive()) stopSpinner();
+            draw();
+          }
+        }, startingTimeoutMs);
+      }
+      if (isActive()) ensureSpinner();
+      else stopSpinner();
+    };
+
+    const syncFromDb = () => {
+      const nextSession = getSession(db, id);
+      const nextDbTurns = getTurns(db, id);
+      const { pending: nextPending, turns: nextDisplayed } = reconcilePendingTurns(nextDbTurns, pendingTurns);
+
+      const prevStatus = session.status;
+      const prevDbLen = dbTurns.length;
+      const prevDisplayedLen = displayedTurns.length;
+      const prevLastText = dbTurns.at(-1)?.text;
+      const wasActive = isActive();
+
+      if (nextSession?.status === 'running') {
+        setStarting(false);
+      } else if (starting) {
+        const newNonUserTurn = nextDbTurns
+          .slice(startingTurnCount)
+          .some((t) => t?.role && t.role !== 'user');
+        const ended = nextSession?.status === 'closed' || nextSession?.status === 'stopped';
+        if (newNonUserTurn || ended || prevStatus === 'running') {
+          setStarting(false);
+        }
+      }
+
+      session = nextSession ?? session;
+      dbTurns = nextDbTurns;
+      pendingTurns = nextPending;
+      displayedTurns = nextDisplayed;
+
+      const nowActive = isActive();
+      if (nowActive) ensureSpinner();
+      else stopSpinner();
+
+      return (
+        nextDbTurns.length !== prevDbLen ||
+        nextDisplayed.length !== prevDisplayedLen ||
+        nextDbTurns.at(-1)?.text !== prevLastText ||
+        session.status !== prevStatus ||
+        nowActive !== wasActive
+      );
+    };
+
+    const currentPollMs = () => {
+      if (refreshMs <= 0) return 0;
+      return isActive() ? Math.min(refreshMs, activeRefreshMs) : refreshMs;
+    };
+
+    const schedulePoll = () => {
+      if (stopped || refreshMs <= 0) return;
+      if (pollTimer) clearTimeout(pollTimer);
+      pollTimer = setTimeout(async () => {
+        pollTimer = null;
+        if (stopped) return;
+        const dbChanged = syncFromDb();
+        const approvalsChanged = await syncApprovals();
+        if (!stopped && (dbChanged || approvalsChanged)) draw();
+        schedulePoll();
+      }, currentPollMs());
+    };
+
+    if (isActive()) ensureSpinner();
+    schedulePoll();
 
     const stop = () => {
-      if (timer) clearInterval(timer);
+      stopped = true;
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      stopSpinner();
+      if (startingTimer) {
+        clearTimeout(startingTimer);
+        startingTimer = null;
+      }
       stdin.off('keypress', onKey);
       setRaw(stdin, false);
       if (stdin === process.stdin) stdin.pause?.();
@@ -325,8 +492,10 @@ export async function runChat({ db, id, api, stdin = process.stdin, stdout = pro
         status = `Command failed: ${err?.message ?? err}`;
       } finally {
         sending = false;
-        turns = getTurns(db, id);
-        session = getSession(db, id) ?? session;
+        if ((cmd.type === 'stop' || cmd.type === 'close') && !status.startsWith('Command failed')) {
+          setStarting(false);
+        }
+        syncFromDb();
         if (cmd.type === 'close' && status === 'Session closed') {
           session = { ...session, status: 'closed' };
         } else if (cmd.type === 'goal-set' && !status.startsWith('Command failed')) {
@@ -337,21 +506,22 @@ export async function runChat({ db, id, api, stdin = process.stdin, stdout = pro
     };
 
     const onKey = async (str, key = {}) => {
-      if (key.ctrl && key.name === 'c') return stop();
+      const normKey = isEscapeKey(str, key) && key?.name !== 'escape' ? { ...key, name: 'escape' } : key;
+      if (normKey.ctrl && normKey.name === 'c') return stop();
 
-      if (key.ctrl && key.name === 'a' && approvals.length > 0) {
+      if (normKey.ctrl && normKey.name === 'a' && approvals.length > 0) {
         approvalMode = !approvalMode;
         status = '';
         return draw();
       }
 
       if (approvalMode && approvals.length > 0) {
-        if (!approvalState.replyMode && key.name === 'escape') {
+        if (!approvalState.replyMode && normKey.name === 'escape') {
           approvalMode = false;
           status = '';
           return draw();
         }
-        const { state: nextApprovalState, intent } = approvalsKey({ ...approvalState, approvals }, key);
+        const { state: nextApprovalState, intent } = approvalsKey({ ...approvalState, approvals }, normKey);
         approvalState = { ...nextApprovalState };
         if (intent) {
           if (!api?.available?.()) {
@@ -374,8 +544,7 @@ export async function runChat({ db, id, api, stdin = process.stdin, stdout = pro
             status = `Approval failed: ${err?.message ?? err}`;
           } finally {
             sending = false;
-            turns = getTurns(db, id);
-            session = getSession(db, id) ?? session;
+            syncFromDb();
             draw();
           }
           return;
@@ -385,16 +554,16 @@ export async function runChat({ db, id, api, stdin = process.stdin, stdout = pro
 
       const open = suggestions(input, sources).items.length > 0;
       if (!open) {
-        if (key.name === 'escape' && !input.text) return stop();
+        if (normKey.name === 'escape' && !input.text) return stop();
         const page = Math.max(1, (stdout.rows || 24) - 8);
         const scrollKeys = { pageup: page, pagedown: -page, home: 1e9, end: -1e9 };
-        if (key.name in scrollKeys || (!input.text && (key.name === 'up' || key.name === 'down'))) {
-          const delta = scrollKeys[key.name] ?? (key.name === 'up' ? 1 : -1);
+        if (normKey.name in scrollKeys || (!input.text && (normKey.name === 'up' || normKey.name === 'down'))) {
+          const delta = scrollKeys[normKey.name] ?? (normKey.name === 'up' ? 1 : -1);
           scroll = Math.max(0, scroll + delta);
           return draw();
         }
       }
-      const res = inputKey(input, str, key, sources);
+      const res = inputKey(input, str, normKey, sources);
       input = res.state;
       if (res.cancel) {
         input = emptyInput();
@@ -413,20 +582,29 @@ export async function runChat({ db, id, api, stdin = process.stdin, stdout = pro
         }
         if (sending) return;
         sending = true;
+        const optimisticTurn = { role: 'user', text, afterIndex: dbTurns.length };
+        pendingTurns = [...pendingTurns, optimisticTurn];
+        displayedTurns = [...dbTurns, ...pendingTurns];
+        startingTurnCount = dbTurns.length;
+        setStarting(true);
+        schedulePoll();
         input = emptyInput();
-        status = 'Sending…';
+        status = '';
+        scroll = 0;
         draw();
         try {
           await api.sendMessage(id, text);
           status = '';
           scroll = 0;
         } catch (err) {
+          pendingTurns = pendingTurns.filter((p) => p !== optimisticTurn);
+          setStarting(false);
+          schedulePoll();
           input = emptyInput(text);
           status = `Not sent: ${err?.message ?? err}`;
         } finally {
           sending = false;
-          turns = getTurns(db, id);
-          session = getSession(db, id) ?? session;
+          syncFromDb();
           draw();
         }
         return;
