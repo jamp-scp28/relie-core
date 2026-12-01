@@ -52,37 +52,74 @@ function lastActive(goal) {
   return Date.parse(goal?.lastEventAt ?? goal?.createdAt ?? '') || 0;
 }
 
+export const NO_PROJECT_GOALS = '(no project)';
+const UNCATEGORIZED = 'Uncategorized';
+const GENERAL = 'General';
+
+function categoryOf(goal) {
+  if (!goal?.project) return GENERAL;
+  const c = String(goal.category ?? '').trim();
+  return c || UNCATEGORIZED;
+}
+
+function categoryRank(c) {
+  return c === GENERAL ? 2 : c === UNCATEGORIZED ? 1 : 0;
+}
+
 /**
  * Active goals only (no groups, nothing done/dropped), in the order the Goals tab shows them:
+ * by category → project (same order as the Sessions tab), and inside each project
  * goals that need you first, then goals with running sessions, then the rest; most recent first.
  */
 export function activeGoals(goals = []) {
   const rank = (g) => (needsYou(g) ? 0 : g.liveSessions > 0 ? 1 : 2);
+  const proj = (g) => String(g.project ?? '').toLowerCase();
   return goals
     .filter((g) => g && g.kind !== 'group' && !CLOSED.has(g.status))
-    .sort((a, b) => rank(a) - rank(b) || lastActive(b) - lastActive(a) || b.id - a.id);
+    .sort((a, b) => {
+      const ca = categoryOf(a);
+      const cb = categoryOf(b);
+      return (
+        categoryRank(ca) - categoryRank(cb) ||
+        ca.localeCompare(cb) ||
+        proj(a).localeCompare(proj(b)) ||
+        rank(a) - rank(b) ||
+        lastActive(b) - lastActive(a) ||
+        b.id - a.id
+      );
+    });
 }
 
 function goalRow(goal, selected, now) {
   const marker = selected ? '>' : ' ';
   const title = oneLine(goal.shortTitle || goal.title, 60);
-  const proj = goal.project ? ` ${ANSI.dim}${goal.project}${ANSI.reset}` : '';
   const { gates, decisions } = pending(goal);
+  const flag = needsYou(goal) ? `${ANSI.bold}${ANSI.yellow}!${ANSI.reset}` : ' ';
   const tags = [];
-  if (goal.liveSessions > 0) tags.push(`${ANSI.green}● ${goal.liveSessions} running${ANSI.reset}`);
+  if (goal.liveSessions > 0) tags.push(`${ANSI.cyan}● ${goal.liveSessions} running${ANSI.reset}`);
   if (gates > 0) tags.push(`${ANSI.yellow}${gates} gate${gates === 1 ? '' : 's'}${ANSI.reset}`);
   if (decisions > 0) tags.push(`${ANSI.yellow}${decisions} to decide${ANSI.reset}`);
   if (goal.status === 'blocked') tags.push(`${ANSI.yellow}blocked${ANSI.reset}`);
   const when = now && (goal.lastEventAt || goal.createdAt) ? age(goal.lastEventAt || goal.createdAt, now) : '';
   if (when) tags.push(`${ANSI.dim}${when}${ANSI.reset}`);
   const status = `${ANSI.dim}[${goal.status}]${ANSI.reset}`;
-  const row = `  ${marker} ${ANSI.magenta}#${goal.id}${ANSI.reset} ${status} ${title}${proj}${tags.length ? `  ${tags.join(' · ')}` : ''}`;
+  const row = `    ${marker} ${flag} ${ANSI.magenta}#${goal.id}${ANSI.reset} ${status} ${title}${tags.length ? `  ${tags.join(' · ')}` : ''}`;
   return selected ? `${ANSI.reverse}${row}${ANSI.reset}` : row;
 }
 
+function projectHeader(name, list) {
+  const waiting = list.filter(needsYou).length;
+  const running = list.reduce((n, g) => n + (Number(g.liveSessions) || 0), 0);
+  const parts = [`${list.length}`];
+  if (waiting > 0) parts.push(`${ANSI.yellow}${waiting} need${waiting === 1 ? 's' : ''} you${ANSI.reset}${ANSI.dim}`);
+  if (running > 0) parts.push(`${ANSI.cyan}${running} running${ANSI.reset}${ANSI.dim}`);
+  return `  ${ANSI.bold}${name}${ANSI.reset} ${ANSI.dim}(${parts.join(' · ')})${ANSI.reset}`;
+}
+
 /**
- * Pure renderer for the Goals tab: one line per active goal, split into
- * "Needs you" and "In progress". Takes `{ goals, cursor, height, now }` (goals in DB shape).
+ * Pure renderer for the Goals tab: active goals grouped by category → project, like the
+ * Sessions tab; goals that need you are flagged with "!" and listed first in their project.
+ * Takes `{ goals, cursor, height, now }` (goals in DB shape, optionally with `category`).
  */
 export function renderGoalsView({ goals = [], cursor = 0, height = null, now = null } = {}) {
   const items = activeGoals(goals);
@@ -91,15 +128,21 @@ export function renderGoalsView({ goals = [], cursor = 0, height = null, now = n
   }
   const safeCursor = Math.max(0, Math.min(items.length - 1, cursor));
   const rows = [];
-  let section = null;
+  let category = null;
+  let project = null;
   items.forEach((g, i) => {
-    const next = needsYou(g) ? 'Needs you' : 'In progress';
-    if (next !== section) {
-      if (section) rows.push({ text: '' });
-      const color = next === 'Needs you' ? ANSI.yellow : ANSI.cyan;
-      const count = items.filter((x) => (needsYou(x) ? 'Needs you' : 'In progress') === next).length;
-      rows.push({ text: `${ANSI.bold}${color}${next} (${count})${ANSI.reset}` });
-      section = next;
+    const cat = categoryOf(g);
+    const projName = g.project || NO_PROJECT_GOALS;
+    if (cat !== category) {
+      if (category) rows.push({ text: '' });
+      rows.push({ text: `${ANSI.bold}${ANSI.cyan}${cat}${ANSI.reset}` });
+      category = cat;
+      project = null;
+    }
+    if (projName.toLowerCase() !== project) {
+      const list = items.filter((x) => categoryOf(x) === cat && (x.project || NO_PROJECT_GOALS).toLowerCase() === projName.toLowerCase());
+      rows.push({ text: projectHeader(projName, list) });
+      project = projName.toLowerCase();
     }
     rows.push({ text: goalRow(g, i === safeCursor, now), item: i });
   });
@@ -137,6 +180,23 @@ export function goalsKey(state = {}, key) {
   }
   if (name === 'home') return { state: { ...state, cursor: 0 }, intent: null };
   if (name === 'end') return { state: { ...state, cursor: items.length - 1 }, intent: null };
+  if (raw === 'f' || raw === ']' || raw === 'd' || raw === '[') {
+    const keyOf = (g) => `${categoryOf(g)}\u0000${String(g?.project ?? '').toLowerCase()}`;
+    const at = Math.max(0, Math.min(items.length - 1, cur));
+    let i = at;
+    if (raw === 'f' || raw === ']') {
+      while (i < items.length && keyOf(items[i]) === keyOf(items[at])) i += 1;
+      if (i >= items.length) i = 0;
+    } else {
+      while (i > 0 && keyOf(items[i - 1]) === keyOf(items[at])) i -= 1;
+      if (i === at) {
+        const prev = i === 0 ? items.length - 1 : i - 1;
+        i = prev;
+        while (i > 0 && keyOf(items[i - 1]) === keyOf(items[prev])) i -= 1;
+      }
+    }
+    return { state: { ...state, cursor: i }, intent: null };
+  }
 
   const goal = items[Math.max(0, Math.min(items.length - 1, cur))];
   if (name === 'return' || name === 'enter' || name === 'right' || raw === 'l' || raw === 'v') {

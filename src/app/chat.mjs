@@ -1,9 +1,8 @@
 import readline from 'node:readline';
-import { createApi } from '../infra/api.mjs';
 import { getDataVersion } from '../infra/db/mod.mjs';
 import { listProjects } from '../infra/db/projects.mjs';
 import { getSession, getTurns } from '../infra/db/sessions.mjs';
-import { createStandaloneApi } from '../infra/standalone-api.mjs';
+import { connectApi } from '../infra/standalone-api.mjs';
 import { buildSources, emptyInput, inputKey, renderInputLine, renderSuggestions, suggestions } from './input.mjs';
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
 import { buildTranscriptLines } from './views/transcript.mjs';
@@ -235,8 +234,7 @@ export async function runChat({
 } = {}) {
   let api = injectedApi;
   if (!api) {
-    const httpApi = createApi({ workspace });
-    api = httpApi.available() ? httpApi : createStandaloneApi({ db, workspace });
+    api = await connectApi({ db, workspace });
   }
   let session = getSession(db, id);
   if (!session) throw new Error(`Session not found: ${id}`);

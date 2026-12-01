@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { join } from 'node:path';
 
 /**
@@ -23,6 +24,25 @@ export function readApiAccess(workspace) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Resolves true when something accepts TCP connections on 127.0.0.1:`port`.
+ * `secrets/api.json` outlives the desktop app, so its presence alone doesn't mean Relie is up.
+ */
+export function isPortOpen(port, { timeoutMs = 400 } = {}) {
+  return new Promise((resolve) => {
+    if (!port) return resolve(false);
+    const sock = createConnection({ host: '127.0.0.1', port: Number(port) });
+    const done = (ok) => {
+      sock.removeAllListeners();
+      sock.destroy();
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs, () => done(false));
+    sock.once('connect', () => done(true));
+    sock.once('error', () => done(false));
+  });
 }
 
 /**
@@ -72,6 +92,11 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
 
   return {
     available: () => Boolean(access ?? readApiAccess(workspace)),
+    /** Like `available()`, but also checks that the published port is actually listening. */
+    reachable: async () => {
+      const a = access ?? readApiAccess(workspace);
+      return Boolean(a) && isPortOpen(a.port);
+    },
     /** { claude: [{id,label}], agy: [{id,label}] } */
     models: () => call('GET', '/models'),
     /** [{ name, description }] */

@@ -50,7 +50,7 @@ describe('e2e cockpit snapshot', () => {
             { encoding: 'utf8' },
           ),
         );
-        assert.match(boardOut, /[2: Goals]/);
+        assert.match(boardOut, /[1: Goals]/);
         assert.doesNotMatch(boardOut, /Proposals|Priorities|Parked/);
       } finally {
         rmSync(dir, { recursive: true, force: true });

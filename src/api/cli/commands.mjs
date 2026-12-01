@@ -2,8 +2,8 @@ import { GOAL_STATUSES, isValidStatus } from '../../domain/goals.mjs';
 import { buildBrief } from '../../app/brief.mjs';
 import { runChat } from '../../app/chat.mjs';
 import { runCockpit, snapshotCockpit } from '../../app/cockpit.mjs';
-import { createApi } from '../../infra/api.mjs';
-import { createStandaloneApi } from '../../infra/standalone-api.mjs';
+import { defaultSeenPath } from '../../app/seen.mjs';
+import { connectApi } from '../../infra/standalone-api.mjs';
 import { runResume } from '../../app/resume.mjs';
 import { decide, listParked, listProposals } from '../../infra/db/board.mjs';
 import {
@@ -193,7 +193,7 @@ function handleBrief(db, _positionals, values, json) {
 }
 
 async function handleCockpit(db, _positionals, values, _json, ctx = {}) {
-  const tab = values.tab ?? 'sessions';
+  const tab = values.tab ?? 'goals';
   if (tab !== 'sessions' && tab !== 'goals' && tab !== 'board') {
     throw new CliError(`Invalid tab "${tab}". Expected sessions or goals.`);
   }
@@ -207,6 +207,7 @@ async function handleCockpit(db, _positionals, values, _json, ctx = {}) {
     stdout: ctx.stdout,
     spawn: ctx.spawn,
     tab,
+    seenFile: ctx.seenFile === undefined ? defaultSeenPath() : ctx.seenFile,
   });
   return '';
 }
@@ -217,8 +218,7 @@ async function handleChat(db, positionals, _values, _json, ctx = {}) {
   if (!getSession(db, id)) throw new CliError(`Session not found: ${id}`);
   let api = ctx.api;
   if (!api) {
-    const httpApi = createApi({ workspace: ctx.workspace });
-    api = httpApi.available() ? httpApi : createStandaloneApi({ db, workspace: ctx.workspace });
+    api = await connectApi({ db, workspace: ctx.workspace });
   }
   await runChat({
     db,

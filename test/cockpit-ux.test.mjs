@@ -286,7 +286,7 @@ describe('runCockpit: composer and windows', () => {
     const stdout = new PassThrough();
     let output = '';
     stdout.on('data', (c) => (output += c.toString('utf8')));
-    const done = runCockpit({ db, stdin, stdout, api, openWindow: (s) => opened.push(s.id), refreshMs: 0 });
+    const done = runCockpit({ tab: 'sessions', db, stdin, stdout, api, openWindow: (s) => opened.push(s.id), refreshMs: 0 });
     await tick();
 
     stdin.write('n');
@@ -303,7 +303,7 @@ describe('runCockpit: composer and windows', () => {
     assert.deepEqual(calls[0], ['patch', { claudeModel: 'opus' }]);
     assert.deepEqual(calls[1], ['create', { prompt: 'do it /brief', engine: 'claude', project: null }]);
     assert.match(stripAnsi(output), /Launched s-new in Relie/);
-    assert.match(stripAnsi(output), /> ○ \[IDLE\] New one/);
+    assert.match(stripAnsi(output), /> ○ New one/);
 
     stdin.write('w');
     await tick();
@@ -377,7 +377,7 @@ describe('goal filtering, grouping, and goal detail view', () => {
     const rendered = stripAnsi(renderSessionList(grouped, { cursor: 0 }).join('\n'));
     assert.match(rendered, /> ◈ #102 Fix drawer \(2\) 1 running/);
     assert.match(rendered, /◇ No goal \(1\)/);
-    assert.match(rendered, /○ Loose chat \[claude\] \(idle\) · no goal/);
+    assert.match(rendered, /○ Loose chat \[claude\] · no goal/);
   });
 
   it('calls POST /goals/{id}/start via api.startForGoal', async () => {
@@ -420,7 +420,7 @@ describe('goal filtering, grouping, and goal detail view', () => {
     const stdout = new PassThrough();
     let output = '';
     stdout.on('data', (c) => (output += c.toString('utf8')));
-    const done = runCockpit({ db, stdin, stdout, api, refreshMs: 0 });
+    const done = runCockpit({ tab: 'sessions', db, stdin, stdout, api, refreshMs: 0 });
     await tick();
 
     // Grouping by goal is on by default; filter to goals only with 'F'

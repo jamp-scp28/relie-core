@@ -15,15 +15,16 @@ Run the interactive terminal cockpit or print a single frame:
 
 ```sh
 relie cockpit
-relie cockpit --snapshot [--tab sessions|goals]
+relie cockpit --snapshot [--tab goals|sessions]
 ```
 
 ### Keys
 
 - `↑` / `↓` (or `j` / `k`): move selection cursor
-- `Tab`: switch between the `sessions` and `goals` tabs
-- `Enter` (Sessions tab): resume the selected session in this terminal
-- `Enter` / `n` (Goals tab): open the selected goal / start a new session for it (goals that need you are listed first)
+- `Tab` / `1` / `2`: switch between the Goals tab (first, and where the cockpit opens) and the Sessions tab
+- Goals tab: goals are grouped by category and project, like Sessions; goals that need you are marked `!` and listed first in their project. `d` / `f` jump between projects, `Enter` opens the goal, `n` starts a new session for it
+- Sessions tab: `Enter` resumes the selected session in this terminal; `Esc` clears the filter, or goes back to Goals
+- Session markers: cyan `●` running, green `●` (green title) finished since you last opened it, `○` seen. Opening a session (`v`, `w`, `W`, `Enter`) marks it seen; collapsed projects show `N new`. Seen state lives in `~/.relie-core/cockpit-seen.json`
 - `?`: all shortcuts
 - `q` / `Ctrl+C`: quit
 

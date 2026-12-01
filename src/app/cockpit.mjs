@@ -1,7 +1,7 @@
 import readline from 'node:readline';
-import { createApi, modelSettingKey } from '../infra/api.mjs';
+import { modelSettingKey } from '../infra/api.mjs';
 import { getDataVersion } from '../infra/db/mod.mjs';
-import { createStandaloneApi } from '../infra/standalone-api.mjs';
+import { connectApi } from '../infra/standalone-api.mjs';
 import {
   addNote,
   getGoal,
@@ -12,12 +12,13 @@ import {
   setGoalStatus,
   updateGoal,
 } from '../infra/db/goals.mjs';
-import { listProjects, projectTree, unfiledSessions } from '../infra/db/projects.mjs';
+import { listProjectMeta, listProjects, projectTree, unfiledSessions } from '../infra/db/projects.mjs';
 import { getSession, getTurns, listGoalSessions, mapSession, setStatus, SESSION_COLS } from '../infra/db/sessions.mjs';
 import { runChat } from './chat.mjs';
 import { composeKey, newComposer, renderComposer } from './compose.mjs';
 import { buildSources, isEscapeKey, KEYPRESS_OPTS } from './input.mjs';
 import { resumeCommand, runResume } from './resume.mjs';
+import { createSeenStore } from './seen.mjs';
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
 import { activeGoals, goalsKey, renderGoalsView } from './views/goals.mjs';
 import { goalViewKey, renderGoalView } from './views/goal.mjs';
@@ -99,20 +100,27 @@ function goalTitles(db) {
   return new Map(safe(() => listGoals(db), []).map((g) => [g.id, g.title]));
 }
 
-function readSessionsState(db, view = DEFAULT_VIEW, prevItems = [], prevCursor = -1) {
+function readSessionsState(db, view = DEFAULT_VIEW, prevItems = [], prevCursor = -1, isUnseen = null) {
   const tree = cockpitTree(db, { includeClosed: view.showClosed });
-  const list = buildSessionList(tree, { ...view, goals: goalTitles(db) });
+  const list = buildSessionList(tree, { ...view, goals: goalTitles(db), isUnseen });
   const cursor = keepCursorById(prevItems, prevCursor, list.items, itemId);
   return { tree, list, items: list.items, cursor };
 }
 
-/** Normalizes a tab name; 'board' is the old name of the Goals tab. */
+/** Normalizes a tab name; Goals is the default ('board' is its old name). */
 function normalizeTab(tab) {
-  return tab === 'goals' || tab === 'board' ? 'goals' : 'sessions';
+  return tab === 'sessions' ? 'sessions' : 'goals';
+}
+
+/** Goals with the category of their project, so the Goals tab can group them like Sessions. */
+function goalsWithCategory(db) {
+  const goals = safe(() => listGoals(db), []);
+  const categories = new Map(safe(() => listProjectMeta(db), []).map((m) => [m.name.toLowerCase(), m.category ?? '']));
+  return goals.map((g) => ({ ...g, category: g.project ? categories.get(String(g.project).toLowerCase()) ?? '' : '' }));
 }
 
 function readGoalsState(db, prevState = null) {
-  const goals = safe(() => listGoals(db), []);
+  const goals = goalsWithCategory(db);
   const prevItems = prevState ? activeGoals(prevState.goals) : [];
   const nextItems = activeGoals(goals);
   const cursor = Math.max(0, keepCursorById(prevItems, prevState?.cursor ?? 0, nextItems, (g) => g.id));
@@ -162,21 +170,27 @@ export function formatLimitsSummary(limits) {
 }
 
 function renderTabs(tab, { approvalsCount = 0, limits = null } = {}) {
-  const sessions =
-    tab === 'sessions'
-      ? `${ANSI.reverse}${ANSI.bold}[1: Sessions]${ANSI.reset}`
-      : `${ANSI.dim}1: Sessions${ANSI.reset}`;
   const goals =
     tab === 'goals'
-      ? `${ANSI.reverse}${ANSI.bold}[2: Goals]${ANSI.reset}`
-      : `${ANSI.dim}2: Goals${ANSI.reset}`;
+      ? `${ANSI.reverse}${ANSI.bold}[1: Goals]${ANSI.reset}`
+      : `${ANSI.dim}1: Goals${ANSI.reset}`;
+  const sessions =
+    tab === 'sessions'
+      ? `${ANSI.reverse}${ANSI.bold}[2: Sessions]${ANSI.reset}`
+      : `${ANSI.dim}2: Sessions${ANSI.reset}`;
   const aprBadge =
     approvalsCount > 0
       ? `  ${ANSI.yellow}[A: Approvals (${approvalsCount})]${ANSI.reset}`
       : '';
   const limitsText = formatLimitsSummary(limits);
   const limitsBadge = limitsText ? `  ${ANSI.dim}${limitsText}${ANSI.reset}` : '';
-  return `${ANSI.bold}Relie Cockpit${ANSI.reset}  ${sessions}  ${goals}${aprBadge}${limitsBadge}`;
+  return `${ANSI.bold}Relie Cockpit${ANSI.reset}  ${goals}  ${sessions}${aprBadge}${limitsBadge}`;
+}
+
+/** Triage badge only when the session wants something (approve, answer, failed, stalled). */
+function actionBadge(item) {
+  const plain = triageBadge(item, { plain: true });
+  return ['[RUNNING]', '[IDLE]', '[DONE]'].includes(plain) ? '' : triageBadge(item);
 }
 
 function findApprovalForSession(approvals, sessionId) {
@@ -200,10 +214,15 @@ function renderPromptOrStatus(prompt, statusMessage) {
 
 export const HELP = [
   ['Anywhere', ''],
-  ['Tab / 1 / 2', 'switch Sessions / Goals'],
+  ['Tab / 1 / 2', 'switch Goals / Sessions'],
   ['n', 'new session: prompt, engine, model, project, goal'],
   ['?', 'this help'],
   ['q / Ctrl+C', 'quit'],
+  ['Goals', ''],
+  ['↑ ↓ / k j', 'move (grouped by project; ! = needs you, listed first)'],
+  ['d f / [ ]', 'previous / next project'],
+  ['Enter / →', 'open the goal'],
+  ['n', 'start a new session for the goal'],
   ['Sessions', ''],
   ['↑ ↓ / k j', 'move'],
   ['PgUp PgDn', 'page'],
@@ -217,17 +236,13 @@ export const HELP = [
   ['Enter', 'open the wrapper chat here (Enter chat)'],
   ['R', 'resume the raw CLI session here (R raw CLI)'],
   ['/', 'filter (words match title, project, #goal, engine, status)'],
-  ['Esc', 'clear the filter'],
+  ['Esc', 'clear the filter, else back to Goals'],
+  ['green ●', 'finished since you last opened it (opening it clears it)'],
   ['F', 'cycle goal filter: all -> goals -> no-goal'],
   ['b', 'group sessions by goal (◈ #id / ◇ No goal)'],
   ['o', "open the highlighted session's goal (sessions & new chat)"],
   ['x / X', 'stop session / close session (y/N confirm)'],
   ['c / e', 'show closed sessions / empty projects'],
-  ['Goals', ''],
-  ['↑ ↓ / k j', 'move (goals that need you are listed first)'],
-  ['Enter / →', 'open the goal'],
-  ['n', 'start a new session for the goal'],
-  ['Esc', 'return to Sessions'],
   ['Goal / Transcript', ''],
   ['X', 'close session (y/N confirm)'],
   ['Esc', 'back to previous view'],
@@ -305,7 +320,7 @@ export function render(state = {}) {
     ];
     const extra = renderPromptOrStatus(prompt, statusMessage);
     if (extra) lines.push(extra);
-    lines.push(`${ANSI.dim}↑/↓ move · Enter open goal · n new session for it · A approvals · ? help · Tab/1-2 tabs · Esc sessions · q quit${ANSI.reset}`);
+    lines.push(`${ANSI.dim}↑/↓ move · d/f project · Enter open goal · n new session for it · A approvals · ? help · Tab/1-2 tabs · q quit${ANSI.reset}`);
     return lines.join('\n');
   }
 
@@ -347,7 +362,8 @@ export function render(state = {}) {
         now: state?.now ?? null,
         activity: state?.activity ?? null,
         frame: state?.frame ?? 0,
-        badgeForSession: (s) => triageBadge(findApprovalForSession(approvals, s.id) ?? s),
+        badgeForSession: (s) => actionBadge(findApprovalForSession(approvals, s.id) ?? s),
+        isUnseen: state?.isUnseen ?? null,
       })
     );
   }
@@ -370,7 +386,7 @@ export function render(state = {}) {
  */
 export function snapshot({
   db,
-  tab = 'sessions',
+  tab = 'goals',
   includeClosed = false,
   cursor,
   statusMessage = '',
@@ -411,7 +427,7 @@ function setRaw(stdin, enabled) {
 /**
  * Renders a single non-interactive cockpit frame for the given tab (`sessions` or `goals`).
  */
-export function snapshotCockpit({ db, tab = 'sessions' } = {}) {
+export function snapshotCockpit({ db, tab = 'goals' } = {}) {
   return snapshot({ db, tab });
 }
 
@@ -467,9 +483,13 @@ export async function runCockpit({
   chat = runChat,
   refreshMs = 2000,
   snapshot: isSnapshot = false,
-  tab: initialTab = 'sessions',
+  tab: initialTab = 'goals',
+  seenFile = null,
+  seen = createSeenStore({ file: seenFile }),
 } = {}) {
   let tab = normalizeTab(initialTab);
+  const isUnseen = (s) => seen.isUnseen(s);
+  const markSeen = (s) => seen.markSeen(s);
 
   if (isSnapshot) {
     stdout.write(`${snapshot({ db, tab })}\n`);
@@ -478,8 +498,7 @@ export async function runCockpit({
 
   let api = injectedApi;
   if (!api && workspace) {
-    const httpApi = createApi({ workspace });
-    api = httpApi.available() ? httpApi : createStandaloneApi({ db, workspace });
+    api = await connectApi({ db, workspace });
   }
   const apiReady = () => Boolean(api && (typeof api.available !== 'function' || api.available()));
 
@@ -493,7 +512,7 @@ export async function runCockpit({
     filter: '',
   };
   let filterTyping = false;
-  let sessionsState = readSessionsState(db, view);
+  let sessionsState = readSessionsState(db, view, [], -1, isUnseen);
   let goalsState = readGoalsState(db);
   let transcript = null;
   let goalDetail = null;
@@ -536,7 +555,7 @@ export async function runCockpit({
   };
 
   const reread = () => {
-    sessionsState = readSessionsState(db, view, sessionsState.items, sessionsState.cursor);
+    sessionsState = readSessionsState(db, view, sessionsState.items, sessionsState.cursor, isUnseen);
   };
 
   const refreshDb = () => {
@@ -635,6 +654,7 @@ export async function runCockpit({
         ...sessionsState,
         ...view,
         filterTyping,
+        isUnseen,
         approvals: approvalsState.approvals,
         limits,
         statusMessage,
@@ -695,7 +715,8 @@ export async function runCockpit({
     draw();
   };
 
-  const runInTerminal = async (fn, errPrefix) => {
+  const runInTerminal = async (fn, errPrefix, selected) => {
+    markSeen(selected);
     busy = true;
     if (activeKeypress) stdin.off('keypress', activeKeypress);
     setRaw(stdin, false);
@@ -708,6 +729,7 @@ export async function runCockpit({
     } catch (err) {
       statusMessage = `${errPrefix}: ${err?.message ?? err}`;
     } finally {
+      markSeen(getSession(db, selected.id) ?? selected);
       refreshDb();
       await refreshRemote();
       setRaw(stdin, true);
@@ -733,6 +755,7 @@ export async function runCockpit({
           refreshMs,
         }),
       'Chat failed',
+      selected,
     );
   };
 
@@ -750,6 +773,7 @@ export async function runCockpit({
           ...(workspace ? { workspace } : {}),
         }),
       'Resume failed',
+      selected,
     );
   };
 
@@ -865,6 +889,7 @@ export async function runCockpit({
         await resumeSession(session);
         return;
       }
+      markSeen(session);
       statusMessage = `Opened ${session.shortTitle || session.title || session.id} in a new ${resume ? 'tab' : 'window'}`;
     } catch (err) {
       statusMessage = `Could not open a window: ${err?.message ?? err}`;
@@ -1066,6 +1091,7 @@ export async function runCockpit({
           keyInput
         );
         if (next?.back) {
+          markSeen(getSession(db, transcript.session.id) ?? transcript.session);
           transcript = null;
           statusMessage = '';
           draw();
@@ -1093,6 +1119,7 @@ export async function runCockpit({
           return;
         }
         if (intent.type === 'viewTranscript') {
+          markSeen(intent.session);
           transcript = {
             session: intent.session,
             turns: getTurns(db, intent.session.id),
@@ -1221,7 +1248,7 @@ export async function runCockpit({
         return;
       }
       if (key.name === 'tab') {
-        tab = tab === 'sessions' ? 'goals' : 'sessions';
+        tab = tab === 'goals' ? 'sessions' : 'goals';
         statusMessage = '';
         refreshDb();
         draw();
@@ -1229,16 +1256,6 @@ export async function runCockpit({
       }
 
       if (str === '1' || key.name === '1') {
-        if (tab !== 'sessions') {
-          tab = 'sessions';
-          statusMessage = '';
-          refreshDb();
-          draw();
-        }
-        return;
-      }
-
-      if (str === '2' || key.name === '2') {
         if (tab !== 'goals') {
           tab = 'goals';
           statusMessage = '';
@@ -1248,14 +1265,17 @@ export async function runCockpit({
         return;
       }
 
-      if (tab === 'goals') {
-        if (isEscapeKey(str, key)) {
+      if (str === '2' || key.name === '2') {
+        if (tab !== 'sessions') {
           tab = 'sessions';
           statusMessage = '';
           refreshDb();
           draw();
-          return;
         }
+        return;
+      }
+
+      if (tab === 'goals') {
         const { state: next, intent } = goalsKey(goalsState, keyInput);
         if (intent?.type === 'openGoal') {
           openGoalDetail(intent.goal);
@@ -1302,8 +1322,12 @@ export async function runCockpit({
         if (view.filter) {
           view.filter = '';
           reread();
-          draw();
+        } else {
+          tab = 'goals';
+          statusMessage = '';
+          refreshDb();
         }
+        draw();
         return;
       }
 
@@ -1480,6 +1504,7 @@ export async function runCockpit({
       }
 
       if (str === 'v' || str === 'l' || key.name === 'right') {
+        markSeen(selected);
         transcript = {
           session: selected,
           turns: getTurns(db, selected.id),

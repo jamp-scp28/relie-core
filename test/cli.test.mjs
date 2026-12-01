@@ -287,8 +287,9 @@ describe('CLI commands', () => {
     const stdout = makeStream();
     const stderr = makeStream();
     const { spawn: spawnCockpit, calls: cockpitCalls } = makeFakeSpawn(0);
-    const cockpitPromise = runCli(['cockpit'], {
+    const cockpitPromise = runCli(['cockpit', '--tab', 'sessions'], {
       db,
+      seenFile: null,
       stdin,
       stdout,
       stderr,
@@ -314,10 +315,10 @@ describe('CLI commands', () => {
 
     const snapGoals = await invoke(db, ['cockpit', '--snapshot', '--tab', 'goals']);
     assert.equal(snapGoals.code, 0);
-    assert.ok(snapGoals.stdout.includes('[2: Goals]'));
+    assert.ok(snapGoals.stdout.includes('[1: Goals]'));
     const snapBoard = await invoke(db, ['cockpit', '--snapshot', '--tab', 'board']);
     assert.equal(snapBoard.code, 0);
-    assert.ok(snapBoard.stdout.includes('[2: Goals]'));
+    assert.ok(snapBoard.stdout.includes('[1: Goals]'));
 
     const snapInvalid = await invoke(db, ['cockpit', '--snapshot', '--tab', 'unknown']);
     assert.equal(snapInvalid.code, 1);

@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isClosed, isOpen } from '../domain/goals.mjs';
 import { clearActivity, readActivity } from './activity.mjs';
-import { RelieApiError } from './api.mjs';
+import { createApi, RelieApiError } from './api.mjs';
 import { completeTask, listTasks, takeParked, takeProposal } from './db/board.mjs';
 import {
   addGoal,
@@ -136,6 +136,17 @@ function requireGoal(db, id) {
 }
 
 /**
+ * Returns the desktop app's HTTP API when Relie is actually listening, otherwise
+ * the standalone (direct-DB) API. A leftover `secrets/api.json` from a closed
+ * Relie no longer forces the HTTP client (which then failed with "not reachable on port …").
+ */
+export async function connectApi({ db, workspace = null, env = process.env } = {}) {
+  const httpApi = createApi({ workspace });
+  if (await httpApi.reachable()) return httpApi;
+  return createStandaloneApi({ db, workspace, env });
+}
+
+/**
  * Creates a standalone, zero-HTTP implementation of the `createApi` interface
  * backed directly by `relie.db` and a headless `runner`.
  */
@@ -154,6 +165,7 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
   return {
     isStandalone: true,
     available: () => true,
+    reachable: async () => true,
 
     models: async () => ({
       claude: DEFAULT_MODELS.claude.map((m) => ({ ...m })),

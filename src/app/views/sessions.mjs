@@ -105,6 +105,7 @@ export function buildSessionList(
     showEmpty = false,
     expandedGoals = new Set(),
     goals = null,
+    isUnseen = null,
   } = {},
 ) {
   const rows = [];
@@ -128,7 +129,8 @@ export function buildSessionList(
       const key = projectKey(cat.category, proj.name);
       const isCollapsed = !filtering && collapsed.has(key) && sessions.length > 0;
       const running = sessions.filter((s) => s.status === 'running').length;
-      const header = { kind: 'project', category: cat.category, project: proj.name, archived: Boolean(proj.archived), count: sessions.length, running, collapsed: isCollapsed, key };
+      const unseen = isUnseen ? sessions.filter((s) => isUnseen(s)).length : 0;
+      const header = { kind: 'project', category: cat.category, project: proj.name, archived: Boolean(proj.archived), count: sessions.length, running, unseen, collapsed: isCollapsed, key };
       if (isCollapsed) {
         header.item = items.length;
         items.push({ type: 'project', category: cat.category, project: proj.name, key });
@@ -139,7 +141,7 @@ export function buildSessionList(
         catRows.push({ kind: 'empty' });
         continue;
       }
-      const hiddenByGoal = textFiltering ? new Map() : foldGoals(sessions, key, expandedGoals);
+      const hiddenByGoal = textFiltering ? new Map() : foldGoals(sessions, key, expandedGoals, isUnseen);
       if (groupByGoal) {
         const byGoal = new Map();
         const noGoal = [];
@@ -218,9 +220,10 @@ const GOAL_KEEP = 2;
 
 /**
  * For each goal in a project's (newest-first) session list, the ids to hide:
- * everything but running chats and the newest GOAL_KEEP, unless the goal is expanded.
+ * everything but running chats, chats finished since the user last opened them and the newest
+ * GOAL_KEEP, unless the goal is expanded.
  */
-function foldGoals(sessions, projKey, expandedGoals) {
+function foldGoals(sessions, projKey, expandedGoals, isUnseen = null) {
   const byGoal = new Map();
   for (const s of sessions) {
     if (s.goalId == null) continue;
@@ -233,7 +236,7 @@ function foldGoals(sessions, projKey, expandedGoals) {
     const hidden = new Set();
     let kept = 0;
     for (const s of list) {
-      if (s.status === 'running') continue;
+      if (s.status === 'running' || isUnseen?.(s)) continue;
       if (kept < GOAL_KEEP) {
         kept += 1;
         continue;
@@ -257,7 +260,7 @@ export function age(iso, now = Date.now()) {
   return `${Math.round(hours / 24)}d`;
 }
 
-function rowLines(row, cursor, { now, badgeForSession = null, activity = null, frame = 0, width = null } = {}) {
+function rowLines(row, cursor, { now, badgeForSession = null, activity = null, frame = 0, width = null, isUnseen = null } = {}) {
   if (row.kind === 'category') return [`${ANSI.bold}${ANSI.cyan}${row.category}${ANSI.reset}`];
   if (row.kind === 'empty') return [`    ${ANSI.dim}(no open sessions)${ANSI.reset}`];
   if (row.kind === 'nogoal') return [`    ${ANSI.dim}◇ No goal (${row.count})${ANSI.reset}`];
@@ -265,7 +268,7 @@ function rowLines(row, cursor, { now, badgeForSession = null, activity = null, f
     const selected = row.item === cursor;
     const marker = selected ? '>' : ' ';
     const title = row.title ? ` ${row.title.length > 50 ? `${row.title.slice(0, 49)}…` : row.title}` : '';
-    const run = row.running ? ` ${ANSI.green}${row.running} running${ANSI.reset}` : '';
+    const run = row.running ? ` ${ANSI.cyan}${row.running} running${ANSI.reset}` : '';
     const text = `  ${marker} ${ANSI.magenta}◈ #${row.goalId}${ANSI.reset}${title} ${ANSI.dim}(${row.count})${ANSI.reset}${run}`;
     return [selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text];
   }
@@ -278,7 +281,8 @@ function rowLines(row, cursor, { now, badgeForSession = null, activity = null, f
     const archived = row.archived ? ` ${ANSI.dim}(archived)${ANSI.reset}` : '';
     if (row.collapsed) {
       const run = row.running ? ` ${ANSI.green}${row.running} running${ANSI.reset}` : '';
-      const text = `  ▸ ${ANSI.bold}${row.project}${ANSI.reset}${archived} ${ANSI.dim}(${row.count})${ANSI.reset}${run}`;
+      const fresh = row.unseen ? ` ${ANSI.bold}${ANSI.green}${row.unseen} new${ANSI.reset}` : '';
+      const text = `  ▸ ${ANSI.bold}${row.project}${ANSI.reset}${archived} ${ANSI.dim}(${row.count})${ANSI.reset}${run}${fresh}`;
       return [row.item === cursor ? `${ANSI.reverse}${text}${ANSI.reset}` : text];
     }
     return [`  ${ANSI.bold}${row.project}${ANSI.reset}${archived}`];
@@ -286,22 +290,33 @@ function rowLines(row, cursor, { now, badgeForSession = null, activity = null, f
   const s = row.session;
   const selected = row.item === cursor;
   const marker = selected ? '>' : ' ';
-  const bullet = s.status === 'running' ? `${ANSI.green}${spinnerChar(frame)}${ANSI.reset}` : `${ANSI.dim}○${ANSI.reset}`;
-  const label = s.shortTitle || s.title || s.id;
+  const unseen = Boolean(isUnseen?.(s));
+  const bullet =
+    s.status === 'running'
+      ? `${ANSI.cyan}${spinnerChar(frame)}${ANSI.reset}`
+      : unseen
+        ? `${ANSI.bold}${ANSI.green}●${ANSI.reset}`
+        : s.status === 'closed'
+          ? `${ANSI.dim}✕${ANSI.reset}`
+          : `${ANSI.dim}○${ANSI.reset}`;
+  const rawLabel = s.shortTitle || s.title || s.id;
+  const label = unseen ? `${ANSI.bold}${ANSI.green}${rawLabel}${ANSI.reset}` : rawLabel;
   const when = now && s.updatedAt ? ` · ${age(s.updatedAt, now)}` : '';
+  // Running and idle are told apart by the bullet; only unusual states are spelled out.
+  const status = QUIET_STATUS.has(s.status) ? '' : ` (${s.status})`;
   const indent = row.grouped ? '    ' : '  ';
   let mainLine;
   if (badgeForSession) {
     const rawBadge = badgeForSession(s);
     const badge = rawBadge ? ` ${rawBadge}` : '';
     const goalTag = s.goalId != null ? ` ${ANSI.cyan}goal:#${s.goalId}${ANSI.reset}` : '';
-    const meta = `${ANSI.dim}[${s.engine}] (${s.status})${when}${ANSI.reset}`;
+    const meta = `${ANSI.dim}[${s.engine}]${status}${when}${ANSI.reset}`;
     const text = `${indent}${marker} ${bullet}${badge} ${label} ${meta}${goalTag}`;
     mainLine = selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text;
   } else {
     const goal = s.goalId != null ? ` ${ANSI.magenta}#${s.goalId}${ANSI.reset}` : '';
     const noGoal = s.goalId == null ? ' · no goal' : '';
-    const meta = `${ANSI.dim}[${s.engine}] (${s.status})${when}${noGoal}${ANSI.reset}`;
+    const meta = `${ANSI.dim}[${s.engine}]${status}${when}${noGoal}${ANSI.reset}`;
     const text = `${indent}${marker} ${bullet} ${label}${goal} ${meta}`;
     mainLine = selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text;
   }
@@ -312,19 +327,21 @@ function rowLines(row, cursor, { now, badgeForSession = null, activity = null, f
   return [mainLine];
 }
 
+const QUIET_STATUS = new Set(['running', 'idle']);
+
 /**
  * Renders the list body. With `height`, only a window around the cursor is shown,
  * with "↑ N more" / "↓ N more" markers. Returns an array of lines.
  */
 export function renderSessionList(
   list,
-  { cursor = 0, height = null, width = null, now = null, badgeForSession = null, activity = null, frame = 0 } = {},
+  { cursor = 0, height = null, width = null, now = null, badgeForSession = null, activity = null, frame = 0, isUnseen = null } = {},
 ) {
   const lines = [];
   const rowLineIndex = new Array(list.rows.length);
   for (let i = 0; i < list.rows.length; i += 1) {
     rowLineIndex[i] = lines.length;
-    lines.push(...rowLines(list.rows[i], cursor, { now, badgeForSession, activity, frame, width }));
+    lines.push(...rowLines(list.rows[i], cursor, { now, badgeForSession, activity, frame, width, isUnseen }));
   }
   if (!height || lines.length <= height) return lines;
 

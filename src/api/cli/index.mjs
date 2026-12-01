@@ -17,6 +17,7 @@ export async function runCli(
     spawn,
     env = process.env,
     cwd = process.cwd(),
+    seenFile,
   } = {},
 ) {
   let openedDb = null;
@@ -42,7 +43,7 @@ export async function runCli(
       workspace = dirname(path);
     }
 
-    const output = await dispatchCommand(db, parsed, { workspace, stdin, stdout, spawn });
+    const output = await dispatchCommand(db, parsed, { workspace, stdin, stdout, spawn, seenFile });
     if (output) stdout.write(output);
     return 0;
   } catch (err) {

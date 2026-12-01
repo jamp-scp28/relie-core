@@ -1,18 +1,19 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { createServer } from 'node:net';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 
-import { createApi, RelieApiError } from '../src/infra/api.mjs';
+import { createApi, isPortOpen, RelieApiError } from '../src/infra/api.mjs';
 import { clearActivity, writeActivity } from '../src/infra/activity.mjs';
 import { addParked, listParked, listProposals } from '../src/infra/db/board.mjs';
 import { addGoal, closeGoal, getGoal } from '../src/infra/db/goals.mjs';
 import { createSession as createSessionDb, getSession } from '../src/infra/db/sessions.mjs';
 import { createRunner } from '../src/infra/runner.mjs';
-import { createStandaloneApi } from '../src/infra/standalone-api.mjs';
+import { connectApi, createStandaloneApi } from '../src/infra/standalone-api.mjs';
 import { createFixture } from './fixtures/schema.mjs';
 
 function makeFakeRunner() {
@@ -281,6 +282,45 @@ describe('createStandaloneApi', () => {
       await assert.rejects(() => api.getActivity('missing'), RelieApiError);
     } finally {
       rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('connectApi', () => {
+  const freePort = () =>
+    new Promise((resolve) => {
+      const srv = createServer();
+      srv.listen(0, '127.0.0.1', () => {
+        const { port } = srv.address();
+        srv.close(() => resolve(port));
+      });
+    });
+
+  it('falls back to standalone when secrets/api.json is stale (Relie closed)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relie-connect-stale-'));
+    try {
+      mkdirSync(join(dir, 'secrets'));
+      writeFileSync(join(dir, 'secrets', 'api.json'), JSON.stringify({ port: await freePort(), token: 't' }));
+      const api = await connectApi({ db: createFixture(), workspace: dir });
+      assert.equal(api.isStandalone, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the HTTP API when Relie is listening on the published port', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relie-connect-live-'));
+    const srv = createServer((s) => s.end());
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      mkdirSync(join(dir, 'secrets'));
+      writeFileSync(join(dir, 'secrets', 'api.json'), JSON.stringify({ port: srv.address().port, token: 't' }));
+      const api = await connectApi({ db: createFixture(), workspace: dir });
+      assert.notEqual(api.isStandalone, true);
+      assert.equal(await isPortOpen(srv.address().port), true);
+    } finally {
+      await new Promise((r) => srv.close(r));
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

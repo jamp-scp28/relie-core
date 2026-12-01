@@ -84,16 +84,16 @@ describe('cockpit render', () => {
       },
     ];
 
-    const plain = stripAnsi(render({ tree, cursor: 0, groupByGoal: false, statusMessage: 'Ready' }));
+    const plain = stripAnsi(render({ tab: 'sessions', tree, cursor: 0, groupByGoal: false, statusMessage: 'Ready' }));
     assert.equal(
       plain,
       [
-        'Relie Cockpit  [1: Sessions]  2: Goals',
+        'Relie Cockpit  1: Goals  [2: Sessions]',
         '',
         'Engineering',
         '  Relie',
-        '  > ⠋ [RUNNING] Fix bug [claude] (running)',
-        '    ○ [IDLE] Write tests [codex] (idle)',
+        '  > ⠋ Fix bug [claude]',
+        '    ○ Write tests [codex]',
         '',
         'Ready',
         'j/k move · d/f project · / filter · F all · b by-goal (off) · o/G goal · g link · x stop · X close · A approvals · n new · w window · Enter chat · R raw CLI · c closed (off) · e 1 empty · ? help · q quit',
@@ -101,7 +101,7 @@ describe('cockpit render', () => {
     );
 
     // `e` lists empty projects again
-    const withEmpty = stripAnsi(render({ tree, cursor: 0, showEmpty: true, groupByGoal: false }));
+    const withEmpty = stripAnsi(render({ tab: 'sessions', tree, cursor: 0, showEmpty: true, groupByGoal: false }));
     assert.match(withEmpty, /Uncategorized\n {2}OldProj \(archived\)\n {4}\(no open sessions\)/);
   });
 
@@ -117,13 +117,13 @@ describe('cockpit render', () => {
         cursor: 0,
       })
     );
-    assert.match(plain, /Relie Cockpit  1: Sessions  \[2: Goals\]/);
-    assert.match(plain, /> #1 \[working\] Ship cockpit Relie {2}● 1 running/);
+    assert.match(plain, /Relie Cockpit  \[1: Goals\]  2: Sessions/);
+    assert.match(plain, /Uncategorized\n {2}Relie \(1 · 1 running\)\n {4}> {3}#1 \[working\] Ship cockpit {2}● 1 running/);
     assert.doesNotMatch(plain, /Old goal|A group|Proposals|Parked/);
   });
 
   it('renders empty state cleanly', () => {
-    const plain = stripAnsi(render({ tree: [], cursor: -1 }));
+    const plain = stripAnsi(render({ tab: 'sessions', tree: [], cursor: -1 }));
     assert.match(plain, /\(no projects\)/);
   });
 });
@@ -145,13 +145,13 @@ describe('snapshot', () => {
     ).run(goalId);
 
     const sessionsFrame = stripAnsi(snapshot({ db, tab: 'sessions' }));
-    assert.match(sessionsFrame, /\[1: Sessions\]/);
-    assert.match(sessionsFrame, /> ○ \[IDLE\] Session One \[claude\] \(idle\)/);
+    assert.match(sessionsFrame, /\[2: Sessions\]/);
+    assert.match(sessionsFrame, /> ○ Session One \[claude\]/);
 
     const goalsFrame = stripAnsi(snapshot({ db, tab: 'goals' }));
-    assert.match(goalsFrame, /\[2: Goals\]/);
-    assert.match(goalsFrame, /Needs you \(1\)/);
-    assert.match(goalsFrame, /> #1 \[open\] Goal Alpha Relie {2}1 to decide/);
+    assert.match(goalsFrame, /\[1: Goals\]/);
+    assert.match(goalsFrame, /Engineering\r?\n {2}Relie \(1 · 1 needs you\)/);
+    assert.match(goalsFrame, /> ! #1 \[open\] Goal Alpha {2}1 to decide/);
     assert.equal(stripAnsi(snapshot({ db, tab: 'board' })), goalsFrame, "'board' is an alias for the goals tab");
   });
 });
@@ -187,14 +187,14 @@ describe('runCockpit', () => {
     });
 
     const { spawn, calls } = makeFakeSpawn(0);
-    const done = runCockpit({ db, stdin, stdout, spawn });
+    const done = runCockpit({ tab: 'sessions', db, stdin, stdout, spawn });
 
     const tick = () => new Promise((r) => setTimeout(r, 15));
     await tick();
 
     // Initial render shows both sessions, first is s-codex (newest updatedAt), s-running has spinner
-    assert.match(stripAnsi(output), /> ○ \[IDLE\] Idle Codex \[codex\] \(idle\)/);
-    assert.match(stripAnsi(output), /⠋ \[RUNNING\] Running Claude \[claude\] \(running\)/);
+    assert.match(stripAnsi(output), /> ○ Idle Codex \[codex\]/);
+    assert.match(stripAnsi(output), /⠋ Running Claude \[claude\]/);
 
     // Pressing R on codex session does not spawn and shows message
     stdin.write('R');
@@ -205,7 +205,7 @@ describe('runCockpit', () => {
     // Down arrow moves to s-running
     stdin.write('\x1b[B');
     await tick();
-    assert.match(stripAnsi(output), /> ⠋ \[RUNNING\] Running Claude \[claude\] \(running\)/);
+    assert.match(stripAnsi(output), /> ⠋ Running Claude \[claude\]/);
 
     // Up arrow wraps/moves back, Down arrow returns to s-running
     stdin.write('\x1b[A');
@@ -259,7 +259,7 @@ describe('runCockpit', () => {
     });
 
     const { spawn, calls } = makeFakeSpawn(0);
-    const done = runCockpit({ db, workspace: 'C:\\ws\\relie', stdin, stdout, spawn, refreshMs: 0 });
+    const done = runCockpit({ tab: 'sessions', db, workspace: 'C:\\ws\\relie', stdin, stdout, spawn, refreshMs: 0 });
     const tick = () => new Promise((r) => setTimeout(r, 15));
     await tick();
 
@@ -283,7 +283,7 @@ describe('runCockpit', () => {
     output = '';
     stdin.write('v');
     await tick();
-    assert.match(stripAnsi(output), /Open Session \[claude\] \(idle\)/);
+    assert.match(stripAnsi(output), /Open Session \[claude\]/);
     assert.match(stripAnsi(output), /user:/);
     assert.match(stripAnsi(output), /Hello cockpit/);
     assert.match(stripAnsi(output), /assistant:/);
@@ -293,7 +293,7 @@ describe('runCockpit', () => {
     output = '';
     stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
     await tick();
-    assert.match(stripAnsi(output), /\[1: Sessions\]/);
+    assert.match(stripAnsi(output), /\[2: Sessions\]/);
 
     // Right arrow also opens transcript
     output = '';
@@ -336,7 +336,7 @@ describe('runCockpit', () => {
       output += chunk.toString('utf8');
     });
 
-    const done = runCockpit({ db, stdin, stdout, refreshMs: 0 });
+    const done = runCockpit({ tab: 'sessions', db, stdin, stdout, refreshMs: 0 });
     const tick = () => new Promise((r) => setTimeout(r, 15));
     await tick();
 
@@ -345,21 +345,21 @@ describe('runCockpit', () => {
     stdin.write('\t');
     await tick();
     const plain = stripAnsi(output);
-    assert.match(plain, /\[2: Goals\]/);
-    assert.match(plain, new RegExp(`Needs you \\(1\\)\\r?\\n {2}> #${goalId} \\[open\\] Decide Goal`));
-    assert.match(plain, new RegExp(`In progress \\(1\\)\\r?\\n {4}#${quietId} \\[open\\] Quiet Goal`));
+    assert.match(plain, /\[1: Goals\]/);
+    assert.match(plain, new RegExp(`Relie \\(2 · 1 needs you\\)\\r?\\n {4}> ! #${goalId} \\[open\\] Decide Goal`));
+    assert.match(plain, new RegExp(`Decide Goal[^\\n]*\\r?\\n {8}#${quietId} \\[open\\] Quiet Goal`));
     assert.doesNotMatch(plain, /Accept me|Proposals|Parked/);
 
-    // 1 switches to Sessions, 2 switches back to Goals
-    output = '';
-    stdin.write('1');
-    await tick();
-    assert.match(stripAnsi(output), /\[1: Sessions\]/);
-
+    // 2 switches to Sessions, 1 switches back to Goals
     output = '';
     stdin.write('2');
     await tick();
-    assert.match(stripAnsi(output), /\[2: Goals\]/);
+    assert.match(stripAnsi(output), /\[2: Sessions\]/);
+
+    output = '';
+    stdin.write('1');
+    await tick();
+    assert.match(stripAnsi(output), /\[1: Goals\]/);
 
     // Down moves to the second goal, Enter opens it
     stdin.write('\x1b[B');
@@ -395,10 +395,10 @@ describe('runCockpit', () => {
       output += chunk.toString('utf8');
     });
 
-    const done = runCockpit({ db, stdin, stdout, refreshMs: 25 });
+    const done = runCockpit({ tab: 'sessions', db, stdin, stdout, refreshMs: 25 });
     const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
     await tick();
-    assert.match(stripAnsi(output), /> ○ \[IDLE\] Target Session/);
+    assert.match(stripAnsi(output), /> ○ Target Session/);
 
     // Insert a newer session that sorts above s-first
     createSession(db, {
@@ -412,8 +412,8 @@ describe('runCockpit', () => {
     output = '';
     await tick(60);
     const plain = stripAnsi(output);
-    assert.match(plain, /  ○ \[IDLE\] Newer Session/);
-    assert.match(plain, /> ○ \[IDLE\] Target Session/);
+    assert.match(plain, /  ○ Newer Session/);
+    assert.match(plain, /> ○ Target Session/);
 
     stdin.write('q');
     await done;
@@ -435,7 +435,7 @@ describe('runCockpit', () => {
     assert.match(snapSessions, /Session One/);
 
     const snapGoals = stripAnsi(snapshotCockpit({ db, tab: 'goals' }));
-    assert.match(snapGoals, /\[2: Goals\]/);
+    assert.match(snapGoals, /\[1: Goals\]/);
     assert.match(snapGoals, /no active goals/);
 
     const stdin = new PassThrough();
@@ -446,17 +446,17 @@ describe('runCockpit', () => {
     });
 
     await runCockpit({ db, stdin, stdout, snapshot: true, tab: 'goals', refreshMs: 0 });
-    assert.match(stripAnsi(output), /\[2: Goals\]/);
+    assert.match(stripAnsi(output), /\[1: Goals\]/);
 
     output = '';
     const done = runCockpit({ db, stdin, stdout, tab: 'goals', refreshMs: 0 });
     const tick = () => new Promise((r) => setTimeout(r, 15));
     await tick();
-    assert.match(stripAnsi(output), /\[2: Goals\]/);
+    assert.match(stripAnsi(output), /\[1: Goals\]/);
 
     stdin.write('\t');
     await tick();
-    assert.match(stripAnsi(output), /\[1: Sessions\]/);
+    assert.match(stripAnsi(output), /\[2: Sessions\]/);
 
     stdin.write('q');
     await done;
@@ -494,11 +494,11 @@ describe('runCockpit', () => {
     ];
     const limits = { claude: { remaining: 0.8 }, agy: { remaining: 0.45 } };
 
-    const plain = stripAnsi(render({ tree, cursor: 0, approvals, limits, groupByGoal: false }));
+    const plain = stripAnsi(render({ tab: 'sessions', tree, cursor: 0, approvals, limits, groupByGoal: false }));
     assert.match(plain, /\[A: Approvals \(2\)\]/);
     assert.match(plain, /limits: claude 80% · agy 45%/);
-    assert.match(plain, /> ⠋ \[APPROVE\] Tool Wait \[claude\] \(running\) goal:#7/);
-    assert.match(plain, /  ○ \[ANSWER\] Question Wait \[agy\] \(idle\)/);
+    assert.match(plain, /> ⠋ \[APPROVE\] Tool Wait \[claude\] goal:#7/);
+    assert.match(plain, /  ○ \[ANSWER\] Question Wait \[agy\]/);
   });
 
   it('handles approvals overlay, session stop/close/goal-link keys, and /limits refresh', async () => {
@@ -547,7 +547,7 @@ describe('runCockpit', () => {
       output += chunk.toString('utf8');
     });
 
-    const done = runCockpit({ db, api, stdin, stdout, refreshMs: 0 });
+    const done = runCockpit({ tab: 'sessions', db, api, stdin, stdout, refreshMs: 0 });
     const tick = () => new Promise((r) => setTimeout(r, 15));
     await tick();
 
@@ -573,7 +573,7 @@ describe('runCockpit', () => {
     output = '';
     stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
     await tick();
-    assert.match(stripAnsi(output), /\[1: Sessions\]/);
+    assert.match(stripAnsi(output), /\[2: Sessions\]/);
 
     // 'x' stops session, 'X' prompts y/N before closing session
     stdin.write('x');
@@ -677,7 +677,7 @@ describe('runCockpit', () => {
       output += chunk.toString('utf8');
     });
 
-    const done = runCockpit({ db, api, stdin, stdout, refreshMs: 0 });
+    const done = runCockpit({ tab: 'sessions', db, api, stdin, stdout, refreshMs: 0 });
     const tick = () => new Promise((r) => setTimeout(r, 15));
     await tick();
 
@@ -732,8 +732,8 @@ describe('runCockpit', () => {
     stdin.write('\t');
     await tick();
     const goalsOut = stripAnsi(output);
-    assert.match(goalsOut, /Needs you \(1\)/);
-    assert.match(goalsOut, new RegExp(`> #${goalId} \\[\\w+\\] Ship v2 Relie {2}.*1 gate`));
+    assert.match(goalsOut, /Relie \(1 · 1 needs you/);
+    assert.match(goalsOut, new RegExp(`> ! #${goalId} \\[\\w+\\] Ship v2 {2}.*1 gate`));
     assert.doesNotMatch(goalsOut, /Promote me|Finish task|Parked idea/);
 
     // Enter opens the goal from the Goals tab
@@ -796,7 +796,7 @@ describe('runCockpit', () => {
       };
     };
 
-    const done = runCockpit({ db, stdin, stdout, spawn, refreshMs: 0 });
+    const done = runCockpit({ tab: 'sessions', db, stdin, stdout, spawn, refreshMs: 0 });
     const tick = () => new Promise((r) => setTimeout(r, 15));
     await tick();
 
@@ -806,18 +806,19 @@ describe('runCockpit', () => {
     await tick();
     const helpOut = stripAnsi(output);
     assert.match(helpOut, /y\/N confirm/);
-    assert.match(helpOut, /return to Sessions/);
+    assert.match(helpOut, /clear the filter, else back to Goals/);
     stdin.write(' ');
     await tick();
 
-    // Tab to Goals, then Esc (including meta escape) returns to Sessions
-    stdin.write('\t');
-    await tick();
-    assert.match(stripAnsi(output), /\[2: Goals\]/);
+    // Esc (including meta escape) on Sessions with no filter goes to Goals; 2 returns to Sessions
     output = '';
     stdin.emit('keypress', '\x1b\x1b', { name: 'escape', meta: true, sequence: '\x1b\x1b' });
     await tick();
-    assert.match(stripAnsi(output), /\[1: Sessions\]/);
+    assert.match(stripAnsi(output), /\[1: Goals\]/);
+    output = '';
+    stdin.write('2');
+    await tick();
+    assert.match(stripAnsi(output), /\[2: Sessions\]/);
 
     // Open Goal Detail with G, then open Transcript with v -> transcript renders over goalDetail
     stdin.write('G');
@@ -828,7 +829,7 @@ describe('runCockpit', () => {
     stdin.write('v');
     await tick();
     const trOut = stripAnsi(output);
-    assert.match(trOut, /Goal Second \[claude\] \(idle\)|Goal Transcript \[claude\] \(idle\)/);
+    assert.match(trOut, /Goal Second \[claude\]|Goal Transcript \[claude\]/);
     assert.match(trOut, /↑\/↓ PgUp\/PgDn scroll · X close session · Esc back/);
 
     // 'X' then 'y' in Transcript closes the session via offline setStatus fallback
@@ -866,7 +867,8 @@ describe('runCockpit', () => {
     await tick();
     stdin.write('c');
     await tick();
-    stdin.write('\x1b[B');
+    // sessions are grouped by goal: step from the goal row down to s1
+    stdin.write('j');
     await tick();
     stdin.write('R');
     await tick();
@@ -917,6 +919,8 @@ describe('runCockpit', () => {
     const done = runCockpit({ db, api: fakeApi, stdin, stdout, refreshMs: 0 });
     const tick = () => new Promise((r) => setTimeout(r, 20));
     await tick();
+    stdin.write('2');
+    await tick();
 
     // '?' help documents Enter chat and R raw CLI
     output = '';
@@ -946,7 +950,7 @@ describe('runCockpit', () => {
     output = '';
     stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
     await tick();
-    assert.match(stripAnsi(output), /\[1: Sessions\]/);
+    assert.match(stripAnsi(output), /\[2: Sessions\]/);
     assert.match(stripAnsi(output), /Enter chat · R raw CLI/);
 
     stdin.write('q');
@@ -996,17 +1000,19 @@ describe('runCockpit', () => {
     const done = runCockpit({ db, api: fakeApi, stdin, stdout, refreshMs: 0 });
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     await wait(20);
+    stdin.write('2');
+    await wait(20);
 
     // Only running session was queried for activity, and sessions view shows its activity line
     assert.deepEqual(activityCalls, ['s-run']);
     const initial = frames.at(-1) ?? '';
-    assert.match(initial, /⠋ \[RUNNING\] Running Task/);
+    assert.match(initial, /⠋ Running Task/);
     assert.match(initial, /↳ Running tests · \+2 files/);
 
     // 150ms spinner timer advances the spinner frame while a session is running
     await wait(190);
     const afterSpin = frames.at(-1) ?? '';
-    assert.match(afterSpin, /⠙ \[RUNNING\] Running Task/);
+    assert.match(afterSpin, /⠙ Running Task/);
 
     // Open Goal Detail with G -> also receives activity and spinner frame
     stdin.write('G');
