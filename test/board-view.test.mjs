@@ -130,4 +130,23 @@ describe('board view', () => {
       intent: null,
     });
   });
+
+  it('boardKey switches focus to goals with g, navigates goals, and emits openGoal/newForGoal', () => {
+    const goals = [
+      { id: 1, title: 'Open one', status: 'open', project: 'Relie' },
+      { id: 2, title: 'Work one', status: 'working', project: 'Relie', liveSessions: 2 },
+    ];
+    let state = { goals, proposals: [{ id: 10 }], parked: [], cursor: 0, focus: 'proposals', goalCursor: 0 };
+    state = boardKey(state, 'g').state;
+    assert.equal(state.focus, 'goals');
+
+    state = boardKey(state, 'down').state;
+    assert.equal(state.goalCursor, 1);
+
+    const frame = stripAnsi(renderBoardView(state));
+    assert.match(frame, /> #2 Work one \(Relie\) 2 running/);
+
+    assert.deepEqual(boardKey(state, { name: 'return' }).intent, { type: 'openGoal', goal: goals[1] });
+    assert.deepEqual(boardKey(state, 'n').intent, { type: 'newForGoal', goal: goals[1] });
+  });
 });

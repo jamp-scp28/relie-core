@@ -93,16 +93,17 @@ describe('cockpit render', () => {
         '',
         'Engineering',
         '  Relie',
-        '  > ● Fix bug [claude] (running)',
-        '    ○ Write tests [codex] (idle)',
-        'Uncategorized',
-        '  OldProj (archived)',
-        '    (no open sessions)',
+        '  > ● Fix bug [claude] (running) · no goal',
+        '    ○ Write tests [codex] (idle) · no goal',
         '',
         'Ready',
-        '↑/↓ move · →/v view · Enter resume · c closed (off) · Tab/1-2 tabs · q quit',
+        '↑/↓ move · / filter · f all · b by-goal (off) · o goal · n new · w window · Enter resume · c closed (off) · e 1 empty · ? help · q quit',
       ].join('\n')
     );
+
+    // `e` lists empty projects again
+    const withEmpty = stripAnsi(render({ tree, cursor: 0, showEmpty: true }));
+    assert.match(withEmpty, /Uncategorized\n {2}OldProj \(archived\)\n {4}\(no open sessions\)/);
   });
 
   it('renders board tab with active tab indicator', () => {
