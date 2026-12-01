@@ -1,0 +1,116 @@
+/**
+ * Agent sessions and their turns. Ported from relie/server/src/infra/db/sessions.rs.
+ */
+
+export const SESSION_COLS = `
+  id, title, engine, status, cli_id, created_at, updated_at, project,
+  (SELECT text FROM turns t WHERE t.session_id = s.id AND t.role != 'user' ORDER BY t.id DESC LIMIT 1) AS last,
+  permission_mode, goal_id, parent_id,
+  (SELECT short FROM titles tt WHERE tt.kind = 'session' AND tt.ref_id = s.id) AS short_title
+`.trim();
+
+/** Maps a raw SQLite session row to the camelCase shape matching Rust session_json. */
+export function mapSession(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    title: row.title,
+    engine: row.engine,
+    status: row.status,
+    cliId: row.cli_id ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    project: row.project ?? null,
+    last: row.last ?? null,
+    permissionMode: row.permission_mode ?? null,
+    goalId: row.goal_id ?? null,
+    parentId: row.parent_id ?? null,
+    shortTitle: row.short_title ?? null,
+  };
+}
+
+/** Creates a new session in 'idle' status. */
+export function createSession(db, { id, title, engine, project = null, now = new Date().toISOString() }) {
+  db.prepare(
+    `INSERT INTO sessions (id, title, engine, status, created_at, updated_at, project)
+     VALUES (?1, ?2, ?3, 'idle', ?4, ?4, ?5)`
+  ).run(id, title, engine, now, project ?? null);
+}
+
+/** Returns a single session by id, or null if not found. */
+export function getSession(db, id) {
+  const row = db.prepare(`SELECT ${SESSION_COLS} FROM sessions s WHERE id = ?1`).get(id);
+  return mapSession(row);
+}
+
+/** Lists open (status != 'closed') or closed sessions, newest first. */
+export function listSessions(db, { open = true, q = '', limit = 50 } = {}) {
+  const op = open ? '!=' : '=';
+  const rows = db.prepare(
+    `SELECT ${SESSION_COLS} FROM sessions s
+     WHERE status ${op} 'closed' AND title LIKE ?1
+     ORDER BY created_at DESC LIMIT ?2`
+  ).all(`%${q ?? ''}%`, limit);
+  return rows.map(mapSession);
+}
+
+/** Returns all turns for a session in chronological order. */
+export function getTurns(db, id) {
+  return db
+    .prepare('SELECT id, role, text, created_at FROM turns WHERE session_id = ?1 ORDER BY id')
+    .all(id)
+    .map((r) => ({
+      id: r.id,
+      role: r.role,
+      text: r.text,
+      createdAt: r.created_at,
+    }));
+}
+
+/** Appends a turn, indexes it in turns_fts, and bumps the session's updated_at. */
+export function addTurn(db, { session, role, text, now = new Date().toISOString() }) {
+  const res = db
+    .prepare('INSERT INTO turns (session_id, role, text, created_at) VALUES (?1, ?2, ?3, ?4)')
+    .run(session, role, text, now);
+  const turnId = Number(res.lastInsertRowid);
+
+  db.prepare('DELETE FROM turns_fts WHERE rowid = ?1').run(turnId);
+  if (text.trim() !== '') {
+    db.prepare(
+      'INSERT INTO turns_fts (rowid, turn_id, session_id, role, text) VALUES (?1, ?1, ?2, ?3, ?4)'
+    ).run(turnId, session, role, text);
+  }
+
+  db.prepare('UPDATE sessions SET updated_at = ?2 WHERE id = ?1').run(session, now);
+  return turnId;
+}
+
+/**
+ * Updates session status. A finishing turn (idle/error) never overrides 'closed';
+ * 'running' (reopen) and 'closed' always apply.
+ */
+export function setStatus(db, id, status, now = new Date().toISOString()) {
+  db.prepare(
+    `UPDATE sessions SET status = ?2, updated_at = ?3
+     WHERE id = ?1 AND (status != 'closed' OR ?2 IN ('running', 'closed'))`
+  ).run(id, status, now);
+}
+
+/** Sets the underlying CLI session id (e.g. Claude --resume id). */
+export function setCliId(db, id, cliId) {
+  db.prepare('UPDATE sessions SET cli_id = ?2 WHERE id = ?1').run(id, cliId ?? null);
+}
+
+/** Moves a session to another project (null = General). Returns true if the session existed. */
+export function setSessionProject(db, id, project) {
+  const res = db.prepare('UPDATE sessions SET project = ?2 WHERE id = ?1').run(id, project ?? null);
+  return res.changes === 1;
+}
+
+/** Returns { open, closed, documents } counts. */
+export function counts(db) {
+  const open = db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE status != 'closed'").get().n;
+  const closed = db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE status = 'closed'").get().n;
+  const documents = db.prepare('SELECT COUNT(*) AS n FROM documents').get().n;
+  return { open, closed, documents };
+}
