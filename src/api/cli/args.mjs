@@ -16,6 +16,8 @@ Commands:
   ls                                     Show category -> project -> session tree
   sessions [--open|--closed] [-q <text>] List sessions
   session <id>                           Show session details and turns
+  cockpit                                Open interactive session cockpit
+  resume <id>                            Resume a Claude session in this terminal
   goal list                              List goals and groups
   goal show <id>                         Show goal details and recent events
   goal add <title> [--project <name>]    Create a new goal

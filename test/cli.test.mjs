@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
+import { isReadOnlyCommand } from '../src/api/cli/commands.mjs';
 import { runCli } from '../src/api/cli/index.mjs';
 import { buildBrief } from '../src/app/brief.mjs';
 import { addParked, addDeclined } from '../src/infra/db/board.mjs';
 import { addEvent, addGoal, autoStatus, closeGoal } from '../src/infra/db/goals.mjs';
-import { addTurn, createSession } from '../src/infra/db/sessions.mjs';
+import { addTurn, createSession, setCliId } from '../src/infra/db/sessions.mjs';
 import { createFixture, SCHEMA_SQL, SCHEMA_VERSION } from './fixtures/schema.mjs';
 
 function makeStream() {
@@ -24,11 +27,24 @@ function makeStream() {
   };
 }
 
-function invoke(db, argv) {
+async function invoke(db, argv, extra = {}) {
   const stdout = makeStream();
   const stderr = makeStream();
-  const code = runCli(argv, { db, stdout, stderr });
+  const code = await runCli(argv, { db, stdout, stderr, ...extra });
   return { code, stdout: stdout.toString(), stderr: stderr.toString() };
+}
+
+function makeFakeSpawn(exitCode = 0) {
+  const calls = [];
+  const spawn = (cmd, args, opts) => {
+    calls.push({ cmd, args, opts });
+    const child = new EventEmitter();
+    queueMicrotask(() => {
+      child.emit('exit', exitCode, null);
+    });
+    return child;
+  };
+  return { spawn, calls };
 }
 
 function seedBriefDb(db, now = new Date().toISOString()) {
@@ -112,7 +128,7 @@ describe('buildBrief', () => {
 });
 
 describe('CLI commands', () => {
-  it('supports ls, sessions, session, goal lifecycle, board, decide, and brief', () => {
+  it('supports ls, sessions, session, goal lifecycle, board, decide, and brief', async () => {
     const db = createFixture();
     const now = '2026-12-01T10:00:00.000Z';
 
@@ -128,53 +144,53 @@ describe('CLI commands', () => {
     addTurn(db, { session: 'sess-1', role: 'assistant', text: 'On it', now });
 
     // ls
-    const lsText = invoke(db, ['ls']);
+    const lsText = await invoke(db, ['ls']);
     assert.equal(lsText.code, 0);
     assert.ok(lsText.stdout.includes('Work'));
     assert.ok(lsText.stdout.includes('Engineering'));
     assert.ok(lsText.stdout.includes('sess-1'));
 
-    const lsJson = invoke(db, ['ls', '--json']);
+    const lsJson = await invoke(db, ['ls', '--json']);
     assert.equal(lsJson.code, 0);
     const tree = JSON.parse(lsJson.stdout);
     assert.equal(tree[0].category, 'Work');
 
     // sessions
-    const sessList = invoke(db, ['sessions', '--open', '-q', 'CLI', '--json']);
+    const sessList = await invoke(db, ['sessions', '--open', '-q', 'CLI', '--json']);
     assert.equal(sessList.code, 0);
     const sessions = JSON.parse(sessList.stdout);
     assert.equal(sessions.length, 1);
     assert.equal(sessions[0].id, 'sess-1');
 
     // session <id>
-    const sessShow = invoke(db, ['session', 'sess-1', '--json']);
+    const sessShow = await invoke(db, ['session', 'sess-1', '--json']);
     assert.equal(sessShow.code, 0);
     const sessObj = JSON.parse(sessShow.stdout);
     assert.equal(sessObj.turns.length, 2);
 
-    const sessMissing = invoke(db, ['session', 'nope']);
+    const sessMissing = await invoke(db, ['session', 'nope']);
     assert.equal(sessMissing.code, 1);
     assert.ok(sessMissing.stderr.includes('Session not found'));
 
     // goal add / list / show / status / note
-    const gAdd = invoke(db, ['goal', 'add', 'Ship CLI', '--project', 'Engineering', '--json']);
+    const gAdd = await invoke(db, ['goal', 'add', 'Ship CLI', '--project', 'Engineering', '--json']);
     assert.equal(gAdd.code, 0);
     const created = JSON.parse(gAdd.stdout);
     assert.equal(created.title, 'Ship CLI');
     assert.equal(created.project, 'Engineering');
 
-    const gList = invoke(db, ['goal', 'list']);
+    const gList = await invoke(db, ['goal', 'list']);
     assert.equal(gList.code, 0);
     assert.ok(gList.stdout.includes(`#${created.id} [open] (Engineering)`));
 
-    const gStatus = invoke(db, ['goal', 'status', String(created.id), 'working', '--reason', 'started']);
+    const gStatus = await invoke(db, ['goal', 'status', String(created.id), 'working', '--reason', 'started']);
     assert.equal(gStatus.code, 0);
     assert.ok(gStatus.stdout.includes('open -> working'));
 
-    const gNote = invoke(db, ['goal', 'note', String(created.id), 'all commands wired']);
+    const gNote = await invoke(db, ['goal', 'note', String(created.id), 'all commands wired']);
     assert.equal(gNote.code, 0);
 
-    const gShow = invoke(db, ['goal', 'show', String(created.id), '--json']);
+    const gShow = await invoke(db, ['goal', 'show', String(created.id), '--json']);
     assert.equal(gShow.code, 0);
     const shown = JSON.parse(gShow.stdout);
     assert.equal(shown.status, 'working');
@@ -189,25 +205,104 @@ describe('CLI commands', () => {
     ).run(now, created.id);
     addParked(db, { project: 'Engineering', session: 'sess-1', text: 'Future cleanup', now });
 
-    const boardRes = invoke(db, ['board', '--json']);
+    const boardRes = await invoke(db, ['board', '--json']);
     assert.equal(boardRes.code, 0);
     const board = JSON.parse(boardRes.stdout);
     assert.equal(board.proposals.length, 2);
     assert.equal(board.parked.length, 1);
 
-    const decDecline = invoke(db, ['decide', String(board.proposals[0].id), 'decline', '--json']);
+    const decDecline = await invoke(db, ['decide', String(board.proposals[0].id), 'decline', '--json']);
     assert.equal(decDecline.code, 0);
     assert.equal(JSON.parse(decDecline.stdout).action, 'decline');
 
-    const decPark = invoke(db, ['decide', String(board.proposals[1].id), 'park']);
+    const decPark = await invoke(db, ['decide', String(board.proposals[1].id), 'park']);
     assert.equal(decPark.code, 0);
     assert.ok(decPark.stdout.includes('(park)'));
 
     // brief
-    const briefRes = invoke(db, ['brief', '--project', 'Engineering', '--since', '30d']);
+    const briefRes = await invoke(db, ['brief', '--project', 'Engineering', '--since', '30d']);
     assert.equal(briefRes.code, 0);
     assert.ok(briefRes.stdout.includes('project: Engineering'));
     assert.ok(briefRes.stdout.includes('Ship CLI'));
+  });
+
+  it('supports cockpit and resume with injected spawn and help text', async () => {
+    assert.equal(isReadOnlyCommand(['cockpit']), false);
+    assert.equal(isReadOnlyCommand(['resume', 'sess-1']), true);
+
+    const db = createFixture();
+    const now = '2026-12-01T10:00:00.000Z';
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Engineering', 'Work')").run();
+    createSession(db, {
+      id: 'sess-claude',
+      title: 'Resumable Claude',
+      engine: 'claude',
+      project: 'Engineering',
+      now,
+    });
+    setCliId(db, 'sess-claude', 'cli-77');
+
+    createSession(db, {
+      id: 'sess-codex',
+      title: 'Non-resumable Codex',
+      engine: 'codex',
+      project: 'Engineering',
+      now,
+    });
+
+    // help includes cockpit and resume
+    const helpRes = await invoke(db, ['--help']);
+    assert.equal(helpRes.code, 0);
+    assert.ok(helpRes.stdout.includes('cockpit'));
+    assert.ok(helpRes.stdout.includes('resume <id>'));
+
+    // resume missing id / not found / not resumable
+    const resUsage = await invoke(db, ['resume']);
+    assert.equal(resUsage.code, 1);
+    assert.ok(resUsage.stderr.includes('Usage: relie resume <id>'));
+
+    const resMissing = await invoke(db, ['resume', 'nope']);
+    assert.equal(resMissing.code, 1);
+    assert.ok(resMissing.stderr.includes('Session not found'));
+
+    const { spawn: spawnNotResumable, calls: noCalls } = makeFakeSpawn(0);
+    const resNonResumable = await invoke(db, ['resume', 'sess-codex'], { spawn: spawnNotResumable });
+    assert.equal(resNonResumable.code, 1);
+    assert.ok(resNonResumable.stderr.includes('Cannot resume'));
+    assert.equal(noCalls.length, 0);
+
+    // resume valid claude session
+    const { spawn: spawnResume, calls: resumeCalls } = makeFakeSpawn(0);
+    const resOk = await invoke(db, ['resume', 'sess-claude'], { spawn: spawnResume });
+    assert.equal(resOk.code, 0);
+    assert.equal(resumeCalls.length, 1);
+    assert.equal(resumeCalls[0].cmd, 'claude');
+    assert.deepEqual(resumeCalls[0].args, ['--resume', 'cli-77']);
+
+    // cockpit with fake stdin/stdout/spawn
+    const stdin = new PassThrough();
+    const stdout = makeStream();
+    const stderr = makeStream();
+    const { spawn: spawnCockpit, calls: cockpitCalls } = makeFakeSpawn(0);
+    const cockpitPromise = runCli(['cockpit'], {
+      db,
+      stdin,
+      stdout,
+      stderr,
+      spawn: spawnCockpit,
+    });
+    const tick = () => new Promise((r) => setTimeout(r, 15));
+    await tick();
+    stdin.write('\x1b[B');
+    await tick();
+    stdin.write('\r');
+    await tick();
+    stdin.write('q');
+    const cockpitCode = await cockpitPromise;
+    assert.equal(cockpitCode, 0);
+    assert.equal(stderr.toString(), '');
+    assert.equal(cockpitCalls.length, 1);
+    assert.deepEqual(cockpitCalls[0].args, ['--resume', 'cli-77']);
   });
 
   it('runs bin/relie.mjs against a file DB via --db and --workspace', () => {

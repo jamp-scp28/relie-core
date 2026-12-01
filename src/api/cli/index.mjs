@@ -1,3 +1,4 @@
+import { dirname, resolve } from 'node:path';
 import { openDb } from '../../infra/db/mod.mjs';
 import { CliError, HELP_TEXT, parseCliArgs, resolveDbPath } from './args.mjs';
 import { dispatchCommand, isReadOnlyCommand } from './commands.mjs';
@@ -6,12 +7,14 @@ import { dispatchCommand, isReadOnlyCommand } from './commands.mjs';
  * Runs the `relie` CLI with the given argv and optional I/O / DB overrides.
  * Returns the process exit code (0 on success, non-zero on error).
  */
-export function runCli(
+export async function runCli(
   argv,
   {
     db: providedDb = null,
     stdout = process.stdout,
     stderr = process.stderr,
+    stdin = process.stdin,
+    spawn,
     env = process.env,
     cwd = process.cwd(),
   } = {},
@@ -25,6 +28,7 @@ export function runCli(
     }
 
     let db = providedDb;
+    let workspace = parsed.values.workspace ? resolve(cwd, parsed.values.workspace) : cwd;
     if (!db) {
       const path = resolveDbPath({
         db: parsed.values.db,
@@ -35,9 +39,10 @@ export function runCli(
       const readonly = isReadOnlyCommand(parsed.positionals);
       openedDb = openDb(path, { readonly });
       db = openedDb;
+      workspace = dirname(path);
     }
 
-    const output = dispatchCommand(db, parsed);
+    const output = await dispatchCommand(db, parsed, { workspace, stdin, stdout, spawn });
     if (output) stdout.write(output);
     return 0;
   } catch (err) {
