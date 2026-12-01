@@ -92,7 +92,7 @@ describe('cockpit render', () => {
         '',
         'Engineering',
         '  Relie',
-        '  > ● [RUNNING] Fix bug [claude] (running)',
+        '  > ⠋ [RUNNING] Fix bug [claude] (running)',
         '    ○ [IDLE] Write tests [codex] (idle)',
         '',
         'Ready',
@@ -192,9 +192,9 @@ describe('runCockpit', () => {
     const tick = () => new Promise((r) => setTimeout(r, 15));
     await tick();
 
-    // Initial render shows both sessions, first is s-codex (newest updatedAt), s-running has ●
+    // Initial render shows both sessions, first is s-codex (newest updatedAt), s-running has spinner
     assert.match(stripAnsi(output), /> ○ \[IDLE\] Idle Codex \[codex\] \(idle\)/);
-    assert.match(stripAnsi(output), /● \[RUNNING\] Running Claude \[claude\] \(running\)/);
+    assert.match(stripAnsi(output), /⠋ \[RUNNING\] Running Claude \[claude\] \(running\)/);
 
     // Pressing Enter on codex session does not spawn and shows message
     stdin.write('\r');
@@ -205,7 +205,7 @@ describe('runCockpit', () => {
     // Down arrow moves to s-running
     stdin.write('\x1b[B');
     await tick();
-    assert.match(stripAnsi(output), /> ● \[RUNNING\] Running Claude \[claude\] \(running\)/);
+    assert.match(stripAnsi(output), /> ⠋ \[RUNNING\] Running Claude \[claude\] \(running\)/);
 
     // Up arrow wraps/moves back, Down arrow returns to s-running
     stdin.write('\x1b[A');
@@ -497,7 +497,7 @@ describe('runCockpit', () => {
     const plain = stripAnsi(render({ tree, cursor: 0, approvals, limits, groupByGoal: false }));
     assert.match(plain, /\[A: Approvals \(2\)\]/);
     assert.match(plain, /limits: claude 80% · agy 45%/);
-    assert.match(plain, /> ● \[APPROVE\] Tool Wait \[claude\] \(running\) goal:#7/);
+    assert.match(plain, /> ⠋ \[APPROVE\] Tool Wait \[claude\] \(running\) goal:#7/);
     assert.match(plain, /  ○ \[ANSWER\] Question Wait \[agy\] \(idle\)/);
   });
 

@@ -1,4 +1,5 @@
 import { isEscapeKey } from '../input.mjs';
+import { formatActivityLine, spinnerChar } from './sessions.mjs';
 
 const ANSI = {
   reset: '\x1b[0m',
@@ -87,8 +88,11 @@ export function renderGoalView({
   gates = [],
   cursor = 0,
   height = null,
+  width = null,
   now = null,
   statusMessage = '',
+  activity = null,
+  frame = 0,
 } = {}) {
   if (!goal) return `${ANSI.dim}(no goal selected)${ANSI.reset}`;
 
@@ -140,21 +144,30 @@ export function renderGoalView({
     body = [`  ${ANSI.dim}(no sessions linked to this goal yet — press n to start one)${ANSI.reset}`];
   } else {
     const safeCursor = Math.max(0, Math.min(sessions.length - 1, cursor));
-    const allLines = sessions.map((s, i) => {
+    const allLines = [];
+    const sessionLineIndex = new Array(sessions.length);
+    for (let i = 0; i < sessions.length; i += 1) {
+      const s = sessions[i];
+      sessionLineIndex[i] = allLines.length;
       const selected = i === safeCursor;
       const marker = selected ? '>' : ' ';
-      const bullet = s.status === 'running' ? `${ANSI.green}●${ANSI.reset}` : `${ANSI.dim}○${ANSI.reset}`;
+      const bullet = s.status === 'running' ? `${ANSI.green}${spinnerChar(frame)}${ANSI.reset}` : `${ANSI.dim}○${ANSI.reset}`;
       const label = s.shortTitle || s.title || s.id;
       const when = now && s.updatedAt ? ` · ${age(s.updatedAt, now)}` : '';
       const meta = `${ANSI.dim}[${s.engine}] (${s.status})${when}${ANSI.reset}`;
       const text = `  ${marker} ${bullet} ${label} ${meta}`;
-      return selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text;
-    });
+      allLines.push(selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text);
+      if (s.status === 'running') {
+        const sub = formatActivityLine(activity, s.id, { indent: '    ', width });
+        if (sub) allLines.push(sub);
+      }
+    }
 
     const maxBody = height ? Math.max(3, height - overhead) : null;
     if (maxBody && allLines.length > maxBody) {
       const inner = Math.max(1, maxBody - 2);
-      const start = Math.max(0, Math.min(safeCursor - Math.floor(inner / 2), allLines.length - inner));
+      const cursorLine = sessionLineIndex[safeCursor] ?? 0;
+      const start = Math.max(0, Math.min(cursorLine - Math.floor(inner / 2), allLines.length - inner));
       const end = Math.min(allLines.length, start + inner);
       body = [
         start > 0 ? `${ANSI.dim}  ↑ ${start} more${ANSI.reset}` : '',
@@ -178,7 +191,7 @@ export function renderGoalView({
     lines.push(`${ANSI.yellow}${statusMessage}${ANSI.reset}`);
   }
   lines.push(
-    `${ANSI.dim}↑/↓ move · n new session · s status · c close · r reopen · A autopilot · N note · G gate · v/→ transcript · w window · X close session · Enter resume · Esc back${ANSI.reset}`,
+    `${ANSI.dim}↑/↓ move · n new session · s status · c close · r reopen · A autopilot · N note · G gate · v/→ transcript · w window · X close session · Enter chat · R raw CLI · Esc back${ANSI.reset}`,
   );
   return lines.join('\n');
 }
