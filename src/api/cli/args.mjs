@@ -1,0 +1,86 @@
+import { resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { dbPath, findWorkspace } from '../../domain/paths.mjs';
+
+export class CliError extends Error {
+  constructor(message, exitCode = 1) {
+    super(message);
+    this.name = 'CliError';
+    this.exitCode = exitCode;
+  }
+}
+
+export const HELP_TEXT = `Usage: relie <command> [options]
+
+Commands:
+  ls                                     Show category -> project -> session tree
+  sessions [--open|--closed] [-q <text>] List sessions
+  session <id>                           Show session details and turns
+  goal list                              List goals and groups
+  goal show <id>                         Show goal details and recent events
+  goal add <title> [--project <name>]    Create a new goal
+  goal status <id> <to> [--reason <txt>] Transition goal status
+  goal note <id> <text>                  Add a note event to a goal
+  board                                  Show open proposals and parked items
+  decide <id> accept|decline|park        Act on a proposal
+  brief [--project <p>] [--goal <id>]    Print the agent brief
+        [--only <list>] [--since <days>] [--all] [--tldr]
+
+Global options:
+  --json                 Output JSON
+  --db <path>            Path to relie.db
+  --workspace <path>     Path to workspace containing relie.db
+  -h, --help             Show this help
+`;
+
+const CLI_OPTIONS = {
+  json: { type: 'boolean', default: false },
+  db: { type: 'string' },
+  workspace: { type: 'string' },
+  help: { type: 'boolean', short: 'h', default: false },
+  open: { type: 'boolean', default: false },
+  closed: { type: 'boolean', default: false },
+  q: { type: 'string', short: 'q' },
+  limit: { type: 'string' },
+  project: { type: 'string', short: 'p' },
+  'done-when': { type: 'string' },
+  'non-goals': { type: 'string' },
+  reason: { type: 'string' },
+  goal: { type: 'string', short: 'g' },
+  only: { type: 'string' },
+  since: { type: 'string' },
+  all: { type: 'boolean', default: false },
+  tldr: { type: 'boolean', default: false },
+};
+
+/** Parses CLI argv using `node:util` `parseArgs`. */
+export function parseCliArgs(argv) {
+  try {
+    const { values, positionals } = parseArgs({
+      args: argv,
+      options: CLI_OPTIONS,
+      allowPositionals: true,
+      strict: true,
+    });
+    return { values, positionals };
+  } catch (err) {
+    throw new CliError(err.message);
+  }
+}
+
+/** Resolves the SQLite database path from `--db`, `--workspace`, or `findWorkspace`. */
+export function resolveDbPath({ db, workspace, env = process.env, cwd = process.cwd() }) {
+  if (db) {
+    return resolve(cwd, db);
+  }
+  if (workspace) {
+    return dbPath(resolve(cwd, workspace));
+  }
+  const ws = findWorkspace({ env, cwd });
+  if (!ws) {
+    throw new CliError(
+      'No Relie workspace found. Pass --workspace <path> or --db <path>, or set RELIE_WORKSPACE.',
+    );
+  }
+  return dbPath(ws);
+}
