@@ -14,6 +14,47 @@ const ANSI = {
   magenta: '\x1b[35m',
 };
 
+export const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+export function spinnerChar(frame = 0) {
+  const n = Number.isFinite(frame) ? Math.trunc(frame) : 0;
+  const idx = ((n % SPINNER_FRAMES.length) + SPINNER_FRAMES.length) % SPINNER_FRAMES.length;
+  return SPINNER_FRAMES[idx];
+}
+
+function getActivity(activity, id) {
+  if (!activity || !id) return null;
+  if (typeof activity.get === 'function') return activity.get(id) ?? null;
+  return activity[id] ?? null;
+}
+
+export function formatActivityLine(activity, sessionId, { indent = '    ', width = null } = {}) {
+  const act = getActivity(activity, sessionId);
+  if (!act || typeof act !== 'object') return null;
+  const step = String(act.activeStep ?? act.step ?? '').trim().replace(/\s+/g, ' ');
+  const filesCount = Array.isArray(act.files)
+    ? act.files.length
+    : typeof act.files?.size === 'number'
+      ? act.files.size
+      : Number.isFinite(Number(act.files))
+        ? Number(act.files)
+        : Number.isFinite(Number(act.filesCount))
+          ? Number(act.filesCount)
+          : 0;
+  const filesText = filesCount > 0 ? `+${filesCount} ${filesCount === 1 ? 'file' : 'files'}` : '';
+  const parts = [step, filesText].filter(Boolean);
+  if (parts.length === 0) return null;
+  const raw = `${indent}↳ ${parts.join(' · ')}`;
+  if (Number.isFinite(width) && width > 0) {
+    const chars = Array.from(raw);
+    const clipped = chars.length > width
+      ? (width <= 1 ? chars.slice(0, width).join('') : `${chars.slice(0, width - 1).join('')}…`)
+      : raw;
+    return `${ANSI.dim}${clipped}${ANSI.reset}`;
+  }
+  return `${ANSI.dim}${raw}${ANSI.reset}`;
+}
+
 export const GENERAL = 'General';
 export const GOAL_FILTERS = ['all', 'goals', 'no-goal'];
 
@@ -216,71 +257,88 @@ export function age(iso, now = Date.now()) {
   return `${Math.round(hours / 24)}d`;
 }
 
-function rowText(row, cursor, { now, badgeForSession = null } = {}) {
-  if (row.kind === 'category') return `${ANSI.bold}${ANSI.cyan}${row.category}${ANSI.reset}`;
-  if (row.kind === 'empty') return `    ${ANSI.dim}(no open sessions)${ANSI.reset}`;
-  if (row.kind === 'nogoal') return `    ${ANSI.dim}◇ No goal (${row.count})${ANSI.reset}`;
+function rowLines(row, cursor, { now, badgeForSession = null, activity = null, frame = 0, width = null } = {}) {
+  if (row.kind === 'category') return [`${ANSI.bold}${ANSI.cyan}${row.category}${ANSI.reset}`];
+  if (row.kind === 'empty') return [`    ${ANSI.dim}(no open sessions)${ANSI.reset}`];
+  if (row.kind === 'nogoal') return [`    ${ANSI.dim}◇ No goal (${row.count})${ANSI.reset}`];
   if (row.kind === 'goal') {
     const selected = row.item === cursor;
     const marker = selected ? '>' : ' ';
     const title = row.title ? ` ${row.title.length > 50 ? `${row.title.slice(0, 49)}…` : row.title}` : '';
     const run = row.running ? ` ${ANSI.green}${row.running} running${ANSI.reset}` : '';
     const text = `  ${marker} ${ANSI.magenta}◈ #${row.goalId}${ANSI.reset}${title} ${ANSI.dim}(${row.count})${ANSI.reset}${run}`;
-    return selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text;
+    return [selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text];
   }
   if (row.kind === 'more') {
     const title = row.title ? ` ${row.title.length > 50 ? `${row.title.slice(0, 49)}…` : row.title}` : '';
     const text = `  ${row.item === cursor ? '>' : ' '} ${ANSI.dim}⋯ ${row.count} more in${ANSI.reset} ${ANSI.magenta}#${row.goalId}${ANSI.reset}${ANSI.dim}${title} (Enter shows them)${ANSI.reset}`;
-    return row.item === cursor ? `${ANSI.reverse}${text}${ANSI.reset}` : text;
+    return [row.item === cursor ? `${ANSI.reverse}${text}${ANSI.reset}` : text];
   }
   if (row.kind === 'project') {
     const archived = row.archived ? ` ${ANSI.dim}(archived)${ANSI.reset}` : '';
     if (row.collapsed) {
       const run = row.running ? ` ${ANSI.green}${row.running} running${ANSI.reset}` : '';
       const text = `  ▸ ${ANSI.bold}${row.project}${ANSI.reset}${archived} ${ANSI.dim}(${row.count})${ANSI.reset}${run}`;
-      return row.item === cursor ? `${ANSI.reverse}${text}${ANSI.reset}` : text;
+      return [row.item === cursor ? `${ANSI.reverse}${text}${ANSI.reset}` : text];
     }
-    return `  ${ANSI.bold}${row.project}${ANSI.reset}${archived}`;
+    return [`  ${ANSI.bold}${row.project}${ANSI.reset}${archived}`];
   }
   const s = row.session;
   const selected = row.item === cursor;
   const marker = selected ? '>' : ' ';
-  const bullet = s.status === 'running' ? `${ANSI.green}●${ANSI.reset}` : `${ANSI.dim}○${ANSI.reset}`;
+  const bullet = s.status === 'running' ? `${ANSI.green}${spinnerChar(frame)}${ANSI.reset}` : `${ANSI.dim}○${ANSI.reset}`;
   const label = s.shortTitle || s.title || s.id;
   const when = now && s.updatedAt ? ` · ${age(s.updatedAt, now)}` : '';
   const indent = row.grouped ? '    ' : '  ';
+  let mainLine;
   if (badgeForSession) {
     const rawBadge = badgeForSession(s);
     const badge = rawBadge ? ` ${rawBadge}` : '';
     const goalTag = s.goalId != null ? ` ${ANSI.cyan}goal:#${s.goalId}${ANSI.reset}` : '';
     const meta = `${ANSI.dim}[${s.engine}] (${s.status})${when}${ANSI.reset}`;
     const text = `${indent}${marker} ${bullet}${badge} ${label} ${meta}${goalTag}`;
-    return selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text;
+    mainLine = selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text;
+  } else {
+    const goal = s.goalId != null ? ` ${ANSI.magenta}#${s.goalId}${ANSI.reset}` : '';
+    const noGoal = s.goalId == null ? ' · no goal' : '';
+    const meta = `${ANSI.dim}[${s.engine}] (${s.status})${when}${noGoal}${ANSI.reset}`;
+    const text = `${indent}${marker} ${bullet} ${label}${goal} ${meta}`;
+    mainLine = selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text;
   }
-  const goal = s.goalId != null ? ` ${ANSI.magenta}#${s.goalId}${ANSI.reset}` : '';
-  const noGoal = s.goalId == null ? ' · no goal' : '';
-  const meta = `${ANSI.dim}[${s.engine}] (${s.status})${when}${noGoal}${ANSI.reset}`;
-  const text = `${indent}${marker} ${bullet} ${label}${goal} ${meta}`;
-  return selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text;
+  if (s.status === 'running') {
+    const sub = formatActivityLine(activity, s.id, { indent: `${indent}  `, width });
+    if (sub) return [mainLine, sub];
+  }
+  return [mainLine];
 }
 
 /**
  * Renders the list body. With `height`, only a window around the cursor is shown,
  * with "↑ N more" / "↓ N more" markers. Returns an array of lines.
  */
-export function renderSessionList(list, { cursor = 0, height = null, now = null, badgeForSession = null } = {}) {
-  const lines = list.rows.map((r) => rowText(r, cursor, { now, badgeForSession }));
+export function renderSessionList(
+  list,
+  { cursor = 0, height = null, width = null, now = null, badgeForSession = null, activity = null, frame = 0 } = {},
+) {
+  const lines = [];
+  const rowLineIndex = new Array(list.rows.length);
+  for (let i = 0; i < list.rows.length; i += 1) {
+    rowLineIndex[i] = lines.length;
+    lines.push(...rowLines(list.rows[i], cursor, { now, badgeForSession, activity, frame, width }));
+  }
   if (!height || lines.length <= height) return lines;
 
   const body = Math.max(3, height);
-  let cursorLine = list.rows.findIndex((r) => r.item === cursor);
-  if (cursorLine < 0) cursorLine = 0;
+  const cursorRow = list.rows.findIndex((r) => r.item === cursor);
+  let cursorLine = cursorRow >= 0 ? rowLineIndex[cursorRow] : 0;
   // Pull the cursor's category and project header into view when they fit.
   let anchor = cursorLine;
-  for (let i = cursorLine; i >= 0 && cursorLine - i < Math.floor(body / 2); i -= 1) {
-    if (list.rows[i].kind === 'category') {
-      anchor = i;
-      break;
+  if (cursorRow >= 0) {
+    for (let i = cursorRow; i >= 0 && cursorLine - rowLineIndex[i] < Math.floor(body / 2); i -= 1) {
+      if (list.rows[i].kind === 'category') {
+        anchor = rowLineIndex[i];
+        break;
+      }
     }
   }
   const inner = body - 2; // room for the two "more" markers
