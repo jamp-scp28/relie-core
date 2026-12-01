@@ -1,4 +1,6 @@
-import { spawn as nodeSpawn, spawnSync } from 'node:child_process';
+import { spawn as nodeSpawn } from 'node:child_process';
+import { existsSync as fsExistsSync } from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /** Absolute path of the `relie` CLI script, for re-launching it in another window. */
@@ -19,15 +21,34 @@ export function cleanChildEnv(env = process.env) {
   return out;
 }
 
+/**
+ * Locates Windows Terminal (`wt.exe`) on `PATH` or in `%LOCALAPPDATA%\Microsoft\WindowsApps`.
+ * Pure-JS (no subprocess `where.exe` call). Returns the path if found, or `null`.
+ */
+export function findWindowsTerminal({ env = process.env, existsSync = fsExistsSync } = {}) {
+  const pathVal = env.PATH ?? env.Path ?? '';
+  for (const rawDir of String(pathVal).split(';')) {
+    const dir = rawDir.trim().replace(/^"|"$/g, '');
+    if (!dir) continue;
+    const candidate = path.win32.join(dir, 'wt.exe');
+    if (existsSync(candidate)) return candidate;
+  }
+  const localAppData = env.LOCALAPPDATA ?? env.LocalAppData;
+  if (localAppData) {
+    const dir = String(localAppData).trim().replace(/^"|"$/g, '');
+    if (dir) {
+      const candidate = path.win32.join(dir, 'Microsoft', 'WindowsApps', 'wt.exe');
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
 let wtCache = null;
-/** True when Windows Terminal (`wt.exe`) is on PATH. */
+/** True when Windows Terminal (`wt.exe`) is available on PATH or in WindowsApps. */
 export function hasWindowsTerminal() {
   if (wtCache === null) {
-    try {
-      wtCache = spawnSync('where', ['wt'], { windowsHide: true, stdio: 'ignore' }).status === 0;
-    } catch {
-      wtCache = false;
-    }
+    wtCache = Boolean(findWindowsTerminal());
   }
   return wtCache;
 }
@@ -35,22 +56,17 @@ export function hasWindowsTerminal() {
 /**
  * Builds the command that opens `cmd args` in a new terminal window.
  * Pure (platform and wt detection are injected) so it can be tested.
+ * Returns `null` on `win32` when Windows Terminal is unavailable.
  */
 export function windowCommand({ title = 'Relie', cmd, args = [], cwd = null }, { platform = process.platform, wt = false } = {}) {
-  const safeTitle = String(title).replace(/[;"\r\n]/g, ' ').slice(0, 60).trim() || 'Relie';
+  const safeTitle = String(title).replace(/[&|^%<>!;"\r\n]/g, ' ').slice(0, 60).trim() || 'Relie';
   if (platform === 'win32') {
-    if (wt) {
-      // `-w new` = its own window; wt treats a bare `;` as a command separator, so the title is sanitized above.
-      // `--` ends wt's own options so the command's flags (e.g. `--resume`, `--add-dir`) are not parsed by wt.
-      const out = ['-w', 'new', 'new-tab', '--title', safeTitle];
-      if (cwd) out.push('-d', cwd);
-      return { cmd: 'wt.exe', args: [...out, '--', cmd, ...args] };
-    }
-    // cmd.exe has its own quoting rules, so this branch is passed verbatim (see openInNewWindow).
-    const q = (a) => (/[\s"]/.test(String(a)) ? `"${String(a).replace(/"/g, '')}"` : String(a));
-    const out = ['/c', 'start', `"${safeTitle}"`];
-    if (cwd) out.push('/D', q(cwd));
-    return { cmd: 'cmd.exe', args: [...out, q(cmd), ...args.map(q)], verbatim: true };
+    if (!wt) return null;
+    // `-w new` = its own window; wt treats a bare `;` as a command separator, so the title is sanitized above.
+    // `--` ends wt's own options so the command's flags (e.g. `--resume`, `--add-dir`) are not parsed by wt.
+    const out = ['-w', 'new', 'new-tab', '--title', safeTitle];
+    if (cwd) out.push('-d', cwd);
+    return { cmd: typeof wt === 'string' ? wt : 'wt.exe', args: [...out, '--', cmd, ...args] };
   }
   if (platform === 'darwin') {
     const line = [cmd, ...args].map((a) => `'${String(a).replace(/'/g, `'\\''`)}'`).join(' ');
@@ -60,17 +76,17 @@ export function windowCommand({ title = 'Relie', cmd, args = [], cwd = null }, {
   return { cmd: 'x-terminal-emulator', args: ['-T', safeTitle, '-e', cmd, ...args] };
 }
 
-/** Opens a command in a new terminal window without waiting for it. Returns the spawned command. */
+/** Opens a command in a new terminal window without waiting for it. Returns the spawned command, or `null` if unavailable. */
 export function openInNewWindow(spec, { spawn = nodeSpawn, platform = process.platform, wt, env = process.env } = {}) {
   const useWt = wt ?? (platform === 'win32' && hasWindowsTerminal());
   const command = windowCommand(spec, { platform, wt: useWt });
+  if (!command) return null;
   const child = spawn(command.cmd, command.args, {
     detached: true,
     stdio: 'ignore',
     shell: false,
     windowsHide: false,
     env: cleanChildEnv(env),
-    ...(command.verbatim ? { windowsVerbatimArguments: true } : {}),
     ...(spec.cwd ? { cwd: spec.cwd } : {}),
   });
   child?.on?.('error', () => {});
