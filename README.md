@@ -15,15 +15,16 @@ Run the interactive terminal cockpit or print a single frame:
 
 ```sh
 relie cockpit
-relie cockpit --snapshot [--tab sessions|board]
+relie cockpit --snapshot [--tab sessions|goals]
 ```
 
 ### Keys
 
-- `↑` / `↓` (or `j` / `k` on the Board tab): move selection cursor
-- `Tab`: switch between `sessions` and `board` tabs
+- `↑` / `↓` (or `j` / `k`): move selection cursor
+- `Tab`: switch between the `sessions` and `goals` tabs
 - `Enter` (Sessions tab): resume the selected session in this terminal
-- `a` / `d` / `p` (Board tab): accept, decline, or park the selected proposal
+- `Enter` / `n` (Goals tab): open the selected goal / start a new session for it (goals that need you are listed first)
+- `?`: all shortcuts
 - `q` / `Ctrl+C`: quit
 
 ### Resume behaviour

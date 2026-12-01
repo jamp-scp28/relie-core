@@ -3,17 +3,8 @@ import { createApi, modelSettingKey } from '../infra/api.mjs';
 import { getDataVersion } from '../infra/db/mod.mjs';
 import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import {
-  completeTask,
-  decide,
-  listParked,
-  listProposals,
-  listTasks,
-  takeParked,
-} from '../infra/db/board.mjs';
-import {
   addNote,
   getGoal,
-  goalEvents,
   listGoalClaims,
   listGoalGates,
   listGoals,
@@ -27,7 +18,7 @@ import { composeKey, newComposer, renderComposer } from './compose.mjs';
 import { buildSources, isEscapeKey, KEYPRESS_OPTS } from './input.mjs';
 import { resumeCommand, runResume } from './resume.mjs';
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
-import { boardKey, renderBoardView } from './views/board.mjs';
+import { activeGoals, goalsKey, renderGoalsView } from './views/goals.mjs';
 import { goalViewKey, renderGoalView } from './views/goal.mjs';
 import { GENERAL, buildSessionList, jumpProject, nextGoalFilter, renderSessionList } from './views/sessions.mjs';
 import { renderTranscript, transcriptKey } from './views/transcript.mjs';
@@ -97,7 +88,7 @@ const DEFAULT_VIEW = {
   showClosed: false,
   showEmpty: false,
   goalFilter: 'all',
-  groupByGoal: false,
+  groupByGoal: true,
   collapsed: new Set(),
   expandedGoals: new Set(),
   filter: '',
@@ -114,34 +105,17 @@ function readSessionsState(db, view = DEFAULT_VIEW, prevItems = [], prevCursor =
   return { tree, list, items: list.items, cursor };
 }
 
-function boardSelectionItems({ proposals = [], tasks = [], parked = [] }) {
-  return [
-    ...proposals.map((p) => `p:${p.id}`),
-    ...tasks.map((t) => `t:${t.id}`),
-    ...parked.map((k) => `k:${k.id}`),
-  ];
+/** Normalizes a tab name; 'board' is the old name of the Goals tab. */
+function normalizeTab(tab) {
+  return tab === 'goals' || tab === 'board' ? 'goals' : 'sessions';
 }
 
-function readBoardState(db, prevState = null) {
-  const goals = listGoals(db);
-  const proposals = listProposals(db);
-  const tasks = listTasks(db);
-  const parked = listParked(db);
-  const prevKeys = prevState ? boardSelectionItems(prevState) : [];
-  const nextKeys = boardSelectionItems({ proposals, tasks, parked });
-  const prevCursor = prevState?.cursor ?? -1;
-  let cursor = keepCursorById(prevKeys, prevCursor, nextKeys, (k) => k);
-  if (prevCursor >= 0 && prevCursor < prevKeys.length && nextKeys.length > 0) {
-    const prevKey = prevKeys[prevCursor];
-    if (!nextKeys.includes(prevKey)) {
-      if (prevKey.startsWith('p:') && proposals.length > 0) {
-        cursor = Math.min(prevCursor, proposals.length - 1);
-      } else if (prevKey.startsWith('t:') && tasks.length > 0) {
-        cursor = Math.min(Math.max(prevCursor, proposals.length), proposals.length + tasks.length - 1);
-      }
-    }
-  }
-  return { goals, proposals, tasks, parked, cursor };
+function readGoalsState(db, prevState = null) {
+  const goals = safe(() => listGoals(db), []);
+  const prevItems = prevState ? activeGoals(prevState.goals) : [];
+  const nextItems = activeGoals(goals);
+  const cursor = Math.max(0, keepCursorById(prevItems, prevState?.cursor ?? 0, nextItems, (g) => g.id));
+  return { goals, cursor };
 }
 
 function readGoalDetailState(db, goalId, prevSessions = [], prevCursor = 0) {
@@ -151,11 +125,10 @@ function readGoalDetailState(db, goalId, prevSessions = [], prevCursor = 0) {
     .prepare(`SELECT ${SESSION_COLS} FROM sessions s WHERE goal_id = ? ORDER BY updated_at DESC, created_at DESC`)
     .all(goalId)
     .map(mapSession);
-  const events = goalEvents(db, goalId, { limit: 20 });
   const claims = listGoalClaims(db, goalId);
   const gates = listGoalGates(db, goalId);
   const cursor = sessions.length === 0 ? 0 : Math.max(0, keepCursorById(prevSessions, prevCursor, sessions, (s) => s.id));
-  return { goal, sessions, events, claims, gates, cursor };
+  return { goal, sessions, claims, gates, cursor };
 }
 
 function formatEngineLimit(engine, info) {
@@ -192,17 +165,17 @@ function renderTabs(tab, { approvalsCount = 0, limits = null } = {}) {
     tab === 'sessions'
       ? `${ANSI.reverse}${ANSI.bold}[1: Sessions]${ANSI.reset}`
       : `${ANSI.dim}1: Sessions${ANSI.reset}`;
-  const board =
-    tab === 'board'
-      ? `${ANSI.reverse}${ANSI.bold}[2: Board]${ANSI.reset}`
-      : `${ANSI.dim}2: Board${ANSI.reset}`;
+  const goals =
+    tab === 'goals'
+      ? `${ANSI.reverse}${ANSI.bold}[2: Goals]${ANSI.reset}`
+      : `${ANSI.dim}2: Goals${ANSI.reset}`;
   const aprBadge =
     approvalsCount > 0
       ? `  ${ANSI.yellow}[A: Approvals (${approvalsCount})]${ANSI.reset}`
       : '';
   const limitsText = formatLimitsSummary(limits);
   const limitsBadge = limitsText ? `  ${ANSI.dim}${limitsText}${ANSI.reset}` : '';
-  return `${ANSI.bold}Relie Cockpit${ANSI.reset}  ${sessions}  ${board}${aprBadge}${limitsBadge}`;
+  return `${ANSI.bold}Relie Cockpit${ANSI.reset}  ${sessions}  ${goals}${aprBadge}${limitsBadge}`;
 }
 
 function findApprovalForSession(approvals, sessionId) {
@@ -226,7 +199,7 @@ function renderPromptOrStatus(prompt, statusMessage) {
 
 export const HELP = [
   ['Anywhere', ''],
-  ['Tab / 1 / 2', 'switch Sessions / Board'],
+  ['Tab / 1 / 2', 'switch Sessions / Goals'],
   ['n', 'new session: prompt, engine, model, project, goal'],
   ['?', 'this help'],
   ['q / Ctrl+C', 'quit'],
@@ -234,24 +207,24 @@ export const HELP = [
   ['↑ ↓ / k j', 'move'],
   ['PgUp PgDn', 'page'],
   ['Home End / g G', 'first / last'],
-  ['[ ]', 'previous / next project'],
+  ['d f / [ ]', 'previous / next project'],
   ['← / z', "fold a goal's older chats, else collapse the project · Z all"],
   ['Enter on ⋯', "show a goal's older chats"],
   ['→ / v', 'read the transcript (expands a collapsed project)'],
   ['w', 'open the chat in its own window (send messages there)'],
-  ['W', 'resume the CLI session in a new window'],
+  ['W', 'resume the CLI session in a new terminal tab'],
   ['Enter', 'resume the CLI session here'],
   ['/', 'filter (words match title, project, #goal, engine, status)'],
   ['Esc', 'clear the filter'],
-  ['f', 'cycle goal filter: all -> goals -> no-goal'],
+  ['F', 'cycle goal filter: all -> goals -> no-goal'],
   ['b', 'group sessions by goal (◈ #id / ◇ No goal)'],
   ['o', "open the highlighted session's goal (sessions & new chat)"],
   ['x / X', 'stop session / close session (y/N confirm)'],
   ['c / e', 'show closed sessions / empty projects'],
-  ['Board', ''],
-  ['g', 'switch focus between Goals and Proposals'],
-  ['Enter / n', 'open selected goal / start a new session for it'],
-  ['a / d / p', 'accept / decline / park selected proposal'],
+  ['Goals', ''],
+  ['↑ ↓ / k j', 'move (goals that need you are listed first)'],
+  ['Enter / →', 'open the goal'],
+  ['n', 'start a new session for the goal'],
   ['Esc', 'return to Sessions'],
   ['Goal / Transcript', ''],
   ['X', 'close session (y/N confirm)'],
@@ -276,7 +249,7 @@ const FOOTER_LINES = 3;
 
 /**
  * Pure renderer for the cockpit TUI.
- * Supports Sessions tab, Board tab, Approvals overlay, Goal Detail sub-view, Transcript sub-view,
+ * Supports Sessions tab, Goals tab, Approvals overlay, Goal Detail sub-view, Transcript sub-view,
  * the New-session composer, and help.
  */
 export function render(state = {}) {
@@ -310,27 +283,24 @@ export function render(state = {}) {
     });
   }
 
-  const tab = state?.tab === 'board' ? 'board' : 'sessions';
+  const tab = normalizeTab(state?.tab);
   const statusMessage = state?.statusMessage ?? '';
   const approvals = state?.approvals ?? [];
   const limits = state?.limits ?? null;
   const prompt = state?.prompt ?? null;
   const header = renderTabs(tab, { approvalsCount: approvals.length, limits });
 
-  if (tab === 'board') {
-    const boardFrame = renderBoardView({
-      goals: state?.goals ?? [],
-      proposals: state?.proposals ?? [],
-      tasks: state?.tasks ?? [],
-      parked: state?.parked ?? [],
-      cursor: state?.cursor ?? 0,
-      focus: state?.focus ?? 'proposals',
-      goalCursor: state?.goalCursor ?? 0,
-    });
-    const lines = [header, '', boardFrame];
+  if (tab === 'goals') {
+    const bodyHeight = state?.height ? Math.max(3, state.height - HEADER_LINES - FOOTER_LINES) : null;
+    const lines = [
+      header,
+      '',
+      renderGoalsView({ goals: state?.goals ?? [], cursor: state?.cursor ?? 0, height: bodyHeight, now: state?.now ?? null }),
+      '',
+    ];
     const extra = renderPromptOrStatus(prompt, statusMessage);
-    if (extra) lines.push('', extra);
-    lines.push(`${ANSI.dim}G goal · A approvals · n new session · ? help · Tab/1-2 tabs · Esc sessions · q quit${ANSI.reset}`);
+    if (extra) lines.push(extra);
+    lines.push(`${ANSI.dim}↑/↓ move · Enter open goal · n new session for it · A approvals · ? help · Tab/1-2 tabs · Esc sessions · q quit${ANSI.reset}`);
     return lines.join('\n');
   }
 
@@ -340,7 +310,7 @@ export function render(state = {}) {
     showClosed: Boolean(state?.showClosed),
     showEmpty: Boolean(state?.showEmpty),
     goalFilter: state?.goalFilter ?? 'all',
-    groupByGoal: Boolean(state?.groupByGoal),
+    groupByGoal: Boolean(state?.groupByGoal ?? DEFAULT_VIEW.groupByGoal),
     collapsed: state?.collapsed ?? new Set(),
     expandedGoals: state?.expandedGoals ?? new Set(),
     filter: state?.filter ?? '',
@@ -381,14 +351,14 @@ export function render(state = {}) {
   const byGoalState = view.groupByGoal ? 'on' : 'off';
   const empty = list.hiddenEmpty ? ` · e ${list.hiddenEmpty} empty` : '';
   lines.push(
-    `${ANSI.dim}↑/↓ move · / filter · f ${view.goalFilter} · b by-goal (${byGoalState}) · o/G goal · g link · x stop · X close · A approvals · n new · w window · Enter resume · c closed (${closedState})${empty} · ? help · q quit${ANSI.reset}`
+    `${ANSI.dim}j/k move · d/f project · / filter · F ${view.goalFilter} · b by-goal (${byGoalState}) · o/G goal · g link · x stop · X close · A approvals · n new · w window · Enter resume · c closed (${closedState})${empty} · ? help · q quit${ANSI.reset}`
   );
 
   return lines.join('\n');
 }
 
 /**
- * Renders a single cockpit frame for the given DB and tab ('sessions' | 'board').
+ * Renders a single cockpit frame for the given DB and tab ('sessions' | 'goals'; 'board' is an alias).
  */
 export function snapshot({
   db,
@@ -399,13 +369,13 @@ export function snapshot({
   approvals = [],
   limits = null,
 } = {}) {
-  const activeTab = tab === 'board' ? 'board' : 'sessions';
-  if (activeTab === 'board') {
-    const board = readBoardState(db);
+  if (normalizeTab(tab) === 'goals') {
+    const goals = readGoalsState(db);
     return render({
-      tab: 'board',
-      ...board,
-      cursor: cursor ?? board.cursor,
+      tab: 'goals',
+      ...goals,
+      cursor: cursor ?? goals.cursor,
+      now: Date.now(),
       statusMessage,
       approvals,
       limits,
@@ -431,7 +401,7 @@ function setRaw(stdin, enabled) {
 }
 
 /**
- * Renders a single non-interactive cockpit frame for the given tab (`sessions` or `board`).
+ * Renders a single non-interactive cockpit frame for the given tab (`sessions` or `goals`).
  */
 export function snapshotCockpit({ db, tab = 'sessions' } = {}) {
   return snapshot({ db, tab });
@@ -490,7 +460,7 @@ export async function runCockpit({
   snapshot: isSnapshot = false,
   tab: initialTab = 'sessions',
 } = {}) {
-  let tab = initialTab === 'board' ? 'board' : 'sessions';
+  let tab = normalizeTab(initialTab);
 
   if (isSnapshot) {
     stdout.write(`${snapshot({ db, tab })}\n`);
@@ -508,14 +478,14 @@ export async function runCockpit({
     showClosed: false,
     showEmpty: false,
     goalFilter: 'all',
-    groupByGoal: false,
+    groupByGoal: DEFAULT_VIEW.groupByGoal,
     collapsed: new Set(),
     expandedGoals: new Set(),
     filter: '',
   };
   let filterTyping = false;
   let sessionsState = readSessionsState(db, view);
-  let boardState = { ...readBoardState(db), focus: 'proposals', goalCursor: 0 };
+  let goalsState = readGoalsState(db);
   let transcript = null;
   let goalDetail = null;
   let showApprovals = false;
@@ -547,11 +517,7 @@ export async function runCockpit({
       lastDataVersion = safe(() => getDataVersion(db), lastDataVersion);
     }
     reread();
-    boardState = {
-      ...readBoardState(db, boardState),
-      focus: boardState.focus,
-      goalCursor: boardState.goalCursor,
-    };
+    goalsState = readGoalsState(db, goalsState);
     if (goalDetail) {
       goalDetail = readGoalDetailState(db, goalDetail.goal.id, goalDetail.sessions, goalDetail.cursor);
     }
@@ -603,10 +569,12 @@ export async function runCockpit({
       frame = render({ transcript, statusMessage, prompt, ...size });
     } else if (goalDetail) {
       frame = render({ goalDetail, statusMessage, prompt, now: Date.now(), ...size });
-    } else if (tab === 'board') {
+    } else if (tab === 'goals') {
       frame = render({
-        tab: 'board',
-        ...boardState,
+        tab: 'goals',
+        ...goalsState,
+        now: Date.now(),
+        ...size,
         approvals: approvalsState.approvals,
         limits,
         statusMessage,
@@ -784,7 +752,7 @@ export async function runCockpit({
           return draw();
         }
         opened = (openWindow ?? openInNewWindow)(
-          { title: session.shortTitle || session.title || session.id, ...spec },
+          { title: session.shortTitle || session.title || session.id, ...spec, tab: true },
           spawn ? { spawn } : {},
         );
       } else if (openWindow) {
@@ -796,7 +764,7 @@ export async function runCockpit({
         await resumeSession(session);
         return;
       }
-      statusMessage = `Opened ${session.shortTitle || session.title || session.id} in a new window`;
+      statusMessage = `Opened ${session.shortTitle || session.title || session.id} in a new ${resume ? 'tab' : 'window'}`;
     } catch (err) {
       statusMessage = `Could not open a window: ${err?.message ?? err}`;
     }
@@ -1139,8 +1107,8 @@ export async function runCockpit({
       }
 
       if (str === 'n') {
-        if (tab === 'board') {
-          const { intent } = boardKey(boardState, keyInput);
+        if (tab === 'goals') {
+          const { intent } = goalsKey(goalsState, keyInput);
           if (intent?.type === 'newForGoal') {
             openComposer({ goal: intent.goal });
             return;
@@ -1150,7 +1118,7 @@ export async function runCockpit({
         return;
       }
       if (key.name === 'tab') {
-        tab = tab === 'sessions' ? 'board' : 'sessions';
+        tab = tab === 'sessions' ? 'goals' : 'sessions';
         statusMessage = '';
         refreshDb();
         draw();
@@ -1168,8 +1136,8 @@ export async function runCockpit({
       }
 
       if (str === '2' || key.name === '2') {
-        if (tab !== 'board') {
-          tab = 'board';
+        if (tab !== 'goals') {
+          tab = 'goals';
           statusMessage = '';
           refreshDb();
           draw();
@@ -1177,7 +1145,7 @@ export async function runCockpit({
         return;
       }
 
-      if (tab === 'board') {
+      if (tab === 'goals') {
         if (isEscapeKey(str, key)) {
           tab = 'sessions';
           statusMessage = '';
@@ -1185,100 +1153,13 @@ export async function runCockpit({
           draw();
           return;
         }
-        const { state: nextBoard, intent } = boardKey(boardState, keyInput);
+        const { state: next, intent } = goalsKey(goalsState, keyInput);
         if (intent?.type === 'openGoal') {
           openGoalDetail(intent.goal);
           return;
         }
-        if (intent?.type === 'newForGoal') {
-          openComposer({ goal: intent.goal });
-          return;
-        }
-        if (intent?.type === 'decide') {
-          decide(db, intent.id, intent.action);
-          boardState = {
-            ...readBoardState(db, boardState),
-            focus: nextBoard.focus,
-            goalCursor: nextBoard.goalCursor,
-          };
-          statusMessage = `Decided #${intent.id} (${intent.action})`;
-          draw();
-          return;
-        }
-        if (intent?.type === 'complete') {
-          completeTask(db, intent.id);
-          boardState = {
-            ...readBoardState(db, boardState),
-            focus: nextBoard.focus,
-            goalCursor: nextBoard.goalCursor,
-          };
-          statusMessage = `Completed task #${intent.id}`;
-          draw();
-          return;
-        }
-        if (intent?.type === 'dismiss') {
-          if (apiReady() && typeof api.dismissParked === 'function') {
-            busy = true;
-            try {
-              await api.dismissParked(intent.id);
-              statusMessage = `Dismissed parked #${intent.id}`;
-            } catch (err) {
-              statusMessage = `Dismiss failed: ${err?.message ?? err}`;
-            } finally {
-              boardState = {
-                ...readBoardState(db, boardState),
-                focus: nextBoard.focus,
-                goalCursor: nextBoard.goalCursor,
-              };
-              busy = false;
-              draw();
-            }
-            return;
-          }
-          takeParked(db, intent.id);
-          boardState = {
-            ...readBoardState(db, boardState),
-            focus: nextBoard.focus,
-            goalCursor: nextBoard.goalCursor,
-          };
-          statusMessage = `Dismissed parked #${intent.id}`;
-          draw();
-          return;
-        }
-        if (intent?.type === 'promote') {
-          if (!apiReady()) {
-            statusMessage = 'Relie server is not running (cannot promote proposal)';
-            draw();
-            return;
-          }
-          busy = true;
-          try {
-            await api.promoteProposal(intent.id);
-            boardState = {
-              ...readBoardState(db, boardState),
-              focus: nextBoard.focus,
-              goalCursor: nextBoard.goalCursor,
-            };
-            statusMessage = `Promoted #${intent.id} to goal`;
-          } catch (err) {
-            statusMessage = `Promote failed: ${err?.message ?? err}`;
-          } finally {
-            busy = false;
-            draw();
-          }
-          return;
-        }
-        if (
-          nextBoard.cursor !== boardState.cursor ||
-          nextBoard.focus !== boardState.focus ||
-          nextBoard.goalCursor !== boardState.goalCursor
-        ) {
-          boardState = {
-            ...boardState,
-            cursor: nextBoard.cursor,
-            focus: nextBoard.focus,
-            goalCursor: nextBoard.goalCursor,
-          };
+        if (next.cursor !== goalsState.cursor) {
+          goalsState = { ...goalsState, cursor: next.cursor };
           statusMessage = '';
           draw();
         }
@@ -1301,8 +1182,8 @@ export async function runCockpit({
       if (key.name === 'pagedown') return moveTo(cursor + page);
       if (key.name === 'home') return moveTo(0);
       if (key.name === 'end') return moveTo(items.length - 1);
-      if (str === ']' || str === '[') {
-        const idx = jumpProject(items, cursor, str === ']' ? 1 : -1);
+      if (str === ']' || str === '[' || str === 'f' || str === 'd') {
+        const idx = jumpProject(items, cursor, str === ']' || str === 'f' ? 1 : -1);
         if (idx >= 0) moveTo(idx);
         return;
       }
@@ -1331,7 +1212,7 @@ export async function runCockpit({
         return;
       }
 
-      if (str === 'f') {
+      if (str === 'F') {
         view.goalFilter = nextGoalFilter(view.goalFilter);
         reread();
         statusMessage = '';

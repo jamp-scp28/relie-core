@@ -390,17 +390,16 @@ describe('goal filtering, grouping, and goal detail view', () => {
     const done = runCockpit({ db, stdin, stdout, api, refreshMs: 0 });
     await tick();
 
-    // Filter to goals only with 'f', then group by goal with 'b'
-    stdin.write('f');
-    await tick();
-    assert.match(stripAnsi(output), /\[goals only\]/);
-    stdin.write('b');
+    // Grouping by goal is on by default; filter to goals only with 'F'
+    assert.match(stripAnsi(output), /\[by goal\]/);
+    assert.match(stripAnsi(output), /b by-goal \(on\)/);
+    stdin.write('F');
     await tick();
     assert.match(stripAnsi(output), /\[goals only · by goal\]/);
     assert.match(stripAnsi(output), /◈ #1 Ship cockpit goals/);
 
-    // Move up to the goal header and press Enter to open Goal Detail
-    stdin.write('\x1b[A\r');
+    // The cursor starts on the goal header; press Enter to open Goal Detail
+    stdin.write('\r');
     await tick();
     const detailText = stripAnsi(output);
     assert.match(detailText, /Goal #1 \[open\]/);

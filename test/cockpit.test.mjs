@@ -5,7 +5,6 @@ import { PassThrough } from 'node:stream';
 import { createFixture } from './fixtures/schema.mjs';
 import { createSession, addTurn, setCliId, setStatus } from '../src/infra/db/sessions.mjs';
 import { addGoal } from '../src/infra/db/goals.mjs';
-import { listParked, listProposals } from '../src/infra/db/board.mjs';
 import { resumeCommand, runResume } from '../src/app/resume.mjs';
 import { render, runCockpit, snapshot, snapshotCockpit } from '../src/app/cockpit.mjs';
 
@@ -85,11 +84,11 @@ describe('cockpit render', () => {
       },
     ];
 
-    const plain = stripAnsi(render({ tree, cursor: 0, statusMessage: 'Ready' }));
+    const plain = stripAnsi(render({ tree, cursor: 0, groupByGoal: false, statusMessage: 'Ready' }));
     assert.equal(
       plain,
       [
-        'Relie Cockpit  [1: Sessions]  2: Board',
+        'Relie Cockpit  [1: Sessions]  2: Goals',
         '',
         'Engineering',
         '  Relie',
@@ -97,29 +96,30 @@ describe('cockpit render', () => {
         '    ○ [IDLE] Write tests [codex] (idle)',
         '',
         'Ready',
-        '↑/↓ move · / filter · f all · b by-goal (off) · o/G goal · g link · x stop · X close · A approvals · n new · w window · Enter resume · c closed (off) · e 1 empty · ? help · q quit',
+        'j/k move · d/f project · / filter · F all · b by-goal (off) · o/G goal · g link · x stop · X close · A approvals · n new · w window · Enter resume · c closed (off) · e 1 empty · ? help · q quit',
       ].join('\n')
     );
 
     // `e` lists empty projects again
-    const withEmpty = stripAnsi(render({ tree, cursor: 0, showEmpty: true }));
+    const withEmpty = stripAnsi(render({ tree, cursor: 0, showEmpty: true, groupByGoal: false }));
     assert.match(withEmpty, /Uncategorized\n {2}OldProj \(archived\)\n {4}\(no open sessions\)/);
   });
 
-  it('renders board tab with active tab indicator', () => {
+  it('renders goals tab with active tab indicator and only active goals', () => {
     const plain = stripAnsi(
       render({
-        tab: 'board',
-        goals: [{ id: 1, title: 'Ship cockpit', status: 'working', kind: 'goal', project: 'Relie' }],
-        proposals: [{ id: 10, text: 'Run tests', kind: 'next', project: 'Relie' }],
-        parked: [],
+        tab: 'goals',
+        goals: [
+          { id: 1, title: 'Ship cockpit', status: 'working', kind: 'goal', project: 'Relie', liveSessions: 1 },
+          { id: 2, title: 'Old goal', status: 'done', kind: 'goal' },
+          { id: 3, title: 'A group', status: 'open', kind: 'group' },
+        ],
         cursor: 0,
       })
     );
-    assert.match(plain, /Relie Cockpit  1: Sessions  \[2: Board\]/);
-    assert.match(plain, /Relie Board/);
-    assert.match(plain, /#1 Ship cockpit/);
-    assert.match(plain, /> #10 \[next\] Run tests/);
+    assert.match(plain, /Relie Cockpit  1: Sessions  \[2: Goals\]/);
+    assert.match(plain, /> #1 \[working\] Ship cockpit Relie {2}● 1 running/);
+    assert.doesNotMatch(plain, /Old goal|A group|Proposals|Parked/);
   });
 
   it('renders empty state cleanly', () => {
@@ -129,7 +129,7 @@ describe('cockpit render', () => {
 });
 
 describe('snapshot', () => {
-  it('returns one rendered frame for sessions and board tabs from db', () => {
+  it('returns one rendered frame for sessions and goals tabs from db', () => {
     const db = createFixture();
     db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
     createSession(db, {
@@ -148,10 +148,11 @@ describe('snapshot', () => {
     assert.match(sessionsFrame, /\[1: Sessions\]/);
     assert.match(sessionsFrame, /> ○ \[IDLE\] Session One \[claude\] \(idle\)/);
 
-    const boardFrame = stripAnsi(snapshot({ db, tab: 'board' }));
-    assert.match(boardFrame, /\[2: Board\]/);
-    assert.match(boardFrame, /#1 Goal Alpha/);
-    assert.match(boardFrame, /> #1 \[next\] Verify build/);
+    const goalsFrame = stripAnsi(snapshot({ db, tab: 'goals' }));
+    assert.match(goalsFrame, /\[2: Goals\]/);
+    assert.match(goalsFrame, /Needs you \(1\)/);
+    assert.match(goalsFrame, /> #1 \[open\] Goal Alpha Relie {2}1 to decide/);
+    assert.equal(stripAnsi(snapshot({ db, tab: 'board' })), goalsFrame, "'board' is an alias for the goals tab");
   });
 });
 
@@ -312,7 +313,7 @@ describe('runCockpit', () => {
     await done;
   });
 
-  it('switches tabs with Tab/1/2 and runs boardKey intents through decide()', async () => {
+  it('switches tabs with Tab/1/2 and lists goals that need you first', async () => {
     const db = createFixture();
     db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
     createSession(db, {
@@ -322,10 +323,8 @@ describe('runCockpit', () => {
       project: 'Relie',
       now: '2026-01-01T10:00:00Z',
     });
-    const goalId = addGoal(db, { project: 'Relie', title: 'Board Goal', now: '2026-01-01T10:00:00Z' });
-    db.prepare(
-      "INSERT INTO proposals (session_id, goal_id, kind, text, created_at) VALUES ('s1', ?, 'next', 'Park me', '2026-01-01T10:05:00Z')"
-    ).run(goalId);
+    const quietId = addGoal(db, { project: 'Relie', title: 'Quiet Goal', now: '2026-01-01T09:00:00Z' });
+    const goalId = addGoal(db, { project: 'Relie', title: 'Decide Goal', now: '2026-01-01T08:00:00Z' });
     db.prepare(
       "INSERT INTO proposals (session_id, goal_id, kind, text, created_at) VALUES ('s1', ?, 'next', 'Accept me', '2026-01-01T10:06:00Z')"
     ).run(goalId);
@@ -341,25 +340,17 @@ describe('runCockpit', () => {
     const tick = () => new Promise((r) => setTimeout(r, 15));
     await tick();
 
-    // Tab switches to Board
+    // Tab switches to Goals: the goal with a pending decision is listed (and selected) first
     output = '';
     stdin.write('\t');
     await tick();
-    assert.match(stripAnsi(output), /\[2: Board\]/);
-    assert.match(stripAnsi(output), /> #\d+ \[next\] Accept me/);
+    const plain = stripAnsi(output);
+    assert.match(plain, /\[2: Goals\]/);
+    assert.match(plain, new RegExp(`Needs you \\(1\\)\\r?\\n {2}> #${goalId} \\[open\\] Decide Goal`));
+    assert.match(plain, new RegExp(`In progress \\(1\\)\\r?\\n {4}#${quietId} \\[open\\] Quiet Goal`));
+    assert.doesNotMatch(plain, /Accept me|Proposals|Parked/);
 
-    // Down arrow selects 'Park me', then 'p' parks it via decide()
-    stdin.write('\x1b[B');
-    await tick();
-    output = '';
-    stdin.write('p');
-    await tick();
-    assert.match(stripAnsi(output), /Decided #\d+ \(park\)/);
-    assert.equal(listParked(db).length, 1);
-    assert.equal(listParked(db)[0].text, 'Park me');
-    assert.equal(listProposals(db).length, 1);
-
-    // 1 switches to Sessions, 2 switches back to Board
+    // 1 switches to Sessions, 2 switches back to Goals
     output = '';
     stdin.write('1');
     await tick();
@@ -368,12 +359,19 @@ describe('runCockpit', () => {
     output = '';
     stdin.write('2');
     await tick();
-    assert.match(stripAnsi(output), /\[2: Board\]/);
+    assert.match(stripAnsi(output), /\[2: Goals\]/);
 
-    // 'a' accepts remaining proposal via decide()
-    stdin.write('a');
+    // Down moves to the second goal, Enter opens it
+    stdin.write('\x1b[B');
     await tick();
-    assert.equal(listProposals(db).length, 0);
+    output = '';
+    stdin.write('\r');
+    await tick();
+    assert.match(stripAnsi(output), new RegExp(`Goal #${quietId} \\[open\\]`));
+
+    // q only quits from the lists, so go back first
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await tick();
 
     stdin.write('q');
     await done;
@@ -436,9 +434,9 @@ describe('runCockpit', () => {
     assert.match(snapSessions, /Relie Cockpit/);
     assert.match(snapSessions, /Session One/);
 
-    const snapBoard = stripAnsi(snapshotCockpit({ db, tab: 'board' }));
-    assert.match(snapBoard, /Relie Board/);
-    assert.match(snapBoard, /Goals/);
+    const snapGoals = stripAnsi(snapshotCockpit({ db, tab: 'goals' }));
+    assert.match(snapGoals, /\[2: Goals\]/);
+    assert.match(snapGoals, /no active goals/);
 
     const stdin = new PassThrough();
     const stdout = new PassThrough();
@@ -447,14 +445,14 @@ describe('runCockpit', () => {
       output += chunk.toString('utf8');
     });
 
-    await runCockpit({ db, stdin, stdout, snapshot: true, tab: 'board', refreshMs: 0 });
-    assert.match(stripAnsi(output), /Relie Board/);
+    await runCockpit({ db, stdin, stdout, snapshot: true, tab: 'goals', refreshMs: 0 });
+    assert.match(stripAnsi(output), /\[2: Goals\]/);
 
     output = '';
-    const done = runCockpit({ db, stdin, stdout, tab: 'board', refreshMs: 0 });
+    const done = runCockpit({ db, stdin, stdout, tab: 'goals', refreshMs: 0 });
     const tick = () => new Promise((r) => setTimeout(r, 15));
     await tick();
-    assert.match(stripAnsi(output), /Relie Board/);
+    assert.match(stripAnsi(output), /\[2: Goals\]/);
 
     stdin.write('\t');
     await tick();
@@ -496,7 +494,7 @@ describe('runCockpit', () => {
     ];
     const limits = { claude: { remaining: 0.8 }, agy: { remaining: 0.45 } };
 
-    const plain = stripAnsi(render({ tree, cursor: 0, approvals, limits }));
+    const plain = stripAnsi(render({ tree, cursor: 0, approvals, limits, groupByGoal: false }));
     assert.match(plain, /\[A: Approvals \(2\)\]/);
     assert.match(plain, /limits: claude 80% · agy 45%/);
     assert.match(plain, /> ● \[APPROVE\] Tool Wait \[claude\] \(running\) goal:#7/);
@@ -614,7 +612,7 @@ describe('runCockpit', () => {
     await done;
   });
 
-  it('opens Goal Detail view with G and runs goal actions and Board tasks/parked/promote actions', async () => {
+  it('opens Goal Detail view with G, runs goal actions, and shows the goal gate on the Goals tab', async () => {
     const db = createFixture();
     db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
     createSession(db, {
@@ -727,35 +725,32 @@ describe('runCockpit', () => {
       opts: { prompt: 'Run tests', engine: 'claude', model: null },
     });
 
-    // Esc returns to Sessions, then Tab switches to Board
+    // Esc returns to Sessions, then Tab switches to Goals: the goal needs you (1 gate)
     stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
     await tick();
+    output = '';
     stdin.write('\t');
     await tick();
+    const goalsOut = stripAnsi(output);
+    assert.match(goalsOut, /Needs you \(1\)/);
+    assert.match(goalsOut, new RegExp(`> #${goalId} \\[\\w+\\] Ship v2 Relie {2}.*1 gate`));
+    assert.doesNotMatch(goalsOut, /Promote me|Finish task|Parked idea/);
 
-    // First proposal is 'Promote me' (newest id DESC), 'G' promotes it
-    stdin.write('G');
+    // Enter opens the goal from the Goals tab
+    output = '';
+    stdin.write('\r');
     await tick();
-    assert.equal(apiCalls[5].fn, 'promoteProposal');
+    assert.match(stripAnsi(output), new RegExp(`Goal #${goalId}`));
 
-    // Move down past remaining proposal to task 'Finish task' and press 'x' to complete it
-    stdin.write('\x1b[B');
+    // q only quits from the lists, so go back first
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
     await tick();
-    stdin.write('x');
-    await tick();
-    assert.equal(db.prepare('SELECT done_at FROM tasks').get().done_at != null, true);
-
-    // Cursor is now on the parked item; press 'd' to dismiss it
-    stdin.write('d');
-    await tick();
-    assert.equal(apiCalls[6].fn, 'dismissParked');
-    assert.equal(listParked(db).length, 0);
 
     stdin.write('q');
     await done;
   });
 
-  it('renders transcript from Goal Detail, closes session with y/N offline across views, returns from Board on Esc, and pauses stdin during runResume', async () => {
+  it('renders transcript from Goal Detail, closes session with y/N offline across views, returns from Goals on Esc, and pauses stdin during runResume', async () => {
     const db = createFixture();
     db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
     createSession(db, {
@@ -815,10 +810,10 @@ describe('runCockpit', () => {
     stdin.write(' ');
     await tick();
 
-    // Tab to Board, then Esc (including meta escape) returns to Sessions
+    // Tab to Goals, then Esc (including meta escape) returns to Sessions
     stdin.write('\t');
     await tick();
-    assert.match(stripAnsi(output), /\[2: Board\]/);
+    assert.match(stripAnsi(output), /\[2: Goals\]/);
     output = '';
     stdin.emit('keypress', '\x1b\x1b', { name: 'escape', meta: true, sequence: '\x1b\x1b' });
     await tick();
@@ -834,7 +829,7 @@ describe('runCockpit', () => {
     await tick();
     const trOut = stripAnsi(output);
     assert.match(trOut, /Goal Second \[claude\] \(idle\)|Goal Transcript \[claude\] \(idle\)/);
-    assert.match(trOut, /↑\/↓ PgUp\/PgDn scroll · Esc back/);
+    assert.match(trOut, /↑\/↓ PgUp\/PgDn scroll · X close session · Esc back/);
 
     // 'X' then 'y' in Transcript closes the session via offline setStatus fallback
     output = '';

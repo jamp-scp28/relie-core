@@ -307,14 +307,17 @@ describe('CLI commands', () => {
     assert.equal(cockpitCalls.length, 1);
     assert.deepEqual(cockpitCalls[0].args, ['--resume', 'cli-77']);
 
-    // cockpit --snapshot [--tab sessions|board]
+    // cockpit --snapshot [--tab sessions|goals] ('board' still accepted)
     const snapDefault = await invoke(db, ['cockpit', '--snapshot']);
     assert.equal(snapDefault.code, 0);
     assert.ok(snapDefault.stdout.includes('Relie Cockpit'));
 
+    const snapGoals = await invoke(db, ['cockpit', '--snapshot', '--tab', 'goals']);
+    assert.equal(snapGoals.code, 0);
+    assert.ok(snapGoals.stdout.includes('[2: Goals]'));
     const snapBoard = await invoke(db, ['cockpit', '--snapshot', '--tab', 'board']);
     assert.equal(snapBoard.code, 0);
-    assert.ok(snapBoard.stdout.includes('Relie Board'));
+    assert.ok(snapBoard.stdout.includes('[2: Goals]'));
 
     const snapInvalid = await invoke(db, ['cockpit', '--snapshot', '--tab', 'unknown']);
     assert.equal(snapInvalid.code, 1);

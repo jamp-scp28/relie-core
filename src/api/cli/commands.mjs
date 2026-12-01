@@ -194,8 +194,8 @@ function handleBrief(db, _positionals, values, json) {
 
 async function handleCockpit(db, _positionals, values, _json, ctx = {}) {
   const tab = values.tab ?? 'sessions';
-  if (tab !== 'sessions' && tab !== 'board') {
-    throw new CliError(`Invalid tab "${tab}". Expected sessions or board.`);
+  if (tab !== 'sessions' && tab !== 'goals' && tab !== 'board') {
+    throw new CliError(`Invalid tab "${tab}". Expected sessions or goals.`);
   }
   if (values.snapshot) {
     return `${snapshotCockpit({ db, tab })}\n`;

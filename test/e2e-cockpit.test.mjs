@@ -25,7 +25,7 @@ function copyDbToTemp(srcPath) {
 
 describe('e2e cockpit snapshot', () => {
   it(
-    'copies relie.db to a temp dir and renders both sessions and board tabs',
+    'copies relie.db to a temp dir and renders both sessions and goals tabs',
     { skip: !existsSync(SOURCE_DB) ? `Missing ${SOURCE_DB}` : false },
     () => {
       const { dir, dbPath } = copyDbToTemp(SOURCE_DB);
@@ -46,15 +46,12 @@ describe('e2e cockpit snapshot', () => {
         const boardOut = stripAnsi(
           execFileSync(
             process.execPath,
-            ['--no-warnings', binPath, 'cockpit', '--snapshot', '--tab', 'board', '--db', dbPath],
+            ['--no-warnings', binPath, 'cockpit', '--snapshot', '--tab', 'goals', '--db', dbPath],
             { encoding: 'utf8' },
           ),
         );
-        assert.match(boardOut, /Relie Board/);
-        assert.match(boardOut, /Goals/);
-        assert.match(boardOut, /Proposals/);
-        assert.match(boardOut, /Priorities/);
-        assert.match(boardOut, /Parked/);
+        assert.match(boardOut, /[2: Goals]/);
+        assert.doesNotMatch(boardOut, /Proposals|Priorities|Parked/);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
