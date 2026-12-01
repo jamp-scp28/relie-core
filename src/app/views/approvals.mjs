@@ -1,3 +1,5 @@
+import { isEscapeKey } from '../input.mjs';
+
 const ANSI = {
   reset: '\x1b[0m',
   bold: '\x1b[1m',
@@ -78,15 +80,26 @@ export function triageBadge(triageOrItem, options = {}) {
   return `${spec.color}${text}${ANSI.reset}`;
 }
 
+const RAW_ARROWS = {
+  '\x1b[A': 'up',
+  '\x1b[B': 'down',
+  '\x1b[C': 'right',
+  '\x1b[D': 'left',
+  '\x1bOA': 'up',
+  '\x1bOB': 'down',
+  '\x1bOC': 'right',
+  '\x1bOD': 'left',
+};
+
 function normalizeKey(key) {
+  // Before the ctrl/meta drop: Node reports a doubled Esc as { name: 'escape', meta: true }.
+  if (isEscapeKey(typeof key === 'string' ? key : undefined, key)) return { name: 'escape', char: '' };
   if (typeof key === 'string') {
-    if (key === '\x1b[A') return { name: 'up', char: '' };
-    if (key === '\x1b[B') return { name: 'down', char: '' };
-    if (key === '\x1b[C') return { name: 'right', char: '' };
-    if (key === '\x1b[D') return { name: 'left', char: '' };
+    if (RAW_ARROWS[key]) return { name: RAW_ARROWS[key], char: '' };
     if (key === '\r' || key === '\n') return { name: 'return', char: '' };
     if (key === '\x7f' || key === '\b') return { name: 'backspace', char: '' };
-    if (key === '\x1b') return { name: 'escape', char: '' };
+    // Any other escape sequence (F-keys, modified arrows, Alt+letter) is ignored.
+    if (key.startsWith('\x1b')) return { name: '', char: '' };
     const char = key.length === 1 && key >= ' ' && key !== '\x7f' ? key : '';
     return { name: key.toLowerCase(), char };
   }
@@ -96,9 +109,6 @@ function normalizeKey(key) {
     const seq = typeof key.sequence === 'string' ? key.sequence : '';
     if (rawName === 'enter' || rawName === 'return' || seq === '\r' || seq === '\n') {
       return { name: 'return', char: '' };
-    }
-    if (rawName === 'escape' || seq === '\x1b') {
-      return { name: 'escape', char: '' };
     }
     if (rawName === 'backspace' || seq === '\x7f' || seq === '\b') {
       return { name: 'backspace', char: '' };
