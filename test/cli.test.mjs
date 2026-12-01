@@ -10,6 +10,7 @@ import { describe, it } from 'node:test';
 import { isReadOnlyCommand } from '../src/api/cli/commands.mjs';
 import { runCli } from '../src/api/cli/index.mjs';
 import { buildBrief } from '../src/app/brief.mjs';
+import { parseChatCommand, renderChat, runChat } from '../src/app/chat.mjs';
 import { addParked, addDeclined } from '../src/infra/db/board.mjs';
 import { addEvent, addGoal, autoStatus, closeGoal } from '../src/infra/db/goals.mjs';
 import { addTurn, createSession, setCliId } from '../src/infra/db/sessions.mjs';
@@ -348,5 +349,183 @@ describe('CLI commands', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('chat session controls and approvals', () => {
+  const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+
+  it('parses /stop, /close, /queue, /goal, and /approvals while passing skills through', () => {
+    assert.deepEqual(parseChatCommand('/stop'), { type: 'stop' });
+    assert.deepEqual(parseChatCommand('/close'), { type: 'close' });
+    assert.deepEqual(parseChatCommand('/queue'), { type: 'queue-list' });
+    assert.deepEqual(parseChatCommand('/queue list'), { type: 'queue-list' });
+    assert.deepEqual(parseChatCommand('/queue rm 2'), { type: 'queue-remove', index: 2 });
+    assert.deepEqual(parseChatCommand('/queue nope'), { type: 'queue-usage' });
+    assert.deepEqual(parseChatCommand('/goal'), { type: 'goal-show' });
+    assert.deepEqual(parseChatCommand('/goal 42'), { type: 'goal-set', goalId: 42 });
+    assert.deepEqual(parseChatCommand('/goal #7'), { type: 'goal-set', goalId: 7 });
+    assert.deepEqual(parseChatCommand('/goal none'), { type: 'goal-set', goalId: null });
+    assert.deepEqual(parseChatCommand('/goal abc'), { type: 'goal-usage' });
+    assert.deepEqual(parseChatCommand('/approvals'), { type: 'approvals' });
+    assert.equal(parseChatCommand('/brief'), null);
+    assert.equal(parseChatCommand('hello world'), null);
+  });
+
+  it('renders queued prompts, pending approval banner, and approvalMode panel', () => {
+    const base = renderChat({
+      session: { id: 's1', title: 'Chat', engine: 'claude', status: 'running', project: 'Relie' },
+      turns: [{ role: 'user', text: 'hi' }],
+      queue: ['next step', { prompt: 'then verify' }],
+      approvals: [{ id: 'apr-1', sessionId: 's1', tool: 'Bash', summary: 'Run tests' }],
+      width: 80,
+      height: 24,
+    });
+    const plainBase = stripAnsi(base);
+    assert.match(plainBase, /queued \[0\] next step/);
+    assert.match(plainBase, /queued \[1\] then verify/);
+    assert.match(plainBase, /\[APPROVE\] 1 pending: Run tests \(Ctrl\+A\)/);
+
+    const panel = renderChat({
+      session: { id: 's1', title: 'Chat', engine: 'claude', status: 'running' },
+      approvals: [{ id: 'apr-1', sessionId: 's1', tool: 'Bash', summary: 'Run tests' }],
+      approvalState: { cursor: 0 },
+      approvalMode: true,
+      width: 80,
+      height: 24,
+    });
+    const plainPanel = stripAnsi(panel);
+    assert.match(plainPanel, /Pending Approvals \(1\)/);
+    assert.match(plainPanel, /a\/y allow/);
+  });
+
+  it('wires /stop, /close, /queue, /goal <id>, and pending approvals in runChat', async () => {
+    const db = createFixture();
+    const now = '2026-12-01T10:00:00.000Z';
+    createSession(db, { id: 'sess-chat', title: 'Live Chat', engine: 'claude', project: 'Engineering', now });
+    addTurn(db, { session: 'sess-chat', role: 'user', text: 'Start', now });
+
+    const calls = [];
+    let queue = ['queued one', 'queued two'];
+    let approvals = [
+      { id: 'apr-other', sessionId: 'other-session', tool: 'Bash', summary: 'Ignore me' },
+      { id: 'apr-1', sessionId: 'sess-chat', tool: 'Bash', summary: 'Run tests' },
+      {
+        id: 'apr-2',
+        sessionId: 'sess-chat',
+        tool: 'AskUserQuestion',
+        questions: [
+          {
+            header: 'Mode',
+            question: 'Which mode?',
+            options: [{ label: 'Fast' }, { label: 'Thorough' }],
+          },
+        ],
+      },
+    ];
+
+    const api = {
+      available: () => true,
+      skills: async () => [],
+      links: async () => [],
+      plugins: async () => [],
+      sendMessage: async (id, prompt) => {
+        calls.push({ op: 'sendMessage', id, prompt });
+      },
+      stopSession: async (id) => {
+        calls.push({ op: 'stopSession', id });
+      },
+      closeSession: async (id) => {
+        calls.push({ op: 'closeSession', id });
+      },
+      getQueue: async (id) => {
+        calls.push({ op: 'getQueue', id });
+        return queue;
+      },
+      removeQueueItem: async (id, index) => {
+        calls.push({ op: 'removeQueueItem', id, index });
+        queue = queue.filter((_, i) => i !== index);
+        return queue;
+      },
+      setSessionGoal: async (id, goalId) => {
+        calls.push({ op: 'setSessionGoal', id, goalId });
+      },
+      listApprovals: async () => {
+        calls.push({ op: 'listApprovals' });
+        return approvals;
+      },
+      answerApproval: async (id, payload) => {
+        calls.push({ op: 'answerApproval', id, payload });
+        approvals = approvals.filter((a) => a.id !== id);
+      },
+    };
+
+    const stdin = new PassThrough();
+    const stdout = makeStream();
+    stdout.columns = 90;
+    stdout.rows = 24;
+
+    const tick = () => new Promise((r) => setTimeout(r, 20));
+    const typeLine = async (line) => {
+      stdin.write(line);
+      await tick();
+      stdin.write('\r');
+      await tick();
+    };
+
+    const chatPromise = runChat({ db, id: 'sess-chat', api, stdin, stdout, refreshMs: 0 });
+    await tick();
+
+    await typeLine('/stop');
+    await typeLine('/queue');
+    await typeLine('/queue rm 0');
+    await typeLine('/goal 42');
+    await typeLine('/goal none');
+    await typeLine('/brief');
+
+    // Open approvals with Ctrl+A, approve apr-1 with 'a', then pick option '1' for apr-2
+    stdin.write('\x01');
+    await tick();
+    stdin.write('a');
+    await tick();
+    stdin.write('1');
+    await tick();
+
+    await typeLine('/close');
+
+    // Exit with Ctrl+C
+    stdin.write('\x03');
+    await chatPromise;
+
+    assert.ok(calls.some((c) => c.op === 'stopSession' && c.id === 'sess-chat'));
+    assert.ok(calls.some((c) => c.op === 'getQueue' && c.id === 'sess-chat'));
+    assert.ok(calls.some((c) => c.op === 'removeQueueItem' && c.id === 'sess-chat' && c.index === 0));
+    assert.ok(calls.some((c) => c.op === 'setSessionGoal' && c.id === 'sess-chat' && c.goalId === 42));
+    assert.ok(calls.some((c) => c.op === 'setSessionGoal' && c.id === 'sess-chat' && c.goalId === null));
+    assert.ok(calls.some((c) => c.op === 'sendMessage' && c.id === 'sess-chat' && c.prompt === '/brief'));
+    assert.ok(
+      calls.some(
+        (c) =>
+          c.op === 'answerApproval' &&
+          c.id === 'apr-1' &&
+          c.payload.allow === true &&
+          c.payload.answers === null,
+      ),
+    );
+    assert.ok(
+      calls.some(
+        (c) =>
+          c.op === 'answerApproval' &&
+          c.id === 'apr-2' &&
+          c.payload.allow === true &&
+          c.payload.answers['Which mode?'] === 'Fast',
+      ),
+    );
+    assert.ok(calls.some((c) => c.op === 'closeSession' && c.id === 'sess-chat'));
+
+    const output = stripAnsi(stdout.toString());
+    assert.match(output, /queued \[1\] queued two/);
+    assert.match(output, /goal #42/);
+    assert.match(output, /\(closed\)/);
   });
 });
