@@ -586,6 +586,7 @@ export async function runCockpit({
   let spinnerTimer = null;
   let prompt = null;
   let composer = null;
+  let cachedModels = null;
   let sources = buildSources({ projects: safe(() => listProjects(db), []) });
   let help = false;
   let statusMessage = '';
@@ -926,6 +927,7 @@ export async function runCockpit({
       projects: safe(() => listProjects(db), []),
       project: defaultProject,
       preferProject: prefer,
+      ...(cachedModels ? { models: cachedModels } : {}),
       ...(goal ? { goalId: goal.id, goalLabel: goal.shortTitle || goal.title } : {}),
     });
     statusMessage = apiReady() ? '' : 'Relie is not running: start the app to launch sessions';
@@ -938,18 +940,20 @@ export async function runCockpit({
       typeof api.plugins === 'function' ? api.plugins().catch(() => []) : Promise.resolve([]),
     ]).then(([models, skills, links, plugins]) => {
       sources = buildSources({ skills, links, plugins, projects: safe(() => listProjects(db), []) });
+      if (models) cachedModels = models;
       if (composer && models) {
-        const keepDefaultModel = composer.modelIdx === 0 && composer.engine === defaultEngine;
+        const pickedModel = composer.models?.[composer.engine]?.[composer.modelIdx]?.id ?? '';
+        const keepDefaultModel = !pickedModel && composer.modelIdx === 0 && composer.engine === defaultEngine;
         const fresh = newComposer({
           engine: composer.engine,
-          model: keepDefaultModel ? defaultModel : '',
+          model: keepDefaultModel ? defaultModel : pickedModel,
           projects: [],
           models,
         });
         composer = {
           ...composer,
           models: fresh.models,
-          ...(keepDefaultModel ? { modelIdx: fresh.modelIdx } : {}),
+          modelIdx: fresh.modelIdx,
         };
       }
       if (composer) draw();
@@ -962,8 +966,8 @@ export async function runCockpit({
     draw();
     try {
       const key = modelSettingKey(spec.engine);
-      if (spec.model && key && typeof api.patchSettings === 'function') {
-        await api.patchSettings({ [key]: spec.model });
+      if (key && typeof api.patchSettings === 'function') {
+        await api.patchSettings({ [key]: spec.model ?? '' });
       }
       const created =
         spec.goalId != null

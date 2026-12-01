@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
+import { buildBrief } from '../app/brief.mjs';
+import { buildTurnNote } from '../app/turn-note.mjs';
+import { resolveGrants } from '../domain/grants.mjs';
 import { isClosed, isOpen } from '../domain/goals.mjs';
 import { clearActivity, readActivity } from './activity.mjs';
-import { createApi, RelieApiError } from './api.mjs';
+import { createApi, modelSettingKey, RelieApiError } from './api.mjs';
 import { getBatch as getBatchDb, listBatches as listBatchesDb } from './db/batches.mjs';
 import { completeTask, listTasks, takeParked, takeProposal } from './db/board.mjs';
 import {
@@ -15,9 +18,11 @@ import {
   setGoalStatus,
   updateGoal as updateGoalDb,
 } from './db/goals.mjs';
+import { projectItemsOf } from './db/projects.mjs';
 import {
   createSession as createSessionDb,
   getSession,
+  listGoalSessions,
   setSessionGoal as setSessionGoalDb,
   setStatus,
 } from './db/sessions.mjs';
@@ -33,6 +38,40 @@ const DEFAULT_MODELS = Object.freeze({
   ],
   agy: [],
 });
+
+function normalizeModelList(list, fallback) {
+  if (!Array.isArray(list)) return fallback.map((m) => ({ ...m }));
+  const out = [];
+  for (const item of list) {
+    if (item && typeof item.id === 'string' && item.id.trim() !== '') {
+      out.push({ id: item.id.trim(), label: typeof item.label === 'string' && item.label.trim() ? item.label.trim() : item.id.trim() });
+    }
+  }
+  return out;
+}
+
+export function loadWorkspaceModels(workspace) {
+  if (workspace) {
+    const file = join(workspace, 'models.json');
+    if (existsSync(file)) {
+      try {
+        const parsed = JSON.parse(readFileSync(file, 'utf8'));
+        if (parsed && typeof parsed === 'object') {
+          return {
+            claude: normalizeModelList(parsed.claude, DEFAULT_MODELS.claude),
+            agy: normalizeModelList(parsed.agy, DEFAULT_MODELS.agy),
+          };
+        }
+      } catch {
+        // Fall back to built-in defaults if models.json is unreadable or malformed.
+      }
+    }
+  }
+  return {
+    claude: DEFAULT_MODELS.claude.map((m) => ({ ...m })),
+    agy: DEFAULT_MODELS.agy.map((m) => ({ ...m })),
+  };
+}
 
 function parseGoalPrompt(prompt) {
   if (!GOAL_LINE_RE.test(prompt)) return null;
@@ -208,6 +247,93 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
     throw new RelieApiError('Batches need the Relie desktop app running', 501);
   };
 
+  const readLinks = () => {
+    try {
+      return db
+        .prepare('SELECT name, path FROM links ORDER BY name COLLATE NOCASE')
+        .all()
+        .map((r) => ({ name: r.name, path: r.path }));
+    } catch {
+      return [];
+    }
+  };
+
+  const safeProjectItems = (proj) => {
+    if (!proj) return [];
+    try {
+      return projectItemsOf(db, proj);
+    } catch {
+      return [];
+    }
+  };
+
+  const settings = {
+    claudeModel: '',
+    agyModel: '',
+  };
+
+  const resolveModelFor = (engine, explicitModel = null) => {
+    if (typeof explicitModel === 'string') return explicitModel || null;
+    const key = modelSettingKey(engine);
+    if (!key) return null;
+    const saved = settings[key];
+    return typeof saved === 'string' && saved.length > 0 ? saved : null;
+  };
+
+  const prepareTurn = (id, { prompt, project = null, initialDirs = [], goalId = null, includeGoalContext = true }) => {
+    const links = readLinks();
+    const projectItems = safeProjectItems(project);
+    const { dirs, linked } = resolveGrants({
+      prompt,
+      project,
+      links,
+      projectItems,
+      dirs: initialDirs,
+      refProjectItems: (ref) => safeProjectItems(ref),
+    });
+
+    if (dirs.length > 0) {
+      db.prepare('UPDATE sessions SET dirs = ?1 WHERE id = ?2').run(JSON.stringify(dirs), id);
+    }
+
+    const goal = goalId != null ? getGoal(db, goalId) : null;
+    let priorSessions = [];
+    if (goal && includeGoalContext) {
+      try {
+        priorSessions = listGoalSessions(db, goal.id, { includeClosed: true })
+          .filter((s) => s.id !== id)
+          .slice(0, 3);
+      } catch {
+        priorSessions = [];
+      }
+    }
+
+    let brief = '';
+    if (goalId != null) {
+      try {
+        brief = buildBrief(db, { project, goal: goalId });
+      } catch {
+        brief = '';
+      }
+    } else if (project) {
+      try {
+        brief = buildBrief(db, { project });
+      } catch {
+        brief = '';
+      }
+    }
+    const note = buildTurnNote({
+      workspace,
+      prompt,
+      project,
+      linked,
+      brief,
+      goal: includeGoalContext ? goal : null,
+      priorSessions,
+    });
+    return { dirs, note };
+  };
+
   const startGoalSession = async (goalId, { prompt = '', engine = null, model = null } = {}) => {
     const goal = requireGoal(db, goalId);
     if (!isOpen(goal)) {
@@ -217,10 +343,20 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
     const now = new Date().toISOString();
     const id = `sess-${randomUUID()}`;
     const resolvedEngine = engine || 'claude';
+    const resolvedModel = resolveModelFor(resolvedEngine, model);
     const effectivePrompt =
       typeof prompt === 'string' && prompt.trim() !== ''
         ? prompt
         : `Work on goal #${goal.id}: ${goal.title}`;
+
+    const priorDirs = (() => {
+      try {
+        const latest = listGoalSessions(db, goal.id, { includeClosed: true }).find((s) => Array.isArray(s.dirs) && s.dirs.length > 0);
+        return latest ? latest.dirs : [];
+      } catch {
+        return [];
+      }
+    })();
 
     createSessionDb(db, {
       id,
@@ -230,12 +366,22 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
       goalId: goal.id,
       now,
     });
-    if (model) {
-      db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run(model, id);
+    if (resolvedModel) {
+      db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run(resolvedModel, id);
     }
     autoStatus(db, goal.id, 'working', { session: id, now });
 
-    dispatchTurn(id, effectivePrompt, model ? { model } : {});
+    const { dirs, note } = prepareTurn(id, {
+      prompt: effectivePrompt,
+      project: goal.project ?? null,
+      initialDirs: priorDirs,
+      goalId: goal.id,
+      includeGoalContext: true,
+    });
+    const sendOpts = { dirs };
+    if (resolvedModel) sendOpts.model = resolvedModel;
+    if (note) sendOpts.note = note;
+    dispatchTurn(id, effectivePrompt, sendOpts);
 
     const session = getSession(db, id);
     return { id, project: goal.project ?? null, raw: { session, goalId: goal.id } };
@@ -246,27 +392,21 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
     available: () => true,
     reachable: async () => true,
 
-    models: async () => ({
-      claude: DEFAULT_MODELS.claude.map((m) => ({ ...m })),
-      agy: DEFAULT_MODELS.agy.map((m) => ({ ...m })),
-    }),
+    models: async () => loadWorkspaceModels(workspace),
 
     skills: async () => listWorkspaceSkills(workspace),
 
-    links: async () => {
-      try {
-        return db
-          .prepare('SELECT name, path FROM links ORDER BY name COLLATE NOCASE')
-          .all()
-          .map((r) => ({ name: r.name, path: r.path }));
-      } catch {
-        return [];
-      }
-    },
+    links: async () => readLinks(),
 
     plugins: async () => listWorkspacePlugins(workspace),
 
-    patchSettings: async () => ({ ok: true }),
+    patchSettings: async (patch = {}) => {
+      if (patch && typeof patch === 'object') {
+        if (typeof patch.claudeModel === 'string') settings.claudeModel = patch.claudeModel;
+        if (typeof patch.agyModel === 'string') settings.agyModel = patch.agyModel;
+      }
+      return { ok: true };
+    },
 
     createSession: async ({ prompt, engine = null, project = null, model = null, dirs = null } = {}) => {
       if (typeof prompt !== 'string' || prompt.trim() === '') {
@@ -277,22 +417,27 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
       const goalId = goalTitle ? addGoal(db, { project, title: goalTitle, now }) : null;
       const id = `sess-${randomUUID()}`;
       const resolvedEngine = engine || 'claude';
+      const resolvedModel = resolveModelFor(resolvedEngine, model);
       const title = deriveTitle(prompt);
 
       createSessionDb(db, { id, title, engine: resolvedEngine, project, goalId, now });
-      if (model) {
-        db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run(model, id);
-      }
-      if (Array.isArray(dirs) && dirs.length > 0) {
-        db.prepare('UPDATE sessions SET dirs = ?1 WHERE id = ?2').run(JSON.stringify(dirs), id);
+      if (resolvedModel) {
+        db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run(resolvedModel, id);
       }
       if (goalId != null) {
         autoStatus(db, goalId, 'working', { session: id, now });
       }
 
-      const sendOpts = {};
-      if (model) sendOpts.model = model;
-      if (Array.isArray(dirs)) sendOpts.dirs = dirs;
+      const resolved = prepareTurn(id, {
+        prompt,
+        project,
+        initialDirs: Array.isArray(dirs) ? dirs : [],
+        goalId,
+        includeGoalContext: true,
+      });
+      const sendOpts = { dirs: resolved.dirs };
+      if (resolvedModel) sendOpts.model = resolvedModel;
+      if (resolved.note) sendOpts.note = resolved.note;
       dispatchTurn(id, prompt, sendOpts);
 
       const session = getSession(db, id);
@@ -302,11 +447,20 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
     startForGoal: startGoalSession,
 
     sendMessage: async (id, prompt, { queue = null } = {}) => {
-      requireSession(db, id);
+      const existing = requireSession(db, id);
       if (typeof prompt !== 'string' || prompt.trim() === '') {
         throw new RelieApiError('Prompt must be a non-empty string', 400);
       }
-      const opts = queue != null ? { queue } : {};
+      const resolved = prepareTurn(id, {
+        prompt,
+        project: existing.project ?? null,
+        initialDirs: existing.dirs ?? [],
+        goalId: existing.goalId ?? null,
+        includeGoalContext: !existing.cliId,
+      });
+      const opts = { dirs: resolved.dirs };
+      if (queue != null) opts.queue = queue;
+      if (resolved.note) opts.note = resolved.note;
       dispatchTurn(id, prompt, opts);
       return { ok: true, id };
     },

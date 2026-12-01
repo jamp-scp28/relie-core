@@ -6,8 +6,9 @@ import { addTurn, getSession, setCliId, setStatus } from './db/sessions.mjs';
 /**
  * Builds the `claude` CLI argument list for a headless streaming turn.
  */
-export function buildClaudeArgs({ prompt, cliId = null, model = null, dirs = [] }) {
-  const args = ['-p', String(prompt), '--output-format', 'stream-json', '--verbose'];
+export function buildClaudeArgs({ prompt, cliId = null, model = null, dirs = [], permissionMode = null }) {
+  const mode = typeof permissionMode === 'string' && permissionMode.length > 0 ? permissionMode : 'acceptEdits';
+  const args = ['-p', String(prompt), '--output-format', 'stream-json', '--verbose', '--permission-mode', mode];
   if (typeof cliId === 'string' && cliId.length > 0) {
     args.push('--resume', cliId);
   }
@@ -22,6 +23,40 @@ export function buildClaudeArgs({ prompt, cliId = null, model = null, dirs = [] 
     }
   }
   return args;
+}
+
+function mapAgyMode(permissionMode) {
+  if (permissionMode === 'plan') return 'plan';
+  if (permissionMode === 'auto' || permissionMode === 'bypassPermissions') return 'auto';
+  return 'accept-edits';
+}
+
+/**
+ * Builds the `agy` CLI argument list for a headless streaming turn.
+ */
+export function buildAgyArgs({ prompt, cliId = null, model = null, dirs = [], permissionMode = null }) {
+  const args = ['-p', String(prompt), '--output-format', 'stream-json', '--mode', mapAgyMode(permissionMode)];
+  if (typeof cliId === 'string' && cliId.length > 0) {
+    args.push('--conversation', cliId);
+  }
+  if (typeof model === 'string' && model.length > 0) {
+    args.push('--model', model);
+  }
+  if (Array.isArray(dirs)) {
+    for (const dir of dirs) {
+      if (typeof dir === 'string' && dir.length > 0) {
+        args.push('--add-dir', dir);
+      }
+    }
+  }
+  return args;
+}
+
+export function buildRunnerCommand(engine, opts) {
+  if (engine === 'agy') {
+    return { cmd: 'agy', args: buildAgyArgs(opts) };
+  }
+  return { cmd: 'claude', args: buildClaudeArgs(opts) };
 }
 
 function getSessionModel(db, id) {
@@ -93,16 +128,23 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
     const cliId = opts.cliId !== undefined ? opts.cliId : session.cliId;
     const model = opts.model !== undefined ? opts.model : getSessionModel(db, id);
     const dirs = opts.dirs !== undefined ? opts.dirs : session.dirs;
-    const args = buildClaudeArgs({ prompt, cliId, model, dirs });
+    const permissionMode = opts.permissionMode !== undefined ? opts.permissionMode : session.permissionMode;
+    const effectivePrompt = typeof opts.note === 'string' && opts.note.length > 0 ? `${prompt}${opts.note}` : prompt;
+    const engine = session.engine || 'claude';
+    const { cmd, args } = buildRunnerCommand(engine, { prompt: effectivePrompt, cliId, model, dirs, permissionMode });
 
     setStatus(db, id, 'running');
     addTurn(db, { session: id, role: 'user', text: prompt });
 
+    const childEnv = cleanChildEnv(env);
+    if (engine === 'agy') {
+      childEnv.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
+    }
     const spawnOpts = {
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
       windowsHide: false,
-      env: cleanChildEnv(env),
+      env: childEnv,
     };
     if (workspace) {
       spawnOpts.cwd = workspace;
@@ -110,9 +152,10 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
 
     let child;
     try {
-      child = spawn('claude', args, spawnOpts);
+      child = spawn(cmd, args, spawnOpts);
     } catch (err) {
       clearActivity(workspace, id);
+      addTurn(db, { session: id, role: 'assistant', text: `[error] Failed to start ${cmd}: ${err?.message ?? err}` });
       setStatus(db, id, 'error');
       reject(err);
       drainNext(id);
@@ -125,6 +168,8 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
     let currentCliId = cliId || null;
     let currentActivity = null;
     let stdoutBuf = '';
+    let stderrBuf = '';
+    let resultError = '';
     let hasAssistantTurn = false;
     let hadError = false;
     let settled = false;
@@ -160,6 +205,9 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
       } else if (event.type === 'result') {
         if (event.is_error) {
           hadError = true;
+          if (typeof event.error === 'string' && event.error.trim() !== '') {
+            resultError = event.error.trim();
+          }
         }
         const resultText = typeof event.result === 'string' ? event.result : '';
         if (!hasAssistantTurn && resultText.trim() !== '') {
@@ -185,7 +233,10 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
       }
     });
 
-    child.stderr?.on?.('data', () => {});
+    child.stderr?.on?.('data', (chunk) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      stderrBuf = (stderrBuf + text).slice(-2000);
+    });
 
     const finish = (code, signal, err = null) => {
       if (settled) return;
@@ -195,15 +246,37 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
       clearActivity(workspace, id);
 
       if (err) {
+        if (!hasAssistantTurn) {
+          const detail = stderrBuf.trim();
+          const msg = detail ? `[error] ${err.message ?? err}\n${detail}` : `[error] ${err.message ?? err}`;
+          addTurn(db, { session: id, role: 'assistant', text: msg });
+        }
         setStatus(db, id, 'error');
         reject(err);
         drainNext(id);
         return;
       }
 
+      const failed = !state.stopped && (hadError || (typeof code === 'number' && code !== 0) || signal != null);
+      if (failed && !hasAssistantTurn) {
+        const why = [
+          typeof code === 'number' && code !== 0 ? `exit code ${code}` : null,
+          signal ? `signal ${signal}` : null,
+          resultError || null,
+          stderrBuf.trim() || null,
+        ]
+          .filter(Boolean)
+          .join(': ');
+        addTurn(db, {
+          session: id,
+          role: 'assistant',
+          text: `[error] ${cmd} stopped unexpectedly${why ? ` (${why})` : ''}`,
+        });
+      }
+
       const finalStatus = state.stopped
         ? 'idle'
-        : hadError || (typeof code === 'number' && code !== 0)
+        : failed
           ? 'error'
           : 'idle';
 

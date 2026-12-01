@@ -8,7 +8,7 @@ import { PassThrough } from 'node:stream';
 import { createFixture } from './fixtures/schema.mjs';
 import { readActivity } from '../src/infra/activity.mjs';
 import { createSession, getSession, getTurns, setCliId, setStatus } from '../src/infra/db/sessions.mjs';
-import { buildClaudeArgs, createRunner } from '../src/infra/runner.mjs';
+import { buildAgyArgs, buildClaudeArgs, buildRunnerCommand, createRunner } from '../src/infra/runner.mjs';
 
 function makeFakeSpawn() {
   const calls = [];
@@ -58,6 +58,8 @@ describe('buildClaudeArgs', () => {
         '--output-format',
         'stream-json',
         '--verbose',
+        '--permission-mode',
+        'acceptEdits',
         '--resume',
         'cli-1',
         '--model',
@@ -69,12 +71,14 @@ describe('buildClaudeArgs', () => {
       ],
     );
 
-    assert.deepEqual(buildClaudeArgs({ prompt: 'Hi' }), [
+    assert.deepEqual(buildClaudeArgs({ prompt: 'Hi', permissionMode: 'plan' }), [
       '-p',
       'Hi',
       '--output-format',
       'stream-json',
       '--verbose',
+      '--permission-mode',
+      'plan',
     ]);
   });
 });
@@ -103,15 +107,17 @@ describe('createRunner', () => {
       },
     });
 
-    const p = runner.send('s1', 'Inspect logs');
+    const p = runner.send('s1', 'Inspect logs', { note: '\n\nApproved: C:\\repos\\relie-core' });
     assert.equal(calls.length, 1);
     assert.equal(calls[0].cmd, 'claude');
     assert.deepEqual(calls[0].args, [
       '-p',
-      'Inspect logs',
+      'Inspect logs\n\nApproved: C:\\repos\\relie-core',
       '--output-format',
       'stream-json',
       '--verbose',
+      '--permission-mode',
+      'acceptEdits',
       '--resume',
       'cli-prev',
       '--model',
@@ -119,6 +125,7 @@ describe('createRunner', () => {
       '--add-dir',
       'C:\\repos\\relie-core',
     ]);
+    assert.equal(getTurns(db, 's1')[0].text, 'Inspect logs');
     assert.equal(calls[0].opts.shell, false);
     assert.equal(calls[0].opts.windowsHide, false);
     assert.equal(calls[0].opts.cwd, 'C:\\workspace');
@@ -305,5 +312,34 @@ describe('createRunner', () => {
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
+  });
+
+  it('spawns agy with agy flags and AGY_CLI_DISABLE_AUTO_UPDATE=true, and records stderr on unexpected exit', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-agy', title: 'Agy run', engine: 'agy' });
+    db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run('gemini-4-neon-high', 's-agy');
+
+    assert.deepEqual(
+      buildAgyArgs({ prompt: 'Hi', cliId: 'conv-1', model: 'gemini-4-neon-high', dirs: ['/repo'], permissionMode: 'acceptEdits' }),
+      ['-p', 'Hi', '--output-format', 'stream-json', '--mode', 'accept-edits', '--conversation', 'conv-1', '--model', 'gemini-4-neon-high', '--add-dir', '/repo'],
+    );
+    assert.equal(buildRunnerCommand('agy', { prompt: 'Hi' }).cmd, 'agy');
+
+    const { spawn, calls, children } = makeFakeSpawn();
+    const runner = createRunner({ db, spawn, env: {} });
+    const p = runner.send('s-agy', 'Check agy');
+
+    assert.equal(calls[0].cmd, 'agy');
+    assert.equal(calls[0].opts.env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
+    assert.equal(calls[0].opts.windowsHide, false);
+
+    children[0].stderr.write('model quota exceeded\n');
+    finishChild(children[0], [], 1);
+
+    const res = await p;
+    assert.equal(res.status, 'error');
+    const turns = getTurns(db, 's-agy');
+    assert.equal(turns.length, 2);
+    assert.match(turns[1].text, /agy stopped unexpectedly \(exit code 1: model quota exceeded\)/);
   });
 });

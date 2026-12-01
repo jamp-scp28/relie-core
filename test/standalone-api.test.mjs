@@ -117,7 +117,9 @@ describe('createStandaloneApi', () => {
     assert.equal(session.goalId, openId);
     assert.equal(getGoal(db, openId).status, 'working');
     assert.match(runner.sent[0].prompt, /Build runner/);
-    assert.deepEqual(runner.sent[0].opts, { model: 'sonnet' });
+    assert.equal(runner.sent[0].opts.model, 'sonnet');
+    assert.deepEqual(runner.sent[0].opts.dirs, []);
+    assert.match(runner.sent[0].opts.note, /Project context: This task is assigned to project "Relie"\./);
 
     const closedId = addGoal(db, { project: 'Relie', title: 'Already done' });
     closeGoal(db, closedId, 'done');
@@ -440,6 +442,115 @@ describe('connectApi', () => {
     } finally {
       await new Promise((r) => srv.close(r));
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves @mention, project-linked repo, and follow-up grants into sessions.dirs and turn note', async () => {
+    const db = createFixture();
+    const runner = makeFakeRunner();
+    db.prepare('INSERT INTO links (name, path, created_at) VALUES (?1, ?2, ?3)').run(
+      'relie-core',
+      'C:\\repos\\relie-core',
+      '2026-12-01T00:00:00Z',
+    );
+    db.prepare('INSERT INTO links (name, path, created_at) VALUES (?1, ?2, ?3)').run(
+      'lumigna',
+      'C:\\repos\\Lumigna',
+      '2026-12-01T00:00:00Z',
+    );
+    db.prepare('INSERT INTO project_items (kind, ref, project) VALUES (?1, ?2, ?3)').run(
+      'link',
+      'lumigna',
+      'Engineering',
+    );
+
+    const api = createStandaloneApi({ db, runner });
+
+    // @relie-core prompt without project
+    const s1 = await api.createSession({ prompt: 'goal: @relie-core fixes' });
+    assert.deepEqual(getSession(db, s1.id).dirs, ['C:\\repos\\relie-core']);
+    assert.deepEqual(runner.sent[0].opts.dirs, ['C:\\repos\\relie-core']);
+    assert.match(runner.sent[0].opts.note, /Approved project folders & repositories/);
+    assert.match(runner.sent[0].opts.note, /"relie-core" \(path: C:\\repos\\relie-core\)/);
+
+    // Project-linked repo via startForGoal
+    const goalId = addGoal(db, { project: 'Engineering', title: 'Sync UI' });
+    const s2 = await api.startForGoal(goalId);
+    assert.deepEqual(getSession(db, s2.id).dirs, ['C:\\repos\\Lumigna']);
+    assert.deepEqual(runner.sent[1].opts.dirs, ['C:\\repos\\Lumigna']);
+    assert.match(runner.sent[1].opts.note, /"lumigna" \(path: C:\\repos\\Lumigna\)/);
+
+    // Follow-up sendMessage merges newly @mentioned link with existing dirs
+    await api.sendMessage(s2.id, 'Also check @relie-core');
+    assert.deepEqual(getSession(db, s2.id).dirs, ['C:\\repos\\Lumigna', 'C:\\repos\\relie-core']);
+    assert.deepEqual(runner.sent[2].opts.dirs, ['C:\\repos\\Lumigna', 'C:\\repos\\relie-core']);
+    assert.match(runner.sent[2].opts.note, /"relie-core" \(path: C:\\repos\\relie-core\)/);
+  });
+
+  it('startForGoal passes goal metadata, focused brief, and prior session summary even without project', async () => {
+    const db = createFixture();
+    const runner = makeFakeRunner();
+    const ws = mkdtempSync(join(tmpdir(), 'relie-goal-ctx-'));
+
+    try {
+      const api = createStandaloneApi({ db, workspace: ws, runner });
+      const goalId = addGoal(db, {
+        project: null,
+        title: 'Keep goal context across sessions',
+        doneWhen: 'New sessions see done_when and prior output',
+        nonGoals: 'Dumping full transcripts',
+      });
+      createSessionDb(db, { id: 's-prev', title: 'Initial attempt', engine: 'claude', project: null, goalId });
+      db.prepare('UPDATE sessions SET dirs = ?1 WHERE id = ?2').run(JSON.stringify(['C:\\repos\\relie-core']), 's-prev');
+      db.prepare("INSERT INTO turns (session_id, role, text, created_at) VALUES ('s-prev', 'assistant', 'Found root cause in turn-note.mjs', '2026-01-01T00:00:00Z')").run();
+
+      const started = await api.startForGoal(goalId, { prompt: 'Continue the fix' });
+      const sent = runner.sent[0];
+      assert.deepEqual(sent.opts.dirs, ['C:\\repos\\relie-core']);
+      assert.match(sent.opts.note, /Goal context:\nGoal #\d+ \[working\]: Keep goal context across sessions/);
+      assert.match(sent.opts.note, /Done when: New sessions see done_when and prior output/);
+      assert.match(sent.opts.note, /Non-goals: Dumping full transcripts/);
+      assert.match(sent.opts.note, /Recent sessions in this goal:\n- \[idle\] Initial attempt: Found root cause in turn-note\.mjs/);
+      assert.match(sent.opts.note, /goal #\d+ \[working\]/);
+      assert.equal(getSession(db, started.id).goalId, goalId);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('loads agy models from workspace models.json and allows patchSettings to set and clear agyModel', async () => {
+    const db = createFixture();
+    const runner = makeFakeRunner();
+    const ws = mkdtempSync(join(tmpdir(), 'relie-models-'));
+
+    try {
+      writeFileSync(
+        join(ws, 'models.json'),
+        JSON.stringify({
+          claude: [{ id: 'sonnet', label: 'Sonnet' }],
+          agy: [
+            { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+            { id: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)' },
+          ],
+        }),
+      );
+      const api = createStandaloneApi({ db, workspace: ws, runner });
+      const models = await api.models();
+      assert.deepEqual(models.agy, [
+        { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+        { id: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)' },
+      ]);
+
+      await api.patchSettings({ agyModel: 'gemini-4-neon-high' });
+      await api.createSession({ prompt: 'Use saved agy model', engine: 'agy' });
+      assert.equal(runner.sent[0].opts.model, 'gemini-4-neon-high');
+
+      // Overriding back to Default (CLI) clears the saved default
+      await api.patchSettings({ agyModel: '' });
+      await api.createSession({ prompt: 'Use CLI default agy model', engine: 'agy' });
+      assert.equal(runner.sent[1].opts.model, undefined);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
     }
   });
 });

@@ -568,4 +568,55 @@ describe('goal filtering, grouping, and goal detail view', () => {
     stdin.write('q');
     await done;
   });
+
+  it('allows switching to agy and overriding a saved agy model back to Default (CLI)', async () => {
+    const db = createFixture();
+    const goalId = addGoal(db, { project: 'Relie', title: 'Agy goal' });
+    createSession(db, { id: 's-agy-prev', title: 'Prev agy', engine: 'agy', project: 'Relie', goalId, now: '2026-01-01T10:00:00Z' });
+    db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run('gemini-4-neon-high', 's-agy-prev');
+
+    const calls = [];
+    const api = {
+      available: () => true,
+      models: async () => ({
+        claude: [{ id: 'sonnet', label: 'Sonnet' }],
+        agy: [
+          { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+          { id: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)' },
+        ],
+      }),
+      skills: async () => [],
+      links: async () => [],
+      plugins: async () => [],
+      patchSettings: async (p) => calls.push(['patch', p]),
+      startForGoal: async (gId, spec) => {
+        calls.push(['startForGoal', gId, spec]);
+        createSession(db, { id: 's-agy-new', title: 'New agy', engine: spec.engine, project: 'Relie', goalId: gId, now: '2026-01-02T10:00:00Z' });
+        return { id: 's-agy-new', project: 'Relie' };
+      },
+    };
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const done = runCockpit({ tab: 'goals', db, stdin, stdout, api, refreshMs: 0 });
+    await tick();
+
+    stdin.write('\r'); // Open Goal Detail
+    await tick();
+    stdin.write('n'); // New session in goal (defaults to agy + gemini-4-neon-high)
+    await tick();
+    await tick();
+    stdin.write('\x0f'); // Ctrl+O -> gemini-4-hydrogen-medium
+    stdin.write('\x0f'); // Ctrl+O -> wraps to Default (CLI) ('')
+    stdin.write('run with default\r');
+    await tick();
+    await tick();
+
+    assert.deepEqual(calls[0], ['patch', { agyModel: '' }]);
+    assert.deepEqual(calls[1], ['startForGoal', goalId, { prompt: 'run with default', engine: 'agy', model: null }]);
+
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await tick();
+    stdin.write('q');
+    await done;
+  });
 });

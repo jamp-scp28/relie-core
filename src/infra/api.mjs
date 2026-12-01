@@ -121,8 +121,13 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     plugins: async () => (await call('GET', '/plugins'))?.plugins ?? [],
     patchSettings: (patch) => call('PATCH', '/settings', patch),
     /** Starts a new agent chat; `goal:` lines in the prompt create a goal. Returns { id, project }. */
-    createSession: async ({ prompt, engine = null, project = null }) => {
-      const v = await call('POST', '/sessions', { prompt, engine, project });
+    createSession: async ({ prompt, engine = null, project = null, model = null }) => {
+      const v = await call('POST', '/sessions', {
+        prompt,
+        engine,
+        project,
+        ...(model ? { model } : {}),
+      });
       const s = v?.session ?? v ?? {};
       return { id: s.id ?? null, project: s.project ?? null, raw: v };
     },

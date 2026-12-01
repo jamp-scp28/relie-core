@@ -1,0 +1,204 @@
+/**
+ * Per-turn system context appended to headless agent prompts.
+ * Ported from `start_turn` (relie/server/src/app/sessions.rs) and
+ * `skill_note` (relie/server/src/app/plugins.rs:297).
+ */
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+const RESERVED_SLASH = new Set([
+  'help',
+  'clear',
+  'compact',
+  'reset',
+  'exit',
+  'quit',
+  'status',
+  'model',
+  'queue',
+  'goal',
+  'new',
+  'stop',
+  'close',
+]);
+
+const SKILL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9\-_:.]*$/;
+
+/**
+ * Extracts `/name` skill references from `msg` in order without repeats.
+ * Paths like `/api/x` or `C:/x` are ignored.
+ */
+export function skillRefs(msg) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of String(msg ?? '').split(/\s+/)) {
+    const w = raw.replace(/[.,;!?\):]+$/, '');
+    if (!w.startsWith('/')) continue;
+    const name = w.slice(1);
+    if (!SKILL_NAME_RE.test(name)) continue;
+    if (RESERVED_SLASH.has(name.toLowerCase())) continue;
+    if (!seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+}
+
+/** Strips YAML frontmatter from a `SKILL.md` file. */
+export function skillBody(md) {
+  const text = String(md ?? '');
+  if (!text.startsWith('---')) return text;
+  const end = text.indexOf('\n---', 3);
+  if (end === -1) return text;
+  return text.slice(end + 4).replace(/^[-\r\n]+/, '');
+}
+
+function readSkillName(skillMdPath, fallbackName) {
+  try {
+    const raw = readFileSync(skillMdPath, 'utf8');
+    const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    if (!fm) return fallbackName;
+    const m = fm[1].match(/^name:\s*(.+)$/m);
+    if (!m) return fallbackName;
+    return m[1].trim().replace(/^['"]|['"]$/g, '') || fallbackName;
+  } catch {
+    return fallbackName;
+  }
+}
+
+function collectSkillsFromDir(dir, out) {
+  if (!existsSync(dir)) return;
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const file = join(dir, entry.name, 'SKILL.md');
+    if (!existsSync(file)) continue;
+    out.push({ name: readSkillName(file, entry.name), file });
+  }
+}
+
+function findInvocableSkills(workspace) {
+  if (!workspace) return [];
+  const out = [];
+  collectSkillsFromDir(join(workspace, '.claude', 'skills'), out);
+  collectSkillsFromDir(join(workspace, 'skills'), out);
+  const pluginsDir = join(workspace, 'plugins');
+  if (existsSync(pluginsDir)) {
+    try {
+      for (const entry of readdirSync(pluginsDir, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          collectSkillsFromDir(join(pluginsDir, entry.name, 'skills'), out);
+        }
+      }
+    } catch {
+      // Ignore unreadable plugin directories.
+    }
+  }
+  return out;
+}
+
+/**
+ * Expands `/skill` references found in `msg` using `SKILL.md` files under
+ * `plugins/<plugin>/skills` and `.claude/skills`.
+ */
+export function skillNote(workspace, msg) {
+  if (!workspace || !msg) return '';
+  const refs = skillRefs(msg);
+  if (refs.length === 0) return '';
+
+  const all = findInvocableSkills(workspace);
+  if (all.length === 0) return '';
+
+  let sections = '';
+  const trimmedMsg = String(msg).trim();
+  for (const ref of refs) {
+    const name = ref.includes(':') ? ref.split(':').pop() : ref;
+    const found = all.find((sk) => sk.name.toLowerCase() === name.toLowerCase());
+    if (!found) continue;
+    let md;
+    try {
+      md = readFileSync(found.file, 'utf8');
+    } catch {
+      continue;
+    }
+    const dir = dirname(found.file);
+    const body = skillBody(md).replaceAll('$ARGUMENTS', () => trimmedMsg);
+    sections += `\n\n### Skill /${found.name} (folder: ${dir})\n${body.trim()}`;
+  }
+
+  if (!sections) return '';
+  return (
+    '\n\nSkills the user invoked for this message with /name: follow each one for this request, ' +
+    'even ones marked user-invoked only (the user is the one calling them). Paths in a skill are relative to its folder.' +
+    sections
+  );
+}
+
+function clipText(s, max = 220) {
+  const collapsed = String(s ?? '').trim().split(/\s+/).filter(Boolean).join(' ');
+  const chars = Array.from(collapsed);
+  return chars.length > max ? `${chars.slice(0, max).join('')}\u2026` : collapsed;
+}
+
+/**
+ * Builds the turn note appended to the prompt passed to the headless CLI.
+ * Returns `''` when nothing applies.
+ */
+export function buildTurnNote({
+  workspace = null,
+  prompt = '',
+  project = null,
+  linked = [],
+  brief = '',
+  goal = null,
+  priorSessions = [],
+} = {}) {
+  let note = '';
+
+  if (Array.isArray(linked) && linked.length > 0) {
+    const list = linked.map((l) => `- "${l.name}" (path: ${l.path})`).join('\n');
+    note +=
+      '\n\nApproved project folders & repositories (granted via --add-dir; you have full read/write access; do NOT ask the user to @mention them):\n' +
+      list;
+  }
+
+  if (project) {
+    note += `\n\nProject context: This task is assigned to project "${project}".`;
+    if (workspace && existsSync(join(workspace, 'library', String(project)))) {
+      note += ` You can consult its project documentation at library/${project}/README.md.`;
+    }
+  }
+
+  if (goal && goal.id != null) {
+    const lines = [`Goal #${goal.id} [${goal.status || 'open'}]: ${clipText(goal.title, 200)}`];
+    if (goal.doneWhen && String(goal.doneWhen).trim() !== '') {
+      lines.push(`Done when: ${clipText(goal.doneWhen, 240)}`);
+    }
+    if (goal.nonGoals && String(goal.nonGoals).trim() !== '') {
+      lines.push(`Non-goals: ${clipText(goal.nonGoals, 240)}`);
+    }
+    note += `\n\nGoal context:\n${lines.join('\n')}`;
+  }
+
+  if (Array.isArray(priorSessions) && priorSessions.length > 0) {
+    const recent = priorSessions.slice(0, 3).map((s) => {
+      const label = clipText(s.shortTitle || s.title || s.id, 80);
+      const last = s.last ? clipText(s.last, 220) : '(no output yet)';
+      return `- [${s.status || 'idle'}] ${label}: ${last}`;
+    });
+    note += `\n\nRecent sessions in this goal:\n${recent.join('\n')}`;
+  }
+
+  if (brief && String(brief).trim() !== '') {
+    note += `\n\nState of "${project ?? '(none)'}":\n${String(brief).trim()}`;
+  }
+
+  note += skillNote(workspace, prompt);
+  return note;
+}

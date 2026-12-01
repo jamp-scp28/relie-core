@@ -26,6 +26,7 @@
 
 - **Shared `relie.db`:** Both tools read and write the same workspace database (opened with `busy_timeout = 5000`). Relie Desktop owns schema migrations; `relie-core` never alters the schema and refuses to write if `PRAGMA user_version` is newer than its `SUPPORTED_SCHEMA` (`1`).
 - **Desktop-connected or standalone:** When the Relie Desktop server is running, mutations (starting batches, approving steps, sending chat turns) can route through its local HTTP API. When the desktop app is **not** installed or running, `relie-core` automatically falls back to its built-in standalone engine (`standalone-api.mjs` + `runner.mjs`), spawning `claude` / `agy` directly and updating `relie.db` itself.
+- **Standalone grants & turn context:** In standalone mode, `createSession`, `startForGoal`, and `sendMessage` automatically resolve `@mentions`, plain-text link names, project-linked repositories (`project_items`), and `ref:<Project>` into `sessions.dirs` (`--add-dir`), persist them on the session, and append the approved-folders, project, brief, and `/skill` note to headless `claude -p` turns (with `--permission-mode acceptEdits` by default).
 
 | Capability | Relie Desktop | `relie-core` |
 | :--- | :--- | :--- |
