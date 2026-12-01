@@ -86,6 +86,28 @@ function formatRoleLabel(role) {
   return `${ANSI.bold}${color}${name}:${ANSI.reset}`;
 }
 
+// Context blocks Relie appends to a user prompt for the agent (goal recap, approved step, worker brief).
+// They always run to the end of the message, so everything from the first one on is hidden.
+const RELIE_CONTEXT_MARKERS = [
+  '[A new chat the user started for the goal',
+  '[This is a next step the user approved',
+  '[An approved next step for this goal',
+  '[Parallel batch worker',
+];
+
+/** Drops the Relie-injected context tail from a user prompt; text that is only context is kept as is. */
+export function stripRelieContext(text) {
+  const raw = String(text ?? '');
+  let cut = -1;
+  for (const marker of RELIE_CONTEXT_MARKERS) {
+    const i = raw.indexOf(`\n\n${marker}`);
+    if (i > 0 && (cut === -1 || i < cut)) cut = i;
+  }
+  if (cut === -1) return raw;
+  const kept = raw.slice(0, cut).trimEnd();
+  return kept || raw;
+}
+
 /**
  * Builds the wrapped, role-labelled body lines for a list of turns.
  */
@@ -101,7 +123,8 @@ export function buildTranscriptLines(turns, width = DEFAULT_WIDTH) {
   for (let i = 0; i < list.length; i += 1) {
     const turn = list[i] ?? {};
     lines.push(formatRoleLabel(turn.role));
-    const wrapped = renderMarkdown(turn.text ?? '', contentWidth).split('\n');
+    const body = String(turn.role ?? '').toLowerCase() === 'user' ? stripRelieContext(turn.text) : turn.text ?? '';
+    const wrapped = renderMarkdown(body, contentWidth).split('\n');
     for (const w of wrapped) {
       lines.push(w === '' ? '' : `  ${w}`);
     }

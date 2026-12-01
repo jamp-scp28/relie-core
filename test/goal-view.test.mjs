@@ -23,7 +23,7 @@ describe('renderGoalView', () => {
     assert.equal(plain, '(no goal selected)');
   });
 
-  it('renders goal metadata, autopilot, gates, claims, sessions, events, and footer', () => {
+  it('renders goal metadata, autopilot, gates, claims, sessions, and footer (no events list)', () => {
     const now = Date.parse('2026-12-01T12:10:00Z');
     const frame = renderGoalView({
       goal: BASE_GOAL,
@@ -91,9 +91,8 @@ describe('renderGoalView', () => {
     assert.match(plain, /> ● Worker 1 \[claude\] \(running\) · 5m/);
     assert.match(plain, /  ○ Worker 2 \[codex\] \(idle\) · 2h/);
 
-    assert.match(plain, /Events \(2\)/);
-    assert.match(plain, /2m status open→working \(started batch\)/);
-    assert.match(plain, /1h note Added gates and claims/);
+    assert.doesNotMatch(plain, /Events/);
+    assert.doesNotMatch(plain, /started batch|Added gates and claims/);
 
     assert.match(plain, /Saved note/);
     assert.match(plain, /s status · c close · r reopen · A autopilot · N note · G gate/);

@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildTranscriptLines, renderTranscript, transcriptKey } from '../src/app/views/transcript.mjs';
+import { buildTranscriptLines, renderTranscript, stripRelieContext, transcriptKey } from '../src/app/views/transcript.mjs';
 
 function stripAnsi(str) {
   return str.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
@@ -192,5 +192,29 @@ describe('transcriptKey', () => {
 
     assert.equal(transcriptKey(state, { name: 'x' }), state);
     assert.equal(transcriptKey(state, 'x'), state);
+  });
+});
+
+describe('stripRelieContext', () => {
+  const goalBlock = '\n\n[A new chat the user started for the goal "evaluate relie-core". The last chat on it, "fix W\n\n[A new chat the user started for the goal "x", ended with:]\nDone.';
+
+  it('drops the goal-context tail Relie appends to a user prompt', () => {
+    assert.equal(stripRelieContext(`remove the event list${goalBlock}`), 'remove the event list');
+    assert.equal(stripRelieContext('do it\n\n[An approved next step for this goal, continued in this session.]'), 'do it');
+  });
+
+  it('keeps plain text, user brackets, and prompts that are only context', () => {
+    assert.equal(stripRelieContext('see\n\n[1] option one'), 'see\n\n[1] option one');
+    const onlyContext = '[Parallel batch worker #1 (wave 1) in isolated git worktree]';
+    assert.equal(stripRelieContext(onlyContext), onlyContext);
+  });
+
+  it('hides the context only in user turns of the transcript', () => {
+    const plain = buildTranscriptLines([
+      { role: 'user', text: `hello${goalBlock}` },
+      { role: 'assistant', text: 'hi' },
+    ], 80).join('\n').replace(/\x1b\[[0-9;]*m/g, '');
+    assert.match(plain, /hello/);
+    assert.doesNotMatch(plain, /A new chat the user started/);
   });
 });

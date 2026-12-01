@@ -75,37 +75,14 @@ function formatClaim(c) {
   return sess ? `${path} (${sess})` : String(path);
 }
 
-function formatEvent(e, now) {
-  if (typeof e === 'string') return e;
-  if (!e || typeof e !== 'object') return '';
-  const at = e.at ?? e.createdAt ?? '';
-  const when = now && at ? age(at, now) : String(at).slice(0, 10);
-  const kind = String(e.kind ?? 'event');
-  const raw = String(e.data ?? e.text ?? '');
-  let summary;
-  if (kind === 'status') {
-    const fromPart = raw.split('from: ')[1];
-    const from = fromPart ? (fromPart.trimStart().split(/\s+/)[0] || '?') : '?';
-    const toPart = raw.split('to: ')[1];
-    const to = toPart ? (toPart.trimStart().split(/\s+/)[0] || '?') : '?';
-    const reasonIdx = raw.indexOf('reason: ');
-    const why = reasonIdx !== -1 ? ` (${oneLine(raw.slice(reasonIdx + 8), 50)})` : '';
-    summary = `status ${from}→${to}${why}`;
-  } else {
-    summary = raw ? `${kind} ${oneLine(raw, 80)}` : kind;
-  }
-  return when ? `${when} ${summary}` : summary;
-}
-
 /**
  * Pure renderer for the Goal Detail sub-view:
  * shows goal metadata (including autopilot), gates, claims, related/running sessions,
- * recent events, and keybinding hints.
+ * and keybinding hints.
  */
 export function renderGoalView({
   goal,
   sessions = [],
-  events = [],
   claims = [],
   gates = [],
   cursor = 0,
@@ -150,22 +127,12 @@ export function renderGoalView({
 
   const sessionsHeader = ['', `${ANSI.bold}${ANSI.cyan}Related sessions${ANSI.reset}`];
 
-  const eventsLines = [];
-  if (events.length > 0) {
-    eventsLines.push('', `${ANSI.bold}${ANSI.cyan}Events (${events.length})${ANSI.reset}`);
-    for (const e of events) {
-      const text = formatEvent(e, now);
-      if (text) eventsLines.push(`  ${ANSI.dim}${oneLine(text, 95)}${ANSI.reset}`);
-    }
-  }
-
   const footerLines = statusMessage ? 3 : 2;
   const overhead =
     header.length +
     gatesLines.length +
     claimsLines.length +
     sessionsHeader.length +
-    eventsLines.length +
     footerLines;
 
   let body;
@@ -205,7 +172,6 @@ export function renderGoalView({
     ...claimsLines,
     ...sessionsHeader,
     ...body,
-    ...eventsLines,
     '',
   ];
   if (statusMessage) {
