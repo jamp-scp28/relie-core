@@ -1,5 +1,7 @@
 import readline from 'node:readline';
 import { createApi, modelSettingKey } from '../infra/api.mjs';
+import { getDataVersion } from '../infra/db/mod.mjs';
+import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import {
   completeTask,
   decide,
@@ -495,7 +497,11 @@ export async function runCockpit({
     return;
   }
 
-  const api = injectedApi ?? (workspace ? createApi({ workspace }) : null);
+  let api = injectedApi;
+  if (!api && workspace) {
+    const httpApi = createApi({ workspace });
+    api = httpApi.available() ? httpApi : createStandaloneApi({ db, workspace });
+  }
   const apiReady = () => Boolean(api && (typeof api.available !== 'function' || api.available()));
 
   const view = {
@@ -530,11 +536,16 @@ export async function runCockpit({
   let statusMessage = '';
   let busy = false;
 
+  let lastDataVersion = api?.isStandalone ? safe(() => getDataVersion(db), null) : null;
+
   const reread = () => {
     sessionsState = readSessionsState(db, view, sessionsState.items, sessionsState.cursor);
   };
 
   const refreshDb = () => {
+    if (api?.isStandalone) {
+      lastDataVersion = safe(() => getDataVersion(db), lastDataVersion);
+    }
     reread();
     boardState = {
       ...readBoardState(db, boardState),
@@ -555,7 +566,7 @@ export async function runCockpit({
   };
 
   const refreshRemote = async () => {
-    if (!apiReady()) return;
+    if (!apiReady() || api?.isStandalone) return;
     const [aprRes, limRes] = await Promise.allSettled([
       typeof api.listApprovals === 'function' ? api.listApprovals() : Promise.resolve([]),
       typeof api.limits === 'function' ? api.limits() : Promise.resolve(null),
@@ -763,19 +774,27 @@ export async function runCockpit({
     }
   };
 
-  const openWindowFor = (session, { resume = false } = {}) => {
+  const openWindowFor = async (session, { resume = false } = {}) => {
     try {
+      let opened;
       if (resume) {
         const spec = resumeCommand(session, { workspace });
         if (!spec) {
           statusMessage = `Cannot resume ${session.id}: requires claude/agy session with cliId`;
           return draw();
         }
-        (openWindow ?? openInNewWindow)({ title: session.shortTitle || session.title || session.id, ...spec }, spawn ? { spawn } : {});
+        opened = (openWindow ?? openInNewWindow)(
+          { title: session.shortTitle || session.title || session.id, ...spec },
+          spawn ? { spawn } : {},
+        );
       } else if (openWindow) {
-        openWindow(session, { workspace });
+        opened = openWindow(session, { workspace });
       } else {
-        openChatWindow(session, { workspace, ...(spawn ? { spawn } : {}) });
+        opened = openChatWindow(session, { workspace, ...(spawn ? { spawn } : {}) });
+      }
+      if (opened === null) {
+        await resumeSession(session);
+        return;
       }
       statusMessage = `Opened ${session.shortTitle || session.title || session.id} in a new window`;
     } catch (err) {
@@ -798,6 +817,14 @@ export async function runCockpit({
       refreshMs > 0
         ? setInterval(async () => {
             if (busy || composer || help) return;
+            if (api?.isStandalone) {
+              const hasRunning = sessionsState.items.some((it) => it.session?.status === 'running');
+              if (!hasRunning) {
+                const nextVer = safe(() => getDataVersion(db), null);
+                if (nextVer !== null && nextVer === lastDataVersion) return;
+                lastDataVersion = nextVer;
+              }
+            }
             refreshDb();
             await refreshRemote();
             draw();
@@ -960,7 +987,7 @@ export async function runCockpit({
           return;
         }
         if (str === 'w') {
-          openWindowFor(transcript.session);
+          await openWindowFor(transcript.session);
           return;
         }
         const next = transcriptKey(
@@ -1009,7 +1036,7 @@ export async function runCockpit({
           return;
         }
         if (intent.type === 'openWindow') {
-          openWindowFor(intent.session, { resume: intent.resume });
+          await openWindowFor(intent.session, { resume: intent.resume });
           return;
         }
         if (intent.type === 'newSession') {
@@ -1464,7 +1491,7 @@ export async function runCockpit({
       }
 
       if (str === 'w' || str === 'W') {
-        openWindowFor(selected, { resume: str === 'W' });
+        await openWindowFor(selected, { resume: str === 'W' });
         return;
       }
 

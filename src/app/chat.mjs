@@ -1,6 +1,9 @@
 import readline from 'node:readline';
+import { createApi } from '../infra/api.mjs';
+import { getDataVersion } from '../infra/db/mod.mjs';
 import { listProjects } from '../infra/db/projects.mjs';
 import { getSession, getTurns } from '../infra/db/sessions.mjs';
+import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import { buildSources, emptyInput, inputKey, renderInputLine, renderSuggestions, suggestions } from './input.mjs';
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
 import { buildTranscriptLines } from './views/transcript.mjs';
@@ -214,7 +217,8 @@ function sessionMatchesApproval(item, sessionId) {
 export async function runChat({
   db,
   id,
-  api,
+  api: injectedApi = null,
+  workspace = null,
   stdin = process.stdin,
   stdout = process.stdout,
   refreshMs = 1500,
@@ -222,6 +226,11 @@ export async function runChat({
   spinnerMs = 80,
   startingTimeoutMs = 5000,
 } = {}) {
+  let api = injectedApi;
+  if (!api) {
+    const httpApi = createApi({ workspace });
+    api = httpApi.available() ? httpApi : createStandaloneApi({ db, workspace });
+  }
   let session = getSession(db, id);
   if (!session) throw new Error(`Session not found: ${id}`);
   let dbTurns = getTurns(db, id);
@@ -321,6 +330,7 @@ export async function runChat({
     let pollTimer = null;
     let spinnerTimer = null;
     let startingTimer = null;
+    let lastDataVersion = api?.isStandalone ? safe(() => getDataVersion(db), null) : null;
 
     const stopSpinner = () => {
       if (spinnerTimer) {
@@ -388,6 +398,9 @@ export async function runChat({
       dbTurns = nextDbTurns;
       pendingTurns = nextPending;
       displayedTurns = nextDisplayed;
+      if (api?.isStandalone) {
+        lastDataVersion = safe(() => getDataVersion(db), lastDataVersion);
+      }
 
       const nowActive = isActive();
       if (nowActive) ensureSpinner();
@@ -413,8 +426,17 @@ export async function runChat({
       pollTimer = setTimeout(async () => {
         pollTimer = null;
         if (stopped) return;
-        const dbChanged = syncFromDb();
-        const approvalsChanged = await syncApprovals();
+        let dbChanged = false;
+        if (api?.isStandalone && !isActive()) {
+          const nextVer = safe(() => getDataVersion(db), null);
+          if (nextVer === null || nextVer !== lastDataVersion) {
+            lastDataVersion = nextVer;
+            dbChanged = syncFromDb();
+          }
+        } else {
+          dbChanged = syncFromDb();
+        }
+        const approvalsChanged = api?.isStandalone ? false : await syncApprovals();
         if (!stopped && (dbChanged || approvalsChanged)) draw();
         schedulePoll();
       }, currentPollMs());

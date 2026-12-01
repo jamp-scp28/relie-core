@@ -230,6 +230,7 @@ describe('CLI commands', () => {
   it('supports cockpit and resume with injected spawn and help text', async () => {
     assert.equal(isReadOnlyCommand(['cockpit']), false);
     assert.equal(isReadOnlyCommand(['cockpit'], { snapshot: true }), true);
+    assert.equal(isReadOnlyCommand(['chat', 'sess-1']), false);
     assert.equal(isReadOnlyCommand(['resume', 'sess-1']), true);
 
     const db = createFixture();
