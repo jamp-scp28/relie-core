@@ -3,11 +3,22 @@
  */
 
 export const SESSION_COLS = `
-  id, title, engine, status, cli_id, created_at, updated_at, project,
+  id, title, engine, status, cli_id, dirs, created_at, updated_at, project,
   (SELECT text FROM turns t WHERE t.session_id = s.id AND t.role != 'user' ORDER BY t.id DESC LIMIT 1) AS last,
   permission_mode, goal_id, parent_id,
   (SELECT short FROM titles tt WHERE tt.kind = 'session' AND tt.ref_id = s.id) AS short_title
 `.trim();
+
+function parseDirs(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string' || raw.trim() === '') return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
 
 /** Maps a raw SQLite session row to the camelCase shape matching Rust session_json. */
 export function mapSession(row) {
@@ -18,6 +29,7 @@ export function mapSession(row) {
     engine: row.engine,
     status: row.status,
     cliId: row.cli_id ?? null,
+    dirs: parseDirs(row.dirs),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     project: row.project ?? null,
