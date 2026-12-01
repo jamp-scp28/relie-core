@@ -8,7 +8,7 @@ import { createApi, modelSettingKey } from '../src/infra/api.mjs';
 import { buildSources, currentToken, emptyInput, fuzzyScore, inputKey, renderSuggestions, suggestions } from '../src/app/input.mjs';
 import { composeKey, goalTitle, newComposer, renderComposer, toggleGoal } from '../src/app/compose.mjs';
 import { buildSessionList, jumpProject, matchesFilter, renderSessionList } from '../src/app/views/sessions.mjs';
-import { windowCommand } from '../src/app/windows.mjs';
+import { windowCommand, openInNewWindow } from '../src/app/windows.mjs';
 import { renderChat } from '../src/app/chat.mjs';
 import { cockpitTree, runCockpit } from '../src/app/cockpit.mjs';
 
@@ -172,11 +172,26 @@ describe('windows and chat', () => {
   it('opens Windows Terminal or falls back to start', () => {
     const wt = windowCommand({ title: 'a;b', cmd: 'node', args: ['x.mjs', 'chat', 's1'], cwd: 'C:/ws' }, { platform: 'win32', wt: true });
     assert.equal(wt.cmd, 'wt.exe');
-    assert.deepEqual(wt.args, ['-w', 'new', 'new-tab', '--title', 'a b', '-d', 'C:/ws', 'node', 'x.mjs', 'chat', 's1']);
+    assert.deepEqual(wt.args, ['-w', 'new', 'new-tab', '--title', 'a b', '-d', 'C:/ws', '--', 'node', 'x.mjs', 'chat', 's1']);
     const cmd = windowCommand({ title: 'T', cmd: 'C:/Program Files/node.exe', args: ['chat'] }, { platform: 'win32', wt: false });
     assert.equal(cmd.cmd, 'cmd.exe');
     assert.deepEqual(cmd.args, ['/c', 'start', '"T"', '"C:/Program Files/node.exe"', 'chat']);
     assert.equal(cmd.verbatim, true);
+  });
+
+  it('keeps resume flags away from wt and strips nested Claude env on spawn', () => {
+    const calls = [];
+    const spawn = (cmd, args, opts) => { calls.push({ cmd, args, opts }); return null; };
+    const env = { PATH: 'C:/bin', CLAUDECODE: '1', CLAUDE_CODE_ENTRYPOINT: 'sdk-ts' };
+    openInNewWindow(
+      { title: 'S', cmd: 'claude', args: ['--resume', 'x', '--add-dir', 'C:/r'], cwd: 'C:/ws' },
+      { spawn, platform: 'win32', wt: true, env },
+    );
+    assert.equal(calls[0].cmd, 'wt.exe');
+    const sep = calls[0].args.indexOf('--');
+    assert.ok(sep > 0 && calls[0].args[sep + 1] === 'claude', 'command follows the -- separator');
+    assert.deepEqual(calls[0].opts.env, { PATH: 'C:/bin' });
+    assert.equal(calls[0].opts.cwd, 'C:/ws');
   });
 
   it('renders the chat with the newest turns at the bottom and the input line', () => {
