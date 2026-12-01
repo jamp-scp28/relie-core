@@ -169,14 +169,12 @@ describe('sessions list', () => {
 });
 
 describe('windows and chat', () => {
-  it('opens Windows Terminal or falls back to start', () => {
-    const wt = windowCommand({ title: 'a;b', cmd: 'node', args: ['x.mjs', 'chat', 's1'], cwd: 'C:/ws' }, { platform: 'win32', wt: true });
+  it('opens Windows Terminal or returns null on win32 when wt is unavailable', () => {
+    const wt = windowCommand({ title: 'a;b&c', cmd: 'node', args: ['x.mjs', 'chat', 's1'], cwd: 'C:/ws' }, { platform: 'win32', wt: true });
     assert.equal(wt.cmd, 'wt.exe');
-    assert.deepEqual(wt.args, ['-w', 'new', 'new-tab', '--title', 'a b', '-d', 'C:/ws', '--', 'node', 'x.mjs', 'chat', 's1']);
+    assert.deepEqual(wt.args, ['-w', 'new', 'new-tab', '--title', 'a b c', '-d', 'C:/ws', '--', 'node', 'x.mjs', 'chat', 's1']);
     const cmd = windowCommand({ title: 'T', cmd: 'C:/Program Files/node.exe', args: ['chat'] }, { platform: 'win32', wt: false });
-    assert.equal(cmd.cmd, 'cmd.exe');
-    assert.deepEqual(cmd.args, ['/c', 'start', '"T"', '"C:/Program Files/node.exe"', 'chat']);
-    assert.equal(cmd.verbatim, true);
+    assert.equal(cmd, null);
   });
 
   it('keeps resume flags away from wt and strips nested Claude env on spawn', () => {
