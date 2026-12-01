@@ -1,0 +1,261 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { createFixture } from './fixtures/schema.mjs';
+import { createSession, getSession, getTurns, setCliId, setStatus } from '../src/infra/db/sessions.mjs';
+import { buildClaudeArgs, createRunner } from '../src/infra/runner.mjs';
+
+function makeFakeSpawn() {
+  const calls = [];
+  const children = [];
+  const spawn = (cmd, args, opts) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.killedWith = null;
+    child.kill = (sig = 'SIGTERM') => {
+      child.killedWith = sig;
+      queueMicrotask(() => {
+        child.stdout.end();
+        child.stderr.end();
+        child.emit('close', null, sig);
+      });
+      return true;
+    };
+    calls.push({ cmd, args, opts });
+    children.push(child);
+    return child;
+  };
+  return { spawn, calls, children };
+}
+
+function finishChild(child, lines = [], code = 0) {
+  for (const line of lines) {
+    child.stdout.write(`${typeof line === 'string' ? line : JSON.stringify(line)}\n`);
+  }
+  child.stdout.end();
+  child.stderr.end();
+  child.emit('close', code, null);
+}
+
+describe('buildClaudeArgs', () => {
+  it('builds base flags and optional --resume, --model, and --add-dir args', () => {
+    assert.deepEqual(
+      buildClaudeArgs({
+        prompt: 'Hello world',
+        cliId: 'cli-1',
+        model: 'claude-sonnet-4-5',
+        dirs: ['C:\\repos\\a', '', null, 'C:\\repos\\b'],
+      }),
+      [
+        '-p',
+        'Hello world',
+        '--output-format',
+        'stream-json',
+        '--verbose',
+        '--resume',
+        'cli-1',
+        '--model',
+        'claude-sonnet-4-5',
+        '--add-dir',
+        'C:\\repos\\a',
+        '--add-dir',
+        'C:\\repos\\b',
+      ],
+    );
+
+    assert.deepEqual(buildClaudeArgs({ prompt: 'Hi' }), [
+      '-p',
+      'Hi',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+    ]);
+  });
+});
+
+describe('createRunner', () => {
+  it('spawns claude with shell:false, windowsHide:false, cleanChildEnv, and --resume/--model/--add-dir', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's1', title: 'Test', engine: 'claude' });
+    setCliId(db, 's1', 'cli-prev');
+    db.prepare('UPDATE sessions SET dirs = ?2, model = ?3 WHERE id = ?1').run(
+      's1',
+      JSON.stringify(['C:\\repos\\relie-core']),
+      'claude-opus-4-1',
+    );
+
+    const { spawn, calls, children } = makeFakeSpawn();
+    const runner = createRunner({
+      db,
+      workspace: 'C:\\workspace',
+      spawn,
+      env: {
+        PATH: 'C:\\Windows\\System32',
+        CLAUDECODE: '1',
+        CLAUDE_CODE_ENTRYPOINT: 'cli',
+        CUSTOM_VAR: 'keep-me',
+      },
+    });
+
+    const p = runner.send('s1', 'Inspect logs');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].cmd, 'claude');
+    assert.deepEqual(calls[0].args, [
+      '-p',
+      'Inspect logs',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--resume',
+      'cli-prev',
+      '--model',
+      'claude-opus-4-1',
+      '--add-dir',
+      'C:\\repos\\relie-core',
+    ]);
+    assert.equal(calls[0].opts.shell, false);
+    assert.equal(calls[0].opts.windowsHide, false);
+    assert.equal(calls[0].opts.cwd, 'C:\\workspace');
+    assert.equal(calls[0].opts.env.CLAUDECODE, undefined);
+    assert.equal(calls[0].opts.env.CLAUDE_CODE_ENTRYPOINT, undefined);
+    assert.equal(calls[0].opts.env.CUSTOM_VAR, 'keep-me');
+    assert.equal(getSession(db, 's1').status, 'running');
+
+    finishChild(children[0], [{ type: 'result', subtype: 'success', result: 'Done' }], 0);
+    const res = await p;
+    assert.equal(res.status, 'idle');
+    assert.equal(getSession(db, 's1').status, 'idle');
+  });
+
+  it('parses chunked NDJSON to call setCliId, addTurn, and setStatus without duplicating result', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's2', title: 'NDJSON', engine: 'claude' });
+
+    const { spawn, children } = makeFakeSpawn();
+    const runner = createRunner({ db, spawn, env: {} });
+
+    const p = runner.send('s2', 'Explain runner');
+    const child = children[0];
+
+    const line1 = JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cli-new-99' });
+    const line2 = JSON.stringify({
+      type: 'assistant',
+      session_id: 'cli-new-99',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Part 1. ' }, { type: 'text', text: 'Part 2.' }] },
+    });
+    const line3 = JSON.stringify({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: 'Part 1. Part 2.',
+      session_id: 'cli-new-99',
+    });
+
+    // Split across chunks, include CRLF and invalid/empty lines.
+    const payload = `${line1}\r\nnot-json\n\n${line2}\n${line3}\n`;
+    const mid = Math.floor(payload.length / 2);
+    child.stdout.write(payload.slice(0, mid));
+    child.stdout.write(payload.slice(mid));
+    child.stdout.end();
+    child.stderr.end();
+    child.emit('close', 0, null);
+
+    const res = await p;
+    assert.equal(res.cliId, 'cli-new-99');
+    assert.equal(res.status, 'idle');
+
+    const session = getSession(db, 's2');
+    assert.equal(session.cliId, 'cli-new-99');
+    assert.equal(session.status, 'idle');
+
+    const turns = getTurns(db, 's2');
+    assert.equal(turns.length, 2);
+    assert.equal(turns[0].role, 'user');
+    assert.equal(turns[0].text, 'Explain runner');
+    assert.equal(turns[1].role, 'assistant');
+    assert.equal(turns[1].text, 'Part 1. Part 2.');
+  });
+
+  it('sets status to error on non-zero exit or result.is_error without overriding closed', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-err', title: 'Error', engine: 'claude' });
+    createSession(db, { id: 's-closed', title: 'Closed', engine: 'claude' });
+
+    const { spawn, children } = makeFakeSpawn();
+    const runner = createRunner({ db, spawn, env: {} });
+
+    const p1 = runner.send('s-err', 'Fail please');
+    finishChild(children[0], [{ type: 'result', is_error: true, result: 'Boom' }], 1);
+    const res1 = await p1;
+    assert.equal(res1.status, 'error');
+    assert.equal(getSession(db, 's-err').status, 'error');
+    assert.equal(getTurns(db, 's-err')[1].text, 'Boom');
+
+    const p2 = runner.send('s-closed', 'Close mid-run');
+    setStatus(db, 's-closed', 'closed');
+    finishChild(children[1], [{ type: 'result', result: 'Late' }], 0);
+    await p2;
+    assert.equal(getSession(db, 's-closed').status, 'closed');
+  });
+
+  it('queues concurrent sends, supports getQueue and removeQueueItem, and drains in order', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-q', title: 'Queue', engine: 'claude' });
+
+    const { spawn, calls, children } = makeFakeSpawn();
+    const runner = createRunner({ db, spawn, env: {} });
+
+    const p1 = runner.send('s-q', 'First');
+    const p2 = runner.send('s-q', 'Second');
+    const p3 = runner.send('s-q', 'Third');
+
+    assert.equal(calls.length, 1);
+    assert.deepEqual(runner.getQueue('s-q'), ['Second', 'Third']);
+
+    const remaining = runner.removeQueueItem('s-q', 0);
+    assert.deepEqual(remaining, ['Third']);
+    assert.deepEqual(runner.getQueue('s-q'), ['Third']);
+    assert.deepEqual(await p2, { cancelled: true, status: 'cancelled' });
+
+    await assert.rejects(() => runner.send('s-q', 'Nope', { queue: false }), /already running/);
+
+    finishChild(children[0], [{ type: 'result', result: 'Ans 1' }], 0);
+    await p1;
+
+    // Drain should now have spawned 'Third'
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].args[1], 'Third');
+    assert.deepEqual(runner.getQueue('s-q'), []);
+
+    finishChild(children[1], [{ type: 'result', result: 'Ans 3' }], 0);
+    await p3;
+
+    const turns = getTurns(db, 's-q').map((t) => `${t.role}:${t.text}`);
+    assert.deepEqual(turns, ['user:First', 'assistant:Ans 1', 'user:Third', 'assistant:Ans 3']);
+  });
+
+  it('stop kills the active child, clears queued items, and returns status to idle', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-stop', title: 'Stop', engine: 'claude' });
+
+    const { spawn, children } = makeFakeSpawn();
+    const runner = createRunner({ db, spawn, env: {} });
+
+    assert.equal(runner.stop('s-stop'), false);
+
+    const p1 = runner.send('s-stop', 'Long task');
+    const p2 = runner.send('s-stop', 'Queued task');
+
+    assert.equal(runner.stop('s-stop'), true);
+    assert.equal(children[0].killedWith, 'SIGTERM');
+    assert.deepEqual(runner.getQueue('s-stop'), []);
+    assert.deepEqual(await p2, { cancelled: true, status: 'stopped' });
+
+    const res = await p1;
+    assert.equal(res.stopped, true);
+    assert.equal(res.status, 'idle');
+    assert.equal(getSession(db, 's-stop').status, 'idle');
+  });
+});

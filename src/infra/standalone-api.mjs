@@ -1,0 +1,421 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { isClosed, isOpen } from '../domain/goals.mjs';
+import { RelieApiError } from './api.mjs';
+import { completeTask, listTasks, takeParked, takeProposal } from './db/board.mjs';
+import {
+  addGoal,
+  autoStatus,
+  closeGoal,
+  getGoal,
+  reopenGoal as reopenGoalDb,
+  setGoalStatus,
+  updateGoal as updateGoalDb,
+} from './db/goals.mjs';
+import {
+  createSession as createSessionDb,
+  getSession,
+  setSessionGoal as setSessionGoalDb,
+  setStatus,
+} from './db/sessions.mjs';
+import { createRunner } from './runner.mjs';
+
+const GOAL_LINE_RE = /^\s*goal:\s*/i;
+
+const DEFAULT_MODELS = Object.freeze({
+  claude: [
+    { id: 'sonnet', label: 'Sonnet' },
+    { id: 'opus', label: 'Opus' },
+    { id: 'haiku', label: 'Haiku' },
+  ],
+  agy: [],
+});
+
+function parseGoalPrompt(prompt) {
+  if (!GOAL_LINE_RE.test(prompt)) return null;
+  const firstLine = prompt.replace(GOAL_LINE_RE, '').split(/\r?\n/)[0] ?? '';
+  return firstLine.trim() || null;
+}
+
+function deriveTitle(prompt, fallback = 'New session') {
+  const firstLine = String(prompt ?? '').trim().split(/\r?\n/)[0] ?? '';
+  const cleaned = firstLine.replace(GOAL_LINE_RE, '').trim();
+  if (!cleaned) return fallback;
+  return cleaned.length > 120 ? `${cleaned.slice(0, 117)}...` : cleaned;
+}
+
+function readSkillMeta(skillMdPath, fallbackName) {
+  try {
+    const raw = readFileSync(skillMdPath, 'utf8');
+    const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    if (!fm) return { name: fallbackName, description: '' };
+    const nameMatch = fm[1].match(/^name:\s*(.+)$/m);
+    const descMatch = fm[1].match(/^description:\s*(.+)$/m);
+    const unquote = (v) => String(v ?? '').trim().replace(/^['"]|['"]$/g, '');
+    return {
+      name: nameMatch ? unquote(nameMatch[1]) || fallbackName : fallbackName,
+      description: descMatch ? unquote(descMatch[1]) : '',
+    };
+  } catch {
+    return { name: fallbackName, description: '' };
+  }
+}
+
+function scanSkillsDir(dir, seen, out) {
+  if (!existsSync(dir)) return;
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const skillMd = join(dir, entry.name, 'SKILL.md');
+    if (!existsSync(skillMd)) continue;
+    const meta = readSkillMeta(skillMd, entry.name);
+    const key = meta.name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(meta);
+  }
+}
+
+function listWorkspacePlugins(workspace) {
+  if (!workspace) return [];
+  const pluginsDir = join(workspace, 'plugins');
+  if (!existsSync(pluginsDir)) return [];
+  try {
+    return readdirSync(pluginsDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => ({ name: d.name, mention: `@${d.name}`, enabled: true }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    return [];
+  }
+}
+
+function listWorkspaceSkills(workspace) {
+  if (!workspace) return [];
+  const seen = new Set();
+  const out = [];
+  scanSkillsDir(join(workspace, '.claude', 'skills'), seen, out);
+  scanSkillsDir(join(workspace, 'skills'), seen, out);
+  const pluginsDir = join(workspace, 'plugins');
+  if (existsSync(pluginsDir)) {
+    try {
+      for (const entry of readdirSync(pluginsDir, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          scanSkillsDir(join(pluginsDir, entry.name, 'skills'), seen, out);
+        }
+      }
+    } catch {
+      // Ignore unreadable plugin directories.
+    }
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function requireSession(db, id) {
+  if (!id) throw new RelieApiError('Session id is required', 400);
+  const session = getSession(db, id);
+  if (!session) throw new RelieApiError(`Session not found: ${id}`, 404);
+  return session;
+}
+
+function requireGoal(db, id) {
+  const gid = Number(id);
+  if (!Number.isInteger(gid) || gid <= 0) {
+    throw new RelieApiError(`Invalid goal id: ${id}`, 400);
+  }
+  const goal = getGoal(db, gid);
+  if (!goal) throw new RelieApiError(`Goal #${id} not found`, 404);
+  return goal;
+}
+
+/**
+ * Creates a standalone, zero-HTTP implementation of the `createApi` interface
+ * backed directly by `relie.db` and a headless `runner`.
+ */
+export function createStandaloneApi({ db, workspace = null, runner = null, env = process.env } = {}) {
+  if (!db) throw new RelieApiError('Database is required');
+  const activeRunner = runner ?? createRunner({ db, workspace, env });
+
+  const dispatchTurn = (id, prompt, opts = {}) => {
+    const p = activeRunner.send(id, prompt, opts);
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {});
+    }
+    return p;
+  };
+
+  return {
+    isStandalone: true,
+    available: () => true,
+
+    models: async () => ({
+      claude: DEFAULT_MODELS.claude.map((m) => ({ ...m })),
+      agy: DEFAULT_MODELS.agy.map((m) => ({ ...m })),
+    }),
+
+    skills: async () => listWorkspaceSkills(workspace),
+
+    links: async () => {
+      try {
+        return db
+          .prepare('SELECT name, path FROM links ORDER BY name COLLATE NOCASE')
+          .all()
+          .map((r) => ({ name: r.name, path: r.path }));
+      } catch {
+        return [];
+      }
+    },
+
+    plugins: async () => listWorkspacePlugins(workspace),
+
+    patchSettings: async () => ({ ok: true }),
+
+    createSession: async ({ prompt, engine = null, project = null, model = null, dirs = null } = {}) => {
+      if (typeof prompt !== 'string' || prompt.trim() === '') {
+        throw new RelieApiError('Prompt must be a non-empty string', 400);
+      }
+      const now = new Date().toISOString();
+      const goalTitle = parseGoalPrompt(prompt);
+      const goalId = goalTitle ? addGoal(db, { project, title: goalTitle, now }) : null;
+      const id = `sess-${randomUUID()}`;
+      const resolvedEngine = engine || 'claude';
+      const title = deriveTitle(prompt);
+
+      createSessionDb(db, { id, title, engine: resolvedEngine, project, goalId, now });
+      if (model) {
+        db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run(model, id);
+      }
+      if (Array.isArray(dirs) && dirs.length > 0) {
+        db.prepare('UPDATE sessions SET dirs = ?1 WHERE id = ?2').run(JSON.stringify(dirs), id);
+      }
+      if (goalId != null) {
+        autoStatus(db, goalId, 'working', { session: id, now });
+      }
+
+      const sendOpts = {};
+      if (model) sendOpts.model = model;
+      if (Array.isArray(dirs)) sendOpts.dirs = dirs;
+      dispatchTurn(id, prompt, sendOpts);
+
+      const session = getSession(db, id);
+      return { id, project: session?.project ?? project ?? null, raw: { session, goalId } };
+    },
+
+    startForGoal: async (goalId, { prompt = '', engine = null, model = null } = {}) => {
+      const goal = requireGoal(db, goalId);
+      if (!isOpen(goal)) {
+        throw new RelieApiError(`Goal #${goal.id} is not open (${goal.status})`, 400);
+      }
+
+      const now = new Date().toISOString();
+      const id = `sess-${randomUUID()}`;
+      const resolvedEngine = engine || 'claude';
+      const effectivePrompt =
+        typeof prompt === 'string' && prompt.trim() !== ''
+          ? prompt
+          : `Work on goal #${goal.id}: ${goal.title}`;
+
+      createSessionDb(db, {
+        id,
+        title: goal.title,
+        engine: resolvedEngine,
+        project: goal.project ?? null,
+        goalId: goal.id,
+        now,
+      });
+      if (model) {
+        db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run(model, id);
+      }
+      autoStatus(db, goal.id, 'working', { session: id, now });
+
+      dispatchTurn(id, effectivePrompt, model ? { model } : {});
+
+      const session = getSession(db, id);
+      return { id, project: goal.project ?? null, raw: { session, goalId: goal.id } };
+    },
+
+    sendMessage: async (id, prompt, { queue = null } = {}) => {
+      requireSession(db, id);
+      if (typeof prompt !== 'string' || prompt.trim() === '') {
+        throw new RelieApiError('Prompt must be a non-empty string', 400);
+      }
+      const opts = queue != null ? { queue } : {};
+      dispatchTurn(id, prompt, opts);
+      return { ok: true, id };
+    },
+
+    stopSession: async (id) => {
+      const session = requireSession(db, id);
+      const stopped = Boolean(activeRunner.stop(id));
+      if (!stopped && session.status === 'running') {
+        setStatus(db, id, 'idle');
+      }
+      return { ok: true, stopped };
+    },
+
+    closeSession: async (id) => {
+      requireSession(db, id);
+      activeRunner.stop(id);
+      setStatus(db, id, 'closed');
+      db.prepare('DELETE FROM claims WHERE session_id = ?1').run(id);
+      return { ok: true };
+    },
+
+    getQueue: async (id) => {
+      requireSession(db, id);
+      return activeRunner.getQueue(id);
+    },
+
+    removeQueueItem: async (id, index) => {
+      requireSession(db, id);
+      const idx = Number(index);
+      if (!Number.isInteger(idx) || idx < 0) {
+        throw new RelieApiError(`Invalid queue index: ${index}`, 400);
+      }
+      return activeRunner.removeQueueItem(id, idx);
+    },
+
+    setSessionGoal: async (id, goalId = null) => {
+      requireSession(db, id);
+      const nextGoalId = goalId != null ? requireGoal(db, goalId).id : null;
+      setSessionGoalDb(db, id, nextGoalId);
+      return { ok: true };
+    },
+
+    listApprovals: async () => [],
+
+    answerApproval: async () => {
+      throw new RelieApiError('Approvals are not available in standalone mode', 501);
+    },
+
+    updateGoal: async (id, patch = {}) => {
+      const goal = requireGoal(db, id);
+      const hasFields = ['title', 'doneWhen', 'nonGoals', 'maxOpen', 'autopilot'].some(
+        (k) => patch[k] !== undefined,
+      );
+      if (hasFields) {
+        updateGoalDb(db, goal.id, patch);
+      }
+      if (patch.status !== undefined && patch.status !== goal.status) {
+        const ok = isClosed(patch.status)
+          ? closeGoal(db, goal.id, patch.status)
+          : setGoalStatus(db, goal.id, patch.status, { reason: patch.reason ?? '' });
+        if (!ok) {
+          throw new RelieApiError(`Cannot transition goal #${goal.id} to ${patch.status}`, 400);
+        }
+      }
+      return { ok: true, goal: getGoal(db, goal.id) };
+    },
+
+    reopenGoal: async (id, reason = '') => {
+      const goal = requireGoal(db, id);
+      const ok = reopenGoalDb(db, goal.id, reason);
+      if (!ok) {
+        throw new RelieApiError(`Cannot reopen goal #${goal.id}`, 400);
+      }
+      return { ok: true, goal: getGoal(db, goal.id) };
+    },
+
+    promoteProposal: async (id, { doneWhen = '', nonGoals = '' } = {}) => {
+      const pid = Number(id);
+      if (!Number.isInteger(pid) || pid <= 0) {
+        throw new RelieApiError(`Invalid proposal id: ${id}`, 400);
+      }
+      const taken = takeProposal(db, pid);
+      if (!taken) {
+        throw new RelieApiError(`Proposal #${id} not found`, 404);
+      }
+      const session = taken.session ? getSession(db, taken.session) : null;
+      const goalId = addGoal(db, {
+        project: session?.project ?? null,
+        title: taken.text,
+        doneWhen,
+        nonGoals,
+      });
+      return { goalId };
+    },
+
+    gateDiff: async () => {
+      throw new RelieApiError('Gate diff is not available in standalone mode', 501);
+    },
+
+    gateCommit: async () => {
+      throw new RelieApiError('Gate commit is not available in standalone mode', 501);
+    },
+
+    dismissParked: async (id) => {
+      const pid = Number(id);
+      if (!Number.isInteger(pid) || pid <= 0) {
+        throw new RelieApiError(`Invalid parked id: ${id}`, 400);
+      }
+      const taken = takeParked(db, pid);
+      if (!taken) {
+        throw new RelieApiError(`Parked item #${id} not found`, 404);
+      }
+      return { ok: true };
+    },
+
+    listTasks: async ({ all = false } = {}) => {
+      if (!all) return listTasks(db);
+      return db
+        .prepare(
+          `SELECT id, title, due, due_time AS dueTime, priority,
+                  session_id AS session, project, goal_id AS goal, created_at AS createdAt,
+                  done_at AS doneAt, archived
+           FROM tasks
+           ORDER BY done_at IS NOT NULL, due IS NULL, due, priority DESC, id`,
+        )
+        .all()
+        .map((r) => ({ ...r }));
+    },
+
+    completeTask: async (id, done = true) => {
+      const tid = Number(id);
+      if (!Number.isInteger(tid) || tid <= 0) {
+        throw new RelieApiError(`Invalid task id: ${id}`, 400);
+      }
+      if (done) {
+        const ok = completeTask(db, tid);
+        if (!ok) throw new RelieApiError(`Task #${id} not found or already done`, 404);
+      } else {
+        const res = db.prepare('UPDATE tasks SET done_at = NULL WHERE id = ?1').run(tid);
+        if (res.changes !== 1) throw new RelieApiError(`Task #${id} not found`, 404);
+      }
+      return { ok: true };
+    },
+
+    limits: async () => {
+      try {
+        const rows = db
+          .prepare(
+            `SELECT engine, pool, win, remaining, status, resets_at, updated_at
+             FROM usage_limits
+             ORDER BY engine, updated_at DESC`,
+          )
+          .all();
+        const out = {};
+        for (const row of rows) {
+          if (!out[row.engine]) {
+            out[row.engine] = {
+              pool: row.pool,
+              win: row.win,
+              remaining: row.remaining,
+              status: row.status,
+              resetsAt: row.resets_at ?? null,
+              updatedAt: row.updated_at,
+            };
+          }
+        }
+        return out;
+      } catch {
+        return {};
+      }
+    },
+  };
+}

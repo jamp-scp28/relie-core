@@ -3,6 +3,7 @@ import { buildBrief } from '../../app/brief.mjs';
 import { runChat } from '../../app/chat.mjs';
 import { runCockpit, snapshotCockpit } from '../../app/cockpit.mjs';
 import { createApi } from '../../infra/api.mjs';
+import { createStandaloneApi } from '../../infra/standalone-api.mjs';
 import { runResume } from '../../app/resume.mjs';
 import { decide, listParked, listProposals } from '../../infra/db/board.mjs';
 import {
@@ -37,6 +38,7 @@ function parsePositiveInt(raw, label) {
 export function isReadOnlyCommand(positionals, values = {}) {
   const [cmd, sub] = positionals;
   if (cmd === 'cockpit') return Boolean(values?.snapshot);
+  if (cmd === 'chat') return false;
   if (cmd === 'decide') return false;
   if (cmd === 'goal' && (sub === 'add' || sub === 'status' || sub === 'note')) {
     return false;
@@ -213,10 +215,16 @@ async function handleChat(db, positionals, _values, _json, ctx = {}) {
   const id = positionals[1];
   if (!id) throw new CliError('Usage: relie chat <id>');
   if (!getSession(db, id)) throw new CliError(`Session not found: ${id}`);
+  let api = ctx.api;
+  if (!api) {
+    const httpApi = createApi({ workspace: ctx.workspace });
+    api = httpApi.available() ? httpApi : createStandaloneApi({ db, workspace: ctx.workspace });
+  }
   await runChat({
     db,
     id,
-    api: ctx.api ?? createApi({ workspace: ctx.workspace }),
+    api,
+    workspace: ctx.workspace,
     stdin: ctx.stdin,
     stdout: ctx.stdout,
   });

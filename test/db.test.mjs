@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createFixture, SCHEMA_SQL } from './fixtures/schema.mjs';
-import { openDb, SUPPORTED_SCHEMA, SchemaTooNewError } from '../src/infra/db/mod.mjs';
+import { openDb, SUPPORTED_SCHEMA, SchemaTooNewError, getDataVersion } from '../src/infra/db/mod.mjs';
 import { findWorkspace, dbPath } from '../src/domain/paths.mjs';
 
 function withTempDir(fn) {
@@ -85,6 +85,27 @@ describe('DB foundation', () => {
         assert.throws(() => ro.exec("INSERT INTO notes (text, created_at, updated_at) VALUES ('x', 't', 't')"));
       } finally {
         ro.close();
+      }
+    });
+  });
+
+  it('getDataVersion returns integer and increments when another connection commits', () => {
+    withTempDir((dir) => {
+      const file = dbPath(dir);
+      const reader = openDb(file);
+      const writer = openDb(file);
+      try {
+        writer.exec(SCHEMA_SQL);
+        writer.exec(`PRAGMA user_version = ${SUPPORTED_SCHEMA}`);
+        const v1 = getDataVersion(reader);
+        assert.equal(Number.isInteger(v1), true);
+
+        writer.exec("INSERT INTO notes (text, created_at, updated_at) VALUES ('hi', 't', 't')");
+        const v2 = getDataVersion(reader);
+        assert.equal(v2 > v1, true);
+      } finally {
+        writer.close();
+        reader.close();
       }
     });
   });
