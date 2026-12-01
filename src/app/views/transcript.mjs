@@ -1,0 +1,212 @@
+const ANSI = {
+  reset: '\x1b[0m',
+  bold: '\x1b[1m',
+  dim: '\x1b[2m',
+  green: '\x1b[32m',
+  cyan: '\x1b[36m',
+  yellow: '\x1b[33m',
+  magenta: '\x1b[35m',
+};
+
+const ROLE_COLORS = {
+  user: ANSI.cyan,
+  assistant: ANSI.green,
+  system: ANSI.yellow,
+  tool: ANSI.magenta,
+};
+
+const HEADER_LINES = 2;
+const FOOTER_LINES = 2;
+const DEFAULT_WIDTH = 80;
+const DEFAULT_HEIGHT = 24;
+
+/**
+ * Word-wraps plain text into lines no wider than `width`.
+ * Preserves explicit newlines and hard-wraps words longer than `width`.
+ */
+export function wrapText(text, width) {
+  const maxW = Math.max(1, Math.floor(width || DEFAULT_WIDTH));
+  const raw = String(text ?? '').replace(/\r\n/g, '\n');
+  const paragraphs = raw.split('\n');
+  const out = [];
+
+  for (const para of paragraphs) {
+    if (para.length === 0) {
+      out.push('');
+      continue;
+    }
+
+    const words = para.trim().split(/\s+/).filter(Boolean);
+    if (words.length === 0) {
+      out.push('');
+      continue;
+    }
+
+    let line = '';
+    for (const word of words) {
+      if (word.length > maxW) {
+        if (line.length > 0) {
+          out.push(line);
+          line = '';
+        }
+        for (let i = 0; i < word.length; i += maxW) {
+          const chunk = word.slice(i, i + maxW);
+          if (chunk.length === maxW) {
+            out.push(chunk);
+          } else {
+            line = chunk;
+          }
+        }
+        continue;
+      }
+
+      if (line.length === 0) {
+        line = word;
+      } else if (line.length + 1 + word.length <= maxW) {
+        line += ` ${word}`;
+      } else {
+        out.push(line);
+        line = word;
+      }
+    }
+
+    if (line.length > 0) {
+      out.push(line);
+    }
+  }
+
+  return out;
+}
+
+function formatRoleLabel(role) {
+  const name = String(role || 'unknown');
+  const color = ROLE_COLORS[name.toLowerCase()] ?? ANSI.yellow;
+  return `${ANSI.bold}${color}${name}:${ANSI.reset}`;
+}
+
+/**
+ * Builds the wrapped, role-labelled body lines for a list of turns.
+ */
+export function buildTranscriptLines(turns, width = DEFAULT_WIDTH) {
+  const list = Array.isArray(turns) ? turns : [];
+  if (list.length === 0) {
+    return [`${ANSI.dim}(no turns)${ANSI.reset}`];
+  }
+
+  const contentWidth = Math.max(1, Math.floor(width || DEFAULT_WIDTH) - 2);
+  const lines = [];
+
+  for (let i = 0; i < list.length; i += 1) {
+    const turn = list[i] ?? {};
+    lines.push(formatRoleLabel(turn.role));
+    const wrapped = wrapText(turn.text ?? '', contentWidth);
+    for (const w of wrapped) {
+      lines.push(w === '' ? '' : `  ${w}`);
+    }
+    if (i < list.length - 1) {
+      lines.push('');
+    }
+  }
+
+  return lines;
+}
+
+function truncatePlain(str, maxWidth) {
+  const text = String(str ?? '');
+  if (text.length <= maxWidth) return text;
+  if (maxWidth <= 1) return text.slice(0, maxWidth);
+  return `${text.slice(0, maxWidth - 1)}…`;
+}
+
+/**
+ * Pure renderer for the session transcript view.
+ * Returns an ANSI frame string with header (title/engine/status),
+ * role-labelled word-wrapped turns, and footer.
+ */
+export function renderTranscript({
+  session = {},
+  turns = [],
+  scroll = 0,
+  height = DEFAULT_HEIGHT,
+  width = DEFAULT_WIDTH,
+} = {}) {
+  const w = Math.max(10, Math.floor(width || DEFAULT_WIDTH));
+  const h = Math.max(HEADER_LINES + FOOTER_LINES + 1, Math.floor(height || DEFAULT_HEIGHT));
+  const bodyHeight = h - HEADER_LINES - FOOTER_LINES;
+
+  const title = session?.shortTitle || session?.title || session?.id || 'Untitled';
+  const engine = session?.engine ?? 'unknown';
+  const status = session?.status ?? 'unknown';
+  const meta = `[${engine}] (${status})`;
+  const maxTitleWidth = Math.max(1, w - meta.length - 1);
+  const clippedTitle = truncatePlain(title, maxTitleWidth);
+
+  const rule = `${ANSI.dim}${'─'.repeat(w)}${ANSI.reset}`;
+  const header = [
+    `${ANSI.bold}${clippedTitle}${ANSI.reset} ${ANSI.dim}${meta}${ANSI.reset}`,
+    rule,
+  ];
+
+  const allBody = buildTranscriptLines(turns, w);
+  const maxScroll = Math.max(0, allBody.length - bodyHeight);
+  const clampedScroll = Math.max(0, Math.min(Math.floor(scroll || 0), maxScroll));
+  const visibleBody = allBody.slice(clampedScroll, clampedScroll + bodyHeight);
+  while (visibleBody.length < bodyHeight) {
+    visibleBody.push('');
+  }
+
+  const footer = [
+    rule,
+    `${ANSI.dim}↑/↓ PgUp/PgDn scroll · Esc back${ANSI.reset}`,
+  ];
+
+  return [...header, ...visibleBody, ...footer].join('\n');
+}
+
+/**
+ * Pure key handler for the transcript view.
+ * Returns the next state, or `{ back: true }` on Escape.
+ */
+export function transcriptKey(state = {}, key = {}) {
+  const name = typeof key === 'string' ? key : key?.name;
+  const sequence = typeof key === 'object' && key !== null ? key.sequence : undefined;
+
+  if (name === 'escape' || sequence === '\x1b') {
+    return { back: true };
+  }
+
+  const currentScroll = Math.max(0, Math.floor(state?.scroll ?? 0));
+  const h = Math.max(HEADER_LINES + FOOTER_LINES + 1, Math.floor(state?.height ?? DEFAULT_HEIGHT));
+  const bodyHeight = h - HEADER_LINES - FOOTER_LINES;
+  const pageStep = Math.max(1, Math.floor(state?.pageSize ?? bodyHeight));
+
+  let maxScroll = state?.maxScroll;
+  if (typeof maxScroll !== 'number') {
+    if (Array.isArray(state?.turns)) {
+      const w = Math.max(10, Math.floor(state?.width ?? DEFAULT_WIDTH));
+      maxScroll = Math.max(0, buildTranscriptLines(state.turns, w).length - bodyHeight);
+    } else {
+      maxScroll = Number.POSITIVE_INFINITY;
+    }
+  }
+
+  let nextScroll = currentScroll;
+  if (name === 'up') {
+    nextScroll = currentScroll - 1;
+  } else if (name === 'down') {
+    nextScroll = currentScroll + 1;
+  } else if (name === 'pageup') {
+    nextScroll = currentScroll - pageStep;
+  } else if (name === 'pagedown') {
+    nextScroll = currentScroll + pageStep;
+  } else if (name === 'home') {
+    nextScroll = 0;
+  } else if (name === 'end' && Number.isFinite(maxScroll)) {
+    nextScroll = maxScroll;
+  } else {
+    return state;
+  }
+
+  const clamped = Math.max(0, Math.min(nextScroll, maxScroll));
+  return { ...state, scroll: clamped };
+}
