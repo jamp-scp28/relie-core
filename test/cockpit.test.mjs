@@ -29,6 +29,7 @@ describe('resume', () => {
     assert.deepEqual(resumeCommand({ engine: 'claude', cliId: 'abc-123' }), {
       cmd: 'claude',
       args: ['--resume', 'abc-123'],
+      cwd: null,
     });
     assert.equal(resumeCommand({ engine: 'claude', cliId: null }), null);
     assert.equal(resumeCommand({ engine: 'claude', cliId: '' }), null);
