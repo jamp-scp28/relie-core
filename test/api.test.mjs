@@ -202,6 +202,106 @@ describe('createApi', () => {
     assert.equal(calls[0].url, 'http://127.0.0.1:4321/api/limits');
   });
 
+  it('approveProposal and dismissProposal call /proposals/:id/approve and DELETE /proposals/:id', async () => {
+    const { fetchImpl, calls } = mockFetch(() => ({ json: { ok: true, session: 's-new' } }));
+    const api = createApi({ access: ACCESS, fetchImpl });
+
+    await api.approveProposal(7, { details: 'use strict mode', engine: 'agy', fresh: true });
+    assert.equal(calls[0].method, 'POST');
+    assert.equal(calls[0].url, 'http://127.0.0.1:4321/api/proposals/7/approve');
+    assert.deepEqual(calls[0].body, { details: 'use strict mode', engine: 'agy', fresh: true });
+
+    await api.approveProposal(8);
+    assert.equal(calls[1].url, 'http://127.0.0.1:4321/api/proposals/8/approve');
+    assert.deepEqual(calls[1].body, {});
+
+    await api.dismissProposal(7);
+    assert.equal(calls[2].method, 'DELETE');
+    assert.equal(calls[2].url, 'http://127.0.0.1:4321/api/proposals/7');
+  });
+
+  it('listBatches, getBatch, and startBatch call /batches endpoints', async () => {
+    const batch = { id: 12, goalId: 42, status: 'running' };
+    const { fetchImpl, calls } = mockFetch(({ method, url }) => {
+      if (method === 'GET' && url.includes('/batches/12')) return { json: { batch } };
+      if (method === 'GET') return { json: { batches: [batch] } };
+      return { json: { batch } };
+    });
+    const api = createApi({ access: ACCESS, fetchImpl });
+
+    assert.deepEqual(await api.listBatches(), [batch]);
+    assert.equal(calls[0].method, 'GET');
+    assert.equal(calls[0].url, 'http://127.0.0.1:4321/api/batches');
+
+    assert.deepEqual(await api.listBatches(42), [batch]);
+    assert.equal(calls[1].url, 'http://127.0.0.1:4321/api/batches?goalId=42');
+
+    assert.deepEqual(await api.getBatch(12), batch);
+    assert.equal(calls[2].method, 'GET');
+    assert.equal(calls[2].url, 'http://127.0.0.1:4321/api/batches/12');
+
+    const req = { goalId: 42, tasks: [{ title: 'Worker 1' }] };
+    assert.deepEqual(await api.startBatch(req), { batch });
+    assert.equal(calls[3].method, 'POST');
+    assert.equal(calls[3].url, 'http://127.0.0.1:4321/api/batches');
+    assert.deepEqual(calls[3].body, req);
+  });
+
+  it('mergeBatch, cancelBatch, and resolveBatch POST to /batches/:id/{merge,cancel,resolve}', async () => {
+    const { fetchImpl, calls } = mockFetch(() => ({ json: { ok: true } }));
+    const api = createApi({ access: ACCESS, fetchImpl });
+
+    await api.mergeBatch(12);
+    assert.equal(calls[0].method, 'POST');
+    assert.equal(calls[0].url, 'http://127.0.0.1:4321/api/batches/12/merge');
+    assert.deepEqual(calls[0].body, {});
+
+    await api.cancelBatch(12);
+    assert.equal(calls[1].method, 'POST');
+    assert.equal(calls[1].url, 'http://127.0.0.1:4321/api/batches/12/cancel');
+    assert.deepEqual(calls[1].body, {});
+
+    await api.resolveBatch(12);
+    assert.equal(calls[2].method, 'POST');
+    assert.equal(calls[2].url, 'http://127.0.0.1:4321/api/batches/12/resolve');
+    assert.deepEqual(calls[2].body, {});
+  });
+
+  it('listReviews, startReview, fixWave, and reviewProfiles call batch review endpoints', async () => {
+    const reviewsPayload = { batchId: 12, status: 'completed', reviews: [{ id: 99 }] };
+    const profiles = [{ name: 'security', description: 'Security audit' }];
+    const { fetchImpl, calls } = mockFetch(({ method, url }) => {
+      if (method === 'GET' && url.endsWith('/review/profiles')) return { json: { profiles } };
+      if (method === 'GET') return { json: reviewsPayload };
+      return { json: { ok: true } };
+    });
+    const api = createApi({ access: ACCESS, fetchImpl });
+
+    assert.deepEqual(await api.listReviews(12), reviewsPayload);
+    assert.equal(calls[0].method, 'GET');
+    assert.equal(calls[0].url, 'http://127.0.0.1:4321/api/batches/12/reviews');
+
+    await api.startReview(12, { profile: 'security', engine: 'claude', model: 'opus' });
+    assert.equal(calls[1].method, 'POST');
+    assert.equal(calls[1].url, 'http://127.0.0.1:4321/api/batches/12/reviews');
+    assert.deepEqual(calls[1].body, { profile: 'security', engine: 'claude', model: 'opus' });
+
+    await api.startReview(12);
+    assert.deepEqual(calls[2].body, {});
+
+    await api.fixWave(12, 99);
+    assert.equal(calls[3].method, 'POST');
+    assert.equal(calls[3].url, 'http://127.0.0.1:4321/api/batches/12/fix');
+    assert.deepEqual(calls[3].body, { reviewId: 99 });
+
+    await api.fixWave(12);
+    assert.deepEqual(calls[4].body, {});
+
+    assert.deepEqual(await api.reviewProfiles(), profiles);
+    assert.equal(calls[5].method, 'GET');
+    assert.equal(calls[5].url, 'http://127.0.0.1:4321/api/review/profiles');
+  });
+
   it('propagates HTTP error status in RelieApiError', async () => {
     const { fetchImpl } = mockFetch(() => ({ status: 404, json: { error: 'No such task' } }));
     const api = createApi({ access: ACCESS, fetchImpl });
