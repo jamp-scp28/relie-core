@@ -1,0 +1,11 @@
+{
+  "name": "relie-core",
+  "version": "0.1.0",
+  "description": "Relie's brain as a Node CLI: reads and writes the same relie.db as the desktop app.",
+  "type": "module",
+  "bin": { "relie": "bin/relie.mjs" },
+  "engines": { "node": ">=22.5" },
+  "scripts": { "test": "node --test" },
+  "license": "UNLICENSED",
+  "private": true
+}
