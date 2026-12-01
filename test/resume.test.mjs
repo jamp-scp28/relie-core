@@ -56,19 +56,19 @@ describe('resumeCommand', () => {
     );
   });
 
-  it('returns agy --conversation with cliId and cwd=workspace', () => {
+  it('returns agy --conversation with cliId, --add-dir per dir and cwd=workspace', () => {
     assert.deepEqual(
       resumeCommand(
         {
           engine: 'agy',
           cliId: 'conv-uuid-1',
-          dirs: ['C:\\repos\\ignored'],
+          dirs: ['C:\\repos\\app', '', null],
         },
         { workspace: 'C:\\workspace' },
       ),
       {
         cmd: 'agy',
-        args: ['--conversation', 'conv-uuid-1'],
+        args: ['--conversation', 'conv-uuid-1', '--add-dir', 'C:\\repos\\app'],
         cwd: 'C:\\workspace',
       },
     );
@@ -104,6 +104,14 @@ describe('runResume', () => {
     assert.equal(calls.length, 2);
     assert.deepEqual(calls[1].args, ['--resume', 'c-1', '--add-dir', '/d1']);
     assert.equal('cwd' in calls[1].opts, false);
+  });
+
+  it('strips nested Claude Code env markers from the spawned CLI', async () => {
+    const { spawn, calls } = makeFakeSpawn(0);
+    const env = { PATH: '/bin', CLAUDECODE: '1', CLAUDE_CODE_ENTRYPOINT: 'cli', ANTHROPIC_API_KEY: 'k' };
+    await runResume({ engine: 'claude', cliId: 'c-2' }, { spawn, env });
+    assert.deepEqual(calls[0].opts.env, { PATH: '/bin', ANTHROPIC_API_KEY: 'k' });
+    assert.equal(env.CLAUDECODE, '1', 'caller env is not mutated');
   });
 });
 
