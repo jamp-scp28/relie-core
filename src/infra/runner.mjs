@@ -1,5 +1,6 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { cleanChildEnv } from '../app/windows.mjs';
+import { clearActivity, parseActivityEvent, writeActivity } from './activity.mjs';
 import { addTurn, getSession, setCliId, setStatus } from './db/sessions.mjs';
 
 /**
@@ -111,6 +112,7 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
     try {
       child = spawn('claude', args, spawnOpts);
     } catch (err) {
+      clearActivity(workspace, id);
       setStatus(db, id, 'error');
       reject(err);
       drainNext(id);
@@ -121,6 +123,7 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
     active.set(id, state);
 
     let currentCliId = cliId || null;
+    let currentActivity = null;
     let stdoutBuf = '';
     let hasAssistantTurn = false;
     let hadError = false;
@@ -140,6 +143,12 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
       if (typeof event.session_id === 'string' && event.session_id.length > 0 && event.session_id !== currentCliId) {
         currentCliId = event.session_id;
         setCliId(db, id, currentCliId);
+      }
+
+      const nextActivity = parseActivityEvent(event, currentActivity);
+      if (nextActivity) {
+        currentActivity = nextActivity;
+        writeActivity(workspace, id, currentActivity);
       }
 
       if (event.type === 'assistant') {
@@ -183,6 +192,7 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
       settled = true;
       flushStdout();
       active.delete(id);
+      clearActivity(workspace, id);
 
       if (err) {
         setStatus(db, id, 'error');
@@ -257,6 +267,7 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
   function stop(id) {
     const state = active.get(id);
     clearQueue(id, 'stopped');
+    clearActivity(workspace, id);
     if (!state) return false;
     state.stopped = true;
     try {

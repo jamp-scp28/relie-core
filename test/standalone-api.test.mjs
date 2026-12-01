@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 
 import { createApi, RelieApiError } from '../src/infra/api.mjs';
+import { clearActivity, writeActivity } from '../src/infra/activity.mjs';
 import { addParked, listParked, listProposals } from '../src/infra/db/board.mjs';
 import { addGoal, closeGoal, getGoal } from '../src/infra/db/goals.mjs';
 import { createSession as createSessionDb, getSession } from '../src/infra/db/sessions.mjs';
@@ -251,6 +252,33 @@ describe('createStandaloneApi', () => {
       const lim = await api.limits();
       assert.equal(lim.claude.remaining, 0.85);
       assert.equal(lim.claude.status, 'ok');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('getActivity reads sidecar activity JSON for an existing session', async () => {
+    const db = createFixture();
+    const ws = mkdtempSync(join(tmpdir(), 'relie-standalone-act-'));
+    try {
+      createSessionDb(db, { id: 's-act', title: 'Activity test', engine: 'claude' });
+      const api = createStandaloneApi({ db, workspace: ws, runner: makeFakeRunner() });
+
+      assert.equal(await api.getActivity('s-act'), null);
+
+      const activity = {
+        activeStep: 'Running npm test',
+        bullets: ['Editing cockpit.mjs', 'Running npm test'],
+        filesChanged: ['src/app/cockpit.mjs'],
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      };
+      writeActivity(ws, 's-act', activity);
+      assert.deepEqual(await api.getActivity('s-act'), activity);
+
+      clearActivity(ws, 's-act');
+      assert.equal(await api.getActivity('s-act'), null);
+
+      await assert.rejects(() => api.getActivity('missing'), RelieApiError);
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
