@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { goalViewKey, renderGoalView } from '../src/app/views/goal.mjs';
+import { goalViewKey, isPushGate, renderGoalView } from '../src/app/views/goal.mjs';
 import { isEscapeKey, KEYPRESS_OPTS } from '../src/app/input.mjs';
 
 function stripAnsi(str) {
@@ -188,15 +188,19 @@ describe('goalViewKey', () => {
       type: 'gateAction',
       goal: state.goal,
       gates: state.gates,
+      gate: state.gates[0],
     });
     assert.deepEqual(
       goalViewKey(state, { name: 'g', sequence: 'G', shift: true }).intent,
-      { type: 'gateAction', goal: state.goal, gates: state.gates },
+      { type: 'gateAction', goal: state.goal, gates: state.gates, gate: state.gates[0] },
     );
 
-    // Lowercase a / g should not trigger autopilot / gate
+    // Lowercase a (when no steps) / g should not trigger autopilot / gate
     assert.equal(goalViewKey(state, 'a').intent, null);
     assert.equal(goalViewKey(state, 'g').intent, null);
+    assert.equal(goalViewKey(state, 'D').intent, null);
+    assert.equal(goalViewKey(state, 'B').intent, null);
+    assert.equal(goalViewKey(state, 'b').intent, null);
   });
 
   it('returns null intent for goal actions when no goal is present', () => {
@@ -268,6 +272,78 @@ describe('goalViewKey', () => {
     assert.equal(goalViewKey(state, '\x1bc').intent, null);
     assert.equal(goalViewKey(state, '\x1b[1;5C').intent, null);
     assert.equal(goalViewKey(state, { name: 'c', sequence: '\x1bc', meta: true }).intent, null);
+  });
+
+  it('renders Steps (with wave tags) and Batches (summarizeBatch) sections', () => {
+    const plain = stripAnsi(
+      renderGoalView({
+        goal: BASE_GOAL,
+        steps: [
+          { id: 10, text: '[Wave 1] Build goal view sections' },
+          { id: 11, text: '[Wave 2] Wire cockpit handlers' },
+        ],
+        batches: [
+          {
+            id: 42,
+            title: 'Goal #104 batch',
+            status: 'running',
+            tasks: [
+              { id: 1, wave: 1, status: 'done' },
+              { id: 2, wave: 1, status: 'running' },
+              { id: 3, wave: 2, status: 'queued' },
+            ],
+          },
+        ],
+        stepCursor: 1,
+      }),
+    );
+
+    assert.match(plain, /Steps \(2\) \(B batch draft\)/);
+    assert.match(plain, /  \[W1\] #10 Build goal view sections/);
+    assert.match(plain, /> \[W2\] #11 Wire cockpit handlers/);
+    assert.match(plain, /Batches \(1\) \(b latest\)/);
+    assert.match(plain, /• #42 \[running\] Goal #104 batch · 1\/3 \(33%\) · 1 running · W1:1\/2 W2:0\/1/);
+    assert.match(plain, /a approve · D dismiss · B batch draft · b batch/);
+  });
+
+  it('emits approveStep, dismissStep, openBatchDraft, openBatch, and selected gate', () => {
+    const s1 = { id: 10, text: '[Wave 1] Step one' };
+    const s2 = { id: 11, text: 'Step two' };
+    const b1 = { id: 42, status: 'running', tasks: [] };
+    const g1 = { id: 1, text: 'Commit files' };
+    const g2 = { id: 2, text: '[Gate] Push relie-core: 1 commit(s) ahead of origin/main.' };
+
+    const state = {
+      goal: BASE_GOAL,
+      sessions: [],
+      steps: [s1, s2],
+      stepCursor: 1,
+      batches: [b1],
+      gates: [g1, g2],
+      gateCursor: 1,
+      cursor: 0,
+    };
+
+    assert.deepEqual(goalViewKey(state, 'a').intent, { type: 'approveStep', goal: BASE_GOAL, step: s2 });
+    assert.deepEqual(goalViewKey(state, 'D').intent, { type: 'dismissStep', goal: BASE_GOAL, step: s2 });
+    assert.deepEqual(goalViewKey(state, 'B').intent, { type: 'openBatchDraft', goal: BASE_GOAL, steps: [s1, s2] });
+    assert.deepEqual(goalViewKey(state, 'b').intent, { type: 'openBatch', goal: BASE_GOAL, batch: b1 });
+    assert.deepEqual(goalViewKey(state, 'G').intent, {
+      type: 'gateAction',
+      goal: BASE_GOAL,
+      gates: [g1, g2],
+      gate: g2,
+    });
+
+    // B only offers draft when shouldOfferBatchRun is true (2+ steps or wave-tagged)
+    assert.equal(goalViewKey({ ...state, steps: [{ id: 12, text: 'Single plain step' }] }, 'B').intent, null);
+    assert.deepEqual(
+      goalViewKey({ ...state, steps: [{ id: 12, text: '[Wave 1] Single wave step' }] }, 'B').intent,
+      { type: 'openBatchDraft', goal: BASE_GOAL, steps: [{ id: 12, text: '[Wave 1] Single wave step' }] },
+    );
+
+    assert.equal(isPushGate(g2), true);
+    assert.equal(isPushGate(g1), false);
   });
 });
 

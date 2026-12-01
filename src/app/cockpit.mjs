@@ -1,5 +1,8 @@
 import readline from 'node:readline';
 import { createApi, modelSettingKey } from '../infra/api.mjs';
+import { buildBatchDraft, summarizeBatch } from '../domain/batches.mjs';
+import { getBatch, listBatches } from '../infra/db/batches.mjs';
+import { listProposals } from '../infra/db/board.mjs';
 import { getDataVersion } from '../infra/db/mod.mjs';
 import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import {
@@ -19,8 +22,9 @@ import { composeKey, newComposer, renderComposer } from './compose.mjs';
 import { buildSources, isEscapeKey, KEYPRESS_OPTS } from './input.mjs';
 import { resumeCommand, runResume } from './resume.mjs';
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
+import { batchDraftKey, batchViewKey, renderBatchDraft, renderBatchView } from './views/batch.mjs';
 import { activeGoals, goalsKey, renderGoalsView } from './views/goals.mjs';
-import { goalViewKey, renderGoalView } from './views/goal.mjs';
+import { goalViewKey, isPushGate, renderGoalView } from './views/goal.mjs';
 import { GENERAL, buildSessionList, jumpProject, nextGoalFilter, renderSessionList } from './views/sessions.mjs';
 import { renderTranscript, transcriptKey } from './views/transcript.mjs';
 import { openChatWindow, openInNewWindow } from './windows.mjs';
@@ -119,7 +123,7 @@ function readGoalsState(db, prevState = null) {
   return { goals, cursor };
 }
 
-function readGoalDetailState(db, goalId, prevSessions = [], prevCursor = 0) {
+function readGoalDetailState(db, goalId, prevState = null) {
   const goal = getGoal(db, goalId);
   if (!goal) return null;
   const sessions = db
@@ -128,8 +132,26 @@ function readGoalDetailState(db, goalId, prevSessions = [], prevCursor = 0) {
     .map(mapSession);
   const claims = listGoalClaims(db, goalId);
   const gates = listGoalGates(db, goalId);
-  const cursor = sessions.length === 0 ? 0 : Math.max(0, keepCursorById(prevSessions, prevCursor, sessions, (s) => s.id));
-  return { goal, sessions, claims, gates, cursor };
+  const steps = safe(() => listProposals(db), []).filter((p) => p.goal === goalId && p.kind !== 'gate');
+  const batches = safe(() => listBatches(db, goalId), []);
+  const cursor = sessions.length === 0 ? 0 : Math.max(0, keepCursorById(prevState?.sessions ?? [], prevState?.cursor ?? 0, sessions, (s) => s.id));
+  const stepCursor = steps.length === 0 ? 0 : Math.max(0, keepCursorById(prevState?.steps ?? [], prevState?.stepCursor ?? 0, steps, (s) => s.id));
+  const gateCursor = gates.length === 0 ? 0 : Math.max(0, keepCursorById(prevState?.gates ?? [], prevState?.gateCursor ?? 0, gates, (g) => g.id));
+  return { goal, sessions, claims, gates, steps, batches, cursor, stepCursor, gateCursor };
+}
+
+function buildBatchDetailState(batch, prev = null) {
+  if (!batch) return null;
+  const tasks = Array.isArray(batch.tasks) ? batch.tasks : [];
+  const prevTasks = Array.isArray(prev?.batch?.tasks) ? prev.batch.tasks : [];
+  const cursor = tasks.length === 0 ? 0 : Math.max(0, keepCursorById(prevTasks, prev?.cursor ?? 0, tasks, (t) => t.id));
+  const reviews = Array.isArray(batch.reviews) ? batch.reviews : [];
+  const latestReview = reviews.length > 0 ? reviews[reviews.length - 1] : (prev?.summary?.latestReview ?? null);
+  const summary = {
+    ...summarizeBatch(batch),
+    ...(latestReview ? { latestReview } : {}),
+  };
+  return { batch, summary, cursor };
 }
 
 function formatEngineLimit(engine, info) {
@@ -273,6 +295,27 @@ export function render(state = {}) {
     });
     const extra = renderPromptOrStatus(state?.prompt, state?.statusMessage);
     return extra ? `${frame}\n${extra}` : frame;
+  }
+  if (state?.batchDraft) {
+    return renderBatchDraft({
+      ...state.batchDraft,
+      height: state.height,
+      width: state.width,
+      statusMessage: state.prompt
+        ? formatPrompt(state.prompt)
+        : (state.statusMessage ?? ''),
+    });
+  }
+  if (state?.batchDetail) {
+    return renderBatchView({
+      ...state.batchDetail,
+      height: state.height,
+      width: state.width,
+      frame: state.frame ?? 0,
+      statusMessage: state.prompt
+        ? formatPrompt(state.prompt)
+        : (state.statusMessage ?? ''),
+    });
   }
   if (state?.goalDetail) {
     return renderGoalView({
@@ -497,6 +540,8 @@ export async function runCockpit({
   let goalsState = readGoalsState(db);
   let transcript = null;
   let goalDetail = null;
+  let batchDraft = null;
+  let batchDetail = null;
   let showApprovals = false;
   let approvalsState = {
     approvals: [],
@@ -535,6 +580,12 @@ export async function runCockpit({
     return [...ids];
   };
 
+  const hasRunningBatch = () => {
+    if (batchDetail?.batch?.status === 'running') return true;
+    if (goalDetail?.batches?.some((b) => b.status === 'running')) return true;
+    return safe(() => listBatches(db).some((b) => b.status === 'running'), false);
+  };
+
   const reread = () => {
     sessionsState = readSessionsState(db, view, sessionsState.items, sessionsState.cursor);
   };
@@ -546,7 +597,13 @@ export async function runCockpit({
     reread();
     goalsState = readGoalsState(db, goalsState);
     if (goalDetail) {
-      goalDetail = readGoalDetailState(db, goalDetail.goal.id, goalDetail.sessions, goalDetail.cursor);
+      goalDetail = readGoalDetailState(db, goalDetail.goal.id, goalDetail);
+    }
+    if (batchDetail) {
+      const updatedBatch = safe(() => getBatch(db, batchDetail.batch.id), null);
+      if (updatedBatch) {
+        batchDetail = buildBatchDetailState(updatedBatch, batchDetail);
+      }
     }
     if (transcript) {
       const updated = getSession(db, transcript.session.id);
@@ -583,6 +640,40 @@ export async function runCockpit({
       if (limRes.status === 'fulfilled') {
         limits = limRes.value ?? null;
       }
+      if (goalDetail && typeof api.listBatches === 'function') {
+        try {
+          const remoteBatches = await api.listBatches(goalDetail.goal.id);
+          if (Array.isArray(remoteBatches) && remoteBatches.length > 0) {
+            goalDetail = { ...goalDetail, batches: remoteBatches };
+          }
+        } catch {
+          // ignore transient batch list errors during background refresh
+        }
+      }
+      if (batchDetail && typeof api.getBatch === 'function') {
+        try {
+          const [remoteBatch, reviewsRes] = await Promise.all([
+            api.getBatch(batchDetail.batch.id),
+            typeof api.listReviews === 'function' ? api.listReviews(batchDetail.batch.id).catch(() => null) : Promise.resolve(null),
+          ]);
+          if (remoteBatch) {
+            const nextState = buildBatchDetailState(remoteBatch, batchDetail);
+            if (reviewsRes && typeof reviewsRes === 'object') {
+              const reviews = Array.isArray(reviewsRes.reviews) ? reviewsRes.reviews : (remoteBatch.reviews ?? []);
+              const latestReview = reviews.length > 0 ? reviews[reviews.length - 1] : nextState.summary.latestReview;
+              nextState.summary = {
+                ...nextState.summary,
+                ...(reviewsRes.preflight ? { preflight: reviewsRes.preflight } : {}),
+                ...(reviewsRes.riskTier ? { riskTier: reviewsRes.riskTier } : {}),
+                ...(latestReview ? { latestReview } : {}),
+              };
+            }
+            batchDetail = nextState;
+          }
+        } catch {
+          // ignore transient batch fetch errors during background refresh
+        }
+      }
     }
     if (typeof api.getActivity === 'function') {
       const ids = runningSessionIds();
@@ -616,6 +707,10 @@ export async function runCockpit({
       frame = render({ approvalsOverlay: approvalsState, statusMessage });
     } else if (transcript) {
       frame = render({ transcript, statusMessage, prompt, ...size });
+    } else if (batchDraft) {
+      frame = render({ batchDraft, statusMessage, prompt, ...size });
+    } else if (batchDetail) {
+      frame = render({ batchDetail, statusMessage, prompt, frame: spinnerFrame, ...size });
     } else if (goalDetail) {
       frame = render({ goalDetail, statusMessage, prompt, now: Date.now(), activity, frame: spinnerFrame, ...size });
     } else if (tab === 'goals') {
@@ -656,14 +751,14 @@ export async function runCockpit({
   };
 
   const syncSpinner = () => {
-    if (runningSessionIds().length > 0) {
+    if (runningSessionIds().length > 0 || hasRunningBatch()) {
       if (!spinnerTimer) {
         spinnerTimer = setInterval(() => {
-          if (runningSessionIds().length === 0) {
+          if (runningSessionIds().length === 0 && !hasRunningBatch()) {
             stopSpinner();
             return;
           }
-          if (busy || composer || help || showApprovals || transcript) return;
+          if (busy || composer || help || showApprovals || transcript || batchDraft) return;
           spinnerFrame = (spinnerFrame + 1) % 10;
           draw();
         }, 150);
@@ -888,7 +983,9 @@ export async function runCockpit({
         ? setInterval(async () => {
             if (busy || composer || help) return;
             if (api?.isStandalone) {
-              const hasRunning = sessionsState.items.some((it) => it.session?.status === 'running');
+              const hasRunning =
+                sessionsState.items.some((it) => it.session?.status === 'running') ||
+                hasRunningBatch();
               if (!hasRunning) {
                 const nextVer = safe(() => getDataVersion(db), null);
                 if (nextVer !== null && nextVer === lastDataVersion) return;
@@ -1000,7 +1097,7 @@ export async function runCockpit({
         return;
       }
 
-      const isQuit = !showApprovals && !transcript && !goalDetail && (str === 'q' || key.name === 'q');
+      const isQuit = !showApprovals && !transcript && !goalDetail && !batchDraft && !batchDetail && (str === 'q' || key.name === 'q');
       if (isQuit) {
         cleanup();
         resolve();
@@ -1078,6 +1175,137 @@ export async function runCockpit({
         return;
       }
 
+      if (batchDraft) {
+        const { state: nextDraft, intent } = batchDraftKey(batchDraft, keyInput);
+        batchDraft = nextDraft;
+        if (!intent) {
+          draw();
+          return;
+        }
+        if (intent.type === 'cancel') {
+          batchDraft = null;
+          statusMessage = '';
+          draw();
+          return;
+        }
+        if (intent.type === 'launchBatch') {
+          const draft = intent.draft;
+          const activeTasks = (draft?.tasks ?? []).filter((t) => !(t?.skip ?? t?.skipped));
+          if (activeTasks.length === 0) {
+            statusMessage = 'No active tasks in draft';
+            draw();
+            return;
+          }
+          if (!apiReady()) {
+            statusMessage = 'Relie server is not running (no API connection)';
+            draw();
+            return;
+          }
+          busy = true;
+          try {
+            const created = await api.startBatch({
+              goalId: draft.goalId ?? null,
+              sourceSessionId: draft.sourceSessionId ?? null,
+              title: draft.title ?? '',
+              maxConcurrency: Math.max(1, Number(draft.concurrency ?? draft.maxConcurrency) || 3),
+              tasks: activeTasks.map((t) => ({
+                ...(t.proposalId != null ? { proposalId: t.proposalId } : {}),
+                title: t.title,
+                prompt: t.prompt,
+                wave: Math.max(1, Number(t.wave) || 1),
+                ...(t.engine ? { engine: t.engine } : {}),
+              })),
+            });
+            const startedBatch = created?.batch ?? (created?.id != null ? safe(() => getBatch(db, created.id), null) : null);
+            batchDraft = null;
+            if (startedBatch) {
+              batchDetail = buildBatchDetailState(startedBatch);
+            }
+            const batchId = startedBatch?.id ?? created?.id;
+            statusMessage = batchId != null ? `Started batch #${batchId}` : 'Started batch';
+            refreshDb();
+            await refreshRemote();
+          } catch (err) {
+            statusMessage = `Launch batch failed: ${err?.message ?? err}`;
+          } finally {
+            busy = false;
+            draw();
+          }
+        }
+        return;
+      }
+
+      if (batchDetail) {
+        const { state: nextBatch, intent } = batchViewKey(batchDetail, keyInput);
+        batchDetail = nextBatch;
+        if (!intent) {
+          draw();
+          return;
+        }
+        if (intent.type === 'back') {
+          batchDetail = null;
+          statusMessage = '';
+          refreshDb();
+          draw();
+          return;
+        }
+        if (intent.type === 'viewTaskTranscript') {
+          if (!intent.sessionId) {
+            statusMessage = 'Task has no session yet';
+            draw();
+            return;
+          }
+          const sess = getSession(db, intent.sessionId) ?? {
+            id: intent.sessionId,
+            title: intent.task?.title ?? intent.sessionId,
+            engine: intent.task?.engine ?? 'claude',
+            status: intent.task?.status ?? 'idle',
+          };
+          transcript = {
+            session: sess,
+            turns: getTurns(db, intent.sessionId),
+            scroll: 0,
+          };
+          statusMessage = '';
+          draw();
+          return;
+        }
+        if (!apiReady()) {
+          statusMessage = 'Relie server is not running (no API connection)';
+          draw();
+          return;
+        }
+        busy = true;
+        try {
+          const bid = intent.batch.id;
+          if (intent.type === 'mergeBatch') {
+            await api.mergeBatch(bid);
+            statusMessage = `Merged batch #${bid}`;
+          } else if (intent.type === 'cancelBatch') {
+            await api.cancelBatch(bid);
+            statusMessage = `Cancelled batch #${bid}`;
+          } else if (intent.type === 'resolveBatch') {
+            await api.resolveBatch(bid);
+            statusMessage = `Resolved batch #${bid}`;
+          } else if (intent.type === 'reviewBatch') {
+            await api.startReview(bid);
+            statusMessage = `Started review for batch #${bid}`;
+          } else if (intent.type === 'fixBatch') {
+            const reviewId = batchDetail?.summary?.latestReview?.id ?? intent.batch?.reviews?.[intent.batch.reviews.length - 1]?.id ?? null;
+            await api.fixWave(bid, reviewId);
+            statusMessage = `Spawned fix wave for batch #${bid}`;
+          }
+          refreshDb();
+          await refreshRemote();
+        } catch (err) {
+          statusMessage = err?.message ?? String(err);
+        } finally {
+          busy = false;
+          draw();
+        }
+        return;
+      }
+
       if (goalDetail) {
         const { state: nextGoal, intent } = goalViewKey(goalDetail, keyInput);
         goalDetail = nextGoal;
@@ -1116,6 +1344,29 @@ export async function runCockpit({
         }
         if (intent.type === 'closeSession') {
           confirmCloseSession(intent.session);
+          return;
+        }
+        if (intent.type === 'openBatchDraft') {
+          const rawDraft = buildBatchDraft(intent.goal, intent.steps);
+          batchDraft = {
+            draft: {
+              ...rawDraft,
+              concurrency: rawDraft.maxConcurrency ?? 3,
+            },
+            cursor: 0,
+          };
+          statusMessage = '';
+          draw();
+          return;
+        }
+        if (intent.type === 'openBatch') {
+          batchDetail = buildBatchDetailState(intent.batch);
+          statusMessage = '';
+          draw();
+          if (apiReady()) {
+            await refreshRemote();
+            draw();
+          }
           return;
         }
         if (intent.type === 'setStatus') {
@@ -1175,13 +1426,31 @@ export async function runCockpit({
             }
             statusMessage = `Goal #${intent.goal.id} autopilot ${intent.autopilot ? 'on' : 'off'}`;
           } else if (intent.type === 'gateAction') {
-            if (!intent.gates || intent.gates.length === 0) {
+            const gate = intent.gate ?? intent.gates?.[0] ?? null;
+            if (!gate) {
               statusMessage = `No open gates for Goal #${intent.goal.id}`;
             } else if (!apiReady()) {
               statusMessage = 'Relie server is not running (no API connection)';
+            } else if (isPushGate(gate)) {
+              await api.approveProposal(gate.id);
+              statusMessage = `Approved push gate #${gate.id}`;
             } else {
-              await api.gateCommit(intent.gates[0].id);
-              statusMessage = `Committed gate #${intent.gates[0].id}`;
+              await api.gateCommit(gate.id);
+              statusMessage = `Committed gate #${gate.id}`;
+            }
+          } else if (intent.type === 'approveStep') {
+            if (!apiReady()) {
+              statusMessage = 'Relie server is not running (no API connection)';
+            } else {
+              await api.approveProposal(intent.step.id);
+              statusMessage = `Approved step #${intent.step.id}`;
+            }
+          } else if (intent.type === 'dismissStep') {
+            if (!apiReady()) {
+              statusMessage = 'Relie server is not running (no API connection)';
+            } else {
+              await api.dismissProposal(intent.step.id);
+              statusMessage = `Dismissed step #${intent.step.id}`;
             }
           }
           refreshDb();
