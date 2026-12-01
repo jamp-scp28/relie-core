@@ -952,4 +952,82 @@ describe('runCockpit', () => {
     stdin.write('q');
     await done;
   });
+
+  it('fetches getActivity for running sessions on refresh, passes activity and frame to sessions and goal views, and animates spinner only while running', async () => {
+    const db = createFixture();
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
+    const goalId = addGoal(db, { project: 'Relie', title: 'Live activity', now: '2026-01-01T10:00:00Z' });
+    createSession(db, {
+      id: 's-run',
+      title: 'Running Task',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T10:00:00Z',
+    });
+    setStatus(db, 's-run', 'running', '2026-01-01T10:01:00Z');
+    db.prepare('UPDATE sessions SET goal_id = ? WHERE id = ?').run(goalId, 's-run');
+
+    createSession(db, {
+      id: 's-idle',
+      title: 'Idle Task',
+      engine: 'claude',
+      project: 'Relie',
+      now: '2026-01-01T09:00:00Z',
+    });
+
+    const activityCalls = [];
+    const fakeApi = {
+      available: () => true,
+      listApprovals: async () => [],
+      limits: async () => null,
+      getActivity: async (id) => {
+        activityCalls.push(id);
+        return { activeStep: 'Running tests', files: ['a.mjs', 'b.mjs'] };
+      },
+    };
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const frames = [];
+    stdout.on('data', (chunk) => {
+      frames.push(stripAnsi(chunk.toString('utf8')));
+    });
+
+    const done = runCockpit({ db, api: fakeApi, stdin, stdout, refreshMs: 0 });
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    await wait(20);
+
+    // Only running session was queried for activity, and sessions view shows its activity line
+    assert.deepEqual(activityCalls, ['s-run']);
+    const initial = frames.at(-1) ?? '';
+    assert.match(initial, /⠋ \[RUNNING\] Running Task/);
+    assert.match(initial, /↳ Running tests · \+2 files/);
+
+    // 150ms spinner timer advances the spinner frame while a session is running
+    await wait(190);
+    const afterSpin = frames.at(-1) ?? '';
+    assert.match(afterSpin, /⠙ \[RUNNING\] Running Task/);
+
+    // Open Goal Detail with G -> also receives activity and spinner frame
+    stdin.write('G');
+    await wait(20);
+    const goalOut = frames.at(-1) ?? '';
+    assert.match(goalOut, new RegExp(`Goal #${goalId}`));
+    assert.match(goalOut, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Running Task/);
+    assert.match(goalOut, /↳ Running tests · \+2 files/);
+
+    // Esc back to Sessions, then stop the running session -> spinner stops redrawing
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await wait(20);
+    setStatus(db, 's-run', 'idle', '2026-01-01T10:02:00Z');
+    // Force a DB refresh via 'c' toggle so syncSpinner observes no running sessions
+    stdin.write('c');
+    await wait(20);
+    const countWhenIdle = frames.length;
+    await wait(220);
+    assert.equal(frames.length, countWhenIdle, 'expected spinner timer to stop when no session is running');
+
+    stdin.write('q');
+    await done;
+  });
 });

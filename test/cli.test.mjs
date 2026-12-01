@@ -298,7 +298,7 @@ describe('CLI commands', () => {
     await tick();
     stdin.write('\x1b[B');
     await tick();
-    stdin.write('\r');
+    stdin.write('R');
     await tick();
     stdin.write('q');
     const cockpitCode = await cockpitPromise;

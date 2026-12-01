@@ -278,7 +278,10 @@ export function render(state = {}) {
     return renderGoalView({
       ...state.goalDetail,
       height: state.height,
+      width: state.width,
       now: state.now ?? null,
+      activity: state.activity ?? null,
+      frame: state.frame ?? 0,
       statusMessage: state.prompt
         ? formatPrompt(state.prompt)
         : (state.statusMessage ?? ''),
@@ -340,7 +343,10 @@ export function render(state = {}) {
       ...renderSessionList(list, {
         cursor,
         height: bodyHeight,
+        width: state?.width ?? null,
         now: state?.now ?? null,
+        activity: state?.activity ?? null,
+        frame: state?.frame ?? 0,
         badgeForSession: (s) => triageBadge(findApprovalForSession(approvals, s.id) ?? s),
       })
     );
@@ -502,6 +508,9 @@ export async function runCockpit({
     answers: {},
   };
   let limits = null;
+  let activity = new Map();
+  let spinnerFrame = 0;
+  let spinnerTimer = null;
   let prompt = null;
   let composer = null;
   let sources = buildSources({ projects: safe(() => listProjects(db), []) });
@@ -510,6 +519,21 @@ export async function runCockpit({
   let busy = false;
 
   let lastDataVersion = api?.isStandalone ? safe(() => getDataVersion(db), null) : null;
+
+  const runningSessionIds = () => {
+    const ids = new Set();
+    for (const cat of sessionsState.tree ?? []) {
+      for (const proj of cat.projects ?? []) {
+        for (const s of proj.sessions ?? []) {
+          if (s?.status === 'running') ids.add(s.id);
+        }
+      }
+    }
+    for (const s of goalDetail?.sessions ?? []) {
+      if (s?.status === 'running') ids.add(s.id);
+    }
+    return [...ids];
+  };
 
   const reread = () => {
     sessionsState = readSessionsState(db, view, sessionsState.items, sessionsState.cursor);
@@ -532,30 +556,52 @@ export async function runCockpit({
         turns: getTurns(db, transcript.session.id),
       };
     }
+    syncSpinner();
   };
 
   const refreshRemote = async () => {
-    if (!apiReady() || api?.isStandalone) return;
-    const [aprRes, limRes] = await Promise.allSettled([
-      typeof api.listApprovals === 'function' ? api.listApprovals() : Promise.resolve([]),
-      typeof api.limits === 'function' ? api.limits() : Promise.resolve(null),
-    ]);
-    if (aprRes.status === 'fulfilled' && Array.isArray(aprRes.value)) {
-      const nextApprovals = aprRes.value;
-      const nextCursor = keepCursorById(
-        approvalsState.approvals,
-        approvalsState.cursor,
-        nextApprovals,
-        (a) => a.id
-      );
-      approvalsState = {
-        ...approvalsState,
-        approvals: nextApprovals,
-        cursor: Math.max(0, nextCursor),
-      };
+    if (!apiReady()) return;
+    if (!api?.isStandalone) {
+      const [aprRes, limRes] = await Promise.allSettled([
+        typeof api.listApprovals === 'function' ? api.listApprovals() : Promise.resolve([]),
+        typeof api.limits === 'function' ? api.limits() : Promise.resolve(null),
+      ]);
+      if (aprRes.status === 'fulfilled' && Array.isArray(aprRes.value)) {
+        const nextApprovals = aprRes.value;
+        const nextCursor = keepCursorById(
+          approvalsState.approvals,
+          approvalsState.cursor,
+          nextApprovals,
+          (a) => a.id
+        );
+        approvalsState = {
+          ...approvalsState,
+          approvals: nextApprovals,
+          cursor: Math.max(0, nextCursor),
+        };
+      }
+      if (limRes.status === 'fulfilled') {
+        limits = limRes.value ?? null;
+      }
     }
-    if (limRes.status === 'fulfilled') {
-      limits = limRes.value ?? null;
+    if (typeof api.getActivity === 'function') {
+      const ids = runningSessionIds();
+      if (ids.length === 0) {
+        activity = new Map();
+      } else {
+        const results = await Promise.allSettled(ids.map(async (id) => [id, await api.getActivity(id)]));
+        const nextActivity = new Map();
+        for (let i = 0; i < results.length; i += 1) {
+          const res = results[i];
+          const id = ids[i];
+          if (res.status === 'fulfilled') {
+            if (res.value[1] != null) nextActivity.set(id, res.value[1]);
+          } else if (activity.has(id)) {
+            nextActivity.set(id, activity.get(id));
+          }
+        }
+        activity = nextActivity;
+      }
     }
   };
 
@@ -571,7 +617,7 @@ export async function runCockpit({
     } else if (transcript) {
       frame = render({ transcript, statusMessage, prompt, ...size });
     } else if (goalDetail) {
-      frame = render({ goalDetail, statusMessage, prompt, now: Date.now(), ...size });
+      frame = render({ goalDetail, statusMessage, prompt, now: Date.now(), activity, frame: spinnerFrame, ...size });
     } else if (tab === 'goals') {
       frame = render({
         tab: 'goals',
@@ -594,10 +640,38 @@ export async function runCockpit({
         statusMessage,
         prompt,
         now: Date.now(),
+        activity,
+        frame: spinnerFrame,
         ...size,
       });
     }
     stdout.write(`${ANSI.clearScreen}${frame}\n`);
+  };
+
+  const stopSpinner = () => {
+    if (spinnerTimer) {
+      clearInterval(spinnerTimer);
+      spinnerTimer = null;
+    }
+  };
+
+  const syncSpinner = () => {
+    if (runningSessionIds().length > 0) {
+      if (!spinnerTimer) {
+        spinnerTimer = setInterval(() => {
+          if (runningSessionIds().length === 0) {
+            stopSpinner();
+            return;
+          }
+          if (busy || composer || help || showApprovals || transcript) return;
+          spinnerFrame = (spinnerFrame + 1) % 10;
+          draw();
+        }, 150);
+        spinnerTimer.unref?.();
+      }
+    } else {
+      stopSpinner();
+    }
   };
 
   let activeKeypress = null;
@@ -806,6 +880,7 @@ export async function runCockpit({
   }
 
   draw();
+  syncSpinner();
 
   return await new Promise((resolve) => {
     const timer =
@@ -829,6 +904,7 @@ export async function runCockpit({
 
     const cleanup = () => {
       if (timer) clearInterval(timer);
+      stopSpinner();
       if (activeKeypress) stdin.off('keypress', activeKeypress);
       activeKeypress = null;
       setRaw(stdin, false);

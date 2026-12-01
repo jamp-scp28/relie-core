@@ -365,4 +365,67 @@ describe('chat immediate running feedback', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('renderChat and runChat show ↳ activeStep under the header while running', async () => {
+    const runningFrame = stripAnsi(
+      renderChat({
+        session: { id: 's-act', title: 'Activity Chat', engine: 'claude', project: 'Relie', status: 'running' },
+        activity: { activeStep: 'Editing cockpit.mjs' },
+        width: 80,
+        height: 16,
+      }),
+    );
+    const runningLines = runningFrame.split('\n');
+    assert.match(runningLines[0], /Activity Chat .* ● running/);
+    assert.match(runningLines[1], /^↳ Editing cockpit\.mjs$/);
+    assert.match(runningLines[2], /^─+/);
+
+    const idleFrame = stripAnsi(
+      renderChat({
+        session: { id: 's-act', title: 'Activity Chat', engine: 'claude', project: 'Relie', status: 'idle' },
+        activity: { activeStep: 'Editing cockpit.mjs' },
+        width: 80,
+        height: 16,
+      }),
+    );
+    assert.doesNotMatch(idleFrame, /↳ Editing cockpit\.mjs/);
+
+    const db = createFixture();
+    const now = '2026-12-01T10:00:00.000Z';
+    createSession(db, { id: 'sess-act', title: 'Live Step', engine: 'claude', project: 'Engineering', now });
+    db.prepare("UPDATE sessions SET status = 'running' WHERE id = ?").run('sess-act');
+
+    let step = 'Reading files';
+    const api = {
+      available: () => true,
+      skills: async () => [],
+      links: async () => [],
+      plugins: async () => [],
+      listApprovals: async () => [],
+      getActivity: async () => ({ activeStep: step }),
+    };
+
+    const stdin = new PassThrough();
+    const stdout = makeCaptureStream();
+    const chatPromise = runChat({
+      db,
+      id: 'sess-act',
+      api,
+      stdin,
+      stdout,
+      refreshMs: 500,
+      activeRefreshMs: 25,
+      spinnerMs: 0,
+    });
+
+    await delay(30);
+    assert.match(stdout.lastPlain(), /↳ Reading files/);
+
+    step = 'Running tests';
+    await delay(50);
+    assert.match(stdout.lastPlain(), /↳ Running tests/);
+
+    stdin.write('\x03');
+    await chatPromise;
+  });
 });
