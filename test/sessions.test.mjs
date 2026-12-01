@@ -10,6 +10,7 @@ import {
   setStatus,
   setCliId,
   setSessionProject,
+  setSessionGoal,
   counts,
 } from '../src/infra/db/sessions.mjs';
 import {
@@ -131,6 +132,12 @@ describe('sessions', () => {
     assert.equal(setSessionProject(db, 's1', null), true);
     assert.equal(getSession(db, 's1').project, null);
     assert.equal(setSessionProject(db, 'nope', 'Alpha'), false);
+
+    assert.equal(setSessionGoal(db, 's1', 42), true);
+    assert.equal(getSession(db, 's1').goalId, 42);
+    assert.equal(setSessionGoal(db, 's1', null), true);
+    assert.equal(getSession(db, 's1').goalId, null);
+    assert.equal(setSessionGoal(db, 'nope', 42), false);
 
     db.prepare(
       "INSERT INTO documents (path, name, category, size, modified) VALUES ('a.md', 'a', 'cat', 10, '2026-01-01T00:00:00Z')"
