@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
 import { SPINNER_FRAMES, reconcilePendingTurns, renderChat, runChat } from '../src/app/chat.mjs';
+import { openDb, SUPPORTED_SCHEMA } from '../src/infra/db/mod.mjs';
 import { addTurn, createSession } from '../src/infra/db/sessions.mjs';
-import { createFixture } from './fixtures/schema.mjs';
+import { createFixture, SCHEMA_SQL } from './fixtures/schema.mjs';
 
 const stripAnsi = (s) => String(s).replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
 
@@ -269,5 +273,96 @@ describe('chat immediate running feedback', () => {
     assert.doesNotMatch(stdout2.lastPlain(), /draft/);
     stdin2.emit('keypress', '\x1b', { sequence: '\x1b' });
     await chat2;
+  });
+
+  it('falls back to standalone API when workspace has no api.json', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relie-chat-standalone-'));
+    const db = createFixture();
+    const now = '2026-12-01T10:00:00.000Z';
+    createSession(db, { id: 'sess-sa', title: 'Standalone Chat', engine: 'claude', project: 'Engineering', now });
+
+    try {
+      const stdin = new PassThrough();
+      const stdout = makeCaptureStream();
+      const chatPromise = runChat({
+        db,
+        id: 'sess-sa',
+        workspace: dir,
+        stdin,
+        stdout,
+        refreshMs: 0,
+      });
+
+      await delay(30);
+      assert.doesNotMatch(stdout.lastPlain(), /Relie is not running/);
+
+      stdin.write('\x03');
+      await chatPromise;
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips HTTP polling and gates idle DB refresh on getDataVersion when api.isStandalone', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relie-chat-dv-'));
+    const file = join(dir, 'relie.db');
+    const reader = openDb(file, { readonly: false });
+    const writer = openDb(file, { readonly: false });
+
+    try {
+      writer.exec(SCHEMA_SQL);
+      writer.exec(`PRAGMA user_version = ${SUPPORTED_SCHEMA}`);
+      const now = '2026-12-01T10:00:00.000Z';
+      createSession(writer, { id: 'sess-dv', title: 'DataVersion Chat', engine: 'claude', project: 'Engineering', now });
+      addTurn(writer, { session: 'sess-dv', role: 'user', text: 'First turn', now });
+
+      let approvalPolls = 0;
+      const api = {
+        isStandalone: true,
+        available: () => true,
+        skills: async () => [],
+        links: async () => [],
+        plugins: async () => [],
+        listApprovals: async () => {
+          approvalPolls += 1;
+          return [];
+        },
+      };
+
+      const stdin = new PassThrough();
+      const stdout = makeCaptureStream();
+      const chatPromise = runChat({
+        db: reader,
+        id: 'sess-dv',
+        api,
+        stdin,
+        stdout,
+        refreshMs: 20,
+        spinnerMs: 0,
+      });
+
+      await delay(75);
+      // Init may call listApprovals at most once; poll ticks must skip it.
+      const pollsAfterInit = approvalPolls;
+      assert.ok(pollsAfterInit <= 1, `expected at most 1 init approval call, got ${pollsAfterInit}`);
+
+      const framesWhileIdle = stdout.frames.length;
+      await delay(65);
+      assert.equal(stdout.frames.length, framesWhileIdle, 'expected no redraws when idle and data_version unchanged');
+      assert.equal(approvalPolls, pollsAfterInit, 'expected no HTTP approval polling on idle ticks');
+
+      // External connection commits a new turn -> data_version increments -> chat refreshes.
+      addTurn(writer, { session: 'sess-dv', role: 'assistant', text: 'External reply!', now: '2026-12-01T10:00:05.000Z' });
+      await delay(65);
+      assert.match(stdout.lastPlain(), /External reply!/);
+
+      stdin.write('\x03');
+      await chatPromise;
+    } finally {
+      writer.close();
+      reader.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
