@@ -57,14 +57,15 @@ export function hasWindowsTerminal() {
  * Builds the command that opens `cmd args` in a new terminal window.
  * Pure (platform and wt detection are injected) so it can be tested.
  * Returns `null` on `win32` when Windows Terminal is unavailable.
+ * `tab: true` opens a tab in the current Windows Terminal window (`-w 0`) instead of a new window.
  */
-export function windowCommand({ title = 'Relie', cmd, args = [], cwd = null }, { platform = process.platform, wt = false } = {}) {
+export function windowCommand({ title = 'Relie', cmd, args = [], cwd = null, tab = false }, { platform = process.platform, wt = false } = {}) {
   const safeTitle = String(title).replace(/[&|^%<>!;"\r\n]/g, ' ').slice(0, 60).trim() || 'Relie';
   if (platform === 'win32') {
     if (!wt) return null;
-    // `-w new` = its own window; wt treats a bare `;` as a command separator, so the title is sanitized above.
+    // `-w new` = its own window, `-w 0` = a new tab in the current window; wt treats a bare `;` as a command separator, so the title is sanitized above.
     // `--` ends wt's own options so the command's flags (e.g. `--resume`, `--add-dir`) are not parsed by wt.
-    const out = ['-w', 'new', 'new-tab', '--title', safeTitle];
+    const out = ['-w', tab ? '0' : 'new', 'new-tab', '--title', safeTitle];
     if (cwd) out.push('-d', cwd);
     return { cmd: typeof wt === 'string' ? wt : 'wt.exe', args: [...out, '--', cmd, ...args] };
   }

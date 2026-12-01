@@ -53,6 +53,11 @@ describe('windowCommand', () => {
     assert.equal(custom.cmd, 'C:\\WT\\wt.exe');
   });
 
+  it('opens a tab in the current wt window when tab is true', () => {
+    const res = windowCommand({ title: 'T', cmd: 'claude', args: ['--resume', 'x'], tab: true }, { platform: 'win32', wt: true });
+    assert.deepEqual(res.args, ['-w', '0', 'new-tab', '--title', 'T', '--', 'claude', '--resume', 'x']);
+  });
+
   it('sanitizes shell/wt metacharacters [&|^%<>!;"\\r\\n] in safeTitle', () => {
     const dirty = 'a&b|c^d%e<f>g!h;i"j\rk\nl';
     const res = windowCommand({ title: dirty, cmd: 'node' }, { platform: 'win32', wt: true });
