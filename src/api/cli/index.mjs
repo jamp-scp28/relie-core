@@ -1,0 +1,55 @@
+import { openDb } from '../../infra/db/mod.mjs';
+import { CliError, HELP_TEXT, parseCliArgs, resolveDbPath } from './args.mjs';
+import { dispatchCommand, isReadOnlyCommand } from './commands.mjs';
+
+/**
+ * Runs the `relie` CLI with the given argv and optional I/O / DB overrides.
+ * Returns the process exit code (0 on success, non-zero on error).
+ */
+export function runCli(
+  argv,
+  {
+    db: providedDb = null,
+    stdout = process.stdout,
+    stderr = process.stderr,
+    env = process.env,
+    cwd = process.cwd(),
+  } = {},
+) {
+  let openedDb = null;
+  try {
+    const parsed = parseCliArgs(argv);
+    if (parsed.values.help || parsed.positionals.length === 0) {
+      stdout.write(HELP_TEXT);
+      return 0;
+    }
+
+    let db = providedDb;
+    if (!db) {
+      const path = resolveDbPath({
+        db: parsed.values.db,
+        workspace: parsed.values.workspace,
+        env,
+        cwd,
+      });
+      const readonly = isReadOnlyCommand(parsed.positionals);
+      openedDb = openDb(path, { readonly });
+      db = openedDb;
+    }
+
+    const output = dispatchCommand(db, parsed);
+    if (output) stdout.write(output);
+    return 0;
+  } catch (err) {
+    if (err instanceof CliError) {
+      stderr.write(`${err.message}\n`);
+      return err.exitCode;
+    }
+    stderr.write(`${err?.message ?? String(err)}\n`);
+    return 1;
+  } finally {
+    if (openedDb) {
+      openedDb.close();
+    }
+  }
+}

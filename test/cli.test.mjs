@@ -1,0 +1,243 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { describe, it } from 'node:test';
+import { runCli } from '../src/api/cli/index.mjs';
+import { buildBrief } from '../src/app/brief.mjs';
+import { addParked, addDeclined } from '../src/infra/db/board.mjs';
+import { addEvent, addGoal, autoStatus, closeGoal } from '../src/infra/db/goals.mjs';
+import { addTurn, createSession } from '../src/infra/db/sessions.mjs';
+import { createFixture, SCHEMA_SQL, SCHEMA_VERSION } from './fixtures/schema.mjs';
+
+function makeStream() {
+  let buf = '';
+  return {
+    write(chunk) {
+      buf += String(chunk);
+    },
+    toString() {
+      return buf;
+    },
+  };
+}
+
+function invoke(db, argv) {
+  const stdout = makeStream();
+  const stderr = makeStream();
+  const code = runCli(argv, { db, stdout, stderr });
+  return { code, stdout: stdout.toString(), stderr: stderr.toString() };
+}
+
+function seedBriefDb(db, now = new Date().toISOString()) {
+  const g = addGoal(db, {
+    project: 'relie',
+    title: 'Goal lifecycle',
+    doneWhen: 'goal_events live',
+    nonGoals: '',
+    now,
+  });
+  createSession(db, { id: 's', title: 'Build it', engine: 'claude', project: 'relie', now });
+  db.prepare('UPDATE sessions SET goal_id = ?1 WHERE id = ?2').run(g, 's');
+  autoStatus(db, g, 'working', { session: 's', now });
+  db.prepare(
+    "INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('s', '[Gate] Push relie: 2 commit(s) ahead of origin/main.', ?1, ?2, 'gate')",
+  ).run(now, g);
+  db.prepare(
+    "INSERT INTO goals (project, kind, title, status, created_at) VALUES ('relie', 'group', 'Loose', 'open', ?1)",
+  ).run(now);
+  const groupRow = db
+    .prepare("SELECT id FROM goals WHERE project = 'relie' AND kind = 'group' ORDER BY id DESC LIMIT 1")
+    .get();
+  db.prepare(
+    "INSERT INTO tasks (title, due, due_time, priority, project, created_at, goal_id) VALUES ('Q1 · Draft report', '2026-11-20', '23:55', 1, 'relie', ?1, ?2)",
+  ).run(now, groupRow.id);
+  addEvent(db, {
+    goal: g,
+    kind: 'lesson',
+    session: null,
+    data: 'lesson: zd tickets need the customer',
+    now,
+  });
+  addDeclined(db, { project: 'relie', text: 'Add telemetry', now });
+  createSession(db, {
+    id: 'loose',
+    title: 'Fix the PDF extractor',
+    engine: 'claude',
+    project: 'relie',
+    now,
+  });
+  return { g, groupId: groupRow.id };
+}
+
+describe('buildBrief', () => {
+  it('matches Rust brief formatting for goals, events, gates, groups, lessons, and declined', () => {
+    const db = createFixture();
+    const now = new Date().toISOString();
+    const { g } = seedBriefDb(db, now);
+
+    const text = buildBrief(db, { project: 'relie' });
+    assert.ok(text.startsWith('project: relie\n'), text);
+    assert.ok(
+      text.includes(`goal #${g} [working] autopilot:off  "Goal lifecycle"  done_when: goal_events live`),
+      text,
+    );
+    assert.ok(text.includes('status open\u2192working'), text);
+    assert.ok(text.includes('gates: Push relie: 2 commit(s)'), text);
+    assert.ok(text.includes('group #') && text.includes('Loose: 0 step(s), 1 task(s)'), text);
+    assert.ok(text.includes('task: Q1 · Draft report (due 2026-11-20 23:55)'), text);
+    assert.ok(text.includes('Fix the PDF extractor') && !text.includes('Build it'), text);
+    assert.ok(text.includes('lessons: zd tickets need the customer'), text);
+    assert.ok(text.includes('declined (30d): 1') && !text.includes('Add telemetry'), text);
+    assert.ok(text.split('\n').length <= 40);
+
+    const tldr = buildBrief(db, { project: 'relie', tldr: true });
+    assert.equal(tldr.split('\n').length, 3, tldr);
+
+    const onlyDeclined = buildBrief(db, { project: 'relie', only: 'declined' });
+    assert.ok(onlyDeclined.includes('- Add telemetry') && !onlyDeclined.includes('goal #'), onlyDeclined);
+
+    const byGoal = buildBrief(db, { goal: g });
+    assert.ok(byGoal.startsWith('project: relie\n'), byGoal);
+    assert.ok(byGoal.includes(`goal #${g}`), byGoal);
+    assert.ok(!byGoal.includes('recent chats'), byGoal);
+
+    closeGoal(db, g, 'done', now);
+    assert.ok(!buildBrief(db, { project: 'relie' }).includes('goal #'));
+    assert.ok(buildBrief(db, { project: 'relie', all: true }).includes(`goal #${g} [done]`));
+    assert.equal(buildBrief(db, { project: 'nothing-here' }), '');
+  });
+});
+
+describe('CLI commands', () => {
+  it('supports ls, sessions, session, goal lifecycle, board, decide, and brief', () => {
+    const db = createFixture();
+    const now = '2026-12-01T10:00:00.000Z';
+
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Engineering', 'Work')").run();
+    createSession(db, {
+      id: 'sess-1',
+      title: 'Implement CLI',
+      engine: 'claude',
+      project: 'Engineering',
+      now,
+    });
+    addTurn(db, { session: 'sess-1', role: 'user', text: 'Build CLI', now });
+    addTurn(db, { session: 'sess-1', role: 'assistant', text: 'On it', now });
+
+    // ls
+    const lsText = invoke(db, ['ls']);
+    assert.equal(lsText.code, 0);
+    assert.ok(lsText.stdout.includes('Work'));
+    assert.ok(lsText.stdout.includes('Engineering'));
+    assert.ok(lsText.stdout.includes('sess-1'));
+
+    const lsJson = invoke(db, ['ls', '--json']);
+    assert.equal(lsJson.code, 0);
+    const tree = JSON.parse(lsJson.stdout);
+    assert.equal(tree[0].category, 'Work');
+
+    // sessions
+    const sessList = invoke(db, ['sessions', '--open', '-q', 'CLI', '--json']);
+    assert.equal(sessList.code, 0);
+    const sessions = JSON.parse(sessList.stdout);
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].id, 'sess-1');
+
+    // session <id>
+    const sessShow = invoke(db, ['session', 'sess-1', '--json']);
+    assert.equal(sessShow.code, 0);
+    const sessObj = JSON.parse(sessShow.stdout);
+    assert.equal(sessObj.turns.length, 2);
+
+    const sessMissing = invoke(db, ['session', 'nope']);
+    assert.equal(sessMissing.code, 1);
+    assert.ok(sessMissing.stderr.includes('Session not found'));
+
+    // goal add / list / show / status / note
+    const gAdd = invoke(db, ['goal', 'add', 'Ship CLI', '--project', 'Engineering', '--json']);
+    assert.equal(gAdd.code, 0);
+    const created = JSON.parse(gAdd.stdout);
+    assert.equal(created.title, 'Ship CLI');
+    assert.equal(created.project, 'Engineering');
+
+    const gList = invoke(db, ['goal', 'list']);
+    assert.equal(gList.code, 0);
+    assert.ok(gList.stdout.includes(`#${created.id} [open] (Engineering)`));
+
+    const gStatus = invoke(db, ['goal', 'status', String(created.id), 'working', '--reason', 'started']);
+    assert.equal(gStatus.code, 0);
+    assert.ok(gStatus.stdout.includes('open -> working'));
+
+    const gNote = invoke(db, ['goal', 'note', String(created.id), 'all commands wired']);
+    assert.equal(gNote.code, 0);
+
+    const gShow = invoke(db, ['goal', 'show', String(created.id), '--json']);
+    assert.equal(gShow.code, 0);
+    const shown = JSON.parse(gShow.stdout);
+    assert.equal(shown.status, 'working');
+    assert.ok(shown.events.some((e) => e.kind === 'note' && e.data === 'all commands wired'));
+
+    // board & decide
+    db.prepare(
+      "INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('sess-1', 'Add smoke test', ?1, ?2, 'step')",
+    ).run(now, created.id);
+    db.prepare(
+      "INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('sess-1', 'Park idea', ?1, ?2, 'step')",
+    ).run(now, created.id);
+    addParked(db, { project: 'Engineering', session: 'sess-1', text: 'Future cleanup', now });
+
+    const boardRes = invoke(db, ['board', '--json']);
+    assert.equal(boardRes.code, 0);
+    const board = JSON.parse(boardRes.stdout);
+    assert.equal(board.proposals.length, 2);
+    assert.equal(board.parked.length, 1);
+
+    const decDecline = invoke(db, ['decide', String(board.proposals[0].id), 'decline', '--json']);
+    assert.equal(decDecline.code, 0);
+    assert.equal(JSON.parse(decDecline.stdout).action, 'decline');
+
+    const decPark = invoke(db, ['decide', String(board.proposals[1].id), 'park']);
+    assert.equal(decPark.code, 0);
+    assert.ok(decPark.stdout.includes('(park)'));
+
+    // brief
+    const briefRes = invoke(db, ['brief', '--project', 'Engineering', '--since', '30d']);
+    assert.equal(briefRes.code, 0);
+    assert.ok(briefRes.stdout.includes('project: Engineering'));
+    assert.ok(briefRes.stdout.includes('Ship CLI'));
+  });
+
+  it('runs bin/relie.mjs against a file DB via --db and --workspace', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relie-cli-test-'));
+    try {
+      const dbFile = join(dir, 'relie.db');
+      const fileDb = new DatabaseSync(dbFile);
+      fileDb.exec(SCHEMA_SQL);
+      fileDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      addGoal(fileDb, { project: 'relie', title: 'CLI binary test', now: new Date().toISOString() });
+      fileDb.close();
+
+      const binPath = resolve(process.cwd(), 'bin', 'relie.mjs');
+      const outDb = execFileSync(
+        process.execPath,
+        ['--no-warnings', binPath, 'brief', '--project', 'relie', '--db', dbFile],
+        { encoding: 'utf8' },
+      );
+      assert.ok(outDb.includes('CLI binary test'), outDb);
+
+      const outWs = execFileSync(
+        process.execPath,
+        ['--no-warnings', binPath, 'goal', 'list', '--workspace', dir, '--json'],
+        { encoding: 'utf8' },
+      );
+      const goals = JSON.parse(outWs);
+      assert.equal(goals.length, 1);
+      assert.equal(goals[0].title, 'CLI binary test');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
