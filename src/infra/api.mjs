@@ -90,6 +90,8 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     return json;
   };
 
+  const batchAction = (id, action) => call('POST', `/batches/${encodeURIComponent(id)}/${action}`, {});
+
   return {
     available: () => Boolean(access ?? readApiAccess(workspace)),
     /** Like `available()`, but also checks that the published port is actually listening. */
@@ -151,9 +153,45 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     updateGoal: (id, patch) => call('PATCH', `/goals/${encodeURIComponent(id)}`, patch),
     /** Reopens a finished goal with an optional reason. */
     reopenGoal: (id, reason = '') => call('POST', `/goals/${encodeURIComponent(id)}/reopen`, { reason }),
+    /** Approves a pending proposal and starts/reuses a session for it. */
+    approveProposal: (id, { details = null, engine = null, fresh = false } = {}) =>
+      call('POST', `/proposals/${encodeURIComponent(id)}/approve`, {
+        ...(details != null ? { details } : {}),
+        ...(engine != null ? { engine } : {}),
+        ...(fresh ? { fresh: true } : {}),
+      }),
+    /** Dismisses a pending proposal. */
+    dismissProposal: (id) => call('DELETE', `/proposals/${encodeURIComponent(id)}`),
     /** Promotes a Decision proposal into its own goal. */
     promoteProposal: (id, { doneWhen = '', nonGoals = '' } = {}) =>
       call('POST', `/proposals/${encodeURIComponent(id)}/goal`, { doneWhen, nonGoals }),
+    /** Lists batches, optionally filtered by `goalId`. */
+    listBatches: async (goalId = null) =>
+      (await call('GET', `/batches${goalId != null ? `?goalId=${encodeURIComponent(goalId)}` : ''}`))?.batches ?? [],
+    /** Fetches a single batch by id. */
+    getBatch: async (id) => (await call('GET', `/batches/${encodeURIComponent(id)}`))?.batch ?? null,
+    /** Starts a new parallel batch. */
+    startBatch: (req) => call('POST', '/batches', req),
+    /** Merges a completed batch into its base branch. */
+    mergeBatch: (id) => batchAction(id, 'merge'),
+    /** Cancels a running or waiting batch. */
+    cancelBatch: (id) => batchAction(id, 'cancel'),
+    /** Marks a conflicted batch as resolved. */
+    resolveBatch: (id) => batchAction(id, 'resolve'),
+    /** Lists reviews and preflight metadata for a batch. */
+    listReviews: (id) => call('GET', `/batches/${encodeURIComponent(id)}/reviews`),
+    /** Starts a review on a batch. */
+    startReview: (id, { profile = null, engine = null, model = null } = {}) =>
+      call('POST', `/batches/${encodeURIComponent(id)}/reviews`, {
+        ...(profile != null ? { profile } : {}),
+        ...(engine != null ? { engine } : {}),
+        ...(model != null ? { model } : {}),
+      }),
+    /** Spawns a fix wave for a batch (optionally targeting a specific `reviewId`). */
+    fixWave: (id, reviewId = null) =>
+      call('POST', `/batches/${encodeURIComponent(id)}/fix`, reviewId != null ? { reviewId } : {}),
+    /** Lists available review profiles. */
+    reviewProfiles: async () => (await call('GET', '/review/profiles'))?.profiles ?? [],
     /** Fetches the unified diff and file list for a commit gate proposal. */
     gateDiff: (id) => call('GET', `/gates/${encodeURIComponent(id)}/diff`),
     /** Commits a commit gate proposal's files and re-runs the gate pass. */

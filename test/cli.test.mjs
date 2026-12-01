@@ -534,3 +534,196 @@ describe('chat session controls and approvals', () => {
     assert.match(output, /\(closed\)/);
   });
 });
+
+describe('CLI batch and step commands', () => {
+  it('supports batch list, show, start, merge/cancel/resolve, review, fix, and step approve/dismiss', async () => {
+    assert.equal(isReadOnlyCommand(['batch', 'list']), true);
+    assert.equal(isReadOnlyCommand(['batch', 'show', '1']), true);
+    assert.equal(isReadOnlyCommand(['batch', 'start']), false);
+    assert.equal(isReadOnlyCommand(['batch', 'merge', '1']), false);
+    assert.equal(isReadOnlyCommand(['batch', 'cancel', '1']), false);
+    assert.equal(isReadOnlyCommand(['batch', 'resolve', '1']), false);
+    assert.equal(isReadOnlyCommand(['batch', 'review', '1']), false);
+    assert.equal(isReadOnlyCommand(['batch', 'fix', '1']), false);
+    assert.equal(isReadOnlyCommand(['step', 'approve', '1']), false);
+    assert.equal(isReadOnlyCommand(['step', 'dismiss', '1']), false);
+
+    const db = createFixture();
+    const now = '2026-12-01T10:00:00.000Z';
+    const goalId = addGoal(db, { project: 'Engineering', title: 'Batch CLI', now });
+    const otherGoalId = addGoal(db, { project: 'Engineering', title: 'Empty goal', now });
+    createSession(db, {
+      id: 'sess-b',
+      title: 'Plan batch',
+      engine: 'claude',
+      project: 'Engineering',
+      now,
+    });
+
+    db.prepare(
+      `INSERT INTO batches (id, goal_id, source_session_id, title, project, base_branch, integration_branch, status, max_concurrency, created_at, updated_at)
+       VALUES (10, ?1, 'sess-b', 'Goal batch', 'Engineering', 'main', 'relie/goal-1-b10', 'completed', 3, ?2, ?2)`,
+    ).run(goalId, now);
+    db.prepare(
+      `INSERT INTO batch_tasks (id, batch_id, ord, wave, title, prompt, engine, status, created_at, updated_at)
+       VALUES (100, 10, 0, 1, 'Worker A', 'Do A', 'claude', 'merged', ?1, ?1)`,
+    ).run(now);
+    db.prepare(
+      `INSERT INTO batch_reviews (id, batch_id, round, profile, status, verdict, summary, created_at, updated_at)
+       VALUES (200, 10, 1, 'two-stage', 'completed', 'approve', 'Looks good', ?1, ?1)`,
+    ).run(now);
+
+    // batch list [--goal N]
+    const listText = await invoke(db, ['batch', 'list']);
+    assert.equal(listText.code, 0);
+    assert.ok(listText.stdout.includes('#10 [completed]'));
+    assert.ok(listText.stdout.includes('1/1 (100%)'));
+
+    const listJson = await invoke(db, ['batch', 'list', '--goal', String(goalId), '--json']);
+    assert.equal(listJson.code, 0);
+    const listed = JSON.parse(listJson.stdout);
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].id, 10);
+
+    const listEmpty = await invoke(db, ['batch', 'list', '--goal', String(otherGoalId)]);
+    assert.equal(listEmpty.code, 0);
+    assert.equal(listEmpty.stdout, '(no batches)\n');
+
+    // batch show <id>
+    const showText = await invoke(db, ['batch', 'show', '10']);
+    assert.equal(showText.code, 0);
+    assert.ok(showText.stdout.includes('id: #10'));
+    assert.ok(showText.stdout.includes('Worker A'));
+    assert.ok(showText.stdout.includes('Looks good'));
+
+    const showJson = await invoke(db, ['batch', 'show', '10', '--json']);
+    assert.equal(showJson.code, 0);
+    const shown = JSON.parse(showJson.stdout);
+    assert.equal(shown.tasks.length, 1);
+    assert.equal(shown.reviews.length, 1);
+
+    const showMissing = await invoke(db, ['batch', 'show', '999']);
+    assert.equal(showMissing.code, 1);
+    assert.ok(showMissing.stderr.includes('Batch #999 not found'));
+
+    // Seed step proposals for batch start and step approve/dismiss
+    db.prepare(
+      "INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('sess-b', '[Wave 1] Implement args', ?1, ?2, 'step')",
+    ).run(now, goalId);
+    db.prepare(
+      "INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('sess-b', '[Wave 2] Add tests', ?1, ?2, 'step')",
+    ).run(now, goalId);
+
+    // Clear error when desktop is down (no secrets/api.json in temp workspace)
+    const ws = mkdtempSync(join(tmpdir(), 'relie-cli-down-'));
+    try {
+      const downStart = await invoke(db, ['batch', 'start', '--goal', String(goalId)], {
+        workspace: ws,
+      });
+      assert.equal(downStart.code, 1);
+      assert.ok(downStart.stderr.includes('Relie desktop is not running'));
+
+      const downMerge = await invoke(db, ['batch', 'merge', '10'], { workspace: ws });
+      assert.equal(downMerge.code, 1);
+      assert.ok(downMerge.stderr.includes('Relie desktop is not running'));
+
+      const downStep = await invoke(db, ['step', 'approve', '1'], { workspace: ws });
+      assert.equal(downStep.code, 1);
+      assert.ok(downStep.stderr.includes('Relie desktop is not running'));
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+
+    // Mock desktop API for mutating batch & step commands
+    const calls = [];
+    const api = {
+      available: () => true,
+      startBatch: async (req) => {
+        calls.push({ op: 'startBatch', req });
+        return { batch: { id: 11, goalId: req.goalId, status: 'running', maxConcurrency: req.maxConcurrency } };
+      },
+      mergeBatch: async (id) => {
+        calls.push({ op: 'mergeBatch', id });
+        return { ok: true, id };
+      },
+      cancelBatch: async (id) => {
+        calls.push({ op: 'cancelBatch', id });
+        return { ok: true, id };
+      },
+      resolveBatch: async (id) => {
+        calls.push({ op: 'resolveBatch', id });
+        return { ok: true, id };
+      },
+      startReview: async (id, opts) => {
+        calls.push({ op: 'startReview', id, opts });
+        return { ok: true, reviewId: 201 };
+      },
+      fixWave: async (id, reviewId) => {
+        calls.push({ op: 'fixWave', id, reviewId });
+        return { ok: true, batchId: id, reviewId };
+      },
+      approveProposal: async (id) => {
+        calls.push({ op: 'approveProposal', id });
+        return { ok: true, session: 'sess-new' };
+      },
+      dismissProposal: async (id) => {
+        calls.push({ op: 'dismissProposal', id });
+        return { ok: true };
+      },
+    };
+
+    // batch start --goal N [--concurrency 3]
+    const startNoSteps = await invoke(db, ['batch', 'start', '--goal', String(otherGoalId)], { api });
+    assert.equal(startNoSteps.code, 1);
+    assert.ok(startNoSteps.stderr.includes('no open step proposals'));
+
+    const startRes = await invoke(
+      db,
+      ['batch', 'start', '--goal', String(goalId), '--concurrency', '2', '--json'],
+      { api },
+    );
+    assert.equal(startRes.code, 0);
+    const started = JSON.parse(startRes.stdout);
+    assert.equal(started.id, 11);
+    assert.equal(calls[0].op, 'startBatch');
+    assert.equal(calls[0].req.goalId, goalId);
+    assert.equal(calls[0].req.maxConcurrency, 2);
+    assert.equal(calls[0].req.tasks.length, 2);
+    assert.equal(calls[0].req.tasks[0].wave, 1);
+    assert.equal(calls[0].req.tasks[1].wave, 2);
+
+    // batch merge|cancel|resolve
+    const mergeRes = await invoke(db, ['batch', 'merge', '10'], { api });
+    assert.equal(mergeRes.code, 0);
+    assert.ok(mergeRes.stdout.includes('Merged batch #10'));
+
+    const cancelRes = await invoke(db, ['batch', 'cancel', '10', '--json'], { api });
+    assert.equal(cancelRes.code, 0);
+    assert.equal(JSON.parse(cancelRes.stdout).ok, true);
+
+    const resolveRes = await invoke(db, ['batch', 'resolve', '10'], { api });
+    assert.equal(resolveRes.code, 0);
+    assert.ok(resolveRes.stdout.includes('Resolved batch #10'));
+
+    // batch review <id> [--profile]
+    const revRes = await invoke(db, ['batch', 'review', '10', '--profile', 'security'], { api });
+    assert.equal(revRes.code, 0);
+    assert.ok(revRes.stdout.includes('Started review for batch #10 (profile: security)'));
+    assert.deepEqual(calls.find((c) => c.op === 'startReview').opts, { profile: 'security' });
+
+    // batch fix <id> [--review N]
+    const fixRes = await invoke(db, ['batch', 'fix', '10', '--review', '200', '--json'], { api });
+    assert.equal(fixRes.code, 0);
+    assert.equal(JSON.parse(fixRes.stdout).reviewId, 200);
+    assert.equal(calls.find((c) => c.op === 'fixWave').reviewId, 200);
+
+    // step approve|dismiss <id>
+    const appRes = await invoke(db, ['step', 'approve', '1'], { api });
+    assert.equal(appRes.code, 0);
+    assert.ok(appRes.stdout.includes('Approved step #1 (session sess-new)'));
+
+    const disRes = await invoke(db, ['step', 'dismiss', '2', '--json'], { api });
+    assert.equal(disRes.code, 0);
+    assert.equal(JSON.parse(disRes.stdout).ok, true);
+  });
+});

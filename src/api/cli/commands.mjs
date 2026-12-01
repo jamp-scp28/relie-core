@@ -1,10 +1,13 @@
+import { buildBatchDraft } from '../../domain/batches.mjs';
 import { GOAL_STATUSES, isValidStatus } from '../../domain/goals.mjs';
 import { buildBrief } from '../../app/brief.mjs';
 import { runChat } from '../../app/chat.mjs';
 import { runCockpit, snapshotCockpit } from '../../app/cockpit.mjs';
 import { defaultSeenPath } from '../../app/seen.mjs';
+import { createApi } from '../../infra/api.mjs';
 import { connectApi } from '../../infra/standalone-api.mjs';
 import { runResume } from '../../app/resume.mjs';
+import { getBatch, listBatches } from '../../infra/db/batches.mjs';
 import { decide, listParked, listProposals } from '../../infra/db/board.mjs';
 import {
   addGoal,
@@ -18,6 +21,8 @@ import { projectTree } from '../../infra/db/projects.mjs';
 import { getSession, getTurns, listSessions } from '../../infra/db/sessions.mjs';
 import { CliError } from './args.mjs';
 import {
+  formatBatch,
+  formatBatches,
   formatBoard,
   formatGoal,
   formatGoals,
@@ -40,6 +45,8 @@ export function isReadOnlyCommand(positionals, values = {}) {
   if (cmd === 'cockpit') return Boolean(values?.snapshot);
   if (cmd === 'chat') return false;
   if (cmd === 'decide') return false;
+  if (cmd === 'step') return false;
+  if (cmd === 'batch') return sub === 'list' || sub === 'show';
   if (cmd === 'goal' && (sub === 'add' || sub === 'status' || sub === 'note')) {
     return false;
   }
@@ -246,6 +253,129 @@ async function handleResume(db, positionals, _values, _json, ctx = {}) {
   return '';
 }
 
+function requireDesktopApi(ctx = {}) {
+  if (ctx.api) return ctx.api;
+  const api = createApi({ workspace: ctx.workspace });
+  if (!api.available()) {
+    throw new CliError(
+      'Relie desktop is not running (no secrets/api.json in the workspace). Start Relie desktop and try again.',
+    );
+  }
+  return api;
+}
+
+const BATCH_ACTIONS = {
+  merge: { fn: 'mergeBatch', past: 'Merged' },
+  cancel: { fn: 'cancelBatch', past: 'Cancelled' },
+  resolve: { fn: 'resolveBatch', past: 'Resolved' },
+};
+
+async function handleBatch(db, positionals, values, json, ctx = {}) {
+  const sub = positionals[1];
+  if (!sub) {
+    throw new CliError(
+      'Usage: relie batch list [--goal <id>]|show <id>|start --goal <id> [--concurrency 3]|merge|cancel|resolve <id>|review <id> [--profile <name>]|fix <id> [--review <id>]',
+    );
+  }
+
+  if (sub === 'list') {
+    const goalId = values.goal != null ? parsePositiveInt(values.goal, 'goal id') : null;
+    const batches = listBatches(db, goalId);
+    return json ? JSON.stringify(batches, null, 2) + '\n' : formatBatches(batches);
+  }
+
+  if (sub === 'show') {
+    if (!positionals[2]) throw new CliError('Usage: relie batch show <id>');
+    const id = parsePositiveInt(positionals[2], 'batch id');
+    const batch = getBatch(db, id);
+    if (!batch) throw new CliError(`Batch #${id} not found`);
+    return json ? JSON.stringify(batch, null, 2) + '\n' : formatBatch(batch);
+  }
+
+  if (sub === 'start') {
+    if (values.goal == null) {
+      throw new CliError('Usage: relie batch start --goal <id> [--concurrency 3]');
+    }
+    const goalId = parsePositiveInt(values.goal, 'goal id');
+    const maxConcurrency =
+      values.concurrency != null ? parsePositiveInt(values.concurrency, 'concurrency') : 3;
+    if (maxConcurrency < 1) {
+      throw new CliError('Invalid concurrency: must be >= 1');
+    }
+    const goal = getGoal(db, goalId);
+    if (!goal) throw new CliError(`Goal #${goalId} not found`);
+    const steps = listProposals(db).filter((p) => p.goal === goalId && p.kind === 'step');
+    if (steps.length === 0) {
+      throw new CliError(`Goal #${goalId} has no open step proposals`);
+    }
+    const draft = { ...buildBatchDraft(goal, steps), maxConcurrency };
+    const api = requireDesktopApi(ctx);
+    const result = await api.startBatch(draft);
+    const batch = result?.batch ?? result;
+    if (json) return JSON.stringify(batch, null, 2) + '\n';
+    const label = batch?.id != null ? `batch #${batch.id}` : 'batch';
+    return `Started ${label} for goal #${goalId} (${draft.tasks.length} task(s), concurrency ${maxConcurrency})\n`;
+  }
+
+  if (BATCH_ACTIONS[sub]) {
+    if (!positionals[2]) throw new CliError(`Usage: relie batch ${sub} <id>`);
+    const id = parsePositiveInt(positionals[2], 'batch id');
+    const api = requireDesktopApi(ctx);
+    const res = await api[BATCH_ACTIONS[sub].fn](id);
+    return json
+      ? JSON.stringify(res ?? { id, action: sub, ok: true }, null, 2) + '\n'
+      : `${BATCH_ACTIONS[sub].past} batch #${id}\n`;
+  }
+
+  if (sub === 'review') {
+    if (!positionals[2]) throw new CliError('Usage: relie batch review <id> [--profile <name>]');
+    const id = parsePositiveInt(positionals[2], 'batch id');
+    const profile = values.profile ?? null;
+    const api = requireDesktopApi(ctx);
+    const res = await api.startReview(id, profile != null ? { profile } : {});
+    if (json) {
+      return JSON.stringify(res ?? { batchId: id, profile, ok: true }, null, 2) + '\n';
+    }
+    const prof = profile ? ` (profile: ${profile})` : '';
+    return `Started review for batch #${id}${prof}\n`;
+  }
+
+  if (sub === 'fix') {
+    if (!positionals[2]) throw new CliError('Usage: relie batch fix <id> [--review <id>]');
+    const id = parsePositiveInt(positionals[2], 'batch id');
+    const reviewId = values.review != null ? parsePositiveInt(values.review, 'review id') : null;
+    const api = requireDesktopApi(ctx);
+    const res = await api.fixWave(id, reviewId);
+    if (json) {
+      return JSON.stringify(res ?? { batchId: id, reviewId, ok: true }, null, 2) + '\n';
+    }
+    const rev = reviewId != null ? ` (review #${reviewId})` : '';
+    return `Started fix wave for batch #${id}${rev}\n`;
+  }
+
+  throw new CliError(`Unknown batch subcommand: ${sub}`);
+}
+
+async function handleStep(_db, positionals, _values, json, ctx = {}) {
+  const sub = positionals[1];
+  if (sub !== 'approve' && sub !== 'dismiss') {
+    throw new CliError('Usage: relie step approve|dismiss <id>');
+  }
+  if (!positionals[2]) throw new CliError(`Usage: relie step ${sub} <id>`);
+  const id = parsePositiveInt(positionals[2], 'step proposal id');
+  const api = requireDesktopApi(ctx);
+  if (sub === 'approve') {
+    const res = await api.approveProposal(id);
+    if (json) return JSON.stringify(res ?? { id, action: 'approve', ok: true }, null, 2) + '\n';
+    const sess = res?.session ? ` (session ${res.session})` : '';
+    return `Approved step #${id}${sess}\n`;
+  }
+  const res = await api.dismissProposal(id);
+  return json
+    ? JSON.stringify(res ?? { id, action: 'dismiss', ok: true }, null, 2) + '\n'
+    : `Dismissed step #${id}\n`;
+}
+
 const HANDLERS = {
   ls: handleLs,
   sessions: handleSessions,
@@ -256,6 +386,8 @@ const HANDLERS = {
   goal: handleGoal,
   board: handleBoard,
   decide: handleDecide,
+  batch: handleBatch,
+  step: handleStep,
   brief: handleBrief,
 };
 

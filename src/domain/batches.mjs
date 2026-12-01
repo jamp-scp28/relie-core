@@ -1,0 +1,309 @@
+/**
+ * Pure domain rules for parallel batches and wave-tagged goal steps.
+ * Ported from relie/desktop/island-gpui/src/console/session.rs and relie/server/src/domain/agents.rs.
+ */
+
+const MAX_HEADLINE_CHARS = 140;
+
+/**
+ * Truncates `text` to at most `maxChars` Unicode code points, appending `…` when clipped.
+ * @param {string} text
+ * @param {number} maxChars
+ * @returns {string}
+ */
+function truncateChars(text, maxChars) {
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  return `${chars.slice(0, maxChars).join('').trimEnd()}…`;
+}
+
+/**
+ * Collapses `raw` to its first non-empty line with normalized whitespace.
+ * @param {string} raw
+ * @returns {string}
+ */
+function oneLineTitle(raw) {
+  const first = String(raw ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  return first ? first.split(/\s+/).filter(Boolean).join(' ') : '';
+}
+
+/**
+ * Parses a leading `[Wave N]` or `[WN]` tag (case-insensitive) and returns `{ wave, rest }`.
+ * Wave numbers `< 1` clamp to `1`. When no valid wave tag is present, `wave` is `null`.
+ * @param {string} text
+ * @returns {{ wave: number | null, rest: string }}
+ */
+export function parseWaveTag(text) {
+  const trimmed = String(text ?? '').trim();
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx > 1) {
+      const tag = trimmed.slice(1, closeIdx).trim().toLowerCase();
+      const match = /^wave\s*(\d+)$|^w\s*(\d+)$/.exec(tag);
+      if (match) {
+        const digits = match[1] ?? match[2];
+        const parsed = Number.parseInt(digits, 10);
+        if (Number.isSafeInteger(parsed)) {
+          const restRaw = trimmed.slice(closeIdx + 1);
+          const clean = restRaw.trimStart().replace(/^[:\-]+/, '').trim();
+          const body = clean.length === 0 ? trimmed : clean;
+          return { wave: Math.max(1, parsed), rest: body };
+        }
+      }
+    }
+  }
+  return { wave: null, rest: trimmed };
+}
+
+/**
+ * Returns true when a step string or proposal object carries a `[Wave N]` / `[WN]` tag.
+ * @param {string | { text?: string, title?: string }} step
+ * @returns {boolean}
+ */
+export function isWaveStep(step) {
+  if (typeof step === 'string') {
+    return parseWaveTag(step).wave !== null;
+  }
+  if (step && typeof step === 'object') {
+    return parseWaveTag(step.text).wave !== null || parseWaveTag(step.title).wave !== null;
+  }
+  return false;
+}
+
+/**
+ * Returns true when "Run All in Parallel" should be offered for the current step proposals:
+ * either 2+ steps exist, or at least one step carries an explicit `[Wave N]` / `[WN]` tag.
+ * @param {Array<string | { text?: string, title?: string }>} steps
+ * @returns {boolean}
+ */
+export function shouldOfferBatchRun(steps) {
+  if (!Array.isArray(steps) || steps.length === 0) return false;
+  if (steps.length >= 2) return true;
+  return steps.some((step) => isWaveStep(step));
+}
+
+/**
+ * Strips leading bullets (`-`, `*`, `•`) and `[Wave N]` / `[Immediate]`-style tags in any order.
+ * @param {string} raw
+ * @returns {{ wave: number | null, rest: string }}
+ */
+export function stripStepTags(raw) {
+  let wave = null;
+  let s = String(raw ?? '').trim();
+  for (let i = 0; i < 4; i += 1) {
+    let t = s.replace(/^[-*•]+/, '').trimStart();
+    const parsed = parseWaveTag(t);
+    if (wave === null && parsed.wave !== null) {
+      wave = parsed.wave;
+    }
+    t = parsed.rest;
+    if (t.startsWith('[')) {
+      const closeIdx = t.indexOf(']');
+      if (closeIdx > 1) {
+        const tag = t.slice(1, closeIdx);
+        if (tag.length <= 16 && /^[a-zA-Z0-9 ]+$/.test(tag)) {
+          t = t.slice(closeIdx + 1).trimStart();
+        }
+      }
+    }
+    if (t.length === s.length) break;
+    s = t;
+  }
+  return { wave, rest: s.trim() };
+}
+
+/**
+ * Splits a step's text into a one-line headline (<= 140 chars) and remaining detail.
+ * @param {string} raw
+ * @returns {{ headline: string, detail: string }}
+ */
+export function stepSummary(raw) {
+  const { rest: cleaned } = stripStepTags(raw);
+  const nlIdx = cleaned.indexOf('\n');
+  const first = (nlIdx === -1 ? cleaned : cleaned.slice(0, nlIdx)).trim();
+  const rest = nlIdx === -1 ? '' : cleaned.slice(nlIdx + 1);
+
+  let head = first;
+  let tail = '';
+  if (Array.from(first).length > MAX_HEADLINE_CHARS) {
+    const sentenceIdx = first.indexOf('. ');
+    if (
+      sentenceIdx !== -1 &&
+      Array.from(first.slice(0, sentenceIdx)).length < MAX_HEADLINE_CHARS
+    ) {
+      head = first.slice(0, sentenceIdx + 1);
+      tail = first.slice(sentenceIdx + 2);
+    }
+  }
+
+  const detail = `${tail} ${rest}`.trim().split(/\s+/).filter(Boolean).join(' ');
+  return {
+    headline: truncateChars(head, MAX_HEADLINE_CHARS),
+    detail,
+  };
+}
+
+/**
+ * Builds a batch draft from a goal and its step proposals.
+ * @param {{ id?: number | null, title?: string } | number | null | undefined} goal
+ * @param {Array<string | { id?: number | null, proposalId?: number | null, session?: string, sessionId?: string, session_id?: string, title?: string, text?: string, engine?: string }>} steps
+ * @returns {{
+ *   title: string,
+ *   goalId: number | null,
+ *   sourceSessionId: string | null,
+ *   maxConcurrency: number,
+ *   tasks: Array<{ proposalId: number | null, title: string, prompt: string, wave: number, engine: string, skip: boolean }>
+ * }}
+ */
+export function buildBatchDraft(goal, steps = []) {
+  const goalObj = typeof goal === 'number' ? { id: goal } : goal;
+  const goalId = goalObj?.id ?? null;
+  const goalTitle = typeof goalObj?.title === 'string' ? goalObj.title.trim() : '';
+  let title = 'Batch';
+  if (goalId != null && goalTitle) {
+    title = `Goal #${goalId}: ${goalTitle}`;
+  } else if (goalId != null) {
+    title = `Goal #${goalId} Batch`;
+  } else if (goalTitle) {
+    title = goalTitle;
+  }
+
+  const list = Array.isArray(steps) ? steps : [];
+  const first = list[0];
+  const rawSession =
+    first && typeof first === 'object'
+      ? first.sessionId ?? first.session_id ?? first.session ?? ''
+      : '';
+  const sourceSessionId = String(rawSession || '').trim() || null;
+
+  const tasks = list.map((step) => {
+    const p = typeof step === 'string' ? { text: step } : step ?? {};
+    const textStr = String(p.text ?? '');
+    const titleStr = String(p.title ?? '');
+    const rawPrompt = textStr.trim() ? textStr : titleStr;
+    const { wave: waveFromText, rest: prompt } = stripStepTags(rawPrompt);
+    const wave = waveFromText ?? parseWaveTag(titleStr).wave ?? 1;
+    const { headline } = stepSummary(prompt);
+    const taskTitle = headline || oneLineTitle(titleStr);
+    return {
+      proposalId: p.proposalId ?? p.id ?? null,
+      title: taskTitle,
+      prompt,
+      wave,
+      engine: p.engine ?? 'claude',
+      skip: false,
+    };
+  });
+
+  return {
+    title,
+    goalId,
+    sourceSessionId,
+    maxConcurrency: 3,
+    tasks,
+  };
+}
+
+/**
+ * Computes progress metrics, control flags, and per-wave counts for a batch.
+ * @param {{ status?: string, integrationBranch?: string, integration_branch?: string, tasks?: Array<{ wave?: number, status?: string }> }} batch
+ * @returns {{
+ *   total: number,
+ *   completed: number,
+ *   running: number,
+ *   failed: number,
+ *   queued: number,
+ *   skipped: number,
+ *   percent: number,
+ *   canMerge: boolean,
+ *   canCancel: boolean,
+ *   canResolve: boolean,
+ *   hasIssues: boolean,
+ *   waves: Array<{ wave: number, completed: number, total: number }>
+ * }}
+ */
+export function summarizeBatch(batch) {
+  let total = 0;
+  let completed = 0;
+  let running = 0;
+  let failed = 0;
+  let queued = 0;
+  let skipped = 0;
+  /** @type {Map<number, { completed: number, total: number }>} */
+  const waveMap = new Map();
+
+  const tasks = Array.isArray(batch?.tasks) ? batch.tasks : [];
+  for (const t of tasks) {
+    const st = String(t?.status ?? '').trim().toLowerCase();
+    if (st === 'skipped') {
+      skipped += 1;
+      continue;
+    }
+    total += 1;
+    const waveNum = Number.isFinite(t?.wave) ? t.wave : 1;
+    let entry = waveMap.get(waveNum);
+    if (!entry) {
+      entry = { completed: 0, total: 0 };
+      waveMap.set(waveNum, entry);
+    }
+    entry.total += 1;
+
+    if (st === 'merged' || st === 'done') {
+      completed += 1;
+      entry.completed += 1;
+    } else if (st === 'running' || st === 'merging') {
+      running += 1;
+    } else if (st === 'failed' || st === 'conflict') {
+      failed += 1;
+    } else {
+      queued += 1;
+    }
+  }
+
+  const batchStatus = String(batch?.status ?? '').trim().toLowerCase();
+  const percent =
+    total === 0
+      ? batchStatus === 'completed' || batchStatus === 'merged'
+        ? 100
+        : 0
+      : Math.min(100, Math.floor((completed * 100) / total));
+
+  const integrationBranch = String(
+    batch?.integrationBranch ?? batch?.integration_branch ?? '',
+  ).trim();
+
+  const canMerge = batchStatus === 'completed' && integrationBranch.length > 0;
+  const canCancel = batchStatus === 'running';
+  const canResolve =
+    failed > 0 &&
+    running === 0 &&
+    batchStatus !== 'running' &&
+    batchStatus !== 'merged' &&
+    batchStatus !== 'cancelled';
+
+  const waves = Array.from(waveMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([wave, counts]) => ({
+      wave,
+      completed: counts.completed,
+      total: counts.total,
+    }));
+
+  return {
+    total,
+    completed,
+    running,
+    failed,
+    queued,
+    skipped,
+    percent,
+    canMerge,
+    canCancel,
+    canResolve,
+    hasIssues: failed > 0,
+    waves,
+  };
+}
