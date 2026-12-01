@@ -40,7 +40,7 @@ describe('e2e cockpit snapshot', () => {
           ),
         );
         assert.match(sessionsOut, /Relie Cockpit/);
-        assert.match(sessionsOut, /Enter resume/);
+        assert.match(sessionsOut, /Enter chat · R raw CLI/);
         assert.match(sessionsOut, /A approvals/);
 
         const boardOut = stripAnsi(

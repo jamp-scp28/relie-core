@@ -14,6 +14,7 @@ import {
 } from '../infra/db/goals.mjs';
 import { listProjects, projectTree, unfiledSessions } from '../infra/db/projects.mjs';
 import { getSession, getTurns, listGoalSessions, mapSession, setStatus, SESSION_COLS } from '../infra/db/sessions.mjs';
+import { runChat } from './chat.mjs';
 import { composeKey, newComposer, renderComposer } from './compose.mjs';
 import { buildSources, isEscapeKey, KEYPRESS_OPTS } from './input.mjs';
 import { resumeCommand, runResume } from './resume.mjs';
@@ -213,7 +214,8 @@ export const HELP = [
   ['→ / v', 'read the transcript (expands a collapsed project)'],
   ['w', 'open the chat in its own window (send messages there)'],
   ['W', 'resume the CLI session in a new terminal tab'],
-  ['Enter', 'resume the CLI session here'],
+  ['Enter', 'open the wrapper chat here (Enter chat)'],
+  ['R', 'resume the raw CLI session here (R raw CLI)'],
   ['/', 'filter (words match title, project, #goal, engine, status)'],
   ['Esc', 'clear the filter'],
   ['F', 'cycle goal filter: all -> goals -> no-goal'],
@@ -351,7 +353,7 @@ export function render(state = {}) {
   const byGoalState = view.groupByGoal ? 'on' : 'off';
   const empty = list.hiddenEmpty ? ` · e ${list.hiddenEmpty} empty` : '';
   lines.push(
-    `${ANSI.dim}j/k move · d/f project · / filter · F ${view.goalFilter} · b by-goal (${byGoalState}) · o/G goal · g link · x stop · X close · A approvals · n new · w window · Enter resume · c closed (${closedState})${empty} · ? help · q quit${ANSI.reset}`
+    `${ANSI.dim}j/k move · d/f project · / filter · F ${view.goalFilter} · b by-goal (${byGoalState}) · o/G goal · g link · x stop · X close · A approvals · n new · w window · Enter chat · R raw CLI · c closed (${closedState})${empty} · ? help · q quit${ANSI.reset}`
   );
 
   return lines.join('\n');
@@ -456,6 +458,7 @@ export async function runCockpit({
   stdout = process.stdout,
   spawn,
   openWindow = null,
+  chat = runChat,
   refreshMs = 2000,
   snapshot: isSnapshot = false,
   tab: initialTab = 'sessions',
@@ -618,13 +621,7 @@ export async function runCockpit({
     draw();
   };
 
-  const resumeSession = async (selected) => {
-    if (!resumeCommand(selected, { workspace })) {
-      statusMessage = `Cannot resume ${selected.id}: requires claude/agy session with cliId`;
-      draw();
-      return;
-    }
-
+  const runInTerminal = async (fn, errPrefix) => {
     busy = true;
     if (activeKeypress) stdin.off('keypress', activeKeypress);
     setRaw(stdin, false);
@@ -632,13 +629,10 @@ export async function runCockpit({
       stdin.pause();
     }
     try {
-      await runResume(selected, {
-        ...(spawn ? { spawn } : {}),
-        ...(workspace ? { workspace } : {}),
-      });
+      await fn();
       statusMessage = '';
     } catch (err) {
-      statusMessage = `Resume failed: ${err?.message ?? err}`;
+      statusMessage = `${errPrefix}: ${err?.message ?? err}`;
     } finally {
       refreshDb();
       await refreshRemote();
@@ -650,6 +644,39 @@ export async function runCockpit({
       busy = false;
       draw();
     }
+  };
+
+  const openChatSession = async (selected) => {
+    await runInTerminal(
+      () =>
+        chat({
+          db,
+          id: selected.id,
+          api: api ?? null,
+          workspace,
+          stdin,
+          stdout,
+          refreshMs,
+        }),
+      'Chat failed',
+    );
+  };
+
+  const resumeSession = async (selected) => {
+    if (!resumeCommand(selected, { workspace })) {
+      statusMessage = `Cannot resume ${selected.id}: requires claude/agy session with cliId`;
+      draw();
+      return;
+    }
+
+    await runInTerminal(
+      () =>
+        runResume(selected, {
+          ...(spawn ? { spawn } : {}),
+          ...(workspace ? { workspace } : {}),
+        }),
+      'Resume failed',
+    );
   };
 
   const selectedItem = () => sessionsState.items[sessionsState.cursor] ?? null;
@@ -1387,8 +1414,13 @@ export async function runCockpit({
         return;
       }
 
-      if (key.name === 'return' || key.name === 'enter') {
+      if (str === 'R') {
         await resumeSession(selected);
+        return;
+      }
+
+      if (key.name === 'return' || key.name === 'enter') {
+        await openChatSession(selected);
       }
     };
 
