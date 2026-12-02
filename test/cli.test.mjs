@@ -767,7 +767,7 @@ describe('CLI batch and step commands', () => {
 
     const resolveRes = await invoke(db, ['batch', 'resolve', '10'], { api });
     assert.equal(resolveRes.code, 0);
-    assert.ok(resolveRes.stdout.includes('Resolved batch #10'));
+    assert.ok(resolveRes.stdout.includes('Launched resolver for batch #10'));
 
     // batch review <id> [--profile]
     const revRes = await invoke(db, ['batch', 'review', '10', '--profile', 'security'], { api });

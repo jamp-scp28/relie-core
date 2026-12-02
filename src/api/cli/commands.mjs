@@ -32,6 +32,8 @@ import {
   formatTree,
 } from './format.mjs';
 
+export { executeCommand, runCli } from './config-commands.mjs';
+
 function parsePositiveInt(raw, label) {
   const cleaned = String(raw ?? '').trim().replace(/^#/, '');
   if (!/^\d+$/.test(cleaned)) {
@@ -50,6 +52,9 @@ export function isReadOnlyCommand(positionals, values = {}) {
   if (cmd === 'batch') return sub === 'list' || sub === 'show';
   if (cmd === 'goal' && (sub === 'add' || sub === 'status' || sub === 'note')) {
     return false;
+  }
+  if (cmd === 'link' || cmd === 'project' || cmd === 'note' || cmd === 'reminder') {
+    return sub === 'list';
   }
   return true;
 }
@@ -268,7 +273,7 @@ function requireDesktopApi(ctx = {}) {
 const BATCH_ACTIONS = {
   merge: { fn: 'mergeBatch', past: 'Merged' },
   cancel: { fn: 'cancelBatch', past: 'Cancelled' },
-  resolve: { fn: 'resolveBatch', past: 'Resolved' },
+  resolve: { fn: 'resolveBatch', past: 'Launched resolver for' },
 };
 
 async function handleBatch(db, positionals, values, json, ctx = {}) {

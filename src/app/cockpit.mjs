@@ -16,7 +16,29 @@ import {
   setGoalStatus,
   updateGoal,
 } from '../infra/db/goals.mjs';
-import { listProjectMeta, listProjects, projectTree, unfiledSessions } from '../infra/db/projects.mjs';
+import {
+  deleteProject as deleteProjectDb,
+  listProjectMeta,
+  listProjects,
+  projectTree,
+  renameProject as renameProjectDb,
+  setProjectMeta,
+  tagProjectItem,
+  untagProjectItem,
+  unfiledSessions,
+} from '../infra/db/projects.mjs';
+import {
+  addNote as addNoteDb,
+  deleteNote as deleteNoteDb,
+  listNotes as listNotesDb,
+  updateNote as updateNoteDb,
+} from '../infra/db/notes.mjs';
+import {
+  addTask as addTaskDb,
+  deleteTask as deleteTaskDb,
+  listTasks as listTasksDb,
+  updateTask as updateTaskDb,
+} from '../infra/db/tasks.mjs';
 import { getSession, getTurns, listGoalSessions, mapSession, setStatus, SESSION_COLS } from '../infra/db/sessions.mjs';
 import { runChat } from './chat.mjs';
 import { composeKey, newComposer, renderComposer } from './compose.mjs';
@@ -33,6 +55,7 @@ import { resumeCommand, runResume } from './resume.mjs';
 import { createSeenStore } from './seen.mjs';
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
 import { batchDraftKey, batchLaunchRequest, batchViewKey, draftEngine, renderBatchDraft, renderBatchView } from './views/batch.mjs';
+import { configViewKey, renderConfigView } from './views/config.mjs';
 import { activeGoals, goalsKey, renderGoalsView } from './views/goals.mjs';
 import { goalViewKey, isPushGate, renderGoalView } from './views/goal.mjs';
 import { GENERAL, buildSessionList, jumpProject, nextGoalFilter, renderSessionList } from './views/sessions.mjs';
@@ -122,7 +145,31 @@ function readSessionsState(db, view = DEFAULT_VIEW, prevItems = [], prevCursor =
 
 /** Normalizes a tab name; Goals is the default ('board' is its old name). */
 function normalizeTab(tab) {
-  return tab === 'sessions' ? 'sessions' : 'goals';
+  if (tab === 'sessions') return 'sessions';
+  if (tab === 'config') return 'config';
+  return 'goals';
+}
+
+function readConfigState(db, prev = null) {
+  const section = prev?.section ?? 'links';
+  const linkRows = safe(() => db.prepare('SELECT name, path FROM links ORDER BY name COLLATE NOCASE').all(), []);
+  const itemRows = safe(() => db.prepare("SELECT ref, project FROM project_items WHERE kind = 'link'").all(), []);
+  const linkProjects = new Map(itemRows.map((r) => [String(r.ref).toLowerCase(), r.project]));
+  const links = linkRows.map((r) => {
+    const project = linkProjects.get(String(r.name).toLowerCase()) ?? null;
+    return { name: r.name, path: r.path, project, mapped: Boolean(project) };
+  });
+  const projects = safe(() => listProjectMeta(db), []);
+  const notes = safe(() => listNotesDb(db), []);
+  const tasks = safe(() => listTasksDb(db, { includeArchived: false, includeDone: true }), []);
+  const reminders = tasks.map((t) => ({
+    ...t,
+    schedule: [t.due, t.dueTime].filter(Boolean).join(' '),
+    enabled: !t.doneAt,
+  }));
+  const list = section === 'projects' ? projects : section === 'notes' ? notes : section === 'reminders' ? reminders : links;
+  const selectedIndex = list.length === 0 ? 0 : Math.max(0, Math.min(prev?.selectedIndex ?? 0, list.length - 1));
+  return { section, selectedIndex, links, projects, notes, reminders };
 }
 
 /** Goals with the category of their project, so the Goals tab can group them like Sessions. */
@@ -209,13 +256,17 @@ function renderTabs(tab, { approvalsCount = 0, limits = null } = {}) {
     tab === 'sessions'
       ? `${ANSI.reverse}${ANSI.bold}[2: Sessions]${ANSI.reset}`
       : `${ANSI.dim}2: Sessions${ANSI.reset}`;
+  const config =
+    tab === 'config'
+      ? `${ANSI.reverse}${ANSI.bold}[3: Config]${ANSI.reset}`
+      : `${ANSI.dim}3: Config${ANSI.reset}`;
   const aprBadge =
     approvalsCount > 0
       ? `  ${ANSI.yellow}[A: Approvals (${approvalsCount})]${ANSI.reset}`
       : '';
   const limitsText = formatLimitsSummary(limits);
   const limitsBadge = limitsText ? `  ${ANSI.dim}${limitsText}${ANSI.reset}` : '';
-  return `${ANSI.bold}Relie Cockpit${ANSI.reset}  ${goals}  ${sessions}${aprBadge}${limitsBadge}`;
+  return `${ANSI.bold}Relie Cockpit${ANSI.reset}  ${goals}  ${sessions}  ${config}${aprBadge}${limitsBadge}`;
 }
 
 /** Triage badge only when the session wants something (approve, answer, failed, stalled). */
@@ -371,7 +422,20 @@ export function render(state = {}) {
     ];
     const extra = renderPromptOrStatus(prompt, statusMessage);
     if (extra) lines.push(extra);
-    lines.push(`${ANSI.dim}↑/↓ move · d/f project · Enter open goal · n new session · A approvals · ? help · Tab/1-2 tabs · q quit${ANSI.reset}`);
+    lines.push(`${ANSI.dim}↑/↓ move · d/f project · Enter open goal · n new session · A approvals · ? help · Tab/1-3 tabs · q quit${ANSI.reset}`);
+    return lines.join('\n');
+  }
+
+  if (tab === 'config') {
+    const lines = [
+      header,
+      '',
+      renderConfigView(state?.config ?? state),
+      '',
+    ];
+    const extra = renderPromptOrStatus(prompt, statusMessage);
+    if (extra) lines.push(extra);
+    lines.push(`${ANSI.dim}h/l section · j/k move · a add · e edit · r rename · t tag · Space toggle · d delete · Tab/1-3 tabs · q quit${ANSI.reset}`);
     return lines.join('\n');
   }
 
@@ -451,6 +515,16 @@ export function snapshot({
       ...goals,
       cursor: cursor ?? goals.cursor,
       now: Date.now(),
+      statusMessage,
+      approvals,
+      limits,
+    });
+  }
+  if (normalizeTab(tab) === 'config') {
+    const config = readConfigState(db);
+    return render({
+      tab: 'config',
+      config,
       statusMessage,
       approvals,
       limits,
@@ -566,6 +640,7 @@ export async function runCockpit({
   let filterTyping = false;
   let sessionsState = readSessionsState(db, view, [], -1, isUnseen);
   let goalsState = readGoalsState(db);
+  let configState = readConfigState(db);
   let transcript = null;
   let goalDetail = null;
   let batchDraft = null;
@@ -625,6 +700,7 @@ export async function runCockpit({
     }
     reread();
     goalsState = readGoalsState(db, goalsState);
+    configState = readConfigState(db, configState);
     if (goalDetail) {
       goalDetail = readGoalDetailState(db, goalDetail.goal.id, goalDetail);
     }
@@ -752,6 +828,16 @@ export async function runCockpit({
         limits,
         statusMessage,
         prompt,
+      });
+    } else if (tab === 'config') {
+      frame = render({
+        tab: 'config',
+        config: configState,
+        approvals: approvalsState.approvals,
+        limits,
+        statusMessage,
+        prompt,
+        ...size,
       });
     } else {
       frame = render({
@@ -1413,7 +1499,7 @@ export async function runCockpit({
             statusMessage = `Cancelled batch #${bid}`;
           } else if (intent.type === 'resolveBatch') {
             await api.resolveBatch(bid);
-            statusMessage = `Resolved batch #${bid}`;
+            statusMessage = `Launched resolver session for batch #${bid} — select it and press v to watch; M/r/F once it reports back`;
           } else if (intent.type === 'reviewBatch') {
             await api.startReview(bid);
             statusMessage = `Started review for batch #${bid}`;
@@ -1620,12 +1706,12 @@ export async function runCockpit({
         return;
       }
 
-      if (str === 'n') {
+      if (str === 'n' && tab !== 'config') {
         openComposer();
         return;
       }
       if (key.name === 'tab') {
-        tab = tab === 'goals' ? 'sessions' : 'goals';
+        tab = tab === 'goals' ? 'sessions' : tab === 'sessions' ? 'config' : 'goals';
         statusMessage = '';
         refreshDb();
         draw();
@@ -1648,6 +1734,174 @@ export async function runCockpit({
           statusMessage = '';
           refreshDb();
           draw();
+        }
+        return;
+      }
+
+      if (str === '3' || key.name === '3') {
+        if (tab !== 'config') {
+          tab = 'config';
+          statusMessage = '';
+          refreshDb();
+          draw();
+        }
+        return;
+      }
+
+      if (tab === 'config') {
+        const intent = configViewKey(keyInput, configState);
+        const list = configState[configState.section] ?? [];
+        if (intent.type === 'move') {
+          const nextIdx = list.length === 0 ? 0 : Math.max(0, Math.min((configState.selectedIndex ?? 0) + intent.delta, list.length - 1));
+          configState = { ...configState, selectedIndex: nextIdx };
+          draw();
+          return;
+        }
+        if (intent.type === 'section') {
+          configState = { ...configState, section: intent.section, selectedIndex: 0 };
+          statusMessage = '';
+          draw();
+          return;
+        }
+        if (intent.type === 'toggle' && intent.section === 'reminders' && intent.item) {
+          const nextDone = Boolean(intent.item.enabled);
+          updateTaskDb(db, intent.item.id, { done: nextDone });
+          statusMessage = nextDone ? `Completed reminder #${intent.item.id}` : `Reopened reminder #${intent.item.id}`;
+          refreshDb();
+          draw();
+          return;
+        }
+        if (intent.type === 'delete' && intent.item) {
+          const label = intent.item.name ?? intent.item.title ?? `#${intent.item.id}`;
+          prompt = {
+            confirm: true,
+            label: `Delete ${intent.section.slice(0, -1)} ${label}? [y/N]`,
+            text: '',
+            onSubmit: async () => {
+              if (intent.section === 'links') {
+                db.prepare('DELETE FROM links WHERE name = ?1 COLLATE NOCASE').run(intent.item.name);
+                db.prepare("DELETE FROM project_items WHERE kind = 'link' AND ref = ?1 COLLATE NOCASE").run(intent.item.name);
+              } else if (intent.section === 'projects') {
+                deleteProjectDb(db, intent.item.name);
+              } else if (intent.section === 'notes') {
+                deleteNoteDb(db, intent.item.id);
+              } else if (intent.section === 'reminders') {
+                deleteTaskDb(db, intent.item.id);
+              }
+              statusMessage = `Deleted ${label}`;
+              refreshDb();
+              draw();
+            },
+          };
+          draw();
+          return;
+        }
+        if (intent.type === 'add') {
+          const singular = intent.section.slice(0, -1);
+          const hint = intent.section === 'links' ? 'name=path' : singular;
+          prompt = {
+            label: `Add ${hint}`,
+            text: '',
+            onSubmit: async (text) => {
+              const trimmed = text.trim();
+              if (!trimmed) return;
+              if (intent.section === 'links') {
+                const eq = trimmed.indexOf('=');
+                if (eq <= 0) {
+                  statusMessage = 'Use name=path';
+                } else {
+                  const name = trimmed.slice(0, eq).trim().replace(/^@+/, '');
+                  const p = trimmed.slice(eq + 1).trim();
+                  db.prepare('INSERT OR REPLACE INTO links (name, path, created_at) VALUES (?1, ?2, ?3)').run(name, p, new Date().toISOString());
+                  statusMessage = `Added link @${name}`;
+                }
+              } else if (intent.section === 'projects') {
+                setProjectMeta(db, { name: trimmed });
+                statusMessage = `Added project ${trimmed}`;
+              } else if (intent.section === 'notes') {
+                addNoteDb(db, trimmed);
+                statusMessage = 'Added note';
+              } else if (intent.section === 'reminders') {
+                addTaskDb(db, { title: trimmed });
+                statusMessage = `Added reminder ${trimmed}`;
+              }
+              refreshDb();
+              draw();
+            },
+          };
+          draw();
+          return;
+        }
+        if (intent.type === 'edit' && intent.item) {
+          const initial = intent.section === 'links'
+            ? intent.item.path ?? ''
+            : intent.section === 'projects'
+              ? intent.item.category ?? ''
+              : intent.section === 'notes'
+                ? intent.item.text ?? ''
+                : intent.item.title ?? '';
+          prompt = {
+            label: intent.section === 'links' ? `Path for @${intent.item.name}` : intent.section === 'projects' ? `Category for ${intent.item.name}` : 'Edit text',
+            text: initial,
+            onSubmit: async (text) => {
+              const trimmed = text.trim();
+              if (!trimmed && intent.section !== 'projects') return;
+              if (intent.section === 'links') {
+                db.prepare('UPDATE links SET path = ?2 WHERE name = ?1').run(intent.item.name, trimmed);
+              } else if (intent.section === 'projects') {
+                setProjectMeta(db, { name: intent.item.name, category: trimmed });
+              } else if (intent.section === 'notes') {
+                updateNoteDb(db, intent.item.id, trimmed);
+              } else if (intent.section === 'reminders') {
+                updateTaskDb(db, intent.item.id, { title: trimmed });
+              }
+              statusMessage = 'Updated';
+              refreshDb();
+              draw();
+            },
+          };
+          draw();
+          return;
+        }
+        if (intent.type === 'rename' && intent.item) {
+          prompt = {
+            label: `Rename ${intent.item.name} to`,
+            text: intent.item.name,
+            onSubmit: async (text) => {
+              const nextName = text.trim().replace(/^@+/, '');
+              if (!nextName || nextName === intent.item.name) return;
+              if (intent.section === 'links') {
+                db.prepare('UPDATE links SET name = ?2 WHERE name = ?1').run(intent.item.name, nextName);
+                db.prepare("UPDATE project_items SET ref = ?2 WHERE kind = 'link' AND ref = ?1").run(intent.item.name, nextName);
+              } else if (intent.section === 'projects') {
+                renameProjectDb(db, intent.item.name, nextName);
+              }
+              statusMessage = `Renamed to ${nextName}`;
+              refreshDb();
+              draw();
+            },
+          };
+          draw();
+          return;
+        }
+        if (intent.type === 'tag' && intent.item) {
+          prompt = {
+            label: 'Project tag (empty to clear)',
+            text: intent.item.project ?? '',
+            onSubmit: async (text) => {
+              const proj = text.trim() || null;
+              if (intent.section === 'links') {
+                tagProjectItem(db, { kind: 'link', ref: intent.item.name, project: proj });
+              } else if (intent.section === 'reminders') {
+                updateTaskDb(db, intent.item.id, { project: proj });
+              }
+              statusMessage = proj ? `Tagged [${proj}]` : 'Cleared project tag';
+              refreshDb();
+              draw();
+            },
+          };
+          draw();
+          return;
         }
         return;
       }

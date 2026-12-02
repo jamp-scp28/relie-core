@@ -10,9 +10,27 @@ import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { RelieApiError } from './api.mjs';
 import { getBatch } from './db/batches.mjs';
+import { addEvent } from './db/goals.mjs';
 import { createSession as createSessionDb, getTurns } from './db/sessions.mjs';
 
 const execFileAsync = promisify(execFile);
+
+/** Title prefix that marks a batch task as the resolver session (matches the desktop server). */
+const RESOLVER_PREFIX = '[Resolve & Unblock]';
+const FAILED_STATUSES = new Set(['failed', 'blocked', 'conflict']);
+
+function isResolverTask(task) {
+  return String(task?.title ?? '').startsWith(RESOLVER_PREFIX);
+}
+
+/** Commits any leftover resolver edits in the integration worktree. */
+async function commitResolverWork(worktreePath, batchId) {
+  if (!worktreePath || !existsSync(worktreePath)) return;
+  const { stdout: dirty } = await gitRun(worktreePath, ['status', '--porcelain']);
+  if (!dirty) return;
+  await gitRun(worktreePath, ['add', '-A']);
+  await gitRun(worktreePath, ['commit', '-m', `relie(batch #${batchId}): resolve batch conflicts and failures`]);
+}
 
 async function gitRun(cwd, args) {
   const { stdout, stderr } = await execFileAsync('git', args, {
@@ -178,6 +196,18 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
 
         if (res?.stopped) {
           db.prepare("UPDATE batch_tasks SET status = 'cancelled', updated_at = ?1 WHERE id = ?2").run(doneAt, task.id);
+        } else if (res?.status === 'idle' && isResolverTask(task)) {
+          try {
+            await commitResolverWork(task.worktreePath, batch.id);
+            db.prepare("UPDATE batch_tasks SET status = 'done', error = NULL, updated_at = ?1 WHERE id = ?2").run(doneAt, task.id);
+            db.prepare(
+              "UPDATE batch_tasks SET status = 'done', updated_at = ?1 WHERE batch_id = ?2 AND id != ?3 AND status IN ('failed', 'blocked', 'conflict')",
+            ).run(doneAt, batch.id, task.id);
+          } catch (commitErr) {
+            db.prepare(
+              "UPDATE batch_tasks SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
+            ).run(`Auto-commit of resolver changes failed: ${commitErr?.message ?? commitErr}`, doneAt, task.id);
+          }
         } else if (res?.status === 'idle') {
           try {
             const batchRow = db
@@ -224,7 +254,15 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
       const tasks = batch.tasks ?? [];
       const running = tasks.filter((t) => t.status === 'running');
       const queued = tasks.filter((t) => t.status === 'queued');
-      const failed = tasks.filter((t) => t.status === 'failed' || t.status === 'blocked');
+      const failed = tasks.filter((t) => FAILED_STATUSES.has(t.status));
+
+      // A queued resolver runs alone and takes priority over the "blocked" gate.
+      const queuedResolver = queued.find(isResolverTask);
+      if (queuedResolver) {
+        if (running.length === 0) launchTask(batch, queuedResolver);
+        return;
+      }
+      if (running.some(isResolverTask)) return;
 
       if (queued.length === 0 && running.length === 0) {
         const nextStatus = failed.length > 0 ? 'blocked' : 'completed';
@@ -381,16 +419,90 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
     return { ok: true, batch: updated };
   }
 
+  /**
+   * Spawns a "[Resolve & Unblock]" agent session (as a batch task) that audits and fixes the
+   * batch's failed/conflicted tasks inside the integration worktree. When it finishes cleanly,
+   * its changes are committed to the integration branch, the failed tasks are marked done, and
+   * remaining waves continue — after which the batch can be merged, reviewed or fixed.
+   */
   async function resolveBatch(id) {
     const batch = requireBatch(id);
+    const tasks = batch.tasks ?? [];
+    if (tasks.some((t) => t.status === 'running')) {
+      throw new RelieApiError('Batch is currently running — wait for it to stop before resolving', 409);
+    }
+    if (tasks.some((t) => isResolverTask(t) && t.status === 'queued')) {
+      throw new RelieApiError('A resolver is already queued for this batch', 409);
+    }
+    const failedTasks = tasks.filter((t) => FAILED_STATUSES.has(t.status));
+    if (failedTasks.length === 0) {
+      throw new RelieApiError('No failed or conflicted tasks to resolve', 400);
+    }
+
     const now = nowFn();
+    const intWt = batch.integrationWorktree && existsSync(batch.integrationWorktree) ? batch.integrationWorktree : '';
+    const summaryLines = tasks.map((t) => {
+      let line = `- [W${t.wave}] #${t.id} (${t.status}) ${t.title}`;
+      if (t.branchName && FAILED_STATUSES.has(t.status)) line += ` | branch: \`${t.branchName}\``;
+      if (t.error && String(t.error).trim()) line += ` | error: ${String(t.error).trim()}`;
+      return line;
+    });
+    const workDirNote = intWt
+      ? `Work inside the integration worktree \`${intWt}\` on branch \`${batch.integrationBranch}\` (base \`${batch.baseBranch}\`).`
+      : 'Work in the assigned project directory.';
+    const commitNote = batch.integrationBranch
+      ? `5. Commit all resolved changes to \`${batch.integrationBranch}\` (do NOT merge into \`${batch.baseBranch}\` yourself — Relie's merge step handles that).`
+      : '5. Leave the working tree in a clean, passing state (do NOT push or merge anywhere).';
+    const prompt = [
+      `Audit and resolve the failures/conflicts in Parallel Batch #${batch.id} ("${batch.title}") so remaining waves or the final merge can proceed cleanly.`,
+      '',
+      workDirNote,
+      '',
+      'Batch tasks:',
+      ...summaryLines,
+      '',
+      'Instructions:',
+      '1. Inspect the current state of the integration branch (`git status`, `git log -n 10 --oneline`).',
+      '2. For any task whose worker branch still exists with unmerged work, inspect its commits/diff (`git log ..<branch>` / `git diff ...<branch>`) and merge or cleanly apply its intended changes.',
+      '3. For any `failed` task, diagnose the root cause (code bug, missing wiring, build/test failure, or verification gap) and fix/complete it.',
+      '4. Run the relevant build/test/verification commands to confirm the integration branch is clean and passing.',
+      commitNote,
+      '6. Finish with a short report: what was wrong, what you changed, and whether the batch is ready to merge.',
+    ].join('\n');
+
+    const resolverWave = Math.min(...failedTasks.map((t) => Number(t.wave) || 1));
+    const maxOrd = tasks.reduce((m, t) => Math.max(m, Number(t.ord) || 0), -1);
+    const engine = failedTasks.find((t) => t.engine)?.engine || tasks.find((t) => t.engine)?.engine || null;
+    const model = failedTasks.find((t) => t.model)?.model || tasks.find((t) => t.model)?.model || null;
+
     db.prepare(
-      "UPDATE batch_tasks SET status = 'queued', error = NULL, updated_at = ?1 WHERE batch_id = ?2 AND status IN ('failed', 'blocked')",
-    ).run(now, batch.id);
+      `INSERT INTO batch_tasks (
+         batch_id, ord, wave, title, prompt, extra_context, engine, model,
+         status, worktree_path, branch_name, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, 'queued', ?8, '', ?9, ?9)`,
+    ).run(
+      batch.id,
+      maxOrd + 1,
+      resolverWave,
+      `${RESOLVER_PREFIX} Audit and resolve batch #${batch.id} issues`,
+      prompt,
+      engine,
+      model,
+      intWt,
+      now,
+    );
     db.prepare("UPDATE batches SET status = 'running', updated_at = ?1 WHERE id = ?2").run(now, batch.id);
+    if (batch.goalId != null) {
+      try {
+        addEvent(db, { goal: batch.goalId, kind: 'note', data: `started resolver for batch #${batch.id}`, now });
+      } catch {
+        // goal_events is optional in older DBs.
+      }
+    }
     scheduleNext(batch.id);
     const updated = getBatch(db, batch.id);
-    return { ok: true, batch: updated };
+    const resolver = (updated?.tasks ?? []).filter(isResolverTask).pop() ?? null;
+    return { ok: true, batch: updated, resolverTask: resolver, sessionId: resolver?.sessionId ?? null };
   }
 
   async function mergeBatch(id) {

@@ -444,12 +444,23 @@ describe('createStandaloneApi', () => {
     assert.equal(blocked.tasks[0].status, 'failed');
     assert.equal(blocked.tasks[1].status, 'queued');
 
-    // Resolve/unblock retries failed task and advances Wave 2 to completion.
-    await api.resolveBatch(started.id);
+    // Resolve launches a resolver agent session; once it reports back the failed task is
+    // marked done and Wave 2 advances to completion.
+    const sentBefore = sent.length;
+    const resolved = await api.resolveBatch(started.id);
+    assert.equal(resolved.ok, true);
+    assert.ok(resolved.resolverTask.title.startsWith('[Resolve & Unblock]'));
+    assert.ok(resolved.sessionId, 'resolver gets its own session');
+    assert.match(sent[sentBefore].prompt, /Audit and resolve the failures\/conflicts in Parallel Batch/);
+    assert.match(sent[sentBefore].prompt, /\(failed\) Task 1 \| error: boom/);
     await new Promise((r) => setTimeout(r, 20));
     const completed = await api.getBatch(started.id);
     assert.equal(completed.status, 'completed');
-    assert.deepEqual(completed.tasks.map((t) => t.status), ['done', 'done']);
+    assert.deepEqual(completed.tasks.map((t) => t.status), ['done', 'done', 'done']);
+    assert.equal(sent.filter((s) => s.prompt.includes('Do Task 1')).length, 1, 'failed task is not blindly re-run');
+
+    // Nothing left to resolve -> clear error instead of a silent no-op.
+    await assert.rejects(() => api.resolveBatch(started.id), /No failed or conflicted tasks/);
 
     const rev = await api.startReview(started.id);
     assert.equal(rev.ok, true);
@@ -461,9 +472,10 @@ describe('createStandaloneApi', () => {
     await api.fixWave(started.id);
     await new Promise((r) => setTimeout(r, 20));
     const afterFix = await api.getBatch(started.id);
-    assert.equal(afterFix.tasks.length, 3);
-    assert.equal(afterFix.tasks[2].wave, 3);
-    assert.equal(afterFix.tasks[2].status, 'done');
+    assert.equal(afterFix.tasks.length, 4);
+    const fixTask = afterFix.tasks.find((t) => t.title === 'Fix review findings');
+    assert.equal(fixTask.wave, 3);
+    assert.equal(fixTask.status, 'done');
 
     await api.mergeBatch(started.id);
     assert.equal((await api.getBatch(started.id)).status, 'merged');

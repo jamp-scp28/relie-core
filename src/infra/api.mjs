@@ -117,6 +117,35 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     skills: async () => (await call('GET', '/skills'))?.skills ?? [],
     /** [{ name, path }] */
     links: async () => (await call('GET', '/links'))?.links ?? [],
+    /** Registers a folder link (@name -> path). */
+    addLink: (name, path, { project = null } = {}) =>
+      call('POST', '/links', { name, path, ...(project != null ? { project } : {}) }),
+    /** Updates a folder link's path, project, or name. */
+    updateLink: (name, patch) => call('PATCH', `/links/${encodeURIComponent(name)}`, patch),
+    /** Deletes a folder link. */
+    deleteLink: (name) => call('DELETE', `/links/${encodeURIComponent(name)}`),
+    /** Lists project metadata objects. */
+    listProjects: async () => (await call('GET', '/projects'))?.projects ?? [],
+    /** Upserts a project's category and/or archived flag. */
+    setProject: (name, patch = {}) => call('PATCH', `/projects/${encodeURIComponent(name)}`, patch),
+    /** Renames a project across all referencing tables. */
+    renameProject: (oldName, newName) =>
+      call('POST', `/projects/${encodeURIComponent(oldName)}/rename`, { newName }),
+    /** Soft-deletes a project. */
+    deleteProject: (name) => call('DELETE', `/projects/${encodeURIComponent(name)}`),
+    /** Associates a link, library path, or project with a project. */
+    tagProjectItem: ({ kind, ref, project }) => call('POST', '/projects/items', { kind, ref, project }),
+    /** Removes an item association from a project. */
+    untagProjectItem: ({ kind, ref, project }) =>
+      call('DELETE', '/projects/items', { kind, ref, project }),
+    /** Lists notes, newest edit first. */
+    listNotes: async () => (await call('GET', '/notes'))?.notes ?? [],
+    /** Adds a note. */
+    addNote: (text) => call('POST', '/notes', { text }),
+    /** Updates a note by id. */
+    updateNote: (id, text) => call('PATCH', `/notes/${encodeURIComponent(id)}`, { text }),
+    /** Deletes a note by id. */
+    deleteNote: (id) => call('DELETE', `/notes/${encodeURIComponent(id)}`),
     /** [{ name, mention, enabled }] */
     plugins: async () => (await call('GET', '/plugins'))?.plugins ?? [],
     patchSettings: (patch) => call('PATCH', '/settings', patch),
@@ -194,7 +223,7 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     mergeBatch: (id) => batchAction(id, 'merge'),
     /** Cancels a running or waiting batch. */
     cancelBatch: (id) => batchAction(id, 'cancel'),
-    /** Marks a conflicted batch as resolved. */
+    /** Launches a resolver agent session for a batch's failed/conflicted tasks. */
     resolveBatch: (id) => batchAction(id, 'resolve'),
     /** Lists reviews and preflight metadata for a batch. */
     listReviews: (id) => call('GET', `/batches/${encodeURIComponent(id)}/reviews`),
@@ -220,6 +249,12 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     /** Lists Priorities tasks; pass `{ all: true }` to include archived tasks. */
     listTasks: async ({ all = false } = {}) =>
       (await call('GET', `/tasks${all ? '?all=true' : ''}`))?.tasks ?? [],
+    /** Adds a Priorities task or reminder. */
+    addTask: (input) => call('POST', '/tasks', input),
+    /** Updates a Priorities task or reminder. */
+    updateTask: (id, patch) => call('PATCH', `/tasks/${encodeURIComponent(id)}`, patch),
+    /** Deletes a Priorities task or reminder. */
+    deleteTask: (id) => call('DELETE', `/tasks/${encodeURIComponent(id)}`),
     /** Marks a Priorities task done (or not done when `done` is false). */
     completeTask: (id, done = true) =>
       call('PATCH', `/tasks/${encodeURIComponent(id)}`, { done: Boolean(done) }),
