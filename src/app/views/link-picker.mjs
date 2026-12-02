@@ -35,6 +35,8 @@ function normalizeKey(key) {
     return key.length === 1 ? key : key.toLowerCase();
   }
   if (key && typeof key === 'object') {
+    // Node's readline reports a plain Esc as { name: 'escape', meta: true }: check it before the modifier guard.
+    if (key.name === 'escape' || key.sequence === '\x1b' || key.sequence === '\x1b\x1b') return 'escape';
     if (key.ctrl || key.meta) return '';
     if (key.sequence === '\x1b[A' || key.sequence === '\x1bOA') return 'up';
     if (key.sequence === '\x1b[B' || key.sequence === '\x1bOB') return 'down';

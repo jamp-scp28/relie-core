@@ -112,6 +112,15 @@ describe('chat links, transcript baseDirs, and file preview overlay', () => {
     assert.equal(esc.close, true);
   });
 
+  it('filePreviewKey closes on Esc as readline reports it (meta: true)', () => {
+    const state = { path: 'a.md', scroll: 0, mode: 'auto' };
+    const readlineEsc = { sequence: '\x1b', name: 'escape', ctrl: false, meta: true, shift: false };
+    assert.equal(filePreviewKey(state, readlineEsc).close, true);
+    assert.equal(filePreviewKey(state, { ...readlineEsc, sequence: '\x1b\x1b' }).close, true);
+    // Other meta/ctrl keys are still ignored.
+    assert.equal(filePreviewKey(state, { name: 'j', meta: true }).state, state);
+  });
+
   it('renderChat renders filePreview overlay with mode badge and footer hint', () => {
     const dir = mkdtempSync(join(tmpdir(), 'relie-chat-preview-'));
     try {

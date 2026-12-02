@@ -189,14 +189,15 @@ export function collectRecentAssistantLinks(turns = [], limit = 5) {
 /** Pure key handler for the full-body file preview overlay. */
 export function filePreviewKey(state = {}, key = {}, { height = 24, total = Number.POSITIVE_INFINITY } = {}) {
   const isObj = key && typeof key === 'object';
-  if (isObj && (key.ctrl || key.meta)) return { state };
   const rawName = typeof key === 'string' ? key : String(key?.name ?? key?.sequence ?? '');
   const seq = typeof key === 'string' ? key : String(key?.sequence ?? '');
   const name = rawName.toLowerCase();
 
-  if (name === 'escape' || name === 'esc' || seq === '\x1b') {
+  // Node's readline reports a plain Esc as { name: 'escape', meta: true }: check it before the modifier guard.
+  if (name === 'escape' || name === 'esc' || seq === '\x1b' || seq === '\x1b\x1b') {
     return { state, close: true };
   }
+  if (isObj && (key.ctrl || key.meta)) return { state };
 
   if (name === 'm') {
     const curMode = state?.mode ?? 'auto';

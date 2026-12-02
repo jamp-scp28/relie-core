@@ -31,6 +31,15 @@ describe('linkPickerState', () => {
 });
 
 describe('linkPickerKey', () => {
+  it('closes on Esc as readline reports it (meta: true)', () => {
+    const s0 = linkPickerState(SAMPLE_LINKS);
+    const readlineEsc = { sequence: '\x1b', name: 'escape', ctrl: false, meta: true, shift: false };
+    assert.deepEqual(linkPickerKey(s0, readlineEsc).action, { type: 'close' });
+    assert.deepEqual(linkPickerKey(s0, { ...readlineEsc, sequence: '\x1b\x1b' }).action, { type: 'close' });
+    // Other meta keys are still ignored.
+    assert.equal(linkPickerKey(s0, { name: 'j', sequence: 'j', meta: true }).state.cursor, 0);
+  });
+
   it('moves cursor with j/k and up/down arrows without mutating input state', () => {
     const s0 = linkPickerState(SAMPLE_LINKS);
 
