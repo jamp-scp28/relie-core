@@ -23,6 +23,24 @@ describe('renderGoalView', () => {
     assert.equal(plain, '(no goal selected)');
   });
 
+  it('shows sessions that finished since they were last opened as yellow "finished", not idle', () => {
+    const sessions = [
+      { id: 'a', title: 'Fresh result', engine: 'claude', status: 'idle' },
+      { id: 'b', title: 'Already read', engine: 'claude', status: 'idle' },
+      { id: 'c', title: 'Broke', engine: 'claude', status: 'error' },
+      { id: 'd', title: 'Busy', engine: 'claude', status: 'running' },
+    ];
+    const isUnseen = (s) => s.id === 'a' || s.id === 'c';
+    const frame = renderGoalView({ goal: BASE_GOAL, sessions, isUnseen, width: 100 });
+    const plain = stripAnsi(frame);
+    assert.match(plain, /● finished\s+claude\s+Fresh result/);
+    assert.match(plain, /○ idle\s+claude\s+Already read/);
+    assert.match(plain, /✕ error\s+claude\s+Broke/, 'errors stay red even when unopened');
+    assert.match(frame, /\x1b\[1m\x1b\[33m●/);
+    assert.match(plain, /2 finished, not opened/);
+    assert.doesNotMatch(stripAnsi(renderGoalView({ goal: BASE_GOAL, sessions, width: 100 })), /finished/);
+  });
+
   it('renders goal metadata, autopilot, gates, claims, sessions, and footer (no events list)', () => {
     const now = Date.parse('2026-12-01T12:10:00Z');
     const frame = renderGoalView({

@@ -70,7 +70,7 @@ describe('sessions list with unseen highlighting', () => {
   ];
   const isUnseen = (s) => s.id === 's1';
 
-  it('marks finished-unseen sessions green and drops IDLE/RUNNING labels', () => {
+  it('marks finished-unseen sessions yellow and drops IDLE/RUNNING labels', () => {
     const list = buildSessionList(tree, { isUnseen });
     const raw = renderSessionList(list, { cursor: 2, isUnseen, badgeForSession: () => '' });
     const plain = raw.map(stripAnsi);
@@ -79,7 +79,7 @@ describe('sessions list with unseen highlighting', () => {
     assert.ok(plain.includes('  > ○ Old one [codex]'));
     assert.doesNotMatch(plain.join('\n'), /IDLE|RUNNING|\(idle\)|\(running\)/);
     const doneLine = raw.find((l) => l.includes('Done one'));
-    assert.match(doneLine, /\x1b\[32m●/, 'unseen bullet is green');
+    assert.match(doneLine, /\x1b\[33m●/, 'unseen bullet is yellow');
     const workingLine = raw.find((l) => l.includes('Working'));
     assert.match(workingLine, /\x1b\[36m⠋/, 'running spinner is cyan, not green');
   });
@@ -87,7 +87,7 @@ describe('sessions list with unseen highlighting', () => {
   it('counts new sessions on a collapsed project', () => {
     const list = buildSessionList(tree, { isUnseen, collapsed: new Set(['engineering\u0000relie']) });
     const plain = renderSessionList(list, { cursor: 0, isUnseen }).map(stripAnsi);
-    assert.ok(plain.some((l) => /▸ Relie \(3\) 1 running 1 new/.test(l)));
+    assert.ok(plain.some((l) => /▸ Relie \(3\) 1 running 1 finished/.test(l)));
   });
 });
 

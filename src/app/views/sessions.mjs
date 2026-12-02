@@ -306,7 +306,7 @@ function rowLines(row, cursor, { now, badgeForSession = null, activity = null, f
     const archived = row.archived ? ` ${ANSI.dim}(archived)${ANSI.reset}` : '';
     if (row.collapsed) {
       const run = row.running ? ` ${ANSI.green}${row.running} running${ANSI.reset}` : '';
-      const fresh = row.unseen ? ` ${ANSI.bold}${ANSI.green}${row.unseen} new${ANSI.reset}` : '';
+      const fresh = row.unseen ? ` ${ANSI.bold}${ANSI.yellow}${row.unseen} finished${ANSI.reset}` : '';
       const text = `  ▸ ${ANSI.bold}${row.project}${ANSI.reset}${archived} ${ANSI.dim}(${row.count})${ANSI.reset}${run}${fresh}`;
       return [row.item === cursor ? highlightRow(text, width) : fitRow(text, width)];
     }
@@ -320,7 +320,7 @@ function rowLines(row, cursor, { now, badgeForSession = null, activity = null, f
     s.status === 'running'
       ? `${ANSI.cyan}${spinnerChar(frame)}${ANSI.reset}`
       : unseen
-        ? `${ANSI.bold}${ANSI.green}●${ANSI.reset}`
+        ? `${ANSI.bold}${ANSI.yellow}●${ANSI.reset}`
         : s.status === 'closed'
           ? `${ANSI.dim}✕${ANSI.reset}`
           : `${ANSI.dim}○${ANSI.reset}`;
@@ -347,7 +347,7 @@ function rowLines(row, cursor, { now, badgeForSession = null, activity = null, f
   // Long titles are shortened (not the engine/age/goal after them), so every row stays on one line.
   const room = Number.isFinite(width) && width > 0 ? Math.max(12, width - 1 - visLen(head) - visLen(tail)) : null;
   const shown = room ? clipVisible(rawLabel, room) : rawLabel;
-  const label = unseen ? `${ANSI.bold}${ANSI.green}${shown}${ANSI.reset}` : shown;
+  const label = unseen ? `${ANSI.bold}${shown}${ANSI.reset}` : shown;
   const text = `${head}${label}${tail}`;
   const mainLine = selected ? highlightRow(text, width) : fitRow(text, width);
   if (s.status === 'running') {

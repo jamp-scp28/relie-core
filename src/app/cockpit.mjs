@@ -403,6 +403,7 @@ export function render(state = {}) {
       now: state.now ?? null,
       activity: state.activity ?? null,
       frame: state.frame ?? 0,
+      isUnseen: state.isUnseen ?? null,
       statusMessage: state.prompt
         ? formatPrompt(state.prompt)
         : (state.statusMessage ?? ''),
@@ -821,7 +822,7 @@ export async function runCockpit({
     } else if (batchDetail) {
       frame = render({ batchDetail, statusMessage, prompt, frame: spinnerFrame, ...size });
     } else if (goalDetail) {
-      frame = render({ goalDetail, statusMessage, prompt, now: Date.now(), activity, frame: spinnerFrame, ...size });
+      frame = render({ goalDetail, statusMessage, prompt, now: Date.now(), activity, frame: spinnerFrame, isUnseen, ...size });
     } else if (tab === 'goals') {
       frame = render({
         tab: 'goals',

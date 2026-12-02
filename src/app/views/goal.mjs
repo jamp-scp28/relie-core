@@ -163,6 +163,7 @@ export function renderGoalView({
   frame = 0,
   filter = '',
   filterTyping = false,
+  isUnseen = null,
 } = {}) {
   if (!goal) return `${ANSI.dim}(no goal selected)${ANSI.reset}`;
 
@@ -171,6 +172,7 @@ export function renderGoalView({
     ? ` ${ANSI.cyan}autopilot:on${ANSI.reset}`
     : ` ${ANSI.dim}autopilot:off${ANSI.reset}`;
   const running = sessions.filter((s) => s.status === 'running').length;
+  const fresh = isUnseen ? sessions.filter((s) => isUnseen(s)).length : 0;
   const header = [
     `${ANSI.bold}Relie Cockpit${ANSI.reset}  ${ANSI.bold}${ANSI.magenta}Goal #${goal.id}${ANSI.reset} [${goal.status}]${proj}${auto}`,
     `  ${ANSI.bold}${oneLine(goal.shortTitle || goal.title, Number.isFinite(width) && width > 20 ? width - 3 : 100)}${ANSI.reset}`,
@@ -178,7 +180,7 @@ export function renderGoalView({
   if (goal.doneWhen) header.push(`  ${ANSI.dim}Done when:${ANSI.reset} ${oneLine(goal.doneWhen, 90)}`);
   if (goal.nonGoals) header.push(`  ${ANSI.dim}Out of scope:${ANSI.reset} ${oneLine(goal.nonGoals, 90)}`);
   header.push(
-    `  ${running ? `${ANSI.green}${running} running${ANSI.reset}` : `${ANSI.dim}0 running${ANSI.reset}`} ${ANSI.dim}· ${sessions.length} session(s)${ANSI.reset}`,
+    `  ${running ? `${ANSI.green}${running} running${ANSI.reset}` : `${ANSI.dim}0 running${ANSI.reset}`}${fresh ? ` ${ANSI.dim}·${ANSI.reset} ${ANSI.bold}${ANSI.yellow}${fresh} finished, not opened${ANSI.reset}` : ''} ${ANSI.dim}· ${sessions.length} session(s)${ANSI.reset}`,
   );
 
   const gatesLines = [];
@@ -235,7 +237,7 @@ export function renderGoalView({
     );
   }
   // Column widths come from every session so they don't jump around while typing a filter.
-  const cols = shown.length > 0 ? sessionColumns(sessions, now) : null;
+  const cols = shown.length > 0 ? sessionColumns(sessions, now, isUnseen) : null;
   if (cols) sessionsHeader.push(`${ANSI.dim}${sessionHeaderRow(cols)}${ANSI.reset}`);
 
   const hints = footerHints({ goal, steps, gates, batches, width });
@@ -261,7 +263,7 @@ export function renderGoalView({
     for (let i = 0; i < shown.length; i += 1) {
       const s = shown[i];
       sessionLineIndex[i] = allLines.length;
-      allLines.push(formatSessionRow(s, { selected: i === safeCursor, cols, goal, now, frame, width }));
+      allLines.push(formatSessionRow(s, { selected: i === safeCursor, cols, goal, now, frame, width, unseen: Boolean(isUnseen?.(s)) }));
       if (s.status === 'running') {
         const sub = formatActivityLine(activity, s.id, { indent: '      ', width });
         if (sub) allLines.push(sub);
@@ -320,6 +322,9 @@ function clip(s, max) {
   return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : chars.join('');
 }
 
+// A session that finished after the user last opened it: shown instead of "idle" until they open it.
+const FINISHED_LABEL = 'finished';
+
 const STATUS_STYLE = {
   running: ANSI.green,
   idle: ANSI.dim,
@@ -330,11 +335,11 @@ const STATUS_STYLE = {
 };
 
 /** Column widths shared by every session row and the header row. */
-function sessionColumns(sessions, now) {
+function sessionColumns(sessions, now, isUnseen = null) {
   const width = (vals, min, max) => Math.min(max, Math.max(min, ...vals.map((v) => Array.from(String(v)).length)));
   return {
     now,
-    status: width(sessions.map((s) => s.status ?? ''), 6, 9),
+    status: width(sessions.map((s) => (isUnseen?.(s) ? FINISHED_LABEL : s.status ?? '')), 6, 9),
     engine: width(sessions.map((s) => s.engine ?? ''), 6, 8),
     age: now ? width(sessions.map((s) => (s.updatedAt ? age(s.updatedAt, now) : '')), 3, 4) : 0,
   };
@@ -363,16 +368,22 @@ export function goalPromptRemainder(label, goalTitle) {
   return oneLine(label, 10000).slice(b.length).trim();
 }
 
-function formatSessionRow(s, { selected, cols, goal, now, frame, width }) {
+function formatSessionRow(s, { selected, cols, goal, now, frame, width, unseen = false }) {
   const marker = selected ? `${ANSI.bold}>${ANSI.reset}` : ' ';
   const running = s.status === 'running';
-  const style = STATUS_STYLE[s.status] ?? ANSI.yellow;
+  const failed = /error|fail/.test(s.status ?? '');
+  // Errors keep their red status even when unopened; everything else that finished unopened reads "finished".
+  const fresh = unseen && !failed;
+  const style = fresh ? `${ANSI.bold}${ANSI.yellow}` : (STATUS_STYLE[s.status] ?? ANSI.yellow);
   const bullet = running
     ? `${ANSI.green}${spinnerChar(frame)}${ANSI.reset}`
-    : /error|fail/.test(s.status ?? '')
+    : failed
       ? `${ANSI.red}✕${ANSI.reset}`
-      : `${ANSI.dim}○${ANSI.reset}`;
-  const status = `${style}${padEnd(clip(s.status ?? '', cols.status), cols.status)}${ANSI.reset}`;
+      : fresh
+        ? `${ANSI.bold}${ANSI.yellow}●${ANSI.reset}`
+        : `${ANSI.dim}○${ANSI.reset}`;
+  const statusText = fresh ? FINISHED_LABEL : s.status ?? '';
+  const status = `${style}${padEnd(clip(statusText, cols.status), cols.status)}${ANSI.reset}`;
   const engine = `${ANSI.dim}${padEnd(clip(s.engine ?? '', cols.engine), cols.engine)}${ANSI.reset}`;
   const ageCol = cols.age ? `${ANSI.dim}${padStart(now && s.updatedAt ? age(s.updatedAt, now) : '', cols.age)}${ANSI.reset}  ` : '';
   const prefix = `  ${marker} ${bullet} ${status}  ${engine}  ${ageCol}`;
