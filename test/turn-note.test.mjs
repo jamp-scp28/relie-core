@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildTurnNote, skillBody, skillRefs } from '../src/app/turn-note.mjs';
+import { buildTurnNote, skillBody, skillNote, skillRefs } from '../src/app/turn-note.mjs';
 
 describe('skillRefs and skillBody', () => {
   it('parses /skill references and skips paths and reserved commands', () => {
@@ -80,5 +80,40 @@ describe('buildTurnNote', () => {
     assert.match(note, /- \[idle\] Second pass: Added helper/);
     assert.match(note, /- \[closed\] Third pass: \(no output yet\)/);
     assert.doesNotMatch(note, /Fourth pass should be omitted/);
+  });
+
+  it('appends memoriesBlock when provided and skips when empty', () => {
+    assert.equal(buildTurnNote({ memoriesBlock: '   ' }), '');
+
+    const note = buildTurnNote({
+      brief: 'project: Core',
+      memoriesBlock: 'Memories:\n- Prefer node:test',
+    });
+    assert.match(note, /State of ".*":\nproject: Core/);
+    assert.match(note, /\n\nMemories:\n- Prefer node:test$/);
+  });
+
+  it('scans learned-skills and appends memory CLI note when /remember is invoked', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'relie-turn-note-learned-'));
+    try {
+      mkdirSync(join(ws, 'learned-skills', 'triage'), { recursive: true });
+      writeFileSync(
+        join(ws, 'learned-skills', 'triage', 'SKILL.md'),
+        '---\nname: triage\n---\n\nTriage: $ARGUMENTS\n',
+      );
+
+      const learnedNote = buildTurnNote({ workspace: ws, prompt: 'Run /triage on bug' });
+      assert.match(learnedNote, /### Skill \/triage/);
+      assert.match(learnedNote, /Triage: Run \/triage on bug/);
+      assert.doesNotMatch(learnedNote, /relie memory/);
+
+      const rememberNote = skillNote(ws, '/remember always run tests');
+      assert.match(rememberNote, /relie memory save\|list\|rm/);
+      assert.match(rememberNote, /relie memory save/);
+      assert.match(rememberNote, /relie memory list/);
+      assert.match(rememberNote, /relie memory rm/);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
   });
 });

@@ -12,6 +12,12 @@ import {
   normalizePermissionMode,
   writeWorkspaceSettings,
 } from '../../infra/settings.mjs';
+import {
+  ensureMemoriesSchema,
+  listMemories,
+  upsertMemory,
+  deleteMemory,
+} from '../../infra/db/memories.mjs';
 import { parseArgs, formatHelp } from './args.mjs';
 import { formatResult } from './format.mjs';
 
@@ -641,6 +647,64 @@ function runSettingsCommand(subcommand, parsed, ctx) {
 }
 
 /**
+ * Execute `memory` subcommands.
+ */
+function runMemoryCommand(subcommand, { args, options }, { db, now }) {
+  ensureMemoriesSchema(db);
+
+  switch (subcommand) {
+    case 'list': {
+      let memories = listMemories(db, {
+        project: options.project,
+        repos: options.repo ? [options.repo] : [],
+      });
+      if (options.kind) {
+        const targetKind = options.kind.toLowerCase();
+        memories = memories.filter((m) => (m.kind ?? '').toLowerCase() === targetKind);
+      }
+      return { kind: 'memory:list', data: memories };
+    }
+
+    case 'save': {
+      const memory = upsertMemory(db, {
+        key: args.key,
+        content: args.content,
+        kind: options.kind,
+        project: options.project,
+        repo: options.repo,
+        now,
+      });
+      return { kind: 'memory:save', data: memory };
+    }
+
+    case 'rm': {
+      if (args.id !== null && args.id !== undefined) {
+        const ok = deleteMemory(db, args.id);
+        if (!ok) {
+          throw new Error(`Memory #${args.id} not found`);
+        }
+        return { kind: 'memory:rm', data: { id: args.id } };
+      }
+      const ok = deleteMemory(db, {
+        key: args.key,
+        project: options.project,
+        repo: options.repo,
+      });
+      if (!ok) {
+        throw new Error(`Memory "${args.key}" not found`);
+      }
+      return {
+        kind: 'memory:rm',
+        data: { key: args.key, project: options.project, repo: options.repo },
+      };
+    }
+
+    default:
+      throw new Error(`Unknown memory subcommand: ${subcommand}`);
+  }
+}
+
+/**
  * Execute a parsed CLI command against the given dependencies.
  * @param {object} parsed
  * @param {{ db: import('node:sqlite').DatabaseSync, now?: string, fs?: typeof nodeFs, cwd?: string }} deps
@@ -665,6 +729,8 @@ export function executeCommand(parsed, deps) {
       return runReminderCommand(parsed.subcommand, parsed, ctx);
     case 'settings':
       return runSettingsCommand(parsed.subcommand, parsed, ctx);
+    case 'memory':
+      return runMemoryCommand(parsed.subcommand, parsed, ctx);
     default:
       throw new Error(`Unknown command: ${parsed.command}`);
   }

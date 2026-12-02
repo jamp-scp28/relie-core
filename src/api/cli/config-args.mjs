@@ -9,6 +9,7 @@ export const CLI_COMMANDS = Object.freeze({
   note: Object.freeze(['list', 'add', 'edit', 'rm']),
   reminder: Object.freeze(['list', 'add', 'done', 'rm']),
   settings: Object.freeze(['show', 'set']),
+  memory: Object.freeze(['list', 'save', 'rm']),
 });
 
 export const HELP_TEXT = `relie - workspace configuration CLI
@@ -56,6 +57,11 @@ Commands:
     set [--permission-mode <auto|acceptEdits|bypassPermissions|plan>]
         [--agy-permission-mode <inherit|auto|acceptEdits|bypassPermissions|plan>]
         [--claude-model <model>] [--agy-model <model>]
+
+  memory
+    list [--project <name>] [--repo <name>] [--kind <kind>]
+    save <key> <content...> [--project <name>] [--repo <name>] [--kind <kind>]
+    rm <key> [--project <name>] [--repo <name>] | --id <id>
 `;
 
 const COMMAND_HELP = Object.freeze({
@@ -124,6 +130,16 @@ Subcommands:
       [--claude-model <model>] [--agy-model <model>]
       Update workspace settings in <workspace>/settings.json.
 `,
+  memory: `Usage: relie memory <subcommand> [options] [args]
+
+Subcommands:
+  list [--project <name>] [--repo <name>] [--kind <kind>]
+      List memories (optionally scoped by project, repo, or kind).
+  save <key> <content...> [--project <name>] [--repo <name>] [--kind <kind>]
+      Save or update a memory by key.
+  rm <key> [--project <name>] [--repo <name>] | --id <id>
+      Delete a memory by key+scope or numeric id.
+`,
 });
 
 /**
@@ -159,6 +175,8 @@ const VALUE_FLAGS = new Set([
   'agy-permission-mode',
   'claude-model',
   'agy-model',
+  'repo',
+  'id',
 ]);
 
 const BOOLEAN_FLAGS = new Set([
@@ -577,6 +595,57 @@ function parseCommandArgs(command, subcommand, rest, flags) {
           agyModel,
         },
         args: {},
+      };
+    }
+
+    case 'memory:list':
+      return {
+        options: {
+          project: flags.project ?? null,
+          repo: flags.repo ?? null,
+          kind: flags.kind ?? null,
+        },
+        args: {},
+      };
+
+    case 'memory:save': {
+      const [key, ...contentParts] = rest;
+      const content = contentParts.join(' ');
+      if (!key || !content.trim()) {
+        throw new Error(
+          'Usage: relie memory save <key> <content...> [--project <name>] [--repo <name>] [--kind <kind>]',
+        );
+      }
+      return {
+        options: {
+          project: flags.project ?? null,
+          repo: flags.repo ?? null,
+          kind: flags.kind ?? 'memory',
+        },
+        args: { key, content },
+      };
+    }
+
+    case 'memory:rm': {
+      if (flags.id !== undefined) {
+        if (rest.length > 0) {
+          throw new Error('Cannot use --id and a positional key together');
+        }
+        return {
+          options: { project: null, repo: null },
+          args: { id: parseId(String(flags.id), 'memory id'), key: null },
+        };
+      }
+      const [key] = rest;
+      if (!key) {
+        throw new Error('Usage: relie memory rm <key> [--project <name>] [--repo <name>] | --id <id>');
+      }
+      return {
+        options: {
+          project: flags.project ?? null,
+          repo: flags.repo ?? null,
+        },
+        args: { id: null, key },
       };
     }
 

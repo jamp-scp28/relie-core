@@ -88,6 +88,7 @@ function findInvocableSkills(workspace) {
   const out = [];
   collectSkillsFromDir(join(workspace, '.claude', 'skills'), out);
   collectSkillsFromDir(join(workspace, 'skills'), out);
+  collectSkillsFromDir(join(workspace, 'learned-skills'), out);
   const pluginsDir = join(workspace, 'plugins');
   if (existsSync(pluginsDir)) {
     try {
@@ -103,17 +104,24 @@ function findInvocableSkills(workspace) {
   return out;
 }
 
+const REMEMBER_CLI_NOTE =
+  '\n\nMemory CLI (`relie memory save|list|rm`): run `relie memory save "<fact>"` to persist a memory, `relie memory list` to view saved memories, and `relie memory rm <id>` to delete one.';
+
 /**
  * Expands `/skill` references found in `msg` using `SKILL.md` files under
- * `plugins/<plugin>/skills` and `.claude/skills`.
+ * `plugins/<plugin>/skills`, `.claude/skills`, `skills`, and `learned-skills`.
  */
 export function skillNote(workspace, msg) {
   if (!workspace || !msg) return '';
   const refs = skillRefs(msg);
   if (refs.length === 0) return '';
 
+  const hasRemember = refs.some(
+    (ref) => (ref.includes(':') ? ref.split(':').pop() : ref).toLowerCase() === 'remember',
+  );
+
   const all = findInvocableSkills(workspace);
-  if (all.length === 0) return '';
+  if (all.length === 0 && !hasRemember) return '';
 
   let sections = '';
   const trimmedMsg = String(msg).trim();
@@ -132,12 +140,18 @@ export function skillNote(workspace, msg) {
     sections += `\n\n### Skill /${found.name} (folder: ${dir})\n${body.trim()}`;
   }
 
-  if (!sections) return '';
-  return (
-    '\n\nSkills the user invoked for this message with /name: follow each one for this request, ' +
-    'even ones marked user-invoked only (the user is the one calling them). Paths in a skill are relative to its folder.' +
-    sections
-  );
+  if (!sections && !hasRemember) return '';
+  let out = '';
+  if (sections) {
+    out +=
+      '\n\nSkills the user invoked for this message with /name: follow each one for this request, ' +
+      'even ones marked user-invoked only (the user is the one calling them). Paths in a skill are relative to its folder.' +
+      sections;
+  }
+  if (hasRemember) {
+    out += REMEMBER_CLI_NOTE;
+  }
+  return out;
 }
 
 function clipText(s, max = 220) {
@@ -158,6 +172,7 @@ export function buildTurnNote({
   brief = '',
   goal = null,
   priorSessions = [],
+  memoriesBlock = '',
 } = {}) {
   let note = '';
 
@@ -197,6 +212,10 @@ export function buildTurnNote({
 
   if (brief && String(brief).trim() !== '') {
     note += `\n\nState of "${project ?? '(none)'}":\n${String(brief).trim()}`;
+  }
+
+  if (memoriesBlock && String(memoriesBlock).trim() !== '') {
+    note += `\n\n${String(memoriesBlock).trim()}`;
   }
 
   note += skillNote(workspace, prompt);
