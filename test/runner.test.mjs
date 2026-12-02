@@ -9,7 +9,7 @@ import { createFixture } from './fixtures/schema.mjs';
 import { readActivity } from '../src/infra/activity.mjs';
 import { listProposals } from '../src/infra/db/board.mjs';
 import { createSession, getSession, getTurns, setCliId, setStatus } from '../src/infra/db/sessions.mjs';
-import { buildAgyArgs, buildClaudeArgs, buildRunnerCommand, createRunner } from '../src/infra/runner.mjs';
+import { buildAgyArgs, buildClaudeArgs, buildRunnerCommand, createRunner, readWorkspacePermissionMode } from '../src/infra/runner.mjs';
 
 function makeFakeSpawn() {
   const calls = [];
@@ -77,7 +77,7 @@ describe('buildClaudeArgs', () => {
         'stream-json',
         '--verbose',
         '--permission-mode',
-        'acceptEdits',
+        'auto',
         '--permission-prompt-tool',
         'stdio',
         '--resume',
@@ -103,6 +103,34 @@ describe('buildClaudeArgs', () => {
       '--permission-prompt-tool',
       'stdio',
     ]);
+  });
+});
+
+describe('permission mode resolution', () => {
+  it('uses workspace settings.json permissionMode, with the session override winning', async () => {
+    const { writeFileSync } = await import('node:fs');
+    const ws = mkdtempSync(join(tmpdir(), 'relie-perm-'));
+    try {
+      writeFileSync(join(ws, 'settings.json'), JSON.stringify({ permissionMode: 'bypassPermissions' }));
+      assert.equal(readWorkspacePermissionMode(ws), 'bypassPermissions');
+      assert.equal(readWorkspacePermissionMode(join(ws, 'missing')), null);
+
+      const db = createFixture();
+      createSession(db, { id: 's1', title: 'T', engine: 'claude' });
+      createSession(db, { id: 's2', title: 'T', engine: 'claude' });
+      db.prepare("UPDATE sessions SET permission_mode = 'plan' WHERE id = 's2'").run();
+      const { spawn, calls } = makeFakeSpawn();
+      const runner = createRunner({ db, workspace: ws, spawn, env: {} });
+      runner.send('s1', 'a');
+      runner.send('s2', 'b');
+      const modeOf = (args) => args[args.indexOf('--permission-mode') + 1];
+      assert.equal(modeOf(calls[0].args), 'bypassPermissions');
+      assert.equal(modeOf(calls[1].args), 'plan');
+      runner.stop('s1');
+      runner.stop('s2');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
   });
 });
 
@@ -141,7 +169,7 @@ describe('createRunner', () => {
       'stream-json',
       '--verbose',
       '--permission-mode',
-      'acceptEdits',
+      'auto',
       '--permission-prompt-tool',
       'stdio',
       '--resume',

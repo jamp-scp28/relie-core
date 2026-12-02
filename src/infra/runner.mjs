@@ -1,14 +1,37 @@
 import { spawn as nodeSpawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { cleanChildEnv } from '../app/windows.mjs';
 import { clearActivity, parseActivityEvent, writeActivity } from './activity.mjs';
 import { saveTurnProposals, splitNextSteps } from './db/board.mjs';
 import { addTurn, getSession, setCliId, setStatus } from './db/sessions.mjs';
 
 /**
+ * Default permission mode when neither the session nor the workspace settings pick one.
+ * `auto` lets the CLI's classifier approve routine actions so only risky ones reach Approvals.
+ */
+export const DEFAULT_PERMISSION_MODE = 'auto';
+
+/**
+ * Reads `permissionMode` from `<workspace>/settings.json` (shared with the Relie desktop app).
+ * Returns null when the file or key is missing or unreadable.
+ */
+export function readWorkspacePermissionMode(workspace) {
+  if (!workspace) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(join(workspace, 'settings.json'), 'utf8'));
+    const mode = parsed?.permissionMode;
+    return typeof mode === 'string' && mode.length > 0 ? mode : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Builds the `claude` CLI argument list for a headless streaming turn.
  */
 export function buildClaudeArgs({ cliId = null, model = null, dirs = [], permissionMode = null } = {}) {
-  const mode = typeof permissionMode === 'string' && permissionMode.length > 0 ? permissionMode : 'acceptEdits';
+  const mode = typeof permissionMode === 'string' && permissionMode.length > 0 ? permissionMode : DEFAULT_PERMISSION_MODE;
   const args = [
     '-p',
     '--output-format',
@@ -146,7 +169,9 @@ export function createRunner({
     const cliId = opts.cliId !== undefined ? opts.cliId : session.cliId;
     const model = opts.model !== undefined ? opts.model : getSessionModel(db, id);
     const dirs = opts.dirs !== undefined ? opts.dirs : session.dirs;
-    const permissionMode = opts.permissionMode !== undefined ? opts.permissionMode : session.permissionMode;
+    const permissionMode = opts.permissionMode !== undefined
+      ? opts.permissionMode
+      : session.permissionMode || readWorkspacePermissionMode(workspace) || DEFAULT_PERMISSION_MODE;
     const effectivePrompt = typeof opts.note === 'string' && opts.note.length > 0 ? `${prompt}${opts.note}` : prompt;
     const engine = session.engine || 'claude';
     const { cmd, args } = buildRunnerCommand(engine, { prompt: effectivePrompt, cliId, model, dirs, permissionMode });
