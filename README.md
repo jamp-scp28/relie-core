@@ -47,6 +47,8 @@
 - **Interactive Terminal Cockpit (`relie cockpit`):**
   - **Goals tab** (default): Goals grouped by category and project; goals waiting on you are marked `!` and listed first.
   - **Sessions tab:** Project-grouped sessions with live status markers—cyan `●` running, green `●` finished since you last opened it, `○` seen—plus collapsed-project unread counts (`N new`). Seen state is stored in `~/.relie-core/cockpit-seen.json`.
+  - **Config tab (`3`):** Manage linked repositories, projects, notes, and reminders directly from the cockpit.
+  - **Files tab (`4`):** Browse workspace and linked repository trees (`links.path`), preview files, fuzzy-find (`/`), content-search (`?`), open files in `$VISUAL`/`$EDITOR` (`e`), or launch a new session prefilled with the selected path (`n`).
   - **Filtering & grouping:** Filter live with `/` (matches title, project, `#goal`, engine, status), cycle goal filters (`F`: `all` → `goals` → `no-goal`), or group sessions by goal (`b`).
   - **New session composer (`n`):** Pick engine (`Ctrl+E`), model (`Ctrl+O`), project (`Ctrl+P`), or toggle `goal:` mode (`Ctrl+G`), with `/` skill and `@` repo/plugin/project completions.
 - **Live Chat Window (`relie chat <id>` or `Enter` in Cockpit):**

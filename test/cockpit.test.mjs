@@ -88,7 +88,7 @@ describe('cockpit render', () => {
     assert.equal(
       plain,
       [
-        'Relie Cockpit  1: Goals  [2: Sessions]  3: Config',
+        'Relie Cockpit  1: Goals  [2: Sessions]  3: Config  4: Files',
         '',
         'Engineering',
         '  Relie',
@@ -340,11 +340,16 @@ describe('runCockpit', () => {
     const tick = () => new Promise((r) => setTimeout(r, 15));
     await tick();
 
-    // Tab cycles Sessions -> Config -> Goals: the goal with a pending decision is listed (and selected) first
+    // Tab cycles Sessions -> Config -> Files -> Goals: the goal with a pending decision is listed (and selected) first
     output = '';
     stdin.write('\t');
     await tick();
     assert.match(stripAnsi(output), /\[3: Config\]/);
+
+    output = '';
+    stdin.write('\t');
+    await tick();
+    assert.match(stripAnsi(output), /\[4: Files\]/);
 
     output = '';
     stdin.write('\t');

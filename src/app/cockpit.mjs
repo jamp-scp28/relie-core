@@ -1,3 +1,4 @@
+import nodeFs from 'node:fs';
 import readline from 'node:readline';
 import { modelSettingKey } from '../infra/api.mjs';
 import { buildBatchDraft, summarizeBatch } from '../domain/batches.mjs';
@@ -42,6 +43,7 @@ import {
 import { getSession, getTurns, listGoalSessions, mapSession, setStatus, SESSION_COLS } from '../infra/db/sessions.mjs';
 import { runChat } from './chat.mjs';
 import { composeKey, newComposer, renderComposer } from './compose.mjs';
+import { editorCommand, runEditor } from './editor.mjs';
 import { buildSources, decodeExtendedKey, isEscapeKey, KEYPRESS_OPTS, RESET_KEY_MODES } from './input.mjs';
 import {
   createPasteCollector,
@@ -57,6 +59,7 @@ import { createScreen } from './term/screen.mjs';
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
 import { batchDraftKey, batchLaunchRequest, batchViewKey, draftEngine, renderBatchDraft, renderBatchView } from './views/batch.mjs';
 import { configViewKey, renderConfigView } from './views/config.mjs';
+import { explorerKey, explorerState, renderExplorer } from './views/explorer.mjs';
 import { activeGoals, goalsKey, renderGoalsView } from './views/goals.mjs';
 import { goalViewKey, isPushGate, renderGoalView, visibleGoalSessions } from './views/goal.mjs';
 import { GENERAL, buildSessionList, jumpProject, nextGoalFilter, renderSessionList } from './views/sessions.mjs';
@@ -147,7 +150,38 @@ function readSessionsState(db, view = DEFAULT_VIEW, prevItems = [], prevCursor =
 function normalizeTab(tab) {
   if (tab === 'sessions') return 'sessions';
   if (tab === 'config') return 'config';
+  if (tab === 'files') return 'files';
   return 'goals';
+}
+
+function readFilesRoots(db, workspace) {
+  const roots = [];
+  const seen = new Set();
+  const addRoot = (root) => {
+    const p = typeof root === 'string' ? root : root?.path;
+    if (!p) return;
+    const key = String(p).replace(/[\\/]+$/, '').toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    roots.push(root);
+  };
+  if (workspace) addRoot(workspace);
+  const linkRows = safe(() => db.prepare('SELECT name, path FROM links ORDER BY name COLLATE NOCASE').all(), []);
+  for (const r of linkRows) {
+    if (r?.path) addRoot({ path: r.path, name: r.name });
+  }
+  return roots;
+}
+
+function sameRoots(a = [], b = []) {
+  if (a.length !== b.length) return false;
+  return a.every((r, i) => {
+    const ap = typeof r === 'string' ? r : r?.path;
+    const bp = typeof b[i] === 'string' ? b[i] : b[i]?.path;
+    const an = typeof r === 'string' ? '' : (r?.name ?? '');
+    const bn = typeof b[i] === 'string' ? '' : (b[i]?.name ?? '');
+    return ap === bp && an === bn;
+  });
 }
 
 function readConfigState(db, prev = null) {
@@ -264,13 +298,17 @@ function renderTabs(tab, { approvalsCount = 0, limits = null } = {}) {
     tab === 'config'
       ? `${ANSI.reverse}${ANSI.bold}[3: Config]${ANSI.reset}`
       : `${ANSI.dim}3: Config${ANSI.reset}`;
+  const files =
+    tab === 'files'
+      ? `${ANSI.reverse}${ANSI.bold}[4: Files]${ANSI.reset}`
+      : `${ANSI.dim}4: Files${ANSI.reset}`;
   const aprBadge =
     approvalsCount > 0
       ? `  ${ANSI.yellow}[A: Approvals (${approvalsCount})]${ANSI.reset}`
       : '';
   const limitsText = formatLimitsSummary(limits);
   const limitsBadge = limitsText ? `  ${ANSI.dim}${limitsText}${ANSI.reset}` : '';
-  return `${ANSI.bold}Relie Cockpit${ANSI.reset}  ${goals}  ${sessions}  ${config}${aprBadge}${limitsBadge}`;
+  return `${ANSI.bold}Relie Cockpit${ANSI.reset}  ${goals}  ${sessions}  ${config}  ${files}${aprBadge}${limitsBadge}`;
 }
 
 /** Triage badge only when the session wants something (approve, answer, failed, stalled). */
@@ -300,7 +338,7 @@ function renderPromptOrStatus(prompt, statusMessage) {
 
 export const HELP = [
   ['Anywhere', ''],
-  ['Tab / 1 / 2', 'switch Goals / Sessions'],
+  ['Tab / 1-4', 'switch Goals / Sessions / Config / Files'],
   ['n', 'new session: prompt, engine, model, project, goal'],
   ['?', 'this help'],
   ['q / Ctrl+C', 'quit'],
@@ -426,7 +464,7 @@ export function render(state = {}) {
     ];
     const extra = renderPromptOrStatus(prompt, statusMessage);
     if (extra) lines.push(extra);
-    lines.push(`${ANSI.dim}↑/↓ move · d/f project · Enter open goal · n new session · A approvals · ? help · Tab/1-3 tabs · q quit${ANSI.reset}`);
+    lines.push(`${ANSI.dim}↑/↓ move · d/f project · Enter open goal · n new session · A approvals · ? help · Tab/1-4 tabs · q quit${ANSI.reset}`);
     return lines.join('\n');
   }
 
@@ -439,7 +477,24 @@ export function render(state = {}) {
     ];
     const extra = renderPromptOrStatus(prompt, statusMessage);
     if (extra) lines.push(extra);
-    lines.push(`${ANSI.dim}h/l section · j/k move · a add · e edit · r rename · t tag · Space toggle · d delete · Tab/1-3 tabs · q quit${ANSI.reset}`);
+    lines.push(`${ANSI.dim}h/l section · j/k move · a add · e edit · r rename · t tag · Space toggle · d delete · Tab/1-4 tabs · q quit${ANSI.reset}`);
+    return lines.join('\n');
+  }
+
+  if (tab === 'files') {
+    const extra = renderPromptOrStatus(prompt, statusMessage);
+    const width = state?.width ?? 80;
+    const bodyHeight = state?.height
+      ? Math.max(5, state.height - HEADER_LINES - FOOTER_LINES - (extra ? 1 : 0))
+      : 18;
+    const filesView = renderExplorer(state?.files ?? explorerState(), {
+      width,
+      height: bodyHeight,
+      fs: state?.fs ?? nodeFs,
+    });
+    const lines = [header, '', filesView, ''];
+    if (extra) lines.push(extra);
+    lines.push(`${ANSI.dim}Tab/1-4 tabs · q quit${ANSI.reset}`);
     return lines.join('\n');
   }
 
@@ -506,6 +561,8 @@ export function render(state = {}) {
 export function snapshot({
   db,
   tab = 'goals',
+  workspace = null,
+  fs = nodeFs,
   includeClosed = false,
   cursor,
   statusMessage = '',
@@ -534,6 +591,17 @@ export function snapshot({
       limits,
     });
   }
+  if (normalizeTab(tab) === 'files') {
+    const files = explorerState({ roots: readFilesRoots(db, workspace) });
+    return render({
+      tab: 'files',
+      files,
+      fs,
+      statusMessage,
+      approvals,
+      limits,
+    });
+  }
   const view = { ...DEFAULT_VIEW, showClosed: includeClosed };
   const sessions = readSessionsState(db, view);
   return render({
@@ -556,8 +624,8 @@ function setRaw(stdin, enabled) {
 /**
  * Renders a single non-interactive cockpit frame for the given tab (`sessions` or `goals`).
  */
-export function snapshotCockpit({ db, tab = 'goals' } = {}) {
-  return snapshot({ db, tab });
+export function snapshotCockpit({ db, tab = 'goals', workspace = null, fs = nodeFs } = {}) {
+  return snapshot({ db, tab, workspace, fs });
 }
 
 function handlePromptKey(prompt, str, key) {
@@ -616,13 +684,18 @@ export async function runCockpit({
   seenFile = null,
   seen = createSeenStore({ file: seenFile }),
   readClipboard = null,
+  fs = nodeFs,
+  env = process.env,
+  platform = process.platform,
+  editorCommand: editorCommandFn = editorCommand,
+  runEditor: runEditorFn = runEditor,
 } = {}) {
   let tab = normalizeTab(initialTab);
   const isUnseen = (s) => seen.isUnseen(s);
   const markSeen = (s) => seen.markSeen(s);
 
   if (isSnapshot) {
-    stdout.write(`${snapshot({ db, tab })}\n`);
+    stdout.write(`${snapshot({ db, tab, workspace, fs })}\n`);
     return;
   }
 
@@ -647,6 +720,8 @@ export async function runCockpit({
   let sessionsState = readSessionsState(db, view, [], -1, isUnseen);
   let goalsState = readGoalsState(db);
   let configState = readConfigState(db);
+  let filesRoots = readFilesRoots(db, workspace);
+  let filesState = explorerState({ roots: filesRoots });
   let transcript = null;
   let goalDetail = null;
   let batchDraft = null;
@@ -707,6 +782,11 @@ export async function runCockpit({
     reread();
     goalsState = readGoalsState(db, goalsState);
     configState = readConfigState(db, configState);
+    const nextRoots = readFilesRoots(db, workspace);
+    if (!sameRoots(filesRoots, nextRoots)) {
+      filesRoots = nextRoots;
+      filesState = explorerState({ roots: filesRoots });
+    }
     if (goalDetail) {
       goalDetail = readGoalDetailState(db, goalDetail.goal.id, goalDetail);
     }
@@ -845,6 +925,17 @@ export async function runCockpit({
         prompt,
         ...size,
       });
+    } else if (tab === 'files') {
+      frame = render({
+        tab: 'files',
+        files: filesState,
+        fs,
+        approvals: approvalsState.approvals,
+        limits,
+        statusMessage,
+        prompt,
+        ...size,
+      });
     } else {
       frame = render({
         tab: 'sessions',
@@ -912,8 +1003,8 @@ export async function runCockpit({
     draw();
   };
 
-  const runInTerminal = async (fn, errPrefix, selected) => {
-    markSeen(selected);
+  const runInTerminal = async (fn, errPrefix, selected = null) => {
+    if (selected) markSeen(selected);
     busy = true;
     if (activeKeypress) stdin.off('keypress', activeKeypress);
     if (stdout.isTTY) stdout.write(DISABLE_BRACKETED_PASTE);
@@ -928,7 +1019,7 @@ export async function runCockpit({
     } catch (err) {
       statusMessage = `${errPrefix}: ${err?.message ?? err}`;
     } finally {
-      markSeen(getSession(db, selected.id) ?? selected);
+      if (selected?.id) markSeen(getSession(db, selected.id) ?? selected);
       refreshDb();
       await refreshRemote();
       // A CLI that ran here may have left extended key reporting on (Shift+X -> ESC[120;2u).
@@ -980,6 +1071,39 @@ export async function runCockpit({
     );
   };
 
+  const openInEditor = async (filePath) => {
+    const spec = editorCommandFn({ file: filePath, env, platform });
+    if (!spec) {
+      statusMessage = `Cannot open editor for ${filePath}`;
+      draw();
+      return;
+    }
+    await runInTerminal(
+      () => runEditorFn(spec, { ...(spawn ? { spawn } : {}), env }),
+      'Editor failed',
+      null,
+    );
+  };
+
+  const handleFilesKey = async (str, keyInput) => {
+    const res = explorerKey(filesState, str, keyInput, { fs });
+    filesState = res.state;
+    if (res.action?.type === 'open-editor') {
+      await openInEditor(res.action.path);
+      return;
+    }
+    if (res.action?.type === 'new-session') {
+      openComposer({ text: res.action.path ?? '' });
+      return;
+    }
+    if (res.action?.type === 'close') {
+      tab = 'goals';
+      statusMessage = '';
+      refreshDb();
+    }
+    draw();
+  };
+
   const selectedItem = () => sessionsState.items[sessionsState.cursor] ?? null;
 
   const openGoalDetail = (goalOrId) => {
@@ -1008,7 +1132,7 @@ export async function runCockpit({
     if (idx >= 0) sessionsState = { ...sessionsState, cursor: idx };
   };
 
-  const openComposer = ({ goal = null } = {}) => {
+  const openComposer = ({ goal = null, text = '' } = {}) => {
     const defaults = safe(() => lastGoalDefaults(db, goal?.id ?? null), {});
     const fallback = goal ? safe(() => lastGoalDefaults(db), {}) : {};
     const it = tab === 'sessions' ? selectedItem() : null;
@@ -1022,6 +1146,7 @@ export async function runCockpit({
       projects: safe(() => listProjects(db), []),
       project: defaultProject,
       preferProject: prefer,
+      ...(text ? { text } : {}),
       ...(cachedModels ? { models: cachedModels } : {}),
       ...(goal ? { goalId: goal.id, goalLabel: goal.shortTitle || goal.title } : {}),
     });
@@ -1335,7 +1460,15 @@ export async function runCockpit({
         return;
       }
 
-      const isQuit = !showApprovals && !transcript && !goalDetail && !batchDraft && !batchDetail && (str === 'q' || key.name === 'q');
+      const inFilesInputMode =
+        tab === 'files' &&
+        !showApprovals &&
+        !transcript &&
+        !goalDetail &&
+        !batchDraft &&
+        !batchDetail &&
+        filesState.mode !== 'tree';
+      const isQuit = !inFilesInputMode && !showApprovals && !transcript && !goalDetail && !batchDraft && !batchDetail && (str === 'q' || key.name === 'q');
       if (isQuit) {
         cleanup();
         resolve();
@@ -1345,6 +1478,11 @@ export async function runCockpit({
       const keyInput = isEscapeKey(str, key)
         ? { ...key, name: 'escape', sequence: '\x1b' }
         : (key && (key.name || key.sequence) ? key : str);
+
+      if (inFilesInputMode) {
+        await handleFilesKey(str, keyInput);
+        return;
+      }
 
       if (showApprovals) {
         if (!approvalsState.replyMode && (isEscapeKey(str, key) || str === 'q' || key.name === 'q')) {
@@ -1727,18 +1865,18 @@ export async function runCockpit({
         return;
       }
 
-      if (str === '?') {
+      if (str === '?' && tab !== 'files') {
         help = true;
         draw();
         return;
       }
 
-      if (str === 'n' && tab !== 'config') {
+      if (str === 'n' && tab !== 'config' && tab !== 'files') {
         openComposer();
         return;
       }
       if (key.name === 'tab') {
-        tab = tab === 'goals' ? 'sessions' : tab === 'sessions' ? 'config' : 'goals';
+        tab = tab === 'goals' ? 'sessions' : tab === 'sessions' ? 'config' : tab === 'config' ? 'files' : 'goals';
         statusMessage = '';
         refreshDb();
         draw();
@@ -1772,6 +1910,21 @@ export async function runCockpit({
           refreshDb();
           draw();
         }
+        return;
+      }
+
+      if (str === '4' || key.name === '4') {
+        if (tab !== 'files') {
+          tab = 'files';
+          statusMessage = '';
+          refreshDb();
+          draw();
+        }
+        return;
+      }
+
+      if (tab === 'files') {
+        await handleFilesKey(str, keyInput);
         return;
       }
 
