@@ -56,6 +56,33 @@ describe('parseActivityEvent', () => {
     ]);
   });
 
+  it('maps agy step_update tool events and ignores non-ACTIVE duplicates', () => {
+    const ev1 = {
+      event: 'step_update',
+      step_update: {
+        conversation_id: 'conv-1',
+        step_index: 2,
+        state: 'ACTIVE',
+        step_type: 'tool',
+        tool_name: 'replace_file_content',
+        tool_info: {
+          name: 'replace_file_content',
+          parameters: { TargetFile: 'C:\\repos\\relie-core\\src\\infra\\runner.mjs' },
+        },
+      },
+    };
+    const act1 = parseActivityEvent(ev1);
+    assert.equal(act1.activeStep, 'Editing runner.mjs');
+    assert.deepEqual(act1.bullets, ['Editing runner.mjs']);
+    assert.deepEqual(act1.filesChanged, ['C:\\repos\\relie-core\\src\\infra\\runner.mjs']);
+
+    const evDone = {
+      event: 'step_update',
+      step_update: { ...ev1.step_update, state: 'DONE' },
+    };
+    assert.equal(parseActivityEvent(evDone, act1), null);
+  });
+
   it('returns null for events without tool_use blocks', () => {
     assert.equal(parseActivityEvent(null), null);
     assert.equal(parseActivityEvent({ type: 'system', subtype: 'init' }), null);

@@ -2,6 +2,7 @@
  * Board persistence: proposals, declined steps, and parked ideas.
  * Ported from relie/server/src/infra/db/proposals.rs and parked helpers in goals.rs.
  */
+import { parseWaveTag } from '../../domain/batches.mjs';
 
 const CATEGORY_TAGS = new Set([
   'immediate',
@@ -46,6 +47,10 @@ function normalizeStep(s) {
   t = t.replace(/^[0-9]+/, '').replace(/^[.)\s]+/, '');
   if (t.startsWith('[ ]') || t.startsWith('[x]') || t.startsWith('[X]')) {
     t = t.slice(3).trim();
+  }
+  const waveParsed = parseWaveTag(t);
+  if (waveParsed.wave != null) {
+    t = waveParsed.rest.trim();
   }
   if (t.startsWith('[')) {
     const closeIdx = t.indexOf(']');
@@ -296,4 +301,98 @@ export function completeTask(db, id, now = new Date().toISOString()) {
     .prepare('UPDATE tasks SET done_at = ? WHERE id = ? AND done_at IS NULL')
     .run(now, id);
   return res.changes === 1;
+}
+
+/**
+ * Extracts a trailing `<next-steps>...</next-steps>` block from an assistant reply.
+ * Returns `{ cleanReply, steps }` (at most 10 steps, each up to 2000 chars).
+ */
+export function splitNextSteps(reply) {
+  const text = String(reply ?? '');
+  const start = text.lastIndexOf('<next-steps>');
+  const end = text.lastIndexOf('</next-steps>');
+  if (start === -1 || end === -1 || end < start) {
+    return { cleanReply: text, steps: [] };
+  }
+  const inner = text.slice(start + '<next-steps>'.length, end);
+  const steps = inner
+    .split(/\r?\n/)
+    .map((l) => l.trim().replace(/^[-*\u2022\s]+/, ''))
+    .map((l) => l.replace(/^[0-9]+/, '').replace(/^[.)\s]+/, '').trim())
+    .map((l) => {
+      if (l.startsWith('[ ]') || l.startsWith('[x]') || l.startsWith('[X]')) {
+        return l.slice(3).trim();
+      }
+      return l;
+    })
+    .filter((l) => l.length > 0 && !l.toLowerCase().startsWith('[done]'))
+    .slice(0, 10)
+    .map((l) => l.slice(0, 2000));
+  const cleanReply = `${text.slice(0, start)}${text.slice(end + '</next-steps>'.length)}`.trim();
+  return { cleanReply, steps };
+}
+
+/**
+ * Replaces `sessionId`'s open `'step'` proposals with `steps` (e.g. from `<next-steps>`).
+ * Skips batch workers and review sessions. Returns the saved step texts.
+ */
+export function saveTurnProposals(db, { sessionId, steps, now = new Date().toISOString() } = {}) {
+  if (!sessionId || !Array.isArray(steps) || steps.length === 0) return [];
+  try {
+    if (db.prepare('SELECT 1 FROM batch_tasks WHERE session_id = ?1').get(sessionId)) return [];
+    if (db.prepare('SELECT 1 FROM batch_reviews WHERE session_id = ?1').get(sessionId)) return [];
+  } catch {
+    // Minimal test fixtures without batch tables still work.
+  }
+
+  const session = db.prepare('SELECT goal_id, project FROM sessions WHERE id = ?1').get(sessionId);
+  if (!session) return [];
+
+  const goalId = session.goal_id ?? null;
+  const project = session.project ?? null;
+  const hasWave = steps.some((s) => parseWaveTag(s).wave != null);
+
+  let baseCap = 3;
+  if (goalId != null) {
+    const goalRow = db.prepare('SELECT max_open FROM goals WHERE id = ?1').get(goalId);
+    if (goalRow && Number.isInteger(goalRow.max_open)) {
+      baseCap = goalRow.max_open;
+    }
+  }
+  const cap = hasWave ? Math.max(baseCap, 10) : baseCap;
+
+  db.prepare("DELETE FROM proposals WHERE session_id = ?1 AND kind = 'step'").run(sessionId);
+
+  let room = cap;
+  if (goalId != null) {
+    const existingCount = db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM proposals p JOIN sessions s ON s.id = p.session_id WHERE p.goal_id = ?1 AND p.session_id != ?2 AND s.status != 'closed'",
+      )
+      .get(goalId, sessionId)?.n ?? 0;
+    room = Math.max(0, cap - existingCount);
+  }
+  if (room === 0) return [];
+
+  const existing = listPendingItems(db, project);
+  let declined = [];
+  if (project != null) {
+    const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    declined = declinedSince(db, project, since);
+  }
+
+  const insert = db.prepare(
+    "INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES (?1, ?2, ?3, ?4, 'step')",
+  );
+  const saved = [];
+  for (const step of steps) {
+    if (saved.length >= room) break;
+    const isWave = parseWaveTag(step).wave != null;
+    if (isDuplicateStep(step, existing)) continue;
+    if (!isWave && isDuplicateStep(step, declined)) continue;
+    insert.run(sessionId, step, now, goalId);
+    existing.push(step);
+    saved.push(step);
+  }
+  return saved;
 }

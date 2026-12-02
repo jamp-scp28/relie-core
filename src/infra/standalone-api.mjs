@@ -7,6 +7,7 @@ import { resolveGrants } from '../domain/grants.mjs';
 import { isClosed, isOpen } from '../domain/goals.mjs';
 import { clearActivity, readActivity } from './activity.mjs';
 import { createApi, modelSettingKey, RelieApiError } from './api.mjs';
+import { createBatchRunner } from './batch-runner.mjs';
 import { getBatch as getBatchDb, listBatches as listBatchesDb } from './db/batches.mjs';
 import { completeTask, listTasks, takeParked, takeProposal } from './db/board.mjs';
 import {
@@ -243,9 +244,7 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
     return p;
   };
 
-  const batchAppRequired = async () => {
-    throw new RelieApiError('Batches need the Relie desktop app running', 501);
-  };
+  const batchRunner = createBatchRunner({ db, runner: activeRunner, workspace });
 
   const readLinks = () => {
     try {
@@ -579,13 +578,13 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
 
     getBatch: async (id) => getBatchDb(db, id),
 
-    startBatch: batchAppRequired,
+    startBatch: (body) => batchRunner.startBatch(body),
 
-    mergeBatch: batchAppRequired,
+    mergeBatch: (id) => batchRunner.mergeBatch(id),
 
-    cancelBatch: batchAppRequired,
+    cancelBatch: (id) => batchRunner.cancelBatch(id),
 
-    resolveBatch: batchAppRequired,
+    resolveBatch: (id) => batchRunner.resolveBatch(id),
 
     listReviews: async (id) => {
       const batch = getBatchDb(db, id);
@@ -601,11 +600,14 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
       };
     },
 
-    startReview: batchAppRequired,
+    startReview: (id, opts) => batchRunner.startReview(id, opts),
 
-    fixWave: batchAppRequired,
+    fixWave: (id, opts) => batchRunner.fixWave(id, opts),
 
-    reviewProfiles: async () => [],
+    reviewProfiles: async () => [
+      { id: 'two-stage', label: 'Two-stage review' },
+      { id: 'quick', label: 'Quick review' },
+    ],
 
     gateDiff: async () => {
       throw new RelieApiError('Gate diff is not available in standalone mode', 501);

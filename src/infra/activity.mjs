@@ -7,11 +7,14 @@ const EDIT_TOOLS = new Set([
   'edit',
   'multiedit',
   'notebookedit',
+  'notebook_edit',
+  'replace_file_content',
+  'multi_replace_file_content',
   'str_replace_editor',
   'str_replace_based_edit_tool',
 ]);
 
-const WRITE_TOOLS = new Set(['write', 'write_file', 'create_file']);
+const WRITE_TOOLS = new Set(['write', 'write_file', 'write_to_file', 'create_file']);
 const READ_TOOLS = new Set(['read', 'read_file', 'view', 'view_file']);
 const BASH_TOOLS = new Set(['bash', 'run_command', 'shell', 'execute']);
 const SEARCH_TOOLS = new Set(['grep', 'ripgrep', 'grep_search', 'search']);
@@ -49,7 +52,7 @@ function formatToolStep(name, input) {
   const key = String(name ?? '').trim().toLowerCase();
 
   if (EDIT_TOOLS.has(key)) {
-    const file = pickString(input, ['file_path', 'path', 'notebook_path', 'target_file']);
+    const file = pickString(input, ['file_path', 'path', 'notebook_path', 'target_file', 'TargetFile', 'AbsolutePath']);
     return {
       label: file ? `Editing ${baseName(file)}` : 'Editing file',
       fileChanged: file || null,
@@ -57,7 +60,7 @@ function formatToolStep(name, input) {
   }
 
   if (WRITE_TOOLS.has(key)) {
-    const file = pickString(input, ['file_path', 'path', 'target_file']);
+    const file = pickString(input, ['file_path', 'path', 'target_file', 'TargetFile', 'AbsolutePath']);
     return {
       label: file ? `Writing ${baseName(file)}` : 'Writing file',
       fileChanged: file || null,
@@ -65,7 +68,7 @@ function formatToolStep(name, input) {
   }
 
   if (READ_TOOLS.has(key)) {
-    const file = pickString(input, ['file_path', 'path', 'target_file']);
+    const file = pickString(input, ['file_path', 'path', 'target_file', 'TargetFile', 'AbsolutePath']);
     return {
       label: file ? `Reading ${baseName(file)}` : 'Reading file',
       fileChanged: null,
@@ -122,6 +125,15 @@ function extractToolUses(event) {
   if (!event || typeof event !== 'object') return [];
   if (event.type === 'stream_event' && event.event) {
     return extractToolUses(event.event);
+  }
+  if (event.event === 'step_update' && event.step_update?.step_type === 'tool') {
+    const su = event.step_update;
+    if (su.state && su.state !== 'ACTIVE') return [];
+    const name = su.tool_name || su.tool_info?.name;
+    if (typeof name === 'string' && name.trim() !== '') {
+      return [{ type: 'tool_use', name: name.trim(), input: su.tool_info?.parameters ?? {} }];
+    }
+    return [];
   }
   if (event.type === 'tool_use' && typeof event.name === 'string' && event.name.trim() !== '') {
     return [event];

@@ -389,21 +389,104 @@ describe('createStandaloneApi', () => {
     assert.equal(reviews.reviews[0].verdict, 'pass');
     await assert.rejects(() => api.listReviews(99999), (err) => err instanceof RelieApiError && err.status === 404);
 
-    assert.deepEqual(await api.reviewProfiles(), []);
+    assert.ok((await api.reviewProfiles()).length > 0);
+  });
 
-    for (const call of [
-      () => api.startBatch({ goalId: g1, tasks: [] }),
-      () => api.mergeBatch(b1),
-      () => api.cancelBatch(b1),
-      () => api.resolveBatch(b1),
-      () => api.startReview(b1),
-      () => api.fixWave(b1),
-    ]) {
-      await assert.rejects(
-        call,
-        (err) => err instanceof RelieApiError && err.message === 'Batches need the Relie desktop app running',
-      );
-    }
+  it('supports standalone batch start, wave execution, resolve, cancel, merge, review, and fixWave without desktop app', async () => {
+    const db = createFixture();
+    const sent = [];
+    const stopped = [];
+    let failFirst = true;
+    const runner = {
+      send: async (sessionId, prompt, opts) => {
+        sent.push({ sessionId, prompt, opts });
+        if (failFirst && prompt.includes('Task 1')) {
+          failFirst = false;
+          db.prepare("INSERT INTO turns (session_id, role, text, created_at) VALUES (?1, 'assistant', 'boom', '2026-12-01T00:00:00Z')").run(sessionId);
+          return { status: 'error', code: 1, cliId: null, stopped: false };
+        }
+        db.prepare("INSERT INTO turns (session_id, role, text, created_at) VALUES (?1, 'assistant', 'ok', '2026-12-01T00:00:00Z')").run(sessionId);
+        return { status: 'idle', code: 0, cliId: 'c1', stopped: false };
+      },
+      stop: (sessionId) => {
+        stopped.push(sessionId);
+        return true;
+      },
+      getQueue: () => [],
+      removeQueueItem: () => [],
+    };
+    const api = createStandaloneApi({ db, runner });
+
+    const g1 = addGoal(db, { project: 'Engineering', title: 'Batch goal' });
+    createSessionDb(db, { id: 's-src', title: 'Planner', engine: 'agy', project: 'Engineering', goalId: g1 });
+    const propId = Number(
+      db.prepare("INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('s-src', '[Wave 1] Task 1', '2026-12-01T00:00:00Z', ?, 'step')").run(g1).lastInsertRowid,
+    );
+
+    const started = await api.startBatch({
+      goalId: g1,
+      sourceSessionId: 's-src',
+      title: 'Standalone batch',
+      maxConcurrency: 2,
+      proposalIdsToConsume: [propId],
+      tasks: [
+        { proposalId: propId, title: 'Task 1', prompt: 'Do Task 1', wave: 1, engine: 'agy', model: 'gemini-4-hydrogen-medium' },
+        { title: 'Task 2', prompt: 'Do Task 2', wave: 2, engine: 'agy', model: 'gemini-4-hydrogen-medium' },
+      ],
+    });
+    assert.ok(started.id > 0);
+    assert.equal(db.prepare('SELECT 1 FROM proposals WHERE id = ?').get(propId), undefined);
+
+    // Wait for async wave 1 to settle (Task 1 fails -> batch becomes blocked, Wave 2 not yet started).
+    await new Promise((r) => setTimeout(r, 20));
+    const blocked = await api.getBatch(started.id);
+    assert.equal(blocked.status, 'blocked');
+    assert.equal(blocked.tasks[0].status, 'failed');
+    assert.equal(blocked.tasks[1].status, 'queued');
+
+    // Resolve/unblock retries failed task and advances Wave 2 to completion.
+    await api.resolveBatch(started.id);
+    await new Promise((r) => setTimeout(r, 20));
+    const completed = await api.getBatch(started.id);
+    assert.equal(completed.status, 'completed');
+    assert.deepEqual(completed.tasks.map((t) => t.status), ['done', 'done']);
+
+    const rev = await api.startReview(started.id);
+    assert.equal(rev.ok, true);
+    await new Promise((r) => setTimeout(r, 20));
+    const reviews = await api.listReviews(started.id);
+    assert.equal(reviews.reviews.length, 1);
+    assert.equal(reviews.reviews[0].verdict, 'pass');
+
+    await api.fixWave(started.id);
+    await new Promise((r) => setTimeout(r, 20));
+    const afterFix = await api.getBatch(started.id);
+    assert.equal(afterFix.tasks.length, 3);
+    assert.equal(afterFix.tasks[2].wave, 3);
+    assert.equal(afterFix.tasks[2].status, 'done');
+
+    await api.mergeBatch(started.id);
+    assert.equal((await api.getBatch(started.id)).status, 'merged');
+
+    const cancelled = await api.cancelBatch(started.id);
+    assert.equal(cancelled.batch.status, 'cancelled');
+    assert.ok((await api.reviewProfiles()).length > 0);
+  });
+
+  it('wires default activeRunner into batchRunner when runner is omitted', async () => {
+    const db = createFixture();
+    const api = createStandaloneApi({ db });
+    await assert.rejects(
+      () => api.startBatch({ tasks: [] }),
+      (err) => err instanceof RelieApiError && err.status === 400,
+    );
+    // Calling startBatch with a real task without a runner passed should not throw null.send.
+    const started = await api.startBatch({
+      title: 'Default runner batch',
+      tasks: [{ title: 'T1', prompt: 'Hi', wave: 1, engine: 'claude' }],
+    });
+    assert.ok(started.id > 0);
+    await api.cancelBatch(started.id);
   });
 });
 

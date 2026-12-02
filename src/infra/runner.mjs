@@ -1,6 +1,7 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { cleanChildEnv } from '../app/windows.mjs';
 import { clearActivity, parseActivityEvent, writeActivity } from './activity.mjs';
+import { saveTurnProposals, splitNextSteps } from './db/board.mjs';
 import { addTurn, getSession, setCliId, setStatus } from './db/sessions.mjs';
 
 /**
@@ -27,8 +28,8 @@ export function buildClaudeArgs({ prompt, cliId = null, model = null, dirs = [],
 
 function mapAgyMode(permissionMode) {
   if (permissionMode === 'plan') return 'plan';
-  if (permissionMode === 'auto' || permissionMode === 'bypassPermissions') return 'auto';
-  return 'accept-edits';
+  if (permissionMode === 'acceptEdits' || permissionMode === 'accept-edits') return 'accept-edits';
+  return 'auto';
 }
 
 /**
@@ -146,8 +147,9 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
       windowsHide: false,
       env: childEnv,
     };
-    if (workspace) {
-      spawnOpts.cwd = workspace;
+    const cwd = opts.cwd || workspace;
+    if (cwd) {
+      spawnOpts.cwd = cwd;
     }
 
     let child;
@@ -173,6 +175,28 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
     let hasAssistantTurn = false;
     let hadError = false;
     let settled = false;
+    let agyStepIndex = null;
+    let agyResponseBuf = '';
+
+    const recordAssistantTurn = (rawText) => {
+      const { cleanReply, steps } = splitNextSteps(rawText);
+      const textToSave = cleanReply.trim() !== '' ? cleanReply : String(rawText ?? '');
+      if (textToSave.trim() !== '') {
+        hasAssistantTurn = true;
+        addTurn(db, { session: id, role: 'assistant', text: textToSave });
+      }
+      if (steps.length > 0) {
+        saveTurnProposals(db, { sessionId: id, steps });
+      }
+    };
+
+    const flushAgyResponse = () => {
+      if (agyResponseBuf.trim() !== '') {
+        recordAssistantTurn(agyResponseBuf);
+      }
+      agyResponseBuf = '';
+      agyStepIndex = null;
+    };
 
     const handleLine = (rawLine) => {
       const line = rawLine.trim();
@@ -185,8 +209,14 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
       }
       if (!event || typeof event !== 'object') return;
 
-      if (typeof event.session_id === 'string' && event.session_id.length > 0 && event.session_id !== currentCliId) {
-        currentCliId = event.session_id;
+      const eventCliId =
+        (typeof event.session_id === 'string' && event.session_id) ||
+        (typeof event.conversation_id === 'string' && event.conversation_id) ||
+        (typeof event.step_update?.conversation_id === 'string' && event.step_update.conversation_id) ||
+        (typeof event.result?.conversation_id === 'string' && event.result.conversation_id) ||
+        '';
+      if (eventCliId && eventCliId !== currentCliId) {
+        currentCliId = eventCliId;
         setCliId(db, id, currentCliId);
       }
 
@@ -199,8 +229,7 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
       if (event.type === 'assistant') {
         const text = extractAssistantText(event);
         if (text.trim() !== '') {
-          hasAssistantTurn = true;
-          addTurn(db, { session: id, role: 'assistant', text });
+          recordAssistantTurn(text);
         }
       } else if (event.type === 'result') {
         if (event.is_error) {
@@ -211,8 +240,50 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
         }
         const resultText = typeof event.result === 'string' ? event.result : '';
         if (!hasAssistantTurn && resultText.trim() !== '') {
-          hasAssistantTurn = true;
-          addTurn(db, { session: id, role: 'assistant', text: resultText });
+          recordAssistantTurn(resultText);
+        }
+      } else if (event.event === 'step_update' && event.step_update && typeof event.step_update === 'object') {
+        const su = event.step_update;
+        if (su.step_type === 'agent_response') {
+          if (agyStepIndex !== null && su.step_index !== agyStepIndex) {
+            flushAgyResponse();
+          }
+          agyStepIndex = su.step_index ?? agyStepIndex;
+          if (typeof su.text_delta === 'string' && su.text_delta.length > 0) {
+            agyResponseBuf += su.text_delta;
+          }
+          if (su.state === 'DONE') {
+            flushAgyResponse();
+          }
+        } else {
+          flushAgyResponse();
+        }
+      } else if (event.event === 'result') {
+        flushAgyResponse();
+        const r = event.result && typeof event.result === 'object' ? event.result : null;
+        if (r) {
+          if (r.status && r.status !== 'SUCCESS') {
+            hadError = true;
+            if (typeof r.error === 'string' && r.error.trim() !== '') {
+              resultError = r.error.trim();
+            } else if (typeof r.message === 'string' && r.message.trim() !== '') {
+              resultError = r.message.trim();
+            } else {
+              resultError = `status ${r.status}`;
+            }
+          }
+          const resultText = typeof r.response === 'string' ? r.response : '';
+          if (!hasAssistantTurn && resultText.trim() !== '') {
+            recordAssistantTurn(resultText);
+          }
+          if (!hasAssistantTurn && Array.isArray(r.denied_actions) && r.denied_actions.length > 0) {
+            hadError = true;
+            const actions = r.denied_actions
+              .map((d) => d?.display_name || d?.action)
+              .filter(Boolean)
+              .join(', ');
+            resultError = resultError || (actions ? `denied permission for: ${actions}` : 'tool permission denied');
+          }
         }
       }
     };
@@ -222,6 +293,7 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
         handleLine(stdoutBuf);
       }
       stdoutBuf = '';
+      flushAgyResponse();
     };
 
     child.stdout?.on?.('data', (chunk) => {
@@ -257,7 +329,12 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
         return;
       }
 
-      const failed = !state.stopped && (hadError || (typeof code === 'number' && code !== 0) || signal != null);
+      const failed =
+        !state.stopped &&
+        (hadError ||
+          (typeof code === 'number' && code !== 0) ||
+          signal != null ||
+          (!hasAssistantTurn && stderrBuf.trim() !== ''));
       if (failed && !hasAssistantTurn) {
         const why = [
           typeof code === 'number' && code !== 0 ? `exit code ${code}` : null,

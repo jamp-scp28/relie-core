@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { createFixture } from './fixtures/schema.mjs';
 import { readActivity } from '../src/infra/activity.mjs';
+import { listProposals } from '../src/infra/db/board.mjs';
 import { createSession, getSession, getTurns, setCliId, setStatus } from '../src/infra/db/sessions.mjs';
 import { buildAgyArgs, buildClaudeArgs, buildRunnerCommand, createRunner } from '../src/infra/runner.mjs';
 
@@ -320,6 +321,10 @@ describe('createRunner', () => {
     db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run('gemini-4-neon-high', 's-agy');
 
     assert.deepEqual(
+      buildAgyArgs({ prompt: 'Hi', cliId: 'conv-1', model: 'gemini-4-neon-high', dirs: ['/repo'] }),
+      ['-p', 'Hi', '--output-format', 'stream-json', '--mode', 'auto', '--conversation', 'conv-1', '--model', 'gemini-4-neon-high', '--add-dir', '/repo'],
+    );
+    assert.deepEqual(
       buildAgyArgs({ prompt: 'Hi', cliId: 'conv-1', model: 'gemini-4-neon-high', dirs: ['/repo'], permissionMode: 'acceptEdits' }),
       ['-p', 'Hi', '--output-format', 'stream-json', '--mode', 'accept-edits', '--conversation', 'conv-1', '--model', 'gemini-4-neon-high', '--add-dir', '/repo'],
     );
@@ -341,5 +346,114 @@ describe('createRunner', () => {
     const turns = getTurns(db, 's-agy');
     assert.equal(turns.length, 2);
     assert.match(turns[1].text, /agy stopped unexpectedly \(exit code 1: model quota exceeded\)/);
+  });
+
+  it('parses agy stream-json init, agent_response deltas, and result events', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-agy-ok', title: 'Agy ok', engine: 'agy' });
+
+    const { spawn, children } = makeFakeSpawn();
+    const runner = createRunner({ db, spawn, env: {} });
+    const p = runner.send('s-agy-ok', 'Say hello');
+
+    finishChild(
+      children[0],
+      [
+        { event: 'init', conversation_id: 'agy-conv-42', init: { model: 'gemini-4-hydrogen-medium' } },
+        { event: 'step_update', step_update: { conversation_id: 'agy-conv-42', step_index: 0, state: 'DONE', step_type: 'user_input' } },
+        { event: 'step_update', step_update: { conversation_id: 'agy-conv-42', step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'Hello ' } },
+        { event: 'step_update', step_update: { conversation_id: 'agy-conv-42', step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: 'world!' } },
+        { event: 'result', result: { conversation_id: 'agy-conv-42', status: 'SUCCESS', response: 'Hello world!' } },
+      ],
+      0,
+    );
+
+    const res = await p;
+    assert.equal(res.status, 'idle');
+    assert.equal(res.cliId, 'agy-conv-42');
+    assert.equal(getSession(db, 's-agy-ok').cliId, 'agy-conv-42');
+    const turns = getTurns(db, 's-agy-ok');
+    assert.deepEqual(
+      turns.map((t) => `${t.role}:${t.text}`),
+      ['user:Say hello', 'assistant:Hello world!'],
+    );
+  });
+
+  it('reports agy denied_actions on exit 0 as an error turn instead of silent idle', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-agy-deny', title: 'Agy deny', engine: 'agy' });
+
+    const { spawn, children } = makeFakeSpawn();
+    const runner = createRunner({ db, spawn, env: {} });
+    const p = runner.send('s-agy-deny', 'Run tests');
+
+    children[0].stderr.write('jetski: no output produced — tool auto-denied\n');
+    finishChild(
+      children[0],
+      [
+        { event: 'init', conversation_id: 'agy-conv-99' },
+        {
+          event: 'result',
+          result: {
+            conversation_id: 'agy-conv-99',
+            status: 'SUCCESS',
+            response: '',
+            denied_actions: [{ action: 'command', display_name: 'Bash' }],
+          },
+        },
+      ],
+      0,
+    );
+
+    const res = await p;
+    assert.equal(res.status, 'error');
+    assert.equal(getSession(db, 's-agy-deny').cliId, 'agy-conv-99');
+    const turns = getTurns(db, 's-agy-deny');
+    assert.equal(turns.length, 2);
+    assert.match(turns[1].text, /agy stopped unexpectedly \(denied permission for: Bash: jetski: no output produced/);
+  });
+
+  it('extracts <next-steps> wave proposals into the proposals table for the session goal', async () => {
+    const db = createFixture();
+    db.prepare("INSERT INTO goals (id, project, title, status, created_at) VALUES (50, 'relie', 'Migrate config', 'working', '2026-12-01T00:00:00Z')").run();
+    createSession(db, { id: 's-wave', title: 'Batch plan', engine: 'agy', project: 'relie', goalId: 50 });
+
+    const { spawn, children } = makeFakeSpawn();
+    const runner = createRunner({ db, spawn, env: {} });
+    const p = runner.send('s-wave', '/batch-plan');
+
+    const reply = [
+      'Here is the wave plan.',
+      '',
+      '<next-steps>',
+      '- [Wave 1] Add links DB module',
+      '- [Wave 1] Add projects DB module',
+      '- [Wave 2] Wire Config tab in cockpit',
+      '</next-steps>',
+    ].join('\n');
+
+    finishChild(
+      children[0],
+      [
+        { event: 'init', conversation_id: 'agy-conv-wave' },
+        { event: 'step_update', step_update: { conversation_id: 'agy-conv-wave', step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: reply } },
+        { event: 'result', result: { conversation_id: 'agy-conv-wave', status: 'SUCCESS', response: reply } },
+      ],
+      0,
+    );
+
+    await p;
+    const turns = getTurns(db, 's-wave');
+    assert.equal(turns[1].text, 'Here is the wave plan.');
+
+    const proposals = listProposals(db).filter((prop) => prop.goal === 50);
+    assert.deepEqual(
+      proposals.map((prop) => prop.text),
+      [
+        '[Wave 1] Add links DB module',
+        '[Wave 1] Add projects DB module',
+        '[Wave 2] Wire Config tab in cockpit',
+      ],
+    );
   });
 });
