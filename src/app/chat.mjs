@@ -1,3 +1,4 @@
+import { basename } from 'node:path';
 import readline from 'node:readline';
 import { getDataVersion } from '../infra/db/mod.mjs';
 import { listProjects } from '../infra/db/projects.mjs';
@@ -41,6 +42,7 @@ const BUILTIN_COMMANDS = [
   { name: 'queue', description: 'Queue a prompt, list, or remove queued prompts (/queue [<prompt> | rm <index>]).' },
   { name: 'goal', description: 'Link or unlink a goal (/goal <id> | none).' },
   { name: 'approvals', description: 'Review pending approvals or questions.' },
+  { name: 'remember', description: 'Save a memory (/remember [--project <p>] [--repo <r>] [--kind <k>] <key>: <content> | <text>).' },
 ];
 
 function clip(text, width) {
@@ -54,9 +56,44 @@ function queueItemLabel(item) {
   return item?.prompt ?? item?.text ?? item?.message ?? JSON.stringify(item);
 }
 
+function parseRememberArgs(rest) {
+  if (!rest) return { type: 'remember-usage' };
+  let s = rest;
+  let project = null;
+  let repo = null;
+  let kind = null;
+  let hasFlag = false;
+
+  while (s.startsWith('--')) {
+    const flagMatch =
+      /^--(project|repo|kind)(?:=(?:"([^"]*)"|'([^']*)'|(\S+))|\s+(?:"([^"]*)"|'([^']*)'|(\S+)))?(?:\s+([\s\S]*))?$/i.exec(
+        s,
+      );
+    if (!flagMatch) break;
+    hasFlag = true;
+    const flag = flagMatch[1].toLowerCase();
+    const val = flagMatch[2] ?? flagMatch[3] ?? flagMatch[4] ?? flagMatch[5] ?? flagMatch[6] ?? flagMatch[7];
+    if (val === undefined || val === '') return { type: 'remember-usage' };
+    if (flag === 'project') project = val;
+    else if (flag === 'repo') repo = val;
+    else if (flag === 'kind') kind = val;
+    s = (flagMatch[8] ?? '').trim();
+  }
+
+  const kvMatch = /^([^\s:]+):\s+([\s\S]+)$/.exec(s);
+  if (kvMatch) {
+    const content = kvMatch[2].trim();
+    if (content) {
+      return { type: 'remember', key: kvMatch[1], content, project, repo, kind };
+    }
+  }
+
+  return hasFlag ? { type: 'remember-usage' } : null;
+}
+
 /**
- * Parses built-in chat control slash commands (`/stop`, `/close`, `/queue`, `/goal`, `/approvals`).
- * Returns `null` for normal prompts and skill invocations (e.g. `/brief`).
+ * Parses built-in chat control slash commands (`/stop`, `/close`, `/queue`, `/goal`, `/approvals`, `/remember`).
+ * Returns `null` for normal prompts and skill invocations (e.g. `/brief`, or freeform `/remember <text>`).
  */
 export function parseChatCommand(text) {
   const trimmed = String(text ?? '').trim();
@@ -69,6 +106,7 @@ export function parseChatCommand(text) {
   if (cmd === 'stop') return { type: 'stop' };
   if (cmd === 'close') return { type: 'close' };
   if (cmd === 'approvals' || cmd === 'approve') return { type: 'approvals' };
+  if (cmd === 'remember') return parseRememberArgs(rest);
 
   if (cmd === 'queue') {
     if (!rest || rest.toLowerCase() === 'list') return { type: 'queue-list' };
@@ -588,8 +626,9 @@ export async function runChat({
       syncActivity(),
       syncQueue(),
     ]).then(([skills, links, plugins]) => {
+      const builtinNames = new Set(BUILTIN_COMMANDS.map((c) => c.name));
       sources = buildSources({
-        skills: [...BUILTIN_COMMANDS, ...(Array.isArray(skills) ? skills : [])],
+        skills: [...BUILTIN_COMMANDS, ...(Array.isArray(skills) ? skills.filter((s) => !builtinNames.has(s?.name)) : [])],
         links,
         plugins,
         projects: safe(() => listProjects(db), []),
@@ -776,6 +815,10 @@ export async function runChat({
         status = 'Usage: /goal <id> | none';
         return draw();
       }
+      if (cmd.type === 'remember-usage') {
+        status = 'Usage: /remember [--project <p>] [--repo <r>] [--kind <k>] <key>: <content>';
+        return draw();
+      }
       if (cmd.type === 'goal-show') {
         status = session.goalId
           ? `Current goal: #${session.goalId} (use /goal <id> or /goal none)`
@@ -783,7 +826,7 @@ export async function runChat({
         return draw();
       }
       if (!api?.available?.()) {
-        if (cmd.type === 'queue-add' && rawText) input = emptyInput(rawText);
+        if ((cmd.type === 'queue-add' || cmd.type === 'remember') && rawText) input = emptyInput(rawText);
         status = 'No agent engine connected: cannot control this session';
         return draw();
       }
@@ -840,6 +883,21 @@ export async function runChat({
           } else {
             status = 'No pending approvals';
           }
+        } else if (cmd.type === 'remember') {
+          if (typeof api.saveMemory !== 'function') {
+            throw new Error('Memory saving is not supported by this connection');
+          }
+          const project = cmd.project ?? session.project ?? null;
+          const repo = cmd.repo ?? session.repo ?? (session.dirs?.[0] ? basename(session.dirs[0]) : null);
+          const kind = cmd.kind ?? null;
+          await api.saveMemory({
+            key: cmd.key,
+            content: cmd.content,
+            ...(project ? { project } : {}),
+            ...(repo ? { repo } : {}),
+            ...(kind ? { kind } : {}),
+          });
+          status = `Saved memory: ${cmd.key}`;
         }
       } catch (err) {
         if (optimisticTurn) {
@@ -847,7 +905,7 @@ export async function runChat({
           setStarting(false);
           schedulePoll();
         }
-        if (cmd.type === 'queue-add' && rawText) input = emptyInput(rawText);
+        if ((cmd.type === 'queue-add' || cmd.type === 'remember') && rawText) input = emptyInput(rawText);
         status = `Command failed: ${err?.message ?? err}`;
       } finally {
         sending = false;
