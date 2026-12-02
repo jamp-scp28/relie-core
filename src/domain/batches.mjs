@@ -327,3 +327,59 @@ export function summarizeBatch(batch) {
     waves,
   };
 }
+
+const WAKE_MAX_FAILING = 5;
+const WAKE_ERROR_CHARS = 160;
+
+/**
+ * Builds the prompt that wakes the source session once a batch settles: status line, task
+ * counts, up to 5 failing tasks (errors clipped to 160 chars), the integration branch, and an
+ * instruction to recommend exactly one follow-up `relie batch` command without running it.
+ * @param {{ id?: number, title?: string, status?: string, integrationBranch?: string, integration_branch?: string, tasks?: Array<{ id?: number, wave?: number, title?: string, status?: string, error?: string | null }> }} batch
+ * @returns {string}
+ */
+export function buildBatchWakePrompt(batch) {
+  const id = batch?.id ?? '?';
+  const title = oneLineTitle(batch?.title) || 'untitled';
+  const status = String(batch?.status ?? '').trim().toLowerCase() || 'unknown';
+  const summary = summarizeBatch(batch);
+  const tasks = Array.isArray(batch?.tasks) ? batch.tasks : [];
+  const statusOf = (t) => String(t?.status ?? '').trim().toLowerCase();
+  const countOf = (st) => tasks.filter((t) => statusOf(t) === st).length;
+  const failedCount = countOf('failed');
+  const conflictCount = countOf('conflict');
+  const cancelledCount = countOf('cancelled');
+
+  const lines = [
+    `Batch #${id} (${title}) is ${status}.`,
+    `Tasks: ${summary.completed} done, ${failedCount} failed, ${conflictCount} conflict, ${cancelledCount} cancelled (of ${tasks.length}).`,
+  ];
+
+  const failing = tasks.filter((t) => {
+    const st = statusOf(t);
+    return st === 'failed' || st === 'conflict';
+  });
+  if (failing.length > 0) {
+    lines.push('', 'Failing tasks:');
+    for (const t of failing.slice(0, WAKE_MAX_FAILING)) {
+      const wave = Number.isFinite(t?.wave) ? t.wave : 1;
+      const taskTitle = oneLineTitle(t?.title) || 'untitled';
+      const err = oneLineTitle(t?.error);
+      const errText = err ? ` — ${truncateChars(err, WAKE_ERROR_CHARS)}` : '';
+      lines.push(`- #${t?.id ?? '?'} [W${wave}] ${taskTitle} (${statusOf(t)})${errText}`);
+    }
+    if (failing.length > WAKE_MAX_FAILING) {
+      lines.push(`- …and ${failing.length - WAKE_MAX_FAILING} more`);
+    }
+  }
+
+  const branch = String(batch?.integrationBranch ?? batch?.integration_branch ?? '').trim();
+  lines.push('', `Integration branch: ${branch || '(none)'}`);
+  lines.push(
+    '',
+    `Summarize the outcome for the user and recommend ONE of \`relie batch merge ${id}\`, ` +
+      `\`relie batch review ${id}\`, \`relie batch resolve ${id}\`, or \`relie batch fix ${id}\`. ` +
+      'Do not run the command yourself.',
+  );
+  return lines.join('\n');
+}

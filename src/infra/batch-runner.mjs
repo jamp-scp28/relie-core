@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { buildBatchWakePrompt } from '../domain/batches.mjs';
 import { RelieApiError } from './api.mjs';
 import { getBatch } from './db/batches.mjs';
 import { addEvent } from './db/goals.mjs';
@@ -340,6 +341,32 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
       });
   }
 
+  /**
+   * Wakes the session that started the batch (once per transition into completed/blocked) with
+   * a summary prompt. No-op for standalone batches or when the source session no longer exists.
+   */
+  function wakeOrigin(batchId) {
+    try {
+      const batch = getBatch(db, batchId);
+      const src = batch?.sourceSessionId;
+      if (!src || src === 'standalone') return;
+      const row = db.prepare('SELECT dirs FROM sessions WHERE id = ?1').get(src);
+      if (!row) return;
+      let dirs = [];
+      try {
+        const parsed = row.dirs ? JSON.parse(row.dirs) : [];
+        if (Array.isArray(parsed)) dirs = parsed;
+      } catch {
+        // Ignore malformed dirs JSON.
+      }
+      Promise.resolve()
+        .then(() => runner.send(src, buildBatchWakePrompt(batch), { dirs }))
+        .catch(() => {});
+    } catch {
+      // Waking the origin session is best-effort.
+    }
+  }
+
   function scheduleNext(batchId) {
     if (activeBatches.has(batchId)) return;
     activeBatches.add(batchId);
@@ -362,19 +389,22 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
 
       if (queued.length === 0 && running.length === 0) {
         const nextStatus = failed.length > 0 ? 'blocked' : 'completed';
-        db.prepare('UPDATE batches SET status = ?1, updated_at = ?2 WHERE id = ?3').run(
+        const res = db.prepare('UPDATE batches SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status != ?1').run(
           nextStatus,
           nowFn(),
           batchId,
         );
+        if (res.changes === 1) wakeOrigin(batchId);
         return;
       }
 
       if (failed.length > 0 && running.length === 0) {
-        db.prepare("UPDATE batches SET status = 'blocked', updated_at = ?1 WHERE id = ?2").run(
+        const res = db.prepare('UPDATE batches SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status != ?1').run(
+          'blocked',
           nowFn(),
           batchId,
         );
+        if (res.changes === 1) wakeOrigin(batchId);
         return;
       }
 

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applyRunOptions,
   buildBatchDraft,
+  buildBatchWakePrompt,
   isWaveStep,
   parseWaveTag,
   shouldOfferBatchRun,
@@ -187,5 +188,52 @@ describe('applyRunOptions', () => {
     const tasks = [{ title: 'a', engine: 'claude', model: 'opus' }];
     assert.deepEqual(applyRunOptions(tasks, {}), tasks);
     assert.deepEqual(applyRunOptions(tasks, { model: 'haiku' }), [{ title: 'a', engine: 'claude', model: 'haiku' }]);
+  });
+});
+
+describe('domain/batches: buildBatchWakePrompt', () => {
+  it('reports status, counts, failing tasks, branch and the recommendation instruction', () => {
+    const longErr = 'x'.repeat(300);
+    const text = buildBatchWakePrompt({
+      id: 50,
+      title: 'Goal #120: Wake prompt',
+      status: 'completed',
+      integrationBranch: 'relie/batch-50',
+      tasks: [
+        { id: 1, wave: 1, title: 'A', status: 'merged', error: null },
+        { id: 2, wave: 1, title: 'B', status: 'done', error: null },
+        { id: 3, wave: 2, title: 'C', status: 'failed', error: longErr },
+        { id: 4, wave: 2, title: 'D', status: 'conflict', error: 'merge conflict in x.mjs' },
+        { id: 5, wave: 2, title: 'E', status: 'cancelled', error: null },
+      ],
+    });
+    assert.match(text, /^Batch #50 \(Goal #120: Wake prompt\) is completed/);
+    assert.match(text, /2 done, 1 failed, 1 conflict, 1 cancelled/);
+    assert.match(text, /#3 \[W2\] C \(failed\) — x{160}…/);
+    assert.ok(!text.includes('x'.repeat(161)));
+    assert.match(text, /#4 \[W2\] D \(conflict\) — merge conflict in x\.mjs/);
+    assert.match(text, /Integration branch: relie\/batch-50/);
+    assert.match(text, /relie batch merge 50/);
+    assert.match(text, /relie batch fix 50/);
+    assert.match(text, /ONE of/);
+    assert.match(text, /Do not run/);
+  });
+
+  it('lists at most 5 failing tasks and tolerates an empty batch', () => {
+    const tasks = Array.from({ length: 7 }, (_, i) => ({
+      id: i + 1,
+      wave: 1,
+      title: `T${i + 1}`,
+      status: 'failed',
+      error: 'boom',
+    }));
+    const text = buildBatchWakePrompt({ id: 9, title: 'Many', status: 'failed', tasks });
+    assert.equal((text.match(/^- #\d+/gm) ?? []).length, 5);
+    assert.match(text, /…and 2 more/);
+    assert.match(text, /Integration branch: \(none\)/);
+
+    const empty = buildBatchWakePrompt({ id: 1, title: '', status: 'cancelled', tasks: [] });
+    assert.match(empty, /0 done, 0 failed, 0 conflict, 0 cancelled/);
+    assert.ok(!empty.includes('Failing tasks'));
   });
 });
