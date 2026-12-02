@@ -53,6 +53,7 @@ import {
 } from './paste.mjs';
 import { resumeCommand, runResume } from './resume.mjs';
 import { createSeenStore } from './seen.mjs';
+import { createNotifier } from './notify.mjs';
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
 import { batchDraftKey, batchLaunchRequest, batchViewKey, draftEngine, renderBatchDraft, renderBatchView } from './views/batch.mjs';
 import { configViewKey, renderConfigView } from './views/config.mjs';
@@ -617,6 +618,7 @@ export async function runCockpit({
   seenFile = null,
   seen = createSeenStore({ file: seenFile }),
   readClipboard = null,
+  notifier = null,
 } = {}) {
   let tab = normalizeTab(initialTab);
   const isUnseen = (s) => seen.isUnseen(s);
@@ -1163,8 +1165,23 @@ export async function runCockpit({
         : null;
     timer?.unref?.();
 
+    // Desktop notifications run on their own timer so they keep firing while a chat or resumed
+    // CLI owns the terminal. Only the real terminal gets one by default, never test doubles.
+    const notify =
+      notifier ??
+      (stdout === process.stdout
+        ? createNotifier({
+            db,
+            stdout,
+            intervalMs: refreshMs,
+            listApprovals: async () => (apiReady() && typeof api.listApprovals === 'function' ? api.listApprovals() : []),
+          })
+        : null);
+    notify?.start();
+
     const cleanup = () => {
       if (timer) clearInterval(timer);
+      notify?.stop();
       stopSpinner();
       if (activeKeypress) stdin.off('keypress', activeKeypress);
       activeKeypress = null;

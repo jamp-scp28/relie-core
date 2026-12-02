@@ -48,6 +48,7 @@
   - **Goals tab** (default): Goals grouped by category and project; goals waiting on you are marked `!` and listed first.
   - **Sessions tab:** Project-grouped sessions with live status markers—cyan `●` running, green `●` finished since you last opened it, `○` seen—plus collapsed-project unread counts (`N new`). Seen state is stored in `~/.relie-core/cockpit-seen.json`.
   - **Filtering & grouping:** Filter live with `/` (matches title, project, `#goal`, engine, status), cycle goal filters (`F`: `all` → `goals` → `no-goal`), or group sessions by goal (`b`).
+  - **Desk notifications:** While the cockpit is open, it rings the terminal (OSC 9 + BEL) when a session finishes or fails, an approval starts waiting, or a batch stops running; events in the same tick are folded into one. Windows Terminal turns the bell into a sound and/or taskbar flash (profile → Advanced → *Bell notification style*); WezTerm, iTerm2, Ghostty and others show a desktop notification. Keeps firing while a chat or resumed CLI is on screen. Set `RELIE_NOTIFY=off` to disable.
   - **New session composer (`n`):** Pick engine (`Ctrl+E`), model (`Ctrl+O`), project (`Ctrl+P`), or toggle `goal:` mode (`Ctrl+G`), with `/` skill and `@` repo/plugin/project completions.
 - **Live Chat Window (`relie chat <id>` or `Enter` in Cockpit):**
   - Stream live agent transcripts and send follow-up turns without leaving the cockpit (or open in a dedicated window with `w`).
