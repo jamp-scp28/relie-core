@@ -15,6 +15,7 @@ import {
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
 import { createPreviewCache, renderFilePreview } from './views/file-preview.mjs';
 import { linkPickerKey, linkPickerState, renderLinkPicker } from './views/link-picker.mjs';
+import { createHistoryStore, defaultHistoryPath, historyPicker, historyPickerKey, renderHistoryPicker } from './history.mjs';
 import { buildTranscriptLines, createTranscriptCache } from './views/transcript.mjs';
 import { extractLinks, osc52Copy, resolveFileLink } from './links.mjs';
 import { createScreen } from './term/screen.mjs';
@@ -255,6 +256,7 @@ export function renderChat({
   approvalMode = false,
   linkPicker = null,
   filePreview = null,
+  history = null,
   previewCache = null,
   workspace = null,
   baseDirs = null,
@@ -343,10 +345,12 @@ export function renderChat({
   }
 
   const popup = renderSuggestions(input, sources, { width: w });
+  const historyLines = history ? renderHistoryPicker(history, { width: w }).split('\n') : [];
   const footer = [
     rule,
     ...queueLines,
     ...approvalBanner,
+    ...historyLines,
     ...renderInputLines(input, { width: w, placeholder: running ? 'Message (queues after the current turn)…' : 'Message…  /skill  @repo' }),
     ...popup,
     status
@@ -422,6 +426,7 @@ export async function runChat({
   spinnerMs = 80,
   startingTimeoutMs = 5000,
   readClipboard = null,
+  historyStore: injectedHistoryStore = null,
 } = {}) {
   let api = injectedApi;
   if (!api) {
@@ -455,6 +460,8 @@ export async function runChat({
   };
   let linkPicker = null;
   let filePreview = null;
+  let history = null;
+  const historyStore = injectedHistoryStore ?? createHistoryStore({ file: defaultHistoryPath() });
   const previewCache = createPreviewCache({ max: 16 });
 
   if (stdout.isTTY) stdout.write(`\x1b]0;${(session.shortTitle || session.title || id).replace(/[\x00-\x1f]/g, '')}\x07`);
@@ -481,6 +488,7 @@ export async function runChat({
       approvalMode,
       linkPicker,
       filePreview,
+      history,
       previewCache,
       workspace,
       baseDirs: buildBaseDirs(session, workspace),
@@ -901,7 +909,7 @@ export async function runChat({
       const collected = pasteCollector.feed(rawStr, rawKey);
       if (collected.type === 'buffering') return;
       if (collected.type === 'paste') {
-        if (!approvalMode && !linkPicker && !filePreview) {
+        if (!approvalMode && !linkPicker && !filePreview && !history) {
           await applyPastedText(collected.text);
         }
         return;
@@ -1014,6 +1022,24 @@ export async function runChat({
         return draw();
       }
 
+      if (history) {
+        const res = historyPickerKey(history, str, normKey);
+        if (res.cancel) {
+          history = null;
+        } else if (res.pick !== undefined) {
+          input = { ...input, text: res.pick, sel: 0 };
+          history = null;
+        } else {
+          history = res.state;
+        }
+        return draw();
+      }
+
+      if (normKey.ctrl && normKey.name === 'r') {
+        history = historyPicker(historyStore.list());
+        return draw();
+      }
+
       if (isPasteShortcut(str, normKey)) {
         await applyClipboardPaste();
         return;
@@ -1045,6 +1071,7 @@ export async function runChat({
           input = emptyInput();
           return runCommand(cmd, text);
         }
+        historyStore.push(text);
         if (!api?.available?.()) {
           status = 'Relie is not running: start the app to send messages';
           return draw();

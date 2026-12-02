@@ -10,7 +10,7 @@ import { composeKey, goalTitle, newComposer, renderComposer, toggleGoal } from '
 import { buildSessionList, jumpProject, matchesFilter, renderSessionList } from '../src/app/views/sessions.mjs';
 import { windowCommand, openInNewWindow } from '../src/app/windows.mjs';
 import { renderChat } from '../src/app/chat.mjs';
-import { cockpitTree, runCockpit } from '../src/app/cockpit.mjs';
+import { cockpitTree, HELP, render, runCockpit } from '../src/app/cockpit.mjs';
 
 const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
 const k = (name, extra = {}) => ({ name, ...extra });
@@ -616,6 +616,41 @@ describe('goal filtering, grouping, and goal detail view', () => {
 
     stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
     await tick();
+    stdin.write('q');
+    await done;
+  });
+});
+
+describe('inbox summary in render and . shortcut', () => {
+  it('renders inboxSummary in yellow after the approvals badge and documents . in HELP', () => {
+    const out = render({
+      tab: 'goals',
+      goals: [],
+      approvals: [{ id: 'a1' }],
+      inbox: [
+        { kind: 'approval', key: 'approval:a1', id: 'a1', label: 'Allow bash' },
+        { kind: 'goal', key: 'goal:7', id: 7, label: 'Ship it' },
+      ],
+    });
+    const header = out.split('\n')[0];
+    assert.ok(header.includes('\x1b[33m[A: Approvals (1)]\x1b[0m  \x1b[33m⚑ 1 approval · 1 goal\x1b[0m'));
+    assert.ok(HELP.some(([key]) => key === '.'));
+  });
+
+  it('shows Nothing needs you when . is pressed with an empty inbox', async () => {
+    const db = createFixture();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const frames = [];
+    stdout.on('data', (d) => frames.push(stripAnsi(d.toString())));
+
+    const done = runCockpit({ tab: 'goals', db, stdin, stdout, refreshMs: 0 });
+    await tick();
+
+    stdin.write('.');
+    await tick();
+    assert.ok(frames.join('').includes('Nothing needs you'));
+
     stdin.write('q');
     await done;
   });
