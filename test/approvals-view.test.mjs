@@ -64,7 +64,7 @@ describe('renderApprovalsView', () => {
       cursor: 1,
       optionCursor: 0,
     });
-    assert.match(frame, /\x1b\[7m/);
+    assert.match(frame, /\x1b\[48;5;237m/);
 
     const plain = stripAnsi(frame);
     assert.match(plain, /Pending Approvals \(2\)/);

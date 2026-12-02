@@ -1,4 +1,5 @@
 import { isEscapeKey } from '../input.mjs';
+import { highlightRow } from './style.mjs';
 
 const ANSI = {
   reset: '\x1b[0m',
@@ -227,13 +228,13 @@ function renderDetailSection(item, state) {
       const check = q.multiSelect ? (selected.includes(i) ? '[x] ' : '[ ] ') : '';
       const desc = opt.description ? ` ${ANSI.dim}- ${oneLine(opt.description, 60)}${ANSI.reset}` : '';
       const row = `  ${marker} [${i + 1}] ${check}${opt.label ?? ''}${desc}`;
-      lines.push(focused ? `${ANSI.reverse}${row}${ANSI.reset}` : row);
+      lines.push(focused ? highlightRow(row) : row);
     }
 
     const otherFocused = !state?.replyMode && optCursor === optCount;
     const otherMarker = otherFocused ? '>' : ' ';
     const otherRow = `  ${otherMarker} [r] Other (free-text reply)`;
-    lines.push(otherFocused ? `${ANSI.reverse}${otherRow}${ANSI.reset}` : otherRow);
+    lines.push(otherFocused ? highlightRow(otherRow) : otherRow);
   } else {
     lines.push(...formatToolDetails(item));
   }
@@ -278,7 +279,7 @@ export function renderApprovalsView(state = {}) {
     const session = item?.sessionTitle || item?.sessionId || item?.session || '';
     const sessionTag = session ? ` ${ANSI.dim}(${session})${ANSI.reset}` : '';
     const row = `  ${marker} ${badge} ${preview}${sessionTag}`;
-    lines.push(selected ? `${ANSI.reverse}${row}${ANSI.reset}` : row);
+    lines.push(selected ? highlightRow(row) : row);
   }
 
   const activeItem = cursor >= 0 && cursor < approvals.length ? approvals[cursor] : null;

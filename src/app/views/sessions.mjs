@@ -3,6 +3,8 @@
  * a text filter, hidden empty projects and a scrolling viewport. Pure.
  */
 
+import { clipVisible, fitRow, highlightRow, visLen } from './style.mjs';
+
 const ANSI = {
   reset: '\x1b[0m',
   bold: '\x1b[1m',
@@ -261,7 +263,7 @@ export function age(iso, now = Date.now()) {
 }
 
 function rowLines(row, cursor, { now, badgeForSession = null, activity = null, frame = 0, width = null, isUnseen = null } = {}) {
-  if (row.kind === 'category') return [`${ANSI.bold}${ANSI.cyan}${row.category}${ANSI.reset}`];
+  if (row.kind === 'category') return [fitRow(`${ANSI.bold}${ANSI.cyan}${row.category}${ANSI.reset}`, width)];
   if (row.kind === 'empty') return [`    ${ANSI.dim}(no open sessions)${ANSI.reset}`];
   if (row.kind === 'nogoal') return [`    ${ANSI.dim}◇ No goal (${row.count})${ANSI.reset}`];
   if (row.kind === 'goal') {
@@ -270,12 +272,12 @@ function rowLines(row, cursor, { now, badgeForSession = null, activity = null, f
     const title = row.title ? ` ${row.title.length > 50 ? `${row.title.slice(0, 49)}…` : row.title}` : '';
     const run = row.running ? ` ${ANSI.cyan}${row.running} running${ANSI.reset}` : '';
     const text = `  ${marker} ${ANSI.magenta}◈ #${row.goalId}${ANSI.reset}${title} ${ANSI.dim}(${row.count})${ANSI.reset}${run}`;
-    return [selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text];
+    return [selected ? highlightRow(text, width) : fitRow(text, width)];
   }
   if (row.kind === 'more') {
     const title = row.title ? ` ${row.title.length > 50 ? `${row.title.slice(0, 49)}…` : row.title}` : '';
     const text = `  ${row.item === cursor ? '>' : ' '} ${ANSI.dim}⋯ ${row.count} more in${ANSI.reset} ${ANSI.magenta}#${row.goalId}${ANSI.reset}${ANSI.dim}${title} (Enter shows them)${ANSI.reset}`;
-    return [row.item === cursor ? `${ANSI.reverse}${text}${ANSI.reset}` : text];
+    return [row.item === cursor ? highlightRow(text, width) : fitRow(text, width)];
   }
   if (row.kind === 'project') {
     const archived = row.archived ? ` ${ANSI.dim}(archived)${ANSI.reset}` : '';
@@ -283,9 +285,9 @@ function rowLines(row, cursor, { now, badgeForSession = null, activity = null, f
       const run = row.running ? ` ${ANSI.green}${row.running} running${ANSI.reset}` : '';
       const fresh = row.unseen ? ` ${ANSI.bold}${ANSI.green}${row.unseen} new${ANSI.reset}` : '';
       const text = `  ▸ ${ANSI.bold}${row.project}${ANSI.reset}${archived} ${ANSI.dim}(${row.count})${ANSI.reset}${run}${fresh}`;
-      return [row.item === cursor ? `${ANSI.reverse}${text}${ANSI.reset}` : text];
+      return [row.item === cursor ? highlightRow(text, width) : fitRow(text, width)];
     }
-    return [`  ${ANSI.bold}${row.project}${ANSI.reset}${archived}`];
+    return [fitRow(`  ${ANSI.bold}${row.project}${ANSI.reset}${archived}`, width)];
   }
   const s = row.session;
   const selected = row.item === cursor;
@@ -299,27 +301,32 @@ function rowLines(row, cursor, { now, badgeForSession = null, activity = null, f
         : s.status === 'closed'
           ? `${ANSI.dim}✕${ANSI.reset}`
           : `${ANSI.dim}○${ANSI.reset}`;
-  const rawLabel = s.shortTitle || s.title || s.id;
-  const label = unseen ? `${ANSI.bold}${ANSI.green}${rawLabel}${ANSI.reset}` : rawLabel;
+  const rawLabel = String(s.shortTitle || s.title || s.id || '').trim().split(/\s+/).filter(Boolean).join(' ');
   const when = now && s.updatedAt ? ` · ${age(s.updatedAt, now)}` : '';
   // Running and idle are told apart by the bullet; only unusual states are spelled out.
   const status = QUIET_STATUS.has(s.status) ? '' : ` (${s.status})`;
   const indent = row.grouped ? '    ' : '  ';
-  let mainLine;
+  let head;
+  let tail;
   if (badgeForSession) {
     const rawBadge = badgeForSession(s);
     const badge = rawBadge ? ` ${rawBadge}` : '';
-    const goalTag = s.goalId != null ? ` ${ANSI.cyan}goal:#${s.goalId}${ANSI.reset}` : '';
-    const meta = `${ANSI.dim}[${s.engine}]${status}${when}${ANSI.reset}`;
-    const text = `${indent}${marker} ${bullet}${badge} ${label} ${meta}${goalTag}`;
-    mainLine = selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text;
+    // Rows grouped under their goal's header don't repeat the goal.
+    const goalTag = s.goalId != null && !row.grouped ? ` ${ANSI.cyan}goal:#${s.goalId}${ANSI.reset}` : '';
+    head = `${indent}${marker} ${bullet}${badge} `;
+    tail = ` ${ANSI.dim}[${s.engine}]${status}${when}${ANSI.reset}${goalTag}`;
   } else {
     const goal = s.goalId != null ? ` ${ANSI.magenta}#${s.goalId}${ANSI.reset}` : '';
     const noGoal = s.goalId == null ? ' · no goal' : '';
-    const meta = `${ANSI.dim}[${s.engine}]${status}${when}${noGoal}${ANSI.reset}`;
-    const text = `${indent}${marker} ${bullet} ${label}${goal} ${meta}`;
-    mainLine = selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text;
+    head = `${indent}${marker} ${bullet} `;
+    tail = `${goal} ${ANSI.dim}[${s.engine}]${status}${when}${noGoal}${ANSI.reset}`;
   }
+  // Long titles are shortened (not the engine/age/goal after them), so every row stays on one line.
+  const room = Number.isFinite(width) && width > 0 ? Math.max(12, width - 1 - visLen(head) - visLen(tail)) : null;
+  const shown = room ? clipVisible(rawLabel, room) : rawLabel;
+  const label = unseen ? `${ANSI.bold}${ANSI.green}${shown}${ANSI.reset}` : shown;
+  const text = `${head}${label}${tail}`;
+  const mainLine = selected ? highlightRow(text, width) : fitRow(text, width);
   if (s.status === 'running') {
     const sub = formatActivityLine(activity, s.id, { indent: `${indent}  `, width });
     if (sub) return [mainLine, sub];

@@ -421,7 +421,7 @@ export function render(state = {}) {
     const lines = [
       header,
       '',
-      renderGoalsView({ goals: state?.goals ?? [], cursor: state?.cursor ?? 0, height: bodyHeight, now: state?.now ?? null }),
+      renderGoalsView({ goals: state?.goals ?? [], cursor: state?.cursor ?? 0, height: bodyHeight, width: state?.width ?? null, now: state?.now ?? null }),
       '',
     ];
     const extra = renderPromptOrStatus(prompt, statusMessage);
@@ -434,7 +434,7 @@ export function render(state = {}) {
     const lines = [
       header,
       '',
-      renderConfigView(state?.config ?? state),
+      renderConfigView({ ...(state?.config ?? state), width: state?.width ?? null }),
       '',
     ];
     const extra = renderPromptOrStatus(prompt, statusMessage);

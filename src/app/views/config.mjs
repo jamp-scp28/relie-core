@@ -3,6 +3,8 @@
  * No I/O or side effects; key handling returns declarative action intents.
  */
 
+import { fitRow, highlightRow } from './style.mjs';
+
 export const CONFIG_SECTIONS = Object.freeze([
   'links',
   'projects',
@@ -173,8 +175,9 @@ export function renderConfigView(state = {}) {
     lines.push(`  (no ${section} configured)`);
   } else {
     items.forEach((item, idx) => {
-      const marker = idx === selectedIndex ? '>' : ' ';
-      lines.push(`${marker} ${formatItem(section, item)}`);
+      const selected = idx === selectedIndex;
+      const row = `${selected ? '>' : ' '} ${formatItem(section, item)}`;
+      lines.push(selected ? highlightRow(row, state.width) : fitRow(row, state.width));
     });
   }
 

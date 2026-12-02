@@ -70,7 +70,7 @@ describe('renderGoalView', () => {
       statusMessage: 'Saved note',
     });
 
-    assert.match(frame, /\x1b\[7m/); // selected session highlighted
+    assert.match(frame, /\x1b\[48;5;237m/); // selected session highlighted
     const plain = stripAnsi(frame);
 
     assert.match(plain, /Goal #104 \[working\] \(Engineering\) autopilot:on/);

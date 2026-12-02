@@ -2,6 +2,7 @@ import { ENGINES } from '../compose.mjs';
 import { applyRunOptions } from '../../domain/batches.mjs';
 import { isEscapeKey } from '../input.mjs';
 import { spinnerChar } from './sessions.mjs';
+import { fitRow, highlightRow } from './style.mjs';
 
 const DEFAULT_MODEL = Object.freeze({ id: '', label: 'Default (CLI)' });
 
@@ -48,7 +49,6 @@ export function batchLaunchRequest(draft) {
     })),
   };
 }
-
 const ANSI = {
   reset: '\x1b[0m',
   bold: '\x1b[1m',
@@ -173,7 +173,7 @@ export function renderBatchDraft({
       const repoTag = t?.repo ? ` ${ANSI.dim}(${t.repo})${ANSI.reset}` : '';
       const label = oneLine(taskTitle(t), maxTitle);
       const text = `  ${marker} ${stateTag} ${waveTag} ${skipped ? `${ANSI.dim}${label}${ANSI.reset}` : label}${repoTag}`;
-      return selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text;
+      return selected ? highlightRow(text, width) : fitRow(text, width);
     });
     const maxBody = height ? Math.max(3, height - overhead) : null;
     body = windowLines(allLines, safeCursor, maxBody);
@@ -415,7 +415,7 @@ export function renderBatchView({
       const label = oneLine(taskTitle(t), maxTitle);
       const meta = `${ANSI.dim}(${tStatus})${ANSI.reset}`;
       const text = `  ${marker} ${bullet} ${ANSI.cyan}W${wave}${ANSI.reset} ${idTag}${label} ${meta}`;
-      allLines.push(selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text);
+      allLines.push(selected ? highlightRow(text, width) : fitRow(text, width));
 
       const err = t?.error ?? t?.errorMessage ?? t?.lastError;
       if (err) {

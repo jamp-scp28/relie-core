@@ -1,6 +1,7 @@
 import { isEscapeKey } from '../input.mjs';
 import { parseWaveTag, shouldOfferBatchRun, stepSummary, summarizeBatch } from '../../domain/batches.mjs';
 import { formatActivityLine, matchesFilter, spinnerChar } from './sessions.mjs';
+import { highlightRow } from './style.mjs';
 
 const ANSI = {
   reset: '\x1b[0m',
@@ -386,11 +387,8 @@ function formatSessionRow(s, { selected, cols, goal, now, frame, width }) {
   } else {
     title = clip(oneLine(label, 10000), room);
   }
-  let text = `${prefix}${title}`;
-  if (!selected) return text;
-  // Keep the highlight bar across inner resets, and stretch it to the full width so it is easy to spot.
-  if (Number.isFinite(width) && width > 0) text = padEnd(text, width - 1);
-  return `${ANSI.reverse}${text.replaceAll(ANSI.reset, `${ANSI.reset}${ANSI.reverse}`)}${ANSI.reset}`;
+  const text = `${prefix}${title}`;
+  return selected ? highlightRow(text, width) : text;
 }
 
 /** Key hints grouped by what they act on, only showing the ones that apply now, wrapped to the width. */

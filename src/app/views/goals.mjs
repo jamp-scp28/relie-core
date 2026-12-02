@@ -1,4 +1,5 @@
 import { age } from './sessions.mjs';
+import { fitRow, highlightRow } from './style.mjs';
 
 const ANSI = {
   reset: '\x1b[0m',
@@ -90,7 +91,7 @@ export function activeGoals(goals = []) {
     });
 }
 
-function goalRow(goal, selected, now) {
+function goalRow(goal, selected, now, width = null) {
   const marker = selected ? '>' : ' ';
   const title = oneLine(goal.shortTitle || goal.title, 60);
   const { gates, decisions } = pending(goal);
@@ -104,7 +105,7 @@ function goalRow(goal, selected, now) {
   if (when) tags.push(`${ANSI.dim}${when}${ANSI.reset}`);
   const status = `${ANSI.dim}[${goal.status}]${ANSI.reset}`;
   const row = `    ${marker} ${flag} ${ANSI.magenta}#${goal.id}${ANSI.reset} ${status} ${title}${tags.length ? `  ${tags.join(' · ')}` : ''}`;
-  return selected ? `${ANSI.reverse}${row}${ANSI.reset}` : row;
+  return selected ? highlightRow(row, width) : fitRow(row, width);
 }
 
 function projectHeader(name, list) {
@@ -121,7 +122,7 @@ function projectHeader(name, list) {
  * Sessions tab; goals that need you are flagged with "!" and listed first in their project.
  * Takes `{ goals, cursor, height, now }` (goals in DB shape, optionally with `category`).
  */
-export function renderGoalsView({ goals = [], cursor = 0, height = null, now = null } = {}) {
+export function renderGoalsView({ goals = [], cursor = 0, height = null, width = null, now = null } = {}) {
   const items = activeGoals(goals);
   if (items.length === 0) {
     return `  ${ANSI.dim}(no active goals — press n and toggle Ctrl+G to start one)${ANSI.reset}`;
@@ -144,7 +145,7 @@ export function renderGoalsView({ goals = [], cursor = 0, height = null, now = n
       rows.push({ text: projectHeader(projName, list) });
       project = projName.toLowerCase();
     }
-    rows.push({ text: goalRow(g, i === safeCursor, now), item: i });
+    rows.push({ text: goalRow(g, i === safeCursor, now, width), item: i });
   });
 
   if (!height || rows.length <= height) return rows.map((r) => r.text).join('\n');

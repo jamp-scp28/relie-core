@@ -47,7 +47,7 @@ describe('renderBatchDraft', () => {
       cursor: 0,
       statusMessage: 'Adjusted wave',
     });
-    assert.match(frame, /\x1b\[7m/);
+    assert.match(frame, /\x1b\[48;5;237m/);
     const plain = stripAnsi(frame);
     assert.match(plain, /Batch Draft \(Goal #108\)/);
     assert.match(plain, /Wire up batch lifecycle/);
@@ -137,7 +137,7 @@ describe('renderBatchView', () => {
       statusMessage: 'Review complete',
     });
 
-    assert.match(frame, /\x1b\[7m/);
+    assert.match(frame, /\x1b\[48;5;237m/);
     assert.match(frame, /\x1b\[32m⠹\x1b\[0m/);
     assert.match(frame, /\x1b\[31m↳ ENOENT: missing route\x1b\[0m/);
 
