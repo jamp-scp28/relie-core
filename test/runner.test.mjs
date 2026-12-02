@@ -16,8 +16,24 @@ function makeFakeSpawn() {
   const children = [];
   const spawn = (cmd, args, opts) => {
     const child = new EventEmitter();
+    child.stdin = new PassThrough();
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
+    child.stdinChunks = [];
+    child.stdinEnded = false;
+    child.stdin.on('data', (chunk) => {
+      child.stdinChunks.push(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+    });
+    child.stdin.on('finish', () => {
+      child.stdinEnded = true;
+    });
+    child.readStdinLines = () =>
+      child.stdinChunks
+        .join('')
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
     child.killedWith = null;
     child.kill = (sig = 'SIGTERM') => {
       child.killedWith = sig;
@@ -55,12 +71,15 @@ describe('buildClaudeArgs', () => {
       }),
       [
         '-p',
-        'Hello world',
         '--output-format',
+        'stream-json',
+        '--input-format',
         'stream-json',
         '--verbose',
         '--permission-mode',
         'acceptEdits',
+        '--permission-prompt-tool',
+        'stdio',
         '--resume',
         'cli-1',
         '--model',
@@ -74,18 +93,21 @@ describe('buildClaudeArgs', () => {
 
     assert.deepEqual(buildClaudeArgs({ prompt: 'Hi', permissionMode: 'plan' }), [
       '-p',
-      'Hi',
       '--output-format',
+      'stream-json',
+      '--input-format',
       'stream-json',
       '--verbose',
       '--permission-mode',
       'plan',
+      '--permission-prompt-tool',
+      'stdio',
     ]);
   });
 });
 
 describe('createRunner', () => {
-  it('spawns claude with shell:false, windowsHide:false, cleanChildEnv, and --resume/--model/--add-dir', async () => {
+  it('spawns claude with stdio pipe, stream-json stdin prompt, cleanChildEnv, and --resume/--model/--add-dir', async () => {
     const db = createFixture();
     createSession(db, { id: 's1', title: 'Test', engine: 'claude' });
     setCliId(db, 's1', 'cli-prev');
@@ -113,18 +135,29 @@ describe('createRunner', () => {
     assert.equal(calls[0].cmd, 'claude');
     assert.deepEqual(calls[0].args, [
       '-p',
-      'Inspect logs\n\nApproved: C:\\repos\\relie-core',
       '--output-format',
+      'stream-json',
+      '--input-format',
       'stream-json',
       '--verbose',
       '--permission-mode',
       'acceptEdits',
+      '--permission-prompt-tool',
+      'stdio',
       '--resume',
       'cli-prev',
       '--model',
       'claude-opus-4-1',
       '--add-dir',
       'C:\\repos\\relie-core',
+    ]);
+    assert.deepEqual(calls[0].opts.stdio, ['pipe', 'pipe', 'pipe']);
+    assert.equal(children[0].stdin.writableEnded, false);
+    assert.deepEqual(children[0].readStdinLines(), [
+      {
+        type: 'user',
+        message: { role: 'user', content: 'Inspect logs\n\nApproved: C:\\repos\\relie-core' },
+      },
     ]);
     assert.equal(getTurns(db, 's1')[0].text, 'Inspect logs');
     assert.equal(calls[0].opts.shell, false);
@@ -137,6 +170,7 @@ describe('createRunner', () => {
 
     finishChild(children[0], [{ type: 'result', subtype: 'success', result: 'Done' }], 0);
     const res = await p;
+    assert.equal(children[0].stdin.writableEnded, true);
     assert.equal(res.status, 'idle');
     assert.equal(getSession(db, 's1').status, 'idle');
   });
@@ -238,7 +272,9 @@ describe('createRunner', () => {
 
     // Drain should now have spawned 'Third'
     assert.equal(calls.length, 2);
-    assert.equal(calls[1].args[1], 'Third');
+    assert.deepEqual(children[1].readStdinLines(), [
+      { type: 'user', message: { role: 'user', content: 'Third' } },
+    ]);
     assert.deepEqual(runner.getQueue('s-q'), []);
 
     finishChild(children[1], [{ type: 'result', result: 'Ans 3' }], 0);
@@ -453,6 +489,137 @@ describe('createRunner', () => {
         '[Wave 1] Add links DB module',
         '[Wave 1] Add projects DB module',
         '[Wave 2] Wire Config tab in cockpit',
+      ],
+    );
+  });
+
+  it('handles control_request can_use_tool via onPermissionRequest allow/deny and denies when no callback is provided', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-perm-cb', title: 'Perm callback', engine: 'claude' });
+    createSession(db, { id: 's-perm-nocb', title: 'Perm no callback', engine: 'claude' });
+
+    const seen = [];
+    const { spawn, children } = makeFakeSpawn();
+    const runnerWithCb = createRunner({
+      db,
+      spawn,
+      env: {},
+      onPermissionRequest: async (req) => {
+        seen.push(req);
+        if (req.toolName === 'Read') return true;
+        return { behavior: 'deny', message: 'No bash allowed' };
+      },
+    });
+
+    const p1 = runnerWithCb.send('s-perm-cb', 'Check files');
+    children[0].stdout.write(
+      `${JSON.stringify({
+        type: 'control_request',
+        request_id: 'req-allow',
+        request: { subtype: 'can_use_tool', tool_name: 'Read', input: { file_path: 'a.txt' } },
+      })}\n`,
+    );
+    children[0].stdout.write(
+      `${JSON.stringify({
+        type: 'control_request',
+        request_id: 'req-deny',
+        request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'rm -rf /' } },
+      })}\n`,
+    );
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0].sessionId, 's-perm-cb');
+    assert.equal(seen[0].toolName, 'Read');
+    assert.equal(children[0].stdin.writableEnded, false);
+
+    assert.deepEqual(children[0].readStdinLines().slice(1), [
+      {
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: 'req-allow',
+          response: { behavior: 'allow', updatedInput: { file_path: 'a.txt' } },
+        },
+      },
+      {
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: 'req-deny',
+          response: { behavior: 'deny', message: 'No bash allowed' },
+        },
+      },
+    ]);
+
+    finishChild(children[0], [{ type: 'result', subtype: 'success', result: 'Done' }], 0);
+    await p1;
+    assert.equal(children[0].stdin.writableEnded, true);
+
+    const runnerNoCb = createRunner({ db, spawn, env: {} });
+    const p2 = runnerNoCb.send('s-perm-nocb', 'Try edit');
+    children[1].stdout.write(
+      `${JSON.stringify({
+        type: 'control_request',
+        request_id: 'req-auto-deny',
+        request: { subtype: 'can_use_tool', tool_name: 'Edit', input: { file_path: 'b.txt' } },
+      })}\n`,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.deepEqual(children[1].readStdinLines().slice(1), [
+      {
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: 'req-auto-deny',
+          response: { behavior: 'deny', message: 'Permission denied' },
+        },
+      },
+    ]);
+
+    finishChild(children[1], [{ type: 'result', subtype: 'success', result: 'Skipped' }], 0);
+    await p2;
+  });
+
+  it('shows permission_denials from result event in the chat turns', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-denials', title: 'Denials', engine: 'claude' });
+
+    const { spawn, children } = makeFakeSpawn();
+    const runner = createRunner({ db, spawn, env: {} });
+    const p = runner.send('s-denials', 'Run command');
+
+    finishChild(
+      children[0],
+      [
+        {
+          type: 'assistant',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'I could not run that.' }] },
+        },
+        {
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: 'I could not run that.',
+          permission_denials: [
+            { tool_name: 'Bash', tool_use_id: 'toolu_1', tool_input: { command: 'npm test' } },
+            { tool_name: 'Edit', tool_use_id: 'toolu_2', tool_input: { file_path: 'src/a.mjs' } },
+          ],
+        },
+      ],
+      0,
+    );
+
+    const res = await p;
+    assert.equal(res.status, 'idle');
+    const turns = getTurns(db, 's-denials');
+    assert.deepEqual(
+      turns.map((t) => `${t.role}:${t.text}`),
+      [
+        'user:Run command',
+        'assistant:I could not run that.',
+        'assistant:[permission denied] Bash (npm test), Edit (src/a.mjs)',
       ],
     );
   });
