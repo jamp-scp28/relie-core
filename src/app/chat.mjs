@@ -527,7 +527,7 @@ export async function runChat({
         } else {
           dbChanged = syncFromDb();
         }
-        const approvalsChanged = api?.isStandalone ? false : await syncApprovals();
+        const approvalsChanged = await syncApprovals();
         const activityChanged = await syncActivity();
         const queueChanged = isActive() || queue.length > 0 ? await syncQueue() : false;
         if (!stopped && (dbChanged || approvalsChanged || activityChanged || queueChanged)) draw();
@@ -734,6 +734,7 @@ export async function runChat({
           try {
             await api.answerApproval(intent.id, {
               allow: intent.allow,
+              ...(intent.always ? { always: true } : {}),
               answers: intent.answers ?? null,
               message: intent.message ?? null,
             });

@@ -160,9 +160,10 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     /** Lists open approval / AskUserQuestion cards, oldest first. */
     listApprovals: async () => (await call('GET', '/approvals')) ?? [],
     /** Answers a pending approval or AskUserQuestion card. */
-    answerApproval: (id, { allow, answers = null, message = null } = {}) =>
+    answerApproval: (id, { allow, always = false, answers = null, message = null } = {}) =>
       call('POST', `/approvals/${encodeURIComponent(id)}`, {
         allow: Boolean(allow),
+        ...(always ? { always: true } : {}),
         ...(answers != null ? { answers } : {}),
         ...(message != null ? { message } : {}),
       }),

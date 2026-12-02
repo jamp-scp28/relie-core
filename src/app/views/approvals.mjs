@@ -93,35 +93,36 @@ const RAW_ARROWS = {
 
 function normalizeKey(key) {
   // Before the ctrl/meta drop: Node reports a doubled Esc as { name: 'escape', meta: true }.
-  if (isEscapeKey(typeof key === 'string' ? key : undefined, key)) return { name: 'escape', char: '' };
+  if (isEscapeKey(typeof key === 'string' ? key : undefined, key)) return { name: 'escape', char: '', shift: false };
   if (typeof key === 'string') {
-    if (RAW_ARROWS[key]) return { name: RAW_ARROWS[key], char: '' };
-    if (key === '\r' || key === '\n') return { name: 'return', char: '' };
-    if (key === '\x7f' || key === '\b') return { name: 'backspace', char: '' };
+    if (RAW_ARROWS[key]) return { name: RAW_ARROWS[key], char: '', shift: false };
+    if (key === '\r' || key === '\n') return { name: 'return', char: '', shift: false };
+    if (key === '\x7f' || key === '\b') return { name: 'backspace', char: '', shift: false };
     // Any other escape sequence (F-keys, modified arrows, Alt+letter) is ignored.
-    if (key.startsWith('\x1b')) return { name: '', char: '' };
+    if (key.startsWith('\x1b')) return { name: '', char: '', shift: false };
     const char = key.length === 1 && key >= ' ' && key !== '\x7f' ? key : '';
-    return { name: key.toLowerCase(), char };
+    return { name: key.toLowerCase(), char, shift: char >= 'A' && char <= 'Z' };
   }
   if (key && typeof key === 'object') {
-    if (key.ctrl || key.meta) return { name: '', char: '' };
+    if (key.ctrl || key.meta) return { name: '', char: '', shift: false };
     const rawName = String(key.name ?? '').toLowerCase();
     const seq = typeof key.sequence === 'string' ? key.sequence : '';
+    const shift = Boolean(key.shift) || (seq.length === 1 && seq >= 'A' && seq <= 'Z');
     if (rawName === 'enter' || rawName === 'return' || seq === '\r' || seq === '\n') {
-      return { name: 'return', char: '' };
+      return { name: 'return', char: '', shift };
     }
     if (rawName === 'backspace' || seq === '\x7f' || seq === '\b') {
-      return { name: 'backspace', char: '' };
+      return { name: 'backspace', char: '', shift };
     }
     if (rawName === 'space' || seq === ' ') {
-      return { name: 'space', char: ' ' };
+      return { name: 'space', char: ' ', shift };
     }
     const char = seq.length === 1 && seq >= ' ' && seq !== '\x7f'
       ? seq
-      : (rawName.length === 1 ? rawName : '');
-    return { name: rawName || seq.toLowerCase(), char };
+      : (rawName.length === 1 ? (shift ? rawName.toUpperCase() : rawName) : '');
+    return { name: rawName || seq.toLowerCase(), char, shift };
   }
-  return { name: '', char: '' };
+  return { name: '', char: '', shift: false };
 }
 
 function activeQuestion(item, state) {
@@ -191,7 +192,9 @@ function formatToolDetails(item) {
   if (item?.input && typeof item.input === 'object') {
     const cmd = item.input.command || item.input.file_path || item.input.path;
     if (cmd) {
-      lines.push(`  ${ANSI.cyan}${oneLine(cmd, 100)}${ANSI.reset}`);
+      for (const line of String(cmd).replace(/\r\n?/g, '\n').split('\n')) {
+        lines.push(`  ${ANSI.cyan}${line}${ANSI.reset}`);
+      }
     }
   }
   return lines;
@@ -297,7 +300,7 @@ export function renderApprovalsView(state = {}) {
       `${ANSI.dim}\u2191/\u2193 item \u00b7 \u2190/\u2192 option \u00b7 1-9 pick \u00b7 Enter submit \u00b7 r reply${ANSI.reset}`
     );
   } else {
-    lines.push(`${ANSI.dim}\u2191/\u2193 item \u00b7 a/y allow \u00b7 d/n deny \u00b7 r reply${ANSI.reset}`);
+    lines.push(`${ANSI.dim}\u2191/\u2193 item \u00b7 a/y allow \u00b7 A allow session \u00b7 d/n deny \u00b7 r reply${ANSI.reset}`);
   }
 
   return lines.join('\n');
@@ -346,7 +349,7 @@ function submitQuestionAnswer(state, item, q, answerText) {
 /**
  * Pure key handler for the approvals view.
  * Returns `{ state, intent }` where `intent` is `null` or one of:
- * - `{ type: 'approve', id, allow: true }`
+ * - `{ type: 'approve', id, allow: true, always?: boolean }`
  * - `{ type: 'deny', id, allow: false, message? }`
  * - `{ type: 'answer', id, allow: true, answers, answer }`
  */
@@ -354,7 +357,7 @@ export function approvalsKey(state = {}, key) {
   const approvals = state?.approvals ?? [];
   const cur = Number.isInteger(state?.cursor) ? state.cursor : 0;
   const activeItem = cur >= 0 && cur < approvals.length ? approvals[cur] : null;
-  const { name, char } = normalizeKey(key);
+  const { name, char, shift } = normalizeKey(key);
 
   if (state?.replyMode) {
     if (name === 'escape') {
@@ -524,6 +527,13 @@ export function approvalsKey(state = {}, key) {
   }
 
   // Standard tool approval keys
+  if (char === 'A' || (shift && name === 'a')) {
+    return {
+      state,
+      intent: { type: 'approve', id: activeItem.id, allow: true, always: true },
+    };
+  }
+
   if (name === 'a' || name === 'y' || name === 'return') {
     return {
       state,

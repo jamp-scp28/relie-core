@@ -92,6 +92,24 @@ describe('renderApprovalsView', () => {
     assert.match(plain, /Message: Use --watch=false_/);
     assert.match(plain, /Enter a denial reason/);
   });
+
+  it('renders full multi-line and long Bash commands without truncation', () => {
+    const longCmd =
+      'node --test test/one.test.mjs test/two.test.mjs test/three.test.mjs test/four.test.mjs test/five.test.mjs && echo DONE_LONG_COMMAND_TAIL\nsecond-line --flag';
+    const plain = stripAnsi(
+      renderApprovalsView({
+        approvals: [
+          {
+            ...TOOL_APPROVAL,
+            input: { command: longCmd },
+          },
+        ],
+        cursor: 0,
+      })
+    );
+    assert.match(plain, /DONE_LONG_COMMAND_TAIL/);
+    assert.match(plain, /second-line --flag/);
+  });
 });
 
 describe('approvalsKey', () => {
@@ -123,6 +141,18 @@ describe('approvalsKey', () => {
       type: 'approve',
       id: 'apr-1',
       allow: true,
+    });
+    assert.deepEqual(approvalsKey(state, 'A').intent, {
+      type: 'approve',
+      id: 'apr-1',
+      allow: true,
+      always: true,
+    });
+    assert.deepEqual(approvalsKey(state, { name: 'a', shift: true }).intent, {
+      type: 'approve',
+      id: 'apr-1',
+      allow: true,
+      always: true,
     });
     assert.deepEqual(approvalsKey(state, 'y').intent, {
       type: 'approve',
