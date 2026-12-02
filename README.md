@@ -26,7 +26,7 @@
 
 - **Shared `relie.db`:** Both tools read and write the same workspace database (opened with `busy_timeout = 5000`). Relie Desktop owns schema migrations; `relie-core` never alters the schema and refuses to write if `PRAGMA user_version` is newer than its `SUPPORTED_SCHEMA` (`1`).
 - **Desktop-connected or standalone:** When the Relie Desktop server is running, mutations (starting batches, approving steps, sending chat turns) can route through its local HTTP API. When the desktop app is **not** installed or running, `relie-core` automatically falls back to its built-in standalone engine (`standalone-api.mjs` + `runner.mjs`), spawning `claude` / `agy` directly and updating `relie.db` itself.
-- **Standalone grants & turn context:** In standalone mode, `createSession`, `startForGoal`, and `sendMessage` automatically resolve `@mentions`, plain-text link names, project-linked repositories (`project_items`), and `ref:<Project>` into `sessions.dirs` (`--add-dir`), persist them on the session, and append the approved-folders, project, brief, and `/skill` note to headless `claude -p` turns (with `--permission-mode acceptEdits` by default).
+- **Standalone grants, approvals & turn context:** In standalone mode, `createSession`, `startForGoal`, and `sendMessage` automatically resolve `@mentions`, plain-text link names, project-linked repositories (`project_items`), and `ref:<Project>` into `sessions.dirs` (`--add-dir`), persist them on the session, and append the approved-folders, project, brief, and `/skill` note to headless `claude -p` turns (with `--permission-mode acceptEdits`, `--input-format stream-json`, and `--permission-prompt-tool stdio` by default). Interactive `can_use_tool` permission requests and `AskUserQuestion` prompts are surfaced as pending approvals (persisted under `<workspace>/.relie-core/approvals/`) so you can allow once, allow for the session (`Shift+A`), or deny directly from Cockpit or Chat.
 
 | Capability | Relie Desktop | `relie-core` |
 | :--- | :--- | :--- |
@@ -34,7 +34,7 @@
 | **Environments** | Windows 10/11 desktop | Any terminal (Windows, macOS, Linux, SSH, containers) |
 | **UI** | Native GPUI windows (Ops Radar, Omnibar, Console, Island) | Interactive terminal Cockpit (`relie cockpit`) & Chat TUI |
 | **Goals, Sessions & Briefs** | Full support (`relie.db`) | Full support (shared `relie.db`) |
-| **Live Chat, Queue & Approvals** | Console & Island | Terminal Chat (`Enter` / `relie chat <id>`) with `/queue`, `/stop`, `/approvals` |
+| **Live Chat, Queue & Approvals** | Console & Island | Terminal Chat (`Enter` / `relie chat <id>`) with `/queue`, `/stop`, `/approvals` (`Ctrl+A`) and standalone tool approvals |
 | **Parallel Batches** | Worktrees, preflight security/codemap, Decision Packets | Batch inspection & orchestration (`relie batch ...`) |
 | **CLI Resume** | Integrated | Direct handoff (`claude --resume`, `agy --conversation`) |
 | **Local GPU Voice, Tray & Hotkeys** | Built-in (Parakeet STT, Kokoro TTS, `Ctrl+Alt+K/S`) | Not included (terminal-only) |
@@ -52,7 +52,7 @@
 - **Live Chat Window (`relie chat <id>` or `Enter` in Cockpit):**
   - Stream live agent transcripts and send follow-up turns without leaving the cockpit (or open in a dedicated window with `w`).
   - Queue upcoming prompts while a turn is running (`/queue <prompt>`, `/queue rm <index>`).
-  - Control the session inline with `/stop`, `/close`, `/goal <id>`, and `/approvals` (`Ctrl+A`).
+  - Control the session inline with `/stop`, `/close`, `/goal <id>`, and `/approvals` (`Ctrl+A`; `a`/`y` allow once, `A`/`Shift+A` allow for session, `d`/`n` deny).
   - Multi-line input wrapping and clipboard image paste (`Alt+V` / `Ctrl+V`).
 - **Direct CLI Resume (`relie resume <id>`, `R`, `W`):**
   - Spawns the underlying CLI directly (`stdio: 'inherit'`, `shell: false`, `cwd` set to the workspace):
@@ -154,6 +154,7 @@ Press `?` inside `relie cockpit` at any time for the full shortcut reference.
 | :--- | :--- | :--- |
 | **Anywhere** | `Tab` / `1` / `2` | Switch between Goals and Sessions tabs |
 | | `n` | Open new-session composer (`Ctrl+E` engine, `Ctrl+O` model, `Ctrl+P` project, `Ctrl+G` goal mode) |
+| | `A` | Open pending approvals overlay |
 | | `?` / `q` / `Ctrl+C` | Toggle help / quit |
 | **Goals** | `↑` `↓` / `k` `j` | Move selection (`!` = needs you) |
 | | `d` `f` / `[` `]` | Jump to previous / next project |
@@ -169,7 +170,12 @@ Press `?` inside `relie cockpit` at any time for the full shortcut reference.
 | | `c` / `e` | Toggle closed sessions / empty projects |
 | **Chat** | `Enter` | Send prompt |
 | | `Alt+V` / `Ctrl+V` | Paste clipboard image |
-| | `/queue`, `/stop`, `/close`, `/goal`, `/approvals` (`Ctrl+A`) | Inline session controls |
+| | `/queue`, `/stop`, `/close`, `/goal`, `/approvals` (`Ctrl+A`) | Inline session controls / toggle approvals |
+| **Approvals** | `↑` `↓` | Select pending approval |
+| | `a` / `y` / `Enter` | Allow tool once |
+| | `A` (`Shift+A`) | Allow tool for the rest of the session |
+| | `d` / `n` / `r` | Deny / deny with reply message |
+| | `Ctrl+A` / `Esc` | Return to chat / close approvals |
 
 ---
 
