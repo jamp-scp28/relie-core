@@ -8,6 +8,7 @@ export const CLI_COMMANDS = Object.freeze({
   project: Object.freeze(['list', 'add', 'set', 'rename', 'rm', 'link', 'unlink']),
   note: Object.freeze(['list', 'add', 'edit', 'rm']),
   reminder: Object.freeze(['list', 'add', 'done', 'rm']),
+  settings: Object.freeze(['show', 'set']),
 });
 
 export const HELP_TEXT = `relie - workspace configuration CLI
@@ -49,6 +50,12 @@ Commands:
     add <title...> [--due <YYYY-MM-DD>] [--time <HH:MM>] [--priority <1|2|3>] [--project <name>]
     done <id> [--undo]
     rm <id>
+
+  settings
+    show
+    set [--permission-mode <auto|acceptEdits|bypassPermissions|plan>]
+        [--agy-permission-mode <inherit|auto|acceptEdits|bypassPermissions|plan>]
+        [--claude-model <model>] [--agy-model <model>]
 `;
 
 const COMMAND_HELP = Object.freeze({
@@ -108,6 +115,15 @@ Subcommands:
   rm <id>
       Delete a reminder by id.
 `,
+  settings: `Usage: relie settings <subcommand> [options]
+
+Subcommands:
+  show
+      Show workspace runner settings (permissionMode, agyPermissionMode, models).
+  set [--permission-mode <mode>] [--agy-permission-mode <mode|inherit>]
+      [--claude-model <model>] [--agy-model <model>]
+      Update workspace settings in <workspace>/settings.json.
+`,
 });
 
 /**
@@ -139,6 +155,10 @@ const VALUE_FLAGS = new Set([
   'priority',
   'text',
   'title',
+  'permission-mode',
+  'agy-permission-mode',
+  'claude-model',
+  'agy-model',
 ]);
 
 const BOOLEAN_FLAGS = new Set([
@@ -528,6 +548,36 @@ function parseCommandArgs(command, subcommand, rest, flags) {
         throw new Error('Usage: relie reminder rm <id>');
       }
       return { options: {}, args: { id: parseId(rawId, 'reminder id') } };
+    }
+
+    case 'settings:show': {
+      return { options: {}, args: {} };
+    }
+
+    case 'settings:set': {
+      const permissionMode = flags['permission-mode'];
+      const agyPermissionMode = flags['agy-permission-mode'];
+      const claudeModel = flags['claude-model'];
+      const agyModel = flags['agy-model'];
+      if (
+        permissionMode === undefined &&
+        agyPermissionMode === undefined &&
+        claudeModel === undefined &&
+        agyModel === undefined
+      ) {
+        throw new Error(
+          'Usage: relie settings set [--permission-mode <mode>] [--agy-permission-mode <mode|inherit>] [--claude-model <model>] [--agy-model <model>]',
+        );
+      }
+      return {
+        options: {
+          permissionMode,
+          agyPermissionMode,
+          claudeModel,
+          agyModel,
+        },
+        args: {},
+      };
     }
 
     default:

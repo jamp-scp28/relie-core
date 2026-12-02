@@ -10,6 +10,7 @@ export const CONFIG_SECTIONS = Object.freeze([
   'projects',
   'notes',
   'reminders',
+  'settings',
 ]);
 
 const SECTION_LABELS = Object.freeze({
@@ -17,6 +18,7 @@ const SECTION_LABELS = Object.freeze({
   projects: 'Projects',
   notes: 'Notes',
   reminders: 'Reminders',
+  settings: 'Settings',
 });
 
 /**
@@ -133,6 +135,17 @@ function formatItem(section, item) {
       const project = item.project ? ` [${item.project}]` : '';
       return `${check} ${label}${whenPart}${project}`;
     }
+    case 'settings': {
+      const label = item.label ?? item.key ?? '(setting)';
+      const val =
+        item.kind === 'enum' && item.value === ''
+          ? `inherit (${item.effective || 'auto'})`
+          : item.value === '' || item.value == null
+            ? '(CLI default)'
+            : String(item.value);
+      const hint = item.hint ? `  - ${item.hint}` : '';
+      return `${label}: ${val}${hint}`;
+    }
     default:
       return String(item.name ?? item.title ?? '');
   }
@@ -144,7 +157,10 @@ function formatItem(section, item) {
  * @returns {string}
  */
 function renderHints(section) {
-  const common = ['j/k move', '1-4/Tab section', 'a add'];
+  if (section === 'settings') {
+    return ['j/k move', 'h/l/Tab section', 'Space/Enter change'].join('  |  ');
+  }
+  const common = ['j/k move', '1-5/h/l/Tab section', 'a add'];
   if (section === 'links') common.push('A add_each');
   common.push('e edit');
   if (section === 'links' || section === 'projects') common.push('r rename');
@@ -212,8 +228,8 @@ export function configViewKey(key, state = {}) {
     return { type: 'move', delta: -1 };
   }
 
-  // Direct section selection (1..4)
-  if (/^[1-4]$/.test(name)) {
+  // Direct section selection (1..5)
+  if (/^[1-5]$/.test(name)) {
     return { type: 'section', section: CONFIG_SECTIONS[Number(name) - 1] };
   }
 
@@ -239,9 +255,9 @@ export function configViewKey(key, state = {}) {
     return section === 'links' ? { type: 'add_each', section } : { type: 'noop' };
   }
 
-  // Add new item
+  // Add new item (not applicable to fixed settings rows)
   if (name === 'a' || name === 'n') {
-    return { type: 'add', section };
+    return section === 'settings' ? { type: 'noop' } : { type: 'add', section };
   }
 
   // Item-targeted actions require a selected item
@@ -250,6 +266,9 @@ export function configViewKey(key, state = {}) {
   }
 
   if (name === 'e' || name === 'enter' || name === 'return') {
+    if (section === 'settings' && selectedItem.kind === 'enum') {
+      return { type: 'toggle', section, index: selectedIndex, item: selectedItem };
+    }
     return { type: 'edit', section, index: selectedIndex, item: selectedItem };
   }
 
@@ -261,20 +280,23 @@ export function configViewKey(key, state = {}) {
   }
 
   if (name === 't') {
-    if (section !== 'projects') {
+    if (section !== 'projects' && section !== 'settings') {
       return { type: 'tag', section, index: selectedIndex, item: selectedItem };
     }
     return { type: 'noop' };
   }
 
   if (name === 'space') {
-    if (section === 'reminders') {
+    if (section === 'reminders' || (section === 'settings' && selectedItem.kind === 'enum')) {
       return { type: 'toggle', section, index: selectedIndex, item: selectedItem };
     }
     return { type: 'noop' };
   }
 
   if (name === 'd' || name === 'x' || name === 'delete' || name === 'backspace') {
+    if (section === 'settings') {
+      return { type: 'noop' };
+    }
     return { type: 'delete', section, index: selectedIndex, item: selectedItem };
   }
 

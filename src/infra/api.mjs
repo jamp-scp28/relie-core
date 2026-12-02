@@ -153,6 +153,7 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     deleteNote: (id) => call('DELETE', `/notes/${encodeURIComponent(id)}`),
     /** [{ name, mention, enabled }] */
     plugins: async () => (await call('GET', '/plugins'))?.plugins ?? [],
+    getSettings: () => call('GET', '/settings'),
     patchSettings: (patch) => call('PATCH', '/settings', patch),
     /** Starts a new agent chat; `goal:` lines in the prompt create a goal. Returns { id, project }. */
     createSession: async ({ prompt, engine = null, project = null, model = null }) => {

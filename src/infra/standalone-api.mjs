@@ -8,6 +8,11 @@ import { isClosed, isOpen } from '../domain/goals.mjs';
 import { clearActivity, readActivity } from './activity.mjs';
 import { createApi, modelSettingKey, RelieApiError } from './api.mjs';
 import {
+  getConfigurableSettings,
+  normalizePermissionMode,
+  writeWorkspaceSettings,
+} from './settings.mjs';
+import {
   clearSessionApprovals,
   listPendingApprovals,
   readApprovalAnswer,
@@ -454,9 +459,12 @@ export function createStandaloneApi({
     }
   };
 
+  const initialSettings = getConfigurableSettings(workspace);
   const settings = {
-    claudeModel: '',
-    agyModel: '',
+    claudeModel: initialSettings.claudeModel,
+    agyModel: initialSettings.agyModel,
+    permissionMode: initialSettings.permissionMode,
+    agyPermissionMode: initialSettings.agyPermissionMode,
   };
 
   const resolveModelFor = (engine, explicitModel = null) => {
@@ -680,12 +688,52 @@ export function createStandaloneApi({
 
     plugins: async () => listWorkspacePlugins(workspace),
 
+    getSettings: async () => (workspace ? getConfigurableSettings(workspace) : { ...settings }),
+
     patchSettings: async (patch = {}) => {
       if (patch && typeof patch === 'object') {
-        if (typeof patch.claudeModel === 'string') settings.claudeModel = patch.claudeModel;
-        if (typeof patch.agyModel === 'string') settings.agyModel = patch.agyModel;
+        const toPersist = {};
+        if (typeof patch.claudeModel === 'string') {
+          settings.claudeModel = patch.claudeModel;
+          toPersist.claudeModel = patch.claudeModel;
+        }
+        if (typeof patch.agyModel === 'string') {
+          settings.agyModel = patch.agyModel;
+          toPersist.agyModel = patch.agyModel;
+        }
+        if (patch.permissionMode !== undefined) {
+          try {
+            const normalized = normalizePermissionMode(patch.permissionMode);
+            settings.permissionMode = normalized;
+            toPersist.permissionMode = normalized;
+          } catch (err) {
+            throw new RelieApiError(err.message, 400);
+          }
+        }
+        if (patch.agyPermissionMode !== undefined) {
+          try {
+            const normalized = normalizePermissionMode(patch.agyPermissionMode, { allowEmpty: true });
+            settings.agyPermissionMode = normalized;
+            toPersist.agyPermissionMode = normalized;
+            if (normalized !== 'bypassPermissions') {
+              toPersist.agyDangerouslySkipPermissions = false;
+            }
+          } catch (err) {
+            throw new RelieApiError(err.message, 400);
+          }
+        }
+        if (typeof patch.agyDangerouslySkipPermissions === 'boolean') {
+          toPersist.agyDangerouslySkipPermissions = patch.agyDangerouslySkipPermissions;
+          if (patch.agyPermissionMode === undefined) {
+            settings.agyPermissionMode = patch.agyDangerouslySkipPermissions ? 'bypassPermissions' : '';
+            toPersist.agyPermissionMode = settings.agyPermissionMode;
+          }
+        }
+        if (workspace && Object.keys(toPersist).length > 0) {
+          writeWorkspaceSettings(workspace, toPersist);
+        }
       }
-      return { ok: true };
+      return { ok: true, settings: workspace ? getConfigurableSettings(workspace) : { ...settings } };
     },
 
     createSession: async ({ prompt, engine = null, project = null, model = null, dirs = null } = {}) => {

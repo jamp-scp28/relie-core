@@ -44,6 +44,7 @@ Commands:
                                          Manage projects and item associations
   note list|add|edit|rm                  Manage workspace notes
   reminder list|add|done|rm              Manage reminders and tasks
+  settings show|set                      Manage workspace permission modes & models
 
 Global options:
   --json                 Output JSON

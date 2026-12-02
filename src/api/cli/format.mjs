@@ -312,6 +312,22 @@ export function formatResult(result, { json = false } = {}) {
     case 'reminder:rm':
       return `Removed reminder #${data.id}`;
 
+    case 'settings:show':
+    case 'settings:set': {
+      const agyVal = data.agyPermissionMode
+        ? data.agyPermissionMode
+        : `inherit (${data.effectiveAgyPermissionMode})`;
+      const lines = [
+        `permissionMode: ${data.permissionMode}`,
+        `agyPermissionMode: ${agyVal}`,
+        `claudeModel: ${data.claudeModel || '(CLI default)'}`,
+        `agyModel: ${data.agyModel || '(CLI default)'}`,
+      ];
+      return kind === 'settings:set'
+        ? `Updated settings:\n${lines.map((l) => `  ${l}`).join('\n')}`
+        : lines.join('\n');
+    }
+
     default:
       return formatJson(data);
   }

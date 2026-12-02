@@ -132,6 +132,39 @@ describe('permission mode resolution', () => {
       rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  it('supports agyPermissionMode bypassPermissions (--dangerously-skip-permissions) independently of claude', async () => {
+    const { writeFileSync } = await import('node:fs');
+    const ws = mkdtempSync(join(tmpdir(), 'relie-agy-perm-'));
+    try {
+      writeFileSync(
+        join(ws, 'settings.json'),
+        JSON.stringify({ permissionMode: 'auto', agyPermissionMode: 'bypassPermissions' }),
+      );
+      assert.equal(readWorkspacePermissionMode(ws, 'claude'), 'auto');
+      assert.equal(readWorkspacePermissionMode(ws, 'agy'), 'bypassPermissions');
+
+      const db = createFixture();
+      createSession(db, { id: 's-c', title: 'Claude', engine: 'claude' });
+      createSession(db, { id: 's-a', title: 'Agy', engine: 'agy' });
+      const { spawn, calls } = makeFakeSpawn();
+      const runner = createRunner({ db, workspace: ws, spawn, env: {} });
+      runner.send('s-c', 'hello');
+      runner.send('s-a', 'hello');
+
+      assert.equal(calls[0].cmd, 'claude');
+      assert.equal(calls[0].args[calls[0].args.indexOf('--permission-mode') + 1], 'auto');
+
+      assert.equal(calls[1].cmd, 'agy');
+      assert.ok(calls[1].args.includes('--dangerously-skip-permissions'));
+      assert.ok(!calls[1].args.includes('--mode'));
+
+      runner.stop('s-c');
+      runner.stop('s-a');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('createRunner', () => {
@@ -391,6 +424,14 @@ describe('createRunner', () => {
     assert.deepEqual(
       buildAgyArgs({ prompt: 'Hi', cliId: 'conv-1', model: 'gemini-4-neon-high', dirs: ['/repo'], permissionMode: 'acceptEdits' }),
       ['-p', 'Hi', '--output-format', 'stream-json', '--mode', 'accept-edits', '--conversation', 'conv-1', '--model', 'gemini-4-neon-high', '--add-dir', '/repo'],
+    );
+    assert.deepEqual(
+      buildAgyArgs({ prompt: 'Hi', cliId: 'conv-1', model: 'gemini-4-neon-high', dirs: ['/repo'], permissionMode: 'bypassPermissions' }),
+      ['-p', 'Hi', '--output-format', 'stream-json', '--dangerously-skip-permissions', '--conversation', 'conv-1', '--model', 'gemini-4-neon-high', '--add-dir', '/repo'],
+    );
+    assert.deepEqual(
+      buildAgyArgs({ prompt: 'Hi', permissionMode: 'dangerously-skip-permissions' }),
+      ['-p', 'Hi', '--output-format', 'stream-json', '--dangerously-skip-permissions'],
     );
     assert.equal(buildRunnerCommand('agy', { prompt: 'Hi' }).cmd, 'agy');
 

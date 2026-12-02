@@ -1,4 +1,5 @@
 import { dirname, resolve } from 'node:path';
+import { findWorkspace } from '../../domain/paths.mjs';
 import { openDb } from '../../infra/db/mod.mjs';
 import {
   CLI_COMMANDS,
@@ -54,8 +55,12 @@ export async function runCli(
         return 0;
       }
       let db = providedDb;
-      let workspace = parsed.global.workspace ? resolve(cwd, parsed.global.workspace) : cwd;
-      if (!db) {
+      let workspace = parsed.global.workspace
+        ? resolve(cwd, parsed.global.workspace)
+        : parsed.global.db
+          ? dirname(resolve(cwd, parsed.global.db))
+          : findWorkspace({ env, cwd }) || cwd;
+      if (!db && parsed.command !== 'settings') {
         const path = resolveDbPath({
           db: parsed.global.db,
           workspace: parsed.global.workspace,

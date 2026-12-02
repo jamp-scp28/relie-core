@@ -25,11 +25,16 @@ const sampleState = {
     { id: 10, title: 'Standup', schedule: '09:30', enabled: true, project: 'core' },
     { id: 11, title: 'Pay rent', dueAt: '2026-12-01', enabled: false },
   ],
+  settings: [
+    { key: 'permissionMode', label: 'Permission mode', kind: 'enum', value: 'auto', options: ['auto', 'acceptEdits', 'bypassPermissions', 'plan'], hint: 'default for claude & agy sessions' },
+    { key: 'agyPermissionMode', label: 'Agy permission mode', kind: 'enum', value: '', effective: 'auto', options: ['', 'bypassPermissions', 'acceptEdits', 'auto', 'plan'], hint: 'inherits Permission mode (auto)' },
+    { key: 'claudeModel', label: 'Claude model', kind: 'string', value: 'opus', hint: 'default model for new claude sessions' },
+  ],
 };
 
 describe('config view', () => {
   it('exports CONFIG_SECTIONS in expected order', () => {
-    assert.deepStrictEqual(CONFIG_SECTIONS, ['links', 'projects', 'notes', 'reminders']);
+    assert.deepStrictEqual(CONFIG_SECTIONS, ['links', 'projects', 'notes', 'reminders', 'settings']);
   });
 
   describe('renderConfigView', () => {
@@ -71,6 +76,15 @@ describe('config view', () => {
       assert.match(out, /> \[ \] Pay rent \(2026-12-01\)/);
       assert.match(out, /Space toggle/);
     });
+
+    it('renders settings with enum values, inherited labels, and change hints', () => {
+      const out = renderConfigView({ ...sampleState, section: 'settings', selectedIndex: 1 });
+      assert.match(out, /\[5:Settings\]/);
+      assert.match(out, /  Permission mode: auto/);
+      assert.match(out, /> Agy permission mode: inherit \(auto\)/);
+      assert.match(out, /  Claude model: opus/);
+      assert.match(out, /Space\/Enter change/);
+    });
   });
 
   describe('configViewKey', () => {
@@ -86,6 +100,7 @@ describe('config view', () => {
       assert.deepStrictEqual(configViewKey('2', sampleState), { type: 'section', section: 'projects' });
       assert.deepStrictEqual(configViewKey('3', sampleState), { type: 'section', section: 'notes' });
       assert.deepStrictEqual(configViewKey('4', sampleState), { type: 'section', section: 'reminders' });
+      assert.deepStrictEqual(configViewKey('5', sampleState), { type: 'section', section: 'settings' });
 
       assert.deepStrictEqual(configViewKey('Tab', { section: 'links' }), {
         type: 'section',
@@ -93,11 +108,15 @@ describe('config view', () => {
       });
       assert.deepStrictEqual(configViewKey('Tab', { section: 'reminders' }), {
         type: 'section',
+        section: 'settings',
+      });
+      assert.deepStrictEqual(configViewKey('Tab', { section: 'settings' }), {
+        type: 'section',
         section: 'links',
       });
       assert.deepStrictEqual(configViewKey({ name: 'tab', shift: true }, { section: 'links' }), {
         type: 'section',
-        section: 'reminders',
+        section: 'settings',
       });
       assert.deepStrictEqual(configViewKey('h', { section: 'notes' }), {
         type: 'section',
@@ -172,6 +191,27 @@ describe('config view', () => {
         index: 1,
         item: sampleState.notes[1],
       });
+
+      assert.deepStrictEqual(configViewKey(' ', { ...sampleState, section: 'settings', selectedIndex: 1 }), {
+        type: 'toggle',
+        section: 'settings',
+        index: 1,
+        item: sampleState.settings[1],
+      });
+      assert.deepStrictEqual(configViewKey('Enter', { ...sampleState, section: 'settings', selectedIndex: 0 }), {
+        type: 'toggle',
+        section: 'settings',
+        index: 0,
+        item: sampleState.settings[0],
+      });
+      assert.deepStrictEqual(configViewKey('Enter', { ...sampleState, section: 'settings', selectedIndex: 2 }), {
+        type: 'edit',
+        section: 'settings',
+        index: 2,
+        item: sampleState.settings[2],
+      });
+      assert.deepStrictEqual(configViewKey('a', { ...sampleState, section: 'settings' }), { type: 'noop' });
+      assert.deepStrictEqual(configViewKey('d', { ...sampleState, section: 'settings' }), { type: 'noop' });
     });
 
     it('returns noop for item actions on empty sections or unrecognized/modified keys', () => {

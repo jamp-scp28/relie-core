@@ -6,6 +6,7 @@ import { applyPlanToTasks, planFromTurns } from '../domain/batch-plan.mjs';
 import { getBatch, listBatches } from '../infra/db/batches.mjs';
 import { listProposals } from '../infra/db/board.mjs';
 import { getDataVersion } from '../infra/db/mod.mjs';
+import { buildSettingsItems, writeWorkspaceSettings } from '../infra/settings.mjs';
 import { connectApi } from '../infra/standalone-api.mjs';
 import {
   addNote,
@@ -189,7 +190,7 @@ function sameRoots(a = [], b = []) {
   });
 }
 
-function readConfigState(db, prev = null) {
+function readConfigState(db, prev = null, workspace = null) {
   const section = prev?.section ?? 'links';
   const linkRows = safe(() => db.prepare('SELECT name, path FROM links ORDER BY name COLLATE NOCASE').all(), []);
   const itemRows = safe(() => db.prepare("SELECT ref, project FROM project_items WHERE kind = 'link'").all(), []);
@@ -206,9 +207,19 @@ function readConfigState(db, prev = null) {
     schedule: [t.due, t.dueTime].filter(Boolean).join(' '),
     enabled: !t.doneAt,
   }));
-  const list = section === 'projects' ? projects : section === 'notes' ? notes : section === 'reminders' ? reminders : links;
+  const settings = safe(() => buildSettingsItems(workspace), []);
+  const list =
+    section === 'projects'
+      ? projects
+      : section === 'notes'
+        ? notes
+        : section === 'reminders'
+          ? reminders
+          : section === 'settings'
+            ? settings
+            : links;
   const selectedIndex = list.length === 0 ? 0 : Math.max(0, Math.min(prev?.selectedIndex ?? 0, list.length - 1));
-  return { section, selectedIndex, links, projects, notes, reminders };
+  return { section, selectedIndex, links, projects, notes, reminders, settings };
 }
 
 /** Goals with the category of their project, so the Goals tab can group them like Sessions. */
@@ -616,7 +627,7 @@ export function snapshot({
     });
   }
   if (normalizeTab(tab) === 'config') {
-    const config = readConfigState(db);
+    const config = readConfigState(db, null, workspace);
     return render({
       tab: 'config',
       config,
@@ -757,7 +768,7 @@ export async function runCockpit({
   let filterTyping = false;
   let sessionsState = readSessionsState(db, view, [], -1, isUnseen);
   let goalsState = readGoalsState(db);
-  let configState = readConfigState(db);
+  let configState = readConfigState(db, null, workspace);
   let filesRoots = readFilesRoots(db, workspace);
   let filesState = explorerState({ roots: filesRoots });
   let transcript = null;
@@ -828,7 +839,7 @@ export async function runCockpit({
     }
     reread();
     goalsState = readGoalsState(db, goalsState);
-    configState = readConfigState(db, configState);
+    configState = readConfigState(db, configState, workspace);
     const nextRoots = readFilesRoots(db, workspace);
     if (!sameRoots(filesRoots, nextRoots)) {
       filesRoots = nextRoots;
@@ -2062,6 +2073,32 @@ export async function runCockpit({
           draw();
           return;
         }
+        if (intent.type === 'toggle' && intent.section === 'settings' && intent.item) {
+          const options = Array.isArray(intent.item.options) ? intent.item.options : [];
+          if (options.length > 0) {
+            const curIdx = options.indexOf(intent.item.value);
+            const nextVal = options[(curIdx + 1) % options.length];
+            const patch = { [intent.item.key]: nextVal };
+            if (intent.item.key === 'agyPermissionMode' && nextVal !== 'bypassPermissions') {
+              patch.agyDangerouslySkipPermissions = false;
+            }
+            if (workspace) {
+              writeWorkspaceSettings(workspace, patch);
+            }
+            if (typeof api?.patchSettings === 'function') {
+              try {
+                await api.patchSettings(patch);
+              } catch {
+                // Local settings.json already persisted; ignore remote sync errors.
+              }
+            }
+            const displayVal = nextVal === '' ? 'inherit' : nextVal;
+            statusMessage = `${intent.item.label}: ${displayVal}`;
+            refreshDb();
+            draw();
+          }
+          return;
+        }
         if (intent.type === 'delete' && intent.item) {
           const label = intent.item.name ?? intent.item.title ?? `#${intent.item.id}`;
           prompt = {
@@ -2124,6 +2161,31 @@ export async function runCockpit({
           return;
         }
         if (intent.type === 'edit' && intent.item) {
+          if (intent.section === 'settings') {
+            prompt = {
+              label: `${intent.item.label} (blank for CLI default)`,
+              text: String(intent.item.value ?? ''),
+              onSubmit: async (text) => {
+                const nextVal = text.trim();
+                const patch = { [intent.item.key]: nextVal };
+                if (workspace) {
+                  writeWorkspaceSettings(workspace, patch);
+                }
+                if (typeof api?.patchSettings === 'function') {
+                  try {
+                    await api.patchSettings(patch);
+                  } catch {
+                    // Local settings.json already persisted; ignore remote sync errors.
+                  }
+                }
+                statusMessage = `${intent.item.label}: ${nextVal || '(CLI default)'}`;
+                refreshDb();
+                draw();
+              },
+            };
+            draw();
+            return;
+          }
           const initial = intent.section === 'links'
             ? intent.item.path ?? ''
             : intent.section === 'projects'

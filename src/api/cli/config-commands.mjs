@@ -7,6 +7,11 @@ import nodePath from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { listNotes, addNote, updateNote, deleteNote } from '../../infra/db/notes.mjs';
 import { listTasks, addTask, updateTask, deleteTask } from '../../infra/db/tasks.mjs';
+import {
+  getConfigurableSettings,
+  normalizePermissionMode,
+  writeWorkspaceSettings,
+} from '../../infra/settings.mjs';
 import { parseArgs, formatHelp } from './args.mjs';
 import { formatResult } from './format.mjs';
 
@@ -599,6 +604,42 @@ function runReminderCommand(subcommand, { args, options }, { db, now }) {
   }
 }
 
+function runSettingsCommand(subcommand, parsed, ctx) {
+  const { options } = parsed;
+  const workspace = ctx.cwd;
+
+  switch (subcommand) {
+    case 'show': {
+      return { kind: 'settings:show', data: getConfigurableSettings(workspace) };
+    }
+
+    case 'set': {
+      const patch = {};
+      if (options.permissionMode !== undefined) {
+        patch.permissionMode = normalizePermissionMode(options.permissionMode);
+      }
+      if (options.agyPermissionMode !== undefined) {
+        const normalized = normalizePermissionMode(options.agyPermissionMode, { allowEmpty: true });
+        patch.agyPermissionMode = normalized;
+        if (normalized !== 'bypassPermissions') {
+          patch.agyDangerouslySkipPermissions = false;
+        }
+      }
+      if (options.claudeModel !== undefined) {
+        patch.claudeModel = String(options.claudeModel).trim();
+      }
+      if (options.agyModel !== undefined) {
+        patch.agyModel = String(options.agyModel).trim();
+      }
+      writeWorkspaceSettings(workspace, patch);
+      return { kind: 'settings:set', data: getConfigurableSettings(workspace) };
+    }
+
+    default:
+      throw new Error(`Unknown settings subcommand: ${subcommand}`);
+  }
+}
+
 /**
  * Execute a parsed CLI command against the given dependencies.
  * @param {object} parsed
@@ -622,6 +663,8 @@ export function executeCommand(parsed, deps) {
       return runNoteCommand(parsed.subcommand, parsed, ctx);
     case 'reminder':
       return runReminderCommand(parsed.subcommand, parsed, ctx);
+    case 'settings':
+      return runSettingsCommand(parsed.subcommand, parsed, ctx);
     default:
       throw new Error(`Unknown command: ${parsed.command}`);
   }
