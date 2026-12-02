@@ -9,13 +9,22 @@
 // sequences have zero width and styles are closed at the end of each wrapped
 // line and reopened at the start of the next.
 
-const ESC = '\x1b[';
-const SGR_RE = /\x1b\[[0-9;]*m/g;
-const SGR_START = /^\x1b\[([0-9;]*)m/;
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-/** Strip ANSI SGR sequences. */
+const ESC = '\x1b[';
+const OSC8_CLOSE = '\x1b]8;;\x1b\\';
+const ANSI_RE = /\x1b\[[0-9;]*m|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const SGR_START = /^\x1b\[([0-9;]*)m/;
+const OSC8_START = /^\x1b\]8;[^;]*;([^\x07\x1b]*)(?:\x07|\x1b\\)/;
+const OSC_START = /^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/;
+
+const osc8Open = (uri) => `\x1b]8;;${uri}\x1b\\`;
+
+/** Strip ANSI SGR and OSC sequences. */
 export function stripAnsi(str) {
-  return String(str).replace(SGR_RE, '');
+  return String(str).replace(ANSI_RE, '');
 }
 
 /** Visible width of a string (ANSI sequences count as 0, code points as 1). */
@@ -61,24 +70,42 @@ export function wrapAnsi(text, width) {
   const words = String(text).split(/[ \t\n]+/).filter((w) => stripAnsi(w).length || w.length);
   const lines = [];
   const state = new Map();
+  let activeLink = null;
   let cur = '';
   let len = 0;
 
+  const closeLine = (s) => s + (state.size ? `${ESC}0m` : '') + (activeLink ? OSC8_CLOSE : '');
+  const reopenLine = () => (activeLink ? osc8Open(activeLink) : '') + reopen(state);
+
   const flush = () => {
-    lines.push(state.size ? cur + `${ESC}0m` : cur);
-    cur = reopen(state);
+    lines.push(closeLine(cur));
+    cur = reopenLine();
     len = 0;
   };
 
   const consume = (word) => {
-    // Append char by char, tracking SGR state; hard-breaks when the line fills.
+    // Append char by char, tracking SGR and OSC 8 state; hard-breaks when the line fills.
     let i = 0;
     while (i < word.length) {
-      const m = SGR_START.exec(word.slice(i));
+      const rest = word.slice(i);
+      const m = SGR_START.exec(rest);
       if (m) {
         cur += m[0];
         applySgr(state, m[1]);
         i += m[0].length;
+        continue;
+      }
+      const o8 = OSC8_START.exec(rest);
+      if (o8) {
+        cur += o8[0];
+        activeLink = o8[1] || null;
+        i += o8[0].length;
+        continue;
+      }
+      const osc = OSC_START.exec(rest);
+      if (osc) {
+        cur += osc[0];
+        i += osc[0].length;
         continue;
       }
       const ch = String.fromCodePoint(word.codePointAt(i));
@@ -99,7 +126,7 @@ export function wrapAnsi(text, width) {
     consume(word);
   }
   if (len > 0 || stripAnsi(cur) !== cur || lines.length === 0) {
-    lines.push(state.size ? cur + `${ESC}0m` : cur);
+    lines.push(closeLine(cur));
   }
   return lines;
 }
@@ -121,11 +148,55 @@ function makeStyles(ansi) {
   };
 }
 
+function resolveUri(target, baseDirs) {
+  if (!target || target.startsWith('#')) return null;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(target)) return target;
+  const hashIdx = target.indexOf('#');
+  const clean = hashIdx === -1 ? target : target.slice(0, hashIdx);
+  const frag = hashIdx === -1 ? '' : target.slice(hashIdx);
+  if (!clean) return null;
+  if (path.isAbsolute(clean)) return pathToFileURL(clean).href + frag;
+  const dirs = Array.isArray(baseDirs) ? baseDirs : baseDirs ? [baseDirs] : [];
+  if (dirs.length === 0) return null;
+  let chosen = null;
+  for (const dir of dirs) {
+    if (!dir) continue;
+    const cand = path.resolve(dir, clean);
+    if (fs.existsSync(cand)) { chosen = cand; break; }
+  }
+  if (!chosen) {
+    const first = dirs.find(Boolean);
+    if (!first) return null;
+    chosen = path.resolve(first, clean);
+  }
+  return pathToFileURL(chosen).href + frag;
+}
+
+function splitTrailingPunct(url) {
+  let end = url.length;
+  while (end > 0) {
+    const ch = url[end - 1];
+    if ('.,;:!?\'"\]'.includes(ch)) {
+      end--;
+    } else if (ch === ')') {
+      const body = url.slice(0, end - 1);
+      const opens = (body.match(/\(/g) || []).length;
+      const closes = (body.match(/\)/g) || []).length;
+      if (opens > closes) break;
+      end--;
+    } else {
+      break;
+    }
+  }
+  return [url.slice(0, end), url.slice(end)];
+}
+
 /** Render inline Markdown (code, links, bold, italic, strike) to ANSI. */
-export function renderInline(text, { ansi = true } = {}) {
+export function renderInline(text, { ansi = true, hyperlinks = ansi, baseDirs } = {}) {
   const st = makeStyles(ansi);
   const slots = [];
   const hold = (s) => `\u0000${slots.push(s) - 1}\u0000`;
+  const osc8 = (uri, inner) => (hyperlinks && uri ? `${osc8Open(uri)}${inner}${OSC8_CLOSE}` : inner);
   let s = String(text).replace(/\u0000/g, '');
 
   // Escapes and code spans are protected from further processing.
@@ -135,12 +206,21 @@ export function renderInline(text, { ansi = true } = {}) {
     return hold(st.code(body));
   });
 
-  // Links: [text](url "title") and <scheme://autolinks>.
+  // Links: [text](url "title"), <scheme://autolinks>, and bare https?:// URLs.
   s = s.replace(/!?\[([^\]]*)\]\(\s*<?([^)\s>]*)>?(?:\s+["'][^"']*["'])?\s*\)/g, (_, label, url) => {
-    if (!label || label === url) return hold(st.underline(st.link(url)));
-    return st.underline(st.link(label)) + hold(st.dim(` (${url})`));
+    const uri = hyperlinks ? resolveUri(url, baseDirs) : null;
+    if (!label || label === url) return hold(osc8(uri, st.underline(st.link(url))));
+    const styledLabel = st.underline(st.link(label));
+    const linked = hyperlinks && uri ? `${hold(osc8Open(uri))}${styledLabel}${hold(OSC8_CLOSE)}` : styledLabel;
+    return linked + hold(st.dim(` (${url})`));
   });
-  s = s.replace(/<((?:https?|ftp|mailto):[^\s>]+)>/g, (_, url) => hold(st.underline(st.link(url))));
+  s = s.replace(/<((?:https?|ftp|mailto):[^\s>]+)>/g, (_, url) =>
+    hold(osc8(url, st.underline(st.link(url)))));
+  s = s.replace(/\bhttps?:\/\/[^\s<>\u0000]+/g, (raw) => {
+    const [url, trail] = splitTrailingPunct(raw);
+    if (!url) return raw;
+    return hold(osc8(url, st.underline(st.link(url)))) + trail;
+  });
 
   // Emphasis. Bold before italic so `**` isn't consumed as two `*`.
   s = s.replace(/\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/g, (_, t) => st.bold(st.italic(t)));
@@ -365,18 +445,51 @@ function renderList(items, width, ctx) {
  * Render Markdown `text` for a terminal `width` columns wide.
  * @param {string} text
  * @param {number} [width=80]
- * @param {{ansi?: boolean}} [opts] ansi:false renders layout without escape codes.
+ * @param {{ansi?: boolean, hyperlinks?: boolean, baseDirs?: string[]}} [opts]
  * @returns {string} lines joined by "\n" (no trailing newline)
  */
 export function renderMarkdown(text, width = 80, opts = {}) {
   const ansi = opts.ansi !== false;
+  const hyperlinks = opts.hyperlinks !== undefined ? Boolean(opts.hyperlinks) : ansi;
   const w = Math.max(10, Math.floor(Number(width)) || 80);
   const lines = String(text ?? '')
     .replace(/\r\n?/g, '\n')
     .replace(/\t/g, '    ')
     .split('\n');
-  const ctx = { st: makeStyles(ansi), opts: { ansi }, depth: 0, tight: false };
+  const ctx = {
+    st: makeStyles(ansi),
+    opts: { ansi, hyperlinks, baseDirs: opts.baseDirs },
+    depth: 0,
+    tight: false,
+  };
   return renderBlocks(lines, w, ctx).map((l) => l.replace(/[ \t]+$/, '')).join('\n');
+}
+
+const CACHE_MAX = 200;
+const renderCache = new Map();
+
+/**
+ * Cached wrapper around `renderMarkdown` (LRU capacity 200, keyed on width + text).
+ * @param {string} text
+ * @param {number} [width=80]
+ * @param {{ansi?: boolean, hyperlinks?: boolean, baseDirs?: string[]}} [opts]
+ * @returns {string}
+ */
+export function renderMarkdownCached(text, width = 80, opts = {}) {
+  const w = Math.max(10, Math.floor(Number(width)) || 80);
+  const key = `${w}\u0000${String(text ?? '')}`;
+  if (renderCache.has(key)) {
+    const val = renderCache.get(key);
+    renderCache.delete(key);
+    renderCache.set(key, val);
+    return val;
+  }
+  const out = renderMarkdown(text, width, opts);
+  renderCache.set(key, out);
+  if (renderCache.size > CACHE_MAX) {
+    renderCache.delete(renderCache.keys().next().value);
+  }
+  return out;
 }
 
 export default renderMarkdown;

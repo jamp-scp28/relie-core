@@ -13,7 +13,10 @@ import {
   isPasteShortcut,
 } from './paste.mjs';
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
+import { createPreviewCache, renderFilePreview } from './views/file-preview.mjs';
+import { linkPickerKey, linkPickerState, renderLinkPicker } from './views/link-picker.mjs';
 import { buildTranscriptLines } from './views/transcript.mjs';
+import { extractLinks, osc52Copy, resolveFileLink } from './links.mjs';
 import { createScreen } from './term/screen.mjs';
 
 /**
@@ -146,6 +149,87 @@ function activitySignature(activity) {
   return norm ? JSON.stringify([norm.step, norm.bullets, norm.files]) : '';
 }
 
+const PREVIEW_MODES = ['auto', 'raw', 'rendered'];
+
+/** Combines `session.dirs` and `workspace` into a deduplicated list of base directories. */
+export function buildBaseDirs(session = {}, workspace = null) {
+  const dirs = [];
+  const seen = new Set();
+  const add = (dir) => {
+    if (typeof dir === 'string' && dir.trim() && !seen.has(dir)) {
+      seen.add(dir);
+      dirs.push(dir);
+    }
+  };
+  if (Array.isArray(session?.dirs)) {
+    for (const d of session.dirs) add(d);
+  }
+  add(workspace);
+  return dirs;
+}
+
+/** Extracts unique links across the last `limit` assistant turns in order. */
+export function collectRecentAssistantLinks(turns = [], limit = 5) {
+  const list = Array.isArray(turns) ? turns : [];
+  const assistantTurns = list.filter((t) => String(t?.role ?? '').toLowerCase() === 'assistant');
+  const recent = limit > 0 ? assistantTurns.slice(-limit) : [];
+  const seen = new Set();
+  const out = [];
+  for (const turn of recent) {
+    for (const item of extractLinks(turn?.text ?? '')) {
+      const key = `${item.kind}\0${item.target}\0${item.line ?? ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+/** Pure key handler for the full-body file preview overlay. */
+export function filePreviewKey(state = {}, key = {}, { height = 24, total = Number.POSITIVE_INFINITY } = {}) {
+  const isObj = key && typeof key === 'object';
+  if (isObj && (key.ctrl || key.meta)) return { state };
+  const rawName = typeof key === 'string' ? key : String(key?.name ?? key?.sequence ?? '');
+  const seq = typeof key === 'string' ? key : String(key?.sequence ?? '');
+  const name = rawName.toLowerCase();
+
+  if (name === 'escape' || name === 'esc' || seq === '\x1b') {
+    return { state, close: true };
+  }
+
+  if (name === 'm') {
+    const curMode = state?.mode ?? 'auto';
+    const idx = PREVIEW_MODES.indexOf(curMode);
+    const nextMode = PREVIEW_MODES[(idx + 1) % PREVIEW_MODES.length];
+    return { state: { ...state, mode: nextMode } };
+  }
+
+  const bodyHeight = Math.max(1, Math.floor(Number(height) || 24) - 4);
+  const maxScroll = Number.isFinite(total) ? Math.max(0, total - bodyHeight) : Number.POSITIVE_INFINITY;
+  const current = Math.max(0, Math.floor(Number(state?.scroll) || 0));
+
+  let nextScroll = current;
+  if (name === 'j' || name === 'down' || seq === '\x1b[B') {
+    nextScroll = current + 1;
+  } else if (name === 'k' || name === 'up' || seq === '\x1b[A') {
+    nextScroll = current - 1;
+  } else if (name === 'pageup') {
+    nextScroll = current - bodyHeight;
+  } else if (name === 'pagedown') {
+    nextScroll = current + bodyHeight;
+  } else if (name === 'home') {
+    nextScroll = 0;
+  } else if (name === 'end' && Number.isFinite(maxScroll)) {
+    nextScroll = maxScroll;
+  } else {
+    return { state };
+  }
+
+  const clamped = Math.max(0, Math.min(nextScroll, maxScroll));
+  return { state: { ...state, scroll: clamped } };
+}
+
 /** Pure frame renderer. `scroll` = lines up from the bottom (0 = follow the newest turn). */
 export function renderChat({
   session = {},
@@ -158,6 +242,11 @@ export function renderChat({
   approvals = [],
   approvalState = null,
   approvalMode = false,
+  linkPicker = null,
+  filePreview = null,
+  previewCache = null,
+  workspace = null,
+  baseDirs = null,
   starting = false,
   spinnerIndex = 0,
   activity = null,
@@ -174,6 +263,34 @@ export function renderChat({
   const activityLine = act?.step ? `${ANSI.dim}${clip(`↳ ${act.step}${filesBadge}`, w)}${ANSI.reset}` : null;
   const rule = `${ANSI.dim}${'─'.repeat(w)}${ANSI.reset}`;
   const header = activityLine ? [head, activityLine, rule] : [head, rule];
+
+  if (filePreview) {
+    const mode = filePreview.mode ?? 'auto';
+    const previewHeader = [
+      `${ANSI.bold}${clip(filePreview.label || filePreview.path, Math.max(10, w - 16))}${ANSI.reset} ${ANSI.dim}[${mode}]${ANSI.reset}`,
+      rule,
+    ];
+    const previewFooter = [
+      rule,
+      `${ANSI.dim}${clip(`j/k/PgUp/PgDn scroll · m mode (${mode}) · Esc back`, w)}${ANSI.reset}`,
+    ];
+    const bodyHeight = Math.max(1, h - previewHeader.length - previewFooter.length);
+    const { lines } = renderFilePreview(filePreview.path, {
+      width: w,
+      height: bodyHeight,
+      scroll: filePreview.scroll ?? 0,
+      mode,
+      cache: previewCache,
+      ...(filePreview.fs ? { fs: filePreview.fs } : {}),
+    });
+    const body = [...lines];
+    while (body.length < bodyHeight) body.push('');
+    return [...previewHeader, ...body, ...previewFooter].join('\n');
+  }
+
+  if (linkPicker) {
+    return renderLinkPicker(linkPicker, { width: w, height: h });
+  }
 
   if (approvalMode && approvals.length > 0) {
     const panelLines = renderApprovalsView({
@@ -221,10 +338,11 @@ export function renderChat({
     ...popup,
     status
       ? `${ANSI.yellow}${status}${ANSI.reset}`
-      : `${ANSI.dim}Enter send · Alt+V/Ctrl+V paste image · /stop /close /queue /goal · PgUp/PgDn scroll · Esc close${ANSI.reset}`,
+      : `${ANSI.dim}Enter send · Ctrl+O links · Alt+V/Ctrl+V paste · /stop /close /queue /goal · PgUp/PgDn scroll · Esc close${ANSI.reset}`,
   ];
   const bodyHeight = Math.max(1, h - header.length - footer.length);
-  const all = buildTranscriptLines(turns, w);
+  const effectiveBaseDirs = baseDirs ?? buildBaseDirs(session, workspace);
+  const all = buildTranscriptLines(turns, w, { baseDirs: effectiveBaseDirs });
   if (running) {
     const frame = SPINNER_FRAMES[((spinnerIndex % SPINNER_FRAMES.length) + SPINNER_FRAMES.length) % SPINNER_FRAMES.length];
     if (turns.length > 0) all.push('');
@@ -306,6 +424,9 @@ export async function runChat({
     selectedOptions: {},
     answers: {},
   };
+  let linkPicker = null;
+  let filePreview = null;
+  const previewCache = createPreviewCache({ max: 16 });
 
   if (stdout.isTTY) stdout.write(`\x1b]0;${(session.shortTitle || session.title || id).replace(/[\x00-\x1f]/g, '')}\x07`);
 
@@ -325,6 +446,11 @@ export async function runChat({
         approvals,
         approvalState,
         approvalMode,
+        linkPicker,
+        filePreview,
+        previewCache,
+        workspace,
+        baseDirs: buildBaseDirs(session, workspace),
         starting,
         spinnerIndex,
         activity,
@@ -706,7 +832,7 @@ export async function runChat({
       const collected = pasteCollector.feed(rawStr, rawKey);
       if (collected.type === 'buffering') return;
       if (collected.type === 'paste') {
-        if (!approvalMode) {
+        if (!approvalMode && !linkPicker && !filePreview) {
           await applyPastedText(collected.text);
         }
         return;
@@ -716,6 +842,60 @@ export async function runChat({
       const key = decodedKey ?? {};
       const normKey = isEscapeKey(str, key) && key?.name !== 'escape' ? { ...key, name: 'escape' } : key;
       if (normKey.ctrl && normKey.name === 'c') return stop();
+
+      if (normKey.ctrl && normKey.name === 'o' && !approvalMode) {
+        if (filePreview || linkPicker) {
+          filePreview = null;
+          linkPicker = null;
+        } else {
+          linkPicker = linkPickerState(collectRecentAssistantLinks(displayedTurns, 5));
+        }
+        return draw();
+      }
+
+      if (filePreview) {
+        const rows = Math.max(10, stdout.rows || 24);
+        const cols = Math.max(30, stdout.columns || 80);
+        const bodyHeight = Math.max(1, rows - 4);
+        const { total } = renderFilePreview(filePreview.path, {
+          width: cols,
+          height: bodyHeight,
+          scroll: filePreview.scroll ?? 0,
+          mode: filePreview.mode ?? 'auto',
+          cache: previewCache,
+          ...(filePreview.fs ? { fs: filePreview.fs } : {}),
+        });
+        const { state: nextPreview, close } = filePreviewKey(filePreview, normKey, { height: rows, total });
+        if (close) {
+          filePreview = null;
+        } else {
+          filePreview = nextPreview;
+        }
+        return draw();
+      }
+
+      if (linkPicker) {
+        const { state: nextPicker, action } = linkPickerKey(linkPicker, normKey);
+        linkPicker = nextPicker;
+        if (action?.type === 'close') {
+          linkPicker = null;
+        } else if (action?.type === 'preview') {
+          const dirs = buildBaseDirs(session, workspace);
+          const resolved = resolveFileLink(action.link?.target, dirs);
+          filePreview = {
+            path: resolved ?? action.link?.target,
+            label: action.link?.target,
+            scroll: Math.max(0, (action.link?.line ?? 1) - 1),
+            mode: 'auto',
+          };
+        } else if (action?.type === 'copy') {
+          const target = String(action.link?.target ?? '');
+          stdout.write(osc52Copy(target));
+          linkPicker = null;
+          status = `Copied ${clip(target, 60)}`;
+        }
+        return draw();
+      }
 
       if (normKey.ctrl && normKey.name === 'a' && approvals.length > 0) {
         approvalMode = !approvalMode;
