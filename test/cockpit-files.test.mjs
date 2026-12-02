@@ -116,13 +116,17 @@ describe('cockpit files tab', () => {
     const plain = stripAnsi(snapshot({ db, tab: 'files', workspace: '/ws', fs }));
     assert.match(plain, /1: Goals\s+2: Sessions\s+3: Config\s+\[4: Files\]/);
     assert.match(plain, /Explorer/);
-    assert.match(plain, /README\.md/);
-    assert.match(plain, /guide\.md/);
+    assert.match(plain, /▸ ws\//);
+    assert.match(plain, /▸ docs\//);
+    assert.doesNotMatch(plain, /README\.md/);
+    assert.doesNotMatch(plain, /guide\.md/);
 
+    const files = explorerState({ roots: ['/ws'] });
+    files.expanded.add('/ws');
     const direct = stripAnsi(
       render({
         tab: 'files',
-        files: explorerState({ roots: ['/ws'] }),
+        files,
         fs,
         width: 80,
         height: 20,
@@ -167,7 +171,7 @@ describe('cockpit files tab', () => {
     stdin.write('\t');
     await tick();
     assert.match(stripAnsi(output), /\[4: Files\]/);
-    assert.match(stripAnsi(output), /alpha\.txt/);
+    assert.match(stripAnsi(output), /▸ ws\//);
 
     output = '';
     stdin.write('\t');
@@ -229,7 +233,9 @@ describe('cockpit files tab', () => {
     const tick = () => new Promise((r) => setTimeout(r, 25));
     await tick();
 
-    // Move down from root '/ws' to '/ws/hello.mjs', then press 'e'
+    // Expand root '/ws' with 'l', move down to '/ws/hello.mjs', then press 'e'
+    stdin.write('l');
+    await tick();
     stdin.write('j');
     await tick();
     stdin.write('e');

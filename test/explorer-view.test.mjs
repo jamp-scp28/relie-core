@@ -81,20 +81,20 @@ const SAMPLE_TREE = {
 };
 
 describe('explorer view', () => {
-  it('initializes pure state with normalized roots expanded', () => {
+  it('initializes pure state with normalized roots collapsed by default', () => {
     const state = explorerState({ roots: ['/repo', { path: '/other', name: 'Other' }] });
     assert.equal(state.roots.length, 2);
     assert.deepEqual(state.roots[0], { path: '/repo', name: 'repo' });
     assert.deepEqual(state.roots[1], { path: '/other', name: 'Other' });
-    assert.equal(state.expanded.has('/repo'), true);
-    assert.equal(state.expanded.has('/other'), true);
+    assert.equal(state.expanded.size, 0);
     assert.equal(state.cursor, 0);
     assert.equal(state.mode, 'tree');
   });
 
   it('navigates with j/k and clamps at boundaries without mutating state', () => {
     const fs = makeFakeFs(SAMPLE_TREE);
-    const s0 = explorerState({ roots: ['/repo'] });
+    let s0 = explorerState({ roots: ['/repo'] });
+    ({ state: s0 } = explorerKey(s0, 'l', { name: 'l' }, { fs }));
     const items = buildVisibleTree(s0, fs);
     // /repo, docs, src, package.json, README.md
     assert.equal(items.length, 5);
@@ -116,6 +116,11 @@ describe('explorer view', () => {
   it('collapses and expands directories with h/l', () => {
     const fs = makeFakeFs(SAMPLE_TREE);
     let state = explorerState({ roots: ['/repo'] });
+    assert.equal(buildVisibleTree(state, fs).length, 1);
+
+    // Expand `/repo` root with l
+    ({ state } = explorerKey(state, 'l', { name: 'l' }, { fs }));
+    assert.equal(state.expanded.has('/repo'), true);
 
     // Move to `docs` (index 1)
     ({ state } = explorerKey(state, 'j', { name: 'j' }, { fs }));
@@ -144,6 +149,7 @@ describe('explorer view', () => {
   it('previews file on Enter and renders tree | preview via hsplit', () => {
     const fs = makeFakeFs(SAMPLE_TREE);
     let state = explorerState({ roots: ['/repo'] });
+    ({ state } = explorerKey(state, 'l', { name: 'l' }, { fs }));
     const items = buildVisibleTree(state, fs);
     const readmeIdx = items.findIndex((it) => it.path === '/repo/README.md');
     state = { ...state, cursor: readmeIdx };
@@ -169,6 +175,7 @@ describe('explorer view', () => {
   it('emits open-editor, new-session, and close actions', () => {
     const fs = makeFakeFs(SAMPLE_TREE);
     let state = explorerState({ roots: ['/repo'] });
+    ({ state } = explorerKey(state, 'l', { name: 'l' }, { fs }));
     const items = buildVisibleTree(state, fs);
     const pkgIdx = items.findIndex((it) => it.path === '/repo/package.json');
     state = { ...state, cursor: pkgIdx };
@@ -248,7 +255,8 @@ describe('explorer view', () => {
       },
     };
 
-    const s = explorerState({ roots: ['/repo'] });
+    let s = explorerState({ roots: ['/repo'] });
+    ({ state: s } = explorerKey(s, 'l', { name: 'l' }, { fs: stringFs }));
     const items = buildVisibleTree(s, stringFs);
     assert.equal(items.length, 5);
 

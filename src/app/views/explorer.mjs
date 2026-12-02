@@ -363,7 +363,7 @@ export function explorerState({ roots = [] } = {}) {
 
   return {
     roots: normalizedRoots,
-    expanded: new Set(normalizedRoots.map((r) => r.path)),
+    expanded: new Set(),
     cursor: 0,
     treeScroll: 0,
     previewPath: null,
