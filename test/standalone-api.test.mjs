@@ -488,6 +488,106 @@ describe('createStandaloneApi', () => {
     assert.ok(started.id > 0);
     await api.cancelBatch(started.id);
   });
+
+  it('wires onPermissionRequest to approvals-store, supports listApprovals/answerApproval, always, timeout, and stop/close', async () => {
+    const db = createFixture();
+    const ws = mkdtempSync(join(tmpdir(), 'relie-standalone-approvals-'));
+    try {
+      let capturedOnPermissionRequest = null;
+      const fakeCreatedRunner = makeFakeRunner();
+      const api = createStandaloneApi({
+        db,
+        workspace: ws,
+        env: { RELIE_APPROVAL_TIMEOUT_MS: '120' },
+        createRunnerImpl: (opts) => {
+          capturedOnPermissionRequest = opts.onPermissionRequest;
+          return fakeCreatedRunner;
+        },
+      });
+
+      assert.equal(typeof capturedOnPermissionRequest, 'function');
+
+      // Unknown approval id -> 404
+      await assert.rejects(
+        () => api.answerApproval('missing-approval', { allow: true }),
+        (err) => err instanceof RelieApiError && err.status === 404,
+      );
+
+      // 1) Allow with always -> replies with permission_suggestions as updatedPermissions
+      createSessionDb(db, { id: 's-app-1', title: 'Approval 1', engine: 'claude' });
+      const suggestions = [{ type: 'toolAlwaysAllow', tool: 'Bash' }];
+      const reqPromise1 = capturedOnPermissionRequest({
+        sessionId: 's-app-1',
+        requestId: 'req-always',
+        toolName: 'Bash',
+        input: { command: 'npm test' },
+        request: {
+          subtype: 'can_use_tool',
+          tool_name: 'Bash',
+          input: { command: 'npm test' },
+          permission_suggestions: suggestions,
+        },
+      });
+
+      const pending1 = await api.listApprovals();
+      assert.equal(pending1.length, 1);
+      assert.equal(pending1[0].id, 'req-always');
+      assert.equal(pending1[0].sessionId, 's-app-1');
+      assert.equal(pending1[0].tool, 'Bash');
+      assert.equal(pending1[0].summary, 'npm test');
+      assert.deepEqual(pending1[0].suggestions, suggestions);
+
+      await api.answerApproval('req-always', { allow: true, always: true });
+      assert.deepEqual(await api.listApprovals(), []);
+      const decision1 = await reqPromise1;
+      assert.deepEqual(decision1, {
+        behavior: 'allow',
+        updatedInput: { command: 'npm test' },
+        updatedPermissions: suggestions,
+      });
+
+      // 2) Timeout -> denies after RELIE_APPROVAL_TIMEOUT_MS and clears pending
+      const decision2 = await capturedOnPermissionRequest({
+        sessionId: 's-app-1',
+        requestId: 'req-timeout',
+        toolName: 'Edit',
+        input: { file_path: 'src/a.mjs' },
+        request: { subtype: 'can_use_tool', tool_name: 'Edit', input: { file_path: 'src/a.mjs' } },
+      });
+      assert.equal(decision2.behavior, 'deny');
+      assert.deepEqual(await api.listApprovals(), []);
+
+      // 3) stopSession denies in-flight request and clears session approvals
+      const reqPromise3 = capturedOnPermissionRequest({
+        sessionId: 's-app-1',
+        requestId: 'req-stop',
+        toolName: 'Bash',
+        input: { command: 'ls' },
+        request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' } },
+      });
+      assert.equal((await api.listApprovals()).length, 1);
+      await api.stopSession('s-app-1');
+      const decision3 = await reqPromise3;
+      assert.equal(decision3.behavior, 'deny');
+      assert.deepEqual(await api.listApprovals(), []);
+
+      // 4) closeSession denies in-flight request and clears session approvals
+      const reqPromise4 = capturedOnPermissionRequest({
+        sessionId: 's-app-1',
+        requestId: 'req-close',
+        toolName: 'Bash',
+        input: { command: 'pwd' },
+        request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'pwd' } },
+      });
+      assert.equal((await api.listApprovals()).length, 1);
+      await api.closeSession('s-app-1');
+      const decision4 = await reqPromise4;
+      assert.equal(decision4.behavior, 'deny');
+      assert.deepEqual(await api.listApprovals(), []);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('connectApi', () => {

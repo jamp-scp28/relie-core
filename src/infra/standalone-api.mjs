@@ -7,6 +7,13 @@ import { resolveGrants } from '../domain/grants.mjs';
 import { isClosed, isOpen } from '../domain/goals.mjs';
 import { clearActivity, readActivity } from './activity.mjs';
 import { createApi, modelSettingKey, RelieApiError } from './api.mjs';
+import {
+  clearSessionApprovals,
+  listPendingApprovals,
+  readApprovalAnswer,
+  writeApprovalAnswer,
+  writePendingApproval,
+} from './approvals-store.mjs';
 import { createBatchRunner } from './batch-runner.mjs';
 import { getBatch as getBatchDb, listBatches as listBatchesDb } from './db/batches.mjs';
 import { completeTask, listTasks, takeParked, takeProposal } from './db/board.mjs';
@@ -30,6 +37,44 @@ import {
 import { createRunner } from './runner.mjs';
 
 const GOAL_LINE_RE = /^\s*goal:\s*/i;
+const APPROVAL_POLL_MS = 250;
+const DEFAULT_APPROVAL_TIMEOUT_MS = 600000;
+
+function resolveApprovalTimeoutMs(env) {
+  const raw = env?.RELIE_APPROVAL_TIMEOUT_MS;
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_APPROVAL_TIMEOUT_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_APPROVAL_TIMEOUT_MS;
+}
+
+function summarizeApprovalRequest(toolName, input) {
+  if (input && typeof input === 'object') {
+    if (typeof input.command === 'string' && input.command.trim()) return input.command.trim();
+    if (typeof input.file_path === 'string' && input.file_path.trim()) return input.file_path.trim();
+    if (typeof input.path === 'string' && input.path.trim()) return input.path.trim();
+    if (typeof input.description === 'string' && input.description.trim()) return input.description.trim();
+  }
+  return typeof toolName === 'string' ? toolName : '';
+}
+
+function buildPermissionDecision(answer, input, request) {
+  if (!answer || !answer.allow) {
+    return {
+      behavior: 'deny',
+      message: typeof answer?.message === 'string' && answer.message ? answer.message : 'Permission denied',
+    };
+  }
+  const baseInput = input && typeof input === 'object' ? input : {};
+  const updatedInput = answer.answers != null ? { ...baseInput, answers: answer.answers } : baseInput;
+  const decision = {
+    behavior: 'allow',
+    updatedInput,
+  };
+  if (answer.always && request?.permission_suggestions !== undefined && request?.permission_suggestions !== null) {
+    decision.updatedPermissions = request.permission_suggestions;
+  }
+  return decision;
+}
 
 const DEFAULT_MODELS = Object.freeze({
   claude: [
@@ -232,9 +277,101 @@ export function saveWorkspaceAttachment(workspace, name, bytes) {
  * Creates a standalone, zero-HTTP implementation of the `createApi` interface
  * backed directly by `relie.db` and a headless `runner`.
  */
-export function createStandaloneApi({ db, workspace = null, runner = null, env = process.env } = {}) {
+export function createStandaloneApi({
+  db,
+  workspace = null,
+  runner = null,
+  env = process.env,
+  createRunnerImpl = createRunner,
+} = {}) {
   if (!db) throw new RelieApiError('Database is required');
-  const activeRunner = runner ?? createRunner({ db, workspace, env });
+
+  const pendingWaiters = new Map();
+  const approvalTimeoutMs = resolveApprovalTimeoutMs(env);
+
+  const registerWaiter = (sessionId, cancelFn) => {
+    let set = pendingWaiters.get(sessionId);
+    if (!set) {
+      set = new Set();
+      pendingWaiters.set(sessionId, set);
+    }
+    set.add(cancelFn);
+    return () => {
+      set.delete(cancelFn);
+      if (set.size === 0) pendingWaiters.delete(sessionId);
+    };
+  };
+
+  const denyAndClearSessionApprovals = (sessionId, message = 'Session stopped') => {
+    const set = pendingWaiters.get(sessionId);
+    if (set) {
+      for (const cancelFn of [...set]) {
+        cancelFn({ behavior: 'deny', message });
+      }
+    }
+    clearSessionApprovals(workspace, sessionId);
+  };
+
+  const onPermissionRequest = async ({ sessionId, requestId, toolName, input, request } = {}) => {
+    if (!workspace) {
+      return { behavior: 'deny', message: 'Workspace is required for approvals' };
+    }
+    const sid = sessionId != null ? String(sessionId) : '';
+    if (!sid) {
+      return { behavior: 'deny', message: 'Session id is required for approvals' };
+    }
+    const id = requestId != null && requestId !== '' ? String(requestId) : randomUUID();
+    const resolvedTool = toolName ?? request?.tool_name ?? null;
+    const resolvedInput = input ?? request?.input ?? {};
+
+    writePendingApproval(workspace, {
+      id,
+      sessionId: sid,
+      tool: resolvedTool,
+      input: resolvedInput,
+      summary: summarizeApprovalRequest(resolvedTool, resolvedInput),
+      ...(Array.isArray(resolvedInput?.questions) ? { questions: resolvedInput.questions } : {}),
+      ...(request?.permission_suggestions !== undefined ? { suggestions: request.permission_suggestions } : {}),
+    });
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      let unregister = null;
+
+      const finish = (decision) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        unregister?.();
+        resolve(decision);
+      };
+
+      unregister = registerWaiter(sid, finish);
+      const deadline = Date.now() + approvalTimeoutMs;
+
+      const check = () => {
+        if (settled) return;
+        const answer = readApprovalAnswer(workspace, id);
+        if (answer) {
+          finish(buildPermissionDecision(answer, resolvedInput, request));
+          return;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          const message = 'Approval timed out';
+          writeApprovalAnswer(workspace, id, { allow: false, message });
+          finish({ behavior: 'deny', message });
+          return;
+        }
+        timer = setTimeout(check, Math.min(APPROVAL_POLL_MS, remaining));
+      };
+
+      timer = setTimeout(check, Math.min(APPROVAL_POLL_MS, approvalTimeoutMs));
+    });
+  };
+
+  const activeRunner = runner ?? createRunnerImpl({ db, workspace, env, onPermissionRequest });
 
   const dispatchTurn = (id, prompt, opts = {}) => {
     const p = activeRunner.send(id, prompt, opts);
@@ -466,6 +603,7 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
 
     stopSession: async (id) => {
       const session = requireSession(db, id);
+      denyAndClearSessionApprovals(id, 'Session stopped');
       const stopped = Boolean(activeRunner.stop(id));
       if (!stopped && session.status === 'running') {
         setStatus(db, id, 'idle');
@@ -475,6 +613,7 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
 
     closeSession: async (id) => {
       requireSession(db, id);
+      denyAndClearSessionApprovals(id, 'Session closed');
       activeRunner.stop(id);
       clearActivity(workspace, id);
       setStatus(db, id, 'closed');
@@ -508,10 +647,23 @@ export function createStandaloneApi({ db, workspace = null, runner = null, env =
       return { ok: true };
     },
 
-    listApprovals: async () => [],
+    listApprovals: async () => listPendingApprovals(workspace),
 
-    answerApproval: async () => {
-      throw new RelieApiError('Approvals are not available in standalone mode', 501);
+    answerApproval: async (id, { allow, always = false, answers = null, message = null } = {}) => {
+      const targetId = id == null ? '' : String(id);
+      const pending = targetId
+        ? listPendingApprovals(workspace).find((item) => item.id === targetId)
+        : null;
+      if (!pending) {
+        throw new RelieApiError(`Approval ${id} not found`, 404);
+      }
+      writeApprovalAnswer(workspace, targetId, {
+        allow: Boolean(allow),
+        ...(always ? { always: true } : {}),
+        ...(answers != null ? { answers } : {}),
+        ...(message != null ? { message } : {}),
+      });
+      return { ok: true, id: targetId };
     },
 
     updateGoal: async (id, patch = {}) => {
