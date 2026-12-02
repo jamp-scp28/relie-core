@@ -129,9 +129,39 @@ function tokenizeAnsi(s) {
   return tokens;
 }
 
+const OSC8_CLOSE = '\x1b]8;;\x1b\\';
+const OSC8_CLOSE_RE = /^\u001b\]8;[^;]*;(?:\u0007|\u001b\\)$/;
+const OSC8_OPEN_RE = /^\u001b\]8;[^;]*;.+?(?:\u0007|\u001b\\)$/;
+
+/**
+ * Check whether an ANSI token is an OSC 8 hyperlink sequence.
+ * @param {string} code
+ * @returns {boolean}
+ */
+function isOsc8(code) {
+  return OSC8_CLOSE_RE.test(code) || OSC8_OPEN_RE.test(code);
+}
+
+/**
+ * Track active OSC 8 hyperlink state so truncated/wrapped lines remain self-contained.
+ * @param {string} activeOsc8
+ * @param {string} code
+ * @returns {string}
+ */
+function nextOsc8State(activeOsc8, code) {
+  if (OSC8_CLOSE_RE.test(code)) {
+    return '';
+  }
+  if (OSC8_OPEN_RE.test(code)) {
+    return code;
+  }
+  return activeOsc8;
+}
+
 /**
  * Truncate a string to at most `w` visible columns, preserving ANSI color codes
- * and appending a reset (`\x1b[0m`) if any ANSI codes were present.
+ * and appending a reset (`\x1b[0m`) if any ANSI codes were present, as well as
+ * closing any open OSC 8 hyperlink (`\x1b]8;;\x1b\\`).
  * @param {string} s
  * @param {number} w
  * @param {string} [ellipsis='…']
@@ -162,13 +192,18 @@ export function truncate(s, w, ellipsis = '…') {
   let out = '';
   let acc = 0;
   let hasAnsi = false;
+  let activeOsc8 = '';
   let stopped = false;
 
   for (const token of tokenizeAnsi(str)) {
     if (token.ansi) {
       if (!stopped) {
         out += token.value;
-        hasAnsi = true;
+        if (isOsc8(token.value)) {
+          activeOsc8 = nextOsc8State(activeOsc8, token.value);
+        } else {
+          hasAnsi = true;
+        }
       }
       continue;
     }
@@ -189,6 +224,9 @@ export function truncate(s, w, ellipsis = '…') {
   out += ell;
   if (hasAnsi) {
     out += '\x1b[0m';
+  }
+  if (activeOsc8) {
+    out += OSC8_CLOSE;
   }
   return out;
 }
@@ -231,7 +269,8 @@ function nextSgrState(activeSgr, code) {
 }
 
 /**
- * Wrap a string to lines of at most `w` visible columns, preserving ANSI color codes.
+ * Wrap a string to lines of at most `w` visible columns, preserving ANSI color codes
+ * and OSC 8 hyperlinks.
  * @param {string} s
  * @param {number} w
  * @returns {string[]}
@@ -251,14 +290,18 @@ export function wrap(s, w) {
     let line = '';
     let lineW = 0;
     let activeSgr = '';
+    let activeOsc8 = '';
+
+    const closeLine = (text) => {
+      let out = text;
+      if (activeSgr) out += '\x1b[0m';
+      if (activeOsc8) out += OSC8_CLOSE;
+      return out;
+    };
 
     const pushLine = () => {
-      if (activeSgr && line) {
-        result.push(line + '\x1b[0m');
-      } else {
-        result.push(line);
-      }
-      line = activeSgr;
+      result.push(line ? closeLine(line) : line);
+      line = activeSgr + activeOsc8;
       lineW = 0;
     };
 
@@ -267,6 +310,7 @@ export function wrap(s, w) {
       if (token.ansi) {
         line += token.value;
         activeSgr = nextSgrState(activeSgr, token.value);
+        activeOsc8 = nextOsc8State(activeOsc8, token.value);
         continue;
       }
 
@@ -316,11 +360,10 @@ export function wrap(s, w) {
       }
     }
 
-    if (line !== activeSgr || result.length === 0) {
-      if (activeSgr && line !== activeSgr) {
-        result.push(line + '\x1b[0m');
-      } else if (line !== activeSgr) {
-        result.push(line);
+    const prefix = activeSgr + activeOsc8;
+    if (line !== prefix || result.length === 0) {
+      if (line !== prefix) {
+        result.push(closeLine(line));
       }
     }
   }
