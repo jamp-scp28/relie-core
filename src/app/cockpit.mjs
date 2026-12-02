@@ -1201,7 +1201,7 @@ export async function runCockpit({
       ...(cachedModels ? { models: cachedModels } : {}),
       ...(goal ? { goalId: goal.id, goalLabel: goal.shortTitle || goal.title } : {}),
     });
-    statusMessage = apiReady() ? '' : 'Relie is not running: start the app to launch sessions';
+    statusMessage = apiReady() ? '' : 'No agent engine connected: cannot launch sessions';
     draw();
     if (!apiReady()) return;
     Promise.all([
@@ -1462,7 +1462,7 @@ export async function runCockpit({
           statusMessage = '';
         } else if (res.launch) {
           if (!apiReady()) {
-            statusMessage = 'Relie is not running: start the app to launch sessions';
+            statusMessage = 'No agent engine connected: cannot launch sessions';
           } else {
             historyStore.push(res.launch.prompt);
             await launch(res.launch);

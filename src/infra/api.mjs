@@ -7,10 +7,12 @@ import { join } from 'node:path';
  * The server publishes its port and master token in `<workspace>/secrets/api.json`.
  */
 export class RelieApiError extends Error {
-  constructor(message, status = 0) {
+  /** `unreachable`: Relie Desktop never got the request (not published / connection refused), so it is safe to redo elsewhere. */
+  constructor(message, status = 0, { unreachable = false } = {}) {
     super(message);
     this.name = 'RelieApiError';
     this.status = status;
+    this.unreachable = unreachable;
   }
 }
 
@@ -52,7 +54,7 @@ export function isPortOpen(port, { timeoutMs = 400 } = {}) {
 export function createApi({ workspace, access = null, fetchImpl = globalThis.fetch, timeoutMs = 15000 } = {}) {
   const resolved = () => {
     const a = access ?? readApiAccess(workspace);
-    if (!a) throw new RelieApiError('Relie is not running (no secrets/api.json in the workspace)');
+    if (!a) throw new RelieApiError('Relie is not running (no secrets/api.json in the workspace)', 0, { unreachable: true });
     return a;
   };
 
@@ -70,8 +72,11 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
         signal: ctrl.signal,
       });
     } catch (err) {
+      // A timeout may have reached Relie (the action could have run): only a refused connection is "unreachable".
       throw new RelieApiError(
         err?.name === 'AbortError' ? `Relie did not answer ${method} ${path}` : `Relie is not reachable on port ${port}`,
+        0,
+        { unreachable: err?.name !== 'AbortError' },
       );
     } finally {
       clearTimeout(timer);

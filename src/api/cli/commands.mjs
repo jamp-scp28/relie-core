@@ -5,7 +5,6 @@ import { buildBrief } from '../../app/brief.mjs';
 import { runChat } from '../../app/chat.mjs';
 import { runCockpit, snapshotCockpit } from '../../app/cockpit.mjs';
 import { defaultSeenPath } from '../../app/seen.mjs';
-import { createApi } from '../../infra/api.mjs';
 import { connectApi } from '../../infra/standalone-api.mjs';
 import { runResume } from '../../app/resume.mjs';
 import { getBatch, listBatches } from '../../infra/db/batches.mjs';
@@ -259,15 +258,25 @@ async function handleResume(db, positionals, _values, _json, ctx = {}) {
   return '';
 }
 
-function requireDesktopApi(ctx = {}) {
-  if (ctx.api) return ctx.api;
-  const api = createApi({ workspace: ctx.workspace });
-  if (!api.available()) {
-    throw new CliError(
-      'Relie desktop is not running (no secrets/api.json in the workspace). Start Relie desktop and try again.',
-    );
+/**
+ * The API for mutating commands: Relie Desktop's HTTP API when it is actually listening, otherwise
+ * the built-in standalone engine. relie-core never requires Relie Desktop.
+ */
+async function resolveApi(db, ctx = {}) {
+  return ctx.api ?? connectApi({ db, workspace: ctx.workspace });
+}
+
+/**
+ * Standalone work (agent turns, batch waves, merges) runs inside this process, so a short-lived CLI
+ * must stay alive, with relie.db open, until it settles. Desktop runs it elsewhere: return at once.
+ */
+async function finishLocalWork(api, ctx, json, out) {
+  if (!api?.isStandalone || typeof api.whenIdle !== 'function') return out;
+  if (!json) {
+    ctx.stdout?.write?.(`${out}Running in this terminal (standalone): keep it open until it finishes, Ctrl+C stops it.\n`);
   }
-  return api;
+  await api.whenIdle();
+  return json ? out : 'Finished.\n';
 }
 
 const BATCH_ACTIONS = {
@@ -321,66 +330,73 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
     const model = values.model != null ? String(values.model).trim() : '';
     const base = buildBatchDraft(goal, steps);
     const draft = { ...base, maxConcurrency, tasks: applyRunOptions(base.tasks, { engine, model }) };
-    const api = requireDesktopApi(ctx);
+    const api = await resolveApi(db, ctx);
     const result = await api.startBatch(draft);
     const batch = result?.batch ?? result;
-    if (json) return JSON.stringify(batch, null, 2) + '\n';
     const label = batch?.id != null ? `batch #${batch.id}` : 'batch';
-    return `Started ${label} for goal #${goalId} (${draft.tasks.length} task(s), concurrency ${maxConcurrency})\n`;
+    const out = json
+      ? JSON.stringify(batch, null, 2) + '\n'
+      : `Started ${label} for goal #${goalId} (${draft.tasks.length} task(s), concurrency ${maxConcurrency})\n`;
+    return finishLocalWork(api, ctx, json, out);
   }
 
   if (BATCH_ACTIONS[sub]) {
     if (!positionals[2]) throw new CliError(`Usage: relie batch ${sub} <id>`);
     const id = parsePositiveInt(positionals[2], 'batch id');
-    const api = requireDesktopApi(ctx);
+    const api = await resolveApi(db, ctx);
     const res = await api[BATCH_ACTIONS[sub].fn](id);
-    return json
+    const out = json
       ? JSON.stringify(res ?? { id, action: sub, ok: true }, null, 2) + '\n'
       : `${BATCH_ACTIONS[sub].past} batch #${id}\n`;
+    // Resolve launches an agent; merge and cancel are done when they return.
+    return sub === 'resolve' ? finishLocalWork(api, ctx, json, out) : out;
   }
 
   if (sub === 'review') {
     if (!positionals[2]) throw new CliError('Usage: relie batch review <id> [--profile <name>]');
     const id = parsePositiveInt(positionals[2], 'batch id');
     const profile = values.profile ?? null;
-    const api = requireDesktopApi(ctx);
+    const api = await resolveApi(db, ctx);
     const res = await api.startReview(id, profile != null ? { profile } : {});
-    if (json) {
-      return JSON.stringify(res ?? { batchId: id, profile, ok: true }, null, 2) + '\n';
-    }
     const prof = profile ? ` (profile: ${profile})` : '';
-    return `Started review for batch #${id}${prof}\n`;
+    const out = json
+      ? JSON.stringify(res ?? { batchId: id, profile, ok: true }, null, 2) + '\n'
+      : `Started review for batch #${id}${prof}\n`;
+    return finishLocalWork(api, ctx, json, out);
   }
 
   if (sub === 'fix') {
     if (!positionals[2]) throw new CliError('Usage: relie batch fix <id> [--review <id>]');
     const id = parsePositiveInt(positionals[2], 'batch id');
     const reviewId = values.review != null ? parsePositiveInt(values.review, 'review id') : null;
-    const api = requireDesktopApi(ctx);
+    const api = await resolveApi(db, ctx);
     const res = await api.fixWave(id, reviewId);
-    if (json) {
-      return JSON.stringify(res ?? { batchId: id, reviewId, ok: true }, null, 2) + '\n';
-    }
     const rev = reviewId != null ? ` (review #${reviewId})` : '';
-    return `Started fix wave for batch #${id}${rev}\n`;
+    const out = json
+      ? JSON.stringify(res ?? { batchId: id, reviewId, ok: true }, null, 2) + '\n'
+      : `Started fix wave for batch #${id}${rev}\n`;
+    return finishLocalWork(api, ctx, json, out);
   }
 
   throw new CliError(`Unknown batch subcommand: ${sub}`);
 }
 
-async function handleStep(_db, positionals, _values, json, ctx = {}) {
+async function handleStep(db, positionals, _values, json, ctx = {}) {
   const sub = positionals[1];
   if (sub !== 'approve' && sub !== 'dismiss') {
     throw new CliError('Usage: relie step approve|dismiss <id>');
   }
   if (!positionals[2]) throw new CliError(`Usage: relie step ${sub} <id>`);
   const id = parsePositiveInt(positionals[2], 'step proposal id');
-  const api = requireDesktopApi(ctx);
+  const api = await resolveApi(db, ctx);
   if (sub === 'approve') {
     const res = await api.approveProposal(id);
-    if (json) return JSON.stringify(res ?? { id, action: 'approve', ok: true }, null, 2) + '\n';
     const sess = res?.session ? ` (session ${res.session})` : '';
-    return `Approved step #${id}${sess}\n`;
+    const out = json
+      ? JSON.stringify(res ?? { id, action: 'approve', ok: true }, null, 2) + '\n'
+      : `Approved step #${id}${sess}\n`;
+    // Approving starts the step's session: let its turn finish before closing relie.db.
+    return finishLocalWork(api, ctx, json, out);
   }
   const res = await api.dismissProposal(id);
   return json

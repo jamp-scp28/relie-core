@@ -259,8 +259,40 @@ function takeProposalOrThrow(db, id) {
  */
 export async function connectApi({ db, workspace = null, env = process.env } = {}) {
   const httpApi = createApi({ workspace });
-  if (await httpApi.reachable()) return httpApi;
-  return createStandaloneApi({ db, workspace, env });
+  const standalone = () => createStandaloneApi({ db, workspace, env });
+  if (await httpApi.reachable()) return withStandaloneFallback(httpApi, standalone);
+  return standalone();
+}
+
+/**
+ * Wraps the desktop client so relie-core keeps working when Relie Desktop goes away mid-session:
+ * the first call that cannot reach it (request never delivered) is redone on the standalone engine,
+ * and every later call goes there too. Errors Desktop actually returned are passed through as-is.
+ */
+export function withStandaloneFallback(httpApi, makeStandalone) {
+  let fallback = null;
+  const toStandalone = () => (fallback ??= makeStandalone());
+  return new Proxy(httpApi, {
+    get(target, prop, receiver) {
+      if (fallback) return Reflect.get(fallback, prop);
+      if (prop === 'available') return () => true;
+      if (prop === 'reachable') return async () => true;
+      if (prop === 'isStandalone') return false;
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value !== 'function') return value;
+      return async (...args) => {
+        if (fallback) return fallback[prop](...args);
+        try {
+          return await value.apply(target, args);
+        } catch (err) {
+          if (!err?.unreachable) throw err;
+          const local = toStandalone();
+          if (typeof local[prop] !== 'function') throw err;
+          return local[prop](...args);
+        }
+      };
+    },
+  });
 }
 
 const ALLOWED_ATTACHMENT_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'txt', 'md']);
@@ -866,7 +898,28 @@ export function createStandaloneApi({
 
     startReview: (id, opts) => batchRunner.startReview(id, opts),
 
-    fixWave: (id, opts) => batchRunner.fixWave(id, opts),
+    // Same call shape as the desktop client (`fixWave(id, reviewId)`); an options object also works.
+    fixWave: (id, opts = null) =>
+      batchRunner.fixWave(id, opts != null && typeof opts === 'object' ? opts : { reviewId: opts }),
+
+    /**
+     * Resolves once nothing started in this process (turns, queued prompts, batch waves, merges)
+     * is still running, after staying idle for `settleMs` (a finished task can start the next wave).
+     * A short-lived CLI awaits this so its workers finish before it closes `relie.db`.
+     */
+    whenIdle: ({ pollMs = 500, settleMs = 1500 } = {}) =>
+      new Promise((resolve) => {
+        let idleSince = null;
+        const tick = () => {
+          const busy = Boolean(activeRunner.busy?.()) || Boolean(batchRunner.busy?.());
+          const now = Date.now();
+          if (busy) idleSince = null;
+          else if (idleSince == null) idleSince = now;
+          if (idleSince != null && now - idleSince >= settleMs) return resolve();
+          setTimeout(tick, pollMs);
+        };
+        tick();
+      }),
 
     reviewProfiles: async () => [
       { id: 'two-stage', label: 'Two-stage review' },

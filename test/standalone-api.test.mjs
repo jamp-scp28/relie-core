@@ -749,3 +749,68 @@ describe('connectApi', () => {
     }
   });
 });
+
+describe('withStandaloneFallback (Relie Desktop is optional)', async () => {
+  const { withStandaloneFallback } = await import('../src/infra/standalone-api.mjs');
+  const { RelieApiError } = await import('../src/infra/api.mjs');
+
+  it('redoes a call Desktop never received on the standalone engine, then stays there', async () => {
+    const httpCalls = [];
+    const http = {
+      available: () => false,
+      mergeBatch: async (id) => {
+        httpCalls.push(id);
+        throw new RelieApiError('Relie is not reachable on port 7777', 0, { unreachable: true });
+      },
+    };
+    let made = 0;
+    const local = { isStandalone: true, mergeBatch: async (id) => ({ ok: true, via: 'standalone', id }) };
+    const api = withStandaloneFallback(http, () => {
+      made += 1;
+      return local;
+    });
+    assert.equal(api.available(), true);
+    assert.deepEqual(await api.mergeBatch(51), { ok: true, via: 'standalone', id: 51 });
+    assert.deepEqual(await api.mergeBatch(52), { ok: true, via: 'standalone', id: 52 });
+    assert.deepEqual(httpCalls, [51]);
+    assert.equal(made, 1);
+    assert.equal(api.isStandalone, true);
+  });
+
+  it('passes through errors Desktop answered and timeouts (the action may have run)', async () => {
+    const http = {
+      mergeBatch: async () => {
+        throw new RelieApiError('POST /batches/1/merge: conflict', 409);
+      },
+      cancelBatch: async () => {
+        throw new RelieApiError('Relie did not answer POST /batches/1/cancel', 0, { unreachable: false });
+      },
+    };
+    const api = withStandaloneFallback(http, () => {
+      throw new Error('must not fall back');
+    });
+    await assert.rejects(api.mergeBatch(1), /conflict/);
+    await assert.rejects(api.cancelBatch(1), /did not answer/);
+  });
+});
+
+describe('standalone whenIdle', async () => {
+  const { createStandaloneApi } = await import('../src/infra/standalone-api.mjs');
+  const { createFixture } = await import('./fixtures/schema.mjs');
+
+  it('waits until the runner has been idle for settleMs', async () => {
+    const db = createFixture();
+    let busy = true;
+    const runner = { send: async () => {}, stop: () => false, getQueue: () => [], removeQueueItem: () => false, busy: () => busy };
+    const api = createStandaloneApi({ db, workspace: null, runner });
+    let done = false;
+    const p = api.whenIdle({ pollMs: 10, settleMs: 40 }).then(() => {
+      done = true;
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(done, false);
+    busy = false;
+    await p;
+    assert.equal(done, true);
+  });
+});

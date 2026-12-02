@@ -784,7 +784,7 @@ export async function runChat({
       }
       if (!api?.available?.()) {
         if (cmd.type === 'queue-add' && rawText) input = emptyInput(rawText);
-        status = 'Relie is not running: start the app to control this session';
+        status = 'No agent engine connected: cannot control this session';
         return draw();
       }
       if (sending) return;
@@ -994,7 +994,7 @@ export async function runChat({
         approvalState = { ...nextApprovalState };
         if (intent) {
           if (!api?.available?.()) {
-            status = 'Relie is not running: start the app to answer approvals';
+            status = 'No agent engine connected: cannot answer approvals';
             return draw();
           }
           if (sending) return;
@@ -1073,7 +1073,7 @@ export async function runChat({
         }
         historyStore.push(text);
         if (!api?.available?.()) {
-          status = 'Relie is not running: start the app to send messages';
+          status = 'No agent engine connected: cannot send messages';
           return draw();
         }
         if (sending) return;

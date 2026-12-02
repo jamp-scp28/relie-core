@@ -881,7 +881,13 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
     return { ok: true, batch: updated };
   }
 
+  /** True while this process is scheduling a batch or merging a task into its integration branch. */
+  function busy() {
+    return activeBatches.size > 0 || integrationLocks.size > 0;
+  }
+
   return {
+    busy,
     startBatch,
     cancelBatch,
     resolveBatch,

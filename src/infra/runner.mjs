@@ -567,9 +567,15 @@ export function createRunner({
     return true;
   }
 
+  /** True while any turn is running or queued in this process. */
+  function busy() {
+    return active.size > 0 || queues.size > 0;
+  }
+
   return {
     send,
     stop,
+    busy,
     getQueue,
     removeQueueItem,
   };

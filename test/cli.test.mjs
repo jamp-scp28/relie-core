@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -663,24 +663,39 @@ describe('CLI batch and step commands', () => {
       "INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('sess-b', '[Wave 2] Add tests', ?1, ?2, 'step')",
     ).run(now, goalId);
 
-    // Clear error when desktop is down (no secrets/api.json in temp workspace)
+    // Relie Desktop is never required: with no secrets/api.json (or a stale one) the standalone
+    // engine answers, so errors come from relie.db, not "desktop is not running".
     const ws = mkdtempSync(join(tmpdir(), 'relie-cli-down-'));
     try {
-      const downStart = await invoke(db, ['batch', 'start', '--goal', String(goalId)], {
-        workspace: ws,
-      });
-      assert.equal(downStart.code, 1);
-      assert.ok(downStart.stderr.includes('Relie desktop is not running'));
-
-      const downMerge = await invoke(db, ['batch', 'merge', '10'], { workspace: ws });
+      const downMerge = await invoke(db, ['batch', 'merge', '9999'], { cwd: ws });
       assert.equal(downMerge.code, 1);
-      assert.ok(downMerge.stderr.includes('Relie desktop is not running'));
+      assert.match(downMerge.stderr, /Batch #9999 not found/);
+      assert.doesNotMatch(downMerge.stderr, /desktop|not reachable|port/i);
 
-      const downStep = await invoke(db, ['step', 'approve', '1'], { workspace: ws });
-      assert.equal(downStep.code, 1);
-      assert.ok(downStep.stderr.includes('Relie desktop is not running'));
+      mkdirSync(join(ws, 'secrets'), { recursive: true });
+      writeFileSync(join(ws, 'secrets', 'api.json'), JSON.stringify({ port: 1, token: 'stale' }));
+      const staleCancel = await invoke(db, ['batch', 'cancel', '9999'], { cwd: ws });
+      assert.equal(staleCancel.code, 1);
+      assert.match(staleCancel.stderr, /Batch #9999 not found/);
     } finally {
       rmSync(ws, { recursive: true, force: true });
+    }
+
+    // Standalone work runs in this process: the CLI waits for it before closing relie.db.
+    {
+      let idleCalls = 0;
+      const localApi = {
+        isStandalone: true,
+        startReview: async () => ({ ok: true }),
+        whenIdle: async () => {
+          idleCalls += 1;
+        },
+      };
+      const res = await invoke(db, ['batch', 'review', '10'], { api: localApi });
+      assert.equal(res.code, 0);
+      assert.equal(idleCalls, 1);
+      assert.match(res.stdout, /Started review for batch #10/);
+      assert.match(res.stdout, /Finished\./);
     }
 
     // Mock desktop API for mutating batch & step commands
