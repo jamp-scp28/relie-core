@@ -1,4 +1,4 @@
-import { renderMarkdown } from '../markdown.mjs';
+import { renderMarkdownCached } from '../markdown.mjs';
 
 const ANSI = {
   reset: '\x1b[0m',
@@ -111,13 +111,14 @@ export function stripRelieContext(text) {
 /**
  * Builds the wrapped body lines for a list of turns, each marked by its role gutter.
  */
-export function buildTranscriptLines(turns, width = DEFAULT_WIDTH) {
+export function buildTranscriptLines(turns, width = DEFAULT_WIDTH, { baseDirs } = {}) {
   const list = Array.isArray(turns) ? turns : [];
   if (list.length === 0) {
     return [`${ANSI.dim}(no turns)${ANSI.reset}`];
   }
 
   const contentWidth = Math.max(1, Math.floor(width || DEFAULT_WIDTH) - 2);
+  const mdOpts = baseDirs !== undefined ? { baseDirs } : undefined;
   const lines = [];
 
   for (let i = 0; i < list.length; i += 1) {
@@ -125,7 +126,7 @@ export function buildTranscriptLines(turns, width = DEFAULT_WIDTH) {
     const role = String(turn.role ?? '').toLowerCase();
     const gutter = gutterFor(role);
     const body = role === 'user' ? stripRelieContext(turn.text) : turn.text ?? '';
-    const wrapped = renderMarkdown(body, contentWidth).split('\n');
+    const wrapped = renderMarkdownCached(body, contentWidth, mdOpts).split('\n');
     while (wrapped.length > 1 && wrapped[wrapped.length - 1] === '') wrapped.pop();
     wrapped.forEach((w, j) => {
       if (j === 0) {
@@ -162,6 +163,7 @@ export function renderTranscript({
   scroll = 0,
   height = DEFAULT_HEIGHT,
   width = DEFAULT_WIDTH,
+  baseDirs,
 } = {}) {
   const w = Math.max(10, Math.floor(width || DEFAULT_WIDTH));
   const h = Math.max(HEADER_LINES + FOOTER_LINES + 1, Math.floor(height || DEFAULT_HEIGHT));
@@ -180,7 +182,7 @@ export function renderTranscript({
     rule,
   ];
 
-  const allBody = buildTranscriptLines(turns, w);
+  const allBody = buildTranscriptLines(turns, w, { baseDirs: baseDirs ?? session?.dirs });
   const maxScroll = Math.max(0, allBody.length - bodyHeight);
   const clampedScroll = Math.max(0, Math.min(Math.floor(scroll || 0), maxScroll));
   const visibleBody = allBody.slice(clampedScroll, clampedScroll + bodyHeight);
