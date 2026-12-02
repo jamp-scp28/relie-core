@@ -6,7 +6,9 @@ const ANSI = {
   reset: '\x1b[0m',
   bold: '\x1b[1m',
   dim: '\x1b[2m',
+  italic: '\x1b[3m',
   reverse: '\x1b[7m',
+  red: '\x1b[31m',
   green: '\x1b[32m',
   cyan: '\x1b[36m',
   yellow: '\x1b[33m',
@@ -93,11 +95,18 @@ function formatStepLine(step, selected) {
   return `  ${marker} ${waveTag}${idTag}${label}`;
 }
 
-function formatBatchLine(batch) {
+function formatBatchLine(batch, width = null) {
+  const line = buildBatchLine(batch, 40);
+  if (!(Number.isFinite(width) && width > 0) || !batch?.title) return line;
+  const over = Array.from(line.replace(/\x1b\[[0-9;]*m/g, '')).length - (width - 1);
+  return over > 0 ? buildBatchLine(batch, Math.max(10, 40 - over)) : line;
+}
+
+function buildBatchLine(batch, titleMax) {
   const sum = summarizeBatch(batch);
   const status = batch?.status ?? 'running';
   const idTag = batch?.id != null ? `#${batch.id} ` : '';
-  const title = batch?.title ? `${oneLine(batch.title, 40)} · ` : '';
+  const title = batch?.title ? `${oneLine(batch.title, titleMax)} · ` : '';
   const extras = [
     sum.running > 0 ? `${ANSI.green}${sum.running} running${ANSI.reset}` : '',
     sum.failed > 0 ? `${ANSI.yellow}${sum.failed} failed${ANSI.reset}` : '',
@@ -151,7 +160,7 @@ export function renderGoalView({
   const running = sessions.filter((s) => s.status === 'running').length;
   const header = [
     `${ANSI.bold}Relie Cockpit${ANSI.reset}  ${ANSI.bold}${ANSI.magenta}Goal #${goal.id}${ANSI.reset} [${goal.status}]${proj}${auto}`,
-    `  ${ANSI.bold}${oneLine(goal.shortTitle || goal.title, 100)}${ANSI.reset}`,
+    `  ${ANSI.bold}${oneLine(goal.shortTitle || goal.title, Number.isFinite(width) && width > 20 ? width - 3 : 100)}${ANSI.reset}`,
   ];
   if (goal.doneWhen) header.push(`  ${ANSI.dim}Done when:${ANSI.reset} ${oneLine(goal.doneWhen, 90)}`);
   if (goal.nonGoals) header.push(`  ${ANSI.dim}Out of scope:${ANSI.reset} ${oneLine(goal.nonGoals, 90)}`);
@@ -186,7 +195,7 @@ export function renderGoalView({
   if (batches.length > 0) {
     batchesLines.push('', `${ANSI.bold}${ANSI.magenta}Batches (${batches.length})${ANSI.reset} ${ANSI.dim}(b latest)${ANSI.reset}`);
     for (const b of batches) {
-      batchesLines.push(formatBatchLine(b));
+      batchesLines.push(formatBatchLine(b, width));
     }
   }
 
@@ -200,8 +209,11 @@ export function renderGoalView({
   }
 
   const sessionsHeader = ['', `${ANSI.bold}${ANSI.cyan}Related sessions${ANSI.reset}`];
+  const cols = sessions.length > 0 ? sessionColumns(sessions, now) : null;
+  if (cols) sessionsHeader.push(`${ANSI.dim}${sessionHeaderRow(cols)}${ANSI.reset}`);
 
-  const footerLines = statusMessage ? 3 : 2;
+  const hints = footerHints({ goal, steps, gates, batches, width });
+  const footerLines = hints.length + (statusMessage ? 2 : 1);
   const overhead =
     header.length +
     gatesLines.length +
@@ -221,16 +233,9 @@ export function renderGoalView({
     for (let i = 0; i < sessions.length; i += 1) {
       const s = sessions[i];
       sessionLineIndex[i] = allLines.length;
-      const selected = i === safeCursor;
-      const marker = selected ? '>' : ' ';
-      const bullet = s.status === 'running' ? `${ANSI.green}${spinnerChar(frame)}${ANSI.reset}` : `${ANSI.dim}○${ANSI.reset}`;
-      const label = s.shortTitle || s.title || s.id;
-      const when = now && s.updatedAt ? ` · ${age(s.updatedAt, now)}` : '';
-      const meta = `${ANSI.dim}[${s.engine}] (${s.status})${when}${ANSI.reset}`;
-      const text = `  ${marker} ${bullet} ${label} ${meta}`;
-      allLines.push(selected ? `${ANSI.reverse}${text}${ANSI.reset}` : text);
+      allLines.push(formatSessionRow(s, { selected: i === safeCursor, cols, goal, now, frame, width }));
       if (s.status === 'running') {
-        const sub = formatActivityLine(activity, s.id, { indent: '    ', width });
+        const sub = formatActivityLine(activity, s.id, { indent: '      ', width });
         if (sub) allLines.push(sub);
       }
     }
@@ -264,10 +269,156 @@ export function renderGoalView({
   if (statusMessage) {
     lines.push(`${ANSI.yellow}${statusMessage}${ANSI.reset}`);
   }
-  lines.push(
-    `${ANSI.dim}↑/↓ move · n new session · s status · c close · r reopen · A autopilot · N note · G gate · a approve · D dismiss · B batch draft · b batch · v/→ transcript · w window · X close session · Enter chat · R raw CLI · Esc back${ANSI.reset}`,
-  );
+  lines.push(...hints);
   return lines.join('\n');
+}
+
+/** Visible character count (ANSI stripped). */
+function visLen(s) {
+  return Array.from(String(s).replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')).length;
+}
+
+function padEnd(s, n) {
+  return s + ' '.repeat(Math.max(0, n - visLen(s)));
+}
+
+function padStart(s, n) {
+  return ' '.repeat(Math.max(0, n - visLen(s))) + s;
+}
+
+function clip(s, max) {
+  const chars = Array.from(String(s));
+  if (max <= 0) return '';
+  return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : chars.join('');
+}
+
+const STATUS_STYLE = {
+  running: ANSI.green,
+  idle: ANSI.dim,
+  closed: ANSI.dim,
+  done: ANSI.dim,
+  error: `${ANSI.bold}${ANSI.red}`,
+  failed: `${ANSI.bold}${ANSI.red}`,
+};
+
+/** Column widths shared by every session row and the header row. */
+function sessionColumns(sessions, now) {
+  const width = (vals, min, max) => Math.min(max, Math.max(min, ...vals.map((v) => Array.from(String(v)).length)));
+  return {
+    now,
+    status: width(sessions.map((s) => s.status ?? ''), 6, 9),
+    engine: width(sessions.map((s) => s.engine ?? ''), 6, 8),
+    age: now ? width(sessions.map((s) => (s.updatedAt ? age(s.updatedAt, now) : '')), 3, 4) : 0,
+  };
+}
+
+function sessionHeaderRow(cols) {
+  const ageCol = cols.age ? `${padStart('AGE', cols.age)}  ` : '';
+  return `      ${padEnd('STATUS', cols.status)}  ${padEnd('ENGINE', cols.engine)}  ${ageCol}TITLE`;
+}
+
+function normTitle(s) {
+  return oneLine(s, 10000).replace(/(\.\.\.|…)$/, '').trim().toLowerCase();
+}
+
+/**
+ * Sessions started from the goal's own prompt repeat the goal title verbatim. Detect that so the row
+ * can say "goal prompt" (plus whatever was appended, e.g. "/batch-plan") instead of repeating it.
+ */
+export function goalPromptRemainder(label, goalTitle) {
+  const a = normTitle(label);
+  const b = normTitle(goalTitle);
+  const shorter = Math.min(a.length, b.length);
+  if (shorter < 24) return null;
+  if (!(a.startsWith(b) || b.startsWith(a))) return null;
+  if (a.length <= b.length) return '';
+  return oneLine(label, 10000).slice(b.length).trim();
+}
+
+function formatSessionRow(s, { selected, cols, goal, now, frame, width }) {
+  const marker = selected ? `${ANSI.bold}>${ANSI.reset}` : ' ';
+  const running = s.status === 'running';
+  const style = STATUS_STYLE[s.status] ?? ANSI.yellow;
+  const bullet = running
+    ? `${ANSI.green}${spinnerChar(frame)}${ANSI.reset}`
+    : /error|fail/.test(s.status ?? '')
+      ? `${ANSI.red}✕${ANSI.reset}`
+      : `${ANSI.dim}○${ANSI.reset}`;
+  const status = `${style}${padEnd(clip(s.status ?? '', cols.status), cols.status)}${ANSI.reset}`;
+  const engine = `${ANSI.dim}${padEnd(clip(s.engine ?? '', cols.engine), cols.engine)}${ANSI.reset}`;
+  const ageCol = cols.age ? `${ANSI.dim}${padStart(now && s.updatedAt ? age(s.updatedAt, now) : '', cols.age)}${ANSI.reset}  ` : '';
+  const prefix = `  ${marker} ${bullet} ${status}  ${engine}  ${ageCol}`;
+
+  const room = Number.isFinite(width) && width > 0 ? Math.max(10, width - 1 - visLen(prefix)) : 90;
+  const label = String(s.shortTitle || s.title || s.id || '');
+  const rest = goalPromptRemainder(label, goal?.title || goal?.shortTitle || '');
+  let title;
+  if (rest != null) {
+    const tag = 'goal prompt';
+    title = `${ANSI.dim}${ANSI.italic}${tag}${ANSI.reset}${rest ? ` ${clip(oneLine(rest, 10000), room - tag.length - 1)}` : ''}`;
+  } else {
+    title = clip(oneLine(label, 10000), room);
+  }
+  let text = `${prefix}${title}`;
+  if (!selected) return text;
+  // Keep the highlight bar across inner resets, and stretch it to the full width so it is easy to spot.
+  if (Number.isFinite(width) && width > 0) text = padEnd(text, width - 1);
+  return `${ANSI.reverse}${text.replaceAll(ANSI.reset, `${ANSI.reset}${ANSI.reverse}`)}${ANSI.reset}`;
+}
+
+/** Key hints grouped by what they act on, only showing the ones that apply now, wrapped to the width. */
+function footerHints({ goal, steps, gates, batches, width }) {
+  const groups = [
+    [
+      'session',
+      [
+        ['↑/↓', 'move'],
+        ['Enter', 'chat'],
+        ['v/→', 'transcript'],
+        ['w', 'window'],
+        ['R', 'raw CLI'],
+        ['n', 'new session'],
+        ['X', 'close session'],
+      ],
+    ],
+    [
+      'goal',
+      [
+        ['s', 'status'],
+        ['c', 'close'],
+        ['r', 'reopen'],
+        ['A', 'autopilot'],
+        ['N', 'note'],
+        ['G', 'gate'],
+        ...(steps.length > 0 ? [['a', 'approve'], ['D', 'dismiss']] : []),
+        ...(shouldOfferBatchRun(steps) ? [['B', 'batch draft']] : []),
+        ...(batches.length > 0 ? [['b', 'batch']] : []),
+        ['Esc', 'back'],
+      ],
+    ],
+  ];
+  if (!goal) groups.pop();
+  const max = Number.isFinite(width) && width > 0 ? width - 1 : Infinity;
+  const sep = ` ${ANSI.dim}·${ANSI.reset} `;
+  const out = [];
+  for (const [label, items] of groups) {
+    const lead = `${ANSI.dim}${label.padEnd(8)}${ANSI.reset}`;
+    let line = lead;
+    let first = true;
+    for (const [key, desc] of items) {
+      const chunk = `${key} ${ANSI.dim}${desc}${ANSI.reset}`;
+      const add = first ? chunk : `${sep}${chunk}`;
+      if (!first && visLen(line) + visLen(add) > max) {
+        out.push(line);
+        line = `${' '.repeat(8)}${chunk}`;
+      } else {
+        line += add;
+      }
+      first = false;
+    }
+    out.push(line);
+  }
+  return out;
 }
 
 /**

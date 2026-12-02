@@ -88,15 +88,39 @@ describe('renderGoalView', () => {
     assert.match(plain, /test\/goal-view\.test\.mjs \(sess-2\)/);
 
     assert.match(plain, /Related sessions/);
-    assert.match(plain, /> ⠋ Worker 1 \[claude\] \(running\) · 5m/);
-    assert.match(plain, /  ○ Worker 2 \[codex\] \(idle\) · 2h/);
+    assert.match(plain, /STATUS\s+ENGINE\s+AGE\s+TITLE/);
+    assert.match(plain, /> ⠋ running\s+claude\s+5m  Worker 1/);
+    assert.match(plain, /  ○ idle\s+codex\s+2h  Worker 2/);
 
     assert.doesNotMatch(plain, /Events/);
     assert.doesNotMatch(plain, /started batch|Added gates and claims/);
 
     assert.match(plain, /Saved note/);
-    assert.match(plain, /s status · c close · r reopen · A autopilot · N note · G gate/);
-    assert.match(plain, /X close session · Enter chat · R raw CLI · Esc back/);
+    assert.match(plain, /goal\s+s status · c close · r reopen · A autopilot · N note · G gate · Esc back/);
+    assert.match(plain, /session ↑\/↓ move · Enter chat · v\/→ transcript · w window · R raw CLI · n new session · X close session/);
+    // No steps / batches → their keys are not advertised.
+    assert.doesNotMatch(plain, /a approve|B batch draft|b batch/);
+  });
+
+  it('fits every line to the width, flags errors, and collapses rows that repeat the goal prompt', () => {
+    const prompt = 'Fix the approvals so they pop up in the integrated cockpit chat for dotnet build and git';
+    const frame = renderGoalView({
+      goal: { ...BASE_GOAL, title: prompt },
+      sessions: [
+        { id: 'a', title: `${prompt} /batch-plan`, engine: 'claude', status: 'idle' },
+        { id: 'b', title: `${prompt.slice(0, 40)}...`, engine: 'agy', status: 'error' },
+        { id: 'c', title: 'x'.repeat(300), engine: 'agy', status: 'idle' },
+      ],
+      batches: [{ id: 46, status: 'completed', title: `Goal #104: ${prompt}`, tasks: [{ id: 1, wave: 1, status: 'done' }] }],
+      width: 80,
+      cursor: 2,
+    });
+    const plain = stripAnsi(frame);
+    for (const line of plain.split('\n')) assert.ok(Array.from(line).length < 80, `too wide: ${line}`);
+    assert.match(plain, /○ idle\s+claude\s+goal prompt \/batch-plan/);
+    assert.match(plain, /✕ error\s+agy\s+goal prompt$/m);
+    assert.match(frame, /\x1b\[1m\x1b\[31merror/);
+    assert.match(plain, /x+…/);
   });
 
   it('renders spinner frame and dim activity line cut to width for running sessions', () => {
@@ -115,7 +139,7 @@ describe('renderGoalView', () => {
       width: 32,
     });
     assert.match(frame, /\x1b\[32m⠸\x1b\[0m/);
-    assert.match(frame, /\x1b\[2m {4}↳ Running unit tests across…\x1b\[0m/);
+    assert.match(frame, /\x1b\[2m {6}↳ Running unit tests acro…\x1b\[0m/);
     const plain = stripAnsi(frame);
     assert.doesNotMatch(plain, /Should not show when idle/);
     const actLine = plain.split('\n').find((l) => l.includes('↳'));
@@ -153,7 +177,7 @@ describe('renderGoalView', () => {
     );
     assert.match(plain, /↑ \d+ more/);
     assert.match(plain, /↓ \d+ more/);
-    assert.match(plain, /> ○ Session 6/);
+    assert.match(plain, /> ○ idle\s+claude\s+Session 6/);
   });
 });
 
@@ -314,7 +338,7 @@ describe('goalViewKey', () => {
     assert.match(plain, /> \[W2\] #11 Wire cockpit handlers/);
     assert.match(plain, /Batches \(1\) \(b latest\)/);
     assert.match(plain, /• #42 \[running\] Goal #104 batch · 1\/3 \(33%\) · 1 running · W1:1\/2 W2:0\/1/);
-    assert.match(plain, /a approve · D dismiss · B batch draft · b batch/);
+    assert.match(plain, /a approve · D dismiss · B batch draft · b batch · Esc back/);
   });
 
   it('emits approveStep, dismissStep, openBatchDraft, openBatch, and selected gate', () => {
@@ -374,3 +398,4 @@ describe('isEscapeKey / KEYPRESS_OPTS', () => {
     assert.equal(KEYPRESS_OPTS.escapeCodeTimeout, 50);
   });
 });
+

@@ -1024,7 +1024,7 @@ describe('runCockpit', () => {
     await wait(20);
     const goalOut = frames.at(-1) ?? '';
     assert.match(goalOut, new RegExp(`Goal #${goalId}`));
-    assert.match(goalOut, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Running Task/);
+    assert.match(goalOut, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] running\s+claude\s+.*Running Task/);
     assert.match(goalOut, /↳ Running tests · \+2 files/);
 
     // Esc back to Sessions, then stop the running session -> spinner stops redrawing
