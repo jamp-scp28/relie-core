@@ -1,7 +1,7 @@
 import readline from 'node:readline';
 import { getDataVersion } from '../infra/db/mod.mjs';
 import { listProjects } from '../infra/db/projects.mjs';
-import { getSession, getTurns } from '../infra/db/sessions.mjs';
+import { getSession, getTurns, getTurnsAfter } from '../infra/db/sessions.mjs';
 import { connectApi } from '../infra/standalone-api.mjs';
 import { buildSources, decodeExtendedKey, emptyInput, inputKey, RESET_KEY_MODES, renderInputLines, renderSuggestions, suggestions } from './input.mjs';
 import {
@@ -15,7 +15,7 @@ import {
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
 import { createPreviewCache, renderFilePreview } from './views/file-preview.mjs';
 import { linkPickerKey, linkPickerState, renderLinkPicker } from './views/link-picker.mjs';
-import { buildTranscriptLines } from './views/transcript.mjs';
+import { buildTranscriptLines, createTranscriptCache } from './views/transcript.mjs';
 import { extractLinks, osc52Copy, resolveFileLink } from './links.mjs';
 import { createScreen } from './term/screen.mjs';
 
@@ -120,7 +120,8 @@ export function reconcilePendingTurns(dbTurns, pendingTurns) {
 
   return {
     pending: remaining,
-    turns: [...base, ...remaining],
+    // Hand back `base` itself when nothing is pending so the transcript memo sees a stable array.
+    turns: remaining.length > 0 ? [...base, ...remaining] : base,
   };
 }
 
@@ -150,6 +151,11 @@ function activitySignature(activity) {
 }
 
 const PREVIEW_MODES = ['auto', 'raw', 'rendered'];
+
+// xterm "alternate scroll": in the alternate screen the wheel sends Up/Down, which scroll the
+// transcript, without mouse tracking (so selecting text with the mouse keeps working).
+const ENABLE_ALT_SCROLL = '\x1b[?1007h';
+const DISABLE_ALT_SCROLL = '\x1b[?1007l';
 
 /** Combines `session.dirs` and `workspace` into a deduplicated list of base directories. */
 export function buildBaseDirs(session = {}, workspace = null) {
@@ -231,7 +237,11 @@ export function filePreviewKey(state = {}, key = {}, { height = 24, total = Numb
   return { state: { ...state, scroll: clamped } };
 }
 
-/** Pure frame renderer. `scroll` = lines up from the bottom (0 = follow the newest turn). */
+/**
+ * Pure frame renderer. `scroll` = lines up from the bottom (0 = follow the newest turn).
+ * Pass `transcriptCache` (from `createTranscriptCache`) to memoize the transcript across frames,
+ * and a `layout` object to receive `{ total, maxScroll, bodyHeight }` for the transcript view.
+ */
 export function renderChat({
   session = {},
   turns = [],
@@ -251,6 +261,8 @@ export function renderChat({
   starting = false,
   spinnerIndex = 0,
   activity = null,
+  transcriptCache = null,
+  layout = null,
   width = 80,
   height = 24,
 } = {}) {
@@ -343,32 +355,48 @@ export function renderChat({
   ];
   const bodyHeight = Math.max(1, h - header.length - footer.length);
   const effectiveBaseDirs = baseDirs ?? buildBaseDirs(session, workspace);
-  const all = buildTranscriptLines(turns, w, { baseDirs: effectiveBaseDirs });
+  // Memoized and shared with later frames when a cache is given: never mutate `base`.
+  const base = buildTranscriptLines(turns, w, {
+    baseDirs: effectiveBaseDirs,
+    ...(transcriptCache ? { cache: transcriptCache } : {}),
+  });
+  const tail = [];
   if (running) {
     const frame = SPINNER_FRAMES[((spinnerIndex % SPINNER_FRAMES.length) + SPINNER_FRAMES.length) % SPINNER_FRAMES.length];
-    if (turns.length > 0) all.push('');
-    all.push(`${ANSI.cyan}${frame} Running…${ANSI.reset}`);
+    if (turns.length > 0) tail.push('');
+    tail.push(`${ANSI.cyan}${frame} Running…${ANSI.reset}`);
     if (act) {
       const prevBullets = act.step && act.bullets.at(-1) === act.step
         ? act.bullets.slice(0, -1)
         : act.bullets;
       for (const b of prevBullets.slice(-4)) {
-        all.push(`  ${ANSI.dim}• ${clip(b, Math.max(10, w - 4))}${ANSI.reset}`);
+        tail.push(`  ${ANSI.dim}• ${clip(b, Math.max(10, w - 4))}${ANSI.reset}`);
       }
       if (act.step) {
-        all.push(`  ${ANSI.cyan}↳ ${clip(act.step, Math.max(10, w - 4))}${ANSI.reset}`);
+        tail.push(`  ${ANSI.cyan}↳ ${clip(act.step, Math.max(10, w - 4))}${ANSI.reset}`);
       }
       if (act.files.length > 0) {
         const names = act.files.map((f) => String(f).split(/[\\/]/).filter(Boolean).pop() || f);
-        all.push(`  ${ANSI.dim}files: ${clip(names.join(', '), Math.max(10, w - 9))}${ANSI.reset}`);
+        tail.push(`  ${ANSI.dim}files: ${clip(names.join(', '), Math.max(10, w - 9))}${ANSI.reset}`);
       }
     }
   }
-  const maxScroll = Math.max(0, all.length - bodyHeight);
-  const s = Math.max(0, Math.min(scroll, maxScroll));
-  const end = all.length - s;
-  const body = all.slice(Math.max(0, end - bodyHeight), end);
+  const total = base.length + tail.length;
+  const maxScroll = Math.max(0, total - bodyHeight);
+  const s = Math.max(0, Math.min(Math.floor(Number(scroll) || 0), maxScroll));
+  const end = total - s;
+  const start = Math.max(0, end - bodyHeight);
+  // Window over `base ++ tail` without copying the whole transcript on every spinner frame.
+  const body = [
+    ...base.slice(start, Math.min(end, base.length)),
+    ...tail.slice(Math.max(0, start - base.length), Math.max(0, end - base.length)),
+  ];
   while (body.length < bodyHeight) body.unshift('');
+  if (layout && typeof layout === 'object') {
+    layout.total = total;
+    layout.maxScroll = maxScroll;
+    layout.bodyHeight = bodyHeight;
+  }
   return [...header, ...body, ...footer].join('\n');
 }
 
@@ -434,31 +462,60 @@ export async function runChat({
   const isActive = () => Boolean(starting || session.status === 'running');
   const screen = createScreen({ stdout });
 
+  const transcriptCache = createTranscriptCache();
+  const layout = {};
+  let lastTotal = null;
+  let lastWidth = null;
+
+  const render = () =>
+    renderChat({
+      session,
+      turns: displayedTurns,
+      input,
+      sources,
+      scroll,
+      status,
+      queue,
+      approvals,
+      approvalState,
+      approvalMode,
+      linkPicker,
+      filePreview,
+      previewCache,
+      workspace,
+      baseDirs: buildBaseDirs(session, workspace),
+      starting,
+      spinnerIndex,
+      activity,
+      transcriptCache,
+      layout,
+      width: stdout.columns,
+      height: stdout.rows,
+    });
+
   const draw = () => {
-    screen.draw(
-      renderChat({
-        session,
-        turns: displayedTurns,
-        input,
-        sources,
-        scroll,
-        status,
-        queue,
-        approvals,
-        approvalState,
-        approvalMode,
-        linkPicker,
-        filePreview,
-        previewCache,
-        workspace,
-        baseDirs: buildBaseDirs(session, workspace),
-        starting,
-        spinnerIndex,
-        activity,
-        width: stdout.columns,
-        height: stdout.rows,
-      }),
-    );
+    layout.total = undefined;
+    let frame = render();
+    if (layout.total !== undefined) {
+      // Scrolled up and new output arrived: keep the lines being read in place instead of
+      // letting the view drift as the transcript grows underneath it.
+      const grew = lastTotal !== null && lastWidth === stdout.columns ? layout.total - lastTotal : 0;
+      if (scroll > 0 && grew > 0) {
+        scroll += grew;
+        frame = render();
+      }
+      // Keep `scroll` within range so Up/PgDn react at once after Home or overscrolling.
+      if (scroll > layout.maxScroll) scroll = layout.maxScroll;
+      lastTotal = layout.total;
+      lastWidth = stdout.columns;
+    }
+    screen.draw(frame);
+  };
+
+  /** Scrolls the transcript by `delta` lines (positive = older), clamped to what exists. */
+  const scrollBy = (delta) => {
+    const max = Number.isFinite(layout.maxScroll) ? layout.maxScroll : Number.POSITIVE_INFINITY;
+    scroll = Math.max(0, Math.min(scroll + delta, max));
   };
 
   const syncApprovals = async () => {
@@ -542,7 +599,7 @@ export async function runChat({
   };
   stdout.on?.('resize', onResize);
   stdin.resume?.();
-  if (stdout.isTTY) stdout.write(`${RESET_KEY_MODES}${ENABLE_BRACKETED_PASTE}`);
+  if (stdout.isTTY) stdout.write(`${RESET_KEY_MODES}${ENABLE_BRACKETED_PASTE}${ENABLE_ALT_SCROLL}`);
   draw();
 
   await new Promise((resolve) => {
@@ -593,7 +650,16 @@ export async function runChat({
 
     const syncFromDb = () => {
       const nextSession = getSession(db, id);
-      const nextDbTurns = getTurns(db, id);
+      // Turns are append-only: fetch only new rows rather than the whole history every poll,
+      // and keep the same array when nothing arrived so the transcript memo stays warm.
+      const lastId = dbTurns.at(-1)?.id;
+      let nextDbTurns;
+      if (Number.isFinite(lastId)) {
+        const fresh = getTurnsAfter(db, id, lastId);
+        nextDbTurns = fresh.length > 0 ? [...dbTurns, ...fresh] : dbTurns;
+      } else {
+        nextDbTurns = getTurns(db, id);
+      }
       const { pending: nextPending, turns: nextDisplayed } = reconcilePendingTurns(nextDbTurns, pendingTurns);
 
       const prevStatus = session.status;
@@ -673,6 +739,7 @@ export async function runChat({
     schedulePoll();
 
     const stop = () => {
+      if (stopped) return;
       stopped = true;
       if (pollTimer) {
         clearTimeout(pollTimer);
@@ -685,7 +752,7 @@ export async function runChat({
       }
       stdout.off?.('resize', onResize);
       stdin.off('keypress', onKey);
-      if (stdout.isTTY) stdout.write(DISABLE_BRACKETED_PASTE);
+      if (stdout.isTTY) stdout.write(`${DISABLE_BRACKETED_PASTE}${DISABLE_ALT_SCROLL}`);
       setRaw(stdin, false);
       screen.leave();
       if (stdin === process.stdin) stdin.pause?.();
@@ -830,6 +897,7 @@ export async function runChat({
     };
 
     const onKey = async (rawStr, rawKey = {}) => {
+      if (stopped) return;
       const collected = pasteCollector.feed(rawStr, rawKey);
       if (collected.type === 'buffering') return;
       if (collected.type === 'paste') {
@@ -837,6 +905,10 @@ export async function runChat({
           await applyPastedText(collected.text);
         }
         return;
+      }
+      // A paste whose end marker never came: keep what was collected and handle this key normally.
+      if (collected.flushed && !approvalMode && !linkPicker && !filePreview) {
+        input = { ...input, text: `${input.text}${collected.flushed}`, sel: 0 };
       }
 
       const [str, decodedKey] = decodeExtendedKey(rawStr, rawKey);
@@ -950,11 +1022,13 @@ export async function runChat({
       const open = suggestions(input, sources).items.length > 0;
       if (!open) {
         if (normKey.name === 'escape' && !input.text) return stop();
-        const page = Math.max(1, (stdout.rows || 24) - 8);
+        const page = Math.max(1, (layout.bodyHeight || (stdout.rows || 24) - 8) - 2);
         const scrollKeys = { pageup: page, pagedown: -page, home: 1e9, end: -1e9 };
-        if (normKey.name in scrollKeys || (!input.text && (normKey.name === 'up' || normKey.name === 'down'))) {
+        // The prompt has no cursor movement, so Up/Down (and a mouse wheel, which terminals
+        // send as Up/Down in the alternate screen) always scroll while no popup is open.
+        if (normKey.name in scrollKeys || normKey.name === 'up' || normKey.name === 'down') {
           const delta = scrollKeys[normKey.name] ?? (normKey.name === 'up' ? 1 : -1);
-          scroll = Math.max(0, scroll + delta);
+          scrollBy(delta);
           return draw();
         }
       }

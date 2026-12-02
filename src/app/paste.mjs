@@ -80,9 +80,24 @@ export function isPasteShortcut(str, key = {}) {
  * Collects terminal bracketed-paste sequences (`\x1b[200~` ... `\x1b[201~`) that Node's
  * `readline.emitKeypressEvents` splits into `paste-start`, individual characters, and `paste-end`.
  */
-export function createPasteCollector() {
+export const PASTE_STALE_MS = 750;
+
+/**
+ * Never traps the keyboard: if the `paste-end` marker is lost (a terminal that drops it, a paste
+ * cut short), Ctrl+C or any key arriving after a `staleMs` pause ends the paste. That key then
+ * comes back as `{ type: 'key', flushed }`, where `flushed` is the text collected so far.
+ */
+export function createPasteCollector({ staleMs = PASTE_STALE_MS, now = Date.now } = {}) {
   let buffering = false;
   let chunks = [];
+  let lastAt = 0;
+
+  const drain = () => {
+    const text = normalizeNewlines(chunks.join(''));
+    buffering = false;
+    chunks = [];
+    return text;
+  };
 
   return {
     isBuffering: () => buffering,
@@ -96,15 +111,20 @@ export function createPasteCollector() {
       if (name === 'paste-start' || seq === '\x1b[200~') {
         buffering = true;
         chunks = [];
+        lastAt = now();
         return { type: 'buffering' };
       }
       if (buffering) {
         if (name === 'paste-end' || seq === '\x1b[201~') {
-          const text = normalizeNewlines(chunks.join(''));
-          buffering = false;
-          chunks = [];
-          return { type: 'paste', text };
+          return { type: 'paste', text: drain() };
         }
+        // A pasted burst arrives with no pause; Ctrl+C or a gap means the end marker was lost.
+        const interrupt = str === '\x03' || (key?.ctrl && name === 'c');
+        if (interrupt || (staleMs > 0 && now() - lastAt > staleMs)) {
+          const flushed = drain();
+          return flushed ? { type: 'key', flushed } : { type: 'key' };
+        }
+        lastAt = now();
         if (typeof str === 'string' && str.length > 0) {
           chunks.push(str);
         } else if (seq) {

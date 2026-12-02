@@ -108,10 +108,34 @@ export function stripRelieContext(text) {
   return kept || raw;
 }
 
+function renderTurnLines(turn, contentWidth, mdOpts) {
+  const role = String(turn?.role ?? '').toLowerCase();
+  const gutter = gutterFor(role);
+  const body = role === 'user' ? stripRelieContext(turn?.text) : turn?.text ?? '';
+  const wrapped = renderMarkdownCached(body, contentWidth, mdOpts).split('\n');
+  while (wrapped.length > 1 && wrapped[wrapped.length - 1] === '') wrapped.pop();
+  return wrapped.map((w, j) => {
+    if (j === 0) return `${gutter.color}${gutter.first}${ANSI.reset}${w}`;
+    if (gutter.every) return `${gutter.color}${gutter.rest}${ANSI.reset}${w}`;
+    return w === '' ? '' : `${gutter.rest}${w}`;
+  });
+}
+
+/**
+ * A per-window memo for `buildTranscriptLines`. Rendered lines are kept per turn (keyed by role
+ * and text) for one width/baseDirs, so a redraw only renders turns it has not seen. The shared
+ * markdown LRU cannot do this for long chats: a full in-order pass over more turns than it holds
+ * evicts every entry before it is reused, so each frame re-rendered the whole history.
+ */
+export function createTranscriptCache() {
+  return { layout: null, turns: new Map(), lastList: null, lastLength: -1, lastLines: null };
+}
+
 /**
  * Builds the wrapped body lines for a list of turns, each marked by its role gutter.
+ * With `cache` (from `createTranscriptCache`) the result is memoized: treat it as read-only.
  */
-export function buildTranscriptLines(turns, width = DEFAULT_WIDTH, { baseDirs } = {}) {
+export function buildTranscriptLines(turns, width = DEFAULT_WIDTH, { baseDirs, cache } = {}) {
   const list = Array.isArray(turns) ? turns : [];
   if (list.length === 0) {
     return [`${ANSI.dim}(no turns)${ANSI.reset}`];
@@ -119,29 +143,43 @@ export function buildTranscriptLines(turns, width = DEFAULT_WIDTH, { baseDirs } 
 
   const contentWidth = Math.max(1, Math.floor(width || DEFAULT_WIDTH) - 2);
   const mdOpts = baseDirs !== undefined ? { baseDirs } : undefined;
-  const lines = [];
 
+  if (cache) {
+    const layout = `${contentWidth}\0${JSON.stringify(baseDirs ?? null)}`;
+    if (cache.layout !== layout) {
+      cache.layout = layout;
+      cache.turns = new Map();
+      cache.lastList = null;
+    }
+    // Same array, same length: nothing to re-render (the chat keeps turn arrays stable between polls).
+    if (cache.lastList === list && cache.lastLength === list.length && cache.lastLines) return cache.lastLines;
+  }
+
+  const lines = [];
+  const used = cache ? new Map() : null;
   for (let i = 0; i < list.length; i += 1) {
     const turn = list[i] ?? {};
-    const role = String(turn.role ?? '').toLowerCase();
-    const gutter = gutterFor(role);
-    const body = role === 'user' ? stripRelieContext(turn.text) : turn.text ?? '';
-    const wrapped = renderMarkdownCached(body, contentWidth, mdOpts).split('\n');
-    while (wrapped.length > 1 && wrapped[wrapped.length - 1] === '') wrapped.pop();
-    wrapped.forEach((w, j) => {
-      if (j === 0) {
-        lines.push(`${gutter.color}${gutter.first}${ANSI.reset}${w}`);
-      } else if (gutter.every) {
-        lines.push(`${gutter.color}${gutter.rest}${ANSI.reset}${w}`);
-      } else {
-        lines.push(w === '' ? '' : `${gutter.rest}${w}`);
-      }
-    });
+    let turnLines;
+    if (cache) {
+      const key = `${turn.role ?? ''}\0${turn.text ?? ''}`;
+      turnLines = used.get(key) ?? cache.turns.get(key);
+      if (!turnLines) turnLines = renderTurnLines(turn, contentWidth, mdOpts);
+      used.set(key, turnLines);
+    } else {
+      turnLines = renderTurnLines(turn, contentWidth, mdOpts);
+    }
+    for (const line of turnLines) lines.push(line);
     if (i < list.length - 1) {
       lines.push('');
     }
   }
 
+  if (cache) {
+    cache.turns = used; // keep only turns still on screen, so the memo never outgrows the chat
+    cache.lastList = list;
+    cache.lastLength = list.length;
+    cache.lastLines = lines;
+  }
   return lines;
 }
 

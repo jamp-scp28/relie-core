@@ -92,6 +92,19 @@ export function getTurns(db, id) {
     }));
 }
 
+/** Turns of a session with an id above `afterId` (turns are append-only), for cheap polling. */
+export function getTurnsAfter(db, id, afterId) {
+  return db
+    .prepare('SELECT id, role, text, created_at FROM turns WHERE id > ?2 AND session_id = ?1 ORDER BY id')
+    .all(id, Number(afterId) || 0)
+    .map((r) => ({
+      id: r.id,
+      role: r.role,
+      text: r.text,
+      createdAt: r.created_at,
+    }));
+}
+
 /** Appends a turn, indexes it in turns_fts, and bumps the session's updated_at. */
 export function addTurn(db, { session, role, text, now = new Date().toISOString() }) {
   const res = db
