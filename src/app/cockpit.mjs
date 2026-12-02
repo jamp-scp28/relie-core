@@ -53,6 +53,7 @@ import {
 } from './paste.mjs';
 import { resumeCommand, runResume } from './resume.mjs';
 import { createSeenStore } from './seen.mjs';
+import { createScreen } from './term/screen.mjs';
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
 import { batchDraftKey, batchLaunchRequest, batchViewKey, draftEngine, renderBatchDraft, renderBatchView } from './views/batch.mjs';
 import { configViewKey, renderConfigView } from './views/config.mjs';
@@ -70,7 +71,6 @@ const ANSI = {
   green: '\x1b[32m',
   cyan: '\x1b[36m',
   yellow: '\x1b[33m',
-  clearScreen: '\x1b[2J\x1b[H',
 };
 
 export const NO_PROJECT = '(no project)';
@@ -626,6 +626,8 @@ export async function runCockpit({
     return;
   }
 
+  const screen = createScreen({ stdout });
+
   let api = injectedApi;
   if (!api && workspace) {
     api = await connectApi({ db, workspace });
@@ -860,7 +862,7 @@ export async function runCockpit({
         ...size,
       });
     }
-    stdout.write(`${ANSI.clearScreen}${frame}\n`);
+    screen.draw(frame);
   };
 
   const stopSpinner = () => {
@@ -916,6 +918,7 @@ export async function runCockpit({
     if (activeKeypress) stdin.off('keypress', activeKeypress);
     if (stdout.isTTY) stdout.write(DISABLE_BRACKETED_PASTE);
     setRaw(stdin, false);
+    screen.leave();
     if (typeof stdin.pause === 'function') {
       stdin.pause();
     }
@@ -931,6 +934,8 @@ export async function runCockpit({
       // A CLI that ran here may have left extended key reporting on (Shift+X -> ESC[120;2u).
       if (stdout.isTTY) stdout.write(`${RESET_KEY_MODES}${ENABLE_BRACKETED_PASTE}`);
       setRaw(stdin, true);
+      screen.enter();
+      screen.invalidate();
       if (typeof stdin.resume === 'function') {
         stdin.resume();
       }
@@ -1130,6 +1135,12 @@ export async function runCockpit({
   await refreshRemote();
   readline.emitKeypressEvents(stdin, { ...KEYPRESS_OPTS });
   setRaw(stdin, true);
+  screen.enter();
+  const onResize = () => {
+    screen.invalidate();
+    draw();
+  };
+  stdout.on?.('resize', onResize);
   if (typeof stdin.resume === 'function') {
     stdin.resume();
   }
@@ -1165,10 +1176,12 @@ export async function runCockpit({
     const cleanup = () => {
       if (timer) clearInterval(timer);
       stopSpinner();
+      stdout.off?.('resize', onResize);
       if (activeKeypress) stdin.off('keypress', activeKeypress);
       activeKeypress = null;
       if (stdout.isTTY) stdout.write(DISABLE_BRACKETED_PASTE);
       setRaw(stdin, false);
+      screen.leave();
       if (stdin === process.stdin && typeof stdin.pause === 'function') {
         stdin.pause();
       }
