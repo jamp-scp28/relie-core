@@ -132,6 +132,59 @@ function buildBatchLine(batch, titleMax) {
   return `  ${ANSI.magenta}•${ANSI.reset} ${idTag}[${status}] ${title}${sum.completed}/${sum.total} (${sum.percent}%)${extraStr}${waveSummary}`;
 }
 
+/** Splits `text` into at most `maxLines` lines of `max` visible chars at word boundaries; overflow ends in "…". */
+function wrapWords(text, max, maxLines = 4) {
+  const words = oneLine(text, 100000).split(' ').filter(Boolean);
+  const lines = [];
+  let line = '';
+  for (let w of words) {
+    while (Array.from(w).length > max) {
+      // A word longer than a whole line (a URL, a path): break it.
+      if (line) {
+        lines.push(line);
+        line = '';
+      }
+      const chars = Array.from(w);
+      lines.push(chars.slice(0, max).join(''));
+      w = chars.slice(max).join('');
+    }
+    if (!line) line = w;
+    else if (Array.from(line).length + 1 + Array.from(w).length <= max) line += ` ${w}`;
+    else {
+      lines.push(line);
+      line = w;
+    }
+  }
+  if (line) lines.push(line);
+  if (lines.length <= maxLines) return lines;
+  const kept = lines.slice(0, maxLines);
+  const last = Array.from(kept[maxLines - 1]);
+  kept[maxLines - 1] = `${last.slice(0, Math.max(0, max - 1)).join('')}…`;
+  return kept;
+}
+
+/** The goal's notes, newest first: age, then the text wrapped under it to the screen width (4 lines max). */
+function formatNotesLines(notes, total, { now, width }) {
+  if (!Array.isArray(notes) || notes.length === 0) return [];
+  const count = Math.max(total ?? 0, notes.length);
+  const older = count - notes.length;
+  const lines = ['', `${ANSI.bold}${ANSI.yellow}Notes (${count})${ANSI.reset}`];
+  const ages = notes.map((n) => (now && n.at ? age(n.at, now) : ''));
+  const ageW = Math.max(0, ...ages.map((a) => a.length));
+  const lead = `  ${ANSI.yellow}•${ANSI.reset} `;
+  const indent = 4 + (ageW ? ageW + 2 : 0);
+  const room = Math.max(20, (Number.isFinite(width) && width > 0 ? width - 1 : 100) - indent);
+  notes.forEach((n, i) => {
+    const text = String(n.text ?? '').trim() || '(empty note)';
+    const [first, ...rest] = wrapWords(text, room);
+    const ageCol = ageW ? `${ANSI.dim}${ages[i].padStart(ageW)}${ANSI.reset}  ` : '';
+    lines.push(`${lead}${ageCol}${first ?? ''}`);
+    for (const more of rest) lines.push(`${' '.repeat(indent)}${more}`);
+  });
+  if (older > 0) lines.push(`  ${ANSI.dim}… ${older} older${ANSI.reset}`);
+  return lines;
+}
+
 function formatClaim(c) {
   if (typeof c === 'string') return c;
   if (!c || typeof c !== 'object') return '';
@@ -152,6 +205,8 @@ export function renderGoalView({
   gates = [],
   steps = [],
   batches = [],
+  notes = [],
+  notesTotal = 0,
   cursor = 0,
   stepCursor = 0,
   gateCursor = 0,
@@ -223,6 +278,8 @@ export function renderGoalView({
     }
   }
 
+  const notesLines = formatNotesLines(notes, notesTotal, { now, width });
+
   const shown = visibleGoalSessions({ sessions, filter });
   const filterText = String(filter ?? '');
   const count = `${shown.length} of ${sessions.length}`;
@@ -249,6 +306,7 @@ export function renderGoalView({
     batchesLines.length +
     claimsLines.length +
     sessionsHeader.length +
+    notesLines.length +
     footerLines;
 
   let body;
@@ -294,6 +352,7 @@ export function renderGoalView({
     ...claimsLines,
     ...sessionsHeader,
     ...body,
+    ...notesLines,
     '',
   ];
   if (statusMessage) {

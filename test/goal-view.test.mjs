@@ -517,3 +517,45 @@ describe('goal view / session filter', () => {
     assert.match(stripAnsi(renderGoalView(base)), /\/ filter/);
   });
 });
+
+describe('renderGoalView notes', () => {
+  const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
+  const goal = { id: 7, title: 'Ship it', status: 'working' };
+  const now = Date.parse('2026-12-02T12:00:00Z');
+
+  it('shows the goal notes below the sessions, newest first, with their age', () => {
+    const out = strip(renderGoalView({
+      goal,
+      sessions: [{ id: 's1', title: 'one', status: 'idle', engine: 'claude' }],
+      notes: [
+        { id: 2, at: '2026-12-02T11:55:00Z', text: 'hello hello' },
+        { id: 1, at: '2026-12-02T09:00:00Z', text: 'merged batch #50 into main' },
+      ],
+      notesTotal: 2,
+      now,
+    }));
+    assert.match(out, /Notes \(2\)/);
+    assert.ok(out.indexOf('Notes (2)') > out.indexOf('Related sessions'));
+    assert.match(out, /•\s+5m\s+hello hello/);
+    assert.match(out, /•\s+3h\s+merged batch #50 into main/);
+    assert.ok(out.indexOf('hello hello') < out.indexOf('merged batch'));
+  });
+
+  it('wraps long notes to the width instead of cutting them to one line', () => {
+    const text = Array.from({ length: 30 }, (_, i) => `word${i}`).join(' ');
+    const out = strip(renderGoalView({ goal, notes: [{ id: 1, at: '', text }], notesTotal: 1, width: 60 }));
+    const lines = out.split('\n');
+    const start = lines.findIndex((l) => l.includes('word0'));
+    assert.ok(start >= 0);
+    assert.ok(lines[start + 1].includes('word') && !lines[start + 1].includes('•'));
+    for (const l of lines.slice(start, start + 4)) assert.ok(l.length <= 59, l);
+    assert.match(out, /word29/);
+  });
+
+  it('says how many older notes are hidden, and omits the section when there are none', () => {
+    const out = strip(renderGoalView({ goal, notes: [{ id: 9, at: '', text: 'x' }], notesTotal: 4 }));
+    assert.match(out, /Notes \(4\)/);
+    assert.match(out, /… 3 older/);
+    assert.doesNotMatch(strip(renderGoalView({ goal })), /Notes \(/);
+  });
+});

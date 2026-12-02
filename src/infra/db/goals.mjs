@@ -156,6 +156,22 @@ export function addNote(db, goal, text, now = new Date().toISOString()) {
   addEvent(db, { goal, kind: 'note', session: null, data: text, now });
 }
 
+/** A goal's `note` events, newest first, at most `limit`, plus how many there are in all. */
+export function goalNotes(db, goal, limit = 5) {
+  const total = Number(
+    db.prepare(`SELECT COUNT(*) AS n FROM goal_events WHERE goal_id = ? AND kind = 'note'`).get(goal)?.n ?? 0,
+  );
+  const notes = db
+    .prepare(
+      `SELECT id, at, session_id, data FROM goal_events
+       WHERE goal_id = ? AND kind = 'note'
+       ORDER BY id DESC LIMIT ?`,
+    )
+    .all(goal, limit)
+    .map((r) => ({ id: r.id, at: r.at, session: r.session_id, text: r.data }));
+  return { notes, total };
+}
+
 /** A goal's newest events (newest first), at most `limit`, optionally at or after `since`. */
 export function goalEvents(db, goal, { since = null, limit = 50 } = {}) {
   const rows = db

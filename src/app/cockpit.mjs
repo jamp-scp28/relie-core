@@ -10,6 +10,7 @@ import { connectApi } from '../infra/standalone-api.mjs';
 import {
   addNote,
   getGoal,
+  goalNotes,
   lastGoalDefaults,
   listGoalClaims,
   listGoalGates,
@@ -234,6 +235,7 @@ function readGoalDetailState(db, goalId, prevState = null) {
   const gates = listGoalGates(db, goalId);
   const steps = safe(() => listProposals(db), []).filter((p) => p.goal === goalId && p.kind !== 'gate');
   const batches = safe(() => listBatches(db, goalId), []);
+  const { notes, total: notesTotal } = safe(() => goalNotes(db, goalId), { notes: [], total: 0 });
   // The `/` filter survives refreshes; the cursor indexes the filtered list, so follow the selected id within it.
   const filter = prevState?.filter ?? '';
   const filterTyping = prevState?.filterTyping ?? false;
@@ -241,7 +243,7 @@ function readGoalDetailState(db, goalId, prevState = null) {
   const cursor = shown.length === 0 ? 0 : Math.max(0, keepCursorById(prevState ? visibleGoalSessions(prevState) : [], prevState?.cursor ?? 0, shown, (s) => s.id));
   const stepCursor = steps.length === 0 ? 0 : Math.max(0, keepCursorById(prevState?.steps ?? [], prevState?.stepCursor ?? 0, steps, (s) => s.id));
   const gateCursor = gates.length === 0 ? 0 : Math.max(0, keepCursorById(prevState?.gates ?? [], prevState?.gateCursor ?? 0, gates, (g) => g.id));
-  return { goal, sessions, claims, gates, steps, batches, cursor, stepCursor, gateCursor, filter, filterTyping };
+  return { goal, sessions, claims, gates, steps, batches, notes, notesTotal, cursor, stepCursor, gateCursor, filter, filterTyping };
 }
 
 /** The /batch-plan reply (Expected result + wave table) in the session a batch or draft came from. */
