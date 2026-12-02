@@ -473,7 +473,7 @@ export function renderChat({
     ...approvalBanner,
     ...historyLines,
     ...searchLines,
-    ...renderInputLines(input, { width: w, placeholder: running ? 'Message (queues after the current turn)…' : 'Message…  /skill  @repo' }),
+    ...renderInputLines(input, { width: w, placeholder: running ? 'Message (redirects agent; /queue to queue)…' : 'Message…  /skill  @repo' }),
     ...popup,
     truncate(footerHint, w),
   ];
@@ -1385,23 +1385,24 @@ export async function runChat({
         if (sending) return;
         sending = true;
         const wasActive = isActive();
-        const canQueue = wasActive && typeof api.getQueue === 'function';
-        const optimisticTurn = canQueue ? null : { role: 'user', text, afterIndex: dbTurns.length };
-        if (optimisticTurn) {
-          pendingTurns = [...pendingTurns, optimisticTurn];
-          displayedTurns = [...dbTurns, ...pendingTurns];
-          startingTurnCount = dbTurns.length;
-          setStarting(true);
-          schedulePoll();
-        }
+        const canRedirect = wasActive && typeof api.stopSession === 'function';
+        const optimisticTurn = { role: 'user', text, afterIndex: dbTurns.length };
+        pendingTurns = [...pendingTurns, optimisticTurn];
+        displayedTurns = [...dbTurns, ...pendingTurns];
+        startingTurnCount = dbTurns.length;
+        setStarting(true);
+        schedulePoll();
         input = emptyInput();
-        status = canQueue ? 'Queueing…' : '';
+        status = canRedirect ? 'Redirecting…' : '';
         scroll = 0;
         draw();
         try {
+          if (canRedirect) {
+            await api.stopSession(id);
+          }
           await api.sendMessage(id, text);
           await syncQueue();
-          status = canQueue && queue.length > 0 ? `Queued (#${queue.length - 1} next)` : '';
+          status = '';
           scroll = 0;
         } catch (err) {
           if (optimisticTurn) {

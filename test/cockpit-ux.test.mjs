@@ -765,6 +765,46 @@ describe('command palette (Ctrl+K), quick-approve (y), composer draft, and HELP'
     }
   });
 
+  it('plain message while running redirects via stopSession + sendMessage, while /queue queues', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-redir', title: 'Running chat', engine: 'claude', project: 'Relie' });
+    db.prepare("UPDATE sessions SET status = 'running' WHERE id = ?1").run('s-redir');
+
+    const events = [];
+    const api = {
+      available: () => true,
+      listApprovals: async () => [],
+      getQueue: async () => [],
+      stopSession: async (id) => {
+        events.push(['stop', id]);
+      },
+      sendMessage: async (id, prompt, opts) => {
+        events.push(['send', id, prompt, opts ?? null]);
+      },
+    };
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const chatPromise = runChat({ db, id: 's-redir', api, stdin, stdout, refreshMs: 0 });
+    await tick();
+
+    stdin.write('Do this instead\r');
+    await tick();
+    await tick();
+    assert.deepEqual(events.slice(0, 2), [
+      ['stop', 's-redir'],
+      ['send', 's-redir', 'Do this instead', null],
+    ]);
+
+    stdin.write('/queue Follow up later\r');
+    await tick();
+    await tick();
+    assert.deepEqual(events[2], ['send', 's-redir', 'Follow up later', { queue: true }]);
+
+    stdin.emit('keypress', '\x03', { name: 'c', ctrl: true, sequence: '\x03' });
+    await chatPromise;
+  });
+
   it('y quick-approves pending approval on highlighted goal and session via api.answerApproval', async () => {
     const db = createFixture();
     const goalId = addGoal(db, { project: 'Relie', title: 'Approve me' });
