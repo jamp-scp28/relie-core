@@ -256,4 +256,91 @@ describe('explorer view', () => {
     const out = stripAnsi(renderExplorer(empty, { width: 50, height: 6, fs: stringFs }));
     assert.match(out, /\(no roots\)/);
   });
+
+  it('scales to 80 repos with dirCache, one-shot fuzzyIndex on /, and cache clearing on r', () => {
+    const tree = {};
+    const roots = [];
+    for (let i = 1; i <= 80; i++) {
+      const name = `repo-${String(i).padStart(2, '0')}`;
+      roots.push(`/${name}`);
+      const files = {
+        'README.md': `# ${name}\n`,
+        src: {
+          [`mod-${i}.mjs`]: `export const id = ${i};\n`,
+        },
+      };
+      // Give repo-01 extra files to verify balanced round-robin indexing does not starve repo-80.
+      if (i === 1) {
+        for (let j = 1; j <= 30; j++) {
+          files.src[`extra-${j}.mjs`] = `export const e = ${j};\n`;
+        }
+      }
+      if (i === 80) {
+        files.src['target-80.mjs'] = 'export const target = 80;\n';
+      }
+      tree[name] = files;
+    }
+
+    const baseFs = makeFakeFs(tree);
+    let readdirCalls = 0;
+    const countingFs = {
+      readdirSync(dir, opts) {
+        readdirCalls += 1;
+        return baseFs.readdirSync(dir, opts);
+      },
+      statSync(p) {
+        return baseFs.statSync(p);
+      },
+      readFileSync(p, enc) {
+        return baseFs.readFileSync(p, enc);
+      },
+    };
+
+    let state = explorerState({ roots });
+    assert.equal(state.dirCache instanceof Map, true);
+    assert.equal(state.fuzzyIndex, null);
+
+    // Initial tree build caches all 80 root directories.
+    const items = buildVisibleTree(state, countingFs);
+    assert.ok(items.length >= 80);
+    const callsAfterInit = readdirCalls;
+    assert.equal(state.dirCache.size, 80);
+
+    // Navigating with j/k reuses dirCache without extra readdirSync calls.
+    ({ state } = explorerKey(state, 'j', { name: 'j' }, { fs: countingFs }));
+    ({ state } = explorerKey(state, 'j', { name: 'j' }, { fs: countingFs }));
+    ({ state } = explorerKey(state, 'k', { name: 'k' }, { fs: countingFs }));
+    assert.equal(readdirCalls, callsAfterInit);
+
+    // Pressing / builds fuzzyIndex once across all 80 repos.
+    ({ state } = explorerKey(state, '/', { name: '/' }, { fs: countingFs }));
+    assert.equal(state.mode, 'fuzzy');
+    assert.equal(Array.isArray(state.fuzzyIndex), true);
+    assert.ok(state.fuzzyIndex.some((e) => e.path === '/repo-80/src/target-80.mjs'));
+
+    const callsAfterSlash = readdirCalls;
+    for (const ch of 'target-80') {
+      ({ state } = explorerKey(state, ch, { name: ch }, { fs: countingFs }));
+    }
+    // Typing in fuzzy mode reuses state.fuzzyIndex without re-walking fs.
+    assert.equal(readdirCalls, callsAfterSlash);
+
+    const fuzzyRendered = stripAnsi(renderExplorer(state, { width: 80, height: 12, fs: countingFs }));
+    assert.match(fuzzyRendered, /target-80\.mjs/);
+    assert.equal(readdirCalls, callsAfterSlash);
+
+    ({ state } = explorerKey(state, '\r', { name: 'return' }, { fs: countingFs }));
+    assert.equal(state.mode, 'tree');
+    assert.equal(state.previewPath, '/repo-80/src/target-80.mjs');
+
+    // Pressing r clears dirCache and fuzzyIndex.
+    ({ state } = explorerKey(state, 'r', { name: 'r' }, { fs: countingFs }));
+    assert.equal(state.dirCache.size, 0);
+    assert.equal(state.fuzzyIndex, null);
+
+    // Rebuilding tree after r reads from fs again.
+    const callsBeforeRefresh = readdirCalls;
+    buildVisibleTree(state, countingFs);
+    assert.ok(readdirCalls > callsBeforeRefresh);
+  });
 });

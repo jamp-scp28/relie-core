@@ -6,6 +6,8 @@
 import { decodeExtendedKey, fuzzyScore, isEscapeKey } from '../input.mjs';
 import { hsplit } from '../term/layout.mjs';
 import { padEnd, truncate, wrap } from '../term/width.mjs';
+import { collectBalancedEntries, readDirCached, searchContentEntries } from './explorer-index.mjs';
+import { activeRootForState, filterRoots } from './explorer-scope.mjs';
 
 const ANSI = Object.freeze({
   reset: '\x1b[0m',
@@ -121,41 +123,20 @@ function normalizeRoot(root) {
 
 /**
  * Read and sort directory entries (directories first, then files, alphabetically).
- * Supports `readdirSync(dir, { withFileTypes: true })` and plain string lists + `statSync`.
+ * Uses `readDirCached` from `explorer-index.mjs` so directory reads can be cached in `state.dirCache`.
  * @param {object | undefined} fs
  * @param {string} dirPath
+ * @param {Map<string, Array> | Record<string, Array>} [dirCache]
  * @returns {Array<{ name: string, path: string, isDir: boolean }>}
  */
-function readDirEntries(fs, dirPath) {
+function readDirEntries(fs, dirPath, dirCache) {
   if (!fs || typeof fs.readdirSync !== 'function') return [];
-  let raw;
-  try {
-    raw = fs.readdirSync(dirPath, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(raw)) return [];
-
-  const entries = [];
-  for (const item of raw) {
-    if (typeof item === 'string') {
-      const full = joinPath(dirPath, item);
-      let isDir = false;
-      try {
-        isDir = Boolean(fs.statSync?.(full)?.isDirectory?.());
-      } catch {
-        isDir = false;
-      }
-      entries.push({ name: item, path: full, isDir });
-    } else if (item && typeof item === 'object' && item.name) {
-      const full = joinPath(dirPath, item.name);
-      const isDir =
-        typeof item.isDirectory === 'function'
-          ? Boolean(item.isDirectory())
-          : Boolean(item.isDir ?? item.directory);
-      entries.push({ name: item.name, path: full, isDir });
-    }
-  }
+  const cached = readDirCached(fs, dirPath, dirCache);
+  const entries = cached.map((item) => ({
+    name: item.name,
+    path: joinPath(dirPath, item.name),
+    isDir: Boolean(item.isDirectory?.()),
+  }));
 
   entries.sort((a, b) => {
     if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
@@ -173,10 +154,11 @@ function readDirEntries(fs, dirPath) {
 export function buildVisibleTree(state, fs) {
   const roots = Array.isArray(state?.roots) ? state.roots : [];
   const expanded = state?.expanded instanceof Set ? state.expanded : new Set(state?.expanded ?? []);
+  const dirCache = state?.dirCache;
   const nodes = [];
 
   const walk = (dirPath, depth, parentPath, rootPath) => {
-    for (const entry of readDirEntries(fs, dirPath)) {
+    for (const entry of readDirEntries(fs, dirPath, dirCache)) {
       nodes.push({
         path: entry.path,
         name: entry.name,
@@ -209,57 +191,100 @@ export function buildVisibleTree(state, fs) {
 }
 
 /**
- * Recursively collect entries across all roots for fuzzy finding or searching.
- * @param {Array<{ path: string, name: string }>} roots
- * @param {object | undefined} fs
- * @returns {Array<{ path: string, name: string, relPath: string, isDir: boolean, rootPath: string }>}
+ * Normalize an entry from `collectBalancedEntries` so paths match the root's separator style
+ * and include `relPath`, `isDir`, and `rootPath` expected by the explorer view.
+ * @param {object} entry
+ * @returns {object}
  */
-function collectAllEntries(roots, fs) {
-  const out = [];
-  const visited = new Set();
-
-  const walk = (dirPath, rootPath) => {
-    if (out.length >= MAX_WALK_ENTRIES || visited.has(dirPath)) return;
-    visited.add(dirPath);
-    for (const entry of readDirEntries(fs, dirPath)) {
-      if (out.length >= MAX_WALK_ENTRIES) break;
-      out.push({
-        path: entry.path,
-        name: entry.name,
-        relPath: relativePath(rootPath, entry.path),
-        isDir: entry.isDir,
-        rootPath,
-      });
-      if (entry.isDir) {
-        walk(entry.path, rootPath);
-      }
-    }
+function normalizeIndexEntry(entry) {
+  const rootPath = entry.root;
+  const useForward = pathSep(rootPath) === '/';
+  const normalizedPath = useForward ? entry.path.replace(/\\/g, '/') : entry.path;
+  const normalizedRel = useForward ? entry.relativePath.replace(/\\/g, '/') : entry.relativePath;
+  return {
+    ...entry,
+    path: normalizedPath,
+    relativePath: normalizedRel,
+    relPath: normalizedRel,
+    isDir: Boolean(entry.isDirectory),
+    rootPath,
   };
-
-  for (const root of roots) {
-    walk(root.path, root.path);
-  }
-  return out;
 }
 
 /**
- * Compute fuzzy-matched entries for `query` using `fuzzyScore`.
+ * Wrap `fs` for `collectBalancedEntries` so POSIX-style root paths (`/repo`)
+ * still resolve when `node:path` joins with backslashes on Windows.
+ * @param {object} fs
+ * @param {Array<{ path: string }>} roots
+ * @returns {object}
+ */
+function wrapFsForIndex(fs, roots) {
+  if (!fs) return fs;
+  const hasPosixRoot = Array.isArray(roots) && roots.some((r) => pathSep(r?.path) === '/');
+  if (!hasPosixRoot) return fs;
+  const norm = (p) => (typeof p === 'string' && p.startsWith('\\') ? p.replace(/\\/g, '/') : p);
+  return {
+    ...fs,
+    readdirSync: fs.readdirSync ? (p, opts) => fs.readdirSync(norm(p), opts) : undefined,
+    statSync: fs.statSync ? (p) => fs.statSync(norm(p)) : undefined,
+    lstatSync: fs.lstatSync ? (p) => fs.lstatSync(norm(p)) : undefined,
+    readFileSync: fs.readFileSync ? (p, enc) => fs.readFileSync(norm(p), enc) : undefined,
+  };
+}
+
+/**
+ * Build a balanced fuzzy/search index across all roots using `collectBalancedEntries`.
  * @param {Array<{ path: string, name: string }>} roots
+ * @param {object | undefined} fs
+ * @returns {Array<object>}
+ */
+function buildFuzzyIndex(roots, fs) {
+  if (!fs || typeof fs.readdirSync !== 'function') return [];
+  return collectBalancedEntries(roots, wrapFsForIndex(fs, roots), { maxEntries: MAX_WALK_ENTRIES }).map(
+    normalizeIndexEntry
+  );
+}
+
+/**
+ * Compute fuzzy-matched entries for `query` using `fuzzyScore` and `state.fuzzyIndex`.
+ * Also includes matching root repositories via `filterRoots`.
+ * @param {object} state
  * @param {string} query
  * @param {object | undefined} fs
  * @returns {Array<{ path: string, name: string, relPath: string, isDir: boolean, rootPath: string, score: number }>}
  */
-function computeFuzzyMatches(roots, query, fs) {
-  const entries = collectAllEntries(roots, fs);
+function computeFuzzyMatches(state, query, fs) {
+  const entries = Array.isArray(state?.fuzzyIndex)
+    ? state.fuzzyIndex
+    : buildFuzzyIndex(state?.roots ?? [], fs);
   const q = String(query ?? '').trim();
   if (!q) {
     return entries.slice(0, MAX_FUZZY_RESULTS).map((e) => ({ ...e, score: 1 }));
   }
 
   const scored = [];
+  const seenPaths = new Set();
+
+  for (const root of filterRoots(state?.roots ?? [], q)) {
+    const score = Math.max(fuzzyScore(q, root.name), fuzzyScore(q, root.path));
+    if (score >= 0) {
+      seenPaths.add(root.path);
+      scored.push({
+        path: root.path,
+        name: root.name,
+        relPath: root.name,
+        isDir: true,
+        rootPath: root.path,
+        score,
+      });
+    }
+  }
+
   for (const entry of entries) {
+    if (seenPaths.has(entry.path)) continue;
     const score = Math.max(fuzzyScore(q, entry.name), fuzzyScore(q, entry.relPath));
     if (score >= 0) {
+      seenPaths.add(entry.path);
       scored.push({ ...entry, score });
     }
   }
@@ -274,45 +299,25 @@ function computeFuzzyMatches(roots, query, fs) {
 }
 
 /**
- * Search file contents across all roots for case-insensitive substring matches.
- * @param {Array<{ path: string, name: string }>} roots
+ * Search file contents across indexed entries using `searchContentEntries`.
+ * @param {object} state
  * @param {string} query
  * @param {object | undefined} fs
  * @returns {Array<{ path: string, relPath: string, rootPath: string, line: number, text: string }>}
  */
-function searchContent(roots, query, fs) {
+function searchContent(state, query, fs) {
   const q = String(query ?? '');
   if (!q || !fs || typeof fs.readFileSync !== 'function') return [];
-  const lowerQ = q.toLowerCase();
-  const entries = collectAllEntries(roots, fs);
-  const results = [];
-
-  for (const entry of entries) {
-    if (entry.isDir) continue;
-    if (results.length >= MAX_SEARCH_RESULTS) break;
-    let content;
-    try {
-      content = fs.readFileSync(entry.path, 'utf8');
-    } catch {
-      continue;
-    }
-    if (typeof content !== 'string' || content.includes('\0')) continue;
-    const lines = content.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i].toLowerCase().includes(lowerQ)) {
-        results.push({
-          path: entry.path,
-          relPath: entry.relPath,
-          rootPath: entry.rootPath,
-          line: i + 1,
-          text: lines[i].trim(),
-        });
-        if (results.length >= MAX_SEARCH_RESULTS) break;
-      }
-    }
-  }
-
-  return results;
+  const entries = Array.isArray(state?.fuzzyIndex)
+    ? state.fuzzyIndex
+    : buildFuzzyIndex(state?.roots ?? [], fs);
+  return searchContentEntries(entries, q, fs, { maxResults: MAX_SEARCH_RESULTS }).map((hit) => ({
+    path: hit.path,
+    relPath: hit.relativePath ?? hit.entry?.relPath ?? hit.path,
+    rootPath: hit.root ?? hit.entry?.rootPath,
+    line: hit.line,
+    text: hit.text,
+  }));
 }
 
 /**
@@ -374,6 +379,8 @@ export function explorerState({ roots = [] } = {}) {
     fuzzyCursor: 0,
     searchCursor: 0,
     searchResults: [],
+    dirCache: new Map(),
+    fuzzyIndex: null,
   };
 }
 
@@ -416,7 +423,7 @@ function handleFuzzyKey(state, k, fs) {
     return { state: { ...state, mode: 'tree', query: '', fuzzyCursor: 0 } };
   }
 
-  const matches = computeFuzzyMatches(state.roots, state.query, fs);
+  const matches = computeFuzzyMatches(state, state.query, fs);
 
   if (k.name === 'up' || (k.ctrl && k.name === 'p')) {
     const nextCur = clampCursor(state.fuzzyCursor - 1, matches.length);
@@ -480,7 +487,7 @@ function handleSearchKey(state, k, fs) {
   }
   if (k.name === 'backspace') {
     const nextQuery = state.query.slice(0, -1);
-    const nextResults = nextQuery ? searchContent(state.roots, nextQuery, fs) : [];
+    const nextResults = nextQuery ? searchContent(state, nextQuery, fs) : [];
     return { state: { ...state, query: nextQuery, searchCursor: 0, searchResults: nextResults } };
   }
   if (k.name === 'return' || k.name === 'enter') {
@@ -505,7 +512,7 @@ function handleSearchKey(state, k, fs) {
   }
   if (k.raw.length === 1 && !k.ctrl && !k.meta && k.raw >= ' ') {
     const nextQuery = state.query + k.raw;
-    const nextResults = searchContent(state.roots, nextQuery, fs);
+    const nextResults = searchContent(state, nextQuery, fs);
     return { state: { ...state, query: nextQuery, searchCursor: 0, searchResults: nextResults } };
   }
   return { state };
@@ -539,10 +546,16 @@ export function explorerKey(state, str, key, { fs } = {}) {
   }
 
   if (k.raw === '/') {
-    return { state: { ...state, mode: 'fuzzy', query: '', fuzzyCursor: 0 } };
+    const fuzzyIndex = Array.isArray(state.fuzzyIndex)
+      ? state.fuzzyIndex
+      : buildFuzzyIndex(state.roots, fs);
+    return { state: { ...state, mode: 'fuzzy', query: '', fuzzyCursor: 0, fuzzyIndex } };
   }
   if (k.raw === '?') {
     return { state: { ...state, mode: 'search', query: '', searchCursor: 0, searchResults: [] } };
+  }
+  if (k.raw === 'r') {
+    return { state: { ...state, dirCache: new Map(), fuzzyIndex: null } };
   }
 
   if (k.name === 'tab') {
@@ -629,7 +642,7 @@ export function explorerKey(state, str, key, { fs } = {}) {
   }
 
   if (k.raw === 'n') {
-    const targetPath = selected?.path ?? state.roots[0]?.path;
+    const targetPath = selected?.path ?? activeRootForState(state, items)?.path;
     if (!targetPath) return { state };
     return { state, action: { type: 'new-session', path: targetPath } };
   }
@@ -656,7 +669,7 @@ function scrollWindow(lines, selectedIdx, height) {
  */
 function renderLeftPane(state, fs, bodyHeight) {
   if (state.mode === 'fuzzy') {
-    const matches = computeFuzzyMatches(state.roots, state.query, fs);
+    const matches = computeFuzzyMatches(state, state.query, fs);
     if (matches.length === 0) {
       return [`${ANSI.dim}(no fuzzy matches)${ANSI.reset}`];
     }
@@ -765,7 +778,11 @@ export function renderExplorer(state, { width = 80, height = 24, fs } = {}) {
       : state.mode === 'search'
         ? ` ${ANSI.yellow}[SEARCH]${ANSI.reset}`
         : '';
-  const rootLabel = state.roots?.map((r) => r.name).join(', ') || '(empty)';
+  const activeRoot =
+    state.roots?.length > 3 ? activeRootForState(state, buildVisibleTree(state, fs)) : null;
+  const rootLabel = activeRoot
+    ? `${activeRoot.name} (${state.roots.length} roots)`
+    : state.roots?.map((r) => r.name).join(', ') || '(empty)';
   const header = padEnd(
     truncate(`${ANSI.bold}Explorer${ANSI.reset} ${ANSI.dim}${rootLabel}${ANSI.reset}${modeBadge}`, totalWidth),
     totalWidth
@@ -783,13 +800,13 @@ export function renderExplorer(state, { width = 80, height = 24, fs } = {}) {
 
   let footerText;
   if (state.mode === 'fuzzy') {
-    const count = computeFuzzyMatches(state.roots, state.query, fs).length;
+    const count = computeFuzzyMatches(state, state.query, fs).length;
     footerText = `/ ${state.query}  (${count} matches)  Enter jump · Esc cancel`;
   } else if (state.mode === 'search') {
     const count = Array.isArray(state.searchResults) ? state.searchResults.length : 0;
     footerText = `? ${state.query}  (${count} hits)  Enter jump · Esc cancel`;
   } else {
-    footerText = 'j/k move · h/l fold · Enter preview · / fuzzy · ? search · e edit · n session · q close';
+    footerText = 'j/k move · h/l fold · Enter preview · / fuzzy · ? search · r refresh · e edit · n session · q close';
   }
   const footer = padEnd(truncate(`${ANSI.dim}${footerText}${ANSI.reset}`, totalWidth), totalWidth);
 
