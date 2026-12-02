@@ -204,6 +204,7 @@ describe('infra/db/batches', () => {
         repoRoot: 'C:/repos/relie-core',
         baseBranch: 'main',
         integrationBranch: 'relie/goal-108-b42',
+        integrationWorktree: 'C:/wt/b1',
         status: 'waiting_approval',
         maxConcurrency: 1,
         expectedResult: 'All tests pass',

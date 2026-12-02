@@ -5,7 +5,7 @@
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { RelieApiError } from './api.mjs';
@@ -17,19 +17,48 @@ const execFileAsync = promisify(execFile);
 
 /** Title prefix that marks a batch task as the resolver session (matches the desktop server). */
 const RESOLVER_PREFIX = '[Resolve & Unblock]';
+/**
+ * Title prefix of the placeholder task recorded when merging the integration branch into the
+ * base branch conflicts. It is never launched; it exists so `R` has something to resolve.
+ */
+const MERGE_PREFIX = '[Merge into base]';
 const FAILED_STATUSES = new Set(['failed', 'blocked', 'conflict']);
 
 function isResolverTask(task) {
   return String(task?.title ?? '').startsWith(RESOLVER_PREFIX);
 }
 
-/** Commits any leftover resolver edits in the integration worktree. */
+function isMergeTask(task) {
+  return String(task?.title ?? '').startsWith(MERGE_PREFIX);
+}
+
+/** A `git merge` hit conflicts; the merge was aborted so the checkout is back to its prior state. */
+export class MergeConflictError extends Error {
+  constructor(files) {
+    super(`merge conflicts in ${files.length > 0 ? files.join(', ') : '(unknown files)'}`);
+    this.name = 'MergeConflictError';
+    this.files = files;
+  }
+}
+
+/** Commits any leftover resolver edits in the integration worktree (refusing unresolved conflicts). */
 async function commitResolverWork(worktreePath, batchId) {
   if (!worktreePath || !existsSync(worktreePath)) return;
+  // Unstaged-but-fixed files are fine (`git add` below stages them); only refuse leftover markers.
+  const unresolved = (await conflictedFiles(worktreePath)).filter((f) => {
+    try {
+      return /^(<{7}|>{7})( |$)/m.test(readFileSync(join(worktreePath, f), 'utf8'));
+    } catch {
+      return false;
+    }
+  });
+  if (unresolved.length > 0) {
+    throw new Error(`resolver left unresolved conflicts in ${unresolved.join(', ')}`);
+  }
   const { stdout: dirty } = await gitRun(worktreePath, ['status', '--porcelain']);
-  if (!dirty) return;
+  if (!dirty && !(await mergeInProgress(worktreePath))) return;
   await gitRun(worktreePath, ['add', '-A']);
-  await gitRun(worktreePath, ['commit', '-m', `relie(batch #${batchId}): resolve batch conflicts and failures`]);
+  await gitRun(worktreePath, ['commit', '--no-edit', '-m', `relie(batch #${batchId}): resolve batch conflicts and failures`]);
 }
 
 async function gitRun(cwd, args) {
@@ -39,6 +68,47 @@ async function gitRun(cwd, args) {
     maxBuffer: 10 * 1024 * 1024,
   });
   return { stdout: stdout.trim(), stderr: stderr.trim() };
+}
+
+/** Like `gitRun` but returns null instead of throwing. */
+async function gitTry(cwd, args) {
+  try {
+    return await gitRun(cwd, args);
+  } catch {
+    return null;
+  }
+}
+
+/** Short, human-readable text for a failed git command (stderr first, not the full command line). */
+function gitErrorText(err) {
+  const text = String(err?.stderr || err?.stdout || err?.message || err).trim();
+  return text.split(/\r?\n/).filter(Boolean).slice(0, 4).join(' ').slice(0, 400);
+}
+
+async function mergeInProgress(cwd) {
+  return (await gitTry(cwd, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])) != null;
+}
+
+async function conflictedFiles(cwd) {
+  const res = await gitTry(cwd, ['diff', '--name-only', '--diff-filter=U']);
+  return res?.stdout ? res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
+}
+
+/**
+ * Runs `git merge <args>` in `cwd`. On conflict the merge is aborted (so the checkout is left exactly
+ * as it was) and a `MergeConflictError` listing the conflicted files is thrown. Other failures rethrow.
+ */
+async function mergeOrAbort(cwd, args) {
+  try {
+    await gitRun(cwd, ['merge', ...args]);
+  } catch (err) {
+    if (await mergeInProgress(cwd)) {
+      const files = await conflictedFiles(cwd);
+      await gitTry(cwd, ['merge', '--abort']);
+      throw new MergeConflictError(files);
+    }
+    throw err;
+  }
 }
 
 async function detectGitRepo(candidateDirs, hintText = '') {
@@ -58,7 +128,8 @@ async function detectGitRepo(candidateDirs, hintText = '') {
         baseBranch = sha || 'main';
       }
       const name = basename(root).toLowerCase();
-      const score = name && hint.includes(name) ? 1 : 0;
+      // Longest mentioned name wins, so a hint naming "relie-core" doesn't pick the "relie" repo.
+      const score = name && hint.includes(name) ? name.length : 0;
       found.push({ repoRoot: root, baseBranch, score });
     } catch {
       // Not a git repo; try next candidate.
@@ -96,11 +167,14 @@ async function commitAndMergeTask(repoRoot, integrationBranch, task) {
     `${integrationBranch}..${task.branchName}`,
   ]);
   if (Number(ahead) > 0) {
-    // Merge task branch into integration worktree or via fast-forward/temp merge.
     const intWt = task.integrationWorktree;
-    if (intWt && existsSync(intWt)) {
-      await gitRun(intWt, ['merge', '--no-edit', task.branchName]);
+    if (!intWt || !existsSync(intWt)) {
+      // Previously this silently skipped the merge and still marked the task done, losing its work.
+      throw new Error(`integration worktree is missing, so branch ${task.branchName} was not merged`);
     }
+    // A merge left half-done by an earlier crash would make every later task merge fail.
+    if (await mergeInProgress(intWt)) await gitTry(intWt, ['merge', '--abort']);
+    await mergeOrAbort(intWt, ['--no-edit', task.branchName]);
   }
 }
 
@@ -117,6 +191,19 @@ function parseBatchId(id) {
  */
 export function createBatchRunner({ db, runner, workspace = null, nowFn = () => new Date().toISOString() }) {
   const activeBatches = new Set();
+  /** Per-batch promise chain: parallel tasks that finish together must merge into the integration worktree one at a time. */
+  const integrationLocks = new Map();
+
+  function withIntegrationLock(batchId, fn) {
+    const prev = integrationLocks.get(batchId) ?? Promise.resolve();
+    const run = prev.then(fn);
+    const settled = run.catch(() => {});
+    integrationLocks.set(batchId, settled);
+    settled.then(() => {
+      if (integrationLocks.get(batchId) === settled) integrationLocks.delete(batchId);
+    });
+    return run;
+  }
 
   function requireBatch(id) {
     const bid = parseBatchId(id);
@@ -213,15 +300,24 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
             const batchRow = db
               .prepare('SELECT repo_root, integration_branch, integration_worktree FROM batches WHERE id = ?1')
               .get(batch.id);
-            await commitAndMergeTask(batchRow?.repo_root, batchRow?.integration_branch, {
-              ...task,
-              integrationWorktree: batchRow?.integration_worktree,
-            });
+            await withIntegrationLock(batch.id, () =>
+              commitAndMergeTask(batchRow?.repo_root, batchRow?.integration_branch, {
+                ...task,
+                integrationWorktree: batchRow?.integration_worktree,
+              }));
             db.prepare("UPDATE batch_tasks SET status = 'done', updated_at = ?1 WHERE id = ?2").run(doneAt, task.id);
           } catch (mergeErr) {
+            const isConflict = mergeErr instanceof MergeConflictError;
             db.prepare(
-              "UPDATE batch_tasks SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
-            ).run(`Merge into integration branch failed: ${mergeErr?.message ?? mergeErr}`, doneAt, task.id);
+              'UPDATE batch_tasks SET status = ?1, error = ?2, updated_at = ?3 WHERE id = ?4',
+            ).run(
+              isConflict ? 'conflict' : 'failed',
+              isConflict
+                ? `Merge into integration branch ${mergeErr.message}`
+                : `Merge into integration branch failed: ${gitErrorText(mergeErr)}`,
+              doneAt,
+              task.id,
+            );
           }
         } else {
           const turns = getTurns(db, sessionId);
@@ -440,7 +536,8 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
     }
 
     const now = nowFn();
-    const intWt = batch.integrationWorktree && existsSync(batch.integrationWorktree) ? batch.integrationWorktree : '';
+    const intWt = await ensureIntegrationWorktree(batch);
+    const mergeTask = failedTasks.find(isMergeTask) ?? null;
     const summaryLines = tasks.map((t) => {
       let line = `- [W${t.wave}] #${t.id} (${t.status}) ${t.title}`;
       if (t.branchName && FAILED_STATUSES.has(t.status)) line += ` | branch: \`${t.branchName}\``;
@@ -465,15 +562,21 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
       '1. Inspect the current state of the integration branch (`git status`, `git log -n 10 --oneline`).',
       '2. For any task whose worker branch still exists with unmerged work, inspect its commits/diff (`git log ..<branch>` / `git diff ...<branch>`) and merge or cleanly apply its intended changes.',
       '3. For any `failed` task, diagnose the root cause (code bug, missing wiring, build/test failure, or verification gap) and fix/complete it.',
+      ...(mergeTask
+        ? [
+          `   The final merge into \`${batch.baseBranch}\` conflicted (task #${mergeTask.id}). Run \`git merge ${batch.baseBranch}\` here, resolve every conflict keeping the intent of both sides, and commit — so Relie's merge step is conflict-free afterwards.`,
+        ]
+        : []),
       '4. Run the relevant build/test/verification commands to confirm the integration branch is clean and passing.',
       commitNote,
       '6. Finish with a short report: what was wrong, what you changed, and whether the batch is ready to merge.',
     ].join('\n');
 
     const resolverWave = Math.min(...failedTasks.map((t) => Number(t.wave) || 1));
+    const execTasks = tasks.filter((t) => !isMergeTask(t));
     const maxOrd = tasks.reduce((m, t) => Math.max(m, Number(t.ord) || 0), -1);
-    const engine = failedTasks.find((t) => t.engine)?.engine || tasks.find((t) => t.engine)?.engine || null;
-    const model = failedTasks.find((t) => t.model)?.model || tasks.find((t) => t.model)?.model || null;
+    const engine = failedTasks.find((t) => t.engine)?.engine || execTasks.find((t) => t.engine)?.engine || null;
+    const model = failedTasks.find((t) => t.model)?.model || execTasks.find((t) => t.model)?.model || null;
 
     db.prepare(
       `INSERT INTO batch_tasks (
@@ -505,17 +608,152 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
     return { ok: true, batch: updated, resolverTask: resolver, sessionId: resolver?.sessionId ?? null };
   }
 
-  async function mergeBatch(id) {
-    const batch = requireBatch(id);
-    const now = nowFn();
-    if (batch.repoRoot && batch.integrationBranch && batch.baseBranch && existsSync(batch.repoRoot)) {
-      try {
-        await gitRun(batch.repoRoot, ['merge', '--no-edit', batch.integrationBranch]);
-      } catch (err) {
-        throw new RelieApiError(`Merge failed: ${err?.message ?? err}`, 409);
+  /**
+   * Returns a usable integration worktree path for `batch` (re-attaching it if it was deleted) with
+   * no half-finished merge in it, or '' when the batch has no git integration branch.
+   */
+  async function ensureIntegrationWorktree(batch) {
+    const repo = batch.repoRoot;
+    const branch = batch.integrationBranch;
+    let intWt = batch.integrationWorktree && existsSync(batch.integrationWorktree) ? batch.integrationWorktree : '';
+    if (!intWt && repo && branch && existsSync(repo)) {
+      const path = batch.integrationWorktree || join(worktreeRootFor(repo, workspace), `batch-${batch.id}-int`);
+      await gitTry(repo, ['worktree', 'prune']);
+      if (!existsSync(path) && (await gitTry(repo, ['worktree', 'add', path, branch]))) {
+        intWt = path;
+        db.prepare('UPDATE batches SET integration_worktree = ?1, updated_at = ?2 WHERE id = ?3').run(path, nowFn(), batch.id);
       }
     }
+    if (intWt && (await mergeInProgress(intWt))) await gitTry(intWt, ['merge', '--abort']);
+    return intWt;
+  }
+
+  /** Records (or refreshes) the `[Merge into base]` conflict task so `R` can resolve it, and blocks the batch. */
+  function recordMergeConflict(batch, files) {
+    const now = nowFn();
+    const tasks = batch.tasks ?? [];
+    const error = `Merging ${batch.integrationBranch} into ${batch.baseBranch} conflicts in: ${files.length > 0 ? files.join(', ') : '(unknown files)'}`;
+    const existing = tasks.find(isMergeTask);
+    if (existing) {
+      db.prepare("UPDATE batch_tasks SET status = 'conflict', error = ?1, updated_at = ?2 WHERE id = ?3").run(error, now, existing.id);
+    } else {
+      const maxWave = tasks.reduce((m, t) => Math.max(m, Number(t.wave) || 1), 1);
+      const maxOrd = tasks.reduce((m, t) => Math.max(m, Number(t.ord) || 0), -1);
+      db.prepare(
+        `INSERT INTO batch_tasks (
+           batch_id, ord, wave, title, prompt, extra_context, engine, model,
+           status, error, worktree_path, branch_name, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, '', NULL, NULL, 'conflict', ?6, '', '', ?7, ?7)`,
+      ).run(
+        batch.id,
+        maxOrd + 1,
+        maxWave,
+        `${MERGE_PREFIX} ${batch.integrationBranch} → ${batch.baseBranch}`,
+        `Merge ${batch.integrationBranch} into ${batch.baseBranch}`,
+        error,
+        now,
+      );
+    }
+    db.prepare("UPDATE batches SET status = 'blocked', updated_at = ?1 WHERE id = ?2").run(now, batch.id);
+    if (batch.goalId != null) {
+      try {
+        addEvent(db, { goal: batch.goalId, kind: 'note', data: `batch #${batch.id} merge conflict: ${error}`, now });
+      } catch {
+        // goal_events is optional in older DBs.
+      }
+    }
+  }
+
+  /**
+   * Removes the batch's worktrees and merged branches after a successful merge. Uses the
+   * non-forcing git commands, so a worktree with uncommitted files or a branch with unmerged
+   * commits is kept rather than lost.
+   */
+  async function cleanupBatchWorktrees(batch) {
+    const repo = batch.repoRoot;
+    const paths = new Set((batch.tasks ?? []).map((t) => t.worktreePath).filter(Boolean));
+    if (batch.integrationWorktree) paths.add(batch.integrationWorktree);
+    for (const p of paths) {
+      if (existsSync(p)) await gitTry(repo, ['worktree', 'remove', p]);
+    }
+    await gitTry(repo, ['worktree', 'prune']);
+    for (const t of batch.tasks ?? []) {
+      if (t.branchName) await gitTry(repo, ['branch', '-d', t.branchName]);
+    }
+    await gitTry(repo, ['branch', '-d', batch.integrationBranch]);
+    if (!batch.integrationWorktree || !existsSync(batch.integrationWorktree)) {
+      db.prepare("UPDATE batches SET integration_worktree = '' WHERE id = ?1").run(batch.id);
+    }
+  }
+
+  /**
+   * Merges the integration branch into the base branch in the main checkout. Refuses up front when
+   * the batch is unfinished or the checkout isn't safe to merge into; on a conflict the merge is
+   * aborted (checkout untouched) and a `[Merge into base]` conflict task is recorded for `R`.
+   */
+  async function mergeBatch(id) {
+    const batch = requireBatch(id);
+    const tasks = batch.tasks ?? [];
+    if (batch.status === 'merged') {
+      throw new RelieApiError(`Batch #${batch.id} is already merged`, 409);
+    }
+    if (tasks.some((t) => t.status === 'running' || t.status === 'queued')) {
+      throw new RelieApiError(`Batch #${batch.id} still has running or queued tasks — wait for it to finish before merging`, 409);
+    }
+    const open = tasks.filter((t) => FAILED_STATUSES.has(t.status) && !isMergeTask(t));
+    if (open.length > 0) {
+      throw new RelieApiError(
+        `Batch #${batch.id} has ${open.length} failed/conflicted task(s) — press R to resolve them before merging`,
+        409,
+      );
+    }
+
+    const repo = batch.repoRoot;
+    const base = batch.baseBranch;
+    const intBranch = batch.integrationBranch;
+    if (repo && intBranch && base && existsSync(repo)) {
+      if (await mergeInProgress(repo)) {
+        throw new RelieApiError(
+          `${repo} already has a merge in progress — finish it (git commit) or abort it (git merge --abort), then merge again`,
+          409,
+        );
+      }
+      const cur = (await gitTry(repo, ['rev-parse', '--abbrev-ref', 'HEAD']))?.stdout ?? '';
+      if (cur !== base) {
+        throw new RelieApiError(`${repo} is on '${cur || 'unknown'}', not '${base}' — check out ${base}, then merge again`, 409);
+      }
+      const dirty = (await gitTry(repo, ['status', '--porcelain', '--untracked-files=no']))?.stdout ?? '';
+      if (dirty) {
+        throw new RelieApiError(`${repo} has uncommitted changes — commit or stash them, then merge again`, 409);
+      }
+
+      try {
+        await mergeOrAbort(repo, ['--no-ff', '-m', `Merge batch #${batch.id} (${batch.title}) into ${base}`, intBranch]);
+      } catch (err) {
+        if (err instanceof MergeConflictError) {
+          recordMergeConflict(batch, err.files);
+          throw new RelieApiError(
+            `Merging batch #${batch.id} into ${base} ${err.message}. Your checkout was left untouched — press R to launch a resolver, then M again.`,
+            409,
+          );
+        }
+        throw new RelieApiError(`Merge failed: ${gitErrorText(err)}`, 409);
+      }
+      await cleanupBatchWorktrees(batch);
+    }
+
+    const now = nowFn();
+    db.prepare(
+      "UPDATE batch_tasks SET status = 'done', error = NULL, updated_at = ?1 WHERE batch_id = ?2 AND status = 'conflict' AND title LIKE ?3",
+    ).run(now, batch.id, `${MERGE_PREFIX}%`);
     db.prepare("UPDATE batches SET status = 'merged', updated_at = ?1 WHERE id = ?2").run(now, batch.id);
+    if (batch.goalId != null) {
+      try {
+        addEvent(db, { goal: batch.goalId, kind: 'note', data: `merged batch #${batch.id} into ${base || 'base'}`, now });
+      } catch {
+        // goal_events is optional in older DBs.
+      }
+    }
     const updated = getBatch(db, batch.id);
     return { ok: true, batch: updated };
   }

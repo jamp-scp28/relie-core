@@ -272,7 +272,7 @@ function statusStyle(status) {
   const s = String(status ?? '').toLowerCase();
   if (s === 'running' || s === 'working') return ANSI.green;
   if (s === 'done' || s === 'completed' || s === 'merged') return ANSI.green;
-  if (s === 'failed' || s === 'error') return ANSI.red;
+  if (s === 'failed' || s === 'error' || s === 'conflict') return ANSI.red;
   if (s === 'blocked' || s === 'paused' || s === 'waiting') return ANSI.yellow;
   return ANSI.dim;
 }

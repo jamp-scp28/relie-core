@@ -107,6 +107,7 @@ function batchToJson(db, row) {
     repoRoot: row.repo_root,
     baseBranch: row.base_branch,
     integrationBranch: row.integration_branch,
+    integrationWorktree: row.integration_worktree ?? '',
     status: row.status,
     maxConcurrency: Math.max(1, Number(row.max_concurrency ?? 1)),
     expectedResult: row.expected_result ?? null,

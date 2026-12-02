@@ -1695,6 +1695,13 @@ export async function runCockpit({
           await refreshRemote();
         } catch (err) {
           statusMessage = err?.message ?? String(err);
+          // A failed merge can still change state (e.g. a recorded conflict task), so show it.
+          try {
+            refreshDb();
+            await refreshRemote();
+          } catch {
+            // Keep the original error message.
+          }
         } finally {
           busy = false;
           draw();
