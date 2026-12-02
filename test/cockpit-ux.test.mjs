@@ -655,3 +655,202 @@ describe('inbox summary in render and . shortcut', () => {
     await done;
   });
 });
+
+describe('command palette (Ctrl+K), quick-approve (y), composer draft, and HELP', () => {
+  it('documents Ctrl+K, y, A, B, and Ctrl+R in HELP', () => {
+    const keys = HELP.map(([k]) => k);
+    for (const expected of ['Ctrl+K', 'y', 'A', 'B', 'Ctrl+R']) {
+      assert.ok(keys.includes(expected), `HELP should document ${expected}`);
+    }
+  });
+
+  it('Ctrl+K palette jumps to goal, opens chat, switches tab, and triggers action', async () => {
+    const db = createFixture();
+    const goalId = addGoal(db, { project: 'Relie', title: 'Ship palette' });
+    createSession(db, { id: 's-pal-1', title: 'Alpha chat', engine: 'claude', project: 'Relie', goalId });
+
+    const openedChats = [];
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (d) => { output += d.toString(); });
+
+    const done = runCockpit({
+      tab: 'goals',
+      db,
+      stdin,
+      stdout,
+      refreshMs: 0,
+      chat: async ({ id }) => {
+        openedChats.push(id);
+      },
+    });
+    await tick();
+
+    // 1. Open palette with Ctrl+K and jump to goal
+    stdin.write('\x0b'); // Ctrl+K
+    await tick();
+    assert.match(stripAnsi(output), /\[goal\].*Ship palette/);
+    stdin.write('Ship palette\r');
+    await tick();
+    assert.match(stripAnsi(output), new RegExp(`Goal #${goalId} \\[open\\]`));
+
+    // Esc back to Goals
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await tick();
+
+    // 2. Open palette and switch tab to Sessions
+    output = '';
+    stdin.write('\x0b');
+    await tick();
+    stdin.write('Switch to Sessions tab\r');
+    await tick();
+    assert.match(stripAnsi(output), /Sessions/);
+
+    // 3. Open palette and open chat for session
+    stdin.write('\x0b');
+    await tick();
+    stdin.write('Alpha chat\r');
+    await tick();
+    assert.deepEqual(openedChats, ['s-pal-1']);
+
+    // 4. Open palette and trigger Help action, then close Help and quit
+    output = '';
+    stdin.write('\x0b');
+    await tick();
+    stdin.write('Help\r');
+    await tick();
+    assert.match(stripAnsi(output), /Shortcuts/);
+
+    stdin.write(' '); // close Help
+    await tick();
+    stdin.write('q');
+    await done;
+  });
+
+  it('y quick-approves pending approval on highlighted goal and session via api.answerApproval', async () => {
+    const db = createFixture();
+    const goalId = addGoal(db, { project: 'Relie', title: 'Approve me' });
+    createSession(db, { id: 's-apr-1', title: 'Session needing approval', engine: 'claude', project: 'Relie', goalId });
+
+    let approvals = [
+      { id: 'apr-goal', goalId, tool: 'bash', summary: 'Run tests' },
+      { id: 'apr-sess', sessionId: 's-apr-1', tool: 'edit', summary: 'Edit file' },
+    ];
+    const answered = [];
+    const api = {
+      available: () => true,
+      listApprovals: async () => approvals,
+      answerApproval: async (id, body) => {
+        answered.push([id, body]);
+        approvals = approvals.filter((a) => a.id !== id);
+      },
+    };
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (d) => { output += d.toString(); });
+
+    const done = runCockpit({ tab: 'goals', db, stdin, stdout, api, refreshMs: 0 });
+    await tick();
+
+    // On Goals tab, y approves highlighted goal's approval
+    stdin.write('y');
+    await tick();
+    await tick();
+    assert.deepEqual(answered[0], ['apr-goal', { allow: true }]);
+    assert.match(stripAnsi(output), /Approved apr-goal/);
+
+    // Switch to Sessions tab, move to session row, and y approves session's approval
+    stdin.write('2');
+    await tick();
+    stdin.write('j'); // move from project/goal header to session
+    await tick();
+    stdin.write('j');
+    await tick();
+    stdin.write('y');
+    await tick();
+    await tick();
+    assert.deepEqual(answered[1], ['apr-sess', { allow: true }]);
+    assert.match(stripAnsi(output), /Approved apr-sess/);
+
+    // Pressing y again with no remaining approval reports none pending
+    stdin.write('y');
+    await tick();
+    assert.match(stripAnsi(output), /No pending approval for selected item/);
+
+    stdin.write('q');
+    await done;
+  });
+
+  it('saves and restores composer draft across Esc and n, and clears draft on launch', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-draft-seed', title: 'Seed', engine: 'claude', project: 'Relie' });
+
+    const launched = [];
+    const api = {
+      available: () => true,
+      models: async () => ({
+        claude: [{ id: 'sonnet', label: 'Sonnet' }],
+        agy: [{ id: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)' }],
+      }),
+      skills: async () => [],
+      links: async () => [],
+      plugins: async () => [],
+      patchSettings: async () => {},
+      createSession: async (spec) => {
+        launched.push(spec);
+        createSession(db, { id: 's-draft-new', title: spec.prompt, engine: spec.engine, project: spec.project ?? 'Relie' });
+        return { id: 's-draft-new', project: spec.project ?? 'Relie' };
+      },
+    };
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (d) => { output += d.toString(); });
+
+    const done = runCockpit({ tab: 'goals', db, stdin, stdout, api, refreshMs: 0 });
+    await tick();
+
+    // Open composer, type draft, switch engine to agy, and cancel with Esc
+    stdin.write('n');
+    await tick();
+    await tick();
+    stdin.write('\x05'); // Ctrl+E -> agy
+    stdin.write('fix flaky test');
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await tick();
+    assert.match(stripAnsi(output), /Draft saved/);
+
+    // Re-open composer with n -> draft text and engine are restored
+    output = '';
+    stdin.write('n');
+    await tick();
+    await tick();
+    const restored = stripAnsi(output);
+    assert.match(restored, /fix flaky test/);
+    assert.match(restored, /Engine\s+agy/);
+
+    // Launch the restored draft -> clears saved draft
+    stdin.write('\r');
+    await tick();
+    await tick();
+    assert.equal(launched.length, 1);
+    assert.equal(launched[0].prompt, 'fix flaky test');
+    assert.equal(launched[0].engine, 'agy');
+
+    // Opening composer again starts with an empty prompt
+    output = '';
+    stdin.write('n');
+    await tick();
+    await tick();
+    assert.doesNotMatch(stripAnsi(output), /fix flaky test/);
+
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await tick();
+    stdin.write('q');
+    await done;
+  });
+});

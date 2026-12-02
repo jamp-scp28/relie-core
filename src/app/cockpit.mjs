@@ -45,11 +45,12 @@ import {
 } from '../infra/db/tasks.mjs';
 import { getSession, getTurns, listGoalSessions, mapSession, setStatus, SESSION_COLS } from '../infra/db/sessions.mjs';
 import { runChat } from './chat.mjs';
-import { composeKey, newComposer, renderComposer } from './compose.mjs';
+import { composeKey, extractDraft, newComposer, renderComposer } from './compose.mjs';
 import { editorCommand, runEditor } from './editor.mjs';
 import { createHistoryStore, defaultHistoryPath } from './history.mjs';
 import { buildInbox, inboxSummary, nextInboxItem } from './inbox.mjs';
 import { buildSources, decodeExtendedKey, isEscapeKey, KEYPRESS_OPTS, RESET_KEY_MODES } from './input.mjs';
+import { buildPaletteItems, paletteKey, paletteState, renderPalette } from './palette.mjs';
 import {
   createPasteCollector,
   DISABLE_BRACKETED_PASTE,
@@ -380,8 +381,11 @@ function renderPromptOrStatus(prompt, statusMessage) {
 
 export const HELP = [
   ['Anywhere', ''],
+  ['Ctrl+K', 'command palette (jump to goal, chat, tab, or action)'],
   ['Tab / 1-4', 'switch Goals / Sessions / Config / Files'],
   ['n', 'new session: prompt, engine, model, project, goal'],
+  ['A', 'open pending approvals & questions'],
+  ['y', 'quick-approve pending approval for highlighted goal/session'],
   ['.', 'jump to next item needing you (approval, goal, finished chat)'],
   ['?', 'this help'],
   ['q / Ctrl+C', 'quit'],
@@ -410,12 +414,14 @@ export const HELP = [
   ['c / e', 'show closed sessions / empty projects'],
   ['Goal / Transcript', ''],
   ['Enter / w', 'chat here / in its own window'],
+  ['B', 'create a batch draft from goal plan steps'],
   ['X', 'close session (y/N confirm)'],
   ['Esc', 'back to previous view'],
   ['New session', ''],
   ['/  @', 'complete skills / repos, plugins and projects'],
   ['Ctrl+E Ctrl+O Ctrl+P', 'engine · model · project'],
   ['Ctrl+G', 'toggle "goal:" (starts a goal the chat works toward)'],
+  ['Ctrl+R', 'search prompt history'],
 ];
 
 function renderHelp() {
@@ -437,6 +443,9 @@ const FOOTER_LINES = 3;
  */
 export function render(state = {}) {
   if (state?.help) return renderHelp();
+  if (state?.palette) {
+    return renderPalette(state.palette, { width: state.width, height: state.height });
+  }
   if (state?.composer) {
     return renderComposer(state.composer, { width: state.width, sources: state.sources, status: state.statusMessage });
   }
@@ -791,6 +800,8 @@ export async function runCockpit({
   let spinnerTimer = null;
   let prompt = null;
   let composer = null;
+  let composerDraft = null;
+  let palette = null;
   let cachedModels = null;
   let sources = buildSources({ projects: safe(() => listProjects(db), []) });
   let help = false;
@@ -950,6 +961,8 @@ export async function runCockpit({
     let frame;
     if (help) {
       frame = render({ help: true });
+    } else if (palette) {
+      frame = render({ palette, ...size });
     } else if (composer) {
       frame = render({ composer, sources, statusMessage, ...size });
     } else if (showApprovals) {
@@ -1033,7 +1046,7 @@ export async function runCockpit({
             stopSpinner();
             return;
           }
-          if (busy || composer || help || showApprovals || transcript || batchDraft) return;
+          if (busy || composer || help || palette || showApprovals || transcript || batchDraft) return;
           spinnerFrame = (spinnerFrame + 1) % 10;
           draw();
         }, 150);
@@ -1202,6 +1215,8 @@ export async function runCockpit({
     const prefer = defaultProject ?? (it && it.project !== NO_PROJECT ? it.project : null);
     const defaultEngine = defaults.engine || fallback.engine || 'claude';
     const defaultModel = defaults.model || fallback.model || '';
+    const activeDraft = !text ? composerDraft : null;
+    const fallbackModel = activeDraft?.model || defaultModel;
     composer = newComposer({
       engine: defaultEngine,
       model: defaultModel,
@@ -1209,6 +1224,7 @@ export async function runCockpit({
       project: defaultProject,
       preferProject: prefer,
       ...(text ? { text } : {}),
+      ...(activeDraft ? { draft: activeDraft } : {}),
       ...(cachedModels ? { models: cachedModels } : {}),
       ...(goal ? { goalId: goal.id, goalLabel: goal.shortTitle || goal.title } : {}),
     });
@@ -1225,10 +1241,10 @@ export async function runCockpit({
       if (models) cachedModels = models;
       if (composer && models) {
         const pickedModel = composer.models?.[composer.engine]?.[composer.modelIdx]?.id ?? '';
-        const keepDefaultModel = !pickedModel && composer.modelIdx === 0 && composer.engine === defaultEngine;
+        const keepDefaultModel = !pickedModel && composer.modelIdx === 0 && composer.engine === (activeDraft?.engine || defaultEngine);
         const fresh = newComposer({
           engine: composer.engine,
-          model: keepDefaultModel ? defaultModel : pickedModel,
+          model: keepDefaultModel ? fallbackModel : pickedModel,
           projects: [],
           models,
         });
@@ -1256,6 +1272,7 @@ export async function runCockpit({
           ? await api.startForGoal(spec.goalId, { prompt: spec.prompt, engine: spec.engine, model: spec.model || null })
           : await api.createSession({ prompt: spec.prompt, engine: spec.engine, project: spec.project });
       composer = null;
+      composerDraft = null;
       if (goalDetail && spec.goalId === goalDetail.goal.id) {
         refreshDb();
         if (created?.id) {
@@ -1319,6 +1336,175 @@ export async function runCockpit({
     draw();
   };
 
+  const jumpNextInbox = async () => {
+    const item = nextInboxItem(currentInbox(), lastInboxKey);
+    if (!item) {
+      lastInboxKey = null;
+      statusMessage = 'Nothing needs you';
+      draw();
+      return;
+    }
+    lastInboxKey = item.key;
+    if (item.kind === 'approval') {
+      showApprovals = true;
+      statusMessage = '';
+      await refreshRemote();
+      draw();
+      return;
+    }
+    if (item.kind === 'goal') {
+      openGoalDetail(item.id);
+      return;
+    }
+    if (item.kind === 'session') {
+      const session =
+        flattenSessions(sessionsState.tree)
+          .map((e) => e.session)
+          .find((s) => s.id === item.id) ??
+        safe(() => getSession(db, item.id), null);
+      if (session) {
+        await openChatSession(session);
+      } else {
+        statusMessage = `Session ${item.id} not found`;
+        draw();
+      }
+    }
+  };
+
+  const findApprovalForTarget = ({ goalId = null, sessionId = null } = {}) => {
+    const approvals = approvalsState.approvals ?? [];
+    if (sessionId != null) {
+      const direct = approvals.find((a) => (a?.sessionId ?? a?.session) === sessionId);
+      if (direct) return direct;
+    }
+    if (goalId != null) {
+      const direct = approvals.find((a) => a?.goalId === goalId);
+      if (direct) return direct;
+      const goalSessions = new Set(safe(() => listGoalSessions(db, goalId), []).map((s) => s.id));
+      const viaSession = approvals.find((a) => {
+        const sid = a?.sessionId ?? a?.session;
+        if (!sid) return false;
+        if (goalSessions.has(sid)) return true;
+        return safe(() => getSession(db, sid)?.goalId, null) === goalId;
+      });
+      if (viaSession) return viaSession;
+    }
+    return null;
+  };
+
+  const quickApprove = async ({ goalId = null, sessionId = null } = {}) => {
+    const match = findApprovalForTarget({ goalId, sessionId });
+    if (!match) {
+      statusMessage = 'No pending approval for selected item';
+      draw();
+      return;
+    }
+    if (Array.isArray(match.questions) && match.questions.length > 0) {
+      const idx = approvalsState.approvals.findIndex((a) => a?.id === match.id);
+      approvalsState = { ...approvalsState, cursor: idx >= 0 ? idx : 0 };
+      showApprovals = true;
+      statusMessage = 'Question requires an answer';
+      draw();
+      return;
+    }
+    if (!apiReady()) {
+      statusMessage = 'Relie server is not running (no API connection)';
+      draw();
+      return;
+    }
+    busy = true;
+    try {
+      await api.answerApproval(match.id, { allow: true });
+      statusMessage = `Approved ${match.id}`;
+      refreshDb();
+      await refreshRemote();
+    } catch (err) {
+      statusMessage = `Approval failed: ${err?.message ?? err}`;
+    } finally {
+      busy = false;
+      draw();
+    }
+  };
+
+  const openPalette = () => {
+    const goals = activeGoals(goalsState.goals ?? []).map((g) => ({
+      kind: 'goal',
+      id: g.id,
+      label: `#${g.id} ${g.shortTitle || g.title || ''}`.trim(),
+      hint: [g.project, g.status].filter(Boolean).join(' · '),
+      item: g,
+    }));
+    const sessions = flattenSessions(sessionsState.tree).map((entry) => ({
+      kind: 'session',
+      id: entry.session.id,
+      label: entry.session.shortTitle || entry.session.title || entry.session.id,
+      hint: [entry.project !== NO_PROJECT ? entry.project : '', entry.session.status].filter(Boolean).join(' · '),
+      item: entry.session,
+    }));
+    const switchTab = (nextTab) => () => {
+      goalDetail = null;
+      transcript = null;
+      batchDetail = null;
+      batchDraft = null;
+      showApprovals = false;
+      tab = nextTab;
+      statusMessage = '';
+      refreshDb();
+      draw();
+    };
+    const actions = [
+      { kind: 'action', id: 'tab:goals', label: 'Switch to Goals tab', hint: '1', item: { run: switchTab('goals') } },
+      { kind: 'action', id: 'tab:sessions', label: 'Switch to Sessions tab', hint: '2', item: { run: switchTab('sessions') } },
+      { kind: 'action', id: 'tab:config', label: 'Switch to Config tab', hint: '3', item: { run: switchTab('config') } },
+      { kind: 'action', id: 'tab:files', label: 'Switch to Files tab', hint: '4', item: { run: switchTab('files') } },
+      { kind: 'action', id: 'action:new', label: 'New session', hint: 'n', item: { run: () => openComposer() } },
+      {
+        kind: 'action',
+        id: 'action:approvals',
+        label: 'Open Approvals',
+        hint: 'A',
+        item: {
+          run: async () => {
+            showApprovals = true;
+            statusMessage = '';
+            await refreshRemote();
+            draw();
+          },
+        },
+      },
+      { kind: 'action', id: 'action:inbox', label: 'Next item needing you', hint: '.', item: { run: jumpNextInbox } },
+      {
+        kind: 'action',
+        id: 'action:refresh',
+        label: 'Refresh',
+        hint: 'r',
+        item: {
+          run: async () => {
+            refreshDb();
+            await refreshRemote();
+            statusMessage = 'Refreshed';
+            draw();
+          },
+        },
+      },
+      {
+        kind: 'action',
+        id: 'action:help',
+        label: 'Help',
+        hint: '?',
+        item: {
+          run: () => {
+            help = true;
+            draw();
+          },
+        },
+      },
+    ];
+    palette = paletteState(buildPaletteItems({ goals, sessions, actions }));
+    statusMessage = '';
+    draw();
+  };
+
   await refreshRemote();
   readline.emitKeypressEvents(stdin, { ...KEYPRESS_OPTS });
   setRaw(stdin, true);
@@ -1342,7 +1528,7 @@ export async function runCockpit({
     const timer =
       refreshMs > 0
         ? setInterval(async () => {
-            if (busy || composer || help) return;
+            if (busy || composer || help || palette) return;
             if (api?.isStandalone) {
               const hasRunning =
                 sessionsState.items.some((it) => it.session?.status === 'running') ||
@@ -1452,6 +1638,51 @@ export async function runCockpit({
         return;
       }
 
+      if (palette) {
+        const res = paletteKey(palette, str, key);
+        palette = res.state;
+        if (res.cancel) {
+          palette = null;
+          draw();
+          return;
+        }
+        if (res.pick) {
+          const pick = res.pick;
+          palette = null;
+          if (pick.kind === 'goal') {
+            transcript = null;
+            batchDetail = null;
+            batchDraft = null;
+            showApprovals = false;
+            openGoalDetail(pick.item ?? pick.id);
+            return;
+          }
+          if (pick.kind === 'session') {
+            const session =
+              (pick.item?.id ? pick.item : null) ??
+              flattenSessions(sessionsState.tree)
+                .map((e) => e.session)
+                .find((s) => s.id === pick.id) ??
+              safe(() => getSession(db, pick.id), null);
+            if (session) {
+              await openChatSession(session);
+            } else {
+              statusMessage = `Session ${pick.id} not found`;
+              draw();
+            }
+            return;
+          }
+          if (pick.kind === 'action' && typeof pick.item?.run === 'function') {
+            await pick.item.run();
+            return;
+          }
+          draw();
+          return;
+        }
+        draw();
+        return;
+      }
+
       if (composer) {
         if (isPasteShortcut(str, key)) {
           statusMessage = 'Pasting from clipboard…';
@@ -1469,8 +1700,9 @@ export async function runCockpit({
         const res = composeKey(composer, str, key, { ...sources, history: historyStore.list() });
         composer = res.state;
         if (res.cancel) {
+          composerDraft = extractDraft(composer);
           composer = null;
-          statusMessage = '';
+          statusMessage = composerDraft ? 'Draft saved (press n to resume)' : '';
         } else if (res.launch) {
           if (!apiReady()) {
             statusMessage = 'No agent engine connected: cannot launch sessions';
@@ -1535,6 +1767,11 @@ export async function runCockpit({
             draw();
           }
         }
+        return;
+      }
+
+      if (key.ctrl && key.name === 'k' && !filterTyping && !prompt) {
+        openPalette();
         return;
       }
 
@@ -1607,6 +1844,10 @@ export async function runCockpit({
       }
 
       if (transcript) {
+        if (str === 'y') {
+          await quickApprove({ sessionId: transcript.session?.id, goalId: transcript.session?.goalId ?? null });
+          return;
+        }
         if (str === 'X') {
           confirmCloseSession(transcript.session);
           return;
@@ -1770,6 +2011,11 @@ export async function runCockpit({
       }
 
       if (goalDetail) {
+        if (str === 'y' && !goalDetail.filterTyping) {
+          const gs = visibleGoalSessions(goalDetail)[goalDetail.cursor];
+          await quickApprove({ sessionId: gs?.id ?? null, goalId: goalDetail.goal?.id ?? null });
+          return;
+        }
         const { state: nextGoal, intent } = goalViewKey(goalDetail, keyInput);
         goalDetail = nextGoal;
         if (!intent) {
@@ -1944,39 +2190,8 @@ export async function runCockpit({
       }
 
       if (str === '.') {
-        const item = nextInboxItem(currentInbox(), lastInboxKey);
-        if (!item) {
-          lastInboxKey = null;
-          statusMessage = 'Nothing needs you';
-          draw();
-          return;
-        }
-        lastInboxKey = item.key;
-        if (item.kind === 'approval') {
-          showApprovals = true;
-          statusMessage = '';
-          await refreshRemote();
-          draw();
-          return;
-        }
-        if (item.kind === 'goal') {
-          openGoalDetail(item.id);
-          return;
-        }
-        if (item.kind === 'session') {
-          const session =
-            flattenSessions(sessionsState.tree)
-              .map((e) => e.session)
-              .find((s) => s.id === item.id) ??
-            safe(() => getSession(db, item.id), null);
-          if (session) {
-            await openChatSession(session);
-          } else {
-            statusMessage = `Session ${item.id} not found`;
-            draw();
-          }
-          return;
-        }
+        await jumpNextInbox();
+        return;
       }
 
       if (str === 'A') {
@@ -2260,6 +2475,13 @@ export async function runCockpit({
       }
 
       if (tab === 'goals') {
+        if (str === 'y') {
+          const items = activeGoals(goalsState.goals ?? []);
+          const cur = Math.max(0, Math.min(items.length - 1, goalsState.cursor ?? 0));
+          const goal = items[cur] ?? null;
+          await quickApprove({ goalId: goal?.id ?? null });
+          return;
+        }
         const { state: next, intent } = goalsKey(goalsState, keyInput);
         if (intent?.type === 'openGoal') {
           openGoalDetail(intent.goal);
@@ -2356,6 +2578,14 @@ export async function runCockpit({
       }
 
       const selectedEntry = cursor >= 0 && cursor < items.length ? items[cursor] : null;
+
+      if (str === 'y') {
+        await quickApprove({
+          sessionId: selectedEntry?.session?.id ?? null,
+          goalId: selectedEntry?.goalId ?? selectedEntry?.session?.goalId ?? null,
+        });
+        return;
+      }
 
       if (str === 'Z') {
         const keys = new Set(sessionsState.list.rows.filter((r) => r.kind === 'project').map((r) => r.key));
