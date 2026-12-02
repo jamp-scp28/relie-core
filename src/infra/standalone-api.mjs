@@ -42,6 +42,13 @@ import {
   updateNote as updateNoteDb,
 } from './db/notes.mjs';
 import {
+  deleteMemory as deleteMemoryDb,
+  ensureMemoriesSchema,
+  formatMemoriesBlock,
+  listMemories as listMemoriesDb,
+  upsertMemory,
+} from './db/memories.mjs';
+import {
   addTask as addTaskDb,
   deleteTask as deleteTaskDb,
   updateTask as updateTaskDb,
@@ -208,6 +215,7 @@ function listWorkspaceSkills(workspace) {
   const out = [];
   scanSkillsDir(join(workspace, '.claude', 'skills'), seen, out);
   scanSkillsDir(join(workspace, 'skills'), seen, out);
+  scanSkillsDir(join(workspace, 'learned-skills'), seen, out);
   const pluginsDir = join(workspace, 'plugins');
   if (existsSync(pluginsDir)) {
     try {
@@ -334,6 +342,7 @@ export function createStandaloneApi({
   runner = null,
   env = process.env,
   createRunnerImpl = createRunner,
+  buildTurnNoteImpl = buildTurnNote,
 } = {}) {
   if (!db) throw new RelieApiError('Database is required');
 
@@ -509,7 +518,16 @@ export function createStandaloneApi({
         brief = '';
       }
     }
-    const note = buildTurnNote({
+    let memoriesBlock = '';
+    try {
+      ensureMemoriesSchema(db);
+      const repos = linked.flatMap((l) => [l?.name, l?.path]).filter(Boolean);
+      memoriesBlock = formatMemoriesBlock(listMemoriesDb(db, { project, repos }));
+    } catch {
+      memoriesBlock = '';
+    }
+
+    const note = buildTurnNoteImpl({
       workspace,
       prompt,
       project,
@@ -517,6 +535,7 @@ export function createStandaloneApi({
       brief,
       goal: includeGoalContext ? goal : null,
       priorSessions,
+      memoriesBlock,
     });
     return { dirs, note };
   };
@@ -675,6 +694,40 @@ export function createStandaloneApi({
     deleteNote: async (id) => {
       const ok = deleteNoteDb(db, Number(id));
       if (!ok) throw new RelieApiError(`Note #${id} not found`, 404);
+      return { ok: true };
+    },
+
+    listMemories: async ({ project = null, repos = [], repo = null } = {}) => {
+      ensureMemoriesSchema(db);
+      const repoList = Array.isArray(repos) ? [...repos] : repos ? [repos] : [];
+      if (repo) repoList.push(repo);
+      return listMemoriesDb(db, { project, repos: repoList });
+    },
+
+    saveMemory: async (input = {}) => {
+      ensureMemoriesSchema(db);
+      try {
+        return upsertMemory(db, input ?? {});
+      } catch (err) {
+        throw new RelieApiError(err.message, 400);
+      }
+    },
+
+    deleteMemory: async (target) => {
+      ensureMemoriesSchema(db);
+      let resolved = target;
+      if (typeof target === 'string' && /^\d+$/.test(target.trim())) {
+        resolved = Number(target.trim());
+      } else if (typeof target === 'number' && (!Number.isInteger(target) || target <= 0)) {
+        throw new RelieApiError(`Invalid memory id: ${target}`, 400);
+      }
+      let ok;
+      try {
+        ok = deleteMemoryDb(db, resolved);
+      } catch (err) {
+        throw new RelieApiError(err.message, 400);
+      }
+      if (!ok) throw new RelieApiError('Memory not found', 404);
       return { ok: true };
     },
 

@@ -232,6 +232,11 @@ describe('createStandaloneApi', () => {
         join(ws, 'plugins', 'brief', 'skills', 'brief', 'SKILL.md'),
         '---\nname: brief\ndescription: Project brief.\n---\n',
       );
+      mkdirSync(join(ws, 'learned-skills', 'fix-tests'), { recursive: true });
+      writeFileSync(
+        join(ws, 'learned-skills', 'fix-tests', 'SKILL.md'),
+        '---\nname: fix-tests\ndescription: Learned test-fixing workflow.\n---\n',
+      );
 
       db.prepare("INSERT INTO links (name, path, created_at) VALUES ('relie-core', 'C:/repos/relie-core', '2026-01-01T00:00:00Z')").run();
       db.prepare(
@@ -250,6 +255,7 @@ describe('createStandaloneApi', () => {
       assert.deepEqual(await api.skills(), [
         { name: 'brief', description: 'Project brief.' },
         { name: 'code-review', description: 'Review diffs carefully.' },
+        { name: 'fix-tests', description: 'Learned test-fixing workflow.' },
       ]);
 
       const lim = await api.limits();
@@ -747,6 +753,103 @@ describe('connectApi', () => {
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
+  });
+
+  it('exposes listMemories, saveMemory, and deleteMemory with schema migration and validation', async () => {
+    const db = createFixture();
+    const api = createStandaloneApi({ db, runner: makeFakeRunner() });
+
+    const globalMem = await api.saveMemory({ key: 'editor', content: 'Use ESM', kind: 'preference' });
+    const projMem = await api.saveMemory({ key: 'test-cmd', content: 'node --test', project: 'Relie' });
+    const repoMem = await api.saveMemory({ key: 'build', content: 'cargo check', project: 'Relie', repo: 'relie-core' });
+    await api.saveMemory({ key: 'other-proj', content: 'hidden', project: 'Other' });
+    await api.saveMemory({ key: 'other-repo', content: 'hidden', project: 'Relie', repo: 'lumigna' });
+
+    const updated = await api.saveMemory({ key: 'editor', content: 'Use ES modules', kind: 'preference' });
+    assert.equal(updated.id, globalMem.id);
+    assert.equal(updated.content, 'Use ES modules');
+
+    const visible = await api.listMemories({ project: 'Relie', repos: ['relie-core'] });
+    assert.deepEqual(
+      visible.map((m) => m.id),
+      [repoMem.id, projMem.id, globalMem.id],
+    );
+
+    assert.deepEqual(await api.deleteMemory(repoMem.id), { ok: true });
+    assert.deepEqual(await api.deleteMemory({ key: 'test-cmd', project: 'Relie' }), { ok: true });
+    assert.deepEqual(
+      (await api.listMemories({ project: 'Relie', repos: ['relie-core'] })).map((m) => m.key),
+      ['editor'],
+    );
+
+    await assert.rejects(() => api.saveMemory({ key: '', content: 'x' }), (err) => err instanceof RelieApiError && err.status === 400);
+    await assert.rejects(() => api.saveMemory({ key: 'k', content: '   ' }), (err) => err instanceof RelieApiError && err.status === 400);
+    await assert.rejects(() => api.deleteMemory(999999), (err) => err instanceof RelieApiError && err.status === 404);
+    await assert.rejects(() => api.deleteMemory(-1), (err) => err instanceof RelieApiError && err.status === 400);
+  });
+
+  it('prepareTurn ensures memories schema, queries by project and active linked repo names/paths, and passes memoriesBlock to buildTurnNote', async () => {
+    const db = createFixture();
+    const runner = makeFakeRunner();
+    const turnNoteCalls = [];
+
+    db.prepare('INSERT INTO links (name, path, created_at) VALUES (?1, ?2, ?3)').run(
+      'relie-core',
+      'C:\\repos\\relie-core',
+      '2026-12-01T00:00:00Z',
+    );
+    db.prepare('INSERT INTO links (name, path, created_at) VALUES (?1, ?2, ?3)').run(
+      'lumigna',
+      'C:\\repos\\Lumigna',
+      '2026-12-01T00:00:00Z',
+    );
+    db.prepare('INSERT INTO project_items (kind, ref, project) VALUES (?1, ?2, ?3)').run(
+      'link',
+      'lumigna',
+      'Engineering',
+    );
+
+    // Seed a legacy v1 memory before ensureMemoriesSchema has run
+    db.prepare(
+      "INSERT INTO memories (key, content, kind, project, created_at, updated_at) VALUES ('proj-rule', 'Always add tests', 'memory', 'Engineering', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+    ).run();
+
+    const api = createStandaloneApi({
+      db,
+      runner,
+      buildTurnNoteImpl: (opts) => {
+        turnNoteCalls.push(opts);
+        return opts.memoriesBlock || '';
+      },
+    });
+
+    // Save repo-scoped memories (one by link name, one by link path) and an unrelated memory
+    await api.saveMemory({ key: 'core-note', content: 'Run node --test', repo: 'relie-core' });
+    await api.saveMemory({ key: 'lumigna-path', content: 'Check Vite config', project: 'Engineering', repo: 'C:\\repos\\Lumigna' });
+    await api.saveMemory({ key: 'unrelated', content: 'Should not appear', project: 'Marketing' });
+
+    await api.createSession({
+      prompt: 'Fix @relie-core bug',
+      project: 'Engineering',
+    });
+
+    // ensureMemoriesSchema migrated the legacy memories table to include `repo`
+    const cols = db.prepare('PRAGMA table_info(memories)').all().map((c) => c.name);
+    assert.ok(cols.includes('repo'));
+
+    assert.equal(turnNoteCalls.length, 1);
+    const { memoriesBlock, project, linked } = turnNoteCalls[0];
+    assert.equal(project, 'Engineering');
+    assert.deepEqual(
+      linked.map((l) => l.name),
+      ['relie-core', 'lumigna'],
+    );
+    assert.match(memoriesBlock, /^## Memories/);
+    assert.match(memoriesBlock, /core-note: Run node --test/);
+    assert.match(memoriesBlock, /lumigna-path: Check Vite config/);
+    assert.match(memoriesBlock, /proj-rule: Always add tests/);
+    assert.doesNotMatch(memoriesBlock, /unrelated/);
+    assert.equal(runner.sent[0].opts.note, memoriesBlock);
   });
 });
 
