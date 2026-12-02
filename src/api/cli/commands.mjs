@@ -207,11 +207,11 @@ function handleBrief(db, _positionals, values, json) {
 
 async function handleCockpit(db, _positionals, values, _json, ctx = {}) {
   const tab = values.tab ?? 'goals';
-  if (tab !== 'sessions' && tab !== 'goals' && tab !== 'board') {
-    throw new CliError(`Invalid tab "${tab}". Expected sessions or goals.`);
+  if (!['sessions', 'goals', 'board', 'config', 'files'].includes(tab)) {
+    throw new CliError(`Invalid tab "${tab}". Expected goals, sessions, config, or files.`);
   }
   if (values.snapshot) {
-    return `${snapshotCockpit({ db, tab })}\n`;
+    return `${snapshotCockpit({ db, tab, workspace: ctx.workspace })}\n`;
   }
   await runCockpit({
     db,

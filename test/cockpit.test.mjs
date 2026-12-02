@@ -88,7 +88,7 @@ describe('cockpit render', () => {
     assert.equal(
       plain,
       [
-        'Relie Cockpit  1: Goals  [2: Sessions]  3: Config',
+        'Relie Cockpit  1: Goals  [2: Sessions]  3: Config  4: Files',
         '',
         'Engineering',
         '  Relie',
@@ -338,11 +338,16 @@ describe('runCockpit', () => {
     const tick = () => new Promise((r) => setTimeout(r, 15));
     await tick();
 
-    // Tab cycles Sessions -> Config -> Goals: the goal with a pending decision is listed (and selected) first
+    // Tab cycles Sessions -> Config -> Files -> Goals: the goal with a pending decision is listed (and selected) first
     output = '';
     stdin.write('\t');
     await tick();
     assert.match(stripAnsi(output), /\[3: Config\]/);
+
+    output = '';
+    stdin.write('\t');
+    await tick();
+    assert.match(stripAnsi(output), /\[4: Files\]/);
 
     output = '';
     stdin.write('\t');
@@ -1262,7 +1267,7 @@ describe('runCockpit', () => {
     await wait(25);
     stdin.write('n');
     await wait(40);
-    const frame = frames.at(-1) ?? '';
+    const frame = frames.slice(-2).join('\n');
     assert.match(frame, /New session/);
     assert.match(frame, /Engine\s+agy/);
     assert.match(frame, /Model\s+Gemini 2\.5 Pro/);
@@ -1335,5 +1340,63 @@ describe('runCockpit', () => {
     await tick();
     stdin.write('q');
     await done;
+  });
+
+  it('uses createScreen for TTY enter/leave, CLI handoff suspend/resume, and resize listener lifecycle', async () => {
+    const db = createFixture();
+    db.prepare(
+      `INSERT INTO sessions (id, title, engine, status, cli_id, created_at, updated_at, project)
+       VALUES ('s-tty', 'TTY session', 'claude', 'waiting', 'cli-tty', '2026-12-01T10:00:00Z', '2026-12-01T10:01:00Z', 'Engineering')`,
+    ).run();
+
+    const stdin = new PassThrough();
+    stdin.isTTY = true;
+    stdin.setRawMode = () => {};
+    const stdout = new PassThrough();
+    stdout.isTTY = true;
+    stdout.columns = 100;
+    stdout.rows = 30;
+    let raw = '';
+    stdout.on('data', (chunk) => {
+      raw += String(chunk);
+    });
+
+    let handoffSawLeave = false;
+    const spawn = () => {
+      handoffSawLeave = raw.includes('\x1b[?1049l\x1b[?25h');
+      raw = '';
+      return { status: 0 };
+    };
+
+    const done = runCockpit({
+      db,
+      tab: 'sessions',
+      stdin,
+      stdout,
+      refreshMs: 0,
+      spawn,
+    });
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    await wait(25);
+    assert.ok(raw.includes('\x1b[?1049h\x1b[?25l'), 'expected enter() alt-screen sequence');
+    assert.equal(stdout.listenerCount('resize'), 1);
+
+    raw = '';
+    stdout.emit('resize');
+    assert.ok(raw.includes('\x1b[1;1H\x1b[2K'), 'expected resize to invalidate and redraw full frame');
+
+    raw = '';
+    stdin.write('R');
+    await wait(25);
+    assert.equal(handoffSawLeave, true, 'expected leave() before CLI handoff');
+    assert.ok(raw.includes('\x1b[?1049h\x1b[?25l'), 'expected re-enter after CLI handoff');
+    assert.ok(raw.includes('\x1b[1;1H\x1b[2K'), 'expected invalidated full redraw after CLI handoff');
+
+    raw = '';
+    stdin.write('q');
+    await done;
+    assert.ok(raw.includes('\x1b[?1049l\x1b[?25h'), 'expected leave() on quit');
+    assert.equal(stdout.listenerCount('resize'), 0);
   });
 });
