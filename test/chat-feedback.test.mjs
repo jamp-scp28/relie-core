@@ -515,4 +515,47 @@ describe('chat immediate running feedback', () => {
     assert.match(chatFrame, /  second row of text/);
     assert.match(chatFrame, /  third row of text/);
   });
+
+  it('uses createScreen for TTY enter/leave and resize listener lifecycle', async () => {
+    const db = createFixture();
+    const now = '2026-12-01T10:00:00.000Z';
+    createSession(db, { id: 'sess-tty', title: 'TTY Chat', engine: 'claude', project: 'Engineering', now });
+    addTurn(db, { session: 'sess-tty', role: 'user', text: 'Hello', now });
+
+    const stdin = new PassThrough();
+    stdin.isTTY = true;
+    stdin.setRawMode = () => {};
+    const stdout = new PassThrough();
+    stdout.isTTY = true;
+    stdout.columns = 90;
+    stdout.rows = 24;
+    let raw = '';
+    stdout.on('data', (chunk) => {
+      raw += String(chunk);
+    });
+
+    const chatPromise = runChat({
+      db,
+      id: 'sess-tty',
+      api: { available: () => false },
+      stdin,
+      stdout,
+      refreshMs: 0,
+      spinnerMs: 0,
+    });
+
+    await delay(20);
+    assert.ok(raw.includes('\x1b[?1049h\x1b[?25l'), 'expected enter() alt-screen sequence');
+    assert.equal(stdout.listenerCount('resize'), 1);
+
+    raw = '';
+    stdout.emit('resize');
+    assert.ok(raw.includes('\x1b[1;1H\x1b[2K'), 'expected resize to invalidate and redraw full frame');
+
+    raw = '';
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await chatPromise;
+    assert.ok(raw.includes('\x1b[?1049l\x1b[?25h'), 'expected leave() on quit');
+    assert.equal(stdout.listenerCount('resize'), 0);
+  });
 });

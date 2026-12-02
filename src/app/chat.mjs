@@ -14,6 +14,7 @@ import {
 } from './paste.mjs';
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
 import { buildTranscriptLines } from './views/transcript.mjs';
+import { createScreen } from './term/screen.mjs';
 
 /**
  * A chat window for one Relie session: the live transcript plus a prompt line that sends
@@ -28,7 +29,6 @@ const ANSI = {
   green: '\x1b[32m',
   yellow: '\x1b[33m',
   cyan: '\x1b[36m',
-  clearScreen: '\x1b[2J\x1b[H',
 };
 
 const BUILTIN_COMMANDS = [
@@ -310,10 +310,11 @@ export async function runChat({
   if (stdout.isTTY) stdout.write(`\x1b]0;${(session.shortTitle || session.title || id).replace(/[\x00-\x1f]/g, '')}\x07`);
 
   const isActive = () => Boolean(starting || session.status === 'running');
+  const screen = createScreen({ stdout });
 
   const draw = () => {
-    stdout.write(
-      `${ANSI.clearScreen}${renderChat({
+    screen.draw(
+      renderChat({
         session,
         turns: displayedTurns,
         input,
@@ -329,7 +330,7 @@ export async function runChat({
         activity,
         width: stdout.columns,
         height: stdout.rows,
-      })}`,
+      }),
     );
   };
 
@@ -407,6 +408,12 @@ export async function runChat({
 
   readline.emitKeypressEvents(stdin, { escapeCodeTimeout: 50 });
   setRaw(stdin, true);
+  screen.enter();
+  const onResize = () => {
+    screen.invalidate();
+    draw();
+  };
+  stdout.on?.('resize', onResize);
   stdin.resume?.();
   if (stdout.isTTY) stdout.write(`${RESET_KEY_MODES}${ENABLE_BRACKETED_PASTE}`);
   draw();
@@ -549,9 +556,11 @@ export async function runChat({
         clearTimeout(startingTimer);
         startingTimer = null;
       }
+      stdout.off?.('resize', onResize);
       stdin.off('keypress', onKey);
       if (stdout.isTTY) stdout.write(DISABLE_BRACKETED_PASTE);
       setRaw(stdin, false);
+      screen.leave();
       if (stdin === process.stdin) stdin.pause?.();
       resolve();
     };
