@@ -305,7 +305,7 @@ describe('chat immediate running feedback', () => {
     }
   });
 
-  it('skips HTTP polling and gates idle DB refresh on getDataVersion when api.isStandalone', async () => {
+  it('polls approvals and gates idle DB refresh on getDataVersion when api.isStandalone', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'relie-chat-dv-'));
     const file = join(dir, 'relie.db');
     const reader = openDb(file, { readonly: false });
@@ -344,14 +344,13 @@ describe('chat immediate running feedback', () => {
       });
 
       await delay(75);
-      // Init may call listApprovals at most once; poll ticks must skip it.
       const pollsAfterInit = approvalPolls;
-      assert.ok(pollsAfterInit <= 1, `expected at most 1 init approval call, got ${pollsAfterInit}`);
+      assert.ok(pollsAfterInit >= 1, `expected at least 1 approval poll, got ${pollsAfterInit}`);
 
       const framesWhileIdle = stdout.frames.length;
       await delay(65);
       assert.equal(stdout.frames.length, framesWhileIdle, 'expected no redraws when idle and data_version unchanged');
-      assert.equal(approvalPolls, pollsAfterInit, 'expected no HTTP approval polling on idle ticks');
+      assert.ok(approvalPolls > pollsAfterInit, 'expected approval polling to continue in standalone mode');
 
       // External connection commits a new turn -> data_version increments -> chat refreshes.
       addTurn(writer, { session: 'sess-dv', role: 'assistant', text: 'External reply!', now: '2026-12-01T10:00:05.000Z' });

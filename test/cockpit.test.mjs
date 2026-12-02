@@ -1271,4 +1271,66 @@ describe('runCockpit', () => {
     stdin.write('q');
     await done;
   });
+
+  it('lists approvals in standalone mode and passes always:true on Shift+A', async () => {
+    const db = createFixture();
+    db.prepare("INSERT INTO projects (name, category) VALUES ('Relie', 'Engineering')").run();
+    createSession(db, {
+      id: 's-standalone',
+      title: 'Standalone Worker',
+      engine: 'claude',
+      project: 'Relie',
+      status: 'running',
+      now: '2026-12-01T10:00:00.000Z',
+    });
+
+    const apiCalls = [];
+    let pendingApprovals = [
+      { id: 'apr-sa', sessionId: 's-standalone', tool: 'Bash', summary: 'git status', input: { command: 'git status --short' } },
+    ];
+    const api = {
+      isStandalone: true,
+      available: () => true,
+      listApprovals: async () => pendingApprovals,
+      answerApproval: async (id, payload) => {
+        apiCalls.push({ fn: 'answerApproval', id, payload });
+        pendingApprovals = pendingApprovals.filter((a) => a.id !== id);
+        return { ok: true };
+      },
+    };
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (chunk) => {
+      output += chunk.toString('utf8');
+    });
+
+    const done = runCockpit({ tab: 'sessions', db, api, stdin, stdout, refreshMs: 0 });
+    const tick = () => new Promise((r) => setTimeout(r, 15));
+    await tick();
+
+    assert.match(stripAnsi(output), /\[A: Approvals \(1\)\]/);
+
+    output = '';
+    stdin.write('A');
+    await tick();
+    assert.match(stripAnsi(output), /Pending Approvals \(1\)/);
+    assert.match(stripAnsi(output), /git status --short/);
+
+    output = '';
+    stdin.write('A');
+    await tick();
+    assert.deepEqual(apiCalls[0], {
+      fn: 'answerApproval',
+      id: 'apr-sa',
+      payload: { allow: true, always: true },
+    });
+    assert.match(stripAnsi(output), /\(no pending approvals\)/);
+
+    stdin.emit('keypress', '\x1b', { name: 'escape', sequence: '\x1b' });
+    await tick();
+    stdin.write('q');
+    await done;
+  });
 });

@@ -647,25 +647,25 @@ export async function runCockpit({
 
   const refreshRemote = async () => {
     if (!apiReady()) return;
+    const [aprRes, limRes] = await Promise.allSettled([
+      typeof api.listApprovals === 'function' ? api.listApprovals() : Promise.resolve([]),
+      !api?.isStandalone && typeof api.limits === 'function' ? api.limits() : Promise.resolve(null),
+    ]);
+    if (aprRes.status === 'fulfilled' && Array.isArray(aprRes.value)) {
+      const nextApprovals = aprRes.value;
+      const nextCursor = keepCursorById(
+        approvalsState.approvals,
+        approvalsState.cursor,
+        nextApprovals,
+        (a) => a.id
+      );
+      approvalsState = {
+        ...approvalsState,
+        approvals: nextApprovals,
+        cursor: Math.max(0, nextCursor),
+      };
+    }
     if (!api?.isStandalone) {
-      const [aprRes, limRes] = await Promise.allSettled([
-        typeof api.listApprovals === 'function' ? api.listApprovals() : Promise.resolve([]),
-        typeof api.limits === 'function' ? api.limits() : Promise.resolve(null),
-      ]);
-      if (aprRes.status === 'fulfilled' && Array.isArray(aprRes.value)) {
-        const nextApprovals = aprRes.value;
-        const nextCursor = keepCursorById(
-          approvalsState.approvals,
-          approvalsState.cursor,
-          nextApprovals,
-          (a) => a.id
-        );
-        approvalsState = {
-          ...approvalsState,
-          approvals: nextApprovals,
-          cursor: Math.max(0, nextCursor),
-        };
-      }
       if (limRes.status === 'fulfilled') {
         limits = limRes.value ?? null;
       }
@@ -1251,8 +1251,11 @@ export async function runCockpit({
           busy = true;
           try {
             if (intent.type === 'approve') {
-              await api.answerApproval(intent.id, { allow: true });
-              statusMessage = `Approved ${intent.id}`;
+              await api.answerApproval(intent.id, {
+                allow: true,
+                ...(intent.always ? { always: true } : {}),
+              });
+              statusMessage = intent.always ? `Approved ${intent.id} for session` : `Approved ${intent.id}`;
             } else if (intent.type === 'deny') {
               await api.answerApproval(intent.id, {
                 allow: false,
