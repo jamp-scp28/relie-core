@@ -247,6 +247,28 @@ export function formatReminders(reminders) {
 }
 
 /**
+ * Format a list of memories.
+ * @param {Array<{ id: number, key: string, content: string, kind?: string, project?: string | null, repo?: string | null }>} memories
+ * @returns {string}
+ */
+export function formatMemories(memories) {
+  if (!Array.isArray(memories) || memories.length === 0) {
+    return '(no memories)';
+  }
+  return memories
+    .map((m) => {
+      const scope = m.repo
+        ? `repo:${m.repo}`
+        : m.project
+          ? `project:${m.project}`
+          : 'global';
+      const kindTag = m.kind && m.kind !== 'memory' ? ` [${m.kind}]` : '';
+      return `#${m.id} (${scope})${kindTag} ${m.key}: ${m.content}`;
+    })
+    .join('\n');
+}
+
+/**
  * Format a CLI command result object for display.
  * @param {{ kind: string, data: any }} result
  * @param {{ json?: boolean }} [options]
@@ -311,6 +333,21 @@ export function formatResult(result, { json = false } = {}) {
         : `Reopened reminder #${data.id}`;
     case 'reminder:rm':
       return `Removed reminder #${data.id}`;
+
+    case 'memory:list':
+      return formatMemories(data);
+    case 'memory:save': {
+      const scope = data.repo
+        ? `repo:${data.repo}`
+        : data.project
+          ? `project:${data.project}`
+          : 'global';
+      return `Saved memory #${data.id} (${scope}) ${data.key}`;
+    }
+    case 'memory:rm':
+      return data.id != null
+        ? `Removed memory #${data.id}`
+        : `Removed memory "${data.key}"`;
 
     default:
       return formatJson(data);

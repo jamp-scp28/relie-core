@@ -44,6 +44,7 @@ Commands:
                                          Manage projects and item associations
   note list|add|edit|rm                  Manage workspace notes
   reminder list|add|done|rm              Manage reminders and tasks
+  memory list|save|rm                    Manage persistent memories
 
 Global options:
   --json                 Output JSON
