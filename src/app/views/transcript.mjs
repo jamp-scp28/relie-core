@@ -10,13 +10,6 @@ const ANSI = {
   magenta: '\x1b[35m',
 };
 
-const ROLE_COLORS = {
-  user: ANSI.cyan,
-  assistant: ANSI.green,
-  system: ANSI.yellow,
-  tool: ANSI.magenta,
-};
-
 const HEADER_LINES = 2;
 const FOOTER_LINES = 2;
 const DEFAULT_WIDTH = 80;
@@ -80,10 +73,17 @@ export function wrapText(text, width) {
   return out;
 }
 
-function formatRoleLabel(role) {
-  const name = String(role || 'unknown');
-  const color = ROLE_COLORS[name.toLowerCase()] ?? ANSI.yellow;
-  return `${ANSI.bold}${color}${name}:${ANSI.reset}`;
+// Each role gets a gutter instead of a label line: user turns carry a coloured bar on every line so
+// they read as one block; other roles get a single quiet marker on their first line.
+const ROLE_GUTTERS = {
+  user: { first: '▎ ', rest: '▎ ', color: ANSI.cyan, every: true },
+  assistant: { first: '● ', rest: '  ', color: ANSI.dim },
+  system: { first: '· ', rest: '  ', color: ANSI.yellow },
+  tool: { first: '· ', rest: '  ', color: ANSI.magenta },
+};
+
+function gutterFor(role) {
+  return ROLE_GUTTERS[String(role || '').toLowerCase()] ?? ROLE_GUTTERS.system;
 }
 
 // Context blocks Relie appends to a user prompt for the agent (goal recap, approved step, worker brief).
@@ -109,7 +109,7 @@ export function stripRelieContext(text) {
 }
 
 /**
- * Builds the wrapped, role-labelled body lines for a list of turns.
+ * Builds the wrapped body lines for a list of turns, each marked by its role gutter.
  */
 export function buildTranscriptLines(turns, width = DEFAULT_WIDTH) {
   const list = Array.isArray(turns) ? turns : [];
@@ -122,12 +122,20 @@ export function buildTranscriptLines(turns, width = DEFAULT_WIDTH) {
 
   for (let i = 0; i < list.length; i += 1) {
     const turn = list[i] ?? {};
-    lines.push(formatRoleLabel(turn.role));
-    const body = String(turn.role ?? '').toLowerCase() === 'user' ? stripRelieContext(turn.text) : turn.text ?? '';
+    const role = String(turn.role ?? '').toLowerCase();
+    const gutter = gutterFor(role);
+    const body = role === 'user' ? stripRelieContext(turn.text) : turn.text ?? '';
     const wrapped = renderMarkdown(body, contentWidth).split('\n');
-    for (const w of wrapped) {
-      lines.push(w === '' ? '' : `  ${w}`);
-    }
+    while (wrapped.length > 1 && wrapped[wrapped.length - 1] === '') wrapped.pop();
+    wrapped.forEach((w, j) => {
+      if (j === 0) {
+        lines.push(`${gutter.color}${gutter.first}${ANSI.reset}${w}`);
+      } else if (gutter.every) {
+        lines.push(`${gutter.color}${gutter.rest}${ANSI.reset}${w}`);
+      } else {
+        lines.push(w === '' ? '' : `${gutter.rest}${w}`);
+      }
+    });
     if (i < list.length - 1) {
       lines.push('');
     }
@@ -146,7 +154,7 @@ function truncatePlain(str, maxWidth) {
 /**
  * Pure renderer for the session transcript view.
  * Returns an ANSI frame string with header (title/engine/status),
- * role-labelled word-wrapped turns, and footer.
+ * word-wrapped turns marked by role gutters, and footer.
  */
 export function renderTranscript({
   session = {},

@@ -50,9 +50,10 @@ describe('renderTranscript', () => {
     assert.match(lines[0], /Auth middleware \[claude\] \(running\)/);
     assert.match(lines[19], /^↑\/↓ scroll · Enter chat/);
 
-    assert.ok(lines.some((l) => l === 'user:'));
-    assert.ok(lines.some((l) => l === 'assistant:'));
-    assert.ok(lines.some((l) => l === 'tool:'));
+    assert.ok(lines.some((l) => l.startsWith('▎ Please inspect')), 'user turn carries the bar gutter');
+    assert.ok(lines.some((l) => l.startsWith('● The middleware')), 'assistant turn carries the dot marker');
+    assert.ok(lines.some((l) => l.startsWith('· supercal')), 'tool turn carries the quiet marker');
+    assert.ok(!lines.some((l) => /^(user|assistant|tool):$/.test(l)), 'no role label lines');
 
     for (const line of lines) {
       assert.ok(line.length <= 40, `line exceeded width 40: ${line}`);
@@ -116,8 +117,8 @@ describe('renderTranscript', () => {
       })
     );
 
-    assert.equal(top[2], 'user:');
-    assert.notEqual(scrolled[2], 'user:');
+    assert.match(top[2], /^▎ Please/);
+    assert.doesNotMatch(scrolled[2], /^▎ Please/);
     assert.equal(bottomA, bottomB);
   });
 
@@ -138,8 +139,7 @@ describe('renderTranscript', () => {
     assert.match(joined, /\x1b\[33m/);
 
     const plain = stripAnsi(joined).split('\n');
-    assert.equal(plain[0], 'assistant:');
-    assert.ok(plain.includes('  Summary'));
+    assert.equal(plain[0], '● Summary');
     assert.ok(plain.includes('  Use bold and inline().'));
     assert.ok(plain.some((l) => l.includes('• first item')));
     assert.ok(plain.some((l) => l.includes('const x = 1;')));
@@ -207,6 +207,19 @@ describe('stripRelieContext', () => {
     assert.equal(stripRelieContext('see\n\n[1] option one'), 'see\n\n[1] option one');
     const onlyContext = '[Parallel batch worker #1 (wave 1) in isolated git worktree]';
     assert.equal(stripRelieContext(onlyContext), onlyContext);
+  });
+
+  it('puts the bar on every line of a wrapped user turn, but only marks the first assistant line', () => {
+    const plain = buildTranscriptLines([
+      { role: 'user', text: 'one two three four five six seven eight nine ten' },
+      { role: 'assistant', text: 'alpha beta gamma delta epsilon zeta eta theta' },
+    ], 20).map(stripAnsi);
+    const sep = plain.indexOf('');
+    const user = plain.slice(0, sep);
+    const assistant = plain.slice(sep + 1);
+    assert.ok(user.length > 1 && user.every((l) => l.startsWith('▎ ')));
+    assert.ok(assistant[0].startsWith('● '));
+    assert.ok(assistant.length > 1 && assistant.slice(1).every((l) => l.startsWith('  ')));
   });
 
   it('hides the context only in user turns of the transcript', () => {

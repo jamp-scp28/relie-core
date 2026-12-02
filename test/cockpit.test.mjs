@@ -284,10 +284,8 @@ describe('runCockpit', () => {
     stdin.write('v');
     await tick();
     assert.match(stripAnsi(output), /Open Session \[claude\]/);
-    assert.match(stripAnsi(output), /user:/);
-    assert.match(stripAnsi(output), /Hello cockpit/);
-    assert.match(stripAnsi(output), /assistant:/);
-    assert.match(stripAnsi(output), /Hi there!/);
+    assert.match(stripAnsi(output), /▎ Hello cockpit/);
+    assert.match(stripAnsi(output), /● Hi there!/);
 
     // Esc returns to Sessions
     output = '';
