@@ -1,4 +1,4 @@
-import { renderMarkdownCached } from '../markdown.mjs';
+import { renderMarkdownCached, stripAnsi } from '../markdown.mjs';
 
 const ANSI = {
   reset: '\x1b[0m',
@@ -128,17 +128,13 @@ function renderTurnLines(turn, contentWidth, mdOpts) {
  * evicts every entry before it is reused, so each frame re-rendered the whole history.
  */
 export function createTranscriptCache() {
-  return { layout: null, turns: new Map(), lastList: null, lastLength: -1, lastLines: null };
+  return { layout: null, turns: new Map(), lastList: null, lastLength: -1, lastLines: null, lastOffsets: null };
 }
 
-/**
- * Builds the wrapped body lines for a list of turns, each marked by its role gutter.
- * With `cache` (from `createTranscriptCache`) the result is memoized: treat it as read-only.
- */
-export function buildTranscriptLines(turns, width = DEFAULT_WIDTH, { baseDirs, cache } = {}) {
+function buildTranscriptLayout(turns, width = DEFAULT_WIDTH, { baseDirs, cache } = {}) {
   const list = Array.isArray(turns) ? turns : [];
   if (list.length === 0) {
-    return [`${ANSI.dim}(no turns)${ANSI.reset}`];
+    return { lines: [`${ANSI.dim}(no turns)${ANSI.reset}`], offsets: [] };
   }
 
   const contentWidth = Math.max(1, Math.floor(width || DEFAULT_WIDTH) - 2);
@@ -150,14 +146,19 @@ export function buildTranscriptLines(turns, width = DEFAULT_WIDTH, { baseDirs, c
       cache.layout = layout;
       cache.turns = new Map();
       cache.lastList = null;
+      cache.lastOffsets = null;
     }
     // Same array, same length: nothing to re-render (the chat keeps turn arrays stable between polls).
-    if (cache.lastList === list && cache.lastLength === list.length && cache.lastLines) return cache.lastLines;
+    if (cache.lastList === list && cache.lastLength === list.length && cache.lastLines && cache.lastOffsets) {
+      return { lines: cache.lastLines, offsets: cache.lastOffsets };
+    }
   }
 
   const lines = [];
+  const offsets = [];
   const used = cache ? new Map() : null;
   for (let i = 0; i < list.length; i += 1) {
+    offsets.push(lines.length);
     const turn = list[i] ?? {};
     let turnLines;
     if (cache) {
@@ -179,8 +180,55 @@ export function buildTranscriptLines(turns, width = DEFAULT_WIDTH, { baseDirs, c
     cache.lastList = list;
     cache.lastLength = list.length;
     cache.lastLines = lines;
+    cache.lastOffsets = offsets;
   }
-  return lines;
+  return { lines, offsets };
+}
+
+/**
+ * Builds the wrapped body lines for a list of turns, each marked by its role gutter.
+ * With `cache` (from `createTranscriptCache`) the result is memoized: treat it as read-only.
+ */
+export function buildTranscriptLines(turns, width = DEFAULT_WIDTH, opts = {}) {
+  return buildTranscriptLayout(turns, width, opts ?? {}).lines;
+}
+
+/**
+ * Returns the 0-based starting line index in `buildTranscriptLines` for each turn.
+ */
+export function findTurnOffsets(turns, width = DEFAULT_WIDTH, opts = {}) {
+  return buildTranscriptLayout(turns, width, opts ?? {}).offsets;
+}
+
+/**
+ * Returns 0-based indices of lines whose visible text matches `query` (case-insensitive).
+ */
+export function findTranscriptMatches(lines, query) {
+  if (!Array.isArray(lines) || lines.length === 0) return [];
+  const needle = String(query ?? '').toLowerCase();
+  if (!needle) return [];
+  const matches = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const plain = stripAnsi(lines[i] ?? '').toLowerCase();
+    if (plain.includes(needle)) {
+      matches.push(i);
+    }
+  }
+  return matches;
+}
+
+/**
+ * Returns the text of the latest non-empty assistant turn, or `''` if none exists.
+ */
+export function lastAssistantReply(turns) {
+  const list = Array.isArray(turns) ? turns : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const turn = list[i];
+    if (String(turn?.role ?? '').toLowerCase() !== 'assistant') continue;
+    const text = String(turn?.text ?? '');
+    if (text.trim()) return text;
+  }
+  return '';
 }
 
 function truncatePlain(str, maxWidth) {

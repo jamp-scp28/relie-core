@@ -35,30 +35,38 @@ export function newComposer({
   text = '',
   goalId = null,
   goalLabel = '',
+  draft = null,
 } = {}) {
-  const resolvedEngine = ENGINES.includes(engine) ? engine : 'claude';
+  const hasDraft = Boolean(draft && typeof draft === 'object');
+  const draftHasProject = hasDraft && 'project' in draft;
+  const effectiveEngine = hasDraft && draft.engine !== undefined ? draft.engine : engine;
+  const effectiveModel = hasDraft && draft.model !== undefined ? draft.model : model;
+  const effectiveProject = draftHasProject ? draft.project : project;
+  const effectiveText = hasDraft && draft.text != null ? String(draft.text) : text;
+
+  const resolvedEngine = ENGINES.includes(effectiveEngine) ? effectiveEngine : 'claude';
   const mergedModels = {
     claude: [{ id: '', label: 'Default (CLI)' }, ...(models.claude ?? [])],
     agy: [{ id: '', label: 'Default (CLI)' }, ...(models.agy ?? [])],
   };
   const modelList = mergedModels[resolvedEngine] ?? [];
-  const wantedModel = model ?? '';
+  const wantedModel = effectiveModel ?? '';
   const matchedModelIdx = wantedModel ? modelList.findIndex((m) => m.id === wantedModel) : 0;
   const modelIdx = matchedModelIdx >= 0 ? matchedModelIdx : 0;
 
-  const prefer = preferProject ?? project ?? null;
+  const prefer = preferProject ?? effectiveProject ?? null;
   const rest = [...new Set(projects.filter(Boolean))].sort((a, b) => a.localeCompare(b));
   const ordered = prefer ? [prefer, ...rest.filter((p) => p.toLowerCase() !== prefer.toLowerCase())] : rest;
   const allProjects = [AUTO_PROJECT, ...ordered];
   let projectIdx = 0;
-  if (project) {
-    const idx = allProjects.findIndex((p) => p.toLowerCase() === project.toLowerCase());
+  if (effectiveProject) {
+    const idx = allProjects.findIndex((p) => p.toLowerCase() === effectiveProject.toLowerCase());
     if (idx >= 0) projectIdx = idx;
-  } else if (goalId != null && preferProject) {
+  } else if (goalId != null && preferProject && !draftHasProject) {
     projectIdx = 1;
   }
   return {
-    input: emptyInput(text),
+    input: emptyInput(effectiveText),
     engine: resolvedEngine,
     models: mergedModels,
     modelIdx,
@@ -68,6 +76,22 @@ export function newComposer({
     goalLabel: goalLabel ?? '',
     history: null,
     error: '',
+  };
+}
+
+/**
+ * Extracts a restorable draft `{ text, engine, model, project }` from composer state,
+ * or `null` when the prompt text is empty/cleared.
+ */
+export function extractDraft(c) {
+  const text = c?.input?.text ?? '';
+  if (!String(text).trim()) return null;
+  const project = currentProject(c);
+  return {
+    text,
+    engine: c.engine,
+    model: currentModel(c).id,
+    project: project === AUTO_PROJECT ? null : project,
   };
 }
 

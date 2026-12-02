@@ -231,6 +231,64 @@ export function collectRecentAssistantLinks(turns = [], limit = 5) {
   return out;
 }
 
+const ANSI_SEQ_RE = /(\x1b\[[0-9;]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+
+function stripAnsiText(text) {
+  return String(text ?? '').replace(ANSI_SEQ_RE, '');
+}
+
+function highlightMatchLine(line, query) {
+  const q = String(query ?? '').trim();
+  if (!q) return line;
+  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(escaped, 'gi');
+  const parts = String(line ?? '').split(ANSI_SEQ_RE);
+  for (let i = 0; i < parts.length; i += 2) {
+    parts[i] = parts[i].replace(re, (m) => `\x1b[7m${m}\x1b[27m`);
+  }
+  return parts.join('');
+}
+
+/** Returns the text of the most recent non-empty assistant turn, or `null`. */
+export function lastAssistantReply(turns = []) {
+  const list = Array.isArray(turns) ? turns : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const turn = list[i];
+    if (String(turn?.role ?? '').toLowerCase() === 'assistant') {
+      const text = String(turn?.text ?? '');
+      if (text.trim()) return text;
+    }
+  }
+  return null;
+}
+
+/** Returns the 0-based starting line index in `buildTranscriptLines` for each turn. */
+export function findTurnOffsets(turns = [], width = 80, { baseDirs } = {}) {
+  const list = Array.isArray(turns) ? turns : [];
+  if (list.length === 0) return [];
+  const offsets = [];
+  let line = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    offsets.push(line);
+    const turnLines = buildTranscriptLines([list[i]], width, { baseDirs });
+    line += turnLines.length + (i < list.length - 1 ? 1 : 0);
+  }
+  return offsets;
+}
+
+/** Returns 0-based line indices in `lines` matching `query` (case-insensitive, ANSI-stripped). */
+export function findTranscriptMatches(lines = [], query = '') {
+  const q = String(query ?? '').trim().toLowerCase();
+  if (!q || !Array.isArray(lines)) return [];
+  const matches = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (stripAnsiText(lines[i]).toLowerCase().includes(q)) {
+      matches.push(i);
+    }
+  }
+  return matches;
+}
+
 /** Pure key handler for the full-body file preview overlay. */
 export function filePreviewKey(state = {}, key = {}, { height = 24, total = Number.POSITIVE_INFINITY } = {}) {
   const isObj = key && typeof key === 'object';
@@ -295,6 +353,7 @@ export function renderChat({
   linkPicker = null,
   filePreview = null,
   history = null,
+  search = null,
   previewCache = null,
   workspace = null,
   baseDirs = null,
@@ -384,16 +443,26 @@ export function renderChat({
 
   const popup = renderSuggestions(input, sources, { width: w });
   const historyLines = history ? renderHistoryPicker(history, { width: w }).split('\n') : [];
+  const searchLines = [];
+  if (search) {
+    const countLabel = search.query
+      ? (search.matches?.length > 0 ? `${(search.index ?? 0) + 1}/${search.matches.length}` : '0/0')
+      : '';
+    searchLines.push(
+      `${ANSI.cyan}Search:${ANSI.reset} ${search.query ?? ''}${search.editing ? '▌' : ''} ${ANSI.dim}${countLabel ? `(${countLabel}) ` : ''}· n/N jump · Enter lock · Esc close${ANSI.reset}`,
+    );
+  }
   const footer = [
     rule,
     ...queueLines,
     ...approvalBanner,
     ...historyLines,
+    ...searchLines,
     ...renderInputLines(input, { width: w, placeholder: running ? 'Message (queues after the current turn)…' : 'Message…  /skill  @repo' }),
     ...popup,
     status
       ? `${ANSI.yellow}${status}${ANSI.reset}`
-      : `${ANSI.dim}Enter send · Ctrl+O links · Alt+V/Ctrl+V paste · /stop /close /queue /goal · PgUp/PgDn scroll · Esc close${ANSI.reset}`,
+      : `${ANSI.dim}Enter send · Ctrl+F search · Ctrl+R history · Ctrl+Y copy · Ctrl+O links · Ctrl+A approvals · [/] turns · /stop /close /queue /goal /approvals /remember · PgUp/PgDn scroll · Esc close${ANSI.reset}`,
   ];
   const bodyHeight = Math.max(1, h - header.length - footer.length);
   const effectiveBaseDirs = baseDirs ?? buildBaseDirs(session, workspace);
@@ -433,6 +502,14 @@ export function renderChat({
     ...base.slice(start, Math.min(end, base.length)),
     ...tail.slice(Math.max(0, start - base.length), Math.max(0, end - base.length)),
   ];
+  if (search?.query && Array.isArray(search.matches) && search.matches.length > 0) {
+    const matchSet = new Set(search.matches);
+    for (let i = 0; i < body.length; i += 1) {
+      if (matchSet.has(start + i)) {
+        body[i] = highlightMatchLine(body[i], search.query);
+      }
+    }
+  }
   while (body.length < bodyHeight) body.unshift('');
   if (layout && typeof layout === 'object') {
     layout.total = total;
@@ -499,6 +576,7 @@ export async function runChat({
   let linkPicker = null;
   let filePreview = null;
   let history = null;
+  let search = null;
   const historyStore = injectedHistoryStore ?? createHistoryStore({ file: defaultHistoryPath() });
   const previewCache = createPreviewCache({ max: 16 });
 
@@ -527,6 +605,7 @@ export async function runChat({
       linkPicker,
       filePreview,
       history,
+      search,
       previewCache,
       workspace,
       baseDirs: buildBaseDirs(session, workspace),
@@ -562,6 +641,59 @@ export async function runChat({
   const scrollBy = (delta) => {
     const max = Number.isFinite(layout.maxScroll) ? layout.maxScroll : Number.POSITIVE_INFINITY;
     scroll = Math.max(0, Math.min(scroll + delta, max));
+  };
+
+  const scrollToLine = (lineIdx, { center = false } = {}) => {
+    const bodyHeight = layout.bodyHeight || Math.max(1, (stdout.rows || 24) - 8);
+    const total = layout.total ?? 0;
+    const maxScroll = Math.max(0, total - bodyHeight);
+    const targetStart = center ? Math.max(0, lineIdx - Math.floor(bodyHeight / 2)) : lineIdx;
+    scroll = Math.max(0, Math.min(total - bodyHeight - targetStart, maxScroll));
+  };
+
+  const updateSearchMatches = (query) => {
+    const w = Math.max(30, stdout.columns || 80);
+    const lines = buildTranscriptLines(displayedTurns, w, {
+      baseDirs: buildBaseDirs(session, workspace),
+      cache: transcriptCache,
+    });
+    const matches = findTranscriptMatches(lines, query);
+    search = { query, matches, index: 0, editing: true };
+    if (matches.length > 0) scrollToLine(matches[0], { center: true });
+  };
+
+  const jumpSearchMatch = (step) => {
+    if (!search || !Array.isArray(search.matches) || search.matches.length === 0) return;
+    const len = search.matches.length;
+    const nextIdx = (((search.index ?? 0) + step) % len + len) % len;
+    search = { ...search, index: nextIdx };
+    scrollToLine(search.matches[nextIdx], { center: true });
+  };
+
+  const jumpTurn = (step) => {
+    const w = Math.max(30, stdout.columns || 80);
+    const offsets = findTurnOffsets(displayedTurns, w, { baseDirs: buildBaseDirs(session, workspace) });
+    if (offsets.length === 0) return;
+    const bodyHeight = layout.bodyHeight || Math.max(1, (stdout.rows || 24) - 8);
+    const total = layout.total ?? 0;
+    const maxScroll = Math.max(0, total - bodyHeight);
+    const s = Math.max(0, Math.min(scroll, maxScroll));
+    const topLine = Math.max(0, total - s - bodyHeight);
+    if (step < 0) {
+      let target = null;
+      for (let i = offsets.length - 1; i >= 0; i -= 1) {
+        if (offsets[i] < topLine) {
+          target = offsets[i];
+          break;
+        }
+      }
+      if (target !== null) scrollToLine(target);
+      else scroll = maxScroll;
+    } else {
+      const target = offsets.find((o) => o > topLine);
+      if (target !== undefined) scrollToLine(target);
+      else scroll = 0;
+    }
   };
 
   const syncApprovals = async () => {
@@ -1098,6 +1230,54 @@ export async function runChat({
         return draw();
       }
 
+      if (normKey.ctrl && normKey.name === 'y') {
+        const reply = lastAssistantReply(dbTurns);
+        if (reply) {
+          stdout.write(osc52Copy(reply));
+          status = `Copied last reply (${reply.length} chars)`;
+        } else {
+          status = 'No assistant reply to copy';
+        }
+        return draw();
+      }
+
+      if (normKey.ctrl && normKey.name === 'f') {
+        search = { query: '', matches: [], index: 0, editing: true };
+        return draw();
+      }
+
+      if (search?.editing) {
+        if (normKey.name === 'escape') {
+          search = null;
+        } else if (normKey.name === 'return' || normKey.name === 'enter' || str === '\r' || str === '\n') {
+          search = search.query ? { ...search, editing: false } : null;
+        } else if (normKey.name === 'backspace' || str === '\x7f' || str === '\b') {
+          updateSearchMatches(search.query.slice(0, -1));
+        } else if (str && !normKey.ctrl && !normKey.meta && str >= ' ') {
+          updateSearchMatches(`${search.query}${str}`);
+        }
+        return draw();
+      }
+
+      if (search && !search.editing) {
+        if (normKey.name === 'escape') {
+          search = null;
+          return draw();
+        }
+        if (!normKey.ctrl && !normKey.meta && str === 'n') {
+          jumpSearchMatch(1);
+          return draw();
+        }
+        if (!normKey.ctrl && !normKey.meta && str === 'N') {
+          jumpSearchMatch(-1);
+          return draw();
+        }
+        if (!normKey.ctrl && !normKey.meta && str === '/' && !input.text) {
+          search = { ...search, editing: true };
+          return draw();
+        }
+      }
+
       if (isPasteShortcut(str, normKey)) {
         await applyClipboardPaste();
         return;
@@ -1106,6 +1286,20 @@ export async function runChat({
       const open = suggestions(input, sources).items.length > 0;
       if (!open) {
         if (normKey.name === 'escape' && !input.text) return stop();
+        if (!input.text && !normKey.ctrl && !normKey.meta) {
+          if (str === '/' && scroll > 0) {
+            search = { query: '', matches: [], index: 0, editing: true };
+            return draw();
+          }
+          if (str === '[') {
+            jumpTurn(-1);
+            return draw();
+          }
+          if (str === ']') {
+            jumpTurn(1);
+            return draw();
+          }
+        }
         const page = Math.max(1, (layout.bodyHeight || (stdout.rows || 24) - 8) - 2);
         const scrollKeys = { pageup: page, pagedown: -page, home: 1e9, end: -1e9 };
         // The prompt has no cursor movement, so Up/Down (and a mouse wheel, which terminals
