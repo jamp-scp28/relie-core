@@ -26,7 +26,26 @@ import {
   setGoalStatus,
   updateGoal as updateGoalDb,
 } from './db/goals.mjs';
-import { projectItemsOf } from './db/projects.mjs';
+import {
+  deleteProject as deleteProjectDb,
+  listProjectMeta,
+  projectItemsOf,
+  renameProject as renameProjectDb,
+  setProjectMeta,
+  tagProjectItem as tagProjectItemDb,
+  untagProjectItem as untagProjectItemDb,
+} from './db/projects.mjs';
+import {
+  addNote as addNoteDb,
+  deleteNote as deleteNoteDb,
+  listNotes as listNotesDb,
+  updateNote as updateNoteDb,
+} from './db/notes.mjs';
+import {
+  addTask as addTaskDb,
+  deleteTask as deleteTaskDb,
+  updateTask as updateTaskDb,
+} from './db/tasks.mjs';
 import {
   createSession as createSessionDb,
   getSession,
@@ -534,6 +553,99 @@ export function createStandaloneApi({
 
     links: async () => readLinks(),
 
+    addLink: async (name, path, { project = null } = {}) => {
+      const clean = String(name ?? '').trim().replace(/^@+/, '');
+      if (!clean) throw new RelieApiError('Link name cannot be empty', 400);
+      if (!path) throw new RelieApiError('Link path cannot be empty', 400);
+      const now = new Date().toISOString();
+      db.prepare('INSERT OR REPLACE INTO links (name, path, created_at) VALUES (?1, ?2, ?3)').run(
+        clean,
+        String(path),
+        now,
+      );
+      if (project) tagProjectItemDb(db, { kind: 'link', ref: clean, project });
+      return { name: clean, path: String(path), project: project ?? null };
+    },
+
+    updateLink: async (name, { path, project, rename } = {}) => {
+      const clean = String(name ?? '').trim().replace(/^@+/, '');
+      const existing = db.prepare('SELECT name, path FROM links WHERE name = ?1 COLLATE NOCASE').get(clean);
+      if (!existing) throw new RelieApiError(`Link @${clean} not found`, 404);
+      const nextName = rename ? String(rename).trim().replace(/^@+/, '') : existing.name;
+      const nextPath = path !== undefined ? String(path) : existing.path;
+      db.prepare('UPDATE links SET name = ?2, path = ?3 WHERE name = ?1').run(existing.name, nextName, nextPath);
+      if (rename && nextName !== existing.name) {
+        db.prepare("UPDATE project_items SET ref = ?2 WHERE kind = 'link' AND ref = ?1").run(existing.name, nextName);
+      }
+      if (project !== undefined) {
+        tagProjectItemDb(db, { kind: 'link', ref: nextName, project });
+      }
+      return { name: nextName, path: nextPath };
+    },
+
+    deleteLink: async (name) => {
+      const clean = String(name ?? '').trim().replace(/^@+/, '');
+      const res = db.prepare('DELETE FROM links WHERE name = ?1 COLLATE NOCASE').run(clean);
+      if (res.changes === 0) throw new RelieApiError(`Link @${clean} not found`, 404);
+      db.prepare("DELETE FROM project_items WHERE kind = 'link' AND ref = ?1 COLLATE NOCASE").run(clean);
+      return { ok: true };
+    },
+
+    listProjects: async () => listProjectMeta(db),
+
+    setProject: async (name, { category, archived } = {}) => {
+      setProjectMeta(db, { name, category, archived });
+      return { ok: true, name };
+    },
+
+    renameProject: async (oldName, newName) => {
+      renameProjectDb(db, oldName, newName);
+      return { ok: true, oldName, newName };
+    },
+
+    deleteProject: async (name) => {
+      deleteProjectDb(db, name);
+      return { ok: true, name };
+    },
+
+    tagProjectItem: async ({ kind, ref, project }) => {
+      tagProjectItemDb(db, { kind, ref, project });
+      return { ok: true };
+    },
+
+    untagProjectItem: async ({ kind, ref, project }) => {
+      untagProjectItemDb(db, { kind, ref, project });
+      return { ok: true };
+    },
+
+    listNotes: async () => listNotesDb(db),
+
+    addNote: async (text) => {
+      try {
+        const id = addNoteDb(db, text);
+        return { id };
+      } catch (err) {
+        throw new RelieApiError(err.message, 400);
+      }
+    },
+
+    updateNote: async (id, text) => {
+      try {
+        const ok = updateNoteDb(db, Number(id), text);
+        if (!ok) throw new RelieApiError(`Note #${id} not found`, 404);
+        return { ok: true };
+      } catch (err) {
+        if (err instanceof RelieApiError) throw err;
+        throw new RelieApiError(err.message, 400);
+      }
+    },
+
+    deleteNote: async (id) => {
+      const ok = deleteNoteDb(db, Number(id));
+      if (!ok) throw new RelieApiError(`Note #${id} not found`, 404);
+      return { ok: true };
+    },
+
     plugins: async () => listWorkspacePlugins(workspace),
 
     patchSettings: async (patch = {}) => {
@@ -793,6 +905,23 @@ export function createStandaloneApi({
         )
         .all()
         .map((r) => ({ ...r }));
+    },
+
+    addTask: async (input = {}) => {
+      const id = addTaskDb(db, input);
+      return { id };
+    },
+
+    updateTask: async (id, patch = {}) => {
+      const ok = updateTaskDb(db, Number(id), patch);
+      if (!ok) throw new RelieApiError(`Task #${id} not found`, 404);
+      return { ok: true };
+    },
+
+    deleteTask: async (id) => {
+      const ok = deleteTaskDb(db, Number(id));
+      if (!ok) throw new RelieApiError(`Task #${id} not found`, 404);
+      return { ok: true };
     },
 
     completeTask: async (id, done = true) => {

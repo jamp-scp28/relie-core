@@ -1,6 +1,9 @@
 import { resolve } from 'node:path';
-import { parseArgs } from 'node:util';
+import { parseArgs as nodeParseArgs } from 'node:util';
 import { dbPath, findWorkspace } from '../../domain/paths.mjs';
+import { CLI_COMMANDS, formatHelp as configFormatHelp, parseArgs } from './config-args.mjs';
+
+export { CLI_COMMANDS, parseArgs };
 
 export class CliError extends Error {
   constructor(message, exitCode = 1) {
@@ -16,7 +19,7 @@ Commands:
   ls                                     Show category -> project -> session tree
   sessions [--open|--closed] [-q <text>] List sessions
   session <id>                           Show session details and turns
-  cockpit [--snapshot] [--tab <t>]      Open interactive cockpit (goals|sessions); ? lists its keys
+  cockpit [--snapshot] [--tab <t>]      Open interactive cockpit (goals|sessions|config); ? lists its keys
   chat <id>                              Chat window for a session (live transcript + send box)
   resume <id>                            Resume a Claude session in this terminal
   goal list                              List goals and groups
@@ -36,6 +39,11 @@ Commands:
   step approve|dismiss <id>              Approve or dismiss a step proposal
   brief [--project <p>] [--goal <id>]    Print the agent brief
         [--only <list>] [--since <days>] [--all] [--tldr]
+  link list|add|add-each|set|rm          Manage folder links (@name -> path)
+  project list|add|set|rename|rm|link|unlink
+                                         Manage projects and item associations
+  note list|add|edit|rm                  Manage workspace notes
+  reminder list|add|done|rm              Manage reminders and tasks
 
 Global options:
   --json                 Output JSON
@@ -71,10 +79,18 @@ const CLI_OPTIONS = {
   review: { type: 'string' },
 };
 
+/** Formats help text globally or for a specific config command. */
+export function formatHelp(command) {
+  if (command && CLI_COMMANDS[command]) {
+    return configFormatHelp(command);
+  }
+  return HELP_TEXT;
+}
+
 /** Parses CLI argv using `node:util` `parseArgs`. */
 export function parseCliArgs(argv) {
   try {
-    const { values, positionals } = parseArgs({
+    const { values, positionals } = nodeParseArgs({
       args: argv,
       options: CLI_OPTIONS,
       allowPositionals: true,

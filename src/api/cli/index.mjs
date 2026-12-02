@@ -1,7 +1,31 @@
 import { dirname, resolve } from 'node:path';
 import { openDb } from '../../infra/db/mod.mjs';
-import { CliError, HELP_TEXT, parseCliArgs, resolveDbPath } from './args.mjs';
-import { dispatchCommand, isReadOnlyCommand } from './commands.mjs';
+import {
+  CLI_COMMANDS,
+  CliError,
+  HELP_TEXT,
+  formatHelp,
+  parseArgs,
+  parseCliArgs,
+  resolveDbPath,
+} from './args.mjs';
+import { dispatchCommand, executeCommand, isReadOnlyCommand } from './commands.mjs';
+import { formatResult } from './format.mjs';
+
+function detectConfigCommand(argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const tok = argv[i];
+    if (tok === '--') break;
+    if (tok.startsWith('-')) {
+      if ((tok === '--db' || tok === '--workspace' || tok === '-w') && i + 1 < argv.length) {
+        i += 1;
+      }
+      continue;
+    }
+    return Object.hasOwn(CLI_COMMANDS, tok) ? tok : null;
+  }
+  return null;
+}
 
 /**
  * Runs the `relie` CLI with the given argv and optional I/O / DB overrides.
@@ -23,6 +47,32 @@ export async function runCli(
 ) {
   let openedDb = null;
   try {
+    if (detectConfigCommand(argv)) {
+      const parsed = parseArgs(argv);
+      if (parsed.help) {
+        stdout.write(formatHelp(parsed.command));
+        return 0;
+      }
+      let db = providedDb;
+      let workspace = parsed.global.workspace ? resolve(cwd, parsed.global.workspace) : cwd;
+      if (!db) {
+        const path = resolveDbPath({
+          db: parsed.global.db,
+          workspace: parsed.global.workspace,
+          env,
+          cwd,
+        });
+        const readonly = isReadOnlyCommand([parsed.command, parsed.subcommand], parsed.global);
+        openedDb = openDb(path, { readonly });
+        db = openedDb;
+        workspace = dirname(path);
+      }
+      const result = executeCommand(parsed, { db, cwd: workspace });
+      const output = formatResult(result, { json: parsed.global.json });
+      if (output) stdout.write(output.endsWith('\n') ? output : `${output}\n`);
+      return 0;
+    }
+
     const parsed = parseCliArgs(argv);
     if (parsed.values.help || parsed.positionals.length === 0) {
       stdout.write(HELP_TEXT);

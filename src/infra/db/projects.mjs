@@ -152,6 +152,81 @@ export function tagProjectItem(db, { kind, ref, project }) {
   }
 }
 
+/** Removes an item from a specific project (case-insensitive project match). */
+export function untagProjectItem(db, { kind, ref, project }) {
+  db.prepare('DELETE FROM project_items WHERE kind = ?1 AND ref = ?2 AND project = ?3 COLLATE NOCASE').run(
+    kind,
+    ref,
+    project
+  );
+}
+
+/** Lists every item filed under a project, ordered by project, kind, ref. */
+export function listProjectItems(db) {
+  return db
+    .prepare('SELECT kind, ref, project FROM project_items ORDER BY project, kind, ref')
+    .all()
+    .map((r) => ({ kind: r.kind, ref: r.ref, project: r.project }));
+}
+
+/**
+ * Upserts a project's category and/or archived flag (clearing any soft-delete),
+ * preserving existing values when `category` or `archived` are null/undefined.
+ */
+export function setProjectMeta(db, { name, category, archived, now = new Date().toISOString() }) {
+  const existing = db
+    .prepare('SELECT category, archived != 0 AS archived, deleted != 0 AS deleted FROM projects WHERE name = ?1 COLLATE NOCASE')
+    .get(name);
+  const cat = category ?? existing?.category ?? '';
+  const arch = archived != null ? Boolean(archived) : Boolean(existing && existing.archived && !existing.deleted);
+  db.prepare(
+    `INSERT INTO projects (name, category, archived, deleted, updated_at) VALUES (?1, ?2, ?3, 0, ?4)
+     ON CONFLICT(name) DO UPDATE SET category = excluded.category, archived = excluded.archived, deleted = 0, updated_at = excluded.updated_at`
+  ).run(name, cat, arch ? 1 : 0, now);
+}
+
+/** Soft-deletes a project while preserving all sessions, goals, and items for relinking. */
+export function deleteProject(db, name, now = new Date().toISOString()) {
+  db.prepare(
+    `INSERT INTO projects (name, deleted, updated_at) VALUES (?1, 1, ?2)
+     ON CONFLICT(name) DO UPDATE SET deleted = 1, updated_at = excluded.updated_at`
+  ).run(name, now);
+}
+
+/**
+ * Renames (or merges) a project across `projects` and all referencing tables
+ * (`sessions`, `project_items`, `goals`, `tasks`, `jobs`, `parked`, `declined`).
+ */
+export function renameProject(db, oldName, newName, now = new Date().toISOString()) {
+  if (oldName.toLowerCase() !== newName.toLowerCase()) {
+    db.prepare('DELETE FROM projects WHERE name = ?1 COLLATE NOCASE AND deleted != 0').run(newName);
+    // Merging into a live project: target keeps its own metadata; old row goes.
+    db.prepare(
+      'DELETE FROM projects WHERE name = ?1 COLLATE NOCASE AND EXISTS (SELECT 1 FROM projects WHERE name = ?2 COLLATE NOCASE)'
+    ).run(oldName, newName);
+  }
+  const res = db
+    .prepare('UPDATE projects SET name = ?2, deleted = 0, updated_at = ?3 WHERE name = ?1 COLLATE NOCASE')
+    .run(oldName, newName, now);
+  if (res.changes === 0) {
+    db.prepare('INSERT OR IGNORE INTO projects (name, deleted, updated_at) VALUES (?1, 0, ?2)').run(newName, now);
+  }
+  db.prepare('UPDATE sessions SET project = ?2 WHERE project = ?1 COLLATE NOCASE').run(oldName, newName);
+  db.prepare('UPDATE OR IGNORE project_items SET project = ?2 WHERE project = ?1 COLLATE NOCASE').run(oldName, newName);
+  db.prepare('DELETE FROM project_items WHERE project = ?1 COLLATE NOCASE AND project != ?2').run(oldName, newName);
+  db.prepare("UPDATE OR IGNORE project_items SET ref = ?2 WHERE kind = 'project' AND ref = ?1 COLLATE NOCASE").run(
+    oldName,
+    newName
+  );
+  db.prepare("DELETE FROM project_items WHERE kind = 'project' AND ref = ?1 COLLATE NOCASE AND ref != ?2").run(
+    oldName,
+    newName
+  );
+  for (const table of ['goals', 'tasks', 'jobs', 'parked', 'declined']) {
+    db.prepare(`UPDATE ${table} SET project = ?2 WHERE project = ?1 COLLATE NOCASE`).run(oldName, newName);
+  }
+}
+
 /** Sessions not filed under any project (newest first); the cockpit lists them under "General". */
 export function unfiledSessions(db, { includeClosed = false } = {}) {
   const statusFilter = includeClosed ? '' : "status != 'closed' AND ";

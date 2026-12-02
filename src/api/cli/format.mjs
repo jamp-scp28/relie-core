@@ -155,3 +155,164 @@ export function formatBatch(batch) {
   }
   return `${lines.join('\n')}\n`;
 }
+
+/**
+ * Format any value as pretty-printed JSON.
+ * @param {unknown} data
+ * @returns {string}
+ */
+export function formatJson(data) {
+  return JSON.stringify(data, null, 2);
+}
+
+/**
+ * Format a list of registered folder links.
+ * @param {Array<{ name: string, path: string, project?: string | null, projects?: string[] }>} links
+ * @returns {string}
+ */
+export function formatLinks(links) {
+  if (!Array.isArray(links) || links.length === 0) {
+    return '(no links)';
+  }
+  return links
+    .map((link) => {
+      const name = `@${String(link.name).replace(/^@/, '')}`;
+      const projects = Array.isArray(link.projects)
+        ? link.projects
+        : link.project
+          ? [link.project]
+          : [];
+      const tag = projects.length > 0 ? ` [${projects.join(', ')}]` : '';
+      return `${name} -> ${link.path}${tag}`;
+    })
+    .join('\n');
+}
+
+/**
+ * Format a list of projects.
+ * @param {Array<{ name: string, category?: string, archived?: boolean, tools?: string[] }>} projects
+ * @returns {string}
+ */
+export function formatProjects(projects) {
+  if (!Array.isArray(projects) || projects.length === 0) {
+    return '(no projects)';
+  }
+  return projects
+    .map((proj) => {
+      const cat = proj.category ? ` [${proj.category}]` : '';
+      const arch = proj.archived ? ' (archived)' : '';
+      const tools = Array.isArray(proj.tools) && proj.tools.length > 0 ? ` (${proj.tools.join(', ')})` : '';
+      return `${proj.name}${cat}${arch}${tools}`;
+    })
+    .join('\n');
+}
+
+/**
+ * Format a list of notes (first line as title).
+ * @param {Array<{ id: number, text: string, updatedAt?: string }>} notes
+ * @returns {string}
+ */
+export function formatNotes(notes) {
+  if (!Array.isArray(notes) || notes.length === 0) {
+    return '(no notes)';
+  }
+  return notes
+    .map((note) => {
+      const firstLine = String(note.text ?? '').split(/\r?\n/)[0].trim() || '(empty note)';
+      const ts = note.updatedAt ? ` (${note.updatedAt})` : '';
+      return `#${note.id} ${firstLine}${ts}`;
+    })
+    .join('\n');
+}
+
+/**
+ * Format a list of reminders/tasks.
+ * @param {Array<{ id: number, title: string, due?: string | null, dueTime?: string | null, doneAt?: string | null, project?: string | null, priority?: number, archived?: boolean }>} reminders
+ * @returns {string}
+ */
+export function formatReminders(reminders) {
+  if (!Array.isArray(reminders) || reminders.length === 0) {
+    return '(no reminders)';
+  }
+  return reminders
+    .map((rem) => {
+      const check = rem.doneAt ? '[x]' : '[ ]';
+      const when = [rem.due, rem.dueTime].filter(Boolean).join(' ');
+      const whenPart = when ? ` (${when})` : '';
+      const projPart = rem.project ? ` [${rem.project}]` : '';
+      const archPart = rem.archived ? ' (archived)' : '';
+      return `#${rem.id} ${check} ${rem.title}${whenPart}${projPart}${archPart}`;
+    })
+    .join('\n');
+}
+
+/**
+ * Format a CLI command result object for display.
+ * @param {{ kind: string, data: any }} result
+ * @param {{ json?: boolean }} [options]
+ * @returns {string}
+ */
+export function formatResult(result, { json = false } = {}) {
+  if (json) {
+    return formatJson(result?.data ?? result);
+  }
+
+  if (!result || typeof result !== 'object') {
+    return String(result ?? '');
+  }
+
+  const { kind, data } = result;
+  switch (kind) {
+    case 'link:list':
+      return formatLinks(data);
+    case 'link:add':
+      return `Added link @${data.name} -> ${data.path}${data.project ? ` [${data.project}]` : ''}`;
+    case 'link:add-each': {
+      const added = data.added?.length ?? 0;
+      const skipped = data.skipped?.length ?? 0;
+      return `Added ${added} link(s) from ${data.dir}${skipped > 0 ? ` (${skipped} skipped)` : ''}`;
+    }
+    case 'link:set':
+      return `Updated link @${data.name} -> ${data.path}`;
+    case 'link:rm':
+      return `Removed link @${data.name}`;
+
+    case 'project:list':
+      return formatProjects(data);
+    case 'project:add':
+      return `Added project ${data.name}${data.category ? ` [${data.category}]` : ''}`;
+    case 'project:set':
+      return `Updated project ${data.name}`;
+    case 'project:rename':
+      return `Renamed project ${data.oldName} -> ${data.newName}`;
+    case 'project:rm':
+      return `${data.hard ? 'Purged' : 'Removed'} project ${data.name}`;
+    case 'project:link':
+      return `Linked ${data.kind}:${data.ref} to project ${data.project}`;
+    case 'project:unlink':
+      return `Unlinked ${data.kind}:${data.ref} from project ${data.project}`;
+
+    case 'note:list':
+      return formatNotes(data);
+    case 'note:add':
+      return `Added note #${data.id}`;
+    case 'note:edit':
+      return `Updated note #${data.id}`;
+    case 'note:rm':
+      return `Removed note #${data.id}`;
+
+    case 'reminder:list':
+      return formatReminders(data);
+    case 'reminder:add':
+      return `Added reminder #${data.id}: ${data.title}`;
+    case 'reminder:done':
+      return data.done
+        ? `Completed reminder #${data.id}`
+        : `Reopened reminder #${data.id}`;
+    case 'reminder:rm':
+      return `Removed reminder #${data.id}`;
+
+    default:
+      return formatJson(data);
+  }
+}
