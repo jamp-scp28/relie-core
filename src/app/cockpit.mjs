@@ -46,6 +46,8 @@ import { getSession, getTurns, listGoalSessions, mapSession, setStatus, SESSION_
 import { runChat } from './chat.mjs';
 import { composeKey, newComposer, renderComposer } from './compose.mjs';
 import { editorCommand, runEditor } from './editor.mjs';
+import { createHistoryStore, defaultHistoryPath } from './history.mjs';
+import { buildInbox, inboxSummary, nextInboxItem } from './inbox.mjs';
 import { buildSources, decodeExtendedKey, isEscapeKey, KEYPRESS_OPTS, RESET_KEY_MODES } from './input.mjs';
 import {
   createPasteCollector,
@@ -312,7 +314,7 @@ export function formatLimitsSummary(limits) {
   return parts.length > 0 ? `limits: ${parts.join(' · ')}` : '';
 }
 
-function renderTabs(tab, { approvalsCount = 0, limits = null } = {}) {
+function renderTabs(tab, { approvalsCount = 0, limits = null, inbox = [] } = {}) {
   const goals =
     tab === 'goals'
       ? `${ANSI.reverse}${ANSI.bold}[1: Goals]${ANSI.reset}`
@@ -333,9 +335,11 @@ function renderTabs(tab, { approvalsCount = 0, limits = null } = {}) {
     approvalsCount > 0
       ? `  ${ANSI.yellow}[A: Approvals (${approvalsCount})]${ANSI.reset}`
       : '';
+  const inboxText = inboxSummary(inbox);
+  const inboxBadge = inboxText ? `  ${ANSI.yellow}${inboxText}${ANSI.reset}` : '';
   const limitsText = formatLimitsSummary(limits);
   const limitsBadge = limitsText ? `  ${ANSI.dim}${limitsText}${ANSI.reset}` : '';
-  return `${ANSI.bold}Relie Cockpit${ANSI.reset}  ${goals}  ${sessions}  ${config}  ${files}${aprBadge}${limitsBadge}`;
+  return `${ANSI.bold}Relie Cockpit${ANSI.reset}  ${goals}  ${sessions}  ${config}  ${files}${aprBadge}${inboxBadge}${limitsBadge}`;
 }
 
 /** Triage badge only when the session wants something (approve, answer, failed, stalled). */
@@ -367,6 +371,7 @@ export const HELP = [
   ['Anywhere', ''],
   ['Tab / 1-4', 'switch Goals / Sessions / Config / Files'],
   ['n', 'new session: prompt, engine, model, project, goal'],
+  ['.', 'jump to next item needing you (approval, goal, finished chat)'],
   ['?', 'this help'],
   ['q / Ctrl+C', 'quit'],
   ['Goals', ''],
@@ -480,7 +485,8 @@ export function render(state = {}) {
   const approvals = state?.approvals ?? [];
   const limits = state?.limits ?? null;
   const prompt = state?.prompt ?? null;
-  const header = renderTabs(tab, { approvalsCount: approvals.length, limits });
+  const inbox = state?.inbox ?? [];
+  const header = renderTabs(tab, { approvalsCount: approvals.length, limits, inbox });
 
   if (tab === 'goals') {
     const bodyHeight = state?.height ? Math.max(3, state.height - HEADER_LINES - FOOTER_LINES) : null;
@@ -711,6 +717,8 @@ export async function runCockpit({
   tab: initialTab = 'goals',
   seenFile = null,
   seen = createSeenStore({ file: seenFile }),
+  historyFile = defaultHistoryPath(),
+  history = null,
   readClipboard = null,
   notifier = null,
   fs = nodeFs,
@@ -722,6 +730,7 @@ export async function runCockpit({
   let tab = normalizeTab(initialTab);
   const isUnseen = (s) => seen.isUnseen(s);
   const markSeen = (s) => seen.markSeen(s);
+  const historyStore = history ?? createHistoryStore({ file: isSnapshot ? null : historyFile });
 
   if (isSnapshot) {
     stdout.write(`${snapshot({ db, tab, workspace, fs })}\n`);
@@ -775,7 +784,16 @@ export async function runCockpit({
   let sources = buildSources({ projects: safe(() => listProjects(db), []) });
   let help = false;
   let statusMessage = '';
+  let lastInboxKey = null;
   let busy = false;
+
+  const currentInbox = () =>
+    buildInbox({
+      approvals: approvalsState.approvals,
+      goals: goalsState.goals,
+      sessions: flattenSessions(sessionsState.tree).map((e) => e.session),
+      isUnseen,
+    });
 
   let lastDataVersion = api?.isStandalone ? safe(() => getDataVersion(db), null) : null;
 
@@ -940,6 +958,7 @@ export async function runCockpit({
         now: Date.now(),
         ...size,
         approvals: approvalsState.approvals,
+        inbox: currentInbox(),
         limits,
         statusMessage,
         prompt,
@@ -949,6 +968,7 @@ export async function runCockpit({
         tab: 'config',
         config: configState,
         approvals: approvalsState.approvals,
+        inbox: currentInbox(),
         limits,
         statusMessage,
         prompt,
@@ -960,6 +980,7 @@ export async function runCockpit({
         files: filesState,
         fs,
         approvals: approvalsState.approvals,
+        inbox: currentInbox(),
         limits,
         statusMessage,
         prompt,
@@ -973,6 +994,7 @@ export async function runCockpit({
         filterTyping,
         isUnseen,
         approvals: approvalsState.approvals,
+        inbox: currentInbox(),
         limits,
         statusMessage,
         prompt,
@@ -1433,7 +1455,7 @@ export async function runCockpit({
           );
           return;
         }
-        const res = composeKey(composer, str, key, sources);
+        const res = composeKey(composer, str, key, { ...sources, history: historyStore.list() });
         composer = res.state;
         if (res.cancel) {
           composer = null;
@@ -1442,6 +1464,7 @@ export async function runCockpit({
           if (!apiReady()) {
             statusMessage = 'Relie is not running: start the app to launch sessions';
           } else {
+            historyStore.push(res.launch.prompt);
             await launch(res.launch);
             return;
           }
@@ -1907,6 +1930,42 @@ export async function runCockpit({
           draw();
         }
         return;
+      }
+
+      if (str === '.') {
+        const item = nextInboxItem(currentInbox(), lastInboxKey);
+        if (!item) {
+          lastInboxKey = null;
+          statusMessage = 'Nothing needs you';
+          draw();
+          return;
+        }
+        lastInboxKey = item.key;
+        if (item.kind === 'approval') {
+          showApprovals = true;
+          statusMessage = '';
+          await refreshRemote();
+          draw();
+          return;
+        }
+        if (item.kind === 'goal') {
+          openGoalDetail(item.id);
+          return;
+        }
+        if (item.kind === 'session') {
+          const session =
+            flattenSessions(sessionsState.tree)
+              .map((e) => e.session)
+              .find((s) => s.id === item.id) ??
+            safe(() => getSession(db, item.id), null);
+          if (session) {
+            await openChatSession(session);
+          } else {
+            statusMessage = `Session ${item.id} not found`;
+            draw();
+          }
+          return;
+        }
       }
 
       if (str === 'A') {
