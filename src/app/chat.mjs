@@ -23,6 +23,7 @@ import { createHistoryStore, defaultHistoryPath, historyPicker, historyPickerKey
 import { buildTranscriptLines, createTranscriptCache } from './views/transcript.mjs';
 import { extractLinks, osc52Copy, resolveFileLink } from './links.mjs';
 import { createScreen } from './term/screen.mjs';
+import { truncate } from './term/width.mjs';
 
 /**
  * A chat window for one Relie session: the live transcript plus a prompt line that sends
@@ -373,7 +374,10 @@ export function renderChat({
   const h = Math.max(10, height || 24);
   const title = session.shortTitle || session.title || session.id || 'Chat';
   const running = Boolean(starting || session.status === 'running');
-  const head = `${ANSI.bold}${title}${ANSI.reset} ${ANSI.dim}[${session.engine ?? '?'}] ${session.project ?? 'General'}${session.goalId ? ` · goal #${session.goalId}` : ''}${ANSI.reset} ${running ? `${ANSI.green}● running${ANSI.reset}` : `${ANSI.dim}(${session.status ?? '?'})${ANSI.reset}`}`;
+  const head = truncate(
+    `${ANSI.bold}${title}${ANSI.reset} ${ANSI.dim}[${session.engine ?? '?'}] ${session.project ?? 'General'}${session.goalId ? ` · goal #${session.goalId}` : ''}${ANSI.reset} ${running ? `${ANSI.green}● running${ANSI.reset}` : `${ANSI.dim}(${session.status ?? '?'})${ANSI.reset}`}`,
+    w,
+  );
   const act = running ? normalizeActivity(activity) : null;
   const filesBadge = act && act.files.length > 0 ? ` (+${act.files.length} ${act.files.length === 1 ? 'file' : 'files'})` : '';
   const activityLine = act?.step ? `${ANSI.dim}${clip(`↳ ${act.step}${filesBadge}`, w)}${ANSI.reset}` : null;
@@ -443,9 +447,9 @@ export function renderChat({
   const approvalBanner = [];
   if (approvals.length > 0) {
     const first = approvals[0];
-    const summary = clip(first.summary || first.prompt || first.questions?.[0]?.question || first.tool || first.id, w - 36);
+    const summary = clip(first.summary || first.prompt || first.questions?.[0]?.question || first.tool || first.id, Math.max(10, w - 36));
     approvalBanner.push(
-      `${ANSI.yellow}  ${triageBadge(first)} ${approvals.length} pending: ${summary} ${ANSI.cyan}(Ctrl+A)${ANSI.reset}`,
+      truncate(`${ANSI.yellow}  ${triageBadge(first)} ${approvals.length} pending: ${summary} ${ANSI.cyan}(Ctrl+A)${ANSI.reset}`, w),
     );
   }
 
@@ -457,9 +461,12 @@ export function renderChat({
       ? (search.matches?.length > 0 ? `${(search.index ?? 0) + 1}/${search.matches.length}` : '0/0')
       : '';
     searchLines.push(
-      `${ANSI.cyan}Search:${ANSI.reset} ${search.query ?? ''}${search.editing ? '▌' : ''} ${ANSI.dim}${countLabel ? `(${countLabel}) ` : ''}· n/N jump · Enter lock · Esc close${ANSI.reset}`,
+      truncate(`${ANSI.cyan}Search:${ANSI.reset} ${search.query ?? ''}${search.editing ? '▌' : ''} ${ANSI.dim}${countLabel ? `(${countLabel}) ` : ''}· n/N jump · Enter lock · Esc close${ANSI.reset}`, w),
     );
   }
+  const footerHint = status
+    ? `${ANSI.yellow}${status}${ANSI.reset}`
+    : `${ANSI.dim}Enter send · Ctrl+K palette · Ctrl+F search · Ctrl+R history · Ctrl+Y copy · Ctrl+O links · Ctrl+A approvals · [/] turns · /stop /close /queue /goal /approvals /remember · PgUp/PgDn scroll · Esc close${ANSI.reset}`;
   const footer = [
     rule,
     ...queueLines,
@@ -468,9 +475,7 @@ export function renderChat({
     ...searchLines,
     ...renderInputLines(input, { width: w, placeholder: running ? 'Message (queues after the current turn)…' : 'Message…  /skill  @repo' }),
     ...popup,
-    status
-      ? `${ANSI.yellow}${status}${ANSI.reset}`
-      : `${ANSI.dim}Enter send · Ctrl+K palette · Ctrl+F search · Ctrl+R history · Ctrl+Y copy · Ctrl+O links · Ctrl+A approvals · [/] turns · /stop /close /queue /goal /approvals /remember · PgUp/PgDn scroll · Esc close${ANSI.reset}`,
+    truncate(footerHint, w),
   ];
   const bodyHeight = Math.max(1, h - header.length - footer.length);
   const effectiveBaseDirs = baseDirs ?? buildBaseDirs(session, workspace);

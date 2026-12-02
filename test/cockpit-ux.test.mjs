@@ -751,6 +751,20 @@ describe('command palette (Ctrl+K), quick-approve (y), composer draft, and HELP'
     assert.equal(result?.navigate?.id, goalId);
   });
 
+  it('renderChat clamps header and footer lines to terminal width so narrow screens never wrap and duplicate the prompt', () => {
+    const frame = renderChat({
+      session: { id: 's-narrow', title: 'Very long session title that would wrap in a narrow terminal', engine: 'claude', project: 'Engineering', goalId: 127, status: 'running' },
+      turns: [{ role: 'user', text: 'ok commit and fix' }],
+      width: 60,
+      height: 18,
+    });
+    const lines = frame.split('\n');
+    assert.equal(lines.length, 18);
+    for (const line of lines) {
+      assert.ok(stripAnsi(line).length <= 60, `line exceeded 60 cols: ${stripAnsi(line)}`);
+    }
+  });
+
   it('y quick-approves pending approval on highlighted goal and session via api.answerApproval', async () => {
     const db = createFixture();
     const goalId = addGoal(db, { project: 'Relie', title: 'Approve me' });
