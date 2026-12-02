@@ -168,7 +168,9 @@ export function createRunner({
     const { cmd, args } = buildRunnerCommand(engine, { prompt: effectivePrompt, cliId, model, dirs, permissionMode });
 
     setStatus(db, id, 'running');
-    addTurn(db, { session: id, role: 'user', text: prompt });
+    if (!opts._skipUserTurn) {
+      addTurn(db, { session: id, role: 'user', text: prompt });
+    }
 
     const childEnv = cleanChildEnv(env);
     if (engine === 'agy') {
@@ -465,6 +467,31 @@ export function createRunner({
           (typeof code === 'number' && code !== 0) ||
           signal != null ||
           (!hasAssistantTurn && stderrBuf.trim() !== ''));
+
+      const shouldRetryAgyBypass =
+        engine === 'agy' &&
+        failed &&
+        !hasAssistantTurn &&
+        !opts._agyBypassRetry &&
+        !isBypassPermissionMode(permissionMode) &&
+        /--mode auto is not available/i.test(`${stderrBuf}\n${resultError}`);
+      if (shouldRetryAgyBypass) {
+        runTurn(
+          id,
+          prompt,
+          {
+            ...opts,
+            permissionMode: 'bypassPermissions',
+            cliId: currentCliId,
+            _agyBypassRetry: true,
+            _skipUserTurn: true,
+          },
+          resolve,
+          reject,
+        );
+        return;
+      }
+
       if (failed && !hasAssistantTurn) {
         const why = [
           typeof code === 'number' && code !== 0 ? `exit code ${code}` : null,

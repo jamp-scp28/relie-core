@@ -518,6 +518,57 @@ describe('createRunner', () => {
     assert.match(turns[1].text, /agy stopped unexpectedly \(denied permission for: Bash: jetski: no output produced/);
   });
 
+  it('retries agy once with --dangerously-skip-permissions when --mode auto is unavailable for the account', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-agy-fallback', title: 'Agy fallback', engine: 'agy' });
+
+    const { spawn, calls, children } = makeFakeSpawn();
+    const runner = createRunner({ db, spawn, env: {} });
+    const p = runner.send('s-agy-fallback', 'Commit changes');
+
+    assert.ok(calls[0].args.includes('--mode'));
+    assert.ok(calls[0].args.includes('auto'));
+    children[0].stderr.write('warning: --mode auto is not available for this account; continuing in the default mode.\n');
+    finishChild(
+      children[0],
+      [
+        { event: 'init', conversation_id: 'agy-conv-fb' },
+        {
+          event: 'result',
+          result: {
+            conversation_id: 'agy-conv-fb',
+            status: 'SUCCESS',
+            response: '',
+            denied_actions: [{ action: 'command', display_name: 'Bash' }],
+          },
+        },
+      ],
+      0,
+    );
+
+    await new Promise((r) => setImmediate(r));
+    assert.equal(calls.length, 2);
+    assert.ok(calls[1].args.includes('--dangerously-skip-permissions'));
+    assert.ok(!calls[1].args.includes('--mode'));
+
+    finishChild(
+      children[1],
+      [
+        { event: 'init', conversation_id: 'agy-conv-fb' },
+        { event: 'step_update', step_update: { conversation_id: 'agy-conv-fb', step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: 'Committed!' } },
+        { event: 'result', result: { conversation_id: 'agy-conv-fb', status: 'SUCCESS', response: 'Committed!' } },
+      ],
+      0,
+    );
+
+    const res = await p;
+    assert.equal(res.status, 'idle');
+    const turns = getTurns(db, 's-agy-fallback');
+    assert.equal(turns.length, 2);
+    assert.equal(turns[0].role, 'user');
+    assert.equal(turns[1].text, 'Committed!');
+  });
+
   it('extracts <next-steps> wave proposals into the proposals table for the session goal', async () => {
     const db = createFixture();
     db.prepare("INSERT INTO goals (id, project, title, status, created_at) VALUES (50, 'relie', 'Migrate config', 'working', '2026-12-01T00:00:00Z')").run();

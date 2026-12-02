@@ -1088,8 +1088,9 @@ export async function runCockpit({
     if (typeof stdin.pause === 'function') {
       stdin.pause();
     }
+    let result;
     try {
-      await fn();
+      result = await fn();
       statusMessage = '';
     } catch (err) {
       statusMessage = `${errPrefix}: ${err?.message ?? err}`;
@@ -1109,23 +1110,41 @@ export async function runCockpit({
       busy = false;
       draw();
     }
+    return result;
   };
 
   const openChatSession = async (selected) => {
-    await runInTerminal(
-      () =>
-        chat({
-          db,
-          id: selected.id,
-          api: api ?? null,
-          workspace,
-          stdin,
-          stdout,
-          refreshMs,
-        }),
-      'Chat failed',
-      selected,
-    );
+    let current = selected;
+    while (current) {
+      const nav = await runInTerminal(
+        () =>
+          chat({
+            db,
+            id: current.id,
+            api: api ?? null,
+            workspace,
+            stdin,
+            stdout,
+            refreshMs,
+          }),
+        'Chat failed',
+        current,
+      );
+      if (!nav?.navigate) break;
+      const pick = nav.navigate;
+      if (pick.kind === 'session' && pick.item?.id) {
+        current = pick.item;
+        continue;
+      }
+      if (pick.kind === 'goal') {
+        transcript = null;
+        batchDetail = null;
+        batchDraft = null;
+        showApprovals = false;
+        openGoalDetail(pick.item ?? pick.id);
+      }
+      break;
+    }
   };
 
   const resumeSession = async (selected) => {
@@ -1770,7 +1789,7 @@ export async function runCockpit({
         return;
       }
 
-      if (key.ctrl && key.name === 'k' && !filterTyping && !prompt) {
+      if (((key.ctrl && key.name === 'k') || str === '\x0b') && !filterTyping && !prompt) {
         openPalette();
         return;
       }

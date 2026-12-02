@@ -9,7 +9,7 @@ import { buildSources, currentToken, decodeExtendedKey, emptyInput, fuzzyScore, 
 import { composeKey, goalTitle, newComposer, renderComposer, toggleGoal } from '../src/app/compose.mjs';
 import { buildSessionList, jumpProject, matchesFilter, renderSessionList } from '../src/app/views/sessions.mjs';
 import { windowCommand, openInNewWindow } from '../src/app/windows.mjs';
-import { renderChat } from '../src/app/chat.mjs';
+import { renderChat, runChat } from '../src/app/chat.mjs';
 import { cockpitTree, HELP, render, runCockpit } from '../src/app/cockpit.mjs';
 
 const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
@@ -726,6 +726,29 @@ describe('command palette (Ctrl+K), quick-approve (y), composer draft, and HELP'
     await tick();
     stdin.write('q');
     await done;
+  });
+
+  it('Ctrl+K inside runChat opens palette and returns navigate target for cockpit', async () => {
+    const db = createFixture();
+    const goalId = addGoal(db, { project: 'Relie', title: 'Chat palette goal' });
+    createSession(db, { id: 's-chat-1', title: 'First chat', engine: 'claude', project: 'Relie', goalId });
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (d) => { output += d.toString(); });
+
+    const api = { available: () => false, listApprovals: async () => [] };
+    const chatPromise = runChat({ db, id: 's-chat-1', api, stdin, stdout, refreshMs: 0 });
+    await tick();
+
+    stdin.write('\x0b'); // Ctrl+K
+    await tick();
+    assert.match(stripAnsi(output), /\[goal\].*Chat palette goal/);
+    stdin.write('Chat palette goal\r');
+    const result = await chatPromise;
+    assert.equal(result?.navigate?.kind, 'goal');
+    assert.equal(result?.navigate?.id, goalId);
   });
 
   it('y quick-approves pending approval on highlighted goal and session via api.answerApproval', async () => {

@@ -1,10 +1,13 @@
 import { basename } from 'node:path';
 import readline from 'node:readline';
 import { getDataVersion } from '../infra/db/mod.mjs';
+import { listGoals } from '../infra/db/goals.mjs';
 import { listProjects } from '../infra/db/projects.mjs';
-import { getSession, getTurns, getTurnsAfter } from '../infra/db/sessions.mjs';
+import { getSession, getTurns, getTurnsAfter, listSessions } from '../infra/db/sessions.mjs';
 import { connectApi } from '../infra/standalone-api.mjs';
 import { buildSources, decodeExtendedKey, emptyInput, inputKey, RESET_KEY_MODES, renderInputLines, renderSuggestions, suggestions } from './input.mjs';
+import { buildPaletteItems, paletteKey, paletteState, renderPalette } from './palette.mjs';
+import { activeGoals } from './views/goals.mjs';
 import {
   createPasteCollector,
   DISABLE_BRACKETED_PASTE,
@@ -354,6 +357,7 @@ export function renderChat({
   filePreview = null,
   history = null,
   search = null,
+  palette = null,
   previewCache = null,
   workspace = null,
   baseDirs = null,
@@ -375,6 +379,10 @@ export function renderChat({
   const activityLine = act?.step ? `${ANSI.dim}${clip(`↳ ${act.step}${filesBadge}`, w)}${ANSI.reset}` : null;
   const rule = `${ANSI.dim}${'─'.repeat(w)}${ANSI.reset}`;
   const header = activityLine ? [head, activityLine, rule] : [head, rule];
+
+  if (palette) {
+    return renderPalette(palette, { width: w, height: h });
+  }
 
   if (filePreview) {
     const mode = filePreview.mode ?? 'auto';
@@ -462,7 +470,7 @@ export function renderChat({
     ...popup,
     status
       ? `${ANSI.yellow}${status}${ANSI.reset}`
-      : `${ANSI.dim}Enter send · Ctrl+F search · Ctrl+R history · Ctrl+Y copy · Ctrl+O links · Ctrl+A approvals · [/] turns · /stop /close /queue /goal /approvals /remember · PgUp/PgDn scroll · Esc close${ANSI.reset}`,
+      : `${ANSI.dim}Enter send · Ctrl+K palette · Ctrl+F search · Ctrl+R history · Ctrl+Y copy · Ctrl+O links · Ctrl+A approvals · [/] turns · /stop /close /queue /goal /approvals /remember · PgUp/PgDn scroll · Esc close${ANSI.reset}`,
   ];
   const bodyHeight = Math.max(1, h - header.length - footer.length);
   const effectiveBaseDirs = baseDirs ?? buildBaseDirs(session, workspace);
@@ -577,6 +585,7 @@ export async function runChat({
   let filePreview = null;
   let history = null;
   let search = null;
+  let palette = null;
   const historyStore = injectedHistoryStore ?? createHistoryStore({ file: defaultHistoryPath() });
   const previewCache = createPreviewCache({ max: 16 });
 
@@ -606,6 +615,7 @@ export async function runChat({
       filePreview,
       history,
       search,
+      palette,
       previewCache,
       workspace,
       baseDirs: buildBaseDirs(session, workspace),
@@ -781,7 +791,7 @@ export async function runChat({
   if (stdout.isTTY) stdout.write(`${RESET_KEY_MODES}${ENABLE_BRACKETED_PASTE}${ENABLE_ALT_SCROLL}`);
   draw();
 
-  await new Promise((resolve) => {
+  return await new Promise((resolve) => {
     let stopped = false;
     let pollTimer = null;
     let spinnerTimer = null;
@@ -917,7 +927,7 @@ export async function runChat({
     if (isActive()) ensureSpinner();
     schedulePoll();
 
-    const stop = () => {
+    const stop = (result = null) => {
       if (stopped) return;
       stopped = true;
       if (pollTimer) {
@@ -935,7 +945,26 @@ export async function runChat({
       setRaw(stdin, false);
       screen.leave();
       if (stdin === process.stdin) stdin.pause?.();
-      resolve();
+      resolve(result);
+    };
+
+    const openPalette = () => {
+      const goals = activeGoals(safe(() => listGoals(db), [])).map((g) => ({
+        kind: 'goal',
+        id: g.id,
+        label: `#${g.id} ${g.shortTitle || g.title || ''}`.trim(),
+        hint: [g.project, g.status].filter(Boolean).join(' · '),
+        item: g,
+      }));
+      const sessions = safe(() => listSessions(db, { open: true, limit: 200 }), []).map((s) => ({
+        kind: 'session',
+        id: s.id,
+        label: s.shortTitle || s.title || s.id,
+        hint: [s.project, s.status].filter(Boolean).join(' · '),
+        item: s,
+      }));
+      palette = paletteState(buildPaletteItems({ goals, sessions }));
+      draw();
     };
 
     const runCommand = async (cmd, rawText = '') => {
@@ -1113,6 +1142,26 @@ export async function runChat({
       const key = decodedKey ?? {};
       const normKey = isEscapeKey(str, key) && key?.name !== 'escape' ? { ...key, name: 'escape' } : key;
       if (normKey.ctrl && normKey.name === 'c') return stop();
+
+      if (palette) {
+        const res = paletteKey(palette, str, normKey);
+        palette = res.state;
+        if (res.cancel) {
+          palette = null;
+          return draw();
+        }
+        if (res.pick) {
+          const pick = res.pick;
+          palette = null;
+          return stop({ navigate: pick });
+        }
+        return draw();
+      }
+
+      if (((normKey.ctrl && normKey.name === 'k') || str === '\x0b') && !approvalMode && !linkPicker && !filePreview && !history) {
+        openPalette();
+        return;
+      }
 
       if (normKey.ctrl && normKey.name === 'o' && !approvalMode) {
         if (filePreview || linkPicker) {
