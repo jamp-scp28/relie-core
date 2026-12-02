@@ -97,7 +97,7 @@ describe('renderGoalView', () => {
 
     assert.match(plain, /Saved note/);
     assert.match(plain, /goal\s+s status · c close · r reopen · A autopilot · N note · G gate · Esc back/);
-    assert.match(plain, /session ↑\/↓ move · Enter chat · v\/→ transcript · w window · R raw CLI · n new session · X close session/);
+    assert.match(plain, /session ↑\/↓ move · \/ filter · Enter chat · v\/→ transcript · w window · R raw CLI · n new session · X close session/);
     // No steps / batches → their keys are not advertised.
     assert.doesNotMatch(plain, /a approve|B batch draft|b batch/);
   });
@@ -399,3 +399,86 @@ describe('isEscapeKey / KEYPRESS_OPTS', () => {
   });
 });
 
+describe('goal view / session filter', () => {
+  const sessions = [
+    { id: 's1', title: 'Fix header width', engine: 'claude', status: 'idle' },
+    { id: 's2', title: 'Batch plan review', engine: 'codex', status: 'running' },
+    { id: 's3', title: 'Header colours', engine: 'codex', status: 'closed' },
+  ];
+  const base = { goal: BASE_GOAL, sessions, cursor: 0 };
+  const type = (state, text) => [...text].reduce((st, ch) => goalViewKey(st, ch).state, state);
+
+  it('/ starts typing; text narrows the list live and resets the cursor', () => {
+    let st = goalViewKey({ ...base, cursor: 2 }, '/').state;
+    assert.equal(st.filterTyping, true);
+    st = type(st, 'header');
+    assert.equal(st.filter, 'header');
+    assert.equal(st.cursor, 0);
+    const plain = stripAnsi(renderGoalView(st));
+    assert.match(plain, /\/header/);
+    assert.match(plain, /2 of 3/);
+    assert.match(plain, /Fix header width/);
+    assert.match(plain, /Header colours/);
+    assert.doesNotMatch(plain, /Batch plan review/);
+  });
+
+  it('typing keys that are shortcuts (n, X, s) edits the filter instead of acting', () => {
+    const st = goalViewKey({ ...base, filterTyping: true, filter: '' }, 'n');
+    assert.equal(st.intent, null);
+    assert.equal(st.state.filter, 'n');
+    assert.equal(goalViewKey({ ...base, filterTyping: true, filter: 'a' }, { name: 'space', sequence: ' ' }).state.filter, 'a ');
+  });
+
+  it('all words must match (title, engine, status)', () => {
+    const st = { ...base, filter: 'codex header' };
+    const plain = stripAnsi(renderGoalView(st));
+    assert.match(plain, /Header colours/);
+    assert.doesNotMatch(plain, /Fix header width/);
+    assert.match(plain, /filter: codex header \(1 of 3\)/);
+  });
+
+  it('Enter keeps the filter; cursor and actions act on the filtered list', () => {
+    let st = type(goalViewKey(base, '/').state, 'codex');
+    st = goalViewKey(st, { name: 'return', sequence: '\r' }).state;
+    assert.equal(st.filterTyping, false);
+    assert.equal(st.filter, 'codex');
+    st = goalViewKey(st, 'j').state;
+    assert.equal(st.cursor, 1);
+    const { intent } = goalViewKey(st, { name: 'return', sequence: '\r' });
+    assert.equal(intent.type, 'chat');
+    assert.equal(intent.session.id, 's3');
+  });
+
+  it('↓ while typing keeps the filter and moves', () => {
+    const st = goalViewKey({ ...base, filterTyping: true, filter: 'codex' }, { name: 'down', sequence: '\x1b[B' }).state;
+    assert.equal(st.filterTyping, false);
+    assert.equal(st.filter, 'codex');
+    assert.equal(st.cursor, 1);
+  });
+
+  it('backspace and Ctrl+U edit; Esc while typing clears and stops', () => {
+    let st = { ...base, filterTyping: true, filter: 'abc' };
+    st = goalViewKey(st, { name: 'backspace', sequence: '\x7f' }).state;
+    assert.equal(st.filter, 'ab');
+    st = goalViewKey(st, { name: 'u', ctrl: true, sequence: '\x15' }).state;
+    assert.equal(st.filter, '');
+    st = goalViewKey({ ...st, filter: 'x' }, { name: 'escape', sequence: '\x1b' }).state;
+    assert.equal(st.filter, '');
+    assert.equal(st.filterTyping, false);
+  });
+
+  it('Esc with an active filter clears it and keeps the selection; a second Esc goes back', () => {
+    const filtered = { ...base, filter: 'codex', cursor: 1 }; // s3
+    const res = goalViewKey(filtered, { name: 'escape', sequence: '\x1b' });
+    assert.equal(res.intent, null);
+    assert.equal(res.state.filter, '');
+    assert.equal(res.state.cursor, 2);
+    assert.equal(goalViewKey(res.state, { name: 'escape', sequence: '\x1b' }).intent.type, 'back');
+  });
+
+  it('shows a hint when nothing matches, and lists / in the footer', () => {
+    const plain = stripAnsi(renderGoalView({ ...base, filter: 'zzz' }));
+    assert.match(plain, /no sessions match "zzz"/);
+    assert.match(stripAnsi(renderGoalView(base)), /\/ filter/);
+  });
+});

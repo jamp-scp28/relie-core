@@ -1,6 +1,6 @@
 import { isEscapeKey } from '../input.mjs';
 import { parseWaveTag, shouldOfferBatchRun, stepSummary, summarizeBatch } from '../../domain/batches.mjs';
-import { formatActivityLine, spinnerChar } from './sessions.mjs';
+import { formatActivityLine, matchesFilter, spinnerChar } from './sessions.mjs';
 
 const ANSI = {
   reset: '\x1b[0m',
@@ -62,6 +62,16 @@ function normalizeKey(key) {
     return base;
   }
   return '';
+}
+
+/**
+ * The goal's sessions that pass the `/` filter (every word must appear in title, engine, status or id).
+ * `cursor` in the goal view always indexes this list.
+ */
+export function visibleGoalSessions(state) {
+  const sessions = state?.sessions ?? [];
+  const filter = String(state?.filter ?? '').trim();
+  return filter ? sessions.filter((s) => matchesFilter(filter, '', '', s)) : sessions;
 }
 
 /** Returns true when a gate proposal represents a push gate (handled via approveProposal). */
@@ -150,6 +160,8 @@ export function renderGoalView({
   statusMessage = '',
   activity = null,
   frame = 0,
+  filter = '',
+  filterTyping = false,
 } = {}) {
   if (!goal) return `${ANSI.dim}(no goal selected)${ANSI.reset}`;
 
@@ -208,8 +220,21 @@ export function renderGoalView({
     }
   }
 
+  const shown = visibleGoalSessions({ sessions, filter });
+  const filterText = String(filter ?? '');
+  const count = `${shown.length} of ${sessions.length}`;
   const sessionsHeader = ['', `${ANSI.bold}${ANSI.cyan}Related sessions${ANSI.reset}`];
-  const cols = sessions.length > 0 ? sessionColumns(sessions, now) : null;
+  if (filterTyping) {
+    sessionsHeader.push(
+      `  ${ANSI.bold}/${ANSI.reset}${filterText}${ANSI.reverse} ${ANSI.reset}  ${ANSI.dim}${count} · Enter keep · Esc clear${ANSI.reset}`,
+    );
+  } else if (filterText.trim()) {
+    sessionsHeader.push(
+      `  ${ANSI.dim}filter:${ANSI.reset} ${ANSI.bold}${filterText}${ANSI.reset} ${ANSI.dim}(${count}) · / edit · Esc clear${ANSI.reset}`,
+    );
+  }
+  // Column widths come from every session so they don't jump around while typing a filter.
+  const cols = shown.length > 0 ? sessionColumns(sessions, now) : null;
   if (cols) sessionsHeader.push(`${ANSI.dim}${sessionHeaderRow(cols)}${ANSI.reset}`);
 
   const hints = footerHints({ goal, steps, gates, batches, width });
@@ -226,12 +251,14 @@ export function renderGoalView({
   let body;
   if (sessions.length === 0) {
     body = [`  ${ANSI.dim}(no sessions linked to this goal yet — press n to start one)${ANSI.reset}`];
+  } else if (shown.length === 0) {
+    body = [`  ${ANSI.dim}(no sessions match "${filterText.trim()}" — Esc clears the filter)${ANSI.reset}`];
   } else {
-    const safeCursor = Math.max(0, Math.min(sessions.length - 1, cursor));
+    const safeCursor = Math.max(0, Math.min(shown.length - 1, cursor));
     const allLines = [];
-    const sessionLineIndex = new Array(sessions.length);
-    for (let i = 0; i < sessions.length; i += 1) {
-      const s = sessions[i];
+    const sessionLineIndex = new Array(shown.length);
+    for (let i = 0; i < shown.length; i += 1) {
+      const s = shown[i];
       sessionLineIndex[i] = allLines.length;
       allLines.push(formatSessionRow(s, { selected: i === safeCursor, cols, goal, now, frame, width }));
       if (s.status === 'running') {
@@ -373,6 +400,7 @@ function footerHints({ goal, steps, gates, batches, width }) {
       'session',
       [
         ['↑/↓', 'move'],
+        ['/', 'filter'],
         ['Enter', 'chat'],
         ['v/→', 'transcript'],
         ['w', 'window'],
@@ -422,16 +450,47 @@ function footerHints({ goal, steps, gates, batches, width }) {
 }
 
 /**
+ * Keys while typing the `/` session filter: text edits it live, Enter keeps it, Esc clears it,
+ * ↑/↓ keep it and move through the matches.
+ */
+function filterTypingKey(state, key) {
+  const filter = String(state?.filter ?? '');
+  const edit = (next) => ({ state: { ...state, filter: next, cursor: 0 }, intent: null });
+  if (key && typeof key === 'object' && key.ctrl && key.name === 'u') return edit('');
+  const raw = normalizeKey(key);
+  const name = raw.toLowerCase();
+  if (name === 'escape') return { state: { ...state, filter: '', filterTyping: false, cursor: 0 }, intent: null };
+  if (name === 'return' || name === 'enter') return { state: { ...state, filterTyping: false }, intent: null };
+  if (name === 'up' || name === 'down') return goalViewKey({ ...state, filterTyping: false }, key);
+  const isBackspace =
+    name === 'backspace' || raw === '\x7f' || raw === '\b' || (key && typeof key === 'object' && key.name === 'backspace');
+  if (isBackspace) return edit(Array.from(filter).slice(0, -1).join(''));
+  if (name === 'space' || raw === ' ') return edit(`${filter} `);
+  if (Array.from(raw).length === 1 && raw >= ' ') return edit(filter + raw);
+  return { state, intent: null };
+}
+
+/**
  * Pure key handler for the Goal Detail sub-view.
  * Returns `{ state, intent }` where `intent` describes navigation, goal actions, or session actions.
  */
 export function goalViewKey(state = {}, key) {
-  const sessions = state?.sessions ?? [];
+  if (state?.filterTyping) return filterTypingKey(state, key);
+  const sessions = visibleGoalSessions(state);
   const goal = state?.goal ?? null;
   const cur = Number.isInteger(state?.cursor) ? state.cursor : 0;
   const raw = normalizeKey(key);
   const name = raw.toLowerCase();
 
+  if (raw === '/') {
+    return { state: { ...state, filterTyping: true, filter: state?.filter ?? '' }, intent: null };
+  }
+  // Esc first drops an active filter (keeping the selected session selected), then goes back.
+  if (name === 'escape' && String(state?.filter ?? '').trim()) {
+    const selectedId = sessions[cur]?.id;
+    const idx = (state?.sessions ?? []).findIndex((s) => s.id === selectedId);
+    return { state: { ...state, filter: '', cursor: Math.max(0, idx) }, intent: null };
+  }
   if (name === 'escape' || name === 'left' || name === 'h' || name === 'backspace') {
     return { state, intent: { type: 'back' } };
   }

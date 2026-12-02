@@ -57,7 +57,7 @@ import { approvalsKey, renderApprovalsView, triageBadge } from './views/approval
 import { batchDraftKey, batchLaunchRequest, batchViewKey, draftEngine, renderBatchDraft, renderBatchView } from './views/batch.mjs';
 import { configViewKey, renderConfigView } from './views/config.mjs';
 import { activeGoals, goalsKey, renderGoalsView } from './views/goals.mjs';
-import { goalViewKey, isPushGate, renderGoalView } from './views/goal.mjs';
+import { goalViewKey, isPushGate, renderGoalView, visibleGoalSessions } from './views/goal.mjs';
 import { GENERAL, buildSessionList, jumpProject, nextGoalFilter, renderSessionList } from './views/sessions.mjs';
 import { renderTranscript, transcriptKey } from './views/transcript.mjs';
 import { openChatWindow, openInNewWindow } from './windows.mjs';
@@ -198,10 +198,14 @@ function readGoalDetailState(db, goalId, prevState = null) {
   const gates = listGoalGates(db, goalId);
   const steps = safe(() => listProposals(db), []).filter((p) => p.goal === goalId && p.kind !== 'gate');
   const batches = safe(() => listBatches(db, goalId), []);
-  const cursor = sessions.length === 0 ? 0 : Math.max(0, keepCursorById(prevState?.sessions ?? [], prevState?.cursor ?? 0, sessions, (s) => s.id));
+  // The `/` filter survives refreshes; the cursor indexes the filtered list, so follow the selected id within it.
+  const filter = prevState?.filter ?? '';
+  const filterTyping = prevState?.filterTyping ?? false;
+  const shown = visibleGoalSessions({ sessions, filter });
+  const cursor = shown.length === 0 ? 0 : Math.max(0, keepCursorById(prevState ? visibleGoalSessions(prevState) : [], prevState?.cursor ?? 0, shown, (s) => s.id));
   const stepCursor = steps.length === 0 ? 0 : Math.max(0, keepCursorById(prevState?.steps ?? [], prevState?.stepCursor ?? 0, steps, (s) => s.id));
   const gateCursor = gates.length === 0 ? 0 : Math.max(0, keepCursorById(prevState?.gates ?? [], prevState?.gateCursor ?? 0, gates, (g) => g.id));
-  return { goal, sessions, claims, gates, steps, batches, cursor, stepCursor, gateCursor };
+  return { goal, sessions, claims, gates, steps, batches, cursor, stepCursor, gateCursor, filter, filterTyping };
 }
 
 function buildBatchDetailState(batch, prev = null) {
@@ -1063,7 +1067,12 @@ export async function runCockpit({
       if (goalDetail && spec.goalId === goalDetail.goal.id) {
         refreshDb();
         if (created?.id) {
-          const idx = goalDetail.sessions.findIndex((s) => s.id === created.id);
+          // Select the new session; drop the filter if it would hide it.
+          let idx = visibleGoalSessions(goalDetail).findIndex((s) => s.id === created.id);
+          if (idx < 0 && goalDetail.filter) {
+            goalDetail = { ...goalDetail, filter: '', filterTyping: false };
+            idx = goalDetail.sessions.findIndex((s) => s.id === created.id);
+          }
           if (idx >= 0) goalDetail = { ...goalDetail, cursor: idx };
         }
       } else {
@@ -1191,6 +1200,11 @@ export async function runCockpit({
           await applyComposerPaste((currentText) =>
             handlePastedText({ text: collected.text, currentText, api, workspace }),
           );
+          return;
+        }
+        if (goalDetail?.filterTyping && !prompt) {
+          goalDetail = { ...goalDetail, filter: `${goalDetail.filter ?? ''}${collected.text.replace(/\r?\n/g, ' ')}`, cursor: 0 };
+          draw();
           return;
         }
         if (filterTyping) {
