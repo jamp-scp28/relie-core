@@ -418,6 +418,7 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
     }
 
     const title = String(body.title ?? '').trim() || (goalId != null ? `Goal #${goalId} batch` : 'Batch run');
+    const expectedResult = String(body.expectedResult ?? '').trim() || null;
     const candidateDirs = resolveCandidateDirs(body);
     const hintText = [title, ...tasksInput.map((t) => `${t?.title ?? ''} ${t?.prompt ?? ''}`)].join('\n');
     const { repoRoot, baseBranch } = await detectGitRepo(candidateDirs, hintText);
@@ -426,10 +427,10 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
       .prepare(
         `INSERT INTO batches (
            goal_id, source_session_id, title, project, repo_root, base_branch,
-           integration_branch, integration_worktree, status, max_concurrency, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', '', 'running', ?7, ?8, ?8)`,
+           integration_branch, integration_worktree, status, max_concurrency, expected_result, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', '', 'running', ?7, ?9, ?8, ?8)`,
       )
-      .run(goalId, sourceSessionId, title, project, repoRoot, baseBranch, maxConcurrency, now);
+      .run(goalId, sourceSessionId, title, project, repoRoot, baseBranch, maxConcurrency, now, expectedResult);
 
     const batchId = Number(res.lastInsertRowid);
     const wtBase = worktreeRootFor(repoRoot, workspace);
@@ -454,8 +455,8 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
     const insertTask = db.prepare(
       `INSERT INTO batch_tasks (
          batch_id, ord, wave, title, prompt, extra_context, engine, model,
-         status, worktree_path, branch_name, created_at, updated_at
-       ) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, 'queued', ?8, ?9, ?10, ?10)`,
+         status, worktree_path, branch_name, owned_files, expected_outcome, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, 'queued', ?8, ?9, ?11, ?12, ?10, ?10)`,
     );
 
     for (let i = 0; i < tasksInput.length; i += 1) {
@@ -479,7 +480,14 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
         }
       }
 
-      insertTask.run(batchId, i, wave, taskTitle, prompt, engine, model, worktreePath, branchName, now);
+      const ownedFiles = Array.isArray(t?.ownedFiles)
+        ? t.ownedFiles.map((f) => String(f ?? '').trim()).filter(Boolean)
+        : [];
+      const expectedOutcome = String(t?.expectedOutcome ?? '').trim();
+      insertTask.run(
+        batchId, i, wave, taskTitle, prompt, engine, model, worktreePath, branchName, now,
+        JSON.stringify(ownedFiles), expectedOutcome,
+      );
     }
 
     if (Array.isArray(body.proposalIdsToConsume) && body.proposalIdsToConsume.length > 0) {

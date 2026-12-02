@@ -55,7 +55,7 @@ describe('renderBatchDraft', () => {
     assert.match(plain, /> \[run\]\s+W1 Create batch view \(relie-core\)/);
     assert.match(plain, /  \[skip\] W2 Wire cockpit handlers \(relie-core\)/);
     assert.match(plain, /Adjusted wave/);
-    assert.match(plain, /Space skip · \+\/- wave · \[\/\] concurrency · e agent · m\/M model · Enter launch · Esc cancel/);
+    assert.match(plain, /Space skip · \+\/- wave · \[\/\] concurrency · e agent · m\/M model · i details · Enter launch · Esc cancel/);
   });
 
   it('renders empty tasks placeholder and truncates when height is constrained', () => {
@@ -150,7 +150,7 @@ describe('renderBatchView', () => {
     assert.match(plain, /  ✗ W1 #238 Add batch API \(failed\)/);
     assert.match(plain, /  ✓ W2 #239 Wire cockpit \(done\)/);
     assert.match(plain, /Review complete/);
-    assert.match(plain, /M merge · x cancel · R resolve · r review · F fix · v transcript · Esc back/);
+    assert.match(plain, /M merge · x cancel · R resolve · r review · F fix · v transcript · i details · Esc back/);
   });
 
   it('truncates long task lists when height is constrained', () => {
@@ -278,5 +278,76 @@ describe('Batch Draft agent and model', () => {
       ],
     });
     assert.deepEqual(req.proposalIdsToConsume, [1920, 1922]);
+  });
+});
+
+describe('batch context (expected result + selected task)', () => {
+  const PLANNED = {
+    ...BASE_BATCH,
+    repoRoot: 'C:/repos/relie-core',
+    integrationBranch: 'relie/batch-42',
+    baseBranch: 'main',
+    maxConcurrency: 3,
+    expectedResult: '- **Links** become clickable in chat\n- Everything stays on `relie/batch-42` until you merge',
+    tasks: [
+      {
+        ...BASE_BATCH.tasks[0],
+        prompt: 'Create src/app/views/batch.mjs with a pure renderer and tests.',
+        expectedOutcome: 'Pure render + key functions',
+        ownedFiles: ['src/app/views/batch.mjs', 'test/batch-view.test.mjs'],
+        verification: 'node --test test/batch-view.test.mjs',
+      },
+      ...BASE_BATCH.tasks.slice(1),
+    ],
+  };
+
+  it('shows the expected result, where the work lands, and the selected task plan', () => {
+    const plain = stripAnsi(renderBatchView({ batch: PLANNED, cursor: 0, width: 100 }));
+    assert.match(plain, /relie-core · relie\/batch-42 → main · 3 at a time/);
+    assert.match(plain, /Expected result\n  • Links become clickable in chat\n  • Everything stays on relie\/batch-42 until you merge/);
+    assert.match(plain, /Task #237 · sess-237/);
+    assert.match(plain, /Outcome:\s+Pure render \+ key functions/);
+    assert.match(plain, /Files:\s+src\/app\/views\/batch\.mjs, test\/batch-view\.test\.mjs/);
+    assert.match(plain, /Verify:\s+node --test test\/batch-view\.test\.mjs/);
+    assert.match(plain, /Prompt:\s+Create src\/app\/views\/batch\.mjs/);
+    // The task list comes before the selected-task block.
+    assert.ok(plain.indexOf('Tasks (3)') < plain.indexOf('Task #237'));
+  });
+
+  it('follows the cursor and stays within the terminal height', () => {
+    const plain = stripAnsi(renderBatchView({ batch: PLANNED, cursor: 2, width: 100 }));
+    assert.match(plain, /Task #239 · sess-239/);
+    assert.doesNotMatch(plain, /Outcome:/);
+    const long = { ...PLANNED, expectedResult: Array.from({ length: 30 }, (_, i) => `- point ${i}`).join('\n') };
+    const frame = stripAnsi(renderBatchView({ batch: long, cursor: 0, width: 100, height: 30 }));
+    assert.ok(frame.split('\n').length <= 30, `frame has ${frame.split('\n').length} lines`);
+    assert.match(frame, /more line\(s\)/);
+    assert.match(frame, /> .*#237 Create batch view/);
+  });
+
+  it('i toggles expanded details in both views', () => {
+    const view = batchViewKey({ batch: PLANNED, cursor: 0 }, 'i');
+    assert.equal(view.state.expanded, true);
+    assert.equal(batchViewKey(view.state, 'i').state.expanded, false);
+    assert.equal(batchDraftKey({ draft: BASE_DRAFT, cursor: 0 }, 'i').state.expanded, true);
+    const long = { ...PLANNED, expectedResult: Array.from({ length: 12 }, (_, i) => `- point ${i}`).join('\n') };
+    assert.match(stripAnsi(renderBatchView({ batch: long })), /more line\(s\) · i expands/);
+    assert.match(stripAnsi(renderBatchView({ batch: long, expanded: true })), /point 11/);
+  });
+
+  it('draft shows the expected result and the launch request carries the plan', () => {
+    const draft = {
+      ...BASE_DRAFT,
+      expectedResult: '- It works',
+      tasks: [{ ...BASE_DRAFT.tasks[0], prompt: 'do it', expectedOutcome: 'Done', ownedFiles: ['a.mjs'] }, BASE_DRAFT.tasks[1]],
+    };
+    const plain = stripAnsi(renderBatchDraft({ draft, cursor: 0, width: 100 }));
+    assert.match(plain, /Expected result\n  • It works/);
+    assert.match(plain, /Outcome:\s+Done/);
+    const req = batchLaunchRequest(draft);
+    assert.equal(req.expectedResult, '- It works');
+    assert.deepEqual(req.tasks[0].ownedFiles, ['a.mjs']);
+    assert.equal(req.tasks[0].expectedOutcome, 'Done');
+    assert.equal(batchLaunchRequest(BASE_DRAFT).expectedResult, undefined);
   });
 });

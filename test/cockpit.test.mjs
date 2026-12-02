@@ -1058,6 +1058,19 @@ describe('runCockpit', () => {
     });
     db.prepare('UPDATE sessions SET goal_id = ? WHERE id = ?').run(goalId, 's-goal');
     addTurn(db, { session: 's-goal', role: 'user', text: 'Run batch', now: '2026-01-01T10:00:05Z' });
+    addTurn(db, {
+      session: 's-goal',
+      role: 'assistant',
+      text: [
+        '**What You Are Approving (Expected Result):**',
+        '- The cockpit shows what each batch is for',
+        '',
+        '| Wave | Task | Owned Files | Expected Outcome | Verification |',
+        '|---|---|---|---|---|',
+        '| 1 | First step | `src/first.mjs` | First thing works | node --test |',
+      ].join('\n'),
+      now: '2026-01-01T10:00:06Z',
+    });
 
     // Seed pending step proposals and a push gate
     db.prepare(
@@ -1171,9 +1184,14 @@ describe('runCockpit', () => {
     stdin.write('B');
     await wait(25);
     assert.match(frames.at(-1) ?? '', /Batch Draft \(Goal #/);
+    assert.match(frames.at(-1) ?? '', /Expected result/);
+    assert.match(frames.at(-1) ?? '', /The cockpit shows what each batch is for/);
     stdin.write('\r');
     await wait(25);
-    assert.ok(calls.some((c) => c[0] === 'startBatch'));
+    const launched = calls.find((c) => c[0] === 'startBatch')?.[1];
+    assert.ok(launched);
+    assert.equal(launched.expectedResult, '- The cockpit shows what each batch is for');
+    assert.deepEqual(launched.tasks.find((t) => t.title === 'First step')?.ownedFiles, ['src/first.mjs']);
     assert.match(frames.at(-1) ?? '', /Batch #43 \[running\]/);
 
     // Esc back to Goal Detail, then 'b' opens latest batch (#42 from DB)
@@ -1182,6 +1200,9 @@ describe('runCockpit', () => {
     stdin.write('b');
     await wait(25);
     assert.match(frames.at(-1) ?? '', /Batch #42 \[running\]/);
+    // #42 never stored its plan: the view reads it from the source session.
+    assert.match(frames.at(-1) ?? '', /The cockpit shows what each batch is for/);
+    assert.match(frames.at(-1) ?? '', /Task #501 · s-goal/);
 
     // Batch actions route to api.*
     stdin.write('M');

@@ -157,3 +157,31 @@ describe('batch runner merge with real git', () => {
     }
   });
 });
+
+describe('batch runner stores the plan', () => {
+  it('persists expectedResult and each task ownedFiles/expectedOutcome', async () => {
+    const { root, repo } = makeRepo();
+    try {
+      const db = createFixture();
+      const runner = { send: async () => ({ status: 'idle', code: 0, stopped: false }), stop: () => true };
+      const br = createBatchRunner({ db, runner, workspace: repo });
+      const { id } = await br.startBatch({
+        title: 'Planned',
+        expectedResult: '- It works\n- Stays on the branch',
+        tasks: [
+          { title: 'A', prompt: 'a', wave: 1, ownedFiles: ['src/a.mjs', ' ', 'test/a.test.mjs'], expectedOutcome: ' A done ' },
+          { title: 'B', prompt: 'b', wave: 1 },
+        ],
+      });
+      const batch = getBatch(db, id);
+      assert.equal(batch.expectedResult, '- It works\n- Stays on the branch');
+      assert.deepEqual(batch.tasks[0].ownedFiles, ['src/a.mjs', 'test/a.test.mjs']);
+      assert.equal(batch.tasks[0].expectedOutcome, 'A done');
+      assert.deepEqual(batch.tasks[1].ownedFiles, []);
+      assert.equal(batch.tasks[1].expectedOutcome, '');
+      await waitFor(() => getBatch(db, id).status !== 'running');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

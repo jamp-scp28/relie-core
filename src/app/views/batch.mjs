@@ -3,6 +3,8 @@ import { applyRunOptions } from '../../domain/batches.mjs';
 import { isEscapeKey } from '../input.mjs';
 import { spinnerChar } from './sessions.mjs';
 import { fitRow, highlightRow } from './style.mjs';
+import { renderInline } from '../markdown.mjs';
+import { wrap } from '../term/width.mjs';
 
 const DEFAULT_MODEL = Object.freeze({ id: '', label: 'Default (CLI)' });
 
@@ -38,6 +40,7 @@ export function batchLaunchRequest(draft) {
     sourceSessionId: draft?.sourceSessionId ?? null,
     title: draft?.title ?? '',
     maxConcurrency: Math.max(1, Number(draft?.concurrency ?? draft?.maxConcurrency) || 3),
+    ...(String(draft?.expectedResult ?? '').trim() ? { expectedResult: String(draft.expectedResult).trim() } : {}),
     ...(proposalIdsToConsume.length > 0 ? { proposalIdsToConsume } : {}),
     tasks: tasks.map((t) => ({
       ...(t.proposalId != null ? { proposalId: t.proposalId } : {}),
@@ -46,6 +49,8 @@ export function batchLaunchRequest(draft) {
       wave: Math.max(1, Number(t.wave) || 1),
       ...(t.engine ? { engine: t.engine } : {}),
       ...(t.model ? { model: t.model } : {}),
+      ...(Array.isArray(t.ownedFiles) && t.ownedFiles.length > 0 ? { ownedFiles: t.ownedFiles } : {}),
+      ...(String(t.expectedOutcome ?? '').trim() ? { expectedOutcome: String(t.expectedOutcome).trim() } : {}),
     })),
   };
 }
@@ -121,6 +126,101 @@ function taskTitle(task) {
   return task?.title || task?.shortTitle || task?.instruction || task?.prompt || (task?.id != null ? `Task #${task.id}` : 'Task');
 }
 
+/** Wraps Markdown-ish text to `width`, bullets as `•` with hanging indent, every line prefixed by `indent`. */
+function wrapText(text, width, indent = '  ') {
+  const w = Math.max(20, (width || 100) - indent.length - 3);
+  const out = [];
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const bullet = /^([-*•]|\d+[.)])\s+/.exec(line);
+    const body = renderInline(bullet ? line.slice(bullet[0].length) : line);
+    const lead = bullet ? '• ' : '';
+    const pad = ' '.repeat(lead.length);
+    wrap(body, w - lead.length).forEach((part, i) => out.push(`${indent}${i === 0 ? lead : pad}${part}${ANSI.reset}`));
+  }
+  return out;
+}
+
+/** Keeps the first `max` lines of a block, replacing the rest with a dim "… N more" line. */
+function capLines(lines, max, hint = '') {
+  if (!Number.isFinite(max) || lines.length <= max) return lines;
+  const keep = Math.max(1, max - 1);
+  return [...lines.slice(0, keep), `${ANSI.dim}    … ${lines.length - keep} more line(s)${hint}${ANSI.reset}`];
+}
+
+function expectedResultOf(obj) {
+  return String(obj?.expectedResult ?? obj?.expected_result ?? '').trim();
+}
+
+/** The "Expected result" block: what the batch is for, as planned in the source session. */
+function expectedBlock(obj, width) {
+  const text = expectedResultOf(obj);
+  if (!text) return [];
+  return [`${ANSI.bold}${ANSI.cyan}Expected result${ANSI.reset}`, ...wrapText(text, width)];
+}
+
+function taskFiles(task) {
+  const files = task?.ownedFiles ?? task?.owned_files;
+  return Array.isArray(files) ? files.filter(Boolean) : [];
+}
+
+/** Detail lines for the selected task: planned outcome, owned files, verification, then its prompt. */
+function taskDetailBlock(task, width, { withPrompt = true } = {}) {
+  if (!task) return [];
+  const lines = [];
+  const label = (name, text) => {
+    const body = wrapText(text, width, '            ');
+    if (body.length === 0) return;
+    body[0] = `  ${ANSI.cyan}${name.padEnd(9)}${ANSI.reset} ${body[0].trimStart()}`;
+    lines.push(...body);
+  };
+  const outcome = String(task.expectedOutcome ?? task.expected_outcome ?? '').trim();
+  if (outcome) label('Outcome:', outcome);
+  const files = taskFiles(task);
+  if (files.length > 0) label('Files:', files.map((f) => `\`${f}\``).join(', '));
+  const verify = String(task.verification ?? '').trim();
+  if (verify) label('Verify:', verify);
+  if (withPrompt) {
+    const prompt = String(task.prompt ?? task.instruction ?? '').trim();
+    if (prompt && oneLine(prompt, 10_000) !== oneLine(taskTitle(task), 10_000)) label('Prompt:', prompt);
+  }
+  return lines;
+}
+
+/** Fits the context blocks into `room` lines, trimming the task detail first, then the expected result. */
+function fitContext(expected, detail, room) {
+  let e = expected;
+  let d = detail;
+  if (e.length + d.length <= room) return { expected: e, detail: d };
+  const dRoom = Math.max(d.length > 0 ? 2 : 0, room - e.length);
+  d = capLines(d, dRoom);
+  if (e.length + d.length > room) e = capLines(e, Math.max(e.length > 0 ? 2 : 0, room - d.length));
+  return { expected: e, detail: d };
+}
+
+/**
+ * The Expected result block (shown under the header) and the selected task's detail block (shown
+ * under the task list), sized so the task list keeps at least a few rows. `expanded` (the `i` key)
+ * lifts the per-block caps; the height budget still applies.
+ */
+function contextBlocks({ expected, task, width, height, fixed, expanded, taskHeading = '' }) {
+  const detailBody = taskDetailBlock(task, width);
+  // The detail view always names the selected task and its session; the draft only when there's a plan.
+  const detail = detailBody.length > 0 || (task && taskHeading)
+    ? ['', taskHeading || `${ANSI.bold}${ANSI.cyan}Selected task${ANSI.reset}`, ...detailBody]
+    : [];
+  let e = expected.length > 0 ? ['', ...expected] : [];
+  let d = detail;
+  if (!expanded) {
+    e = capLines(e, 8, ' · i expands');
+    d = capLines(d, 7, ' · i expands');
+  }
+  if (!height) return { expected: e, detail: d };
+  const room = Math.max(0, height - fixed - 4);
+  return fitContext(e, d, room);
+}
+
 /**
  * Pure renderer for the Batch Draft sub-view:
  * shows planned waves, task skip state, concurrency setting, and keybinding hints.
@@ -131,6 +231,7 @@ export function renderBatchDraft({
   height = null,
   width = null,
   statusMessage = '',
+  expanded = false,
 } = {}) {
   if (!draft) return `${ANSI.dim}(no batch draft)${ANSI.reset}`;
 
@@ -155,13 +256,23 @@ export function renderBatchDraft({
 
   const tasksHeader = ['', `${ANSI.bold}${ANSI.cyan}Planned tasks (${tasks.length})${ANSI.reset}`];
   const footerLines = statusMessage ? 3 : 2;
-  const overhead = header.length + tasksHeader.length + footerLines;
+  const draftCursor = tasks.length === 0 ? -1 : Math.max(0, Math.min(tasks.length - 1, cursor));
+  const ctx = contextBlocks({
+    expected: expectedBlock(draft, width),
+    task: tasks[draftCursor] ?? null,
+    width,
+    height,
+    fixed: header.length + tasksHeader.length + footerLines,
+    expanded: Boolean(expanded),
+  });
+  header.push(...ctx.expected);
+  const overhead = header.length + tasksHeader.length + footerLines + ctx.detail.length;
 
   let body;
   if (tasks.length === 0) {
     body = [`  ${ANSI.dim}(no tasks in draft)${ANSI.reset}`];
   } else {
-    const safeCursor = Math.max(0, Math.min(tasks.length - 1, cursor));
+    const safeCursor = draftCursor;
     const maxTitle = width ? Math.max(20, width - 26) : 80;
     const allLines = tasks.map((t, i) => {
       const selected = i === safeCursor;
@@ -179,12 +290,12 @@ export function renderBatchDraft({
     body = windowLines(allLines, safeCursor, maxBody);
   }
 
-  const lines = [...header, ...tasksHeader, ...body, ''];
+  const lines = [...header, ...tasksHeader, ...body, ...ctx.detail, ''];
   if (statusMessage) {
     lines.push(`${ANSI.yellow}${statusMessage}${ANSI.reset}`);
   }
   lines.push(
-    `${ANSI.dim}↑/↓ move · Space skip · +/- wave · [/] concurrency · e agent · m/M model · Enter launch · Esc cancel${ANSI.reset}`,
+    `${ANSI.dim}↑/↓ move · Space skip · +/- wave · [/] concurrency · e agent · m/M model · i details · Enter launch · Esc cancel${ANSI.reset}`,
   );
   return lines.join('\n');
 }
@@ -216,6 +327,10 @@ export function batchDraftKey(state = {}, key) {
       state: { ...state, draft: { ...draft, concurrency: nextConc } },
       intent: null,
     };
+  }
+
+  if (raw === 'i') {
+    return { state: { ...state, expanded: !state?.expanded }, intent: null };
   }
 
   if (raw === 'e') {
@@ -341,6 +456,40 @@ function formatWaveProgress(batch, summary, tasks) {
   return parts.join(` ${ANSI.dim}·${ANSI.reset} `);
 }
 
+function shortRepo(path) {
+  const parts = String(path ?? '').split(/[\\/]+/).filter(Boolean);
+  return parts[parts.length - 1] ?? '';
+}
+
+/** `relie-core · relie/batch-49 → main · 3 at a time` — where the batch's work lands. */
+function branchLine(batch) {
+  const parts = [];
+  const repo = shortRepo(batch?.repoRoot ?? batch?.repo_root);
+  if (repo) parts.push(repo);
+  const integ = String(batch?.integrationBranch ?? batch?.integration_branch ?? '').trim();
+  const base = String(batch?.baseBranch ?? batch?.base_branch ?? '').trim();
+  if (integ || base) parts.push(`${integ || '(no worktree)'} → ${base || 'main'}`);
+  const conc = Number(batch?.maxConcurrency ?? batch?.max_concurrency);
+  if (conc > 0) parts.push(`${conc} at a time`);
+  return parts.join(' · ');
+}
+
+/** One-line preflight summary: changed files, +/- lines, verify result. */
+function preflightLine(pf) {
+  if (!pf || typeof pf !== 'object') return '';
+  const files = Array.isArray(pf.changedFiles ?? pf.changed_files) ? (pf.changedFiles ?? pf.changed_files).length : null;
+  const parts = [];
+  if (files != null) parts.push(`${files} file(s)`);
+  const ins = pf.insertions;
+  const del = pf.deletions;
+  if (ins != null || del != null) parts.push(`${ANSI.green}+${ins ?? 0}${ANSI.reset} ${ANSI.red}-${del ?? 0}${ANSI.reset}`);
+  const passed = pf.verifyPassed ?? pf.verify_passed;
+  if (passed === true) parts.push(`${ANSI.green}verify ✓${ANSI.reset}`);
+  else if (passed === false) parts.push(`${ANSI.red}verify ✗${ANSI.reset}`);
+  if (parts.length === 0) return '';
+  return `${ANSI.dim}Preflight:${ANSI.reset} ${parts.join(` ${ANSI.dim}·${ANSI.reset} `)}`;
+}
+
 function taskBullet(status, frame) {
   const s = String(status ?? '').toLowerCase();
   if (s === 'running' || s === 'working') return `${ANSI.green}${spinnerChar(frame)}${ANSI.reset}`;
@@ -362,6 +511,7 @@ export function renderBatchView({
   width = null,
   statusMessage = '',
   frame = 0,
+  expanded = false,
 } = {}) {
   if (!batch) return `${ANSI.dim}(no batch selected)${ANSI.reset}`;
 
@@ -388,10 +538,29 @@ export function renderBatchView({
   if (title) header.push(`  ${ANSI.bold}${oneLine(title, 100)}${ANSI.reset}`);
   header.push(`  ${formatWaveProgress(batch, summary, tasks)}`);
   header.push(`  ${ANSI.dim}Risk:${ANSI.reset} ${riskBadge(riskTier)} ${ANSI.dim}· Review:${ANSI.reset} ${formatReviewVerdict(batch, summary)}`);
+  const where = branchLine(batch);
+  if (where) header.push(fitRow(`  ${ANSI.dim}${where}${ANSI.reset}`, width));
+  const pf = preflightLine(batch.preflight ?? summary?.preflight);
+  if (pf) header.push(fitRow(`  ${pf}`, width));
 
   const tasksHeader = ['', `${ANSI.bold}${ANSI.cyan}Tasks (${tasks.length})${ANSI.reset}`];
   const footerLines = statusMessage ? 3 : 2;
-  const overhead = header.length + tasksHeader.length + footerLines;
+  const detailCursor = tasks.length === 0 ? -1 : Math.max(0, Math.min(tasks.length - 1, cursor));
+  const selectedTask = tasks[detailCursor] ?? null;
+  const sessionId = selectedTask?.sessionId ?? selectedTask?.session_id ?? '';
+  const ctx = contextBlocks({
+    expected: expectedBlock(batch, width),
+    task: selectedTask,
+    width,
+    height,
+    fixed: header.length + tasksHeader.length + footerLines,
+    expanded: Boolean(expanded),
+    taskHeading: selectedTask
+      ? `${ANSI.bold}${ANSI.cyan}Task${selectedTask.id != null ? ` #${selectedTask.id}` : ''}${ANSI.reset}${sessionId ? ` ${ANSI.dim}· ${sessionId}${ANSI.reset}` : ''}`
+      : '',
+  });
+  header.push(...ctx.expected);
+  const overhead = header.length + tasksHeader.length + footerLines + ctx.detail.length;
 
   let body;
   if (tasks.length === 0) {
@@ -427,12 +596,12 @@ export function renderBatchView({
     body = windowLines(allLines, taskLineIndex[safeCursor] ?? 0, maxBody);
   }
 
-  const lines = [...header, ...tasksHeader, ...body, ''];
+  const lines = [...header, ...tasksHeader, ...body, ...ctx.detail, ''];
   if (statusMessage) {
     lines.push(`${ANSI.yellow}${statusMessage}${ANSI.reset}`);
   }
   lines.push(
-    `${ANSI.dim}↑/↓ move · M merge · x cancel · R resolve · r review · F fix · v transcript · Esc back${ANSI.reset}`,
+    `${ANSI.dim}↑/↓ move · M merge · x cancel · R resolve · r review · F fix · v transcript · i details · Esc back${ANSI.reset}`,
   );
   return lines.join('\n');
 }
@@ -454,6 +623,10 @@ export function batchViewKey(state = {}, key) {
 
   if (name === 'escape') {
     return { state, intent: { type: 'back' } };
+  }
+
+  if (raw === 'i') {
+    return { state: { ...state, expanded: !state?.expanded }, intent: null };
   }
 
   if (batch) {

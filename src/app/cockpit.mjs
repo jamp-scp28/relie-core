@@ -2,6 +2,7 @@ import nodeFs from 'node:fs';
 import readline from 'node:readline';
 import { modelSettingKey } from '../infra/api.mjs';
 import { buildBatchDraft, summarizeBatch } from '../domain/batches.mjs';
+import { applyPlanToTasks, planFromTurns } from '../domain/batch-plan.mjs';
 import { getBatch, listBatches } from '../infra/db/batches.mjs';
 import { listProposals } from '../infra/db/board.mjs';
 import { getDataVersion } from '../infra/db/mod.mjs';
@@ -243,8 +244,31 @@ function readGoalDetailState(db, goalId, prevState = null) {
   return { goal, sessions, claims, gates, steps, batches, cursor, stepCursor, gateCursor, filter, filterTyping };
 }
 
-function buildBatchDetailState(batch, prev = null) {
+/** The /batch-plan reply (Expected result + wave table) in the session a batch or draft came from. */
+function readSourcePlan(db, sessionId) {
+  const id = String(sessionId ?? '').trim();
+  if (!db || !id || id === 'standalone') return null;
+  return safe(() => planFromTurns(getTurns(db, id)), null);
+}
+
+/** Fills a batch's (or draft's) missing Expected result and per-task plan fields from `plan`. */
+function withPlan(target, plan) {
+  if (!target || !plan) return target;
+  const own = String(target.expectedResult ?? '').trim();
+  return {
+    ...target,
+    expectedResult: own || plan.expectedResult || '',
+    tasks: applyPlanToTasks(Array.isArray(target.tasks) ? target.tasks : [], plan.rows),
+  };
+}
+
+function buildBatchDetailState(batch, prev = null, db = null) {
   if (!batch) return null;
+  // Batches don't always store their plan (older ones, or launched elsewhere): read it once from the
+  // source session and keep it across refreshes.
+  const sameBatch = prev?.batch?.id === batch.id;
+  const plan = sameBatch && prev?.plan !== undefined ? prev.plan : readSourcePlan(db, batch.sourceSessionId ?? batch.source_session_id);
+  batch = withPlan(batch, plan);
   const tasks = Array.isArray(batch.tasks) ? batch.tasks : [];
   const prevTasks = Array.isArray(prev?.batch?.tasks) ? prev.batch.tasks : [];
   const cursor = tasks.length === 0 ? 0 : Math.max(0, keepCursorById(prevTasks, prev?.cursor ?? 0, tasks, (t) => t.id));
@@ -254,7 +278,7 @@ function buildBatchDetailState(batch, prev = null) {
     ...summarizeBatch(batch),
     ...(latestReview ? { latestReview } : {}),
   };
-  return { batch, summary, cursor };
+  return { batch, summary, cursor, plan: plan ?? null, expanded: sameBatch ? Boolean(prev?.expanded) : false };
 }
 
 function formatEngineLimit(engine, info) {
@@ -796,7 +820,7 @@ export async function runCockpit({
     if (batchDetail) {
       const updatedBatch = safe(() => getBatch(db, batchDetail.batch.id), null);
       if (updatedBatch) {
-        batchDetail = buildBatchDetailState(updatedBatch, batchDetail);
+        batchDetail = buildBatchDetailState(updatedBatch, batchDetail, db);
       }
     }
     if (transcript) {
@@ -851,7 +875,7 @@ export async function runCockpit({
             typeof api.listReviews === 'function' ? api.listReviews(batchDetail.batch.id).catch(() => null) : Promise.resolve(null),
           ]);
           if (remoteBatch) {
-            const nextState = buildBatchDetailState(remoteBatch, batchDetail);
+            const nextState = buildBatchDetailState(remoteBatch, batchDetail, db);
             if (reviewsRes && typeof reviewsRes === 'object') {
               const reviews = Array.isArray(reviewsRes.reviews) ? reviewsRes.reviews : (remoteBatch.reviews ?? []);
               const latestReview = reviews.length > 0 ? reviews[reviews.length - 1] : nextState.summary.latestReview;
@@ -1615,7 +1639,7 @@ export async function runCockpit({
             const startedBatch = created?.batch ?? (created?.id != null ? safe(() => getBatch(db, created.id), null) : null);
             batchDraft = null;
             if (startedBatch) {
-              batchDetail = buildBatchDetailState(startedBatch);
+              batchDetail = buildBatchDetailState(startedBatch, null, db);
             }
             const batchId = startedBatch?.id ?? created?.id;
             statusMessage = batchId != null ? `Started batch #${batchId}` : 'Started batch';
@@ -1755,7 +1779,8 @@ export async function runCockpit({
           return;
         }
         if (intent.type === 'openBatchDraft') {
-          const rawDraft = buildBatchDraft(intent.goal, intent.steps);
+          const built = buildBatchDraft(intent.goal, intent.steps);
+          const rawDraft = withPlan(built, readSourcePlan(db, built.sourceSessionId));
           batchDraft = {
             draft: {
               ...rawDraft,
@@ -1778,7 +1803,7 @@ export async function runCockpit({
           return;
         }
         if (intent.type === 'openBatch') {
-          batchDetail = buildBatchDetailState(intent.batch);
+          batchDetail = buildBatchDetailState(intent.batch, null, db);
           statusMessage = '';
           draw();
           if (apiReady()) {
