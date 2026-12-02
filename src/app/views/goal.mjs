@@ -1,6 +1,6 @@
 import { isEscapeKey } from '../input.mjs';
 import { parseWaveTag, shouldOfferBatchRun, stepSummary, summarizeBatch } from '../../domain/batches.mjs';
-import { formatActivityLine, matchesFilter, spinnerChar } from './sessions.mjs';
+import { formatActivityLine, matchesFilter, promptPreview, sessionLabel, spinnerChar } from './sessions.mjs';
 import { highlightRow } from './style.mjs';
 
 const ANSI = {
@@ -378,12 +378,17 @@ function formatSessionRow(s, { selected, cols, goal, now, frame, width }) {
   const prefix = `  ${marker} ${bullet} ${status}  ${engine}  ${ageCol}`;
 
   const room = Number.isFinite(width) && width > 0 ? Math.max(10, width - 1 - visLen(prefix)) : 90;
-  const label = String(s.shortTitle || s.title || s.id || '');
-  const rest = goalPromptRemainder(label, goal?.title || goal?.shortTitle || '');
+  const label = sessionLabel(s);
+  const rest = goalPromptRemainder(label, promptPreview(goal?.title || goal?.shortTitle || ''));
   let title;
   if (rest != null) {
+    // Started from the goal's own prompt: tag it, put anything appended (e.g. "/batch-plan") first so it
+    // is never cut off, then as much of the message as fits, for context.
     const tag = 'goal prompt';
-    title = `${ANSI.dim}${ANSI.italic}${tag}${ANSI.reset}${rest ? ` ${clip(oneLine(rest, 10000), room - tag.length - 1)}` : ''}`;
+    const extra = rest ? ` + ${oneLine(rest, 10000)}` : '';
+    const head = `${tag}${extra}`;
+    const body = clip(oneLine(label, 10000), room - visLen(head) - 3);
+    title = `${ANSI.dim}${ANSI.italic}${tag}${ANSI.reset}${extra}${body ? ` ${ANSI.dim}·${ANSI.reset} ${body}` : ''}`;
   } else {
     title = clip(oneLine(label, 10000), room);
   }

@@ -57,6 +57,29 @@ export function formatActivityLine(activity, sessionId, { indent = '    ', width
   return `${ANSI.dim}${raw}${ANSI.reset}`;
 }
 
+/**
+ * The first message sent to a session, cleaned up for a one-line preview: whitespace collapsed,
+ * a leading "goal:" dropped and attached image paths shortened to "[image]".
+ */
+export function promptPreview(text) {
+  return String(text ?? '')
+    .replace(/\[image:[^\]]*\]/gi, '[image]')
+    .replace(/^\s*goal:\s*/i, '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .join(' ');
+}
+
+/**
+ * What a session row shows: its short title, else the start of the first message sent to it
+ * (sessions started inside a goal inherit the goal's title, so the message is what tells them apart),
+ * else its title.
+ */
+export function sessionLabel(s) {
+  return s?.shortTitle || promptPreview(s?.firstPrompt) || String(s?.title || s?.id || '');
+}
+
 export const GENERAL = 'General';
 export const GOAL_FILTERS = ['all', 'goals', 'no-goal'];
 
@@ -77,7 +100,7 @@ export function projectKey(category, project) {
 
 function haystack(category, project, s) {
   const goalTag = s.goalId != null ? `#${s.goalId} goal` : 'nogoal no-goal loose';
-  return [category, project, s.title, s.shortTitle, s.engine, s.status, goalTag, s.id]
+  return [category, project, s.title, s.shortTitle, s.firstPrompt, s.engine, s.status, goalTag, s.id]
     .filter(Boolean)
     .join(' ')
     .toLowerCase();
@@ -301,7 +324,7 @@ function rowLines(row, cursor, { now, badgeForSession = null, activity = null, f
         : s.status === 'closed'
           ? `${ANSI.dim}✕${ANSI.reset}`
           : `${ANSI.dim}○${ANSI.reset}`;
-  const rawLabel = String(s.shortTitle || s.title || s.id || '').trim().split(/\s+/).filter(Boolean).join(' ');
+  const rawLabel = sessionLabel(s).trim().split(/\s+/).filter(Boolean).join(' ');
   const when = now && s.updatedAt ? ` · ${age(s.updatedAt, now)}` : '';
   // Running and idle are told apart by the bullet; only unusual states are spelled out.
   const status = QUIET_STATUS.has(s.status) ? '' : ` (${s.status})`;

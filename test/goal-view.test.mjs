@@ -117,10 +117,27 @@ describe('renderGoalView', () => {
     });
     const plain = stripAnsi(frame);
     for (const line of plain.split('\n')) assert.ok(Array.from(line).length < 80, `too wide: ${line}`);
-    assert.match(plain, /○ idle\s+claude\s+goal prompt \/batch-plan/);
-    assert.match(plain, /✕ error\s+agy\s+goal prompt$/m);
+    assert.match(plain, /○ idle\s+claude\s+goal prompt \+ \/batch-plan · Fix the approvals/);
+    assert.match(plain, /✕ error\s+agy\s+goal prompt · Fix the approvals/);
     assert.match(frame, /\x1b\[1m\x1b\[31merror/);
     assert.match(plain, /x+…/);
+  });
+
+  it('shows the first message sent to each session instead of the inherited goal title', () => {
+    const title = 'relie-core ui/ux improvements, hey see this [image: downloads/attachments/pasted-1.png], hard to read';
+    const frame = renderGoalView({
+      goal: { ...BASE_GOAL, title },
+      sessions: [
+        { id: 'a', title, firstPrompt: 'hey lets merge the wave work that just completed', engine: 'claude', status: 'idle' },
+        { id: 'b', title, firstPrompt: `goal: ${title}`, engine: 'claude', status: 'idle' },
+        { id: 'c', title, firstPrompt: 'hey [image: downloads/attachments/x.png] the highlight is unreadable', engine: 'claude', status: 'idle' },
+      ],
+      width: 120,
+    });
+    const plain = stripAnsi(frame);
+    assert.match(plain, /claude\s+hey lets merge the wave work that just completed/);
+    assert.match(plain, /claude\s+goal prompt · relie-core ui\/ux improvements, hey see this \[image\]/);
+    assert.match(plain, /claude\s+hey \[image\] the highlight is unreadable/);
   });
 
   it('renders spinner frame and dim activity line cut to width for running sessions', () => {

@@ -5,6 +5,7 @@
 export const SESSION_COLS = `
   id, title, engine, status, cli_id, dirs, created_at, updated_at, project,
   (SELECT text FROM turns t WHERE t.session_id = s.id AND t.role != 'user' ORDER BY t.id DESC LIMIT 1) AS last,
+  (SELECT substr(text, 1, 400) FROM turns t WHERE t.session_id = s.id AND t.role = 'user' ORDER BY t.id LIMIT 1) AS first_prompt,
   permission_mode, goal_id, parent_id,
   (SELECT short FROM titles tt WHERE tt.kind = 'session' AND tt.ref_id = s.id) AS short_title
 `.trim();
@@ -34,6 +35,7 @@ export function mapSession(row) {
     updatedAt: row.updated_at,
     project: row.project ?? null,
     last: row.last ?? null,
+    firstPrompt: row.first_prompt ?? null,
     permissionMode: row.permission_mode ?? null,
     goalId: row.goal_id ?? null,
     parentId: row.parent_id ?? null,

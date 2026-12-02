@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { clipVisible, fitRow, highlightRow, HIGHLIGHT, visLen } from '../src/app/views/style.mjs';
-import { buildSessionList, renderSessionList } from '../src/app/views/sessions.mjs';
+import { buildSessionList, matchesFilter, promptPreview, renderSessionList, sessionLabel } from '../src/app/views/sessions.mjs';
 import { renderGoalsView } from '../src/app/views/goals.mjs';
 
 const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
@@ -62,5 +62,22 @@ describe('list rows fit the terminal width', () => {
     const out = renderGoalsView({ goals, cursor: 0, width: 60 });
     for (const l of out.split('\n')) assert.ok(visLen(l) <= 59, `too wide: ${stripAnsi(l)}`);
     assert.match(out, /\x1b\[48;5;237m/);
+  });
+});
+
+describe('session labels', () => {
+  it('prefers a short title, then the first message, then the title', () => {
+    assert.equal(promptPreview('  goal:  fix  it\n[image: C:/a b/c.png] now '), 'fix it [image] now');
+    assert.equal(sessionLabel({ shortTitle: 'Short', firstPrompt: 'first', title: 'T' }), 'Short');
+    assert.equal(sessionLabel({ firstPrompt: 'hey merge it', title: 'Goal title' }), 'hey merge it');
+    assert.equal(sessionLabel({ firstPrompt: null, title: 'Goal title' }), 'Goal title');
+    assert.equal(sessionLabel({ id: 'sess-1' }), 'sess-1');
+  });
+
+  it('shows the first message in the sessions tab and finds it with the filter', () => {
+    const s = { id: 'a', title: 'Goal title', firstPrompt: 'hey merge the wave work', engine: 'claude', status: 'idle', goalId: 7 };
+    const list = buildSessionList([{ category: 'C', projects: [{ name: 'P', sessions: [s] }] }]);
+    assert.match(stripAnsi(renderSessionList(list, { cursor: 0 }).join('\n')), /hey merge the wave work/);
+    assert.ok(matchesFilter('wave work', 'C', 'P', s));
   });
 });
