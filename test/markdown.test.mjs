@@ -1,7 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
-  renderMarkdown, renderInline, wrapAnsi, visibleLength, stripAnsi,
+  renderMarkdown, renderMarkdownCached, renderInline, wrapAnsi, visibleLength, stripAnsi,
 } from '../src/app/markdown.mjs';
 
 const plain = (md, width = 40) => renderMarkdown(md, width, { ansi: false });
@@ -11,6 +15,10 @@ describe('visibleLength / stripAnsi', () => {
   it('ignores SGR sequences', () => {
     assert.equal(visibleLength('\x1b[1mbold\x1b[22m'), 4);
     assert.equal(stripAnsi('\x1b[36;1mx\x1b[0m'), 'x');
+  });
+  it('ignores OSC 8 hyperlink sequences', () => {
+    assert.equal(visibleLength('\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\'), 4);
+    assert.equal(stripAnsi('\x1b]8;;https://example.com\x07link\x1b]8;;\x07'), 'link');
   });
   it('counts code points, not UTF-16 units', () => {
     assert.equal(visibleLength('a😀b'), 3);
@@ -34,6 +42,14 @@ describe('wrapAnsi', () => {
     assert.deepEqual(out.map(stripAnsi), ['aaa bbb', 'ccc']);
     assert.ok(out[0].endsWith('\x1b[0m'), 'first line resets');
     assert.ok(out[1].startsWith('\x1b[1m'), 'second line reopens bold');
+    for (const l of out) assert.ok(visibleLength(l) <= 7);
+  });
+  it('closes and reopens OSC 8 links across wrapped lines', () => {
+    const out = wrapAnsi('\x1b]8;;https://x.io\x1b\\\x1b[4maaa bbb ccc\x1b[24m\x1b]8;;\x1b\\', 7);
+    assert.deepEqual(out.map(stripAnsi), ['aaa bbb', 'ccc']);
+    assert.ok(out[0].endsWith('\x1b[0m\x1b]8;;\x1b\\'), 'first line closes SGR and OSC 8');
+    assert.ok(out[1].startsWith('\x1b]8;;https://x.io\x1b\\\x1b[4m'), 'second line reopens OSC 8 and SGR');
+    assert.ok(out[1].endsWith('\x1b]8;;\x1b\\'), 'last line closes OSC 8');
     for (const l of out) assert.ok(visibleLength(l) <= 7);
   });
   it('returns one empty line for empty input', () => {
@@ -168,5 +184,66 @@ describe('renderMarkdown blocks', () => {
   it('emits no escape codes with ansi:false', () => {
     const s = plain('# h\n\n**b** `c` [l](u)\n\n> q\n\n---\n\n```\nx\n```');
     assert.ok(!s.includes('\x1b'));
+  });
+});
+
+describe('hyperlinks and baseDirs', () => {
+  it('wraps [label](url), <autolinks>, and bare https?:// URLs in OSC 8', () => {
+    const mdLink = renderInline('[docs](https://x.io/a_b)');
+    assert.ok(mdLink.includes('\x1b]8;;https://x.io/a_b\x1b\\'));
+    assert.ok(mdLink.includes('\x1b]8;;\x1b\\'));
+    assert.equal(stripAnsi(mdLink), 'docs (https://x.io/a_b)');
+
+    const auto = renderInline('<https://x.io/auto>');
+    assert.ok(auto.startsWith('\x1b]8;;https://x.io/auto\x1b\\'));
+    assert.ok(auto.endsWith('\x1b]8;;\x1b\\'));
+    assert.equal(stripAnsi(auto), 'https://x.io/auto');
+
+    const bare = renderInline('see https://x.io/a_(b). and `https://ignored.io`');
+    assert.ok(bare.includes('\x1b]8;;https://x.io/a_(b)\x1b\\'));
+    assert.ok(!bare.includes('\x1b]8;;https://ignored.io'));
+    assert.equal(stripAnsi(bare), 'see https://x.io/a_(b). and https://ignored.io');
+  });
+
+  it('resolves relative targets against opts.baseDirs to file:/// URLs', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'md-link-'));
+    try {
+      const d1 = path.join(tmp, 'd1');
+      const d2 = path.join(tmp, 'd2');
+      fs.mkdirSync(d1);
+      fs.mkdirSync(d2);
+      const target = path.join(d2, 'notes.md');
+      fs.writeFileSync(target, 'hi');
+
+      const out = renderInline('[notes](notes.md#L5)', { baseDirs: [d1, d2] });
+      const expected = pathToFileURL(target).href + '#L5';
+      assert.ok(out.includes(`\x1b]8;;${expected}\x1b\\`), `expected ${expected} in ${JSON.stringify(out)}`);
+      assert.equal(stripAnsi(out), 'notes (notes.md#L5)');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('respects opts.hyperlinks and defaults it to ansi', () => {
+    const noLinks = renderMarkdown('[docs](https://x.io) https://y.io', 40, { hyperlinks: false });
+    assert.ok(noLinks.includes('\x1b[4m'));
+    assert.ok(!noLinks.includes('\x1b]8;;'));
+
+    const noAnsi = renderMarkdown('[docs](https://x.io) https://y.io', 40, { ansi: false });
+    assert.ok(!noAnsi.includes('\x1b'));
+  });
+});
+
+describe('renderMarkdownCached', () => {
+  it('matches renderMarkdown and caches up to 200 entries by width+text', () => {
+    const a = renderMarkdownCached('hello **world**', 40);
+    assert.equal(a, renderMarkdown('hello **world**', 40));
+    assert.equal(renderMarkdownCached('hello **world**', 40), a);
+    assert.notEqual(renderMarkdownCached('hello **world**', 12), renderMarkdownCached('hello', 12));
+
+    for (let i = 0; i < 205; i++) {
+      renderMarkdownCached(`item ${i}`, 40);
+    }
+    assert.equal(renderMarkdownCached('item 0', 40), renderMarkdown('item 0', 40));
   });
 });
