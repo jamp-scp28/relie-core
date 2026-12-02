@@ -7,9 +7,20 @@ import { addTurn, getSession, setCliId, setStatus } from './db/sessions.mjs';
 /**
  * Builds the `claude` CLI argument list for a headless streaming turn.
  */
-export function buildClaudeArgs({ prompt, cliId = null, model = null, dirs = [], permissionMode = null }) {
+export function buildClaudeArgs({ cliId = null, model = null, dirs = [], permissionMode = null } = {}) {
   const mode = typeof permissionMode === 'string' && permissionMode.length > 0 ? permissionMode : 'acceptEdits';
-  const args = ['-p', String(prompt), '--output-format', 'stream-json', '--verbose', '--permission-mode', mode];
+  const args = [
+    '-p',
+    '--output-format',
+    'stream-json',
+    '--input-format',
+    'stream-json',
+    '--verbose',
+    '--permission-mode',
+    mode,
+    '--permission-prompt-tool',
+    'stdio',
+  ];
   if (typeof cliId === 'string' && cliId.length > 0) {
     args.push('--resume', cliId);
   }
@@ -88,7 +99,13 @@ function extractAssistantText(event) {
  * Creates a zero-dependency headless `claude` process runner backed by `relie.db`.
  * Supports `send`, `stop`, `getQueue`, and `removeQueueItem` per session.
  */
-export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = process.env } = {}) {
+export function createRunner({
+  db,
+  workspace = null,
+  spawn = nodeSpawn,
+  env = process.env,
+  onPermissionRequest = null,
+} = {}) {
   /** @type {Map<string, { child: any, stopped: boolean }>} */
   const active = new Map();
   /** @type {Map<string, Array<{ prompt: string, opts: object, resolve: Function, reject: Function }>>} */
@@ -142,7 +159,7 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
       childEnv.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
     }
     const spawnOpts = {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
       windowsHide: false,
       env: childEnv,
@@ -175,8 +192,82 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
     let hasAssistantTurn = false;
     let hadError = false;
     let settled = false;
+    let stdinEnded = false;
     let agyStepIndex = null;
     let agyResponseBuf = '';
+
+    const writeStdinLine = (payload) => {
+      if (settled || stdinEnded || state.stopped) return;
+      child.stdin?.write?.(`${JSON.stringify(payload)}\n`);
+    };
+
+    const endStdin = () => {
+      if (stdinEnded) return;
+      stdinEnded = true;
+      child.stdin?.end?.();
+    };
+
+    if (engine === 'agy') {
+      endStdin();
+    } else {
+      writeStdinLine({
+        type: 'user',
+        message: { role: 'user', content: effectivePrompt },
+      });
+    }
+
+    const permHandler = typeof opts.onPermissionRequest === 'function'
+      ? opts.onPermissionRequest
+      : typeof onPermissionRequest === 'function'
+        ? onPermissionRequest
+        : null;
+
+    const handleControlRequest = async (event) => {
+      const requestId = event.request_id;
+      const req = event.request;
+      if (!requestId || !req || req.subtype !== 'can_use_tool') return;
+
+      let decision = null;
+      let denyMessage = 'Permission denied';
+      if (permHandler) {
+        try {
+          decision = await permHandler({
+            sessionId: id,
+            requestId,
+            toolName: req.tool_name,
+            input: req.input ?? {},
+            request: req,
+          });
+        } catch (err) {
+          decision = null;
+          denyMessage = err?.message ? String(err.message) : 'Permission request failed';
+        }
+      }
+
+      const allowed =
+        decision === true ||
+        (decision && typeof decision === 'object' && (decision.behavior === 'allow' || decision.allow === true));
+
+      const responsePayload = allowed
+        ? {
+            behavior: 'allow',
+            updatedInput: decision?.updatedInput ?? req.input ?? {},
+            ...(decision?.updatedPermissions ? { updatedPermissions: decision.updatedPermissions } : {}),
+          }
+        : {
+            behavior: 'deny',
+            message: typeof decision?.message === 'string' && decision.message ? decision.message : denyMessage,
+          };
+
+      writeStdinLine({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: requestId,
+          response: responsePayload,
+        },
+      });
+    };
 
     const recordAssistantTurn = (rawText) => {
       const { cleanReply, steps } = splitNextSteps(rawText);
@@ -226,12 +317,15 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
         writeActivity(workspace, id, currentActivity);
       }
 
-      if (event.type === 'assistant') {
+      if (event.type === 'control_request') {
+        void handleControlRequest(event);
+      } else if (event.type === 'assistant') {
         const text = extractAssistantText(event);
         if (text.trim() !== '') {
           recordAssistantTurn(text);
         }
       } else if (event.type === 'result') {
+        endStdin();
         if (event.is_error) {
           hadError = true;
           if (typeof event.error === 'string' && event.error.trim() !== '') {
@@ -241,6 +335,25 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
         const resultText = typeof event.result === 'string' ? event.result : '';
         if (!hasAssistantTurn && resultText.trim() !== '') {
           recordAssistantTurn(resultText);
+        }
+        if (Array.isArray(event.permission_denials) && event.permission_denials.length > 0) {
+          const details = event.permission_denials
+            .map((d) => {
+              const name = d?.tool_name || d?.name || 'unknown tool';
+              const input = d?.tool_input ?? d?.input;
+              const summary =
+                input && typeof input === 'object'
+                  ? input.command || input.file_path || input.path || ''
+                  : '';
+              return summary ? `${name} (${summary})` : name;
+            })
+            .join(', ');
+          hasAssistantTurn = true;
+          addTurn(db, {
+            session: id,
+            role: 'assistant',
+            text: `[permission denied] ${details}`,
+          });
         }
       } else if (event.event === 'step_update' && event.step_update && typeof event.step_update === 'object') {
         const su = event.step_update;
@@ -313,6 +426,7 @@ export function createRunner({ db, workspace = null, spawn = nodeSpawn, env = pr
     const finish = (code, signal, err = null) => {
       if (settled) return;
       settled = true;
+      endStdin();
       flushStdout();
       active.delete(id);
       clearActivity(workspace, id);
