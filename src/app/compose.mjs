@@ -1,4 +1,5 @@
 import { emptyInput, inputKey, renderInputLines, renderSuggestions } from './input.mjs';
+import { historyPicker, historyPickerKey, renderHistoryPicker } from './history.mjs';
 
 /**
  * The cockpit's New-session composer: prompt (with /skill and @mention completion),
@@ -65,6 +66,7 @@ export function newComposer({
     projectIdx,
     goalId: goalId ?? null,
     goalLabel: goalLabel ?? '',
+    history: null,
     error: '',
   };
 }
@@ -96,7 +98,18 @@ export function toggleGoal(text) {
  * launch = { prompt, engine, model, project } (model "" = default, project null = let Relie file it).
  */
 export function composeKey(c, str, key = {}, sources = {}) {
+  if (c.history) {
+    const res = historyPickerKey(c.history, str, key);
+    if (res.cancel) return { state: { ...c, history: null } };
+    if (res.pick !== undefined) {
+      return { state: { ...c, input: { ...c.input, text: res.pick, sel: 0 }, history: null, error: '' } };
+    }
+    return { state: { ...c, history: res.state } };
+  }
   const name = key?.name;
+  if (key?.ctrl && name === 'r') {
+    return { state: { ...c, history: historyPicker(sources.history ?? []), error: '' } };
+  }
   if (key?.ctrl && name === 'e') {
     const engine = ENGINES[(ENGINES.indexOf(c.engine) + 1) % ENGINES.length];
     return { state: { ...c, engine, modelIdx: 0, error: '' } };
@@ -172,6 +185,7 @@ export function renderComposer(c, { width = 80, sources = {}, status = '' } = {}
       c.goalId != null ? 'Ctrl+G detaches' : 'Ctrl+G toggles "goal:"',
     ),
     '',
+    ...(c.history ? [renderHistoryPicker(c.history, { width: w })] : []),
     ...renderInputLines(c.input, {
       width: w,
       placeholder:
@@ -184,6 +198,6 @@ export function renderComposer(c, { width = 80, sources = {}, status = '' } = {}
   ];
   if (c.error) lines.push(`${ANSI.yellow}${c.error}${ANSI.reset}`);
   if (status) lines.push(`${ANSI.yellow}${status}${ANSI.reset}`);
-  lines.push(`${ANSI.dim}Enter launch · Alt+V/Ctrl+V paste image · Esc cancel · Ctrl+U clear · Ctrl+W delete word${ANSI.reset}`);
+  lines.push(`${ANSI.dim}Enter launch · Alt+V/Ctrl+V paste image · Ctrl+R history · Esc cancel · Ctrl+U clear · Ctrl+W delete word${ANSI.reset}`);
   return lines.join('\n');
 }
