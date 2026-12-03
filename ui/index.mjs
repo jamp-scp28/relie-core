@@ -14,7 +14,7 @@ import { ApprovalsView } from './views/approvals.mjs';
 import { BatchView } from './views/batch.mjs';
 import { BORDERS, SPACING, STATUS_GLYPHS, THEME, statusColor } from './theme.mjs';
 
-export const TABS = Object.freeze(['goals', 'board', 'config', 'files']);
+export const TABS = Object.freeze(['goals', 'config', 'files']);
 
 function truncateText(str, max) {
   if (!str) return '';
@@ -74,7 +74,7 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
   }
 
   const tabLabels = TABS.map((t, i) => {
-    const count = t === 'goals' ? counts.goals : t === 'board' ? counts.proposals : null;
+    const count = t === 'goals' ? counts.goals : null;
     return count != null ? ` ${i + 1}:${t} (${count}) ` : ` ${i + 1}:${t} `;
   });
   const approvalsLabel = ` A:approvals (${counts.approvals}) `;
@@ -146,104 +146,6 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
   );
 }
 
-function ListPane({ items, selectedIndex, emptyText, renderRow, width, height, focused = false }) {
-  const visibleCount = Math.max(4, height - 2);
-  const start = Math.max(0, Math.min(selectedIndex - Math.floor(visibleCount / 2), items.length - visibleCount));
-  const slice = items.slice(start, start + visibleCount);
-  const borderProps = focused ? BORDERS.focused : BORDERS.panel;
-
-  return h(
-    Box,
-    {
-      flexDirection: 'column',
-      width,
-      height,
-      ...borderProps,
-      paddingX: SPACING.panelPaddingX,
-    },
-    items.length === 0
-      ? h(Text, { color: THEME.textDim }, emptyText)
-      : slice.map((item, idx) => {
-          const actualIdx = start + idx;
-          return renderRow(item, actualIdx === selectedIndex, actualIdx);
-        }),
-  );
-}
-
-function BoardDetail({ proposal }) {
-  if (!proposal) return h(Text, { color: THEME.textDim }, 'Select a proposal to inspect.');
-  return h(
-    Box,
-    { flexDirection: 'column', gap: SPACING.gap },
-    h(
-      Box,
-      { gap: SPACING.gap },
-      h(Text, { bold: true, color: THEME.accent }, `#${proposal.id}`),
-      h(Text, { color: THEME.warning }, `[${proposal.kind || 'next'}]`),
-      proposal.project ? h(Text, { color: THEME.info }, `@${proposal.project}`) : null,
-    ),
-    h(Text, { color: THEME.text, wrap: 'wrap' }, proposal.text),
-    proposal.goalTitle
-      ? h(Text, { color: THEME.textMuted }, `Goal #${proposal.goal}: ${truncateText(proposal.goalTitle, 60)}`)
-      : null,
-    h(Text, { color: THEME.textDim }, `Session: ${truncateText(proposal.title || proposal.session, 56)}`),
-    h(Text, { color: THEME.textDim }, 'a/Enter: approve · d/x: dismiss · p: promote to goal'),
-  );
-}
-
-function BoardPane({ proposals, selectedIndex, width, height }) {
-  const leftWidth = Math.max(28, Math.floor(width * 0.45));
-  const rightWidth = Math.max(28, width - leftWidth);
-  const clampedIdx = proposals.length === 0 ? 0 : Math.max(0, Math.min(selectedIndex, proposals.length - 1));
-  const currentItem = proposals[clampedIdx] ?? null;
-  const rowTextWidth = Math.max(8, leftWidth - 6);
-
-  return h(
-    Box,
-    { flexDirection: 'row', width, height },
-    h(ListPane, {
-      items: proposals,
-      selectedIndex: clampedIdx,
-      width: leftWidth,
-      height,
-      focused: true,
-      emptyText: 'No board proposals found.',
-      renderRow: (item, isSelected, idx) => {
-        const label = `[${item.kind || 'next'}] ${item.shortTitle || item.text}`;
-        const text = truncateText(label, rowTextWidth).padEnd(rowTextWidth);
-        return h(
-          Text,
-          {
-            key: item.id ?? idx,
-            backgroundColor: isSelected ? THEME.activeFill : undefined,
-            wrap: 'truncate-end',
-          },
-          h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
-          h(
-            Text,
-            {
-              bold: isSelected,
-              color: isSelected ? THEME.activeText : THEME.text,
-            },
-            text,
-          ),
-        );
-      },
-    }),
-    h(
-      Box,
-      {
-        flexDirection: 'column',
-        width: rightWidth,
-        height,
-        ...BORDERS.panel,
-        paddingX: SPACING.panelPaddingX,
-      },
-      h(BoardDetail, { proposal: currentItem }),
-    ),
-  );
-}
-
 function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', api = null, seenFile = null }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
@@ -274,7 +176,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
   const [planSessionId, setPlanSessionId] = useState(null);
   const [inputCaptured, setInputCaptured] = useState(false);
   const [goalRightFocused, setGoalRightFocused] = useState(false);
-  const [selected, setSelected] = useState({ goals: 0, sessions: 0, board: 0 });
+  const [selected, setSelected] = useState({ goals: 0, sessions: 0 });
   const [activeSessionId, setActiveSessionId] = useState(null);
   const [data, setData] = useState(() => loadSnapshot(db, workspace));
   const [version, setVersion] = useState(() => (db ? getDataVersion(db) : 0));
@@ -474,18 +376,13 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
     setOverlay('batch');
   }, []);
 
-  const boardIdx = useMemo(
-    () => (data.proposals.length === 0 ? 0 : Math.max(0, Math.min(selected.board ?? 0, data.proposals.length - 1))),
-    [data.proposals.length, selected.board],
-  );
-
   useInput(
     (input, key) => {
       if (input === 'q' || (key.ctrl && input === 'c')) {
         exit();
         return;
       }
-      if (/^[1-4]$/.test(input) && !(tab === 'goals' && goalRightFocused)) {
+      if (/^[1-3]$/.test(input) && !(tab === 'goals' && goalRightFocused)) {
         setTab(TABS[Number(input) - 1]);
         setStatusMessage('');
         return;
@@ -511,24 +408,6 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
         refresh();
         setStatusMessage('Refreshed.');
         return;
-      }
-
-      if (tab === 'board') {
-        const proposal = data.proposals[boardIdx] ?? null;
-        if (key.downArrow || input === 'j') {
-          setSelected((prev) => ({
-            ...prev,
-            board: Math.min(Math.max(0, data.proposals.length - 1), (prev.board ?? 0) + 1),
-          }));
-        } else if (key.upArrow || input === 'k') {
-          setSelected((prev) => ({ ...prev, board: Math.max(0, (prev.board ?? 0) - 1) }));
-        } else if (proposal && (input === 'a' || key.return)) {
-          runApiAction((a) => a.approveProposal(proposal.id), `Approved #${proposal.id}.`);
-        } else if (proposal && (input === 'd' || input === 'x')) {
-          runApiAction((a) => a.dismissProposal(proposal.id), `Dismissed #${proposal.id}.`);
-        } else if (proposal && input === 'p') {
-          runApiAction((a) => a.promoteProposal(proposal.id), `Promoted #${proposal.id} to goal.`);
-        }
       }
     },
     { isActive: !overlay && !inputCaptured },
@@ -590,18 +469,12 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
       width: cols,
       height: bodyHeight,
     });
-  } else if (tab === 'board') {
-    body = h(BoardPane, {
-      proposals: data.proposals,
-      selectedIndex: boardIdx,
-      width: cols,
-      height: bodyHeight,
-    });
   } else if (tab === 'config') {
     body = h(ConfigView, {
       db,
       workspace,
       onRefresh: refresh,
+      onInputCapture: setInputCaptured,
       width: cols,
       height: bodyHeight,
     });
@@ -630,7 +503,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
   }, [data.goals]);
 
   const keybinds = [
-    ['1-4/Tab', 'tabs'],
+    ['1-3/Tab', 'tabs'],
     ['A', 'approvals'],
     ['B', 'batches'],
     ['r', 'refresh'],
@@ -649,7 +522,6 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
       counts: {
         goals: data.goals.length,
         sessions: data.sessions.length,
-        proposals: data.proposals.length,
         approvals: data.approvals.length,
         ...statusCounts,
       },
