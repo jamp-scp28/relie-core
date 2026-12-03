@@ -5,6 +5,7 @@ import { listGoals } from '../src/infra/db/goals.mjs';
 import { listSessions } from '../src/infra/db/sessions.mjs';
 import { listProposals } from '../src/infra/db/board.mjs';
 import { listPendingApprovals } from '../src/infra/approvals-store.mjs';
+import { createSeenStore, defaultSeenPath } from '../src/app/seen.mjs';
 import { connectApi } from '../src/infra/standalone-api.mjs';
 import { GoalsView } from './views/goals.mjs';
 import { ConfigView } from './views/config.mjs';
@@ -31,6 +32,26 @@ function safeReadApprovals(workspace) {
   }
 }
 
+function getDbSignature(db) {
+  if (!db) return '';
+  try {
+    const row = db
+      .prepare(
+        `SELECT
+          (SELECT IFNULL(MAX(id), 0) FROM turns) AS maxTurn,
+          (SELECT IFNULL(MAX(updated_at), '') FROM sessions) AS maxSessUpd,
+          (SELECT COUNT(*) FROM sessions) AS sessCount,
+          (SELECT COUNT(*) FROM proposals) AS propCount,
+          (SELECT IFNULL(MAX(id), 0) FROM goal_events) AS maxEvent,
+          (SELECT COUNT(*) FROM goals) AS goalCount`,
+      )
+      .get();
+    return `${row?.maxTurn ?? 0}:${row?.maxSessUpd ?? ''}:${row?.sessCount ?? 0}:${row?.propCount ?? 0}:${row?.maxEvent ?? 0}:${row?.goalCount ?? 0}`;
+  } catch {
+    return '';
+  }
+}
+
 function loadSnapshot(db, workspace) {
   return {
     goals: db ? listGoals(db) : [],
@@ -44,11 +65,12 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
   const showWorkspace = cols >= 120 && workspace;
   return h(
     Box,
-    { borderStyle: 'round', borderColor: 'cyan', paddingX: 1, height: 3, justifyContent: 'space-between' },
+    { borderStyle: 'round', borderColor: 'cyan', paddingX: 1, height: 3, overflow: 'hidden', justifyContent: 'space-between' },
     h(
       Box,
       { gap: 1 },
-      h(Text, { bold: true, color: 'cyan', wrap: 'truncate-end' }, 'relie-ui'),
+      h(Text, { bold: true, color: 'cyan', wrap: 'truncate-end' }, '◆ relie-ui'),
+      h(Text, { dimColor: true }, '│'),
       TABS.map((t, i) => {
         const active = !overlay && t === tab;
         const count =
@@ -57,7 +79,7 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
             : t === 'board'
               ? counts.proposals
               : null;
-        const label = count != null ? `${i + 1}:${t} (${count})` : `${i + 1}:${t}`;
+        const label = count != null ? ` ${i + 1}:${t} (${count}) ` : ` ${i + 1}:${t} `;
         return h(
           Text,
           {
@@ -70,6 +92,7 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
           label,
         );
       }),
+      h(Text, { dimColor: true }, '│'),
       h(
         Text,
         {
@@ -78,17 +101,17 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
           backgroundColor: overlay === 'approvals' ? 'yellow' : undefined,
           wrap: 'truncate-end',
         },
-        `A:approvals (${counts.approvals})`,
+        ` A:approvals (${counts.approvals}) `,
       ),
       h(
         Text,
         {
           bold: overlay === 'batch',
           color: overlay === 'batch' ? 'black' : 'gray',
-          backgroundColor: overlay === 'batch' ? 'cyan' : undefined,
+          backgroundColor: overlay === 'batch' ? 'white' : undefined,
           wrap: 'truncate-end',
         },
-        'B:batches',
+        ' B:batches ',
       ),
     ),
     showWorkspace
@@ -168,7 +191,7 @@ function BoardPane({ proposals, selectedIndex, width, height }) {
             key: item.id ?? idx,
             bold: isSelected,
             color: isSelected ? 'black' : undefined,
-            backgroundColor: isSelected ? 'cyan' : undefined,
+            backgroundColor: isSelected ? 'white' : undefined,
             wrap: 'truncate-end',
           },
           `${isSelected ? '› ' : '  '}${truncateText(label, leftWidth - 6)}`,
@@ -190,11 +213,30 @@ function BoardPane({ proposals, selectedIndex, width, height }) {
   );
 }
 
-function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', api = null }) {
+function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', api = null, seenFile = null }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
-  const cols = stdout?.columns ?? 100;
-  const rows = stdout?.rows ?? 28;
+  const [dims, setDims] = useState(() => ({
+    cols: stdout?.columns ?? 100,
+    rows: stdout?.rows ?? 28,
+  }));
+
+  useEffect(() => {
+    if (!stdout?.on) return undefined;
+    const onResize = () => {
+      setDims({
+        cols: stdout.columns ?? 100,
+        rows: stdout.rows ?? 28,
+      });
+    };
+    stdout.on('resize', onResize);
+    return () => {
+      stdout.off?.('resize', onResize);
+    };
+  }, [stdout]);
+
+  const cols = dims.cols;
+  const rows = dims.rows;
 
   const [tab, setTab] = useState(TABS.includes(initialTab) ? initialTab : 'goals');
   const [overlay, setOverlay] = useState(null);
@@ -205,8 +247,22 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
   const [activeSessionId, setActiveSessionId] = useState(null);
   const [data, setData] = useState(() => loadSnapshot(db, workspace));
   const [version, setVersion] = useState(() => (db ? getDataVersion(db) : 0));
+  const [dbSig, setDbSig] = useState(() => getDbSignature(db));
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [seenTick, setSeenTick] = useState(0);
   const [statusMessage, setStatusMessage] = useState('');
   const [models, setModels] = useState(null);
+
+  const seenStore = useMemo(() => createSeenStore({ file: seenFile ?? null }), [seenFile]);
+  const isUnseen = useCallback((s) => seenStore.isUnseen(s), [seenStore, seenTick]);
+  const markSeen = useCallback(
+    (s) => {
+      if (!s?.id) return;
+      seenStore.markSeen(s);
+      setSeenTick((t) => t + 1);
+    },
+    [seenStore],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -226,7 +282,9 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
     setData(loadSnapshot(db, workspace));
     if (db) {
       setVersion(getDataVersion(db));
+      setDbSig(getDbSignature(db));
     }
+    setRefreshTick((t) => t + 1);
   }, [db, workspace]);
 
   useEffect(() => {
@@ -234,17 +292,20 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
     const timer = setInterval(() => {
       try {
         const nextVer = getDataVersion(db);
+        const nextSig = getDbSignature(db);
         const nextApprovals = safeReadApprovals(workspace);
-        if (nextVer !== version || nextApprovals.length !== data.approvals.length) {
+        if (nextVer !== version || nextSig !== dbSig || nextApprovals.length !== data.approvals.length) {
           setVersion(nextVer);
+          setDbSig(nextSig);
           setData(loadSnapshot(db, workspace));
+          setRefreshTick((t) => t + 1);
         }
       } catch {
         // Keep UI alive if DB is briefly busy
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [db, workspace, version, data.approvals.length]);
+  }, [db, workspace, version, dbSig, data.approvals.length]);
 
   const runApiAction = useCallback(
     async (fn, successMsg) => {
@@ -280,17 +341,34 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
       } else if (action === 'new-session') {
         await runApiAction(async (a) => {
           const created = await a.startForGoal(goal.id);
-          if (created?.id) setActiveSessionId(created.id);
+          if (created?.id) {
+            markSeen(created);
+            setActiveSessionId(created.id);
+          }
           setTab('goals');
         }, `Started session for goal #${goal.id}.`);
       } else if (action === 'open-session') {
         if (goal?.id) {
+          markSeen(goal);
           setActiveSessionId(goal.id);
           setTab('goals');
+        }
+      } else if (action === 'dismiss-session') {
+        if (goal?.id) {
+          await runApiAction((a) => a.closeSession(goal.id), `Session ${goal.id} dismissed.`);
+        }
+      } else if (action === 'approve-gate') {
+        if (goal?.id) {
+          await runApiAction((a) => a.approveProposal(goal.id), `Gate #${goal.id} approved.`);
+        }
+      } else if (action === 'dismiss-gate') {
+        if (goal?.id) {
+          await runApiAction((a) => a.dismissProposal(goal.id), `Gate #${goal.id} dismissed.`);
         }
       } else if (action === 'open') {
         const match = data.sessions.find((s) => s.goalId === goal.id);
         if (match) {
+          markSeen(match);
           setActiveSessionId(match.id);
           setTab('goals');
         } else {
@@ -300,7 +378,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
         setStatusMessage(`Use relie goal note ${goal.id} to add notes.`);
       }
     },
-    [runApiAction, data.sessions],
+    [runApiAction, data.sessions, markSeen],
   );
 
   const handleSessionSend = useCallback(
@@ -316,16 +394,29 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
     [runApiAction],
   );
 
-  const handleNewSession = useCallback(async () => {
-    await runApiAction(
-      async (a) => {
-        const created = await a.createSession({ prompt: 'New session' });
-        if (created?.id) setActiveSessionId(created.id);
-        setTab('goals');
-      },
-      'New session created.',
-    );
-  }, [runApiAction]);
+  const handleCreateNew = useCallback(
+    async ({ prompt = '', engine = null, project = null, model = null, isGoal = false, goalId = null } = {}) => {
+      if (!goalId && !prompt) return;
+      await runApiAction(
+        async (a) => {
+          const created = goalId
+            ? await a.startForGoal(goalId, { prompt, engine, model })
+            : await a.createSession({ prompt, engine, project, model });
+          if (created?.id) {
+            markSeen(created);
+            setActiveSessionId(created.id);
+          }
+          setTab('goals');
+        },
+        goalId
+          ? `Started session for goal #${goalId}.`
+          : isGoal
+            ? 'Goal created and focused.'
+            : 'Chat created and focused.',
+      );
+    },
+    [runApiAction, markSeen],
+  );
 
   const handleLaunchBatch = useCallback(
     async (payload) => {
@@ -412,7 +503,11 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
     { isActive: !overlay && !inputCaptured },
   );
 
-  const bodyHeight = Math.max(10, rows - 4);
+  // Keep rendered height strictly below stdout.rows - 1 so Ink's trailing
+  // newline never touches the bottom terminal row (preventing Windows ConPTY
+  // scroll/erase flicker) and Ink uses incremental log-update.
+  const renderHeight = rows > 2 ? rows - 2 : 1;
+  const bodyHeight = Math.max(1, renderHeight - 4);
 
   let body;
   if (overlay === 'approvals') {
@@ -430,6 +525,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
       goalId: null,
       models,
       planSessionId,
+      api,
       onLaunchBatch: handleLaunchBatch,
       onClose: () => setOverlay(null),
       width: cols,
@@ -442,12 +538,18 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
       api,
       goals: data.goals,
       sessions: data.sessions,
+      models,
+      refreshTick,
       selectedIndex: selected.goals ?? 0,
       selectedSessionIndex: selected.sessions ?? 0,
       activeSessionId,
+      isUnseen,
+      onMarkSessionSeen: markSeen,
       onSelect: (idx) => setSelected((prev) => ({ ...prev, goals: idx })),
       onSelectSession: (idx) => setSelected((prev) => ({ ...prev, sessions: idx })),
       onSendSession: handleSessionSend,
+      onCreateNew: handleCreateNew,
+      onStatus: setStatusMessage,
       onAction: handleGoalAction,
       onLaunchBatch: handleLaunchBatch,
       onOpenBatchPlan: handleOpenBatchPlan,
@@ -483,7 +585,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
 
   return h(
     Box,
-    { flexDirection: 'column', height: rows },
+    { flexDirection: 'column', width: cols, height: renderHeight, overflow: 'hidden' },
     h(Header, {
       workspace,
       tab,
@@ -500,16 +602,87 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
     body,
     h(
       Box,
-      { paddingX: 1, justifyContent: 'space-between' },
-      h(Text, { dimColor: true }, '1-4 or Tab: tabs · A: approvals · B: batches · r: refresh · q: quit'),
+      { paddingX: 1, height: 1, overflow: 'hidden', justifyContent: 'space-between' },
+      h(
+        Text,
+        { dimColor: true, wrap: 'truncate-end' },
+        truncateText('1-4 or Tab: tabs · A: approvals · B: batches · r: refresh · q: quit', Math.max(16, cols - 48)),
+      ),
       h(
         Box,
         { gap: 2 },
-        statusMessage ? h(Text, { color: 'green' }, truncateText(statusMessage, 28)) : null,
-        h(Text, { dimColor: true }, `${mode} · v${version}`),
+        statusMessage ? h(Text, { color: 'green', wrap: 'truncate-end' }, truncateText(statusMessage, 28)) : null,
+        h(Text, { dimColor: true, wrap: 'truncate-end' }, `${mode} · v${version}`),
       ),
     ),
   );
+}
+
+const ERASE_LINES_RE = /^(?:\x1b\[2K\x1b\[1A)*\x1b\[2K\x1b\[1?G/;
+const CLEAR_TERMINAL_RE = /^(?:\x1b\[2J(?:\x1b\[3J)?\x1b\[H|\x1b\[2J\x1b\[0f)/;
+
+/**
+ * Wraps a TTY stdout stream to replace Ink's eraseLines/clearTerminal repaints
+ * with line-diffed in-place updates wrapped in DEC 2026 synchronized output,
+ * preventing Windows ConPTY black-screen flicker in the lower viewport.
+ */
+export function createFlickerFreeStdout(target) {
+  let prevLines = [];
+  const onResize = () => {
+    prevLines = [];
+  };
+  target?.on?.('resize', onResize);
+
+  const writeDiffed = (chunk, encoding, cb) => {
+    const str = typeof chunk === 'string' ? chunk : chunk?.toString?.('utf8') ?? '';
+    if (!str.includes('\n') && !ERASE_LINES_RE.test(str) && !CLEAR_TERMINAL_RE.test(str)) {
+      return target.write(chunk, encoding, cb);
+    }
+
+    const stripped = str.replace(ERASE_LINES_RE, '').replace(CLEAR_TERMINAL_RE, '');
+    const nextLines = stripped.split('\n');
+    if (nextLines.length > 0 && nextLines[nextLines.length - 1] === '') {
+      nextLines.pop();
+    }
+
+    const total = Math.max(prevLines.length, nextLines.length);
+    let buf = '\x1b[?2026h';
+    let changed = false;
+    for (let i = 0; i < total; i += 1) {
+      if (i < nextLines.length) {
+        if (nextLines[i] !== prevLines[i]) {
+          buf += `\x1b[${i + 1};1H${nextLines[i]}\x1b[K`;
+          changed = true;
+        }
+      } else {
+        buf += `\x1b[${i + 1};1H\x1b[K`;
+        changed = true;
+      }
+    }
+
+    if (!changed) {
+      if (typeof encoding === 'function') encoding();
+      else if (typeof cb === 'function') cb();
+      return true;
+    }
+
+    buf += `\x1b[${nextLines.length + 1};1H\x1b[?2026l`;
+    prevLines = nextLines;
+    return target.write(buf, encoding, cb);
+  };
+
+  const cleanup = () => {
+    target?.off?.('resize', onResize);
+  };
+
+  return new Proxy(target, {
+    get(obj, prop) {
+      if (prop === 'write') return writeDiffed;
+      if (prop === '__cleanupFlickerFree') return cleanup;
+      const val = Reflect.get(obj, prop, obj);
+      return typeof val === 'function' ? val.bind(obj) : val;
+    },
+  });
 }
 
 export async function runInkCockpit({
@@ -518,6 +691,7 @@ export async function runInkCockpit({
   tab = 'goals',
   mode,
   api: injectedApi = null,
+  seenFile,
   stdout,
   stdin,
 } = {}) {
@@ -530,12 +704,29 @@ export async function runInkCockpit({
     }
   }
   const resolvedMode = mode ?? (api ? (api.isStandalone === false ? 'connected' : 'standalone') : 'standalone');
+  const resolvedSeenFile = seenFile !== undefined ? seenFile : (db ? defaultSeenPath() : null);
 
   const opts = {};
-  if (stdout) opts.stdout = stdout;
   if (stdin) opts.stdin = stdin;
-  const instance = render(h(CockpitApp, { db, workspace, initialTab: tab, mode: resolvedMode, api }), opts);
-  await instance.waitUntilExit();
+  const targetStdout = stdout ?? process.stdout;
+  const useAltScreen = Boolean(targetStdout?.isTTY);
+  const renderStdout = useAltScreen ? createFlickerFreeStdout(targetStdout) : stdout;
+  if (renderStdout) opts.stdout = renderStdout;
+  if (useAltScreen) {
+    targetStdout.write('\x1b[?1049h');
+  }
+  const instance = render(
+    h(CockpitApp, { db, workspace, initialTab: tab, mode: resolvedMode, api, seenFile: resolvedSeenFile }),
+    opts,
+  );
+  try {
+    await instance.waitUntilExit();
+  } finally {
+    renderStdout?.__cleanupFlickerFree?.();
+    if (useAltScreen) {
+      targetStdout.write('\x1b[?1049l');
+    }
+  }
 }
 
 export { CockpitApp };

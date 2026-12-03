@@ -1,7 +1,7 @@
 import React, { createElement as h, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { getBatch, listBatches } from '../../src/infra/db/batches.mjs';
-import { getDataVersion } from '../../src/infra/db/mod.mjs';
+import { summarizeBatch } from '../../src/domain/batches.mjs';
 import { listBatchPlans, openBatchDraft } from '../../src/app/batch-draft.mjs';
 import { batchDraftKey, batchLaunchRequest, renderBatchDraft } from '../../src/app/views/batch.mjs';
 
@@ -63,11 +63,25 @@ function safeListPlans(db, goalId) {
 
 const isPlan = (batch) => String(batch?.id ?? '').startsWith('plan:');
 
-const planSignature = (list) =>
-  list
-    .filter(isPlan)
-    .map((p) => `${p.id}:${p.tasks.map((t) => t.id).join('+')}`)
-    .join(',');
+const BATCH_ACTIONS = {
+  r: { label: 'review', run: (api, id) => api.startReview(id), done: 'Review started' },
+  F: { label: 'fix findings', run: (api, id) => api.fixWave(id), done: 'Fix wave started' },
+  R: { label: 'resolve failed tasks', run: (api, id) => api.resolveBatch(id), done: 'Resolver started' },
+  M: { label: 'merge', run: (api, id) => api.mergeBatch(id), done: 'Merged', confirm: true },
+  x: { label: 'cancel', run: (api, id) => api.cancelBatch(id), done: 'Cancelled', confirm: true },
+};
+
+/** Keys of the actions that apply to a launched batch right now. */
+export function batchActionKeys(batch) {
+  const status = String(batch?.status ?? '').toLowerCase();
+  if (!batch || isPlan(batch) || status === 'merged' || status === 'cancelled') return [];
+  const { canCancel, canResolve } = summarizeBatch(batch);
+  if (canCancel) return ['x'];
+  const reviews = batch.reviews ?? [];
+  if (status === 'reviewing' || reviews.some((r) => r.status === 'running')) return [];
+  if (canResolve) return ['R'];
+  return reviews.some((r) => r.status === 'completed') ? ['r', 'F', 'M'] : ['r', 'M'];
+}
 
 /** Plans waiting to be launched, then the batches already started. */
 function safeListBatches(db, goalId) {
@@ -96,15 +110,6 @@ function safeGetBatch(db, batchId) {
     return getBatch(db, batchId) ?? null;
   } catch {
     return null;
-  }
-}
-
-function safeGetVersion(db) {
-  if (!db) return 0;
-  try {
-    return getDataVersion(db);
-  } catch {
-    return 0;
   }
 }
 
@@ -146,8 +151,8 @@ function BatchListPane({ batches, selectedIndex, focused, width, height }) {
             {
               key: batch.id ?? actualIdx,
               bold: isSelected,
-              color: isSelected ? 'black' : undefined,
-              backgroundColor: isSelected ? (focused ? 'cyan' : 'gray') : undefined,
+              color: isSelected ? (focused ? 'black' : 'white') : undefined,
+              backgroundColor: isSelected ? (focused ? 'white' : 'gray') : undefined,
               wrap: 'truncate-end',
             },
             `${isSelected ? '› ' : '  '}${truncateText(label, Math.max(10, width - 6))}`,
@@ -211,8 +216,13 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
   const latestReview = reviews.length > 0 ? reviews[reviews.length - 1] : null;
   const selectedTask = tasks[taskIndex] ?? null;
 
-  const reservedLines = expandedTask && selectedTask ? 14 : 8;
-  const visibleTasks = Math.max(3, height - reservedLines);
+  const actionKeys = batchActionKeys(batch);
+
+  // Rows that don't fit overlap the ones above, so short panes drop the spacer and show fewer tasks.
+  const spacer = height < 16 ? 0 : 1;
+  const reservedLines =
+    (expandedTask && selectedTask ? 13 : 7) + spacer + (latestReview ? 1 : 0) + (actionKeys.length > 0 ? 1 : 0);
+  const visibleTasks = Math.max(1, height - reservedLines);
   const start = Math.max(
     0,
     Math.min(taskIndex - Math.floor(visibleTasks / 2), Math.max(0, tasks.length - visibleTasks)),
@@ -252,7 +262,7 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
     ),
     h(
       Text,
-      { dimColor: true },
+      { dimColor: true, wrap: 'truncate-end' },
       `Tasks: ${counts.done}/${counts.total} done · ${counts.running} running · ${counts.pending} pending · ${counts.failed} failed`,
     ),
     latestReview
@@ -262,7 +272,14 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
           `Review r${latestReview.round} [${latestReview.verdict || latestReview.status}]: ${truncateText(latestReview.summary, maxLine - 24)}`,
         )
       : null,
-    h(Box, { marginTop: 1 }, h(Text, { bold: true, color: focused ? 'cyan' : 'white' }, `Items (${tasks.length}):`)),
+    actionKeys.length > 0
+      ? h(
+          Text,
+          { bold: true, color: 'yellow', wrap: 'truncate-end' },
+          actionKeys.map((k) => `${k}: ${BATCH_ACTIONS[k].label}`).join(' · '),
+        )
+      : null,
+    h(Box, { marginTop: spacer }, h(Text, { bold: true, color: focused ? 'cyan' : 'white' }, `Items (${tasks.length}):`)),
     tasks.length === 0
       ? h(Text, { dimColor: true }, 'No tasks in this batch.')
       : taskSlice.map((task, idx) => {
@@ -277,7 +294,7 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
               key: task.id ?? actualIdx,
               bold: isSelected && focused,
               color: isSelected && focused ? 'black' : statusColor(task.status),
-              backgroundColor: isSelected && focused ? 'cyan' : undefined,
+              backgroundColor: isSelected && focused ? 'white' : undefined,
               wrap: 'truncate-end',
             },
             `${marker}${truncateText(rowText, maxLine)}`,
@@ -333,6 +350,7 @@ export function BatchView({
   models = null,
   planSessionId = null,
   onOpenPlan = null,
+  api = null,
   onLaunchBatch,
   onClose,
   isActive = true,
@@ -353,12 +371,13 @@ export function BatchView({
   const [taskIdx, setTaskIdx] = useState(0);
   const [expandedTask, setExpandedTask] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
-  const [version, setVersion] = useState(() => safeGetVersion(db));
   const [planDraft, setPlanDraft] = useState(() => {
     const plan = planSessionId ? batches.find((b) => b.id === `plan:${planSessionId}`) : null;
     return plan ? { draft: openBatchDraft(db, plan.goal, plan.steps), cursor: 0 } : null;
   });
   const launching = useRef(false);
+  const acting = useRef(false);
+  const [confirming, setConfirming] = useState('');
 
   const clampedBatchIdx = Math.min(batchIdx, Math.max(0, batches.length - 1));
   const activeSummaryBatch = batches[clampedBatchIdx] ?? null;
@@ -374,7 +393,6 @@ export function BatchView({
       } else {
         setSelectedBatch(null);
       }
-      setVersion(safeGetVersion(db));
     },
     [db, goalId, batchIdx],
   );
@@ -399,13 +417,13 @@ export function BatchView({
   useEffect(() => {
     if (!db) return undefined;
     const timer = setInterval(() => {
-      const nextVer = safeGetVersion(db);
-      if (nextVer !== version || planSignature(safeListPlans(db, goalId)) !== planSignature(batches)) {
+      // SQLite's data version misses this process's own writes, which is every change in standalone mode.
+      if (JSON.stringify(safeListBatches(db, goalId)) !== JSON.stringify(batches)) {
         refreshFromDb(activeSummaryBatch?.id ?? null);
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [db, goalId, version, batches, activeSummaryBatch?.id, refreshFromDb]);
+  }, [db, goalId, batches, activeSummaryBatch?.id, refreshFromDb]);
 
   const tasks = useMemo(() => (Array.isArray(selectedBatch?.tasks) ? selectedBatch.tasks : []), [selectedBatch]);
   const clampedTaskIdx = Math.min(taskIdx, Math.max(0, tasks.length - 1));
@@ -473,6 +491,34 @@ export function BatchView({
     refreshFromDb(safeListBatches(db, goalId)[0]?.id ?? null);
   };
 
+  const runBatchAction = async (actionKey, batch) => {
+    const action = BATCH_ACTIONS[actionKey];
+    if (acting.current) return;
+    if (!api) {
+      setStatusMessage('Relie is not connected.');
+      return;
+    }
+    const confirmId = `${actionKey}:${batch.id}`;
+    if (action.confirm && confirming !== confirmId) {
+      setConfirming(confirmId);
+      const target = actionKey === 'M' ? ` into ${batch.baseBranch || 'the base branch'}` : '';
+      setStatusMessage(`Press ${actionKey} again to ${action.label} batch #${batch.id}${target}.`);
+      return;
+    }
+    setConfirming('');
+    acting.current = true;
+    setStatusMessage(`Batch #${batch.id}: ${action.label}…`);
+    try {
+      await action.run(api, batch.id);
+      setStatusMessage(`${action.done} (batch #${batch.id}).`);
+    } catch (err) {
+      setStatusMessage(err?.message || `Could not ${action.label}.`);
+    }
+    acting.current = false;
+    // A failed merge can still change the batch (it records the conflict to resolve).
+    refreshFromDb(batch.id);
+  };
+
   useInput(
     (input, key) => {
       if (planDraft) {
@@ -509,10 +555,13 @@ export function BatchView({
         else setFocus('batches');
         return;
       }
-      if (input === 'r') {
-        refreshFromDb(activeSummaryBatch?.id ?? null);
-        setStatusMessage('Refreshed batches.');
+      if (batchActionKeys(selectedBatch).includes(input)) {
+        void runBatchAction(input, selectedBatch);
         return;
+      }
+      if (confirming) {
+        setConfirming('');
+        setStatusMessage('');
       }
       const opensPlan =
         input === 'L' || input === 's' || (focus === 'batches' && (key.return || key.rightArrow || input === 'l'));
@@ -609,10 +658,10 @@ export function BatchView({
       { paddingX: 1, justifyContent: 'space-between' },
       h(
         Text,
-        { dimColor: true, wrap: 'truncate-end' },
+        embedded && statusMessage ? { color: 'yellow', wrap: 'truncate-end' } : { dimColor: true, wrap: 'truncate-end' },
         embedded
-          ? 'j/k: move · Enter/l: tasks · e: detail · n: launch plan · h/Esc: back'
-          : '↑/↓ j/k: move · Tab/Enter: inspect items · e: task detail · n: launch plan · r: refresh · q/Esc: close',
+          ? statusMessage || 'j/k: move · Enter/l: tasks · e: detail · n: launch plan · h/Esc: back'
+          : '↑/↓ j/k: move · Tab/Enter: inspect items · e: task detail · n: launch plan · q/Esc: close',
       ),
     ),
   );

@@ -1,16 +1,25 @@
 import React, { createElement as h, useEffect, useMemo, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { renderMarkdownCached } from '../../src/app/markdown.mjs';
+import {
+  extractLocalImagePath,
+  handleClipboardPaste,
+  handlePastedText,
+  isPasteShortcut,
+  shouldOffloadPaste,
+} from '../../src/app/paste.mjs';
 import { readActivity } from '../../src/infra/activity.mjs';
 import { getTurns } from '../../src/infra/db/sessions.mjs';
 import { listBatchPlans } from '../../src/app/batch-draft.mjs';
+import { SPINNER_FRAMES } from '../../src/app/views/sessions.mjs';
 import { SuggestionList, useCompletion, useCompletionSources } from '../completion.mjs';
+import { useTextField } from '../text-field.mjs';
 
 const STATUS_COLORS = {
   working: 'green',
   running: 'green',
   open: 'cyan',
-  idle: 'cyan',
+  idle: 'blueBright',
   paused: 'yellow',
   waiting: 'yellow',
   done: 'gray',
@@ -20,8 +29,26 @@ const STATUS_COLORS = {
   error: 'red',
 };
 
+const STATUS_SYMBOLS = {
+  working: '●',
+  running: '●',
+  open: '○',
+  idle: '◦',
+  paused: '◐',
+  waiting: '◐',
+  done: '✓',
+  closed: '✓',
+  dropped: '✕',
+  failed: '✕',
+  error: '✕',
+};
+
 export function statusColor(status) {
   return STATUS_COLORS[status] ?? 'white';
+}
+
+function statusSymbol(status) {
+  return STATUS_SYMBOLS[status] ?? '•';
 }
 
 function truncateText(str, max) {
@@ -67,94 +94,132 @@ export function groupSessionsByProject(sessions) {
   return { rows, navOrder };
 }
 
+export function wrapComposerText(text, maxWidth) {
+  const width = Math.max(8, maxWidth);
+  const rawLines = String(text ?? '').split(/\r?\n/);
+  const out = [];
+  for (const raw of rawLines) {
+    if (raw.length === 0) {
+      out.push('');
+      continue;
+    }
+    let remaining = raw;
+    while (remaining.length > width) {
+      let cut = remaining.lastIndexOf(' ', width);
+      if (cut <= 0) cut = width;
+      out.push(remaining.slice(0, cut));
+      remaining = remaining.slice(cut).replace(/^\s+/, '');
+    }
+    out.push(remaining);
+  }
+  return out.length > 0 ? out : [''];
+}
+
+// Relie's bullets about tool calls and files. The rest are the agent's own notes and plan steps.
+const TOOL_BULLET = /^(Now: |Searched: |Inspecting \d|Changes \(\d|Checks: |Check \(|Running check: |Ran \d+ commands|Read \d+ file)/;
+const WAITING_BULLET = /^Waiting for approval: /;
+
+/** What the agent itself said in a live activity snapshot, without the tool log. */
+export function agentNotes(activity) {
+  // Sidecar activity (the only kind with these fields) lists nothing but tool calls: there the agent's
+  // words arrive as turns and `partialText`.
+  if (!Array.isArray(activity?.bullets) || 'updatedAt' in activity || 'partialText' in activity) return [];
+  return activity.bullets.filter((b) => !TOOL_BULLET.test(b) && !WAITING_BULLET.test(b));
+}
+
+function liveStatus(activity) {
+  const waiting = activity.bullets?.find?.((b) => WAITING_BULLET.test(b));
+  if (waiting) return waiting;
+  const files = (activity.filesChanged ?? []).map((f) => String(f).split(/[\\/]/).pop());
+  if (files.length === 0) return 'Working…';
+  const more = files.length > 3 ? ` +${files.length - 3} more` : '';
+  return `Working · changed ${files.slice(-3).join(', ')}${more}`;
+}
+
+function Spinner() {
+  const [frame, setFrame] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => setFrame((f) => (f + 1) % SPINNER_FRAMES.length), 200);
+    return () => clearInterval(timer);
+  }, []);
+  return h(Text, null, `${SPINNER_FRAMES[frame]} `);
+}
+
+/** Transcript rows. `activity` is set while the agent works: `notes` are its remarks so far this turn. */
 export function buildTranscriptLines(turns, contentWidth, activity = null) {
   const lines = [];
   const textWidth = Math.max(12, contentWidth - 2);
   const mdOpts = { ansi: true, hyperlinks: false };
 
-  for (const turn of turns) {
+  turns.forEach((turn, turnIdx) => {
     const role = turn.role || 'assistant';
-    const roleLabel = role === 'user' ? 'you' : role;
-    const roleColor = role === 'user' ? 'cyan' : role === 'system' ? 'yellow' : 'green';
+    const isUser = role === 'user';
+    const roleColor = isUser ? 'cyan' : role === 'system' ? 'yellow' : 'green';
+    const textColor = isUser ? 'cyanBright' : undefined;
     const rendered = renderMarkdownCached(String(turn.text ?? ''), textWidth, mdOpts).split('\n');
 
-    lines.push({
-      key: `${turn.id ?? lines.length}-hdr`,
-      roleLabel: `${roleLabel}:`,
-      roleColor,
-      text: '',
-      isHeader: true,
-    });
+    if (turnIdx > 0) {
+      lines.push({
+        key: `${turn.id ?? lines.length}-sep`,
+        roleLabel: '',
+        roleColor,
+        text: ' ',
+        isHeader: false,
+      });
+    }
 
     rendered.forEach((segment, i) => {
       lines.push({
         key: `${turn.id ?? lines.length}-${i}`,
-        roleLabel: '  ',
+        roleLabel: isUser ? '│ ' : i === 0 ? '● ' : '  ',
         roleColor,
+        textColor,
         text: segment,
-        isHeader: false,
+        isHeader: !isUser && i === 0,
       });
     });
-  }
+  });
 
-  if (activity && typeof activity === 'object') {
-    const bullets = Array.isArray(activity.bullets) ? activity.bullets.slice(-5) : [];
-    const activeStep = typeof activity.activeStep === 'string' ? activity.activeStep : '';
-    const partialText = typeof activity.partialText === 'string' ? activity.partialText : '';
+  if (activity) {
+    const notes = activity.notes ?? agentNotes(activity);
+    const partialText = typeof activity.partialText === 'string' ? activity.partialText.trim() : '';
+    const add = (key, text, extra = {}) =>
+      lines.push({ key: `live-${key}`, roleLabel: '  ', roleColor: 'green', text, isHeader: false, ...extra });
+    const addMarkdown = (key, text, extra) =>
+      renderMarkdownCached(text, textWidth, mdOpts)
+        .split('\n')
+        .forEach((segment, i) => add(`${key}-${i}`, segment, { ...extra, ...(i === 0 ? { roleLabel: '● ' } : {}) }));
 
-    if (bullets.length > 0 || activeStep) {
-      lines.push({
-        key: `act-hdr-${lines.length}`,
-        roleLabel: 'working:',
-        roleColor: 'yellow',
-        text: '',
-        isHeader: true,
-      });
-      if (bullets.length > 0) {
-        bullets.forEach((b, i) => {
-          const isLatest = i === bullets.length - 1;
-          lines.push({
-            key: `act-b-${lines.length}-${i}`,
-            roleLabel: '  ',
-            roleColor: 'yellow',
-            text: `${isLatest ? '›' : '•'} ${truncateText(b, textWidth - 2)}`,
-            isHeader: false,
-            dim: !isLatest,
-          });
-        });
-      } else if (activeStep) {
-        lines.push({
-          key: `act-step-${lines.length}`,
-          roleLabel: '  ',
-          roleColor: 'yellow',
-          text: `› ${truncateText(activeStep, textWidth - 2)}`,
-          isHeader: false,
-        });
-      }
-    }
-
-    if (partialText.trim() !== '') {
-      const renderedPartial = renderMarkdownCached(partialText, textWidth, mdOpts).split('\n');
-      lines.push({
-        key: `partial-hdr-${lines.length}`,
-        roleLabel: 'assistant (streaming):',
-        roleColor: 'green',
-        text: '',
-        isHeader: true,
-      });
-      renderedPartial.forEach((segment, i) => {
-        lines.push({
-          key: `partial-${lines.length}-${i}`,
-          roleLabel: '  ',
-          roleColor: 'green',
-          text: segment,
-          isHeader: false,
-        });
-      });
-    }
+    if (lines.length > 0) add('sep', ' ');
+    notes.forEach((note, i) => addMarkdown(`note-${i}`, note, { dim: Boolean(partialText) || i < notes.length - 1 }));
+    if (partialText) addMarkdown('partial', partialText);
+    add('status', truncateText(liveStatus(activity), textWidth), { roleColor: 'cyan', spinner: true, dim: true });
   }
 
   return lines;
+}
+
+function computeTurnsSignature(db, sessionId) {
+  if (!db || !sessionId) return '0:0:0';
+  try {
+    const rows = getTurns(db, sessionId);
+    const last = rows[rows.length - 1];
+    return `${rows.length}:${last?.id ?? 0}:${String(last?.text ?? '').length}`;
+  } catch {
+    return 'err';
+  }
+}
+
+function computeActivitySignature(act) {
+  if (!act || typeof act !== 'object') return '';
+  const step = act.activeStep ?? act.step ?? '';
+  const bullets = Array.isArray(act.bullets) ? act.bullets.join('|') : '';
+  const files = Array.isArray(act.filesChanged)
+    ? act.filesChanged.length
+    : Array.isArray(act.files)
+      ? act.files.length
+      : 0;
+  return `${act.updatedAt ?? ''}:${step}:${String(act.partialText ?? '').length}:${bullets}:${files}`;
 }
 
 export function SessionChatPane({
@@ -162,8 +227,10 @@ export function SessionChatPane({
   workspace = null,
   api = null,
   session = null,
+  refreshTick = 0,
   onSend,
   onOpenBatchPlan = null,
+  onStatus = null,
   onInputCapture,
   isFocused = true,
   isInputActive = true,
@@ -173,27 +240,75 @@ export function SessionChatPane({
   height = 24,
 }) {
   const [composing, setComposing] = useState(false);
-  const [draft, setDraft] = useState('');
+  const field = useTextField(width - 6);
+  const draft = field.text;
   const [scrollOffset, setScrollOffset] = useState(0);
-  const [activityTick, setActivityTick] = useState(0);
+  const [liveTick, setLiveTick] = useState(0);
+  const [turnsSig, setTurnsSig] = useState(() => computeTurnsSignature(db, session?.id));
+  const [activity, setActivity] = useState(() => (workspace && session?.id ? readActivity(workspace, session.id) : null));
+  const [notes, setNotes] = useState([]);
+  const [actSig, setActSig] = useState(() =>
+    computeActivitySignature(workspace && session?.id ? readActivity(workspace, session.id) : null),
+  );
 
   useEffect(() => {
     setScrollOffset(0);
-  }, [session?.id]);
+    setTurnsSig(computeTurnsSignature(db, session?.id));
+    const initialAct = workspace && session?.id ? readActivity(workspace, session.id) : null;
+    setActivity(initialAct);
+    setActSig(computeActivitySignature(initialAct));
+  }, [db, workspace, session?.id]);
 
   useEffect(() => {
     onInputCapture?.(composing);
     return () => onInputCapture?.(false);
   }, [composing, onInputCapture]);
 
+  // Relie keeps the last turn's activity after it ends, so only the status says whether the agent is working.
   const isLive = session?.status === 'running' || session?.status === 'working';
+  useEffect(() => setNotes([]), [session?.id, isLive]);
   useEffect(() => {
-    if (!workspace || !session?.id || !isLive) return undefined;
+    if (!session?.id || (!db && !workspace && typeof api?.getActivity !== 'function')) return undefined;
+    let cancelled = false;
+    const poll = async () => {
+      const nextTurnsSig = computeTurnsSignature(db, session.id);
+      if (!cancelled && nextTurnsSig !== turnsSig) {
+        setTurnsSig(nextTurnsSig);
+        setLiveTick((t) => t + 1);
+      }
+
+      let nextAct = null;
+      if (typeof api?.getActivity === 'function') {
+        try {
+          nextAct = await api.getActivity(session.id);
+        } catch {
+          nextAct = null;
+        }
+      }
+      if (!nextAct && workspace && (api?.isStandalone !== false || typeof api?.getActivity !== 'function')) {
+        nextAct = readActivity(workspace, session.id);
+      }
+      if (cancelled) return;
+      const nextActSig = computeActivitySignature(nextAct);
+      if (nextActSig !== actSig) {
+        setActSig(nextActSig);
+        setActivity(nextAct);
+        const said = agentNotes(nextAct);
+        // A note is only reported between tool calls, so the last few are kept on screen.
+        if (said.length > 0) setNotes((prev) => [...prev.filter((n) => !said.includes(n)), ...said].slice(-4));
+      }
+    };
+
+    void poll();
+    const intervalMs = isLive ? 350 : 1000;
     const timer = setInterval(() => {
-      setActivityTick((t) => t + 1);
-    }, 350);
-    return () => clearInterval(timer);
-  }, [workspace, session?.id, isLive]);
+      void poll();
+    }, intervalMs);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [db, workspace, api, session?.id, isLive, turnsSig, actSig]);
 
   const turns = useMemo(() => {
     if (!db || !session?.id) return [];
@@ -202,12 +317,7 @@ export function SessionChatPane({
     } catch {
       return [];
     }
-  }, [db, session?.id, session?.updatedAt, activityTick]);
-
-  const activity = useMemo(() => {
-    if (!workspace || !session?.id) return null;
-    return readActivity(workspace, session.id);
-  }, [workspace, session?.id, session?.updatedAt, activityTick]);
+  }, [db, session?.id, session?.updatedAt, refreshTick, liveTick]);
 
   const batchPlan = useMemo(() => {
     if (!db || !session?.id || !onOpenBatchPlan) return null;
@@ -216,26 +326,33 @@ export function SessionChatPane({
     } catch {
       return null;
     }
-  }, [db, session?.id, session?.updatedAt, onOpenBatchPlan, activityTick]);
+  }, [db, session?.id, onOpenBatchPlan, refreshTick, liveTick]);
 
   const completion = useCompletion({
-    text: draft,
-    setText: setDraft,
+    text: field.before,
+    setText: field.setBefore,
     sources: useCompletionSources(api, db),
-    active: composing,
+    active: composing && field.atWordEnd,
   });
 
-  const paneHeight = Math.max(10, height);
-  const headerHeight = batchPlan ? 4 : 3;
-  const composerHeight = 3;
-  const transcriptRoom = paneHeight - headerHeight - composerHeight - 4;
-  const popupLines = completion.lines(width - 4, transcriptRoom - 3);
-  const transcriptHeight = Math.max(3, transcriptRoom - popupLines.length);
+  const paneHeight = Math.max(1, height);
+  const composerInnerWidth = Math.max(12, width - 6);
+  const hintLines =
+    composing || draft
+      ? null
+      : wrapComposerText('Press i to type · / skills · @ mentions · Ctrl+V paste · h back', composerInnerWidth);
+  const composerHeight = Math.min(8, Math.max(3, (hintLines?.length ?? field.rowCount) + 2));
+  const visibleComposerLines = hintLines ?? field.lines(composing, composerHeight - 2);
+
+  const headerHeight = 4;
+  const transcriptRoom = paneHeight - headerHeight - composerHeight - 2;
+  const popupLines = completion.lines(width - 4, transcriptRoom - 2);
+  const transcriptHeight = Math.max(2, transcriptRoom - popupLines.length);
   const transcriptContentWidth = Math.max(20, width - 4);
 
   const transcriptLines = useMemo(
-    () => buildTranscriptLines(turns, transcriptContentWidth, activity),
-    [turns, transcriptContentWidth, activity],
+    () => buildTranscriptLines(turns, transcriptContentWidth, isLive ? { ...activity, notes } : null),
+    [turns, transcriptContentWidth, activity, notes, isLive],
   );
 
   const maxScroll = Math.max(0, transcriptLines.length - transcriptHeight);
@@ -263,22 +380,53 @@ export function SessionChatPane({
           setComposing(false);
           return;
         }
+        if (
+          isPasteShortcut(input, key) ||
+          (key.ctrl && input === 'v') ||
+          (key.meta && (input === 'v' || input === 'V'))
+        ) {
+          onStatus?.('Pasting from clipboard…');
+          void handleClipboardPaste({ currentText: field.before, api, workspace })
+            .then((res) => {
+              if (res?.nextText !== undefined) field.setBefore(res.nextText);
+              if (res?.status) onStatus?.(res.status);
+            })
+            .catch((err) => {
+              onStatus?.(err?.message || 'Clipboard paste failed');
+            });
+          return;
+        }
+        if ((key.return && (key.shift || key.meta)) || (key.ctrl && input === 'j')) {
+          field.insert('\n');
+          return;
+        }
         if (key.return) {
           const trimmed = draft.trim();
           if (trimmed && typeof onSend === 'function') {
             onSend(trimmed, session);
           }
-          setDraft('');
+          field.setText('');
           setScrollOffset(0);
           setComposing(false);
           return;
         }
-        if (key.backspace || key.delete) {
-          setDraft((prev) => prev.slice(0, -1));
-          return;
-        }
+        if (field.handleKey(input, key)) return;
         if (input && !key.ctrl && !key.meta) {
-          setDraft((prev) => prev + input);
+          if (
+            input.length > 1 &&
+            (extractLocalImagePath(input) || shouldOffloadPaste(draft.length, input))
+          ) {
+            void handlePastedText({ text: input, currentText: field.before, api, workspace })
+              .then((res) => {
+                if (res?.nextText !== undefined) field.setBefore(res.nextText);
+                if (res?.status) onStatus?.(res.status);
+              })
+              .catch((err) => {
+                onStatus?.(err?.message || 'Paste failed');
+              });
+          } else {
+            field.insert(input);
+          }
         }
         return;
       }
@@ -288,7 +436,7 @@ export function SessionChatPane({
         return;
       }
       if (input === '/' || input === '@') {
-        setDraft((prev) => (prev === '' || /\s$/.test(prev) ? prev + input : `${prev} ${input}`));
+        field.setText(draft === '' || /\s$/.test(draft) ? draft + input : `${draft} ${input}`);
         setComposing(true);
         return;
       }
@@ -301,7 +449,7 @@ export function SessionChatPane({
         const trimmed = draft.trim();
         if (trimmed && typeof onSend === 'function') {
           onSend(trimmed, session);
-          setDraft('');
+          field.setText('');
           setScrollOffset(0);
         } else {
           setComposing(true);
@@ -333,6 +481,7 @@ export function SessionChatPane({
       flexDirection: 'column',
       width,
       height: paneHeight,
+      overflow: 'hidden',
       borderStyle: 'single',
       borderColor: isFocused || composing ? 'cyan' : 'gray',
       paddingX: 1,
@@ -341,11 +490,11 @@ export function SessionChatPane({
     session
       ? h(
           Box,
-          { flexDirection: 'column' },
+          { flexDirection: 'column', overflow: 'hidden' },
           h(
             Box,
             { gap: 1 },
-            h(Text, { color: statusColor(session.status), bold: true }, `[${session.status}]`),
+            h(Text, { color: statusColor(session.status), bold: true }, statusSymbol(session.status)),
             h(Text, { color: 'yellow' }, session.engine || 'cli'),
             session.project
               ? h(Text, { color: 'magenta' }, `@${session.project}`)
@@ -359,14 +508,12 @@ export function SessionChatPane({
             h(
               Text,
               { dimColor: true },
-              activity?.activeStep
-                ? `Transcript (${turns.length} turns) · ${truncateText(activity.activeStep, 32)}`
-                : `Transcript (${turns.length} turns)`,
+              `Transcript (${turns.length} turns)`,
             ),
             h(
               Text,
               { dimColor: true },
-              effectiveScroll > 0 ? `+${effectiveScroll} lines · PgUp/PgDn` : 'PgUp/PgDn scroll · h back',
+              composing ? '←/→ ↑/↓ Home/End: move cursor' : effectiveScroll > 0 ? `+${effectiveScroll} lines · PgUp/PgDn` : 'PgUp/PgDn scroll · h back',
             ),
           ),
           batchPlan
@@ -375,17 +522,22 @@ export function SessionChatPane({
                 { bold: true, color: 'yellow', wrap: 'truncate-end' },
                 `Batch plan ready (${batchPlan.tasks.length} tasks) · b: review & launch`,
               )
-            : null,
+            : h(Text, { dimColor: true, wrap: 'truncate-end' }, '─'.repeat(Math.max(10, width - 4))),
           h(
             Box,
-            { flexDirection: 'column', height: transcriptHeight },
+            { flexDirection: 'column', height: transcriptHeight, overflow: 'hidden' },
             visibleTranscript.length === 0
               ? h(Text, { dimColor: true }, 'No turns recorded yet.')
               : visibleTranscript.map((line) =>
                   h(
                     Text,
-                    { key: line.key, wrap: 'truncate-end', dimColor: Boolean(line.dim) },
-                    h(Text, { bold: line.isHeader, color: line.roleColor }, line.roleLabel),
+                    {
+                      key: line.key,
+                      wrap: 'truncate-end',
+                      dimColor: Boolean(line.dim),
+                      color: line.textColor,
+                    },
+                    h(Text, { bold: line.isHeader, color: line.roleColor }, line.spinner ? h(Spinner) : line.roleLabel),
                     line.text,
                   ),
                 ),
@@ -393,26 +545,26 @@ export function SessionChatPane({
         )
       : h(
           Box,
-          { flexDirection: 'column', height: paneHeight - composerHeight - 2 },
+          { flexDirection: 'column', height: Math.max(1, paneHeight - composerHeight - 2), overflow: 'hidden' },
           h(Text, { dimColor: true }, emptyMessage),
         ),
     h(SuggestionList, { lines: popupLines }),
     h(
       Box,
       {
+        flexDirection: 'column',
         borderStyle: 'single',
         borderColor: composing ? 'cyan' : 'gray',
         paddingX: 1,
         height: composerHeight,
+        overflow: 'hidden',
       },
-      h(
-        Text,
-        { wrap: 'truncate-end', color: composing ? 'white' : 'gray' },
-        composing
-          ? `> ${truncateText(draft, Math.max(10, width - 10))}█`
-          : draft
-            ? `> ${truncateText(draft, Math.max(10, width - 10))} (Enter send)`
-            : 'Press i to type · / skills · @ mentions · Enter send · h back',
+      visibleComposerLines.map((lineText, idx) =>
+        h(
+          Text,
+          { key: `comp-${idx}`, wrap: 'truncate-end', color: composing ? 'white' : 'gray' },
+          lineText,
+        ),
       ),
     ),
   );
@@ -421,10 +573,12 @@ export function SessionChatPane({
 export function SessionsView({
   db,
   workspace = null,
+  api = null,
   sessions = [],
   selectedIndex = 0,
   onSelect,
   onSend,
+  onStatus = null,
   onNewSession,
   onInputCapture,
   width = 100,
@@ -533,8 +687,8 @@ export function SessionsView({
               {
                 key: s.id ?? `sess-${row.index}`,
                 bold: isSelected,
-                color: isSelected ? 'black' : undefined,
-                backgroundColor: isSelected ? 'cyan' : undefined,
+                color: isSelected ? (focusPane === 'left' ? 'black' : 'white') : undefined,
+                backgroundColor: isSelected ? (focusPane === 'left' ? 'white' : 'gray') : undefined,
                 wrap: 'truncate-end',
               },
               `${isSelected ? '› ' : '  '}${truncateText(label, leftWidth - 6)}`,
@@ -544,8 +698,10 @@ export function SessionsView({
     h(SessionChatPane, {
       db,
       workspace,
+      api,
       session: selectedSession,
       onSend,
+      onStatus,
       onInputCapture: handleChildCapture,
       isFocused: focusPane === 'right',
       isInputActive: true,

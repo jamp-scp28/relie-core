@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createFixture } from './fixtures/schema.mjs';
 import { addGoal, getGoal, setGoalStatus } from '../src/infra/db/goals.mjs';
-import { createSession } from '../src/infra/db/sessions.mjs';
+import { addTurn, createSession } from '../src/infra/db/sessions.mjs';
 import { saveTurnProposals } from '../src/infra/db/board.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -226,7 +226,10 @@ test('new session redirects to home (goals) and buildTranscriptLines renders mar
   const { stripAnsi } = await import(pathToFileURL(join(ROOT, 'src', 'app', 'markdown.mjs')).href);
 
   const lines = buildTranscriptLines(
-    [{ id: 1, role: 'assistant', text: '# Heading\n\n- **Bold** item with `code`' }],
+    [
+      { id: 1, role: 'user', text: 'First paragraph\n\nSecond paragraph' },
+      { id: 2, role: 'assistant', text: '# Heading\n\n- **Bold** item with `code`' },
+    ],
     60,
     {
       activeStep: 'Editing index.mjs',
@@ -235,12 +238,15 @@ test('new session redirects to home (goals) and buildTranscriptLines renders mar
     },
   );
   const joined = lines.map((l) => `${l.roleLabel}${stripAnsi(l.text)}`).join('\n');
-  assert.match(joined, /Heading/);
+  assert.doesNotMatch(joined, /\byou:/);
+  assert.doesNotMatch(joined, /\bassistant:/);
+  assert.match(joined, /│ First paragraph/);
+  assert.match(joined, /│ Second paragraph/);
+  assert.match(joined, /● .*Heading/);
   assert.match(joined, /Bold item with code/);
-  assert.match(joined, /working:/);
-  assert.match(joined, /Editing index\.mjs/);
-  assert.match(joined, /assistant \(streaming\):/);
-  assert.match(joined, /Streaming partial reply/);
+  assert.doesNotMatch(joined, /Editing index\.mjs|Reading goals\.mjs/, 'tool calls are not listed');
+  assert.match(joined, /Working/);
+  assert.match(joined, /● Streaming partial reply/);
 
   const db = createFixture();
   addGoal(db, { title: 'Goal For Session', project: 'relie-core' });
@@ -254,8 +260,8 @@ test('new session redirects to home (goals) and buildTranscriptLines renders mar
 
   const { stdout, stdin, getOutput } = makeInkStreams(100, 24);
   const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', api: fakeApi, stdout, stdin });
-  // Press S to start a new session for the goal -> stays on goals (home) and shows Right:chat
-  sendKeys(stdin, ['S', 'q']);
+  // Press S to open goal session composer, Enter to launch -> stays on goals (home) and shows Right:chat
+  sendKeys(stdin, ['S', '\r', 'q']);
   await p;
   db.close();
 
@@ -264,7 +270,7 @@ test('new session redirects to home (goals) and buildTranscriptLines renders mar
   assert.match(out, /Right:chat/);
 });
 
-test('GoalDrillDown supports 1-6 section jumps, embedded batches (2:batches) with j/k + Enter, and sessions j/k -> v chat -> Esc back', async (t) => {
+test('GoalDrillDown supports 1-5 section jumps, embedded batches (2:batches) with j/k + Enter, and overview sessions j/k -> v chat -> h back -> j/k', async (t) => {
   if (!existsSync(INK_MARKER)) {
     t.skip('ui/node_modules/ink not installed');
     return;
@@ -272,12 +278,14 @@ test('GoalDrillDown supports 1-6 section jumps, embedded batches (2:batches) wit
 
   const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
   const { DRILLDOWN_SECTIONS } = await import(pathToFileURL(join(ROOT, 'ui', 'views', 'goals.mjs')).href);
-  assert.deepEqual(DRILLDOWN_SECTIONS, ['overview', 'batches', 'notes', 'gates', 'sessions', 'tasks']);
+  assert.deepEqual(DRILLDOWN_SECTIONS, ['overview', 'batches', 'notes', 'gates', 'tasks']);
 
   const db = createFixture();
   const goalId = addGoal(db, { title: 'Drilldown Goal', project: 'relie-core' });
   createSession(db, { id: 'sess-g-1', title: 'First Goal Session', engine: 'claude', project: 'relie-core', goalId });
   createSession(db, { id: 'sess-g-2', title: 'Second Goal Session', engine: 'codex', project: 'relie-core', goalId });
+  createSession(db, { id: 'sess-g-3', title: 'Third Goal Session', engine: 'claude', project: 'relie-core', goalId });
+  createSession(db, { id: 'sess-g-4', title: 'Fourth Goal Session', engine: 'claude', project: 'relie-core', goalId });
 
   const now = new Date().toISOString();
   const b1 = db
@@ -313,8 +321,9 @@ test('GoalDrillDown supports 1-6 section jumps, embedded batches (2:batches) wit
   const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', api: fakeApi, stdout, stdin });
 
   // l: focus right -> 2: batches -> j: move to second batch -> Enter: inspect tasks -> Esc: back to batches
-  // -> 5: sessions -> j: move to second session -> v: enter chat -> i: compose -> 'hi' + Enter -> Esc: back to goal drilldown -> q: quit
-  sendKeys(stdin, ['l', '2', 'j', '\r', '\x1B', '5', 'j', 'v', 'i', 'hi', '\r', '\x1B', 'q']);
+  // -> 1: overview -> j: move to second session -> v: enter chat -> i: compose -> 'hi' + Enter
+  // -> h: back to overview -> j: move to third session -> Enter: enter third session chat -> i: compose -> 'yo' + Enter -> q: quit
+  sendKeys(stdin, ['l', '2', 'j', '\r', '\x1B', '1', 'j', 'v', 'i', 'hi', '\r', 'h', 'j', '\r', 'i', 'yo', '\r', 'q']);
 
   await p;
   db.close();
@@ -326,8 +335,402 @@ test('GoalDrillDown supports 1-6 section jumps, embedded batches (2:batches) wit
   assert.match(out, /Batch Beta/);
   assert.match(out, /Beta Task One|Alpha Task One/);
   assert.match(out, /First Goal Session/);
-  assert.match(out, /Second Goal Session/);
-  assert.equal(sent.length, 1);
+  assert.match(out, /Fourth Goal Session/);
+  assert.equal(sent.length, 2);
   assert.equal(sent[0].text, 'hi');
-  assert.ok(['sess-g-1', 'sess-g-2'].includes(sent[0].sessionId));
+  assert.equal(sent[1].text, 'yo');
+  assert.notEqual(sent[0].sessionId, sent[1].sessionId, 'h back then j should move to the next session');
+});
+
+test('CockpitApp stays strictly below stdout.rows so Ink never emits clearTerminal flicker', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const db = createFixture();
+  addGoal(db, {
+    title: 'Long goal title that should never overflow the lower viewport or trigger clearTerminal',
+    project: 'relie-core',
+    doneWhen: 'Renders without clearTerminal',
+  });
+
+  // Narrow & short terminal (80x18) to stress footer/body wrapping
+  const { stdout, stdin, getOutput } = makeInkStreams(80, 18);
+  const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', mode: 'standalone', stdout, stdin });
+
+  setTimeout(() => {
+    stdout.columns = 90;
+    stdout.rows = 20;
+    stdout.emit('resize');
+  }, 150);
+
+  sendKeys(stdin, ['r', '2', '3', '4', '1', 'q']);
+
+  await p;
+  db.close();
+
+  const out = getOutput();
+  assert.equal(
+    out.includes('\x1b[2J'),
+    false,
+    'CockpitApp should never emit clearTerminal (\\x1b[2J) during renders or tab switches',
+  );
+  assert.match(out, /relie-ui/);
+});
+
+test('GoalsView renders status indicators without repetitive text, supports overview j/k hop, sessions launch/dismiss, and n new goal/chat composer', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const { stripAnsi } = await import(pathToFileURL(join(ROOT, 'src', 'app', 'markdown.mjs')).href);
+
+  const db = createFixture();
+  const g2 = addGoal(db, { title: 'Waiting Goal', project: 'relie-core' });
+  setGoalStatus(db, g2, 'waiting');
+  const g1 = addGoal(db, { title: 'Working Goal', project: 'relie-core' });
+  setGoalStatus(db, g1, 'working');
+  createSession(db, { id: 'sess-ov-1', title: 'Overview Session', engine: 'claude', project: 'relie-core', goalId: g1 });
+  saveTurnProposals(db, {
+    sessionId: 'sess-ov-1',
+    goalId: g1,
+    steps: ['[Gate] Commit changes'],
+  });
+
+  const closedSessions = [];
+  const launchedForGoal = [];
+  const createdCalls = [];
+  const fakeApi = {
+    isStandalone: true,
+    models: async () => ({ claude: [{ id: 'sonnet', label: 'Sonnet' }], agy: [] }),
+    closeSession: async (id) => {
+      closedSessions.push(id);
+    },
+    startForGoal: async (goalId) => {
+      launchedForGoal.push(goalId);
+      createSession(db, { id: 'sess-launched-1', title: 'Launched Session', engine: 'claude', goalId });
+      return { id: 'sess-launched-1' };
+    },
+    createSession: async (req) => {
+      createdCalls.push(req);
+      const newGoalId = addGoal(db, { title: 'Build widget', project: req.project });
+      createSession(db, { id: 'sess-created-1', title: 'Build widget', engine: req.engine || 'claude', project: req.project, goalId: newGoalId });
+      return { id: 'sess-created-1', project: req.project, raw: { goalId: newGoalId } };
+    },
+  };
+
+  // 1) l: focus right overview -> j: hop from gate to session -> Enter: open session chat -> Esc: back to overview
+  // -> x: dismiss session -> n: open goal session composer -> Enter: launch session (opens chat) -> Esc: back to drilldown -> h: back to left
+  // -> n: open new goal/chat composer -> i: focus prompt -> type 'Build widget' + Enter -> q: quit
+  const { stdout, stdin, getOutput } = makeInkStreams(120, 28);
+  const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', api: fakeApi, stdout, stdin });
+
+  sendKeys(stdin, [
+    'l',
+    'j',
+    '\r',
+    '\x1B',
+    'x',
+    'n',
+    '\r',
+    '\x1B',
+    'h',
+    'n',
+    'i',
+    'B', 'u', 'i', 'l', 'd', ' ', 'w', 'i', 'd', 'g', 'e', 't',
+    '\r',
+    'q',
+  ]);
+
+  await p;
+  db.close();
+
+  const plain = stripAnsi(getOutput());
+  // Status indicators & legend rendered on left panel, with 2-line goal hierarchy
+  assert.match(plain, /●work/);
+  assert.match(plain, /◐wait/);
+  assert.match(plain, /◐ #1/);
+  assert.match(plain, /Waiting Goal/);
+  assert.match(plain, /● #2/);
+  assert.match(plain, /Working Goal/);
+  // Sessions action buttons rendered in overview
+  assert.match(plain, /n\/S:Launch/);
+  assert.match(plain, /x:Dismiss/);
+  // Dismiss & launch wired
+  assert.deepEqual(closedSessions, ['sess-ov-1']);
+  assert.deepEqual(launchedForGoal, [g1]);
+  // New goal composer rendered, submitted, and focused
+  assert.match(plain, /New Goal \+ Chat/);
+  assert.equal(createdCalls.length, 1);
+  assert.equal(createdCalls[0].prompt, 'goal: Build widget');
+  assert.match(plain, /Right:chat/);
+});
+
+test('Gate dismissal refreshes GoalDrillDown immediately, goals sort by last active, and chat wraps multi-line input', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const { wrapComposerText } = await import(pathToFileURL(join(ROOT, 'ui', 'views', 'sessions.mjs')).href);
+  const { stripAnsi } = await import(pathToFileURL(join(ROOT, 'src', 'app', 'markdown.mjs')).href);
+  const { takeProposal } = await import(pathToFileURL(join(ROOT, 'src', 'infra', 'db', 'board.mjs')).href);
+
+  // Multi-line composer wrapping
+  const wrapped = wrapComposerText('hello world this is a long paragraph that should wrap cleanly', 20);
+  assert.ok(wrapped.length >= 3, 'long composer text should wrap into multiple lines');
+  assert.ok(wrapped.every((l) => l.length <= 20));
+
+  const db = createFixture();
+  const olderId = addGoal(db, { title: 'Older Goal', project: 'relie-core', now: '2026-12-01T10:00:00Z' });
+  const newerId = addGoal(db, { title: 'Newer Goal', project: 'relie-core', now: '2026-12-01T11:00:00Z' });
+  // Make olderId more recently active via status event
+  setGoalStatus(db, olderId, 'working', { now: '2026-12-02T12:00:00Z' });
+
+  createSession(db, { id: 'sess-gate-1', title: 'Gate Session', engine: 'claude', project: 'relie-core', goalId: olderId });
+  const [gatePropId] = saveTurnProposals(db, {
+    sessionId: 'sess-gate-1',
+    goalId: olderId,
+    steps: ['[Gate] Commit changes'],
+  });
+
+  const fakeApi = {
+    isStandalone: true,
+    dismissProposal: async (id) => {
+      takeProposal(db, id);
+      return { ok: true };
+    },
+  };
+
+  const { stdout, stdin, getOutput } = makeInkStreams(120, 28);
+  const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', api: fakeApi, stdout, stdin });
+
+  // Older Goal (#1) is sorted first because its lastActiveAt is newest; l: focus right -> x: dismiss gate -> q: quit
+  sendKeys(stdin, ['l', 'x', 'q']);
+
+  await p;
+  const remainingGates = db.prepare('SELECT COUNT(*) AS n FROM proposals WHERE id = ?').get(gatePropId).n;
+  db.close();
+
+  assert.equal(remainingGates, 0, 'gate should be dismissed in DB');
+  const plain = stripAnsi(getOutput());
+  // After dismissing the only gate, the drilldown should refresh to Gates:0
+  assert.match(plain, /Gates:0/);
+  assert.ok(plain.indexOf('#1') < plain.indexOf('#2'), 'most recently active goal (#1) should appear above #2');
+});
+
+test('Sessions in goals use compact status indicators, sort newest first, track unseen finished sessions, and createFlickerFreeStdout diffs without eraseLines', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { runInkCockpit, createFlickerFreeStdout } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const { stripAnsi } = await import(pathToFileURL(join(ROOT, 'src', 'app', 'markdown.mjs')).href);
+  const { EventEmitter } = await import('node:events');
+
+  // 1. Unit test createFlickerFreeStdout
+  const writes = [];
+  const rawTarget = new EventEmitter();
+  rawTarget.columns = 80;
+  rawTarget.rows = 24;
+  rawTarget.isTTY = true;
+  rawTarget.write = (data) => {
+    writes.push(String(data));
+    return true;
+  };
+  const buffered = createFlickerFreeStdout(rawTarget);
+  buffered.write('line1\nline2\nline3\n');
+  assert.equal(writes.length, 1);
+  assert.ok(writes[0].startsWith('\x1b[?2026h'), 'wraps frame in DEC 2026 sync begin');
+  assert.ok(writes[0].endsWith('\x1b[?2026l'), 'wraps frame in DEC 2026 sync end');
+  assert.ok(!writes[0].includes('\x1b[2K'), 'never emits full-line erase \\x1b[2K');
+
+  // Second frame with eraseLines prefix where only line2 changed
+  buffered.write('\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\x1b[Gline1\nline2-updated\nline3\n');
+  assert.equal(writes.length, 2);
+  assert.ok(!writes[1].includes('line1'), 'unchanged line1 should not be rewritten');
+  assert.ok(writes[1].includes('\x1b[2;1Hline2-updated\x1b[K'), 'only changed line2 is updated in place');
+  assert.ok(!writes[1].includes('line3'), 'unchanged line3 should not be rewritten');
+  assert.ok(!writes[1].includes('\x1b[2K'), 'eraseLines prefix is stripped');
+  buffered.__cleanupFlickerFree();
+
+  // 2. Integration test: compact session indicators, newest-first sort, and seen-file tracking
+  const tmpDir = mkdtempSync(join(tmpdir(), 'relie-seen-'));
+  const seenFile = join(tmpDir, 'seen.json');
+  const db = createFixture();
+  try {
+    const gId = addGoal(db, { title: 'Session Sorting Goal', project: 'relie-core', now: '2026-12-01T10:00:00Z' });
+    createSession(db, {
+      id: 'sess-old',
+      title: 'Older Idle Session',
+      engine: 'claude',
+      project: 'relie-core',
+      goalId: gId,
+      now: '2026-12-01T10:00:00Z',
+    });
+    createSession(db, {
+      id: 'sess-new',
+      title: 'Newest Finished Session',
+      engine: 'claude',
+      project: 'relie-core',
+      goalId: gId,
+      now: '2026-12-03T12:00:00Z',
+    });
+
+    // Pre-populate seenFile with an earlier timestamp so sess-new is unseen and sess-old is already seen
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(seenFile, JSON.stringify({ since: '2026-12-02T00:00:00Z', seen: {} }));
+
+    const { stdout, stdin, getOutput } = makeInkStreams(120, 28);
+    const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', seenFile, stdout, stdin });
+
+    // l: focus right -> v: open first session (sess-new, sorted first!) which marks it seen -> q: quit
+    sendKeys(stdin, ['l', 'v', 'q']);
+    await p;
+
+    const plain = stripAnsi(getOutput());
+    assert.ok(!plain.includes('[idle]'), 'goal overview sessions should not render verbose [idle] text');
+    assert.ok(!plain.includes('[running]'), 'goal overview sessions should not render verbose [running] text');
+    assert.match(plain, /● 1 new/, 'unseen finished session count should appear in overview');
+    assert.ok(
+      plain.indexOf('Newest Finished Session') < plain.indexOf('Older Idle Session'),
+      'newest session should be sorted first in goal overview',
+    );
+
+    const { readFileSync } = await import('node:fs');
+    const saved = JSON.parse(readFileSync(seenFile, 'utf8'));
+    assert.ok(saved.seen['sess-new'], 'visiting the session should record it in seenFile');
+  } finally {
+    db.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('NewChatGoalPane supports t/e/m/d/i hotkeys and goal-scoped session launch; SessionChatPane spaces turns, receives live activity via api.getActivity, and offloads long pastes', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const { buildTranscriptLines } = await import(pathToFileURL(join(ROOT, 'ui', 'views', 'sessions.mjs')).href);
+  const { stripAnsi } = await import(pathToFileURL(join(ROOT, 'src', 'app', 'markdown.mjs')).href);
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+
+  // 1) Verify buildTranscriptLines inserts a visible blank spacer (' ') between user prompt and agent answer
+  const tLines = buildTranscriptLines(
+    [
+      { id: 1, role: 'user', text: 'Hello agent' },
+      { id: 2, role: 'assistant', text: 'Hi human' },
+    ],
+    60,
+    { step: 'Reading files', bullets: ['Reading index.mjs'], partialText: 'Working...' },
+  );
+  const sepLine = tLines.find((l) => l.key.endsWith('-sep'));
+  assert.ok(sepLine, 'separator line should exist between turns');
+  assert.equal(sepLine.text, ' ', 'separator line must contain a space so Ink renders a visible blank row');
+  assert.ok(!tLines.some((l) => l.text.includes('Reading index.mjs')), 'tool calls are not listed');
+  assert.ok(tLines.some((l) => l.text.includes('Working...')), 'partialText should render');
+
+  // 2) Verify NewChatGoalPane hotkeys (e/m/d/i/t), goal-scoped session launch, long prompt offload, and api.getActivity
+  const tmpDir = mkdtempSync(join(tmpdir(), 'relie-ui-hotkeys-'));
+  const db = createFixture();
+  try {
+    const gId = addGoal(db, { title: 'Goal For Session Launch', project: 'relie-core' });
+    createSession(db, { id: 'sess-live-1', title: 'Live Activity Session', engine: 'claude', project: 'relie-core', goalId: gId, status: 'working' });
+    db.prepare("UPDATE sessions SET status = 'running' WHERE id = 'sess-live-1'").run();
+    addTurn(db, { session: 'sess-live-1', role: 'user', text: 'Check activity' });
+
+    const createdCalls = [];
+    const goalLaunchCalls = [];
+    const attachedFiles = [];
+    const fakeApi = {
+      isStandalone: false,
+      available: () => true,
+      models: async () => ({
+        claude: [{ id: 'sonnet', label: 'Sonnet' }],
+        agy: [{ id: 'gemini-3', label: 'Gemini 3' }],
+      }),
+      getActivity: async (id) =>
+        id === 'sess-live-1'
+          ? { step: 'Inspecting workspace', bullets: ['Searching ui/views'], partialText: 'Almost done' }
+          : null,
+      attach: async (name, bytes) => {
+        attachedFiles.push({ name, len: bytes.length });
+        return { path: `downloads/attachments/${name}` };
+      },
+      startForGoal: async (goalId, opts) => {
+        goalLaunchCalls.push({ goalId, ...opts });
+        createSession(db, { id: 'sess-goal-new', title: 'Goal Child', engine: opts.engine || 'claude', goalId });
+        return { id: 'sess-goal-new' };
+      },
+      createSession: async (req) => {
+        createdCalls.push(req);
+        const newGoalId = addGoal(db, { title: 'Custom Title', project: req.project });
+        createSession(db, { id: 'sess-created-2', title: 'Custom Title', engine: req.engine || 'claude', project: req.project, goalId: newGoalId });
+        return { id: 'sess-created-2', project: req.project, raw: { goalId: newGoalId } };
+      },
+    };
+
+    const { stdout, stdin, getOutput } = makeInkStreams(120, 28);
+    const p = runInkCockpit({ db, workspace: tmpDir, tab: 'goals', api: fakeApi, stdout, stdin });
+
+    // Open live session via l -> v to verify api.getActivity renders, then Esc back to drilldown
+    // Then n inside goal -> e (focus engine) -> e (cycle to agy) -> m (focus model) -> m (cycle to gemini-3)
+    // -> i (focus prompt) -> type 'Focus goal' -> Enter (launches startForGoal with engine/model/prompt)
+    // -> Esc back to drilldown -> h back to left
+    // -> n (new goal/chat) -> t (focus type) -> e -> e (agy) -> d (focus title) -> type 'My Title' -> Esc (hotkeys)
+    // -> i (focus prompt) -> paste >30k chars -> Enter -> q
+    const longPaste = 'x'.repeat(30_005);
+    sendKeys(stdin, [
+      'l',
+      'v',
+      '\x1B',
+      'n',
+      'e',
+      'm',
+      'i',
+      'F', 'o', 'c', 'u', 's', ' ', 'g', 'o', 'a', 'l',
+      '\r',
+      '\x1B',
+      'h',
+      'n',
+      't',
+      'e',
+      'd',
+      'M', 'y', ' ', 'T', 'i', 't', 'l', 'e',
+      '\x1B',
+      'i',
+      longPaste,
+      '\r',
+      'q',
+    ]);
+
+    await p;
+
+    const plain = stripAnsi(getOutput());
+    assert.match(plain, /Almost done/, 'partialText from api.getActivity should render in SessionChatPane');
+    assert.equal(goalLaunchCalls.length, 1);
+    assert.equal(goalLaunchCalls[0].goalId, gId);
+    assert.equal(goalLaunchCalls[0].engine, 'agy');
+    assert.equal(goalLaunchCalls[0].model, 'gemini-3');
+    assert.equal(goalLaunchCalls[0].prompt, 'Focus goal');
+
+    assert.equal(createdCalls.length, 1);
+    assert.equal(createdCalls[0].engine, 'agy');
+    assert.ok(attachedFiles.length >= 1, 'long prompt >30k chars should offload via api.attach');
+    assert.match(createdCalls[0].prompt, /^goal: My Title\n\[pasted text \(30005 chars, 1 lines\): downloads\/attachments\/pasted-/);
+  } finally {
+    db.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

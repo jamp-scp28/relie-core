@@ -10,7 +10,7 @@ import { stripAnsi } from '../src/app/markdown.mjs';
 import { listBatchPlans } from '../src/app/batch-draft.mjs';
 import { addGoal } from '../src/infra/db/goals.mjs';
 import { saveTurnProposals } from '../src/infra/db/board.mjs';
-import { addTurn, createSession } from '../src/infra/db/sessions.mjs';
+import { addTurn, createSession, setStatus } from '../src/infra/db/sessions.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const skip = existsSync(join(ROOT, 'ui', 'node_modules', 'ink', 'package.json')) ? false : 'ui/node_modules/ink not installed';
@@ -175,8 +175,122 @@ test('the chat input suggests skills for / and repos for @, even when one list n
     assert.match(app.frame(), /@lumigna +repo · C:\/repos\/Lumigna/);
     await app.press('\t', '\r');
     assert.deepEqual(sent, [{ id: 'sess-plan', text: '/batch-plan @lumigna' }]);
+
+    // The new-chat prompt has the same suggestions; Esc closes the popup, not the prompt.
+    await app.press('\x1b', 'n', 'i', '/', 'b', 'r');
+    assert.match(app.frame(), /> \/brief/);
+    await app.press('\x1b');
+    assert.doesNotMatch(app.frame(), /Project brief/);
+    assert.match(app.frame(), /\/br█/);
   } finally {
     await app.press('\x1b', '\x1b');
+    await app.quit();
+    db.close();
+  }
+});
+
+test('the chat and new-chat inputs can be edited anywhere, not just at the end', { skip }, async () => {
+  const { db } = seed();
+  const sent = [];
+  const created = [];
+  const api = {
+    sendMessage: async (id, text) => sent.push(text),
+    startForGoal: async (goalId, opts) => {
+      created.push(opts.prompt);
+      return { id: 'sess-plan' };
+    },
+  };
+  const LEFT = '\x1b[D';
+  const app = await startCockpit(db, api);
+  try {
+    await app.press('l', 'v', 'i', 'fix the tabel now');
+    await app.press('\x1b[1;5D', LEFT + LEFT + LEFT, '\x7f', 'l', '\x1b[3~');
+    await app.press('\x1b[H', 'Please ', '\x1b[F', '!');
+    assert.match(app.frame(), /> Please fix the/);
+    await app.press('\x0a', 'line two', '\x1b[A', '\x1b[H', '> ', '\r');
+    assert.deepEqual(sent, ['> Please fix the tall now!\nline two']);
+
+    await app.press('\x1b', 'n', 'i', 'world', '\x1b[H', 'hello ', '\r');
+    assert.deepEqual(created, ['hello world']);
+  } finally {
+    await app.press('\x1b', '\x1b');
+    await app.quit();
+    db.close();
+  }
+});
+
+test('a running chat shows what the agent says, not its tool calls, and stops when the turn ends', { skip }, async () => {
+  const { db } = seed();
+  db.prepare("UPDATE sessions SET status = 'running' WHERE id = 'sess-plan'").run();
+  let bullets = ['The store drops widgets on save.', 'Changes (1 file): src/store.mjs'];
+  const api = { isStandalone: false, getActivity: async () => ({ bullets, filesChanged: ['src/store.mjs'], activeStep: 'Reading panel.mjs' }) };
+  const app = await startCockpit(db, api);
+  try {
+    await app.press('l', 'v');
+    assert.match(app.frame(), /● The store drops widgets on save\./);
+    bullets = ['Now: Reading panel.mjs', 'Searched: files', 'Checks: 2 of 16 failed (last: Terminal)'];
+    await new Promise((r) => setTimeout(r, 500));
+    assert.match(app.frame(), /The store drops widgets on save\./, 'the last note stays while tools run');
+    assert.match(app.frame(), /Working · changed store\.mjs/);
+    assert.doesNotMatch(app.frame(), /Reading panel|Searched|Checks:/);
+
+    setStatus(db, 'sess-plan', 'idle');
+    await new Promise((r) => setTimeout(r, 2500));
+    assert.doesNotMatch(app.frame(), /Working|drops widgets/);
+  } finally {
+    await app.press('\x1b');
+    await app.quit();
+    db.close();
+  }
+});
+
+test('a finished batch can be reviewed, fixed and merged from the batches window', { skip }, async () => {
+  const db = createFixture();
+  const now = new Date().toISOString();
+  const id = Number(
+    db
+      .prepare(
+        `INSERT INTO batches (source_session_id, title, base_branch, integration_branch, status, created_at, updated_at)
+         VALUES ('s', 'Widgets', 'main', 'relie/b1', 'completed', ?, ?)`,
+      )
+      .run(now, now).lastInsertRowid,
+  );
+  const calls = [];
+  const api = {
+    startReview: async (b) => {
+      calls.push(['review', b]);
+      db.prepare(
+        `INSERT INTO batch_reviews (batch_id, round, profile, status, verdict, summary, created_at, updated_at)
+         VALUES (?, 1, 'two-stage', 'completed', 'CHANGES_REQUESTED', 'Missing check', ?, ?)`,
+      ).run(b, now, now);
+    },
+    fixWave: async (b) => calls.push(['fix', b]),
+    mergeBatch: async (b) => {
+      calls.push(['merge', b]);
+      if (calls.filter(([c]) => c === 'merge').length === 1) throw new Error('repo has uncommitted changes');
+      db.prepare("UPDATE batches SET status = 'merged' WHERE id = ?").run(b);
+    },
+  };
+  const app = await startCockpit(db, api);
+  try {
+    await app.press('B');
+    assert.match(app.frame(), /r: review · M: merge/);
+    await app.press('r');
+    assert.match(app.frame(), /r: review · F: fix findings · M: merge/);
+    db.prepare("UPDATE batch_reviews SET summary = 'Late finding' WHERE batch_id = ?").run(id);
+    await new Promise((r) => setTimeout(r, 1300));
+    assert.match(app.frame(), /Late finding/, 'changes made by this process show up without a refresh key');
+    await app.press('F', 'M');
+    assert.match(app.frame(), /Press M again to merge batch #\d+ into main/);
+    assert.deepEqual(calls, [['review', id], ['fix', id]], 'merge waits for the second press');
+    await app.press('M');
+    assert.match(app.frame(), /repo has uncommitted changes/);
+    await app.press('M', 'M');
+    assert.equal(calls.length, 4);
+    assert.match(app.frame(), /Merged \(batch #/);
+    assert.doesNotMatch(app.frame(), /M: merge/, 'a merged batch has nothing left to run');
+  } finally {
+    await app.press('\x1b');
     await app.quit();
     db.close();
   }
