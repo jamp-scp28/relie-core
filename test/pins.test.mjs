@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createFixture } from './fixtures/schema.mjs';
-import { createPinsStore, MAX_PINNED_GOALS } from '../src/app/pins.mjs';
+import { createPinsStore } from '../src/app/pins.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
@@ -37,20 +37,19 @@ function sendKeys(stdin, keys, delayMs = 30) {
 }
 
 describe('src/app/pins.mjs', () => {
-  it('supports pin, unpin, toggle, max-3 cap, and JSON persistence', () => {
+  it('supports pin, unpin, toggle, unlimited pins, and JSON persistence', () => {
     const dir = mkdtempSync(join(tmpdir(), 'relie-pins-store-'));
     const file = join(dir, 'pins.json');
     try {
       let clock = 1_700_000_000_000;
       const store = createPinsStore({ file, now: () => (clock += 1000) });
-      assert.equal(store.maxPins, MAX_PINNED_GOALS);
       assert.deepStrictEqual(store.ids(), []);
 
       assert.equal(store.toggle(10).action, 'pinned');
       assert.equal(store.toggle(20).action, 'pinned');
       assert.equal(store.toggle(30).action, 'pinned');
-      assert.equal(store.toggle(40).action, 'limit_reached');
-      assert.deepStrictEqual(store.ids(), [10, 20, 30]);
+      assert.equal(store.toggle(40).action, 'pinned');
+      assert.deepStrictEqual(store.ids(), [10, 20, 30, 40]);
 
       const beforeVisit = store.get(20).lastVisitedAt;
       assert.equal(store.markVisited(20), true);
@@ -58,9 +57,9 @@ describe('src/app/pins.mjs', () => {
 
       // Reload from disk
       const reloaded = createPinsStore({ file });
-      assert.deepStrictEqual(reloaded.ids(), [10, 20, 30]);
+      assert.deepStrictEqual(reloaded.ids(), [10, 20, 30, 40]);
       assert.equal(reloaded.toggle(20).action, 'unpinned');
-      assert.deepStrictEqual(reloaded.ids(), [10, 30]);
+      assert.deepStrictEqual(reloaded.ids(), [10, 30, 40]);
 
       // Prune closed goals
       const pruned = reloaded.pruneClosed([
@@ -68,7 +67,7 @@ describe('src/app/pins.mjs', () => {
         { id: 30, status: 'working' },
       ]);
       assert.equal(pruned, true);
-      assert.deepStrictEqual(reloaded.ids(), [30]);
+      assert.deepStrictEqual(reloaded.ids(), [30, 40]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

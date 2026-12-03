@@ -230,8 +230,6 @@ function CockpitApp({
         setStatusMessage(`Pinned goal #${goal.id} to MAIN.`);
       } else if (res.action === 'unpinned') {
         setStatusMessage(`Unpinned goal #${goal.id} from MAIN.`);
-      } else if (res.action === 'limit_reached') {
-        setStatusMessage(`MAIN is full (max ${res.maxPins} pinned goals). Unpin one first with P.`);
       }
     },
     [pinsStore],
@@ -331,6 +329,15 @@ function CockpitApp({
         await runApiAction((a) => a.updateGoal(goal.id, { status: 'done' }), `Goal #${goal.id} marked done.`);
       } else if (action === 'drop') {
         await runApiAction((a) => a.updateGoal(goal.id, { status: 'dropped' }), `Goal #${goal.id} dropped.`);
+      } else if (action === 'resume') {
+        await runApiAction((a) => a.resumeGoal(goal.id), `Goal #${goal.id} resumed.`);
+      } else if (action === 'run-pending') {
+        await runApiAction(async (a) => {
+          await a.resumeGoal(goal.id);
+          await a.approveProposal(goal.pendingId);
+        }, `Goal #${goal.id}: pending step started.`);
+      } else if (action === 'dismiss-pending') {
+        await runApiAction((a) => a.dismissProposal(goal.pendingId), `Goal #${goal.id}: pending item dismissed.`);
       } else if (action === 'reopen') {
         await runApiAction((a) => a.reopenGoal(goal.id, 'Reopened from relie-ui'), `Goal #${goal.id} reopened.`);
       } else if (action === 'toggle-autopilot') {

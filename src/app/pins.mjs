@@ -1,5 +1,5 @@
 /**
- * Remembers up to MAX_PINNED_GOALS "MAIN" pinned goals for the cockpit, so core work
+ * Remembers the "MAIN" pinned goals (as many as you like) for the cockpit, so core work
  * stays anchored at the top and never gets buried by side chats or prod support.
  * Stored as JSON: { pins: [{ goalId, pinnedAt, lastVisitedAt }] }.
  */
@@ -7,8 +7,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isClosed } from '../domain/goals.mjs';
-
-export const MAX_PINNED_GOALS = 3;
 
 export function defaultPinsPath() {
   return path.join(os.homedir(), '.relie-core', 'cockpit-pins.json');
@@ -19,7 +17,7 @@ function normalizeGoalId(raw) {
   return Number.isInteger(n) && n > 0 ? n : null;
 }
 
-function load(file, maxPins) {
+function load(file) {
   if (!file) return null;
   try {
     const data = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -36,7 +34,6 @@ function load(file, maxPins) {
           pinnedAt: typeof entry?.pinnedAt === 'string' ? entry.pinnedAt : nowIso,
           lastVisitedAt: typeof entry?.lastVisitedAt === 'string' ? entry.lastVisitedAt : nowIso,
         });
-        if (pins.length >= maxPins) break;
       }
       return { pins };
     }
@@ -49,10 +46,9 @@ function load(file, maxPins) {
 /**
  * Creates a pinned-goals store. With `file: null` it lives in memory only (tests, snapshots).
  */
-export function createPinsStore({ file = null, maxPins = MAX_PINNED_GOALS, now = () => Date.now() } = {}) {
-  const cap = Math.max(1, Number(maxPins) || MAX_PINNED_GOALS);
+export function createPinsStore({ file = null, now = () => Date.now() } = {}) {
   const nowIso = () => new Date(now()).toISOString();
-  const state = load(file, cap) ?? { pins: [] };
+  const state = load(file) ?? { pins: [] };
 
   const save = () => {
     if (!file) return;
@@ -71,7 +67,6 @@ export function createPinsStore({ file = null, maxPins = MAX_PINNED_GOALS, now =
   };
 
   return {
-    maxPins: cap,
     list() {
       return state.pins.map((p) => ({ ...p }));
     },
@@ -87,13 +82,12 @@ export function createPinsStore({ file = null, maxPins = MAX_PINNED_GOALS, now =
     },
     pin(goalId) {
       const id = normalizeGoalId(goalId);
-      if (id == null) return { ok: false, reason: 'invalid', maxPins: cap };
-      if (findIndex(id) >= 0) return { ok: false, reason: 'already_pinned', maxPins: cap };
-      if (state.pins.length >= cap) return { ok: false, reason: 'limit_reached', maxPins: cap };
+      if (id == null) return { ok: false, reason: 'invalid' };
+      if (findIndex(id) >= 0) return { ok: false, reason: 'already_pinned' };
       const ts = nowIso();
       state.pins.push({ goalId: id, pinnedAt: ts, lastVisitedAt: ts });
       save();
-      return { ok: true, goalId: id, maxPins: cap };
+      return { ok: true, goalId: id };
     },
     unpin(goalId) {
       const idx = findIndex(goalId);
@@ -104,14 +98,14 @@ export function createPinsStore({ file = null, maxPins = MAX_PINNED_GOALS, now =
     },
     toggle(goalId) {
       const id = normalizeGoalId(goalId);
-      if (id == null) return { action: 'invalid', goalId: null, maxPins: cap };
+      if (id == null) return { action: 'invalid', goalId: null };
       if (findIndex(id) >= 0) {
         this.unpin(id);
-        return { action: 'unpinned', goalId: id, maxPins: cap };
+        return { action: 'unpinned', goalId: id };
       }
       const res = this.pin(id);
-      if (!res.ok) return { action: res.reason, goalId: id, maxPins: cap };
-      return { action: 'pinned', goalId: id, maxPins: cap };
+      if (!res.ok) return { action: res.reason, goalId: id };
+      return { action: 'pinned', goalId: id };
     },
     markVisited(goalId) {
       const idx = findIndex(goalId);

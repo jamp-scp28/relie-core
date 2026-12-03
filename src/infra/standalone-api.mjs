@@ -59,6 +59,7 @@ import {
   attachGoalLoop,
   ensureLoopsSchema,
   getGoalLoop,
+  updateGoalLoopState,
   getLoopTemplate,
 } from './db/loops.mjs';
 import {
@@ -1124,6 +1125,26 @@ export function createStandaloneApi({
         postmortem = null;
       }
       return { ok: true, goal: getGoal(db, goal.id), postmortem };
+    },
+
+    /** Clears a paused loop and unblocks the goal so the next worker tick can pick it up. */
+    resumeGoal: async (id) => {
+      const goal = requireGoal(db, id);
+      if (isClosed(goal.status)) {
+        throw new RelieApiError(`Goal #${goal.id} is closed; reopen it instead`, 400);
+      }
+      ensureLoopsSchema(db);
+      const loop = getGoalLoop(db, goal.id);
+      if (loop) {
+        updateGoalLoopState(db, goal.id, {
+          consecutiveFailures: 0,
+          state: { ...(loop.state ?? {}), paused: false, pauseReason: null },
+        });
+      }
+      if (goal.status === 'blocked') {
+        setGoalStatus(db, goal.id, 'working', { reason: 'resumed by user' });
+      }
+      return { ok: true, goal: getGoal(db, goal.id) };
     },
 
     approveProposal: async (id, { details = null, engine = null } = {}) => {

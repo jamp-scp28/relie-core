@@ -230,7 +230,27 @@ function loadGoalDetails(db, goalId) {
     loopTemplate = null;
   }
 
-  return { notes, totalNotes, gates, sessions, tasks, batchesCount, goalLoop, loopTemplate };
+  let pending = null;
+  let blockedReason = null;
+  try {
+    pending =
+      db
+        .prepare("SELECT id, kind, text FROM proposals WHERE goal_id = ?1 AND kind != 'gate' ORDER BY id LIMIT 1")
+        .get(goalId) ?? null;
+    const goal = db.prepare('SELECT status FROM goals WHERE id = ?1').get(goalId);
+    if (goalLoop?.state?.paused) {
+      blockedReason = goalLoop.state.pauseReason || 'loop is paused';
+    } else if (goal?.status === 'blocked') {
+      const event = db
+        .prepare("SELECT text FROM goal_events WHERE goal_id = ?1 AND kind = 'status' ORDER BY id DESC LIMIT 1")
+        .get(goalId);
+      blockedReason = event?.text || 'marked blocked (no reason recorded)';
+    }
+  } catch {
+    // Older DBs may lack these tables; the panel is then simply absent.
+  }
+
+  return { notes, totalNotes, gates, sessions, tasks, batchesCount, goalLoop, loopTemplate, pending, blockedReason };
 }
 
 function loadAttachedLoopMap(db) {
@@ -364,6 +384,29 @@ function sliceByLineBudget(items, selectedPos, lineHeightOf, maxLines) {
     if (!added) break;
   }
   return items.slice(start, end);
+}
+
+/** Why the goal is stopped and which keys get it moving again. */
+function renderBlocker(details, maxLineWidth) {
+  const { blockedReason, pending, gates = [] } = details;
+  if (!blockedReason) return null;
+  const actions = ['u:resume'];
+  if (pending && pending.kind !== 'done') actions.push('y:run pending');
+  if (pending) actions.push('X:dismiss pending');
+  if (gates.length > 0) actions.push('3:review gates');
+  return h(
+    Box,
+    { flexDirection: 'column', flexShrink: 0 },
+    h(
+      Box,
+      { height: 2, overflow: 'hidden' },
+      h(Text, { wrap: 'wrap' }, h(Text, { bold: true, color: THEME.warning }, '■ BLOCKED  '), truncateText(blockedReason.replace(/\s+/g, ' '), maxLineWidth * 2 - 16)),
+    ),
+    pending
+      ? h(Text, { wrap: 'truncate-end' }, h(Text, { color: THEME.textSecondary }, `  pending ${pending.kind}: `), pending.text.replace(/\s+/g, ' '))
+      : null,
+    h(Text, { bold: true, color: THEME.accent, wrap: 'truncate-end' }, `  ${actions.join(' · ')}`),
+  );
 }
 
 /** What is still outstanding on a goal, most urgent first. */
@@ -684,8 +727,8 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
   const shownGates = gates.slice(0, 3);
   // Compact: border, key hints, id, title, tabs, PENDING and SESSIONS take 8 rows.
   const sessionBudget = compact
-    ? Math.max(1, compactHeight - 8 - (shownGates.length > 0 ? shownGates.length + 1 : 0) - (goal.doneWhen ? 1 : 0))
-    : Math.max(3, maxRows - (shownGates.length > 0 ? shownGates.length + 2 : 0) - 2);
+    ? Math.max(1, compactHeight - 8 - (details.blockedReason ? 4 : 0) - (shownGates.length > 0 ? shownGates.length + 1 : 0) - (goal.doneWhen ? 1 : 0))
+    : Math.max(details.blockedReason ? 1 : 3, maxRows - (details.blockedReason ? 5 : 0) - (shownGates.length > 0 ? shownGates.length + 2 : 0) - 2);
   const selectedSessPos = overviewIdx - shownGates.length;
   const sessStart =
     sessions.length > sessionBudget && selectedSessPos >= 0
@@ -696,6 +739,7 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
   return h(
     Box,
     { flexDirection: 'column', gap: compact ? 0 : SPACING.gap, flexShrink: 0 },
+    renderBlocker(details, maxLineWidth),
     compact ? null : h(GoalMetricsBar, { details }),
     compact
       ? goal.doneWhen
@@ -1743,6 +1787,7 @@ export function GoalsView({
   const [loopPickerGoal, setLoopPickerGoal] = useState(null);
   const [loopTick, setLoopTick] = useState(0);
   const [doneWhenGoal, setDoneWhenGoal] = useState(null);
+  const [confirmClose, setConfirmClose] = useState(null);
   const selectedIdRef = useRef(null);
 
   const safeSessions = useMemo(
@@ -1883,8 +1928,8 @@ export function GoalsView({
   }, [currentGoal?.id]);
 
   useEffect(() => {
-    onInputCapture?.(Boolean(newComposeMode) || Boolean(loopPickerGoal) || Boolean(doneWhenGoal) || chatCapturing);
-  }, [newComposeMode, loopPickerGoal, doneWhenGoal, chatCapturing, onInputCapture]);
+    onInputCapture?.(Boolean(newComposeMode) || Boolean(loopPickerGoal) || Boolean(doneWhenGoal) || Boolean(confirmClose) || chatCapturing);
+  }, [newComposeMode, loopPickerGoal, doneWhenGoal, confirmClose, chatCapturing, onInputCapture]);
 
   const rightSession =
     explicitActiveSession ?? (listMode === 'sessions' ? selectedSidebarSession : null);
@@ -1933,6 +1978,29 @@ export function GoalsView({
           return next;
         });
         return;
+      }
+
+      if (confirmClose) {
+        if (input === 'y') onAction?.(confirmClose.action, confirmClose.goal);
+        setConfirmClose(null);
+        return;
+      }
+      const onGoal = focusPane === 'right' ? !rightSession && section !== 'batches' : listMode === 'goals';
+      if (onGoal && currentGoal && !isClosed(currentGoal.status) && activeGoalDetails.blockedReason) {
+        const { pending } = activeGoalDetails;
+        const target = { ...currentGoal, pendingId: pending?.id };
+        if (input === 'u') {
+          onAction?.('resume', target);
+          return;
+        }
+        if (input === 'y' && pending && pending.kind !== 'done') {
+          onAction?.('run-pending', target);
+          return;
+        }
+        if (input === 'X' && pending) {
+          onAction?.('dismiss-pending', target);
+          return;
+        }
       }
 
       if (focusPane === 'right') {
@@ -2015,9 +2083,9 @@ export function GoalsView({
           if (key.return && currentGoal) {
             onAction?.('open', currentGoal);
           } else if (input === 'd' && currentGoal && !isClosed(currentGoal.status)) {
-            onAction?.('done', currentGoal);
+            setConfirmClose({ action: 'done', goal: currentGoal });
           } else if (input === 'x' && currentGoal && !isClosed(currentGoal.status)) {
-            onAction?.('drop', currentGoal);
+            setConfirmClose({ action: 'drop', goal: currentGoal });
           } else if (input === 'r' && currentGoal && isClosed(currentGoal.status) && canReopen(currentGoal)) {
             onAction?.('reopen', currentGoal);
           } else if (input === 'a' && currentGoal) {
@@ -2105,9 +2173,9 @@ export function GoalsView({
       } else if (key.return && currentGoal) {
         onAction?.('open', currentGoal);
       } else if (input === 'd' && currentGoal && !isClosed(currentGoal.status)) {
-        onAction?.('done', currentGoal);
+        setConfirmClose({ action: 'done', goal: currentGoal });
       } else if (input === 'x' && currentGoal && !isClosed(currentGoal.status)) {
-        onAction?.('drop', currentGoal);
+        setConfirmClose({ action: 'drop', goal: currentGoal });
       } else if (input === 'r' && currentGoal && isClosed(currentGoal.status) && canReopen(currentGoal)) {
         onAction?.('reopen', currentGoal);
       } else if (input === 'a' && currentGoal) {
@@ -2139,8 +2207,8 @@ export function GoalsView({
 
   const remainingHeight = Math.max(12, height - 3);
   // With nothing pinned, say how to pin: the feature is otherwise invisible.
-  const showPinHint = pinnedGoals.length === 0 && Boolean(currentGoal) && remainingHeight >= 20;
-  const upperHeight = Math.max(8, remainingHeight - (showPinHint ? 1 : 0));
+  const showPinHint = !confirmClose && pinnedGoals.length === 0 && Boolean(currentGoal) && remainingHeight >= 20;
+  const upperHeight = Math.max(8, remainingHeight - (showPinHint || confirmClose ? 1 : 0));
   const leftWidth = collapsed ? 0 : Math.max(26, Math.floor(width * 0.3));
   const rightWidth = collapsed ? width : Math.max(28, width - leftWidth);
 
@@ -2158,11 +2226,18 @@ export function GoalsView({
       section,
       activeSession: rightSession,
     }),
+    confirmClose
+      ? h(
+          Text,
+          { bold: true, color: THEME.warning, wrap: 'truncate-end' },
+          ` ${confirmClose.action === 'done' ? 'Mark' : 'Drop'} goal #${confirmClose.goal.id}${confirmClose.action === 'done' ? ' done' : ''}? y to confirm, any other key cancels`,
+        )
+      : null,
     showPinHint
         ? h(
             Text,
             { color: THEME.accent, wrap: 'truncate-end' },
-            ' ★ MAIN is empty: select your main goal and press Shift+P (up to 3)',
+            ' ★ MAIN is empty: select your main goal and press Shift+P',
           )
         : null,
     h(

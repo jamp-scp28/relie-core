@@ -161,11 +161,11 @@ test('ui/index.mjs supports initial --tab config and files, and wires connectApi
     assert.match(getOutput(), /DIR:/);
   }
 
-  // Start on goals tab without injected api/mode -> uses connectApi standalone and marks goal done on 'd'
+  // Start on goals tab without injected api/mode -> uses connectApi standalone and marks goal done on 'd' then 'y'
   {
     const { stdout, stdin } = makeInkStreams(100, 24);
     const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', stdout, stdin });
-    sendKeys(stdin, ['d', 'q']);
+    sendKeys(stdin, ['d', 'y', 'q']);
     await p;
     const updated = getGoal(db, goalId);
     assert.equal(updated.status, 'done');
