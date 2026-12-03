@@ -1009,20 +1009,21 @@ function GoalDrillDown({
   const selectedOverview = overviewItems[clampedOverviewIdx] ?? null;
   const pinHint = isPinned ? 'e:done when · P:unpin' : 'e:done when · P:pin';
   let actionHints;
+  const pauseHint = details.blockedReason ? 'u:resume' : 'u:pause';
   if (!isFocused) {
     actionHints = closed
       ? 'l:focus · Enter:open · a:autopilot · L:loop · R:rules · v:chat'
-      : `l:focus · Enter:open · d:done · x:drop · a:autopilot · p:pause · ${pinHint} · L:loop · R:rules · S:session · v:chat`;
+      : `l:focus · Enter:open · d:done · x:drop · a:autopilot · ${pauseHint} · ${pinHint} · L:loop · R:rules · S:session · v:chat`;
   } else if (section === 'batches') {
     actionHints = '1-5:tab · h/Esc:back';
   } else if (section === 'overview' && selectedOverview?.type === 'gate') {
-    actionHints = `1-5:tab · j/k:hop · Enter:gates · a:approve · x:dismiss · ${pinHint} · L:loop · R:rules · h/Esc:back`;
+    actionHints = `1-5:tab · j/k:hop · Enter:gates · a:approve · x:dismiss · ${pauseHint} · ${pinHint} · L:loop · R:rules · h/Esc:back`;
   } else if (section === 'overview' && selectedOverview?.type === 'session') {
-    actionHints = `1-5:tab · j/k:hop · Enter/v:chat · n/S:launch · x:dismiss · ${pinHint} · L:loop · R:rules · h/Esc:back`;
+    actionHints = `1-5:tab · j/k:hop · Enter/v:chat · n/S:launch · x:dismiss · ${pauseHint} · ${pinHint} · L:loop · R:rules · h/Esc:back`;
   } else {
     actionHints = closed
       ? '1-5:tab · h/Esc:back · Enter:open · a:autopilot · L:loop · R:rules · v:chat'
-      : `1-5:tab · h/Esc:back · Enter:open · d:done · x:drop · a:autopilot · p:pause · ${pinHint} · L:loop · R:rules · S:session · v:chat`;
+      : `1-5:tab · h/Esc:back · Enter:open · d:done · x:drop · a:autopilot · ${pauseHint} · ${pinHint} · L:loop · R:rules · S:session · v:chat`;
   }
 
   const isBatches = section === 'batches';
@@ -2028,19 +2029,24 @@ export function GoalsView({
         return;
       }
       const onGoal = focusPane === 'right' ? !rightSession && section !== 'batches' : listMode === 'goals';
-      if (onGoal && currentGoal && !isClosed(currentGoal.status) && activeGoalDetails.blockedReason) {
-        const { pending } = activeGoalDetails;
-        const target = { ...currentGoal, pendingId: pending?.id };
-        if (input === 'u') {
-          onAction?.('resume', target);
-          return;
-        }
-        if (input === 'y' && pending && pending.kind !== 'done') {
-          onAction?.('run-pending', target);
-          return;
-        }
-        if (input === 'X' && pending) {
-          onAction?.('dismiss-pending', target);
+      if (onGoal && currentGoal && !isClosed(currentGoal.status)) {
+        if (activeGoalDetails.blockedReason) {
+          const { pending } = activeGoalDetails;
+          const target = { ...currentGoal, pendingId: pending?.id };
+          if (input === 'u') {
+            onAction?.('resume', target);
+            return;
+          }
+          if (input === 'y' && pending && pending.kind !== 'done') {
+            onAction?.('run-pending', target);
+            return;
+          }
+          if (input === 'X' && pending) {
+            onAction?.('dismiss-pending', target);
+            return;
+          }
+        } else if (input === 'u') {
+          onAction?.('pause', currentGoal);
           return;
         }
       }
@@ -2238,8 +2244,6 @@ export function GoalsView({
         onClearActiveSession?.();
         setRulesGoal(currentGoal);
         setFocusPane('right');
-      } else if (input === 'p' && currentGoal && !isClosed(currentGoal.status)) {
-        onAction?.('pause', currentGoal);
       } else if (input === 'L' && currentGoal) {
         onClearActiveSession?.();
         setLoopPickerGoal(currentGoal);
