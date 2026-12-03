@@ -1,5 +1,7 @@
 import React, { createElement as h, useEffect, useMemo, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
+import { renderMarkdownCached } from '../../src/app/markdown.mjs';
+import { readActivity } from '../../src/infra/activity.mjs';
 import { getTurns } from '../../src/infra/db/sessions.mjs';
 
 const STATUS_COLORS = {
@@ -16,7 +18,7 @@ const STATUS_COLORS = {
   error: 'red',
 };
 
-function statusColor(status) {
+export function statusColor(status) {
   return STATUS_COLORS[status] ?? 'white';
 }
 
@@ -28,25 +30,7 @@ function truncateText(str, max) {
   return max > 1 ? `${single.slice(0, max - 1)}…` : single.slice(0, max);
 }
 
-function wrapLine(text, maxWidth) {
-  const width = Math.max(10, maxWidth);
-  const rawLines = String(text ?? '').split(/\r?\n/);
-  const out = [];
-  for (const raw of rawLines) {
-    if (raw.length <= width) {
-      out.push(raw);
-      continue;
-    }
-    let idx = 0;
-    while (idx < raw.length) {
-      out.push(raw.slice(idx, idx + width));
-      idx += width;
-    }
-  }
-  return out.length > 0 ? out : [''];
-}
-
-function groupSessionsByProject(sessions) {
+export function groupSessionsByProject(sessions) {
   const groups = [];
   const byProject = new Map();
 
@@ -81,33 +65,322 @@ function groupSessionsByProject(sessions) {
   return { rows, navOrder };
 }
 
-function buildTranscriptLines(turns, contentWidth) {
+export function buildTranscriptLines(turns, contentWidth, activity = null) {
   const lines = [];
-  const prefixWidth = 10;
-  const textWidth = Math.max(12, contentWidth - prefixWidth);
+  const textWidth = Math.max(12, contentWidth - 2);
+  const mdOpts = { ansi: true, hyperlinks: false };
 
   for (const turn of turns) {
     const role = turn.role || 'assistant';
     const roleLabel = role === 'user' ? 'you' : role;
     const roleColor = role === 'user' ? 'cyan' : role === 'system' ? 'yellow' : 'green';
-    const wrapped = wrapLine(turn.text ?? '', textWidth);
+    const rendered = renderMarkdownCached(String(turn.text ?? ''), textWidth, mdOpts).split('\n');
 
-    wrapped.forEach((segment, i) => {
+    lines.push({
+      key: `${turn.id ?? lines.length}-hdr`,
+      roleLabel: `${roleLabel}:`,
+      roleColor,
+      text: '',
+      isHeader: true,
+    });
+
+    rendered.forEach((segment, i) => {
       lines.push({
         key: `${turn.id ?? lines.length}-${i}`,
-        roleLabel: i === 0 ? `${roleLabel}: ` : '  ',
+        roleLabel: '  ',
         roleColor,
         text: segment,
-        isFirst: i === 0,
+        isHeader: false,
       });
     });
+  }
+
+  if (activity && typeof activity === 'object') {
+    const bullets = Array.isArray(activity.bullets) ? activity.bullets.slice(-5) : [];
+    const activeStep = typeof activity.activeStep === 'string' ? activity.activeStep : '';
+    const partialText = typeof activity.partialText === 'string' ? activity.partialText : '';
+
+    if (bullets.length > 0 || activeStep) {
+      lines.push({
+        key: `act-hdr-${lines.length}`,
+        roleLabel: 'working:',
+        roleColor: 'yellow',
+        text: '',
+        isHeader: true,
+      });
+      if (bullets.length > 0) {
+        bullets.forEach((b, i) => {
+          const isLatest = i === bullets.length - 1;
+          lines.push({
+            key: `act-b-${lines.length}-${i}`,
+            roleLabel: '  ',
+            roleColor: 'yellow',
+            text: `${isLatest ? '›' : '•'} ${truncateText(b, textWidth - 2)}`,
+            isHeader: false,
+            dim: !isLatest,
+          });
+        });
+      } else if (activeStep) {
+        lines.push({
+          key: `act-step-${lines.length}`,
+          roleLabel: '  ',
+          roleColor: 'yellow',
+          text: `› ${truncateText(activeStep, textWidth - 2)}`,
+          isHeader: false,
+        });
+      }
+    }
+
+    if (partialText.trim() !== '') {
+      const renderedPartial = renderMarkdownCached(partialText, textWidth, mdOpts).split('\n');
+      lines.push({
+        key: `partial-hdr-${lines.length}`,
+        roleLabel: 'assistant (streaming):',
+        roleColor: 'green',
+        text: '',
+        isHeader: true,
+      });
+      renderedPartial.forEach((segment, i) => {
+        lines.push({
+          key: `partial-${lines.length}-${i}`,
+          roleLabel: '  ',
+          roleColor: 'green',
+          text: segment,
+          isHeader: false,
+        });
+      });
+    }
   }
 
   return lines;
 }
 
+export function SessionChatPane({
+  db,
+  workspace = null,
+  session = null,
+  onSend,
+  onInputCapture,
+  isFocused = true,
+  isInputActive = true,
+  onExitFocus,
+  emptyMessage = 'Select a session to inspect or press n to create a new session.',
+  width = 64,
+  height = 24,
+}) {
+  const [composing, setComposing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [scrollOffset, setScrollOffset] = useState(0);
+  const [activityTick, setActivityTick] = useState(0);
+
+  useEffect(() => {
+    setScrollOffset(0);
+  }, [session?.id]);
+
+  useEffect(() => {
+    onInputCapture?.(composing);
+    return () => onInputCapture?.(false);
+  }, [composing, onInputCapture]);
+
+  const isLive = session?.status === 'running' || session?.status === 'working';
+  useEffect(() => {
+    if (!workspace || !session?.id || !isLive) return undefined;
+    const timer = setInterval(() => {
+      setActivityTick((t) => t + 1);
+    }, 350);
+    return () => clearInterval(timer);
+  }, [workspace, session?.id, isLive]);
+
+  const turns = useMemo(() => {
+    if (!db || !session?.id) return [];
+    try {
+      return getTurns(db, session.id);
+    } catch {
+      return [];
+    }
+  }, [db, session?.id, session?.updatedAt, activityTick]);
+
+  const activity = useMemo(() => {
+    if (!workspace || !session?.id) return null;
+    return readActivity(workspace, session.id);
+  }, [workspace, session?.id, session?.updatedAt, activityTick]);
+
+  const paneHeight = Math.max(10, height);
+  const headerHeight = 3;
+  const composerHeight = 3;
+  const transcriptHeight = Math.max(3, paneHeight - headerHeight - composerHeight - 4);
+  const transcriptContentWidth = Math.max(20, width - 4);
+
+  const transcriptLines = useMemo(
+    () => buildTranscriptLines(turns, transcriptContentWidth, activity),
+    [turns, transcriptContentWidth, activity],
+  );
+
+  const maxScroll = Math.max(0, transcriptLines.length - transcriptHeight);
+  const effectiveScroll = Math.max(0, Math.min(scrollOffset, maxScroll));
+  const endLine = Math.max(0, transcriptLines.length - effectiveScroll);
+  const startLine = Math.max(0, endLine - transcriptHeight);
+  const visibleTranscript = transcriptLines.slice(startLine, endLine);
+
+  useInput(
+    (input, key) => {
+      const pageStep = Math.max(1, Math.floor(transcriptHeight / 2));
+
+      if (key.pageUp || (key.ctrl && input === 'u')) {
+        setScrollOffset((prev) => Math.min(maxScroll, prev + pageStep));
+        return;
+      }
+      if (key.pageDown || (key.ctrl && input === 'd')) {
+        setScrollOffset((prev) => Math.max(0, prev - pageStep));
+        return;
+      }
+
+      if (composing) {
+        if (key.escape) {
+          setComposing(false);
+          return;
+        }
+        if (key.return) {
+          const trimmed = draft.trim();
+          if (trimmed && typeof onSend === 'function') {
+            onSend(trimmed, session);
+          }
+          setDraft('');
+          setScrollOffset(0);
+          setComposing(false);
+          return;
+        }
+        if (key.backspace || key.delete) {
+          setDraft((prev) => prev.slice(0, -1));
+          return;
+        }
+        if (input && !key.ctrl && !key.meta) {
+          setDraft((prev) => prev + input);
+        }
+        return;
+      }
+
+      if (input === 'i' || input === 'c' || input === '/') {
+        setComposing(true);
+        return;
+      }
+
+      if (key.return) {
+        const trimmed = draft.trim();
+        if (trimmed && typeof onSend === 'function') {
+          onSend(trimmed, session);
+          setDraft('');
+          setScrollOffset(0);
+        } else {
+          setComposing(true);
+        }
+        return;
+      }
+
+      if (isFocused && (input === 'h' || key.leftArrow || key.escape)) {
+        onExitFocus?.();
+        return;
+      }
+
+      if (input === 'u' || (isFocused && (key.upArrow || input === 'k'))) {
+        setScrollOffset((prev) => Math.min(maxScroll, prev + (input === 'u' ? pageStep : 1)));
+      } else if (input === 'd' || (isFocused && (key.downArrow || input === 'j'))) {
+        setScrollOffset((prev) => Math.max(0, prev - (input === 'd' ? pageStep : 1)));
+      } else if (input === 'g') {
+        setScrollOffset(maxScroll);
+      } else if (input === 'G') {
+        setScrollOffset(0);
+      }
+    },
+    { isActive: isInputActive && (isFocused || composing) },
+  );
+
+  return h(
+    Box,
+    {
+      flexDirection: 'column',
+      width,
+      height: paneHeight,
+      borderStyle: 'single',
+      borderColor: isFocused || composing ? 'cyan' : 'gray',
+      paddingX: 1,
+      justifyContent: 'space-between',
+    },
+    session
+      ? h(
+          Box,
+          { flexDirection: 'column' },
+          h(
+            Box,
+            { gap: 1 },
+            h(Text, { color: statusColor(session.status), bold: true }, `[${session.status}]`),
+            h(Text, { color: 'yellow' }, session.engine || 'cli'),
+            session.project
+              ? h(Text, { color: 'magenta' }, `@${session.project}`)
+              : h(Text, { dimColor: true }, 'General'),
+            session.goalId ? h(Text, { dimColor: true }, `Goal #${session.goalId}`) : null,
+          ),
+          h(Text, { bold: true, wrap: 'truncate-end' }, truncateText(session.title || session.id, width - 4)),
+          h(
+            Box,
+            { justifyContent: 'space-between' },
+            h(
+              Text,
+              { dimColor: true },
+              activity?.activeStep
+                ? `Transcript (${turns.length} turns) · ${truncateText(activity.activeStep, 32)}`
+                : `Transcript (${turns.length} turns)`,
+            ),
+            h(
+              Text,
+              { dimColor: true },
+              effectiveScroll > 0 ? `+${effectiveScroll} lines · PgUp/PgDn` : 'PgUp/PgDn scroll · h back',
+            ),
+          ),
+          h(
+            Box,
+            { flexDirection: 'column', height: transcriptHeight },
+            visibleTranscript.length === 0
+              ? h(Text, { dimColor: true }, 'No turns recorded yet.')
+              : visibleTranscript.map((line) =>
+                  h(
+                    Text,
+                    { key: line.key, wrap: 'truncate-end', dimColor: Boolean(line.dim) },
+                    h(Text, { bold: line.isHeader, color: line.roleColor }, line.roleLabel),
+                    line.text,
+                  ),
+                ),
+          ),
+        )
+      : h(
+          Box,
+          { flexDirection: 'column', height: paneHeight - composerHeight - 2 },
+          h(Text, { dimColor: true }, emptyMessage),
+        ),
+    h(
+      Box,
+      {
+        borderStyle: 'single',
+        borderColor: composing ? 'cyan' : 'gray',
+        paddingX: 1,
+        height: composerHeight,
+      },
+      h(
+        Text,
+        { wrap: 'truncate-end', color: composing ? 'white' : 'gray' },
+        composing
+          ? `> ${truncateText(draft, Math.max(10, width - 10))}█`
+          : draft
+            ? `> ${truncateText(draft, Math.max(10, width - 10))} (Enter send)`
+            : 'Press i to type · Enter send · h back',
+      ),
+    ),
+  );
+}
+
 export function SessionsView({
   db,
+  workspace = null,
   sessions = [],
   selectedIndex = 0,
   onSelect,
@@ -121,52 +394,25 @@ export function SessionsView({
   const clampedIndex =
     safeSessions.length > 0 ? Math.max(0, Math.min(selectedIndex, safeSessions.length - 1)) : -1;
   const selectedSession = clampedIndex >= 0 ? safeSessions[clampedIndex] : null;
+  const [focusPane, setFocusPane] = useState('left');
+  const [composingChild, setComposingChild] = useState(false);
 
-  const [composing, setComposing] = useState(false);
-  const [draft, setDraft] = useState('');
-  const [scrollOffset, setScrollOffset] = useState(0);
-
-  useEffect(() => {
-    setScrollOffset(0);
-  }, [selectedSession?.id]);
-
-  useEffect(() => {
-    onInputCapture?.(composing);
-    return () => onInputCapture?.(false);
-  }, [composing, onInputCapture]);
+  const handleChildCapture = useMemo(
+    () => (capturing) => {
+      setComposingChild(capturing);
+      onInputCapture?.(capturing);
+    },
+    [onInputCapture],
+  );
 
   const { rows: groupedRows, navOrder } = useMemo(
     () => groupSessionsByProject(safeSessions),
     [safeSessions],
   );
 
-  const turns = useMemo(() => {
-    if (!db || !selectedSession?.id) return [];
-    try {
-      return getTurns(db, selectedSession.id);
-    } catch {
-      return [];
-    }
-  }, [db, selectedSession?.id, selectedSession?.updatedAt]);
-
   const leftWidth = Math.max(28, Math.floor(width * 0.36));
   const rightWidth = Math.max(32, width - leftWidth);
   const paneHeight = Math.max(10, height);
-  const headerHeight = 3;
-  const composerHeight = 3;
-  const transcriptHeight = Math.max(3, paneHeight - headerHeight - composerHeight - 4);
-  const transcriptContentWidth = Math.max(20, rightWidth - 4);
-
-  const transcriptLines = useMemo(
-    () => buildTranscriptLines(turns, transcriptContentWidth),
-    [turns, transcriptContentWidth],
-  );
-
-  const maxScroll = Math.max(0, transcriptLines.length - transcriptHeight);
-  const effectiveScroll = Math.max(0, Math.min(scrollOffset, maxScroll));
-  const endLine = Math.max(0, transcriptLines.length - effectiveScroll);
-  const startLine = Math.max(0, endLine - transcriptHeight);
-  const visibleTranscript = transcriptLines.slice(startLine, endLine);
 
   const moveSelection = (delta) => {
     if (navOrder.length === 0) return;
@@ -179,81 +425,26 @@ export function SessionsView({
     }
   };
 
-  useInput((input, key) => {
-    const pageStep = Math.max(1, Math.floor(transcriptHeight / 2));
-
-    if (key.pageUp || (key.ctrl && input === 'u')) {
-      setScrollOffset((prev) => Math.min(maxScroll, prev + pageStep));
-      return;
-    }
-    if (key.pageDown || (key.ctrl && input === 'd')) {
-      setScrollOffset((prev) => Math.max(0, prev - pageStep));
-      return;
-    }
-
-    if (composing) {
-      if (key.escape) {
-        setComposing(false);
-        return;
-      }
-      if (key.return) {
-        const trimmed = draft.trim();
-        if (trimmed && typeof onSend === 'function') {
-          onSend(trimmed, selectedSession);
+  useInput(
+    (input, key) => {
+      if (input === 'n') {
+        if (typeof onNewSession === 'function') {
+          onNewSession();
         }
-        setDraft('');
-        setScrollOffset(0);
-        setComposing(false);
         return;
       }
-      if (key.backspace || key.delete) {
-        setDraft((prev) => prev.slice(0, -1));
+      if (input === 'l' || key.rightArrow) {
+        setFocusPane('right');
         return;
       }
-      if (input && !key.ctrl && !key.meta) {
-        setDraft((prev) => prev + input);
+      if (key.downArrow || input === 'j') {
+        moveSelection(1);
+      } else if (key.upArrow || input === 'k') {
+        moveSelection(-1);
       }
-      return;
-    }
-
-    if (input === 'n') {
-      if (typeof onNewSession === 'function') {
-        onNewSession();
-      }
-      return;
-    }
-
-    if (input === 'i' || input === 'c' || input === '/') {
-      setComposing(true);
-      return;
-    }
-
-    if (key.return) {
-      const trimmed = draft.trim();
-      if (trimmed && typeof onSend === 'function') {
-        onSend(trimmed, selectedSession);
-        setDraft('');
-        setScrollOffset(0);
-      } else {
-        setComposing(true);
-      }
-      return;
-    }
-
-    if (key.downArrow || input === 'j') {
-      moveSelection(1);
-    } else if (key.upArrow || input === 'k') {
-      moveSelection(-1);
-    } else if (input === 'u') {
-      setScrollOffset((prev) => Math.min(maxScroll, prev + pageStep));
-    } else if (input === 'd') {
-      setScrollOffset((prev) => Math.max(0, prev - pageStep));
-    } else if (input === 'g') {
-      setScrollOffset(maxScroll);
-    } else if (input === 'G') {
-      setScrollOffset(0);
-    }
-  });
+    },
+    { isActive: focusPane === 'left' && !composingChild },
+  );
 
   const leftVisibleCount = Math.max(4, paneHeight - 2);
   const selectedRowPos = groupedRows.findIndex(
@@ -281,7 +472,7 @@ export function SessionsView({
         width: leftWidth,
         height: paneHeight,
         borderStyle: 'single',
-        borderColor: composing ? 'gray' : 'cyan',
+        borderColor: focusPane === 'left' && !composingChild ? 'cyan' : 'gray',
         paddingX: 1,
       },
       groupedRows.length === 0
@@ -310,81 +501,18 @@ export function SessionsView({
             );
           }),
     ),
-    h(
-      Box,
-      {
-        flexDirection: 'column',
-        width: rightWidth,
-        height: paneHeight,
-        borderStyle: 'single',
-        borderColor: 'gray',
-        paddingX: 1,
-        justifyContent: 'space-between',
-      },
-      selectedSession
-        ? h(
-            Box,
-            { flexDirection: 'column' },
-            h(
-              Box,
-              { gap: 1 },
-              h(Text, { color: statusColor(selectedSession.status), bold: true }, `[${selectedSession.status}]`),
-              h(Text, { color: 'yellow' }, selectedSession.engine || 'cli'),
-              selectedSession.project
-                ? h(Text, { color: 'magenta' }, `@${selectedSession.project}`)
-                : h(Text, { dimColor: true }, 'General'),
-              selectedSession.goalId ? h(Text, { dimColor: true }, `Goal #${selectedSession.goalId}`) : null,
-            ),
-            h(Text, { bold: true, wrap: 'truncate-end' }, truncateText(selectedSession.title || selectedSession.id, rightWidth - 4)),
-            h(
-              Box,
-              { justifyContent: 'space-between' },
-              h(Text, { dimColor: true }, `Transcript (${turns.length} turns)`),
-              h(
-                Text,
-                { dimColor: true },
-                effectiveScroll > 0 ? `+${effectiveScroll} lines · PgUp/PgDn` : 'PgUp/PgDn scroll · n new',
-              ),
-            ),
-            h(
-              Box,
-              { flexDirection: 'column', height: transcriptHeight },
-              visibleTranscript.length === 0
-                ? h(Text, { dimColor: true }, 'No turns recorded yet.')
-                : visibleTranscript.map((line) =>
-                    h(
-                      Text,
-                      { key: line.key, wrap: 'truncate-end' },
-                      h(Text, { bold: line.isFirst, color: line.roleColor }, line.roleLabel),
-                      line.text,
-                    ),
-                  ),
-            ),
-          )
-        : h(
-            Box,
-            { flexDirection: 'column', height: paneHeight - composerHeight - 2 },
-            h(Text, { dimColor: true }, 'Select a session to inspect or press n to create a new session.'),
-          ),
-      h(
-        Box,
-        {
-          borderStyle: 'single',
-          borderColor: composing ? 'cyan' : 'gray',
-          paddingX: 1,
-          height: composerHeight,
-        },
-        h(
-          Text,
-          { wrap: 'truncate-end', color: composing ? 'white' : 'gray' },
-          composing
-            ? `> ${truncateText(draft, Math.max(10, rightWidth - 10))}█`
-            : draft
-              ? `> ${truncateText(draft, Math.max(10, rightWidth - 10))} (Enter send)`
-              : 'Press i to type · Enter send · n new',
-        ),
-      ),
-    ),
+    h(SessionChatPane, {
+      db,
+      workspace,
+      session: selectedSession,
+      onSend,
+      onInputCapture: handleChildCapture,
+      isFocused: focusPane === 'right',
+      isInputActive: true,
+      onExitFocus: () => setFocusPane('left'),
+      width: rightWidth,
+      height: paneHeight,
+    }),
   );
 }
 

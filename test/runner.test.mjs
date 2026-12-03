@@ -76,6 +76,7 @@ describe('buildClaudeArgs', () => {
         '--input-format',
         'stream-json',
         '--verbose',
+        '--include-partial-messages',
         '--permission-mode',
         'auto',
         '--permission-prompt-tool',
@@ -98,6 +99,7 @@ describe('buildClaudeArgs', () => {
       '--input-format',
       'stream-json',
       '--verbose',
+      '--include-partial-messages',
       '--permission-mode',
       'plan',
       '--permission-prompt-tool',
@@ -201,6 +203,7 @@ describe('createRunner', () => {
       '--input-format',
       'stream-json',
       '--verbose',
+      '--include-partial-messages',
       '--permission-mode',
       'auto',
       '--permission-prompt-tool',
@@ -742,5 +745,57 @@ describe('createRunner', () => {
         'assistant:[permission denied] Bash (npm test), Edit (src/a.mjs)',
       ],
     );
+  });
+
+  it('tracks partial stream_event text_delta and tool_use in sidecar activity and clears on assistant/finish', async () => {
+    const ws = mkdtempSync(join(tmpdir(), 'relie-partial-'));
+    try {
+      const db = createFixture();
+      createSession(db, { id: 's-partial', title: 'Partial', engine: 'claude' });
+
+      const { spawn, children } = makeFakeSpawn();
+      const runner = createRunner({ db, workspace: ws, spawn, env: {} });
+      const p = runner.send('s-partial', 'Analyze');
+
+      children[0].stdout.write(
+        `${JSON.stringify({
+          type: 'stream_event',
+          event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', name: 'Read', input: { file_path: 'src/a.mjs' } } },
+        })}\n`,
+      );
+      children[0].stdout.write(
+        `${JSON.stringify({
+          type: 'stream_event',
+          event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'Working on ' } },
+        })}\n`,
+      );
+      children[0].stdout.write(
+        `${JSON.stringify({
+          type: 'stream_event',
+          event: { type: 'content_block_stop', index: 1 },
+        })}\n`,
+      );
+      await new Promise((r) => setTimeout(r, 10));
+
+      const mid = readActivity(ws, 's-partial');
+      assert.equal(mid.activeStep, 'Reading a.mjs');
+      assert.deepEqual(mid.bullets, ['Reading a.mjs']);
+      assert.equal(mid.partialText, 'Working on ');
+
+      finishChild(
+        children[0],
+        [
+          { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Working on it!' }] } },
+          { type: 'result', subtype: 'success', is_error: false, result: 'Working on it!' },
+        ],
+        0,
+      );
+
+      await p;
+      assert.equal(readActivity(ws, 's-partial'), null);
+      assert.equal(getTurns(db, 's-partial').at(-1).text, 'Working on it!');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
   });
 });

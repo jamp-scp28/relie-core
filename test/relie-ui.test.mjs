@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createFixture } from './fixtures/schema.mjs';
-import { addGoal, getGoal } from '../src/infra/db/goals.mjs';
+import { addGoal, getGoal, setGoalStatus } from '../src/infra/db/goals.mjs';
 import { createSession } from '../src/infra/db/sessions.mjs';
 import { saveTurnProposals } from '../src/infra/db/board.mjs';
 
@@ -171,4 +171,93 @@ test('ui/index.mjs supports initial --tab config and files, and wires connectApi
   }
 
   db.close();
+});
+
+test('GoalsView defaults to active status, groups by project in all view, toggles sessions (m), collapses (z), and focuses right (l)', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const { groupGoalsByProject } = await import(pathToFileURL(join(ROOT, 'ui', 'views', 'goals.mjs')).href);
+  const db = createFixture();
+  addGoal(db, { title: 'Active Alpha Goal', project: 'alpha' });
+  const doneGoalId = addGoal(db, { title: 'Done Alpha Goal', project: 'alpha' });
+  setGoalStatus(db, doneGoalId, 'done');
+  addGoal(db, { title: 'Unassigned Goal' });
+  createSession(db, { id: 'sess-toggle-1', title: 'Inline Session Chat', engine: 'claude', project: 'alpha' });
+
+  const grouped = groupGoalsByProject([
+    { id: 1, title: 'A', project: 'alpha' },
+    { id: 2, title: 'B', project: null },
+  ]);
+  assert.deepEqual(
+    grouped.rows.map((r) => (r.type === 'header' ? `H:${r.project}` : `G:${r.goal.id}`)),
+    ['H:alpha', 'G:1', 'H:(no project)', 'G:2'],
+  );
+
+  const { stdout, stdin, getOutput } = makeInkStreams(110, 26);
+  const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', mode: 'standalone', stdout, stdin });
+  // Verify active default + project grouping, then press l (focus right), h (back), m (show sessions), z (collapse), q (quit)
+  sendKeys(stdin, ['l', 'h', 'm', 'z', 'q']);
+  await p;
+  db.close();
+
+  const out = getOutput();
+  assert.match(out, /Status\(s\):active/);
+  assert.match(out, /@alpha \(1\)/);
+  assert.match(out, /\(no project\) \(1\)/);
+  assert.match(out, /Active Alpha Goal/);
+  assert.doesNotMatch(out, /Done Alpha Goal/);
+  assert.match(out, /Inline Session Chat/);
+  assert.match(out, /z:hidden/);
+});
+
+test('new session redirects to home (goals) and buildTranscriptLines renders markdown and partial activity', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const { buildTranscriptLines } = await import(pathToFileURL(join(ROOT, 'ui', 'views', 'sessions.mjs')).href);
+  const { stripAnsi } = await import(pathToFileURL(join(ROOT, 'src', 'app', 'markdown.mjs')).href);
+
+  const lines = buildTranscriptLines(
+    [{ id: 1, role: 'assistant', text: '# Heading\n\n- **Bold** item with `code`' }],
+    60,
+    {
+      activeStep: 'Editing index.mjs',
+      bullets: ['Reading goals.mjs', 'Editing index.mjs'],
+      partialText: 'Streaming **partial** reply',
+    },
+  );
+  const joined = lines.map((l) => `${l.roleLabel}${stripAnsi(l.text)}`).join('\n');
+  assert.match(joined, /Heading/);
+  assert.match(joined, /Bold item with code/);
+  assert.match(joined, /working:/);
+  assert.match(joined, /Editing index\.mjs/);
+  assert.match(joined, /assistant \(streaming\):/);
+  assert.match(joined, /Streaming partial reply/);
+
+  const db = createFixture();
+  const fakeApi = {
+    isStandalone: true,
+    createSession: async () => {
+      createSession(db, { id: 'sess-home-1', title: 'New Home Session', engine: 'claude' });
+      return { id: 'sess-home-1' };
+    },
+  };
+
+  const { stdout, stdin, getOutput } = makeInkStreams(100, 24);
+  const p = runInkCockpit({ db, workspace: ROOT, tab: 'sessions', api: fakeApi, stdout, stdin });
+  // Press n to create a new session -> should switch back to goals (home) and show Right: chat
+  sendKeys(stdin, ['n', 'q']);
+  await p;
+  db.close();
+
+  const out = getOutput();
+  assert.match(out, /New Home Session/);
+  assert.match(out, /Right:chat/);
 });

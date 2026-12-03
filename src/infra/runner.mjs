@@ -23,6 +23,7 @@ export function buildClaudeArgs({ cliId = null, model = null, dirs = [], permiss
     '--input-format',
     'stream-json',
     '--verbose',
+    '--include-partial-messages',
     '--permission-mode',
     mode,
     '--permission-prompt-tool',
@@ -213,6 +214,23 @@ export function createRunner({
     let stdinEnded = false;
     let agyStepIndex = null;
     let agyResponseBuf = '';
+    let streamTextBuf = '';
+    let lastPartialWriteAt = 0;
+
+    const writePartialActivity = (text, force = false) => {
+      if (!workspace) return;
+      const now = Date.now();
+      if (!force && now - lastPartialWriteAt < 120) return;
+      lastPartialWriteAt = now;
+      currentActivity = {
+        activeStep: currentActivity?.activeStep || (text ? 'Responding' : ''),
+        bullets: Array.isArray(currentActivity?.bullets) ? currentActivity.bullets : [],
+        filesChanged: Array.isArray(currentActivity?.filesChanged) ? currentActivity.filesChanged : [],
+        partialText: text || '',
+        updatedAt: new Date().toISOString(),
+      };
+      writeActivity(workspace, id, currentActivity);
+    };
 
     const writeStdinLine = (payload) => {
       if (settled || stdinEnded || state.stopped) return;
@@ -305,6 +323,9 @@ export function createRunner({
       }
       agyResponseBuf = '';
       agyStepIndex = null;
+      if (currentActivity?.partialText) {
+        writePartialActivity('', true);
+      }
     };
 
     const handleLine = (rawLine) => {
@@ -331,13 +352,28 @@ export function createRunner({
 
       const nextActivity = parseActivityEvent(event, currentActivity);
       if (nextActivity) {
-        currentActivity = nextActivity;
+        currentActivity = {
+          ...nextActivity,
+          ...(currentActivity?.partialText ? { partialText: currentActivity.partialText } : {}),
+        };
         writeActivity(workspace, id, currentActivity);
       }
 
       if (event.type === 'control_request') {
         void handleControlRequest(event);
+      } else if (event.type === 'stream_event' && event.event && typeof event.event === 'object') {
+        const se = event.event;
+        if (se.type === 'content_block_delta' && se.delta?.type === 'text_delta' && typeof se.delta.text === 'string') {
+          streamTextBuf += se.delta.text;
+          writePartialActivity(streamTextBuf);
+        } else if (se.type === 'content_block_stop' && streamTextBuf) {
+          writePartialActivity(streamTextBuf, true);
+        }
       } else if (event.type === 'assistant') {
+        streamTextBuf = '';
+        if (currentActivity?.partialText) {
+          writePartialActivity('', true);
+        }
         const text = extractAssistantText(event);
         if (text.trim() !== '') {
           recordAssistantTurn(text);
@@ -382,6 +418,9 @@ export function createRunner({
           agyStepIndex = su.step_index ?? agyStepIndex;
           if (typeof su.text_delta === 'string' && su.text_delta.length > 0) {
             agyResponseBuf += su.text_delta;
+            if (su.state !== 'DONE') {
+              writePartialActivity(agyResponseBuf);
+            }
           }
           if (su.state === 'DONE') {
             flushAgyResponse();

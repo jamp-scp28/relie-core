@@ -203,6 +203,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
   const [overlay, setOverlay] = useState(null);
   const [inputCaptured, setInputCaptured] = useState(false);
   const [selected, setSelected] = useState({ goals: 0, sessions: 0, board: 0 });
+  const [activeSessionId, setActiveSessionId] = useState(null);
   const [data, setData] = useState(() => loadSnapshot(db, workspace));
   const [version, setVersion] = useState(() => (db ? getDataVersion(db) : 0));
   const [statusMessage, setStatusMessage] = useState('');
@@ -264,14 +265,20 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
         );
       } else if (action === 'new-session') {
         await runApiAction(async (a) => {
-          await a.startForGoal(goal.id);
-          setTab('sessions');
+          const created = await a.startForGoal(goal.id);
+          if (created?.id) setActiveSessionId(created.id);
+          setTab('goals');
         }, `Started session for goal #${goal.id}.`);
+      } else if (action === 'open-session') {
+        if (goal?.id) {
+          setActiveSessionId(goal.id);
+          setTab('goals');
+        }
       } else if (action === 'open') {
-        const matchIdx = data.sessions.findIndex((s) => s.goalId === goal.id);
-        if (matchIdx >= 0) {
-          setSelected((prev) => ({ ...prev, sessions: matchIdx }));
-          setTab('sessions');
+        const match = data.sessions.find((s) => s.goalId === goal.id);
+        if (match) {
+          setActiveSessionId(match.id);
+          setTab('goals');
         } else {
           setStatusMessage(`Goal #${goal.id}: ${goal.status}`);
         }
@@ -297,7 +304,11 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
 
   const handleNewSession = useCallback(async () => {
     await runApiAction(
-      (a) => a.createSession({ prompt: 'New session' }),
+      async (a) => {
+        const created = await a.createSession({ prompt: 'New session' });
+        if (created?.id) setActiveSessionId(created.id);
+        setTab('goals');
+      },
       'New session created.',
     );
   }, [runApiAction]);
@@ -396,16 +407,25 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
   } else if (tab === 'goals') {
     body = h(GoalsView, {
       db,
+      workspace,
       goals: data.goals,
+      sessions: data.sessions,
       selectedIndex: selected.goals ?? 0,
+      selectedSessionIndex: selected.sessions ?? 0,
+      activeSessionId,
       onSelect: (idx) => setSelected((prev) => ({ ...prev, goals: idx })),
+      onSelectSession: (idx) => setSelected((prev) => ({ ...prev, sessions: idx })),
+      onSendSession: handleSessionSend,
       onAction: handleGoalAction,
+      onInputCapture: setInputCaptured,
+      onClearActiveSession: () => setActiveSessionId(null),
       width: cols,
       height: bodyHeight,
     });
   } else if (tab === 'sessions') {
     body = h(SessionsView, {
       db,
+      workspace,
       sessions: data.sessions,
       selectedIndex: selected.sessions ?? 0,
       onSelect: (idx) => setSelected((prev) => ({ ...prev, sessions: idx })),
