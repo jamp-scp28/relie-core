@@ -254,14 +254,17 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   } catch {
     notes = [];
   }
+  const recentSessions = listGoalSessions(db, goal.id, { includeClosed: false }).slice(0, 5);
+  const trigger = loop.state?.resumedByUser ? 'resumed' : 'autopilot';
   const coordinatorPrompt = buildCoordinatorPrompt({
     goal,
     loop,
     template,
-    trigger: 'autopilot',
+    trigger,
     memories,
     postmortems,
     notes,
+    recentSessions,
   });
 
   let coordSessionId = loop.coordinatorSessionId;
@@ -349,6 +352,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
       ...(loop.state && typeof loop.state === 'object' ? loop.state : {}),
       paused: false,
       pauseReason: null,
+      resumedByUser: false,
       lastDecision: decision.action,
     },
   });

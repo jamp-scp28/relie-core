@@ -513,4 +513,56 @@ describe('coordinator runtime wiring', () => {
       rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  it('passes resumed trigger and recent session arrangements to coordinator after pause + human resume', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      const { goalId } = seedLoopGoal(db);
+      createSession(db, { id: 's-plan', title: 'Plan session', engine: 'claude', project: 'relie', goalId });
+      addTurn(db, { session: 's-plan', role: 'assistant', text: 'Agreed plan: use CSS vars and modularize footer' });
+      updateGoalLoopState(db, goalId, {
+        currentStep: 0,
+        state: { paused: true, pauseReason: 'Waiting for human plan review', lastDecision: 'pause' },
+      });
+
+      const api = createStandaloneApi({ db, workspace: ws, runner: {} });
+      await api.resumeGoal(goalId);
+      assert.equal(getGoalLoop(db, goalId).state.resumedByUser, true);
+
+      const runner = makeFakeRunner({
+        onSend: async ({ id, prompt }) => {
+          if (prompt.includes('You are the goal loop coordinator')) {
+            addTurn(db, {
+              session: id,
+              role: 'assistant',
+              text: '<loop-decision>{"action":"continue","step":1,"nextPrompt":"Implement agreed plan","reason":"Human approved"}</loop-decision>',
+            });
+          } else {
+            addTurn(db, { session: id, role: 'assistant', text: 'Implemented.' });
+          }
+          return { status: 'idle', code: 0 };
+        },
+      });
+
+      await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        whenIdleOpts: { pollMs: 5, settleMs: 10 },
+        stdout: { write: () => {} },
+      });
+
+      assert.equal(runner.sent.length, 2);
+      const coordPrompt = runner.sent[0].prompt;
+      assert.match(coordPrompt, /## Trigger\n- resumed by human after review\/pause/);
+      assert.match(coordPrompt, /## Recent Goal Sessions\n- \[idle\] Plan session: Agreed plan: use CSS vars and modularize footer/);
+      assert.equal(getGoalLoop(db, goalId).state.resumedByUser, false);
+      assert.equal(getGoalLoop(db, goalId).currentStep, 1);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });

@@ -70,8 +70,14 @@ test('pauseGoal stops active sessions, pauses loop, and resumeGoal picks up flip
     assert.equal(planGoals(db)[0].type, 'pause');
 
     await api.patchSettings({ workerPermissionMode: 'auto' });
+    db.prepare("INSERT INTO proposals (goal_id, session_id, text, kind, created_at) VALUES (?, 's-active', '[Review] Check plan', 'review', '2026-12-01T00:00:00Z')").run(goalId);
+    db.prepare("INSERT INTO proposals (goal_id, session_id, text, kind, created_at) VALUES (?, 's-active', '[Gate] Commit', 'gate', '2026-12-01T00:00:00Z')").run(goalId);
     await api.resumeGoal(goalId);
     assert.equal(getGoalLoop(db, goalId).state.paused, false);
+    assert.equal(getGoalLoop(db, goalId).state.resumedByUser, true);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM proposals WHERE goal_id = ? AND kind = 'review'").get(goalId).n, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM proposals WHERE goal_id = ? AND kind = 'gate'").get(goalId).n, 1);
+    db.prepare("DELETE FROM proposals WHERE goal_id = ? AND kind = 'gate'").run(goalId);
     assert.equal(planGoals(db)[0].type, 'run');
 
     await api.sendMessage('s-active', 'Continue');

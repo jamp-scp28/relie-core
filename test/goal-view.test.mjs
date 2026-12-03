@@ -558,4 +558,15 @@ describe('renderGoalView notes', () => {
     assert.match(out, /… 3 older/);
     assert.doesNotMatch(strip(renderGoalView({ goal })), /Notes \(/);
   });
+
+  it('renders rules and paused loop banner and emits resumeGoal on p when paused', () => {
+    const pausedGoal = { ...goal, autopilot: true, rules: 'Plan before coding' };
+    const loop = { state: { paused: true, pauseReason: 'Waiting for plan review' } };
+    const out = strip(renderGoalView({ goal: pausedGoal, loop }));
+    assert.match(out, /Rules: Plan before coding/);
+    assert.match(out, /Paused: Waiting for plan review \(press p to resume\)/);
+
+    const { intent } = goalViewKey({ goal: pausedGoal, loop, sessions: [] }, { name: 'p', sequence: 'p' });
+    assert.deepEqual(intent, { type: 'resumeGoal', goal: pausedGoal });
+  });
 });

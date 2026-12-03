@@ -1248,9 +1248,17 @@ export function createStandaloneApi({
       if (loop) {
         updateGoalLoopState(db, goal.id, {
           consecutiveFailures: 0,
-          state: { ...(loop.state ?? {}), paused: false, pauseReason: null },
+          state: {
+            ...(loop.state ?? {}),
+            paused: false,
+            pauseReason: null,
+            resumedByUser: true,
+            resumedAt: new Date().toISOString(),
+          },
         });
       }
+      // Clear pending [Review] proposals so human-resumed loops continue instead of re-pausing on review.
+      db.prepare("DELETE FROM proposals WHERE goal_id = ?1 AND kind = 'review'").run(goal.id);
       if (!goal.autopilot) {
         updateGoalDb(db, goal.id, { autopilot: true });
       }

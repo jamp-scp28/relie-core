@@ -200,6 +200,7 @@ function formatClaim(c) {
  */
 export function renderGoalView({
   goal,
+  loop = null,
   sessions = [],
   claims = [],
   gates = [],
@@ -234,6 +235,11 @@ export function renderGoalView({
   ];
   if (goal.doneWhen) header.push(`  ${ANSI.dim}Done when:${ANSI.reset} ${oneLine(goal.doneWhen, 90)}`);
   if (goal.nonGoals) header.push(`  ${ANSI.dim}Out of scope:${ANSI.reset} ${oneLine(goal.nonGoals, 90)}`);
+  if (goal.rules) header.push(`  ${ANSI.dim}Rules:${ANSI.reset} ${oneLine(goal.rules, 90)}`);
+  if (loop?.state?.paused) {
+    const reason = loop.state.pauseReason ? `: ${oneLine(loop.state.pauseReason, 80)}` : '';
+    header.push(`  ${ANSI.yellow}Paused${reason} (press p to resume)${ANSI.reset}`);
+  }
   header.push(
     `  ${running ? `${ANSI.green}${running} running${ANSI.reset}` : `${ANSI.dim}0 running${ANSI.reset}`}${fresh ? ` ${ANSI.dim}·${ANSI.reset} ${ANSI.bold}${ANSI.yellow}${fresh} finished, not opened${ANSI.reset}` : ''} ${ANSI.dim}· ${sessions.length} session(s)${ANSI.reset}`,
   );

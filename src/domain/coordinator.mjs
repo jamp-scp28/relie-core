@@ -261,6 +261,9 @@ function formatPostmortem(item) {
 
 function formatTrigger(trigger) {
   if (trigger == null || trigger === '') return 'manual';
+  if (trigger === 'resumed') {
+    return 'resumed by human after review/pause — review recent session arrangements and task notes, and continue with the next step rather than repeating the same pause';
+  }
   if (typeof trigger === 'string') return trigger;
   if (typeof trigger === 'object') {
     try {
@@ -292,6 +295,7 @@ export function buildCoordinatorPrompt({
   memories = [],
   postmortems = [],
   notes = [],
+  recentSessions = [],
 } = {}) {
   const sections = [];
 
@@ -327,6 +331,17 @@ export function buildCoordinatorPrompt({
     .map((text) => `- ${text}`);
   if (noteLines.length > 0) {
     sections.push(`## Task Notes & Context\n${noteLines.join('\n')}`);
+  }
+
+  const sessionLines = (Array.isArray(recentSessions) ? recentSessions : [])
+    .slice(0, 5)
+    .map((s) => {
+      const title = s.shortTitle || s.title || s.id;
+      const last = s.last ? String(s.last).replace(/\s+/g, ' ').trim().slice(0, 300) : '(no output yet)';
+      return `- [${s.status || 'idle'}] ${title}: ${last}`;
+    });
+  if (sessionLines.length > 0) {
+    sections.push(`## Recent Goal Sessions\n${sessionLines.join('\n')}`);
   }
 
   // Loop & template section
