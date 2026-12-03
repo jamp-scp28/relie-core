@@ -5,6 +5,8 @@ import { listProjectMeta } from '../../src/infra/db/projects.mjs';
 import { listNotes } from '../../src/infra/db/notes.mjs';
 import { listTasks, updateTask } from '../../src/infra/db/tasks.mjs';
 import { BORDERS, THEME } from '../theme.mjs';
+import { deleteItem, fieldsFor, saveItem } from '../config-actions.mjs';
+import { useTextField } from '../text-field.mjs';
 
 export const CONFIG_SECTIONS = Object.freeze([
   'links',
@@ -121,7 +123,7 @@ function SectionTabs({ section, data }) {
           color: active ? THEME.activeText : THEME.textMuted,
           backgroundColor: active ? THEME.activeFill : undefined,
         },
-        ` ${idx + 1}:${SECTION_LABELS[sec]} (${count}) `,
+        ` ${SECTION_LABELS[sec]} (${count}) `,
       );
     }),
   );
@@ -209,11 +211,66 @@ function SectionDetail({ section, item }) {
   }
 }
 
+function FormPane({ form, formError, textField, width }) {
+  const titleAction = form.mode === 'add' ? 'Add' : 'Edit';
+  const singular = SECTION_LABELS[form.section].replace(/s$/, '');
+  const maxRows = form.section === 'notes' ? 4 : 1;
+  const innerWidth = Math.max(12, width - 4);
+
+  return h(
+    Box,
+    { flexDirection: 'column', gap: 1 },
+    h(Text, { bold: true, color: THEME.accent }, `${titleAction} ${singular}`),
+    ...form.fields.map((field, idx) => {
+      const active = idx === form.fieldIndex;
+      const labelColor = active ? THEME.accent : THEME.textMuted;
+      if (active) {
+        const renderedLines = textField.lines(true, maxRows);
+        return h(
+          Box,
+          { key: field.key, flexDirection: 'column' },
+          h(Text, { bold: true, color: labelColor }, `▸ ${field.label}:`),
+          ...renderedLines.map((line, lineIdx) =>
+            h(Text, { key: lineIdx, color: THEME.text, wrap: 'truncate-end' }, line),
+          ),
+        );
+      }
+      return h(
+        Box,
+        { key: field.key, flexDirection: 'column' },
+        h(Text, { color: labelColor }, `  ${field.label}:`),
+        h(
+          Text,
+          { color: THEME.textDim, wrap: 'truncate-end' },
+          `  ${truncateText(form.values[field.key] || '(empty)', innerWidth - 2)}`,
+        ),
+      );
+    }),
+    formError ? h(Text, { color: THEME.error, wrap: 'wrap' }, formError) : null,
+    h(
+      Text,
+      { color: THEME.textDim, wrap: 'truncate-end' },
+      form.fields.length > 1 ? 'Tab/↑↓: field · Enter: save · Esc: cancel' : 'Enter: save · Esc: cancel',
+    ),
+  );
+}
+
+function ConfirmDeletePane({ section, item }) {
+  const singular = SECTION_LABELS[section].replace(/s$/, '');
+  return h(
+    Box,
+    { flexDirection: 'column', gap: 1 },
+    h(Text, { bold: true, color: THEME.warning }, `Delete ${singular}?`),
+    h(Text, { color: THEME.text, wrap: 'wrap' }, formatRowLabel(section, item)),
+    h(Text, { color: THEME.textDim }, 'Press y to confirm, n or Esc to cancel.'),
+  );
+}
+
 /**
- * Ink ConfigView component with h/l section switching across links, projects,
- * notes, reminders, and workspace settings.
+ * Ink ConfigView component with h/l section switching and CRUD forms across
+ * links, projects, notes, reminders, and workspace settings.
  */
-export function ConfigView({ db, workspace, onRefresh, width = 96, height = 24 }) {
+export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 96, height = 24 }) {
   const [section, setSection] = useState(CONFIG_SECTIONS[0]);
   const [cursors, setCursors] = useState({
     links: 0,
@@ -224,6 +281,9 @@ export function ConfigView({ db, workspace, onRefresh, width = 96, height = 24 }
   });
   const [data, setData] = useState(() => loadConfigData(db, workspace));
   const [statusMessage, setStatusMessage] = useState('');
+  const [form, setForm] = useState(null);
+  const [formError, setFormError] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState(null);
 
   const reload = useCallback(() => {
     setData(loadConfigData(db, workspace));
@@ -234,28 +294,140 @@ export function ConfigView({ db, workspace, onRefresh, width = 96, height = 24 }
     setData(loadConfigData(db, workspace));
   }, [db, workspace]);
 
+  useEffect(() => {
+    onInputCapture?.(Boolean(form || confirmDelete));
+    return () => onInputCapture?.(false);
+  }, [form, confirmDelete, onInputCapture]);
+
   const items = useMemo(() => (Array.isArray(data[section]) ? data[section] : []), [data, section]);
   const currentIdx = items.length === 0 ? 0 : Math.min(cursors[section] ?? 0, items.length - 1);
   const currentItem = items[currentIdx] ?? null;
 
+  const bodyHeight = Math.max(6, height - 5);
+  const leftWidth = Math.max(26, Math.floor(width * 0.3));
+  const rightWidth = Math.max(1, width - leftWidth);
+  const fieldWidth = Math.max(16, rightWidth - 4);
+  const textField = useTextField(fieldWidth, { singleLine: (form?.section ?? section) !== 'notes' });
+
+  const openForm = (mode, targetSection, targetItem) => {
+    try {
+      const fields = fieldsFor(targetSection, targetItem);
+      const values = Object.fromEntries(fields.map((f) => [f.key, f.value]));
+      setForm({ mode, section: targetSection, item: targetItem, fields, fieldIndex: 0, values });
+      setFormError('');
+      setStatusMessage('');
+      textField.setText(fields[0]?.value ?? '');
+    } catch (err) {
+      setStatusMessage(err?.message || String(err));
+    }
+  };
+
+  const moveField = (delta) => {
+    setForm((prev) => {
+      if (!prev || prev.fields.length === 0) return prev;
+      const curField = prev.fields[prev.fieldIndex];
+      const nextValues = { ...prev.values, [curField.key]: textField.text };
+      const nextIdx = (prev.fieldIndex + delta + prev.fields.length) % prev.fields.length;
+      textField.setText(nextValues[prev.fields[nextIdx].key] ?? '');
+      return { ...prev, fieldIndex: nextIdx, values: nextValues };
+    });
+  };
+
+  const submitForm = () => {
+    if (!form) return;
+    const curField = form.fields[form.fieldIndex];
+    const nextValues = { ...form.values, [curField.key]: textField.text };
+    try {
+      saveItem({ db, workspace }, form.section, form.item, nextValues);
+      setForm(null);
+      setFormError('');
+      setStatusMessage(`${form.mode === 'add' ? 'Added' : 'Saved'} ${form.section.replace(/s$/, '')}`);
+      reload();
+    } catch (err) {
+      setForm((prev) => (prev ? { ...prev, values: nextValues } : prev));
+      setFormError(err?.message || String(err));
+    }
+  };
+
   useInput((input, key) => {
+    if (confirmDelete) {
+      if (key.escape || input === 'n' || input === 'N') {
+        setConfirmDelete(null);
+        setStatusMessage('Cancelled');
+        return;
+      }
+      if (input === 'y' || input === 'Y') {
+        try {
+          deleteItem({ db, workspace }, confirmDelete.section, confirmDelete.item);
+          setStatusMessage(`Deleted ${confirmDelete.section.replace(/s$/, '')}`);
+          reload();
+        } catch (err) {
+          setStatusMessage(err?.message || String(err));
+        } finally {
+          setConfirmDelete(null);
+        }
+        return;
+      }
+      return;
+    }
+
+    if (form) {
+      if (key.escape) {
+        setForm(null);
+        setFormError('');
+        setStatusMessage('Cancelled');
+        return;
+      }
+      if (key.tab) {
+        if (form.fields.length > 1) moveField(key.shift ? -1 : 1);
+        return;
+      }
+      if (key.return) {
+        submitForm();
+        return;
+      }
+      if (textField.handleKey(input, key)) {
+        return;
+      }
+      if (key.downArrow && form.fields.length > 1) {
+        moveField(1);
+        return;
+      }
+      if (key.upArrow && form.fields.length > 1) {
+        moveField(-1);
+        return;
+      }
+      if (
+        !key.ctrl &&
+        !key.meta &&
+        !key.backspace &&
+        !key.delete &&
+        !key.leftArrow &&
+        !key.rightArrow &&
+        !key.upArrow &&
+        !key.downArrow &&
+        !key.tab &&
+        !key.return &&
+        !key.escape &&
+        input
+      ) {
+        textField.insert(input);
+      }
+      return;
+    }
+
     if (key.ctrl || key.meta) return;
 
     const secIdx = CONFIG_SECTIONS.indexOf(section);
-    if (input === 'h' || key.leftArrow || (key.tab && key.shift)) {
+    if (input === 'h' || key.leftArrow) {
       const prevSec = CONFIG_SECTIONS[(secIdx - 1 + CONFIG_SECTIONS.length) % CONFIG_SECTIONS.length];
       setSection(prevSec);
       setStatusMessage('');
       return;
     }
-    if (input === 'l' || key.rightArrow || key.tab) {
+    if (input === 'l' || key.rightArrow) {
       const nextSec = CONFIG_SECTIONS[(secIdx + 1) % CONFIG_SECTIONS.length];
       setSection(nextSec);
-      setStatusMessage('');
-      return;
-    }
-    if (/^[1-5]$/.test(input)) {
-      setSection(CONFIG_SECTIONS[Number(input) - 1]);
       setStatusMessage('');
       return;
     }
@@ -271,6 +443,29 @@ export function ConfigView({ db, workspace, onRefresh, width = 96, height = 24 }
         ...prev,
         [section]: Math.max(0, (prev[section] ?? 0) - 1),
       }));
+      return;
+    }
+    if (input === 'a') {
+      if (section === 'settings') {
+        setStatusMessage('Settings are edit-only');
+        return;
+      }
+      openForm('add', section, null);
+      return;
+    }
+    if (input === 'e') {
+      if (!currentItem) return;
+      openForm('edit', section, currentItem);
+      return;
+    }
+    if (input === 'd') {
+      if (section === 'settings') {
+        setStatusMessage('Settings cannot be deleted');
+        return;
+      }
+      if (!currentItem) return;
+      setConfirmDelete({ section, item: currentItem });
+      setStatusMessage('');
       return;
     }
     if (input === 'r') {
@@ -302,12 +497,10 @@ export function ConfigView({ db, workspace, onRefresh, width = 96, height = 24 }
     }
   });
 
-  const bodyHeight = Math.max(6, height - 5);
-  const leftWidth = Math.max(28, Math.floor(width * 0.45));
-  const rightWidth = Math.max(28, width - leftWidth);
   const visibleCount = Math.max(3, bodyHeight - 2);
   const start = Math.max(0, Math.min(currentIdx - Math.floor(visibleCount / 2), items.length - visibleCount));
   const slice = items.slice(start, start + visibleCount);
+  const rightFocused = Boolean(form || confirmDelete);
 
   return h(
     Box,
@@ -351,10 +544,14 @@ export function ConfigView({ db, workspace, onRefresh, width = 96, height = 24 }
           flexDirection: 'column',
           width: rightWidth,
           height: bodyHeight,
-          ...BORDERS.panel,
+          ...(rightFocused ? BORDERS.focused : BORDERS.panel),
           paddingX: 1,
         },
-        h(SectionDetail, { section, item: currentItem }),
+        form
+          ? h(FormPane, { form, formError, textField, width: rightWidth })
+          : confirmDelete
+            ? h(ConfirmDeletePane, { section: confirmDelete.section, item: confirmDelete.item })
+            : h(SectionDetail, { section, item: currentItem }),
       ),
     ),
     h(
@@ -363,9 +560,11 @@ export function ConfigView({ db, workspace, onRefresh, width = 96, height = 24 }
       h(
         Text,
         { color: THEME.textDim },
-        section === 'settings' || section === 'reminders'
-          ? 'h/l or 1-5: section · j/k: move · Space/Enter: toggle · r: refresh'
-          : 'h/l or 1-5: section · j/k: move · r: refresh',
+        section === 'settings'
+          ? 'h/l: section · j/k: move · e: edit · Space/Enter: toggle · r: refresh'
+          : section === 'reminders'
+            ? 'h/l: section · j/k: move · a: add · e: edit · d: del · Space/Enter: toggle'
+            : 'h/l: section · j/k: move · a: add · e: edit · d: del · r: refresh',
       ),
       statusMessage ? h(Text, { color: THEME.success }, truncateText(statusMessage, 36)) : null,
     ),
