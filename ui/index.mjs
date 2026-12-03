@@ -11,6 +11,7 @@ import { ConfigView } from './views/config.mjs';
 import { FilesView } from './views/files.mjs';
 import { ApprovalsView } from './views/approvals.mjs';
 import { BatchView } from './views/batch.mjs';
+import { BORDERS, SPACING, STATUS_GLYPHS, THEME, statusColor } from './theme.mjs';
 
 export const TABS = Object.freeze(['goals', 'board', 'config', 'files']);
 
@@ -42,13 +43,26 @@ function loadSnapshot(db, workspace) {
 
 function Header({ workspace, tab, overlay, mode, counts, cols }) {
   const showWorkspace = cols >= 120 && workspace;
+  const statusItems = [
+    { key: 'working', label: 'working', count: counts.working ?? 0 },
+    { key: 'waiting', label: 'waiting', count: counts.waiting ?? 0 },
+    { key: 'open', label: 'open', count: counts.open ?? 0 },
+  ];
+  if ((counts.blocked ?? 0) > 0) {
+    statusItems.push({ key: 'blocked', label: 'blocked', count: counts.blocked });
+  }
+
   return h(
     Box,
-    { borderStyle: 'round', borderColor: 'cyan', paddingX: 1, height: 3, justifyContent: 'space-between' },
+    {
+      width: cols,
+      justifyContent: 'center',
+      marginBottom: SPACING.xs,
+    },
     h(
       Box,
-      { gap: 1 },
-      h(Text, { bold: true, color: 'cyan', wrap: 'truncate-end' }, 'relie-ui'),
+      { gap: SPACING.gap },
+      h(Text, { bold: true, color: THEME.accent, wrap: 'truncate-end' }, 'relie-ui'),
       TABS.map((t, i) => {
         const active = !overlay && t === tab;
         const count =
@@ -63,8 +77,8 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
           {
             key: t,
             bold: active,
-            color: active ? 'black' : 'gray',
-            backgroundColor: active ? 'cyan' : undefined,
+            color: active ? THEME.accent : THEME.textDim,
+            backgroundColor: active ? THEME.activeFill : undefined,
             wrap: 'truncate-end',
           },
           label,
@@ -74,8 +88,8 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
         Text,
         {
           bold: overlay === 'approvals' || counts.approvals > 0,
-          color: overlay === 'approvals' ? 'black' : counts.approvals > 0 ? 'yellow' : 'gray',
-          backgroundColor: overlay === 'approvals' ? 'yellow' : undefined,
+          color: overlay === 'approvals' || counts.approvals > 0 ? THEME.warning : THEME.textDim,
+          backgroundColor: overlay === 'approvals' ? THEME.activeFill : undefined,
           wrap: 'truncate-end',
         },
         `A:approvals (${counts.approvals})`,
@@ -84,28 +98,31 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
         Text,
         {
           bold: overlay === 'batch',
-          color: overlay === 'batch' ? 'black' : 'gray',
-          backgroundColor: overlay === 'batch' ? 'cyan' : undefined,
+          color: overlay === 'batch' ? THEME.accent : THEME.textDim,
+          backgroundColor: overlay === 'batch' ? THEME.activeFill : undefined,
           wrap: 'truncate-end',
         },
         'B:batches',
       ),
+      statusItems.map((item) =>
+        h(
+          Text,
+          { key: item.key, color: statusColor(item.key), wrap: 'truncate-end' },
+          `${STATUS_GLYPHS[item.key] ?? '·'}${item.count}`,
+        ),
+      ),
+      showWorkspace
+        ? h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, `${mode}:${truncateText(workspace, 16)}`)
+        : null,
     ),
-    showWorkspace
-      ? h(
-          Box,
-          { gap: 1 },
-          h(Text, { dimColor: true }, mode),
-          h(Text, { dimColor: true }, truncateText(workspace, 20)),
-        )
-      : null,
   );
 }
 
-function ListPane({ items, selectedIndex, emptyText, renderRow, width, height }) {
+function ListPane({ items, selectedIndex, emptyText, renderRow, width, height, focused = false }) {
   const visibleCount = Math.max(4, height - 2);
   const start = Math.max(0, Math.min(selectedIndex - Math.floor(visibleCount / 2), items.length - visibleCount));
   const slice = items.slice(start, start + visibleCount);
+  const borderProps = focused ? BORDERS.focused : BORDERS.panel;
 
   return h(
     Box,
@@ -113,12 +130,11 @@ function ListPane({ items, selectedIndex, emptyText, renderRow, width, height })
       flexDirection: 'column',
       width,
       height,
-      borderStyle: 'single',
-      borderColor: 'gray',
-      paddingX: 1,
+      ...borderProps,
+      paddingX: SPACING.panelPaddingX,
     },
     items.length === 0
-      ? h(Text, { dimColor: true }, emptyText)
+      ? h(Text, { color: THEME.textDim }, emptyText)
       : slice.map((item, idx) => {
           const actualIdx = start + idx;
           return renderRow(item, actualIdx === selectedIndex, actualIdx);
@@ -127,21 +143,23 @@ function ListPane({ items, selectedIndex, emptyText, renderRow, width, height })
 }
 
 function BoardDetail({ proposal }) {
-  if (!proposal) return h(Text, { dimColor: true }, 'Select a proposal to inspect.');
+  if (!proposal) return h(Text, { color: THEME.textDim }, 'Select a proposal to inspect.');
   return h(
     Box,
-    { flexDirection: 'column', gap: 1 },
+    { flexDirection: 'column', gap: SPACING.gap },
     h(
       Box,
-      { gap: 1 },
-      h(Text, { bold: true, color: 'cyan' }, `#${proposal.id}`),
-      h(Text, { color: 'yellow' }, `[${proposal.kind || 'next'}]`),
-      proposal.project ? h(Text, { color: 'magenta' }, `@${proposal.project}`) : null,
+      { gap: SPACING.gap },
+      h(Text, { bold: true, color: THEME.accent }, `#${proposal.id}`),
+      h(Text, { color: THEME.warning }, `[${proposal.kind || 'next'}]`),
+      proposal.project ? h(Text, { color: THEME.info }, `@${proposal.project}`) : null,
     ),
-    h(Text, { wrap: 'wrap' }, proposal.text),
-    proposal.goalTitle ? h(Text, { dimColor: true }, `Goal #${proposal.goal}: ${truncateText(proposal.goalTitle, 60)}`) : null,
-    h(Text, { dimColor: true }, `Session: ${truncateText(proposal.title || proposal.session, 56)}`),
-    h(Text, { dimColor: true }, 'a/Enter: approve · d/x: dismiss · p: promote to goal'),
+    h(Text, { color: THEME.text, wrap: 'wrap' }, proposal.text),
+    proposal.goalTitle
+      ? h(Text, { color: THEME.textMuted }, `Goal #${proposal.goal}: ${truncateText(proposal.goalTitle, 60)}`)
+      : null,
+    h(Text, { color: THEME.textDim }, `Session: ${truncateText(proposal.title || proposal.session, 56)}`),
+    h(Text, { color: THEME.textDim }, 'a/Enter: approve · d/x: dismiss · p: promote to goal'),
   );
 }
 
@@ -150,6 +168,7 @@ function BoardPane({ proposals, selectedIndex, width, height }) {
   const rightWidth = Math.max(28, width - leftWidth);
   const clampedIdx = proposals.length === 0 ? 0 : Math.max(0, Math.min(selectedIndex, proposals.length - 1));
   const currentItem = proposals[clampedIdx] ?? null;
+  const rowTextWidth = Math.max(8, leftWidth - 6);
 
   return h(
     Box,
@@ -159,19 +178,27 @@ function BoardPane({ proposals, selectedIndex, width, height }) {
       selectedIndex: clampedIdx,
       width: leftWidth,
       height,
+      focused: true,
       emptyText: 'No board proposals found.',
       renderRow: (item, isSelected, idx) => {
         const label = `[${item.kind || 'next'}] ${item.shortTitle || item.text}`;
+        const text = truncateText(label, rowTextWidth).padEnd(rowTextWidth);
         return h(
           Text,
           {
             key: item.id ?? idx,
-            bold: isSelected,
-            color: isSelected ? 'black' : undefined,
-            backgroundColor: isSelected ? 'cyan' : undefined,
+            backgroundColor: isSelected ? THEME.activeFill : undefined,
             wrap: 'truncate-end',
           },
-          `${isSelected ? '› ' : '  '}${truncateText(label, leftWidth - 6)}`,
+          h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
+          h(
+            Text,
+            {
+              bold: isSelected,
+              color: isSelected ? THEME.activeText : THEME.text,
+            },
+            text,
+          ),
         );
       },
     }),
@@ -181,9 +208,8 @@ function BoardPane({ proposals, selectedIndex, width, height }) {
         flexDirection: 'column',
         width: rightWidth,
         height,
-        borderStyle: 'single',
-        borderColor: 'gray',
-        paddingX: 1,
+        ...BORDERS.panel,
+        paddingX: SPACING.panelPaddingX,
       },
       h(BoardDetail, { proposal: currentItem }),
     ),
@@ -381,7 +407,8 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
     { isActive: !overlay && !inputCaptured },
   );
 
-  const bodyHeight = Math.max(10, rows - 4);
+  const renderHeight = Math.max(12, rows - 2);
+  const bodyHeight = Math.max(10, renderHeight - 3);
 
   let body;
   if (overlay === 'approvals') {
@@ -446,9 +473,32 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
     });
   }
 
+  const statusCounts = useMemo(() => {
+    let working = 0;
+    let waiting = 0;
+    let open = 0;
+    let blocked = 0;
+    for (const goal of data.goals) {
+      const s = String(goal.status ?? '').toLowerCase();
+      if (s === 'working' || s === 'running' || s === 'active') working += 1;
+      else if (s === 'waiting' || s === 'paused') waiting += 1;
+      else if (s === 'open' || s === 'reopened') open += 1;
+      else if (s === 'blocked' || s === 'failed' || s === 'error') blocked += 1;
+    }
+    return { working, waiting, open, blocked };
+  }, [data.goals]);
+
+  const keybinds = [
+    ['1-4/Tab', 'tabs'],
+    ['A', 'approvals'],
+    ['B', 'batches'],
+    ['r', 'refresh'],
+    ['q', 'quit'],
+  ];
+
   return h(
     Box,
-    { flexDirection: 'column', height: rows },
+    { flexDirection: 'column', width: cols, height: renderHeight, backgroundColor: THEME.base },
     h(Header, {
       workspace,
       tab,
@@ -460,18 +510,27 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
         sessions: data.sessions.length,
         proposals: data.proposals.length,
         approvals: data.approvals.length,
+        ...statusCounts,
       },
     }),
     body,
     h(
       Box,
-      { paddingX: 1, justifyContent: 'space-between' },
-      h(Text, { dimColor: true }, '1-4 or Tab: tabs · A: approvals · B: batches · r: refresh · q: quit'),
+      { paddingX: SPACING.panelPaddingX, justifyContent: 'space-between', width: cols },
+      h(
+        Text,
+        { wrap: 'truncate-end' },
+        keybinds.map(([key, label], idx) => [
+          idx > 0 ? h(Text, { key: `sep-${key}`, color: THEME.textDim }, ' · ') : null,
+          h(Text, { key: `k-${key}`, color: THEME.accent }, key),
+          h(Text, { key: `l-${key}`, color: THEME.textDim }, ` ${label}`),
+        ]),
+      ),
       h(
         Box,
-        { gap: 2 },
-        statusMessage ? h(Text, { color: 'green' }, truncateText(statusMessage, 28)) : null,
-        h(Text, { dimColor: true }, `${mode} · v${version}`),
+        { gap: SPACING.md },
+        statusMessage ? h(Text, { color: THEME.success }, truncateText(statusMessage, 28)) : null,
+        h(Text, { color: THEME.textDim }, `${mode} · v${version}`),
       ),
     ),
   );
