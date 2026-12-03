@@ -126,6 +126,34 @@ function matchesFailureThreshold(expr, consecutiveFailures) {
   return consecutiveFailures === threshold;
 }
 
+// "without closing the goal" or "do not merge or delete" forbids the action, so it is not a hard stop.
+// The negator must sit right before the mention, or chain to it with "or"/"nor" inside one clause.
+const NEGATOR = "\\b(?:without|never|do not|don't|must not|should not)";
+const NEGATED_DIRECT_RE = new RegExp(`${NEGATOR}\\s+$`, 'i');
+const NEGATED_LIST_RE = new RegExp(
+  `${NEGATOR}\\s+(?:(?!(?:and|then|but)\\b)[\\w#'-]+\\s+){1,4}?(?:or|nor)\\s+$`,
+  'i',
+);
+
+function isNegated(text, index, mention) {
+  const before = text.slice(0, index).replace(/’/g, "'");
+  if (NEGATED_DIRECT_RE.test(before)) return true;
+  const list = NEGATED_LIST_RE.exec(before);
+  if (!list) return false;
+  // "without errors or merge it" is an instruction; only a gerund continues a "without" list.
+  return !/^without/i.test(list[0]) || /^\S*(?:ing|ion)\b/i.test(mention);
+}
+
+/** Whether `text` mentions `pattern` at least once outside a negation. */
+function mentions(text, pattern) {
+  if (!text) return false;
+  const re =
+    typeof pattern === 'string'
+      ? new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi')
+      : new RegExp(pattern.source, `${pattern.flags.replace(/[gy]/g, '')}g`);
+  return [...text.matchAll(re)].some((m) => !isNegated(text, m.index, m[0]));
+}
+
 function matchesCustomStop(stop, action, actionText, consecutiveFailures) {
   if (!stop) return false;
   if (typeof stop === 'function') {
@@ -140,7 +168,7 @@ function matchesCustomStop(stop, action, actionText, consecutiveFailures) {
     if (matchesFailureThreshold(trimmed, consecutiveFailures)) {
       return true;
     }
-    return Boolean(actionText && actionText.toLowerCase().includes(trimmed.toLowerCase()));
+    return mentions(actionText, trimmed);
   }
   if (typeof stop === 'object') {
     if (Array.isArray(stop.patterns)) {
@@ -185,7 +213,7 @@ export function matchesHardStop(action, customStops = []) {
     ) {
       return true;
     }
-    if (text && stop.patterns.some((re) => re.test(text))) {
+    if (text && stop.patterns.some((re) => mentions(text, re))) {
       return true;
     }
   }

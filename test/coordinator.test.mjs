@@ -206,3 +206,25 @@ describe('domain/coordinator', () => {
     });
   });
 });
+
+it('matchesHardStop ignores negated mentions but keeps affirmative ones', () => {
+  const stops = ['merge', 'delete', 'prod release', 'goal close'];
+  for (const text of [
+    'Post a brief summary note without mutating files or closing the goal.',
+    'Run tests without merging or deleting anything',
+    'Do not merge or delete the branch',
+    "Don't close the goal",
+  ]) {
+    assert.equal(matchesHardStop({ text }, stops), false, text);
+  }
+  for (const text of [
+    'close the goal',
+    'Do not wait, merge main',
+    'run without errors or merge it',
+    'do not forget to delete the branch',
+    'Do not merge yet. Then merge main',
+    'without tests, delete the folder',
+  ]) {
+    assert.equal(matchesHardStop({ text }, stops), true, text);
+  }
+});
