@@ -1,8 +1,7 @@
 import React, { createElement as h, useEffect, useMemo, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { GOAL_STATUSES, canReopen, isClosed } from '../../src/domain/goals.mjs';
-<<<<<<< HEAD
-import { goalNotes, listGoalGates } from '../../src/infra/db/goals.mjs';
+import { goalEvents, goalNotes, listGoalGates } from '../../src/infra/db/goals.mjs';
 import { getSession, listGoalSessions } from '../../src/infra/db/sessions.mjs';
 import { listTasks } from '../../src/infra/db/tasks.mjs';
 import { listBatches } from '../../src/infra/db/batches.mjs';
@@ -16,83 +15,33 @@ import {
 import { listBatchPlans } from '../../src/app/batch-draft.mjs';
 import { SuggestionList, useCompletion, useCompletionSources } from '../completion.mjs';
 import { useTextField } from '../text-field.mjs';
-=======
-import { goalEvents, goalNotes, listGoalGates } from '../../src/infra/db/goals.mjs';
-import { listGoalSessions } from '../../src/infra/db/sessions.mjs';
-import { listTasks } from '../../src/infra/db/tasks.mjs';
-import { listBatches } from '../../src/infra/db/batches.mjs';
 import { SPACING, STATUS_GLYPHS, THEME, statusColor } from '../theme.mjs';
->>>>>>> relie/goal-130-b56
 import { BatchView } from './batch.mjs';
 import { SessionChatPane, groupSessionsByProject, wrapComposerText } from './sessions.mjs';
 
-<<<<<<< HEAD
-const STATUS_COLORS = {
-  working: 'green',
-  running: 'green',
-  open: 'cyan',
-  idle: 'blueBright',
-  paused: 'yellow',
-  waiting: 'yellow',
-  blocked: 'red',
-  reopened: 'magenta',
-  done: 'gray',
-  closed: 'gray',
-  dropped: 'red',
-  failed: 'red',
-  error: 'red',
-};
-
-const STATUS_INDICATORS = {
-  working: { symbol: '●', color: 'green' },
-  running: { symbol: '●', color: 'green' },
-  open: { symbol: '○', color: 'cyan' },
-  idle: { symbol: '◦', color: 'blueBright' },
-  paused: { symbol: '◐', color: 'yellow' },
-  waiting: { symbol: '◐', color: 'yellow' },
-  blocked: { symbol: '✕', color: 'red' },
-  reopened: { symbol: '↺', color: 'magenta' },
-  done: { symbol: '✓', color: 'gray' },
-  closed: { symbol: '✓', color: 'gray' },
-  dropped: { symbol: '✕', color: 'red' },
-  failed: { symbol: '✕', color: 'red' },
-  error: { symbol: '✕', color: 'red' },
-};
-
-const UNSEEN_INDICATOR = { symbol: '●', color: 'magentaBright' };
-
-=======
->>>>>>> relie/goal-130-b56
+const UNSEEN_INDICATOR = { symbol: '●', color: THEME.accent };
 export const STATUS_FILTERS = Object.freeze(['all', 'active', ...GOAL_STATUSES]);
 export const DRILLDOWN_SECTIONS = Object.freeze(['overview', 'batches', 'notes', 'gates', 'tasks']);
 
-<<<<<<< HEAD
-function statusColor(status) {
-  return STATUS_COLORS[status] ?? 'white';
-}
-
-export function StatusIndicator({ status, unseen = false, isSelected = false, isFocused = true }) {
+export function StatusIndicator({ status, unseen = false, isSelected = false }) {
   const showUnseen =
     Boolean(unseen) && status !== 'error' && status !== 'failed' && status !== 'running' && status !== 'working' && status !== 'closed';
-  const spec = showUnseen ? UNSEEN_INDICATOR : (STATUS_INDICATORS[status] ?? { symbol: '•', color: 'white' });
-  const color = isSelected ? (isFocused ? 'black' : 'white') : spec.color;
-  return h(Text, { color, bold: true }, `${spec.symbol} `);
+  const symbol = showUnseen ? UNSEEN_INDICATOR.symbol : statusGlyph(status);
+  const color = isSelected ? THEME.activeText : (showUnseen ? UNSEEN_INDICATOR.color : statusColor(status));
+  return h(Text, { color, bold: true }, `${symbol} `);
 }
 
 function StatusLegend() {
   return h(
     Box,
-    { gap: 1, height: 1, overflow: 'hidden' },
-    h(Text, { color: 'green', bold: true, wrap: 'truncate-end' }, '●', h(Text, { dimColor: true, bold: false, color: 'white' }, 'work')),
-    h(Text, { color: 'cyan', bold: true, wrap: 'truncate-end' }, '○', h(Text, { dimColor: true, bold: false, color: 'white' }, 'open')),
-    h(Text, { color: 'yellow', bold: true, wrap: 'truncate-end' }, '◐', h(Text, { dimColor: true, bold: false, color: 'white' }, 'wait')),
-    h(Text, { color: 'blueBright', bold: true, wrap: 'truncate-end' }, '◦', h(Text, { dimColor: true, bold: false, color: 'white' }, 'idle')),
-    h(Text, { color: UNSEEN_INDICATOR.color, bold: true, wrap: 'truncate-end' }, UNSEEN_INDICATOR.symbol, h(Text, { dimColor: true, bold: false, color: 'white' }, 'fin')),
+    { gap: SPACING.gap, height: 1, overflow: 'hidden' },
+    h(Text, { color: THEME.success, bold: true, wrap: 'truncate-end' }, '●', h(Text, { color: THEME.textDim, bold: false }, 'work')),
+    h(Text, { color: THEME.accent, bold: true, wrap: 'truncate-end' }, '○', h(Text, { color: THEME.textDim, bold: false }, 'open')),
+    h(Text, { color: THEME.warning, bold: true, wrap: 'truncate-end' }, '◐', h(Text, { color: THEME.textDim, bold: false }, 'wait')),
+    h(Text, { color: THEME.textMuted, bold: true, wrap: 'truncate-end' }, '◦', h(Text, { color: THEME.textDim, bold: false }, 'idle')),
+    h(Text, { color: UNSEEN_INDICATOR.color, bold: true, wrap: 'truncate-end' }, UNSEEN_INDICATOR.symbol, h(Text, { color: THEME.textDim, bold: false }, 'fin')),
   );
 }
-
-=======
->>>>>>> relie/goal-130-b56
 function truncateText(str, max) {
   if (!str) return '';
   const single = String(str).replace(/\s+/g, ' ').trim();
@@ -270,18 +219,11 @@ function FilterBar({
   return h(
     Box,
     {
-<<<<<<< HEAD
-      borderStyle: 'single',
-      borderColor: 'gray',
-      paddingX: 1,
-      height: 3,
-      overflow: 'hidden',
-=======
       borderStyle: 'round',
       borderColor: THEME.border,
       paddingX: SPACING.panelPaddingX,
       height: 3,
->>>>>>> relie/goal-130-b56
+      overflow: 'hidden',
       justifyContent: 'space-between',
     },
     h(
@@ -293,11 +235,7 @@ function FilterBar({
         h(Text, { color: THEME.textDim }, 'm:'),
         h(
           Text,
-<<<<<<< HEAD
-          { bold: true, color: 'black', backgroundColor: listMode === 'sessions' ? 'yellow' : 'white' },
-=======
           { bold: true, color: THEME.base, backgroundColor: listMode === 'sessions' ? THEME.warning : THEME.accent },
->>>>>>> relie/goal-130-b56
           listMode,
         ),
       ),
@@ -344,7 +282,6 @@ function FilterBar({
   );
 }
 
-<<<<<<< HEAD
 function sliceByLineBudget(items, selectedPos, lineHeightOf, maxLines) {
   if (!Array.isArray(items) || items.length === 0) return [];
   const budget = Math.max(2, maxLines);
@@ -378,8 +315,8 @@ function sliceByLineBudget(items, selectedPos, lineHeightOf, maxLines) {
 }
 
 function renderGoalRow(goal, { isSelected, isFocused, showProject, width, key }) {
-  const selectedBg = isFocused ? 'white' : 'gray';
-  const selectedFg = isFocused ? 'black' : 'white';
+  const selectedBg = THEME.activeFill;
+  const selectedFg = THEME.activeText;
   const metaMax = Math.max(10, width - 6);
   const titleMax = Math.max(10, width - 8);
   const live = goal.liveSessions > 0 ? `●${goal.liveSessions}` : '';
@@ -393,56 +330,36 @@ function renderGoalRow(goal, { isSelected, isFocused, showProject, width, key })
       Text,
       {
         bold: isSelected,
-        color: isSelected ? selectedFg : undefined,
+        color: isSelected ? selectedFg : THEME.text,
         backgroundColor: isSelected ? selectedBg : undefined,
         wrap: 'truncate-end',
       },
-      isSelected ? '› ' : '  ',
+      h(Text, { color: isSelected ? THEME.accent : THEME.textDim, bold: isSelected }, isSelected ? '▎ ' : '  '),
       h(StatusIndicator, { status: goal.status, isSelected, isFocused }),
-      h(Text, { bold: true, color: isSelected ? selectedFg : 'cyan' }, `#${goal.id}`),
-      live ? h(Text, { bold: true, color: isSelected ? selectedFg : 'green' }, ` ${live}`) : null,
-      gateBadge ? h(Text, { bold: true, color: isSelected ? selectedFg : 'yellow' }, ` ${gateBadge}`) : null,
+      h(Text, { bold: true, color: isSelected ? THEME.accent : THEME.accent }, `#${goal.id}`),
+      live ? h(Text, { bold: true, color: isSelected ? selectedFg : THEME.success }, ` ${live}`) : null,
+      gateBadge ? h(Text, { bold: true, color: isSelected ? selectedFg : THEME.warning }, ` ${gateBadge}`) : null,
       showProject && goal.project
-        ? h(Text, { color: isSelected ? selectedFg : 'magenta' }, ` ${truncateText(`@${goal.project}`, Math.max(6, metaMax - 12))}`)
+        ? h(Text, { color: isSelected ? selectedFg : THEME.textSecondary }, ` ${truncateText(`@${goal.project}`, Math.max(6, metaMax - 12))}`)
         : null,
     ),
     h(
       Text,
       {
         bold: isSelected,
-        color: isSelected ? selectedFg : 'white',
+        color: isSelected ? selectedFg : THEME.text,
         backgroundColor: isSelected ? selectedBg : undefined,
         dimColor: !isSelected && isClosed(goal.status),
         wrap: 'truncate-end',
       },
       `    ${truncateText(title, titleMax)}`,
     ),
-=======
-function renderSelectableRow({ key, isSelected, status, text, maxWidth }) {
-  return h(
-    Text,
-    {
-      key,
-      bold: isSelected,
-      color: isSelected ? THEME.activeText : THEME.text,
-      backgroundColor: isSelected ? THEME.activeFill : undefined,
-      wrap: 'truncate-end',
-    },
-    h(Text, { color: isSelected ? THEME.accent : THEME.textDim, bold: isSelected }, isSelected ? '▎ ' : '  '),
-    h(Text, { color: statusColor(status), bold: isSelected }, `${statusGlyph(status)} `),
-    truncateText(text, maxWidth),
->>>>>>> relie/goal-130-b56
   );
 }
 
 function GoalListPane({ goals, rows, grouped, selectedIndex, isFocused, width, height }) {
-<<<<<<< HEAD
   const showLegend = height >= 8;
   const innerLines = Math.max(2, height - (showLegend ? 3 : 2));
-=======
-  const visibleCount = Math.max(3, height - 2);
-  const labelMax = Math.max(12, width - 8);
->>>>>>> relie/goal-130-b56
 
   if (!grouped) {
     const slice = sliceByLineBudget(goals, selectedIndex, () => 2, innerLines);
@@ -453,18 +370,17 @@ function GoalListPane({ goals, rows, grouped, selectedIndex, isFocused, width, h
         flexDirection: 'column',
         width,
         height,
-<<<<<<< HEAD
         overflow: 'hidden',
-        borderStyle: 'single',
-        borderColor: isFocused ? 'cyan' : 'gray',
-        paddingX: 1,
+        borderStyle: 'round',
+        borderColor: isFocused ? THEME.accent : THEME.border,
+        paddingX: SPACING.panelPaddingX,
         justifyContent: 'space-between',
       },
       h(
         Box,
         { flexDirection: 'column', overflow: 'hidden' },
         goals.length === 0
-          ? h(Text, { dimColor: true }, 'No goals match the current filter. Press n for new.')
+          ? h(Text, { color: THEME.textDim }, 'No goals match the current filter. Press n for new.')
           : slice.map((goal, idx) => {
               const actualIdx = startIdx + idx;
               return renderGoalRow(goal, {
@@ -477,27 +393,6 @@ function GoalListPane({ goals, rows, grouped, selectedIndex, isFocused, width, h
             }),
       ),
       showLegend ? h(StatusLegend) : null,
-=======
-        borderStyle: 'round',
-        borderColor: isFocused ? THEME.accent : THEME.border,
-        paddingX: SPACING.panelPaddingX,
-      },
-      goals.length === 0
-        ? h(Text, { color: THEME.textDim }, 'No goals match the current filter.')
-        : slice.map((goal, idx) => {
-            const actualIdx = start + idx;
-            const live = goal.liveSessions > 0 ? `*${goal.liveSessions} ` : '';
-            const proj = goal.project ? `@${goal.project} ` : '';
-            const title = goal.shortTitle || goal.title || '(untitled)';
-            return renderSelectableRow({
-              key: goal.id ?? actualIdx,
-              isSelected: actualIdx === selectedIndex,
-              status: goal.status,
-              text: `#${goal.id} [${goal.status}] ${live}${proj}${title}`,
-              maxWidth: labelMax,
-            });
-          }),
->>>>>>> relie/goal-130-b56
     );
   }
 
@@ -510,24 +405,23 @@ function GoalListPane({ goals, rows, grouped, selectedIndex, isFocused, width, h
       flexDirection: 'column',
       width,
       height,
-<<<<<<< HEAD
       overflow: 'hidden',
-      borderStyle: 'single',
-      borderColor: isFocused ? 'cyan' : 'gray',
-      paddingX: 1,
+      borderStyle: 'round',
+      borderColor: isFocused ? THEME.accent : THEME.border,
+      paddingX: SPACING.panelPaddingX,
       justifyContent: 'space-between',
     },
     h(
       Box,
       { flexDirection: 'column', overflow: 'hidden' },
       rows.length === 0
-        ? h(Text, { dimColor: true }, 'No goals match the current filter. Press n for new.')
+        ? h(Text, { color: THEME.textDim }, 'No goals match the current filter. Press n for new.')
         : slice.map((row, idx) => {
             if (row.type === 'header') {
               const headerLabel = row.project === '(no project)' ? `▾ (no project) (${row.count})` : `▾ @${row.project} (${row.count})`;
               return h(
                 Text,
-                { key: `hdr-${row.project}-${idx}`, bold: true, color: 'magenta', wrap: 'truncate-end' },
+                { key: `hdr-${row.project}-${idx}`, bold: true, color: THEME.accent, wrap: 'truncate-end' },
                 truncateText(headerLabel, width - 4),
               );
             }
@@ -548,42 +442,8 @@ function GoalListPane({ goals, rows, grouped, selectedIndex, isFocused, width, h
 function SessionListPane({ groupedRows, selectedIndex, isFocused, isUnseen = null, width, height }) {
   const showLegend = height >= 8;
   const visibleCount = Math.max(3, height - (showLegend ? 3 : 2));
-  const selectedBg = isFocused ? 'white' : 'gray';
-  const selectedFg = isFocused ? 'black' : 'white';
-=======
-      borderStyle: 'round',
-      borderColor: isFocused ? THEME.accent : THEME.border,
-      paddingX: SPACING.panelPaddingX,
-    },
-    rows.length === 0
-      ? h(Text, { color: THEME.textDim }, 'No goals match the current filter.')
-      : slice.map((row, idx) => {
-          if (row.type === 'header') {
-            const headerLabel = row.project === '(no project)' ? `(no project) (${row.count})` : `@${row.project} (${row.count})`;
-            return h(
-              Text,
-              { key: `hdr-${row.project}-${start + idx}`, bold: true, color: THEME.accent, wrap: 'truncate-end' },
-              truncateText(headerLabel, width - 4),
-            );
-          }
-          const goal = row.goal;
-          const live = goal.liveSessions > 0 ? `*${goal.liveSessions} ` : '';
-          const title = goal.shortTitle || goal.title || '(untitled)';
-          return renderSelectableRow({
-            key: goal.id ?? row.index,
-            isSelected: row.index === selectedIndex,
-            status: goal.status,
-            text: `#${goal.id} [${goal.status}] ${live}${title}`,
-            maxWidth: labelMax,
-          });
-        }),
-  );
-}
-
-function SessionListPane({ groupedRows, selectedIndex, isFocused, width, height }) {
-  const visibleCount = Math.max(3, height - 2);
-  const labelMax = Math.max(12, width - 8);
->>>>>>> relie/goal-130-b56
+  const selectedBg = THEME.activeFill;
+  const selectedFg = THEME.activeText;
   const selectedRowPos = groupedRows.findIndex((r) => r.type === 'session' && r.index === selectedIndex);
   const start =
     selectedRowPos >= 0
@@ -597,24 +457,23 @@ function SessionListPane({ groupedRows, selectedIndex, isFocused, width, height 
       flexDirection: 'column',
       width,
       height,
-<<<<<<< HEAD
       overflow: 'hidden',
-      borderStyle: 'single',
-      borderColor: isFocused ? 'cyan' : 'gray',
-      paddingX: 1,
+      borderStyle: 'round',
+      borderColor: isFocused ? THEME.accent : THEME.border,
+      paddingX: SPACING.panelPaddingX,
       justifyContent: 'space-between',
     },
     h(
       Box,
       { flexDirection: 'column' },
       groupedRows.length === 0
-        ? h(Text, { dimColor: true }, 'No sessions. Press n for new or m for goals.')
+        ? h(Text, { color: THEME.textDim }, 'No sessions. Press n for new or m for goals.')
         : slice.map((row, idx) => {
             if (row.type === 'header') {
               const label = row.project === 'General' ? `General (${row.count})` : `@${row.project} (${row.count})`;
               return h(
                 Text,
-                { key: `shdr-${row.project}-${start + idx}`, bold: true, color: 'magenta', wrap: 'truncate-end' },
+                { key: `shdr-${row.project}-${start + idx}`, bold: true, color: THEME.accent, wrap: 'truncate-end' },
                 truncateText(label, width - 4),
               );
             }
@@ -626,43 +485,17 @@ function SessionListPane({ groupedRows, selectedIndex, isFocused, width, height 
               {
                 key: s.id ?? `sess-${row.index}`,
                 bold: isSelected,
-                color: isSelected ? selectedFg : undefined,
+                color: isSelected ? selectedFg : THEME.text,
                 backgroundColor: isSelected ? selectedBg : undefined,
                 wrap: 'truncate-end',
               },
-              isSelected ? '› ' : '  ',
+              h(Text, { color: isSelected ? THEME.accent : THEME.textDim, bold: isSelected }, isSelected ? '▎ ' : '  '),
               h(StatusIndicator, { status: s.status, unseen: Boolean(isUnseen?.(s)), isSelected, isFocused }),
               truncateText(label, Math.max(10, width - 8)),
             );
           }),
     ),
     showLegend ? h(StatusLegend) : null,
-=======
-      borderStyle: 'round',
-      borderColor: isFocused ? THEME.accent : THEME.border,
-      paddingX: SPACING.panelPaddingX,
-    },
-    groupedRows.length === 0
-      ? h(Text, { color: THEME.textDim }, 'No sessions. Press m for goals.')
-      : slice.map((row, idx) => {
-          if (row.type === 'header') {
-            const label = row.project === 'General' ? `General (${row.count})` : `@${row.project} (${row.count})`;
-            return h(
-              Text,
-              { key: `shdr-${row.project}-${start + idx}`, bold: true, color: THEME.accent, wrap: 'truncate-end' },
-              truncateText(label, width - 4),
-            );
-          }
-          const s = row.session;
-          return renderSelectableRow({
-            key: s.id ?? `sess-${row.index}`,
-            isSelected: row.index === selectedIndex,
-            status: s.status,
-            text: `[${s.status}] ${s.shortTitle || s.title || s.id}`,
-            maxWidth: labelMax,
-          });
-        }),
->>>>>>> relie/goal-130-b56
   );
 }
 
@@ -699,7 +532,6 @@ function SectionTabs({ section, counts }) {
   );
 }
 
-<<<<<<< HEAD
 function buildOverviewItems(details) {
   const items = [];
   for (const gate of (details?.gates ?? []).slice(0, 3)) {
@@ -711,14 +543,29 @@ function buildOverviewItems(details) {
   return items;
 }
 
-function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, maxRows = 12, isUnseen = null) {
-  const { notes, totalNotes, gates, sessions, tasks } = details;
-=======
 function GoalMetricsBar({ details }) {
   const { totalNotes, gates, sessions, tasks, batchesCount } = details;
->>>>>>> relie/goal-130-b56
   const openTasks = tasks.filter((t) => !t.doneAt);
   const activeSessions = sessions.filter((s) => s.status !== 'closed');
+
+  return h(
+    Box,
+    { gap: SPACING.gap, flexWrap: 'wrap' },
+    h(Text, { color: THEME.accent }, `Sessions:${sessions.length}(${activeSessions.length} open)`),
+    h(Text, { color: THEME.textDim }, '·'),
+    h(Text, { color: gates.length > 0 ? THEME.warning : THEME.textDim }, `Gates:${gates.length}`),
+    h(Text, { color: THEME.textDim }, '·'),
+    h(Text, { color: openTasks.length > 0 ? THEME.accent : THEME.textDim }, `Tasks:${openTasks.length}/${tasks.length}`),
+    h(Text, { color: THEME.textDim }, '·'),
+    h(Text, { color: batchesCount > 0 ? THEME.accent : THEME.textDim }, `Batches:${batchesCount ?? 0}`),
+    h(Text, { color: THEME.textDim }, '·'),
+    h(Text, { color: THEME.textDim }, `Notes:${totalNotes}`),
+  );
+}
+
+function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, maxRows = 12, isUnseen = null) {
+  const { notes, totalNotes, gates, sessions, tasks } = details;
+  const openTasks = tasks.filter((t) => !t.doneAt);
   const unseenCount = isUnseen ? sessions.filter((s) => isUnseen(s)).length : 0;
   const shownGates = gates.slice(0, 3);
   const sessionBudget = Math.max(3, maxRows - (shownGates.length > 0 ? shownGates.length + 2 : 0) - 2);
@@ -731,78 +578,21 @@ function GoalMetricsBar({ details }) {
 
   return h(
     Box,
-    {
-      borderStyle: 'round',
-      borderColor: THEME.border,
-      paddingX: SPACING.panelPaddingX,
-      gap: SPACING.sectionGap,
-      flexWrap: 'wrap',
-    },
-    h(
-      Text,
-      null,
-      h(Text, { color: THEME.textDim }, 'Sessions '),
-      h(Text, { bold: true, color: activeSessions.length > 0 ? THEME.success : THEME.text }, `${activeSessions.length}/${sessions.length}`),
-    ),
-    h(
-      Text,
-      null,
-      h(Text, { color: THEME.textDim }, 'Gates '),
-      h(Text, { bold: true, color: gates.length > 0 ? THEME.warning : THEME.textDim }, String(gates.length)),
-    ),
-    h(
-      Text,
-      null,
-      h(Text, { color: THEME.textDim }, 'Tasks '),
-      h(Text, { bold: true, color: openTasks.length > 0 ? THEME.accent : THEME.text }, `${openTasks.length}/${tasks.length}`),
-    ),
-    h(
-      Text,
-      null,
-      h(Text, { color: THEME.textDim }, 'Batches '),
-      h(Text, { bold: true, color: batchesCount > 0 ? THEME.accent : THEME.textDim }, String(batchesCount ?? 0)),
-    ),
-    h(
-      Text,
-      null,
-      h(Text, { color: THEME.textDim }, 'Notes '),
-      h(Text, { bold: true, color: THEME.textSecondary }, String(totalNotes)),
-    ),
-  );
-}
-
-function renderOverview(goal, details, maxLineWidth) {
-  const { notes, totalNotes, gates, sessions, tasks } = details;
-
-  return h(
-    Box,
     { flexDirection: 'column', gap: SPACING.gap },
     h(GoalMetricsBar, { details }),
     goal.doneWhen
       ? h(
           Box,
           { flexDirection: 'column' },
-<<<<<<< HEAD
-          h(Text, { bold: true, color: 'cyan' }, 'DONE WHEN'),
-          h(Text, { wrap: 'wrap' }, truncateText(goal.doneWhen, maxLineWidth * 2)),
+          h(Text, { bold: true, color: THEME.accent }, 'DONE WHEN'),
+          h(Text, { color: THEME.text, wrap: 'wrap' }, truncateText(goal.doneWhen, maxLineWidth * 2)),
         )
       : null,
-    h(
-      Box,
-      { gap: 1 },
-      h(Text, { color: 'cyan' }, `Sessions:${sessions.length}(${activeSessions.length} open)`),
-      h(Text, { dimColor: true }, '·'),
-      h(Text, { color: gates.length > 0 ? 'yellow' : 'gray' }, `Gates:${gates.length}`),
-      h(Text, { dimColor: true }, '·'),
-      h(Text, { dimColor: true }, `Tasks:${openTasks.length}/${tasks.length}`),
-      h(Text, { dimColor: true }, '·'),
-      h(Text, { dimColor: true }, `Notes:${totalNotes}`),
-    ),
     shownGates.length > 0
       ? h(
           Box,
           { flexDirection: 'column' },
-          h(Text, { bold: true, color: 'yellow' }, `⚑ OPEN GATES (${gates.length})`),
+          h(Text, { bold: true, color: THEME.warning }, `⚑ OPEN GATES (${gates.length})`),
           shownGates.map((gate, idx) => {
             const isSelected = isFocused && idx === overviewIdx;
             return h(
@@ -810,31 +600,14 @@ function renderOverview(goal, details, maxLineWidth) {
               {
                 key: gate.id,
                 bold: isSelected,
-                color: isSelected ? 'black' : undefined,
-                backgroundColor: isSelected ? 'white' : undefined,
+                color: isSelected ? THEME.activeText : THEME.text,
+                backgroundColor: isSelected ? THEME.activeFill : undefined,
                 wrap: 'truncate-end',
               },
-              `${isSelected ? '› ' : '  '}#${gate.id} ${truncateText(gate.text, maxLineWidth - 8)}`,
+              h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
+              `#${gate.id} ${truncateText(gate.text, maxLineWidth - 8)}`,
             );
           }),
-=======
-          h(Text, { bold: true, color: THEME.textSecondary }, 'Done When:'),
-          h(Text, { color: THEME.text, wrap: 'wrap' }, truncateText(goal.doneWhen, maxLineWidth * 2)),
-        )
-      : null,
-    gates.length > 0
-      ? h(
-          Box,
-          { flexDirection: 'column' },
-          h(Text, { bold: true, color: THEME.warning }, `Open Gates (${gates.length}):`),
-          gates.slice(0, 3).map((gate) =>
-            h(
-              Text,
-              { key: gate.id, color: THEME.text, wrap: 'truncate-end' },
-              `• #${gate.id} ${truncateText(gate.text, maxLineWidth - 8)}`,
-            ),
-          ),
->>>>>>> relie/goal-130-b56
         )
       : null,
     h(
@@ -845,15 +618,14 @@ function renderOverview(goal, details, maxLineWidth) {
         { justifyContent: 'space-between' },
         h(
           Box,
-<<<<<<< HEAD
-          { gap: 1 },
-          h(Text, { bold: true, color: 'cyan' }, `SESSIONS (${sessions.length})`),
+          { gap: SPACING.gap },
+          h(Text, { bold: true, color: THEME.accent }, `SESSIONS (${sessions.length})`),
           unseenCount > 0 ? h(Text, { bold: true, color: UNSEEN_INDICATOR.color }, `${UNSEEN_INDICATOR.symbol} ${unseenCount} new`) : null,
         ),
-        h(Text, { dimColor: true }, 'n/S:Launch · x:Dismiss · Enter/v:Chat'),
+        h(Text, { color: THEME.textDim }, 'n/S:Launch · x:Dismiss · Enter/v:Chat'),
       ),
       shownSessions.length === 0
-        ? h(Text, { dimColor: true }, '  No sessions yet. Press n or S to launch.')
+        ? h(Text, { color: THEME.textDim }, '  No sessions yet. Press n or S to launch.')
         : shownSessions.map((s, idx) => {
             const itemIdx = shownGates.length + sessStart + idx;
             const isSelected = isFocused && itemIdx === overviewIdx;
@@ -863,41 +635,22 @@ function renderOverview(goal, details, maxLineWidth) {
               {
                 key: s.id,
                 bold: isSelected || unseen,
-                color: isSelected ? 'black' : undefined,
-                backgroundColor: isSelected ? 'white' : undefined,
+                color: isSelected ? THEME.activeText : THEME.text,
+                backgroundColor: isSelected ? THEME.activeFill : undefined,
                 wrap: 'truncate-end',
               },
-              isSelected ? '› ' : '  ',
+              h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
               h(StatusIndicator, { status: s.status, unseen, isSelected, isFocused: true }),
-              h(Text, { color: isSelected ? 'black' : 'gray' }, `${s.engine || 'cli'} `),
+              h(Text, { color: isSelected ? THEME.textSecondary : THEME.textDim }, `${s.engine || 'cli'} `),
               truncateText(s.shortTitle || s.title || s.id, maxLineWidth - 14),
             );
           }),
     ),
-=======
-          { flexDirection: 'column' },
-          h(Text, { bold: true, color: THEME.textSecondary }, 'Sessions:'),
-          sessions.slice(0, 3).map((s) =>
-            h(
-              Text,
-              { key: s.id, color: THEME.text, wrap: 'truncate-end' },
-              '• ',
-              h(Text, { color: statusColor(s.status) }, `${statusGlyph(s.status)} [${s.status}] `),
-              truncateText(s.shortTitle || s.title || s.id, maxLineWidth - 18),
-            ),
-          ),
-        )
-      : null,
->>>>>>> relie/goal-130-b56
     tasks.length > 0
       ? h(
           Box,
           { flexDirection: 'column' },
-<<<<<<< HEAD
-          h(Text, { bold: true, dimColor: true }, 'TASKS'),
-=======
-          h(Text, { bold: true, color: THEME.textSecondary }, 'Tasks:'),
->>>>>>> relie/goal-130-b56
+          h(Text, { bold: true, color: THEME.textSecondary }, `TASKS (${openTasks.length}/${tasks.length})`),
           tasks.slice(0, 3).map((t) =>
             h(
               Text,
@@ -911,13 +664,8 @@ function renderOverview(goal, details, maxLineWidth) {
       ? h(
           Box,
           { flexDirection: 'column' },
-<<<<<<< HEAD
-          h(Text, { bold: true, dimColor: true }, `RECENT NOTES (${totalNotes})`),
+          h(Text, { bold: true, color: THEME.textSecondary }, `RECENT NOTES (${totalNotes})`),
           notes.slice(0, 2).map((n) =>
-=======
-          h(Text, { bold: true, color: THEME.textSecondary }, `Recent Notes (${totalNotes}):`),
-          notes.slice(0, 3).map((n) =>
->>>>>>> relie/goal-130-b56
             h(
               Text,
               { key: n.id, color: THEME.textDim, wrap: 'truncate-end' },
@@ -967,17 +715,16 @@ function renderGatesSection(details, maxRows, maxLineWidth) {
 
 function renderSessionsSection(details, selectedSessionIdx, isFocused, maxRows, maxLineWidth) {
   const { sessions } = details;
-<<<<<<< HEAD
   const selectedSession = sessions[selectedSessionIdx] ?? null;
   const actionBar = h(
     Box,
-    { gap: 1, marginBottom: 1 },
-    h(Text, { bold: true, color: 'black', backgroundColor: 'green' }, ' n/S:Launch '),
+    { gap: SPACING.gap, marginBottom: 1 },
+    h(Text, { bold: true, color: THEME.base, backgroundColor: THEME.success }, ' n/S:Launch '),
     selectedSession
-      ? h(Text, { bold: true, color: 'black', backgroundColor: 'yellow' }, ' x:Dismiss ')
-      : h(Text, { dimColor: true }, ' x:Dismiss '),
+      ? h(Text, { bold: true, color: THEME.base, backgroundColor: THEME.warning }, ' x:Dismiss ')
+      : h(Text, { color: THEME.textDim }, ' x:Dismiss '),
     selectedSession
-      ? h(Text, { bold: true, color: 'black', backgroundColor: 'white' }, ' Enter/v:Chat ')
+      ? h(Text, { bold: true, color: THEME.base, backgroundColor: THEME.accent }, ' Enter/v:Chat ')
       : null,
   );
 
@@ -986,48 +733,29 @@ function renderSessionsSection(details, selectedSessionIdx, isFocused, maxRows, 
       Box,
       { flexDirection: 'column' },
       actionBar,
-      h(Text, { dimColor: true }, 'No sessions linked to this goal. Press n or S to launch one.'),
+      h(Text, { color: THEME.textDim }, 'No sessions linked to this goal. Press n or S to launch one.'),
     );
   }
   return h(
     Box,
     { flexDirection: 'column' },
     actionBar,
-    h(Text, { bold: true, dimColor: true }, `Sessions (${sessions.length}):`),
-    sessions.slice(0, Math.max(2, maxRows - 2)).map((s, idx) => {
-=======
-  if (sessions.length === 0) return h(Text, { color: THEME.textDim }, 'No sessions linked to this goal.');
-  return h(
-    Box,
-    { flexDirection: 'column' },
     h(Text, { bold: true, color: THEME.textSecondary }, `Sessions (${sessions.length}):`),
-    sessions.slice(0, maxRows).map((s, idx) => {
->>>>>>> relie/goal-130-b56
+    sessions.slice(0, Math.max(2, maxRows - 2)).map((s, idx) => {
       const isSelected = isFocused && idx === selectedSessionIdx;
       return h(
         Text,
         {
           key: s.id,
           bold: isSelected,
-<<<<<<< HEAD
-          color: isSelected ? 'black' : undefined,
-          backgroundColor: isSelected ? 'white' : undefined,
-          wrap: 'truncate-end',
-        },
-        isSelected ? '› ' : '  ',
-        h(StatusIndicator, { status: s.status, isSelected, isFocused: true }),
-        h(Text, { color: isSelected ? 'black' : undefined, dimColor: !isSelected }, `${s.engine || 'cli'} `),
-        truncateText(s.shortTitle || s.title || s.id, maxLineWidth - 14),
-=======
           color: isSelected ? THEME.activeText : THEME.text,
           backgroundColor: isSelected ? THEME.activeFill : undefined,
           wrap: 'truncate-end',
         },
         h(Text, { color: isSelected ? THEME.accent : THEME.textDim, bold: isSelected }, isSelected ? '▎ ' : '  '),
-        h(Text, { color: statusColor(s.status), bold: true }, `${statusGlyph(s.status)} [${s.status}] `),
+        h(StatusIndicator, { status: s.status, isSelected, isFocused: true }),
         h(Text, { color: isSelected ? THEME.textSecondary : THEME.textDim }, `${s.engine || 'cli'} `),
-        truncateText(s.shortTitle || s.title || s.id, maxLineWidth - 24),
->>>>>>> relie/goal-130-b56
+        truncateText(s.shortTitle || s.title || s.id, maxLineWidth - 14),
       );
     }),
   );
@@ -1068,15 +796,11 @@ function GoalDrillDown({
   width,
   height,
 }) {
-<<<<<<< HEAD
-  const details = useMemo(() => loadGoalDetails(db, goal?.id ?? null), [db, goal?.id, refreshTick]);
-  const overviewItems = useMemo(() => buildOverviewItems(details), [details]);
-=======
   const details = useMemo(
     () => passedDetails ?? loadGoalDetails(db, goal?.id ?? null),
-    [passedDetails, db, goal?.id],
+    [passedDetails, db, goal?.id, refreshTick],
   );
->>>>>>> relie/goal-130-b56
+  const overviewItems = useMemo(() => buildOverviewItems(details), [details]);
   const maxLineWidth = Math.max(24, width - 4);
   const maxRows = Math.max(3, height - 10);
 
@@ -1087,20 +811,12 @@ function GoalDrillDown({
         flexDirection: 'column',
         width,
         height,
-<<<<<<< HEAD
         overflow: 'hidden',
-        borderStyle: 'single',
-        borderColor: isFocused ? 'cyan' : 'gray',
-        paddingX: 1,
-      },
-      h(Text, { dimColor: true }, 'Select a goal to inspect. Press n to create a new goal or chat.'),
-=======
         borderStyle: 'round',
         borderColor: isFocused ? THEME.accent : THEME.border,
         paddingX: SPACING.panelPaddingX,
       },
-      h(Text, { color: THEME.textDim }, 'Select a goal to inspect.'),
->>>>>>> relie/goal-130-b56
+      h(Text, { color: THEME.textDim }, 'Select a goal to inspect. Press n to create a new goal or chat.'),
     );
   }
 
@@ -1125,8 +841,9 @@ function GoalDrillDown({
       : '1-5:tab · h/Esc:back · Enter:open · d:done · x:drop · a:autopilot · S:session · v:chat';
   }
 
+  const isBatches = section === 'batches';
   let body;
-  if (section === 'batches') {
+  if (isBatches) {
     body = h(BatchView, {
       db,
       goalId: goal.id,
@@ -1137,11 +854,7 @@ function GoalDrillDown({
       isActive: isFocused,
       embedded: true,
       width: Math.max(40, width - 4),
-<<<<<<< HEAD
-      height: Math.max(4, height - 9),
-=======
       height: Math.max(9, height - 5),
->>>>>>> relie/goal-130-b56
     });
   } else if (section === 'notes') body = renderNotesSection(details, maxRows, maxLineWidth);
   else if (section === 'gates') body = renderGatesSection(details, maxRows, maxLineWidth);
@@ -1157,31 +870,39 @@ function GoalDrillDown({
       width,
       height,
       overflow: 'hidden',
-      borderStyle: 'single',
-      borderColor: isFocused ? 'cyan' : 'gray',
-      paddingX: 1,
+      borderStyle: 'round',
+      borderColor: isFocused ? THEME.accent : THEME.border,
+      paddingX: SPACING.panelPaddingX,
       justifyContent: 'space-between',
     },
     h(
       Box,
-      { flexDirection: 'column', gap: 1, overflow: 'hidden' },
+      { flexDirection: 'column', overflow: 'hidden' },
+      isBatches
+        ? h(
+            Text,
+            { wrap: 'truncate-end', flexShrink: 0 },
+            h(Text, { bold: true, color: THEME.accent }, `#${goal.id} `),
+            h(Text, { bold: true, color: statusColor(goal.status) }, `[${goal.status}] `),
+            h(Text, { bold: true, color: THEME.text }, truncateText(goal.title, maxLineWidth - 20)),
+          )
+        : h(
+            Box,
+            { flexDirection: 'column', flexShrink: 0 },
+            h(
+              Box,
+              { gap: SPACING.gap },
+              h(Text, { bold: true, color: THEME.accent }, `#${goal.id}`),
+              h(Text, { bold: true, color: statusColor(goal.status) }, `[${goal.status}]`),
+              goal.kind === 'group' ? h(Text, { color: THEME.textDim }, '[group]') : null,
+              goal.project ? h(Text, { color: THEME.accent }, `@${goal.project}`) : null,
+              h(Text, { color: goal.autopilot ? THEME.success : THEME.textDim }, `autopilot:${goal.autopilot ? 'on' : 'off'}`),
+            ),
+            h(Text, { bold: true, color: THEME.text, wrap: 'wrap' }, truncateText(goal.title, maxLineWidth * 2)),
+          ),
       h(
         Box,
-        { flexDirection: 'column' },
-        h(
-          Box,
-          { gap: 1 },
-          h(Text, { bold: true, color: 'cyan' }, `#${goal.id}`),
-          h(Text, { bold: true, color: statusColor(goal.status) }, `[${goal.status}]`),
-          goal.kind === 'group' ? h(Text, { dimColor: true }, '[group]') : null,
-          goal.project ? h(Text, { color: 'magenta' }, `@${goal.project}`) : null,
-          h(Text, { color: goal.autopilot ? 'green' : 'gray' }, `autopilot:${goal.autopilot ? 'on' : 'off'}`),
-        ),
-        h(Text, { bold: true, wrap: 'wrap' }, truncateText(goal.title, maxLineWidth * 2)),
-      ),
-      h(
-        Box,
-        { flexDirection: 'column' },
+        { flexDirection: 'column', flexShrink: 0 },
         h(SectionTabs, {
           section,
           counts: {
@@ -1191,11 +912,11 @@ function GoalDrillDown({
             tasks: details.tasks.length,
           },
         }),
-        h(Text, { dimColor: true, wrap: 'truncate-end' }, divider),
+        isBatches ? null : h(Text, { color: THEME.border, wrap: 'truncate-end' }, divider),
       ),
       body,
     ),
-    h(Text, { dimColor: true, wrap: 'truncate-end' }, actionHints),
+    isBatches ? null : h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, actionHints),
   );
 }
 
@@ -1490,15 +1211,14 @@ function NewChatGoalPane({
       Text,
       {
         bold: active,
-        color: active ? 'black' : undefined,
-        backgroundColor: active ? 'white' : undefined,
+        color: active ? THEME.activeText : THEME.text,
+        backgroundColor: active ? THEME.activeFill : undefined,
         wrap: 'truncate-end',
       },
-      `${active ? '› ' : '  '}[${hotkey}] ${label}: ◀ ${value} ▶`,
+      h(Text, { color: active ? THEME.accent : THEME.textDim }, active ? '▎ ' : '  '),
+      `[${hotkey}] ${label}: ◀ ${value} ▶`,
     );
   };
-
-  const isBatches = section === 'batches';
 
   return h(
     Box,
@@ -1506,27 +1226,20 @@ function NewChatGoalPane({
       flexDirection: 'column',
       width,
       height,
-<<<<<<< HEAD
-      borderStyle: 'single',
-      borderColor: 'cyan',
-      paddingX: 1,
-=======
       borderStyle: 'round',
-      borderColor: isFocused ? THEME.accent : THEME.border,
+      borderColor: THEME.accent,
       paddingX: SPACING.panelPaddingX,
->>>>>>> relie/goal-130-b56
       justifyContent: 'space-between',
     },
     h(
       Box,
-<<<<<<< HEAD
-      { flexDirection: 'column', gap: 1 },
+      { flexDirection: 'column', gap: SPACING.gap },
       h(
         Box,
-        { gap: 1 },
+        { gap: SPACING.gap },
         h(
           Text,
-          { bold: true, color: 'cyan' },
+          { bold: true, color: THEME.accent },
           isGoalSession
             ? `New Session for Goal #${targetGoal.id}`
             : type === 'goal'
@@ -1535,7 +1248,7 @@ function NewChatGoalPane({
         ),
         h(
           Text,
-          { dimColor: true, wrap: 'truncate-end' },
+          { color: THEME.textDim, wrap: 'truncate-end' },
           isGoalSession ? truncateText(targetGoal.title || '', maxLine - 28) : '(configure & send)',
         ),
       ),
@@ -1551,13 +1264,13 @@ function NewChatGoalPane({
         ? h(
             Box,
             {
-              borderStyle: 'single',
-              borderColor: editingField === 'title' ? 'cyan' : activeField === 'title' ? 'white' : 'gray',
-              paddingX: 1,
+              borderStyle: 'round',
+              borderColor: editingField === 'title' ? THEME.accent : activeField === 'title' ? THEME.text : THEME.border,
+              paddingX: SPACING.panelPaddingX,
             },
             h(
               Text,
-              { wrap: 'truncate-end', color: editingField === 'title' || activeField === 'title' ? 'white' : 'gray' },
+              { wrap: 'truncate-end', color: editingField === 'title' || activeField === 'title' ? THEME.text : THEME.textDim },
               `[d] Title (optional): ${editingField === 'title' ? titleField.lines(true, 1)[0].slice(2) : truncateText(goalTitle, maxLine - 22)}`,
             ),
           )
@@ -1566,44 +1279,11 @@ function NewChatGoalPane({
         Box,
         {
           flexDirection: 'column',
-          borderStyle: 'single',
-          borderColor: editingField === 'message' ? 'cyan' : activeField === 'message' ? 'white' : 'gray',
-          paddingX: 1,
+          borderStyle: 'round',
+          borderColor: editingField === 'message' ? THEME.accent : activeField === 'message' ? THEME.text : THEME.border,
+          paddingX: SPACING.panelPaddingX,
           height: msgBoxHeight,
           overflow: 'hidden',
-=======
-      { flexDirection: 'column' },
-      isBatches
-        ? h(
-            Text,
-            { wrap: 'truncate-end' },
-            h(Text, { bold: true, color: THEME.accent }, `#${goal.id} `),
-            h(Text, { bold: true, color: statusColor(goal.status) }, `${statusGlyph(goal.status)} [${goal.status}] `),
-            h(Text, { bold: true, color: THEME.text }, truncateText(goal.title, maxLineWidth - 20)),
-          )
-        : h(
-            Box,
-            { flexDirection: 'column' },
-            h(
-              Box,
-              { gap: SPACING.gap },
-              h(Text, { bold: true, color: THEME.accent }, `#${goal.id}`),
-              h(Text, { bold: true, color: statusColor(goal.status) }, `${statusGlyph(goal.status)} [${goal.status}]`),
-              goal.kind === 'group' ? h(Text, { color: THEME.textDim }, '[group]') : null,
-              goal.project ? h(Text, { color: THEME.accent }, `@${goal.project}`) : null,
-              h(Text, { color: goal.autopilot ? THEME.success : THEME.textDim }, `autopilot:${goal.autopilot ? 'on' : 'off'}`),
-            ),
-            h(Text, { bold: true, color: THEME.text, wrap: 'wrap' }, truncateText(goal.title, maxLineWidth * 2)),
-          ),
-      h(SectionTabs, {
-        section,
-        counts: {
-          batches: details.batchesCount,
-          notes: details.totalNotes,
-          gates: details.gates.length,
-          sessions: details.sessions.length,
-          tasks: details.tasks.length,
->>>>>>> relie/goal-130-b56
         },
         visibleMsgLines.map((lineText, idx) =>
           h(
@@ -1621,18 +1301,15 @@ function NewChatGoalPane({
         lines: completion.lines(width - 4, height - msgBoxHeight - (isGoalSession ? 9 : type === 'goal' ? 15 : 11)),
       }),
     ),
-<<<<<<< HEAD
     h(
       Text,
-      { dimColor: true, wrap: 'truncate-end' },
+      { color: THEME.textDim, wrap: 'truncate-end' },
       editingField
         ? 'Typing · Ctrl+V/Alt+V:paste · Shift+Enter/Ctrl+J:newline · Enter:send · Esc:hotkeys'
         : isGoalSession
           ? 'e:engine · m:model · i:prompt · Left/Right:option · Enter:launch · Esc:cancel'
           : 't:type · p:project · e:engine · m:model · d:title · i:prompt · Enter:send · Esc:cancel',
     ),
-=======
-    isBatches ? null : h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, actionHints),
   );
 }
 
@@ -1689,7 +1366,6 @@ function TimelineFeed({ goal, activeSession, events = [], width, height }) {
             truncateText(ev.data, maxLineWidth),
           ),
         ),
->>>>>>> relie/goal-130-b56
   );
 }
 
@@ -1779,16 +1455,11 @@ export function GoalsView({
   const selectedSidebarSession = clampedSessIdx >= 0 ? safeSessions[clampedSessIdx] : null;
 
   const activeGoalDetails = useMemo(
-<<<<<<< HEAD
-    () => (currentGoal ? loadGoalDetails(db, currentGoal.id) : { sessions: [] }),
-    [db, currentGoal?.id, refreshTick],
-=======
     () =>
       currentGoal
         ? loadGoalDetails(db, currentGoal.id)
         : { notes: [], totalNotes: 0, events: [], gates: [], sessions: [], tasks: [], batchesCount: 0 },
-    [db, currentGoal?.id],
->>>>>>> relie/goal-130-b56
+    [db, currentGoal?.id, refreshTick],
   );
 
   const explicitActiveSession = useMemo(() => {
@@ -2053,15 +1724,10 @@ export function GoalsView({
     { isActive: !chatCapturing && !newComposeMode },
   );
 
-<<<<<<< HEAD
-  const bodyHeight = Math.max(1, height - 3);
-  const leftWidth = collapsed ? 0 : Math.max(24, Math.min(42, Math.floor(width * 0.34)));
-=======
   const remainingHeight = Math.max(12, height - 3);
   const timelineHeight = Math.max(6, Math.min(8, Math.floor(remainingHeight * 0.3)));
   const upperHeight = Math.max(8, remainingHeight - timelineHeight);
   const leftWidth = collapsed ? 0 : Math.max(26, Math.floor(width * 0.4));
->>>>>>> relie/goal-130-b56
   const rightWidth = collapsed ? width : Math.max(28, width - leftWidth);
 
   return h(
@@ -2126,7 +1792,6 @@ export function GoalsView({
             width: rightWidth,
             height: upperHeight,
           })
-<<<<<<< HEAD
         : rightSession
           ? h(SessionChatPane, {
               db,
@@ -2151,11 +1816,12 @@ export function GoalsView({
                 }
               },
               width: rightWidth,
-              height: bodyHeight,
+              height: upperHeight,
             })
           : h(GoalDrillDown, {
               db,
               goal: currentGoal,
+              details: activeGoalDetails,
               section,
               isFocused: focusPane === 'right',
               overviewIdx,
@@ -2169,25 +1835,8 @@ export function GoalsView({
                 if (collapsed) setCollapsed(false);
               },
               width: rightWidth,
-              height: bodyHeight,
+              height: upperHeight,
             }),
-=======
-        : h(GoalDrillDown, {
-            db,
-            goal: currentGoal,
-            details: activeGoalDetails,
-            section,
-            isFocused: focusPane === 'right',
-            selectedSessionIdx: drillSessionIdx,
-            onLaunchBatch,
-            onCloseSection: () => {
-              setFocusPane('left');
-              if (collapsed) setCollapsed(false);
-            },
-            width: rightWidth,
-            height: upperHeight,
-          }),
->>>>>>> relie/goal-130-b56
     ),
     h(TimelineFeed, {
       goal: currentGoal,

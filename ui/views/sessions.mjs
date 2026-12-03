@@ -15,20 +15,7 @@ import { SPINNER_FRAMES } from '../../src/app/views/sessions.mjs';
 import { SuggestionList, useCompletion, useCompletionSources } from '../completion.mjs';
 import { useTextField } from '../text-field.mjs';
 
-<<<<<<< HEAD
-const STATUS_COLORS = {
-  working: 'green',
-  running: 'green',
-  open: 'cyan',
-  idle: 'blueBright',
-  paused: 'yellow',
-  waiting: 'yellow',
-  done: 'gray',
-  closed: 'gray',
-  dropped: 'red',
-  failed: 'red',
-  error: 'red',
-};
+import { THEME, statusColor } from '../theme.mjs';
 
 const STATUS_SYMBOLS = {
   working: '●',
@@ -44,14 +31,7 @@ const STATUS_SYMBOLS = {
   error: '✕',
 };
 
-export function statusColor(status) {
-  return STATUS_COLORS[status] ?? 'white';
-}
-=======
-import { THEME, statusColor } from '../theme.mjs';
-
 export { statusColor };
->>>>>>> relie/goal-130-b56
 
 function statusSymbol(status) {
   return STATUS_SYMBOLS[status] ?? '•';
@@ -159,14 +139,9 @@ export function buildTranscriptLines(turns, contentWidth, activity = null) {
 
   turns.forEach((turn, turnIdx) => {
     const role = turn.role || 'assistant';
-<<<<<<< HEAD
     const isUser = role === 'user';
-    const roleColor = isUser ? 'cyan' : role === 'system' ? 'yellow' : 'green';
-    const textColor = isUser ? 'cyanBright' : undefined;
-=======
-    const roleLabel = role === 'user' ? 'you' : role;
-    const roleColor = role === 'user' ? THEME.accent : role === 'system' ? THEME.warning : THEME.success;
->>>>>>> relie/goal-130-b56
+    const roleColor = isUser ? THEME.accent : role === 'system' ? THEME.warning : THEME.success;
+    const textColor = isUser ? THEME.accent : undefined;
     const rendered = renderMarkdownCached(String(turn.text ?? ''), textWidth, mdOpts).split('\n');
 
     if (turnIdx > 0) {
@@ -201,63 +176,10 @@ export function buildTranscriptLines(turns, contentWidth, activity = null) {
         .split('\n')
         .forEach((segment, i) => add(`${key}-${i}`, segment, { ...extra, ...(i === 0 ? { roleLabel: '● ' } : {}) }));
 
-<<<<<<< HEAD
     if (lines.length > 0) add('sep', ' ');
     notes.forEach((note, i) => addMarkdown(`note-${i}`, note, { dim: Boolean(partialText) || i < notes.length - 1 }));
     if (partialText) addMarkdown('partial', partialText);
-    add('status', truncateText(liveStatus(activity), textWidth), { roleColor: 'cyan', spinner: true, dim: true });
-=======
-    if (bullets.length > 0 || activeStep) {
-      lines.push({
-        key: `act-hdr-${lines.length}`,
-        roleLabel: 'working:',
-        roleColor: THEME.warning,
-        text: '',
-        isHeader: true,
-      });
-      if (bullets.length > 0) {
-        bullets.forEach((b, i) => {
-          const isLatest = i === bullets.length - 1;
-          lines.push({
-            key: `act-b-${lines.length}-${i}`,
-            roleLabel: '  ',
-            roleColor: THEME.warning,
-            text: `${isLatest ? '›' : '•'} ${truncateText(b, textWidth - 2)}`,
-            isHeader: false,
-            dim: !isLatest,
-          });
-        });
-      } else if (activeStep) {
-        lines.push({
-          key: `act-step-${lines.length}`,
-          roleLabel: '  ',
-          roleColor: THEME.warning,
-          text: `› ${truncateText(activeStep, textWidth - 2)}`,
-          isHeader: false,
-        });
-      }
-    }
-
-    if (partialText.trim() !== '') {
-      const renderedPartial = renderMarkdownCached(partialText, textWidth, mdOpts).split('\n');
-      lines.push({
-        key: `partial-hdr-${lines.length}`,
-        roleLabel: 'assistant (streaming):',
-        roleColor: THEME.success,
-        text: '',
-        isHeader: true,
-      });
-      renderedPartial.forEach((segment, i) => {
-        lines.push({
-          key: `partial-${lines.length}-${i}`,
-          roleLabel: '  ',
-          roleColor: THEME.success,
-          text: segment,
-          isHeader: false,
-        });
-      });
-    }
->>>>>>> relie/goal-130-b56
+    add('status', truncateText(liveStatus(activity), textWidth), { roleColor: THEME.accent, spinner: true, dim: true });
   }
 
   return lines;
@@ -545,14 +467,9 @@ export function SessionChatPane({
       flexDirection: 'column',
       width,
       height: paneHeight,
-<<<<<<< HEAD
       overflow: 'hidden',
-      borderStyle: 'single',
-      borderColor: isFocused || composing ? 'cyan' : 'gray',
-=======
       borderStyle: 'round',
       borderColor: isFocused || composing ? THEME.accent : THEME.border,
->>>>>>> relie/goal-130-b56
       paddingX: 1,
       justifyContent: 'space-between',
     },
@@ -563,13 +480,8 @@ export function SessionChatPane({
           h(
             Box,
             { gap: 1 },
-<<<<<<< HEAD
             h(Text, { color: statusColor(session.status), bold: true }, statusSymbol(session.status)),
-            h(Text, { color: 'yellow' }, session.engine || 'cli'),
-=======
-            h(Text, { color: statusColor(session.status), bold: true }, `[${session.status}]`),
             h(Text, { color: THEME.warning }, session.engine || 'cli'),
->>>>>>> relie/goal-130-b56
             session.project
               ? h(Text, { color: THEME.accent }, `@${session.project}`)
               : h(Text, { color: THEME.textDim }, 'General'),
@@ -581,25 +493,13 @@ export function SessionChatPane({
             { justifyContent: 'space-between' },
             h(
               Text,
-<<<<<<< HEAD
-              { dimColor: true },
+              { color: THEME.textSecondary },
               `Transcript (${turns.length} turns)`,
             ),
             h(
               Text,
-              { dimColor: true },
-              composing ? '←/→ ↑/↓ Home/End: move cursor' : effectiveScroll > 0 ? `+${effectiveScroll} lines · PgUp/PgDn` : 'PgUp/PgDn scroll · h back',
-=======
-              { color: THEME.textSecondary },
-              activity?.activeStep
-                ? `Transcript (${turns.length} turns) · ${truncateText(activity.activeStep, 32)}`
-                : `Transcript (${turns.length} turns)`,
-            ),
-            h(
-              Text,
               { color: THEME.textDim },
-              effectiveScroll > 0 ? `+${effectiveScroll} lines · PgUp/PgDn` : 'PgUp/PgDn scroll · h back',
->>>>>>> relie/goal-130-b56
+              composing ? '←/→ ↑/↓ Home/End: move cursor' : effectiveScroll > 0 ? `+${effectiveScroll} lines · PgUp/PgDn` : 'PgUp/PgDn scroll · h back',
             ),
           ),
           batchPlan
@@ -617,18 +517,13 @@ export function SessionChatPane({
               : visibleTranscript.map((line) =>
                   h(
                     Text,
-<<<<<<< HEAD
                     {
                       key: line.key,
                       wrap: 'truncate-end',
                       dimColor: Boolean(line.dim),
-                      color: line.textColor,
+                      color: line.textColor ?? (line.dim ? THEME.textDim : THEME.text),
                     },
                     h(Text, { bold: line.isHeader, color: line.roleColor }, line.spinner ? h(Spinner) : line.roleLabel),
-=======
-                    { key: line.key, wrap: 'truncate-end', color: line.dim ? THEME.textDim : THEME.text },
-                    h(Text, { bold: line.isHeader, color: line.roleColor }, line.roleLabel),
->>>>>>> relie/goal-130-b56
                     line.text,
                   ),
                 ),
@@ -636,47 +531,26 @@ export function SessionChatPane({
         )
       : h(
           Box,
-<<<<<<< HEAD
           { flexDirection: 'column', height: Math.max(1, paneHeight - composerHeight - 2), overflow: 'hidden' },
-          h(Text, { dimColor: true }, emptyMessage),
-=======
-          { flexDirection: 'column', height: paneHeight - composerHeight - 2 },
           h(Text, { color: THEME.textMuted }, emptyMessage),
->>>>>>> relie/goal-130-b56
         ),
     h(SuggestionList, { lines: popupLines }),
     h(
       Box,
       {
-<<<<<<< HEAD
         flexDirection: 'column',
-        borderStyle: 'single',
-        borderColor: composing ? 'cyan' : 'gray',
-=======
         borderStyle: 'round',
         borderColor: composing ? THEME.accent : THEME.border,
->>>>>>> relie/goal-130-b56
         paddingX: 1,
         height: composerHeight,
         overflow: 'hidden',
       },
-<<<<<<< HEAD
       visibleComposerLines.map((lineText, idx) =>
         h(
           Text,
-          { key: `comp-${idx}`, wrap: 'truncate-end', color: composing ? 'white' : 'gray' },
+          { key: `comp-${idx}`, wrap: 'truncate-end', color: composing ? THEME.text : THEME.textDim },
           lineText,
         ),
-=======
-      h(
-        Text,
-        { wrap: 'truncate-end', color: composing ? THEME.text : THEME.textDim },
-        composing
-          ? `> ${truncateText(draft, Math.max(10, width - 10))}█`
-          : draft
-            ? `> ${truncateText(draft, Math.max(10, width - 10))} (Enter send)`
-            : 'Press i to type · Enter send · h back',
->>>>>>> relie/goal-130-b56
       ),
     ),
   );
@@ -801,13 +675,8 @@ export function SessionsView({
               {
                 key: s.id ?? `sess-${row.index}`,
                 bold: isSelected,
-<<<<<<< HEAD
-                color: isSelected ? (focusPane === 'left' ? 'black' : 'white') : undefined,
-                backgroundColor: isSelected ? (focusPane === 'left' ? 'white' : 'gray') : undefined,
-=======
                 color: isSelected ? THEME.activeText : THEME.text,
                 backgroundColor: isSelected ? THEME.activeFill : undefined,
->>>>>>> relie/goal-130-b56
                 wrap: 'truncate-end',
               },
               h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),

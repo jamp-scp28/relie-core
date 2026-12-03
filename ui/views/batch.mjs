@@ -1,39 +1,11 @@
 import React, { createElement as h, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { getBatch, listBatches } from '../../src/infra/db/batches.mjs';
-<<<<<<< HEAD
 import { summarizeBatch } from '../../src/domain/batches.mjs';
 import { listBatchPlans, openBatchDraft } from '../../src/app/batch-draft.mjs';
 import { batchDraftKey, batchLaunchRequest, renderBatchDraft } from '../../src/app/views/batch.mjs';
-
-const STATUS_COLORS = {
-  running: 'green',
-  working: 'green',
-  done: 'cyan',
-  completed: 'cyan',
-  merged: 'cyan',
-  passed: 'green',
-  approved: 'green',
-  reviewing: 'yellow',
-  waiting: 'yellow',
-  pending: 'yellow',
-  queued: 'yellow',
-  draft: 'magenta',
-  idle: 'gray',
-  cancelled: 'gray',
-  aborted: 'gray',
-  failed: 'red',
-  error: 'red',
-  rejected: 'red',
-};
-
-function statusColor(status) {
-  return STATUS_COLORS[String(status ?? '').toLowerCase()] ?? 'white';
-}
-=======
 import { getDataVersion } from '../../src/infra/db/mod.mjs';
 import { THEME, statusColor } from '../theme.mjs';
->>>>>>> relie/goal-130-b56
 
 function truncateText(str, max) {
   if (!str) return '';
@@ -143,39 +115,25 @@ function BatchListPane({ batches, selectedIndex, focused, width, height }) {
       h(Text, { color: THEME.textDim }, focused ? '[active]' : ''),
     ),
     batches.length === 0
-<<<<<<< HEAD
-      ? h(Text, { dimColor: true }, 'No batches found. Run /batch-plan in a session to draft one.')
-=======
-      ? h(Text, { color: THEME.textDim }, 'No batches found. Press n to draft a batch.')
->>>>>>> relie/goal-130-b56
+      ? h(Text, { color: THEME.textDim }, 'No batches found. Run /batch-plan in a session to draft one.')
       : slice.map((batch, idx) => {
           const actualIdx = start + idx;
           const isSelected = actualIdx === selectedIndex;
           const counts = summarizeTasks(batch.tasks);
-<<<<<<< HEAD
           const label = isPlan(batch)
             ? `[plan] ${batch.title} (${counts.total} tasks)`
             : `#${batch.id} [${batch.status}] ${batch.title || 'Untitled'} (${counts.done}/${counts.total})`;
-=======
-          const statusTag = `[${batch.status}]`;
-          const rest = `#${batch.id} ${statusTag} ${batch.title || 'Untitled'} (${counts.done}/${counts.total})`;
->>>>>>> relie/goal-130-b56
           return h(
             Text,
             {
               key: batch.id ?? actualIdx,
               bold: isSelected,
-<<<<<<< HEAD
-              color: isSelected ? (focused ? 'black' : 'white') : undefined,
-              backgroundColor: isSelected ? (focused ? 'white' : 'gray') : undefined,
-=======
               color: isSelected ? THEME.activeText : THEME.text,
               backgroundColor: isSelected ? THEME.activeFill : undefined,
->>>>>>> relie/goal-130-b56
               wrap: 'truncate-end',
             },
             h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
-            truncateText(rest, Math.max(10, width - 6)),
+            truncateText(label, Math.max(10, width - 6)),
           );
         }),
   );
@@ -263,11 +221,7 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
     h(
       Box,
       { gap: 1 },
-<<<<<<< HEAD
-      h(Text, { bold: true, color: 'cyan' }, isPlan(batch) ? 'Batch plan' : `Batch #${batch.id}`),
-=======
-      h(Text, { bold: true, color: THEME.accent }, `Batch #${batch.id}`),
->>>>>>> relie/goal-130-b56
+      h(Text, { bold: true, color: THEME.accent }, isPlan(batch) ? 'Batch plan' : `Batch #${batch.id}`),
       h(Text, { color: statusColor(batch.status), bold: true }, `[${batch.status}]`),
       batch.goalId != null ? h(Text, { color: THEME.textSecondary }, `Goal #${batch.goalId}`) : null,
       batch.project ? h(Text, { color: THEME.accent }, `@${batch.project}`) : null,
@@ -286,11 +240,7 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
     ),
     h(
       Text,
-<<<<<<< HEAD
-      { dimColor: true, wrap: 'truncate-end' },
-=======
-      { color: THEME.textDim },
->>>>>>> relie/goal-130-b56
+      { color: THEME.textDim, wrap: 'truncate-end' },
       `Tasks: ${counts.done}/${counts.total} done · ${counts.running} running · ${counts.pending} pending · ${counts.failed} failed`,
     ),
     latestReview
@@ -300,18 +250,14 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
           `Review r${latestReview.round} [${latestReview.verdict || latestReview.status}]: ${truncateText(latestReview.summary, maxLine - 24)}`,
         )
       : null,
-<<<<<<< HEAD
     actionKeys.length > 0
       ? h(
           Text,
-          { bold: true, color: 'yellow', wrap: 'truncate-end' },
+          { bold: true, color: THEME.warning, wrap: 'truncate-end' },
           actionKeys.map((k) => `${k}: ${BATCH_ACTIONS[k].label}`).join(' · '),
         )
       : null,
-    h(Box, { marginTop: spacer }, h(Text, { bold: true, color: focused ? 'cyan' : 'white' }, `Items (${tasks.length}):`)),
-=======
-    h(Box, { marginTop: 1 }, h(Text, { bold: true, color: focused ? THEME.accent : THEME.text }, `Items (${tasks.length}):`)),
->>>>>>> relie/goal-130-b56
+    h(Box, { marginTop: spacer }, h(Text, { bold: true, color: focused ? THEME.accent : THEME.text }, `Items (${tasks.length}):`)),
     tasks.length === 0
       ? h(Text, { color: THEME.textDim }, 'No tasks in this batch.')
       : taskSlice.map((task, idx) => {
@@ -324,13 +270,8 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
             {
               key: task.id ?? actualIdx,
               bold: isSelected && focused,
-<<<<<<< HEAD
-              color: isSelected && focused ? 'black' : statusColor(task.status),
-              backgroundColor: isSelected && focused ? 'white' : undefined,
-=======
               color: isSelected && focused ? THEME.activeText : statusColor(task.status),
               backgroundColor: isSelected && focused ? THEME.activeFill : undefined,
->>>>>>> relie/goal-130-b56
               wrap: 'truncate-end',
             },
             h(Text, { color: isSelected && focused ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
@@ -695,17 +636,10 @@ export function BatchView({
       { paddingX: 1, justifyContent: 'space-between' },
       h(
         Text,
-<<<<<<< HEAD
-        embedded && statusMessage ? { color: 'yellow', wrap: 'truncate-end' } : { dimColor: true, wrap: 'truncate-end' },
+        embedded && statusMessage ? { color: THEME.warning, wrap: 'truncate-end' } : { color: THEME.textDim, wrap: 'truncate-end' },
         embedded
           ? statusMessage || 'j/k: move · Enter/l: tasks · e: detail · n: launch plan · h/Esc: back'
           : '↑/↓ j/k: move · Tab/Enter: inspect items · e: task detail · n: launch plan · q/Esc: close',
-=======
-        { color: THEME.textDim, wrap: 'truncate-end' },
-        embedded
-          ? 'j/k move · l/Enter tasks · e detail · n draft · L launch · h/Esc back'
-          : 'j/k move · Tab/Enter tasks · e detail · n draft · L launch · r refresh · q/Esc close',
->>>>>>> relie/goal-130-b56
       ),
     ),
   );

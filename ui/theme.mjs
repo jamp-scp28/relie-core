@@ -27,10 +27,10 @@ export const THEME = Object.freeze({
 export const BORDERS = Object.freeze({
   panel: Object.freeze({ borderStyle: 'single', borderColor: THEME.border }),
   focused: Object.freeze({ borderStyle: 'single', borderColor: THEME.accent }),
-  header: Object.freeze({ borderStyle: 'rounded', borderColor: THEME.border }),
-  modal: Object.freeze({ borderStyle: 'rounded', borderColor: THEME.accent }),
-  warning: Object.freeze({ borderStyle: 'rounded', borderColor: THEME.warning }),
-  error: Object.freeze({ borderStyle: 'rounded', borderColor: THEME.error }),
+  header: Object.freeze({ borderStyle: 'round', borderColor: THEME.border }),
+  modal: Object.freeze({ borderStyle: 'round', borderColor: THEME.accent }),
+  warning: Object.freeze({ borderStyle: 'round', borderColor: THEME.warning }),
+  error: Object.freeze({ borderStyle: 'round', borderColor: THEME.error }),
 });
 
 export const SPACING = Object.freeze({

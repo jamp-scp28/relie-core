@@ -75,14 +75,6 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
 
   return h(
     Box,
-<<<<<<< HEAD
-    { borderStyle: 'round', borderColor: 'cyan', paddingX: 1, height: 3, overflow: 'hidden', justifyContent: 'space-between' },
-    h(
-      Box,
-      { gap: 1 },
-      h(Text, { bold: true, color: 'cyan', wrap: 'truncate-end' }, '◆ relie-ui'),
-      h(Text, { dimColor: true }, '│'),
-=======
     {
       width: cols,
       justifyContent: 'center',
@@ -92,7 +84,6 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
       Box,
       { gap: SPACING.gap },
       h(Text, { bold: true, color: THEME.accent, wrap: 'truncate-end' }, 'relie-ui'),
->>>>>>> relie/goal-130-b56
       TABS.map((t, i) => {
         const active = !overlay && t === tab;
         const count =
@@ -129,13 +120,8 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
         Text,
         {
           bold: overlay === 'batch',
-<<<<<<< HEAD
-          color: overlay === 'batch' ? 'black' : 'gray',
-          backgroundColor: overlay === 'batch' ? 'white' : undefined,
-=======
           color: overlay === 'batch' ? THEME.accent : THEME.textDim,
           backgroundColor: overlay === 'batch' ? THEME.activeFill : undefined,
->>>>>>> relie/goal-130-b56
           wrap: 'truncate-end',
         },
         ' B:batches ',
@@ -223,13 +209,7 @@ function BoardPane({ proposals, selectedIndex, width, height }) {
           Text,
           {
             key: item.id ?? idx,
-<<<<<<< HEAD
-            bold: isSelected,
-            color: isSelected ? 'black' : undefined,
-            backgroundColor: isSelected ? 'white' : undefined,
-=======
             backgroundColor: isSelected ? THEME.activeFill : undefined,
->>>>>>> relie/goal-130-b56
             wrap: 'truncate-end',
           },
           h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
@@ -548,16 +528,11 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
     { isActive: !overlay && !inputCaptured },
   );
 
-<<<<<<< HEAD
   // Keep rendered height strictly below stdout.rows - 1 so Ink's trailing
   // newline never touches the bottom terminal row (preventing Windows ConPTY
   // scroll/erase flicker) and Ink uses incremental log-update.
   const renderHeight = rows > 2 ? rows - 2 : 1;
-  const bodyHeight = Math.max(1, renderHeight - 4);
-=======
-  const renderHeight = Math.max(12, rows - 2);
-  const bodyHeight = Math.max(10, renderHeight - 3);
->>>>>>> relie/goal-130-b56
+  const bodyHeight = Math.max(1, renderHeight - 3);
 
   let body;
   if (overlay === 'approvals') {
@@ -658,11 +633,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
 
   return h(
     Box,
-<<<<<<< HEAD
-    { flexDirection: 'column', width: cols, height: renderHeight, overflow: 'hidden' },
-=======
-    { flexDirection: 'column', width: cols, height: renderHeight, backgroundColor: THEME.base },
->>>>>>> relie/goal-130-b56
+    { flexDirection: 'column', width: cols, height: renderHeight, overflow: 'hidden', backgroundColor: THEME.base },
     h(Header, {
       workspace,
       tab,
@@ -680,20 +651,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
     body,
     h(
       Box,
-<<<<<<< HEAD
-      { paddingX: 1, height: 1, overflow: 'hidden', justifyContent: 'space-between' },
-      h(
-        Text,
-        { dimColor: true, wrap: 'truncate-end' },
-        truncateText('1-4 or Tab: tabs · A: approvals · B: batches · r: refresh · q: quit', Math.max(16, cols - 48)),
-      ),
-      h(
-        Box,
-        { gap: 2 },
-        statusMessage ? h(Text, { color: 'green', wrap: 'truncate-end' }, truncateText(statusMessage, 28)) : null,
-        h(Text, { dimColor: true, wrap: 'truncate-end' }, `${mode} · v${version}`),
-=======
-      { paddingX: SPACING.panelPaddingX, justifyContent: 'space-between', width: cols },
+      { paddingX: SPACING.panelPaddingX, height: 1, overflow: 'hidden', justifyContent: 'space-between', width: cols },
       h(
         Text,
         { wrap: 'truncate-end' },
@@ -706,9 +664,8 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
       h(
         Box,
         { gap: SPACING.md },
-        statusMessage ? h(Text, { color: THEME.success }, truncateText(statusMessage, 28)) : null,
-        h(Text, { color: THEME.textDim }, `${mode} · v${version}`),
->>>>>>> relie/goal-130-b56
+        statusMessage ? h(Text, { color: THEME.success, wrap: 'truncate-end' }, truncateText(statusMessage, 28)) : null,
+        h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, `${mode} · v${version}`),
       ),
     ),
   );

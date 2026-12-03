@@ -102,28 +102,6 @@ function ApprovalList({ approvals, cursor, focused = true, width, height }) {
           const preview = oneLine(approvalPreview(item), textBudget);
 
           return h(
-<<<<<<< HEAD
-            Box,
-            { key: item.id ?? actualIdx, gap: 1 },
-            h(
-              Text,
-              {
-                bold: selected,
-                color: selected ? 'black' : badgeColor,
-                backgroundColor: selected ? 'white' : undefined,
-              },
-              `${selected ? '\u203a' : ' '} ${badge}`,
-            ),
-            h(
-              Text,
-              {
-                bold: selected,
-                color: selected ? 'white' : undefined,
-                wrap: 'truncate-end',
-              },
-              session ? `${preview} (${oneLine(session, 16)})` : preview,
-            ),
-=======
             Text,
             {
               key: item.id ?? actualIdx,
@@ -135,7 +113,6 @@ function ApprovalList({ approvals, cursor, focused = true, width, height }) {
             h(Text, { color: selected ? THEME.accent : THEME.textDim }, selected ? '▎ ' : '  '),
             h(Text, { bold: selected, color: badgeColor }, badge),
             ` ${session ? `${preview} (${oneLine(session, 16)})` : preview}`,
->>>>>>> relie/goal-130-b56
           );
         }),
   );
@@ -170,13 +147,8 @@ function QuestionDetail({ item, question, optionCursor, selectedIndices, replyMo
           {
             key: idx,
             bold: focused,
-<<<<<<< HEAD
-            color: focused ? 'black' : undefined,
-            backgroundColor: focused ? 'white' : undefined,
-=======
             color: focused ? THEME.activeText : THEME.text,
             backgroundColor: focused ? THEME.activeFill : undefined,
->>>>>>> relie/goal-130-b56
             wrap: 'truncate-end',
           },
           h(Text, { color: focused ? THEME.accent : THEME.textDim }, focused ? '▎ ' : '  '),
@@ -187,13 +159,8 @@ function QuestionDetail({ item, question, optionCursor, selectedIndices, replyMo
         Text,
         {
           bold: !replyMode && clampedOptCursor === optCount,
-<<<<<<< HEAD
-          color: !replyMode && clampedOptCursor === optCount ? 'black' : 'gray',
-          backgroundColor: !replyMode && clampedOptCursor === optCount ? 'white' : undefined,
-=======
           color: !replyMode && clampedOptCursor === optCount ? THEME.activeText : THEME.textSecondary,
           backgroundColor: !replyMode && clampedOptCursor === optCount ? THEME.activeFill : undefined,
->>>>>>> relie/goal-130-b56
         },
         h(
           Text,
