@@ -5,6 +5,7 @@ import { basename, extname, join } from 'node:path';
 import { buildBrief } from '../app/brief.mjs';
 import { buildTurnNote } from '../app/turn-note.mjs';
 import { resolveGrants } from '../domain/grants.mjs';
+import { isDisallowedByEffects } from '../domain/command-policy.mjs';
 import { isClosed, isOpen } from '../domain/goals.mjs';
 import { clearActivity, readActivity } from './activity.mjs';
 import { createApi, modelSettingKey, RelieApiError } from './api.mjs';
@@ -397,6 +398,7 @@ export function createStandaloneApi({
   const allowCommand = typeof unattended?.allowCommand === 'function' ? unattended.allowCommand : null;
   const allowAgy = unattended?.allowAgy === true;
   const pendingWaiters = new Map();
+  const sessionEffects = new Map();
   const approvalTimeoutMs = resolveApprovalTimeoutMs(env);
 
   const registerWaiter = (sessionId, cancelFn) => {
@@ -433,22 +435,31 @@ export function createStandaloneApi({
     const id = requestId != null && requestId !== '' ? String(requestId) : randomUUID();
     const resolvedTool = toolName ?? request?.tool_name ?? null;
     const resolvedInput = input ?? request?.input ?? {};
+    const command = extractShellCommand(resolvedTool, resolvedInput);
 
-    if (isUnattended && allowCommand) {
-      const command = extractShellCommand(resolvedTool, resolvedInput);
-      if (command !== null) {
-        let allowed = false;
-        try {
-          allowed = Boolean(await allowCommand(command));
-        } catch {
-          allowed = false;
-        }
-        if (allowed) {
-          return {
-            behavior: 'allow',
-            updatedInput: resolvedInput && typeof resolvedInput === 'object' ? resolvedInput : {},
-          };
-        }
+    const effectDenyReason = isDisallowedByEffects({
+      toolName: resolvedTool,
+      input: resolvedInput,
+      command,
+      effects: sessionEffects.get(sid) ?? null,
+      workspace,
+    });
+    if (effectDenyReason) {
+      return { behavior: 'deny', message: effectDenyReason };
+    }
+
+    if (isUnattended && allowCommand && command !== null) {
+      let allowed = false;
+      try {
+        allowed = Boolean(await allowCommand(command));
+      } catch {
+        allowed = false;
+      }
+      if (allowed) {
+        return {
+          behavior: 'allow',
+          updatedInput: resolvedInput && typeof resolvedInput === 'object' ? resolvedInput : {},
+        };
       }
     }
 
@@ -705,7 +716,7 @@ export function createStandaloneApi({
     return { dirs, note };
   };
 
-  const startGoalSession = async (goalId, { prompt = '', engine = null, model = null } = {}) => {
+  const startGoalSession = async (goalId, { prompt = '', engine = null, model = null, stepEffects = null } = {}) => {
     const resolvedEngine = engine || 'claude';
     if (isUnattended) assertUnattendedEngine(resolvedEngine, allowAgy);
     const goal = requireGoal(db, goalId);
@@ -750,6 +761,9 @@ export function createStandaloneApi({
       goalId: goal.id,
       includeGoalContext: true,
     });
+    if (Array.isArray(stepEffects)) {
+      sessionEffects.set(id, stepEffects);
+    }
     const sendOpts = { dirs };
     if (resolvedModel) sendOpts.model = resolvedModel;
     if (note) sendOpts.note = note;

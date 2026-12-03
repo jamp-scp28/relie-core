@@ -8,6 +8,13 @@ import { createFixture } from './fixtures/schema.mjs';
 import { buildTurnNote } from '../src/app/turn-note.mjs';
 import { planGoal, planGoals } from '../src/app/autopilot.mjs';
 import { runWorker } from '../src/app/worker.mjs';
+import {
+  matchesHardStop,
+  matchesOutcomeStop,
+  parseLoopDecision,
+  parseLoopOutcomes,
+} from '../src/domain/coordinator.mjs';
+import { isDisallowedByEffects } from '../src/domain/command-policy.mjs';
 import { addGoal, addNote, getGoal, setGoalStatus, updateGoal } from '../src/infra/db/goals.mjs';
 import {
   attachGoalLoop,
@@ -560,6 +567,100 @@ describe('coordinator runtime wiring', () => {
       assert.match(coordPrompt, /## Recent Goal Sessions\n- \[idle\] Plan session: Agreed plan: use CSS vars and modularize footer/);
       assert.equal(getGoalLoop(db, goalId).state.resumedByUser, false);
       assert.equal(getGoalLoop(db, goalId).currentStep, 1);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('uses declared effects for hard stops, skips guardrail text, enforces read-only permissions, and pauses on reported outcomes', async () => {
+    // 1. Declared effects: ['read'] ignores guardrail text ("no commit", "ticket mismatch", etc.)
+    const readDecision = parseLoopDecision(
+      '<loop-decision>{"action":"continue","step":0,"effects":["read"],"nextPrompt":"Read-only impact analysis. Do no commit; stop if ticket mismatch or blocking finding.","reason":"Inspect"}</loop-decision>',
+    );
+    assert.deepEqual(readDecision.effects, ['read']);
+    assert.equal(
+      matchesHardStop(
+        { effects: readDecision.effects, nextPrompt: readDecision.nextPrompt, reason: readDecision.reason },
+        ['commit', 'git push', 'merge', 'promote to prod', 'write', 'ticket mismatch'],
+      ),
+      false,
+    );
+
+    // 2. Declared effects: ['commit'] triggers hard stop
+    assert.equal(
+      matchesHardStop(
+        { effects: ['commit'], nextPrompt: 'Save work', reason: 'Ready' },
+        ['commit', 'git push'],
+      ),
+      true,
+    );
+
+    // 3. Fallback (no effects field): "no commit" is negated, "commit changes" triggers
+    assert.equal(matchesHardStop({ nextPrompt: 'Inspect only, no commit' }, ['commit']), false);
+    assert.equal(matchesHardStop({ nextPrompt: 'Please commit the changes' }, ['commit']), true);
+
+    // 4. Tool permissions back up declared effects
+    assert.match(
+      isDisallowedByEffects({ toolName: 'Bash', command: 'git commit -m "x"', effects: ['read'], workspace: '/ws' }),
+      /commit/,
+    );
+    assert.match(
+      isDisallowedByEffects({ toolName: 'Bash', command: 'git push', effects: ['read'], workspace: '/ws' }),
+      /push/,
+    );
+    assert.match(
+      isDisallowedByEffects({ toolName: 'Write', input: { file_path: '/ws/src/foo.mjs' }, effects: ['read'], workspace: '/ws' }),
+      /library\//,
+    );
+    assert.equal(
+      isDisallowedByEffects({ toolName: 'Write', input: { file_path: '/ws/library/Engineering/plan.md' }, effects: ['read'], workspace: '/ws' }),
+      null,
+    );
+
+    // 5. Outcomes reported by a step session pause the loop after the step finishes
+    const parsedOutcomes = parseLoopOutcomes(
+      'Checked repo.\n<loop-outcome>{"outcome":"ticket_mismatch","reason":"Wrong repo"}</loop-outcome>',
+    );
+    assert.deepEqual(parsedOutcomes, ['ticket_mismatch']);
+    assert.equal(matchesOutcomeStop(parsedOutcomes, ['ticket mismatch']), 'ticket_mismatch');
+
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      const { goalId } = seedLoopGoal(db);
+      const runner = makeFakeRunner({
+        onSend: async ({ id, prompt }) => {
+          if (prompt.includes('You are the goal loop coordinator')) {
+            addTurn(db, {
+              session: id,
+              role: 'assistant',
+              text: '<loop-decision>{"action":"continue","step":0,"effects":["read"],"nextPrompt":"Inspect impact, no commit, stop if ticket mismatch","reason":"Read first"}</loop-decision>',
+            });
+          } else {
+            addTurn(db, {
+              session: id,
+              role: 'assistant',
+              text: 'Found mismatch.\n<loop-outcome>{"outcome":"ticket_mismatch"}</loop-outcome>',
+            });
+          }
+          return { status: 'idle', code: 0 };
+        },
+      });
+
+      await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        whenIdleOpts: { pollMs: 5, settleMs: 10 },
+        stdout: { write: () => {} },
+      });
+
+      const loop = getGoalLoop(db, goalId);
+      assert.equal(runner.sent.length, 2);
+      assert.equal(loop.state.paused, true);
+      assert.match(loop.state.pauseReason, /ticket_mismatch/);
     } finally {
       db.close();
       rmSync(ws, { recursive: true, force: true });

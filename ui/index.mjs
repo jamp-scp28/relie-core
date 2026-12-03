@@ -331,6 +331,8 @@ function CockpitApp({
         await runApiAction((a) => a.updateGoal(goal.id, { status: 'dropped' }), `Goal #${goal.id} dropped.`);
       } else if (action === 'resume') {
         await runApiAction((a) => a.resumeGoal(goal.id), `Goal #${goal.id} resumed.`);
+      } else if (action === 'pause') {
+        await runApiAction((a) => a.pauseGoal(goal.id), `Goal #${goal.id} paused.`);
       } else if (action === 'run-pending') {
         await runApiAction(async (a) => {
           await a.resumeGoal(goal.id);
@@ -385,6 +387,11 @@ function CockpitApp({
         await runApiAction(
           (a) => a.updateGoal(goal.id, { doneWhen: goal.doneWhen }),
           `Goal #${goal.id} "done when" saved.`,
+        );
+      } else if (action === 'set-rules') {
+        await runApiAction(
+          (a) => a.updateGoal(goal.id, { rules: goal.rules }),
+          `Goal #${goal.id} orchestrator rules saved.`,
         );
       } else if (action === 'add-note') {
         setStatusMessage(`Use relie goal note ${goal.id} to add notes.`);

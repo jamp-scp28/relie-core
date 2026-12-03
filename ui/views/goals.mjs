@@ -757,6 +757,10 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
       goal.doneWhen
         ? h(Text, { color: THEME.text, wrap: 'wrap' }, truncateText(goal.doneWhen, maxLineWidth * 2))
         : h(Text, { color: THEME.textDim }, isClosed(goal.status) ? '  not set' : '  not set. Press e to write the expected result.'),
+      h(Text, { bold: true, color: THEME.accent }, 'RULES / CONTEXT'),
+      goal.rules
+        ? h(Text, { color: THEME.text, wrap: 'wrap' }, truncateText(goal.rules, maxLineWidth * 2))
+        : h(Text, { color: THEME.textDim }, isClosed(goal.status) ? '  not set' : '  not set. Press R (or L -> r) to add orchestrator rules/context.'),
     ),
     h(
       Text,
@@ -1007,18 +1011,18 @@ function GoalDrillDown({
   let actionHints;
   if (!isFocused) {
     actionHints = closed
-      ? 'l:focus · Enter:open · a:autopilot · L:loop · v:chat'
-      : `l:focus · Enter:open · d:done · x:drop · a:autopilot · ${pinHint} · L:loop · S:session · v:chat`;
+      ? 'l:focus · Enter:open · a:autopilot · L:loop · R:rules · v:chat'
+      : `l:focus · Enter:open · d:done · x:drop · a:autopilot · p:pause · ${pinHint} · L:loop · R:rules · S:session · v:chat`;
   } else if (section === 'batches') {
     actionHints = '1-5:tab · h/Esc:back';
   } else if (section === 'overview' && selectedOverview?.type === 'gate') {
-    actionHints = `1-5:tab · j/k:hop · Enter:gates · a:approve · x:dismiss · ${pinHint} · L:loop · h/Esc:back`;
+    actionHints = `1-5:tab · j/k:hop · Enter:gates · a:approve · x:dismiss · ${pinHint} · L:loop · R:rules · h/Esc:back`;
   } else if (section === 'overview' && selectedOverview?.type === 'session') {
-    actionHints = `1-5:tab · j/k:hop · Enter/v:chat · n/S:launch · x:dismiss · ${pinHint} · L:loop · h/Esc:back`;
+    actionHints = `1-5:tab · j/k:hop · Enter/v:chat · n/S:launch · x:dismiss · ${pinHint} · L:loop · R:rules · h/Esc:back`;
   } else {
     actionHints = closed
-      ? '1-5:tab · h/Esc:back · Enter:open · a:autopilot · L:loop · v:chat'
-      : `1-5:tab · h/Esc:back · Enter:open · d:done · x:drop · a:autopilot · ${pinHint} · L:loop · S:session · v:chat`;
+      ? '1-5:tab · h/Esc:back · Enter:open · a:autopilot · L:loop · R:rules · v:chat'
+      : `1-5:tab · h/Esc:back · Enter:open · d:done · x:drop · a:autopilot · p:pause · ${pinHint} · L:loop · R:rules · S:session · v:chat`;
   }
 
   const isBatches = section === 'batches';
@@ -1151,7 +1155,37 @@ function DoneWhenPane({ goal, onSave, onCancel, width, height }) {
   );
 }
 
-function LoopPickerPane({ db, goal, currentLoop = null, onDone, onCancel, onStatus, width, height }) {
+function RulesPane({ goal, onSave, onCancel, width, height }) {
+  const field = useTextField(width - 4);
+  useEffect(() => {
+    field.setText(goal.rules ?? '');
+  }, [goal.id]);
+
+  useInput((input, key) => {
+    if (key.escape) onCancel();
+    else if (key.return) onSave(field.text.trim());
+    else if (field.handleKey(input, key)) return;
+    else if (input && !key.ctrl && !key.meta && !key.tab) field.insert(input);
+  });
+
+  return h(
+    Box,
+    {
+      flexDirection: 'column',
+      width,
+      height,
+      overflow: 'hidden',
+      borderStyle: 'round',
+      borderColor: THEME.accent,
+      paddingX: SPACING.panelPaddingX,
+    },
+    h(Text, { bold: true, color: THEME.accent, wrap: 'truncate-end' }, `ORCHESTRATOR RULES & CONTEXT · #${goal.id} ${goal.shortTitle || goal.title}`),
+    h(Text, { color: THEME.textDim }, 'Rules/context injected into every loop & session turn. Enter:save · Esc:cancel'),
+    field.lines(true, Math.max(3, height - 5)).map((line, i) => h(Text, { key: i, color: THEME.text }, line)),
+  );
+}
+
+function LoopPickerPane({ db, goal, currentLoop = null, onDone, onCancel, onEditRules, onStatus, width, height }) {
   const templates = useMemo(() => {
     if (!db) return [];
     try {
@@ -1183,6 +1217,10 @@ function LoopPickerPane({ db, goal, currentLoop = null, onDone, onCancel, onStat
   useInput((input, key) => {
     if (key.escape || input === 'h' || key.leftArrow) {
       onCancel?.();
+      return;
+    }
+    if (input === 'r') {
+      onEditRules?.();
       return;
     }
     if (key.downArrow || input === 'j') {
@@ -1311,7 +1349,10 @@ function LoopPickerPane({ db, goal, currentLoop = null, onDone, onCancel, onStat
           )
         : null,
     ),
-    h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, 'j/k:select · Enter:pin/detach · Esc:cancel'),
+    goal?.rules
+      ? h(Text, { color: THEME.textSecondary, wrap: 'truncate-end' }, `Rules: ${truncateText(goal.rules, Math.max(10, maxLineWidth - 7))}`)
+      : h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, 'Rules: (not set — press r to add orchestrator rules/context)'),
+    h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, 'j/k:select · Enter:pin/detach · r:rules · Esc:cancel'),
   );
 }
 
@@ -1787,6 +1828,7 @@ export function GoalsView({
   const [loopPickerGoal, setLoopPickerGoal] = useState(null);
   const [loopTick, setLoopTick] = useState(0);
   const [doneWhenGoal, setDoneWhenGoal] = useState(null);
+  const [rulesGoal, setRulesGoal] = useState(null);
   const [confirmClose, setConfirmClose] = useState(null);
   const selectedIdRef = useRef(null);
 
@@ -1928,8 +1970,8 @@ export function GoalsView({
   }, [currentGoal?.id]);
 
   useEffect(() => {
-    onInputCapture?.(Boolean(newComposeMode) || Boolean(loopPickerGoal) || Boolean(doneWhenGoal) || Boolean(confirmClose) || chatCapturing);
-  }, [newComposeMode, loopPickerGoal, doneWhenGoal, confirmClose, chatCapturing, onInputCapture]);
+    onInputCapture?.(Boolean(newComposeMode) || Boolean(loopPickerGoal) || Boolean(doneWhenGoal) || Boolean(rulesGoal) || Boolean(confirmClose) || chatCapturing);
+  }, [newComposeMode, loopPickerGoal, doneWhenGoal, rulesGoal, confirmClose, chatCapturing, onInputCapture]);
 
   const rightSession =
     explicitActiveSession ?? (listMode === 'sessions' ? selectedSidebarSession : null);
@@ -2095,6 +2137,12 @@ export function GoalsView({
           } else if (input === 'e' && currentGoal && !isClosed(currentGoal.status)) {
             onClearActiveSession?.();
             setDoneWhenGoal(currentGoal);
+          } else if (input === 'R' && currentGoal && !isClosed(currentGoal.status)) {
+            onClearActiveSession?.();
+            setRulesGoal(currentGoal);
+            setFocusPane('right');
+          } else if (input === 'p' && currentGoal && !isClosed(currentGoal.status)) {
+            onAction?.('pause', currentGoal);
           } else if (input === 'L' && currentGoal) {
             onClearActiveSession?.();
             setLoopPickerGoal(currentGoal);
@@ -2186,6 +2234,12 @@ export function GoalsView({
         onClearActiveSession?.();
         setDoneWhenGoal(currentGoal);
         setFocusPane('right');
+      } else if (input === 'R' && currentGoal && !isClosed(currentGoal.status)) {
+        onClearActiveSession?.();
+        setRulesGoal(currentGoal);
+        setFocusPane('right');
+      } else if (input === 'p' && currentGoal && !isClosed(currentGoal.status)) {
+        onAction?.('pause', currentGoal);
       } else if (input === 'L' && currentGoal) {
         onClearActiveSession?.();
         setLoopPickerGoal(currentGoal);
@@ -2202,7 +2256,7 @@ export function GoalsView({
         setFocusPane('right');
       }
     },
-    { isActive: !chatCapturing && !newComposeMode && !loopPickerGoal && !doneWhenGoal },
+    { isActive: !chatCapturing && !newComposeMode && !loopPickerGoal && !doneWhenGoal && !rulesGoal },
   );
 
   const remainingHeight = Math.max(12, height - 3);
@@ -2282,12 +2336,35 @@ export function GoalsView({
             width: rightWidth,
             height: upperHeight,
           })
+        : rulesGoal
+        ? h(RulesPane, {
+            goal: rulesGoal,
+            onSave: (text) => {
+              setRulesGoal(null);
+              setFocusPane('left');
+              if (collapsed) setCollapsed(false);
+              onAction?.('set-rules', { ...rulesGoal, rules: text });
+            },
+            onCancel: () => {
+              setRulesGoal(null);
+              setFocusPane('left');
+              if (collapsed) setCollapsed(false);
+            },
+            width: rightWidth,
+            height: upperHeight,
+          })
         : loopPickerGoal
         ? h(LoopPickerPane, {
             db,
             goal: loopPickerGoal,
             currentLoop: activeGoalDetails.goalLoop,
             onStatus,
+            onEditRules: () => {
+              const target = loopPickerGoal;
+              setLoopPickerGoal(null);
+              setRulesGoal(target);
+              setFocusPane('right');
+            },
             onDone: () => {
               setLoopPickerGoal(null);
               setLoopTick((t) => t + 1);

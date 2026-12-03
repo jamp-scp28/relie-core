@@ -198,3 +198,71 @@ export function isRoutineCommand(cmd) {
   }
   return parts.every(isAllowedPart);
 }
+
+const WRITE_TOOL_NAMES = new Set([
+  'write',
+  'edit',
+  'multiedit',
+  'notebookedit',
+  'write_file',
+  'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+]);
+
+/** Returns true if `filePath` targets `<workspace>/library/...` or relative `library/...`. */
+export function isPathInsideLibrary(filePath, workspace = null) {
+  if (typeof filePath !== 'string' || !filePath.trim()) return false;
+  const norm = filePath.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (norm === 'library' || norm.startsWith('library/') || norm.startsWith('./library/')) {
+    return !norm.includes('/../') && !norm.endsWith('/..');
+  }
+  if (workspace) {
+    const wsNorm = String(workspace).trim().replace(/\\/g, '/').replace(/\/+$/, '');
+    const libPrefix = `${wsNorm.toLowerCase()}/library/`;
+    if (norm.toLowerCase().startsWith(libPrefix) || norm.toLowerCase() === `${wsNorm.toLowerCase()}/library`) {
+      return !norm.slice(libPrefix.length).includes('..');
+    }
+  }
+  return false;
+}
+
+/**
+ * Enforces declared coordinator `effects` on tool requests.
+ * Returns a denial reason string if blocked, or `null` if allowed.
+ */
+export function isDisallowedByEffects({ toolName = null, input = null, command = null, effects = null, workspace = null } = {}) {
+  if (!Array.isArray(effects) || effects.length === 0) return null;
+  const set = new Set(effects);
+
+  if (typeof command === 'string' && command.trim()) {
+    if (!set.has('commit') && /\bgit\s+commit\b/i.test(command)) {
+      return 'Denied: step effects do not include "commit"';
+    }
+    if (!set.has('push') && /\bgit\s+push\b/i.test(command)) {
+      return 'Denied: step effects do not include "push"';
+    }
+    if (!set.has('merge') && /\bgit\s+merge\b/i.test(command)) {
+      return 'Denied: step effects do not include "merge"';
+    }
+    if (!set.has('delete') && /\b(?:rm\s+-|del\s+|git\s+branch\s+-D)\b/i.test(command)) {
+      return 'Denied: step effects do not include "delete"';
+    }
+  }
+
+  const toolKey = typeof toolName === 'string' ? toolName.trim().toLowerCase() : '';
+  if (WRITE_TOOL_NAMES.has(toolKey) && !set.has('write')) {
+    const targetPath =
+      input?.file_path ??
+      input?.path ??
+      input?.Path ??
+      input?.notebook_path ??
+      input?.TargetFile ??
+      '';
+    if (!isPathInsideLibrary(String(targetPath), workspace)) {
+      return 'Denied: read-only step cannot write outside library/';
+    }
+  }
+
+  return null;
+}

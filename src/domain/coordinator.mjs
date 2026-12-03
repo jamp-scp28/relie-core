@@ -7,6 +7,149 @@ const CONSECUTIVE_FAILURE_EXPR_RE =
   /^consecutive[_\s-]*failures\s*(>=|>|=)\s*(\d+)$/i;
 
 const DECISION_BLOCK_RE = /<loop-decision\b[^>]*>([\s\S]*?)<\/loop-decision>/gi;
+const OUTCOME_BLOCK_RE = /<loop-outcome\b[^>]*>([\s\S]*?)<\/loop-outcome>/gi;
+
+export const EFFECT_VOCABULARY = Object.freeze([
+  'read',
+  'write',
+  'commit',
+  'push',
+  'merge',
+  'promote',
+  'deploy',
+  'delete',
+  'goal_close',
+  'coursework_submit',
+]);
+
+const EFFECT_ALIASES = new Map([
+  ['read', 'read'],
+  ['read_only', 'read'],
+  ['readonly', 'read'],
+  ['inspect', 'read'],
+  ['write', 'write'],
+  ['edit', 'write'],
+  ['commit', 'commit'],
+  ['git_commit', 'commit'],
+  ['push', 'push'],
+  ['git_push', 'push'],
+  ['merge', 'merge'],
+  ['promote', 'promote'],
+  ['promote_to_prod', 'promote'],
+  ['prod_release', 'promote'],
+  ['deploy', 'deploy'],
+  ['delete', 'delete'],
+  ['rm', 'delete'],
+  ['goal_close', 'goal_close'],
+  ['close_goal', 'goal_close'],
+  ['coursework_submit', 'coursework_submit'],
+  ['coursework_submit_post', 'coursework_submit'],
+]);
+
+const DEFAULT_STOP_EFFECTS = new Set([
+  'merge',
+  'promote',
+  'deploy',
+  'delete',
+  'goal_close',
+  'coursework_submit',
+]);
+
+const DEFAULT_STOP_OUTCOMES = new Set([
+  'ticket_mismatch',
+  'blocking_finding',
+  'plan_deviation',
+]);
+
+export function normalizeEffectName(raw) {
+  if (typeof raw !== 'string') return null;
+  const key = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s/-]+/g, '_');
+  if (!key) return null;
+  if (EFFECT_ALIASES.has(key)) return EFFECT_ALIASES.get(key);
+  if (key.startsWith('promote_')) return 'promote';
+  return null;
+}
+
+export function normalizeEffectsList(raw) {
+  if (raw == null) return null;
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : null;
+  if (!list) return null;
+  const out = [];
+  for (const item of list) {
+    const norm = normalizeEffectName(String(item ?? ''));
+    if (norm && !out.includes(norm)) out.push(norm);
+  }
+  return out;
+}
+
+export function normalizeOutcomeName(raw) {
+  if (typeof raw !== 'string') return null;
+  const norm = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  return norm || null;
+}
+
+/**
+ * Extracts reported `<loop-outcome>...</loop-outcome>` or `outcome: ...` tokens from step output.
+ */
+export function parseLoopOutcomes(text) {
+  if (typeof text !== 'string' || !text.trim()) return [];
+  const outcomes = [];
+  const add = (val) => {
+    const norm = normalizeOutcomeName(val);
+    if (norm && !outcomes.includes(norm)) outcomes.push(norm);
+  };
+  for (const match of text.matchAll(OUTCOME_BLOCK_RE)) {
+    const inner = stripCodeFences(match[1]);
+    if (!inner) continue;
+    try {
+      const parsed = JSON.parse(inner);
+      if (typeof parsed === 'string') {
+        add(parsed);
+      } else if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.outcome === 'string') add(parsed.outcome);
+        if (Array.isArray(parsed.outcomes)) {
+          for (const item of parsed.outcomes) {
+            if (typeof item === 'string') add(item);
+          }
+        }
+      }
+    } catch {
+      add(inner);
+    }
+  }
+  const lineMatch = /^\s*outcome:\s*([a-z0-9 _-]+)\s*$/im.exec(text);
+  if (lineMatch) add(lineMatch[1]);
+  return outcomes;
+}
+
+/**
+ * Returns the first reported outcome that matches a blocking/custom stop condition, or `null`.
+ */
+export function matchesOutcomeStop(outcomes, customStops = []) {
+  if (!Array.isArray(outcomes) || outcomes.length === 0) return null;
+  const customNormalized = new Set();
+  if (Array.isArray(customStops)) {
+    for (const stop of customStops) {
+      const str = typeof stop === 'string' ? stop : stop?.label ?? stop?.id ?? '';
+      const norm = normalizeOutcomeName(str);
+      if (norm && !normalizeEffectName(str)) customNormalized.add(norm);
+    }
+  }
+  for (const outcome of outcomes) {
+    const norm = normalizeOutcomeName(outcome);
+    if (!norm) continue;
+    if (DEFAULT_STOP_OUTCOMES.has(norm) || customNormalized.has(norm)) {
+      return norm;
+    }
+  }
+  return null;
+}
 
 export const VALID_DECISION_ACTIONS = Object.freeze([
   'continue',
@@ -126,9 +269,9 @@ function matchesFailureThreshold(expr, consecutiveFailures) {
   return consecutiveFailures === threshold;
 }
 
-// "without closing the goal" or "do not merge or delete" forbids the action, so it is not a hard stop.
+// "without closing the goal", "no commit", or "do not merge or delete" forbids the action, so it is not a hard stop.
 // The negator must sit right before the mention, or chain to it with "or"/"nor" inside one clause.
-const NEGATOR = "\\b(?:without|never|do not|don't|must not|should not)";
+const NEGATOR = "\\b(?:without|never|do not|don't|must not|should not|no)";
 const NEGATED_DIRECT_RE = new RegExp(`${NEGATOR}\\s+$`, 'i');
 const NEGATED_LIST_RE = new RegExp(
   `${NEGATOR}\\s+(?:(?!(?:and|then|but)\\b)[\\w#'-]+\\s+){1,4}?(?:or|nor)\\s+$`,
@@ -190,8 +333,18 @@ function matchesCustomStop(stop, action, actionText, consecutiveFailures) {
   return false;
 }
 
+function customStopToEffect(stop) {
+  if (typeof stop === 'string') return normalizeEffectName(stop);
+  if (stop && typeof stop === 'object') {
+    return normalizeEffectName(stop.effect ?? stop.id ?? stop.label ?? '');
+  }
+  return null;
+}
+
 /**
  * Returns `true` if `action` matches any default hard stop or any entry in `customStops`.
+ * When `action.effects` is declared, only effect-based stops (and failure count) are checked;
+ * text-phrase scanning is used only as a fallback when `effects` is omitted.
  * @param {string | Record<string, unknown> | null | undefined} action
  * @param {Array<string | RegExp | Record<string, unknown> | ((action: unknown) => boolean)>} [customStops]
  * @returns {boolean}
@@ -201,18 +354,35 @@ export function matchesHardStop(action, customStops = []) {
     return false;
   }
   const { text, consecutiveFailures } = extractActionDetails(action);
-  if (!text && consecutiveFailures === null && typeof action !== 'object') {
+  const declaredEffects =
+    action && typeof action === 'object' && action.effects !== undefined
+      ? normalizeEffectsList(action.effects)
+      : null;
+
+  if (!text && consecutiveFailures === null && declaredEffects === null && typeof action !== 'object') {
+    return false;
+  }
+
+  if (consecutiveFailures !== null && consecutiveFailures >= 2) {
+    return true;
+  }
+
+  if (declaredEffects !== null) {
+    const effectSet = new Set(declaredEffects);
+    for (const eff of effectSet) {
+      if (DEFAULT_STOP_EFFECTS.has(eff)) return true;
+    }
+    if (Array.isArray(customStops)) {
+      for (const custom of customStops) {
+        if (typeof custom === 'function' && custom(action)) return true;
+        const stopEff = customStopToEffect(custom);
+        if (stopEff && effectSet.has(stopEff)) return true;
+      }
+    }
     return false;
   }
 
   for (const stop of DEFAULT_HARD_STOPS) {
-    if (
-      typeof stop.minConsecutiveFailures === 'number' &&
-      consecutiveFailures !== null &&
-      consecutiveFailures >= stop.minConsecutiveFailures
-    ) {
-      return true;
-    }
     if (text && stop.patterns.some((re) => mentions(text, re))) {
       return true;
     }
@@ -414,11 +584,14 @@ export function buildCoordinatorPrompt({
   sections.push(
     [
       '## Decision Format',
-      'Respond with a single `<loop-decision>` block containing valid JSON:',
+      'Respond with a single `<loop-decision>` block containing valid JSON.',
+      `Declare "effects" using only: ${EFFECT_VOCABULARY.join(', ')}.`,
+      'Condition stops (e.g. ticket_mismatch, blocking_finding, plan_deviation) are reported by step sessions as `<loop-outcome>` after running, not as step effects.',
       '<loop-decision>',
       '{',
       '  "action": "continue" | "pause" | "stop" | "done" | "retry" | "escalate",',
       '  "step": 0,',
+      '  "effects": ["read"],',
       '  "nextPrompt": "instruction for the next step (optional)",',
       '  "reason": "brief explanation",',
       '  "requiresApproval": false',
@@ -521,10 +694,13 @@ export function parseLoopDecision(text) {
     actionRaw === 'stop' ||
     actionRaw === 'escalate';
 
+  const effects = parsed.effects !== undefined ? normalizeEffectsList(parsed.effects) : null;
+
   return {
     ok: true,
     action: actionRaw,
     step,
+    effects,
     nextPrompt,
     reason,
     requiresApproval,

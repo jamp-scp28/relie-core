@@ -5,7 +5,9 @@ import { isRoutineCommand } from '../domain/command-policy.mjs';
 import {
   buildCoordinatorPrompt,
   matchesHardStop,
+  matchesOutcomeStop,
   parseLoopDecision,
+  parseLoopOutcomes,
 } from '../domain/coordinator.mjs';
 import { isClosed } from '../domain/goals.mjs';
 import { clearActivity } from '../infra/activity.mjs';
@@ -314,6 +316,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   const hitHardStop = matchesHardStop(
     {
       action: decision.action,
+      effects: decision.effects ?? undefined,
       nextPrompt: decision.nextPrompt,
       reason: decision.reason,
       consecutiveFailures: nextFailures,
@@ -362,6 +365,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
       const started = await api.startForGoal(goal.id, {
         prompt: decision.nextPrompt,
         engine,
+        ...(Array.isArray(decision.effects) ? { stepEffects: decision.effects } : {}),
       });
       await api.whenIdle(whenIdleOpts);
       if (signal?.aborted) return;
@@ -371,6 +375,18 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
         recordLoopFailure(db, goal, latestLoop, 'step session errored', stdout, {
           currentStep: nextStep,
         });
+      } else {
+        const outcomes = parseLoopOutcomes(stepSession?.last);
+        const matchedOutcome = matchesOutcomeStop(outcomes, template?.hardStops ?? []);
+        if (matchedOutcome) {
+          const latestLoop = loadLoopForGoal(db, goal.id).loop ?? loop;
+          const pauseReason = `step reported outcome: ${matchedOutcome}`;
+          pauseGoalLoop(db, goal, latestLoop, pauseReason, {
+            currentStep: nextStep,
+            lastDecision: 'pause',
+          });
+          writeLog(stdout, `worker: goal #${goal.id} paused (${pauseReason})`);
+        }
       }
     } catch (err) {
       await api.whenIdle(whenIdleOpts);
