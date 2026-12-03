@@ -757,9 +757,15 @@ export function createRunner({
     return active.size > 0 || queues.size > 0;
   }
 
+  /** Ids of sessions with a running or queued turn in this process. */
+  function sessionIds() {
+    return [...new Set([...active.keys(), ...queues.keys()])];
+  }
+
   return {
     send,
     stop,
+    sessionIds,
     busy,
     getQueue,
     removeQueueItem,

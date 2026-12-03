@@ -962,7 +962,7 @@ export function createStandaloneApi({
       }
       if (goalId != null) {
         autoStatus(db, goalId, 'working', { session: id, now });
-        if (!isUnattended) startAutoWorkerImpl(db, { workspace, goalId, env });
+        if (!isUnattended) startAutoWorkerImpl(db, { workspace, goalId });
       }
 
       const resolved = prepareTurn(id, {
@@ -1001,6 +1001,13 @@ export function createStandaloneApi({
       if (resolved.note) opts.note = resolved.note;
       dispatchTurn(id, prompt, opts);
       return { ok: true, id };
+    },
+
+    stopAll: () => {
+      for (const id of activeRunner.sessionIds?.() ?? []) {
+        denyAndClearSessionApprovals(id, 'Worker stopped');
+        activeRunner.stop(id);
+      }
     },
 
     stopSession: async (id) => {
@@ -1149,7 +1156,7 @@ export function createStandaloneApi({
         doneWhen,
         nonGoals,
       });
-      if (!isUnattended) startAutoWorkerImpl(db, { workspace, goalId, env });
+      if (!isUnattended) startAutoWorkerImpl(db, { workspace, goalId });
       return { goalId };
     },
 

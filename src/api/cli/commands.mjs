@@ -9,6 +9,7 @@ import { startAutoWorker } from '../../infra/autoworker.mjs';
 import { connectApi } from '../../infra/standalone-api.mjs';
 import { runResume } from '../../app/resume.mjs';
 import { runWorker } from '../../app/worker.mjs';
+import { hostWorker } from '../../app/worker-host.mjs';
 import { getBatch, listBatches } from '../../infra/db/batches.mjs';
 import { decide, listParked, listProposals } from '../../infra/db/board.mjs';
 import {
@@ -120,7 +121,7 @@ function handleGoal(db, positionals, values, json, ctx = {}) {
       doneWhen: values['done-when'] ?? '',
       nonGoals: values['non-goals'] ?? '',
     });
-    startAutoWorker(db, { workspace: ctx.workspace, goalId: id, spawn: ctx.spawn });
+    startAutoWorker(db, { workspace: ctx.workspace, goalId: id });
     const goal = getGoal(db, id);
     if (json) return JSON.stringify(goal, null, 2) + '\n';
     const proj = goal.project ? ` (${goal.project})` : '';
@@ -221,15 +222,20 @@ async function handleCockpit(db, _positionals, values, _json, ctx = {}) {
   if (values.snapshot) {
     return `${snapshotCockpit({ db, tab, workspace: ctx.workspace })}\n`;
   }
-  await runCockpit({
-    db,
-    workspace: ctx.workspace,
-    stdin: ctx.stdin,
-    stdout: ctx.stdout,
-    spawn: ctx.spawn,
-    tab,
-    seenFile: ctx.seenFile === undefined ? defaultSeenPath() : ctx.seenFile,
-  });
+  const stopWorker = hostWorker({ db, workspace: ctx.workspace });
+  try {
+    await runCockpit({
+      db,
+      workspace: ctx.workspace,
+      stdin: ctx.stdin,
+      stdout: ctx.stdout,
+      spawn: ctx.spawn,
+      tab,
+      seenFile: ctx.seenFile === undefined ? defaultSeenPath() : ctx.seenFile,
+    });
+  } finally {
+    await stopWorker();
+  }
   return '';
 }
 

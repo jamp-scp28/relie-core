@@ -60,7 +60,8 @@ function applySgr(state, params) {
 }
 
 function reopen(state) {
-  return state.size ? `${ESC}${[...state.values()].join(';')}m` : '';
+  // One sequence per style: Ink's tokenizer can't close a combined `4;34m`, so the underline leaks.
+  return [...state.values()].map((v) => `${ESC}${v}m`).join('');
 }
 
 /**

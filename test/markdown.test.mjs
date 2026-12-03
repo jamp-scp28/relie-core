@@ -275,3 +275,9 @@ describe('renderMarkdownCached', () => {
     assert.equal(renderMarkdownCached('item 0', 40), renderMarkdown('item 0', 40));
   });
 });
+
+it('wrapped lines reopen each style as its own SGR sequence', () => {
+  const out = renderMarkdown('[a-very-long-link-label.test.mjs](https://example.com)', 12, { ansi: true, hyperlinks: false });
+  assert.ok(out.split('\n').length > 1);
+  assert.doesNotMatch(out, /\x1b\[\d+;\d+m/);
+});

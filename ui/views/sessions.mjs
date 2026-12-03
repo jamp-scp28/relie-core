@@ -1,5 +1,6 @@
 import React, { createElement as h, useEffect, useMemo, useState } from 'react';
-import { Box, Text, useInput } from 'ink';
+import { Box, Text, useInput, useStdout } from 'ink';
+import { osc52Copy } from '../../src/app/links.mjs';
 import { renderMarkdownCached } from '../../src/app/markdown.mjs';
 import {
   extractLocalImagePath,
@@ -11,7 +12,7 @@ import {
 import { readActivity } from '../../src/infra/activity.mjs';
 import { getTurns } from '../../src/infra/db/sessions.mjs';
 import { listBatchPlans } from '../../src/app/batch-draft.mjs';
-import { BUILTIN_COMMANDS, parseChatCommand, reconcilePendingTurns } from '../../src/app/chat.mjs';
+import { BUILTIN_COMMANDS, lastAssistantReply, parseChatCommand, reconcilePendingTurns } from '../../src/app/chat.mjs';
 import { SPINNER_FRAMES } from '../../src/app/views/sessions.mjs';
 import { SuggestionList, useCompletion, useCompletionSources } from '../completion.mjs';
 import { useTextField } from '../text-field.mjs';
@@ -278,6 +279,7 @@ export function SessionChatPane({
 }) {
   const [composing, setComposing] = useState(false);
   const field = useTextField(width - 6);
+  const { stdout } = useStdout();
   const draft = field.text;
   const [scrollOffset, setScrollOffset] = useState(0);
   const [liveTick, setLiveTick] = useState(0);
@@ -510,6 +512,14 @@ export function SessionChatPane({
         return;
       }
 
+      if (key.ctrl && input === 'y') {
+        const reply = lastAssistantReply(turns);
+        // OSC 52: the terminal sets the clipboard itself, so no subprocess is spawned.
+        if (reply) stdout.write(osc52Copy(reply));
+        onStatus?.(reply ? `Copied last reply (${reply.length} chars)` : 'No assistant reply to copy');
+        return;
+      }
+
       if (composing) {
         if (completion.handleKey(input, key)) return;
         if (key.escape) {
@@ -647,7 +657,7 @@ export function SessionChatPane({
                   : '←/→ ↑/↓ Home/End: move cursor'
                 : effectiveScroll > 0
                   ? `+${effectiveScroll} lines · PgUp/PgDn`
-                  : 'PgUp/PgDn scroll · h back',
+                  : 'PgUp/PgDn · ^Y copy · h back',
             ),
           ),
           batchPlan

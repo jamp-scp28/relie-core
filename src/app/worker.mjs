@@ -231,7 +231,7 @@ function loadCoordinatorContext(db, goal) {
   return { memories, postmortems };
 }
 
-async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdleOpts, stdout }) {
+async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdleOpts, stdout, signal }) {
   const goal = getGoal(db, goalId);
   const { loop, template } = loadLoopForGoal(db, goalId);
   if (!goal || !loop) return;
@@ -281,6 +281,8 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   }
 
   await api.whenIdle(whenIdleOpts);
+  // A turn cut short by shutdown has no verdict: it must not pause the loop or count as a failure.
+  if (signal?.aborted) return;
 
   const coordSession = coordSessionId ? getSession(db, coordSessionId) : null;
   if (!coordSession || coordSession.status === 'error') {
@@ -350,6 +352,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
         engine,
       });
       await api.whenIdle(whenIdleOpts);
+      if (signal?.aborted) return;
       const stepSession = started?.id ? getSession(db, started.id) : null;
       if (stepSession?.status === 'error') {
         const latestLoop = loadLoopForGoal(db, goal.id).loop ?? loop;
@@ -420,6 +423,8 @@ export async function runWorker({
   const heartbeatMs = Math.max(50, Math.min(tickMs, Math.floor(staleLockMs / 3)));
   const heartbeatTimer = setInterval(() => lock.refresh(), heartbeatMs);
   heartbeatTimer.unref?.();
+  const stopAgents = () => api.stopAll?.();
+  signal?.addEventListener?.('abort', stopAgents, { once: true });
 
   const runTick = async () => {
     lock.refresh();
@@ -435,6 +440,7 @@ export async function runWorker({
     const plans = planGoals(db, { waiting: (sid) => waitingSessions.has(sid), allowAgy });
 
     for (const plan of plans) {
+      if (signal?.aborted) return;
       if (plan.type !== 'run') continue;
       const count = stepsByGoal.get(plan.goalId) ?? 0;
       if (count >= maxStepsPerGoal) {
@@ -458,6 +464,7 @@ export async function runWorker({
           writeLog(stdout, `worker: proposal #${plan.proposalId} failed: ${failReason}`);
         }
         await api.whenIdle(whenIdleOpts);
+        if (signal?.aborted) return;
         const { loop } = loadLoopForGoal(db, plan.goalId);
         if (loop) {
           const latest = listGoalSessions(db, plan.goalId, { includeClosed: false })[0];
@@ -474,13 +481,14 @@ export async function runWorker({
       }
 
       writeLog(stdout, `worker: running coordinator for goal #${plan.goalId} (step ${count + 1}/${maxStepsPerGoal})`);
-      await runCoordinatorTurn({ db, api, goalId: plan.goalId, engine: workerEngine, whenIdleOpts, stdout });
+      await runCoordinatorTurn({ db, api, goalId: plan.goalId, engine: workerEngine, whenIdleOpts, stdout, signal });
       return;
     }
 
     const nowSec = Math.floor(now() / 1000);
     const dueJobs = dueAgentJobs(db, nowSec);
     for (const job of dueJobs) {
+      if (signal?.aborted) return;
       const nextRunAt = nowSec + Math.max(1, Number(job.everyMin) || 1) * 60;
       const claimed = claimJob(db, job.id, job.nextRunAt, nextRunAt, new Date(now()).toISOString());
       if (!claimed) continue;
@@ -498,7 +506,7 @@ export async function runWorker({
         sessionId = created?.id ?? null;
         await api.whenIdle(whenIdleOpts);
         const session = sessionId ? getSession(db, sessionId) : null;
-        const status = session?.status === 'error' ? 'error' : 'ok';
+        const status = session?.status === 'error' || signal?.aborted ? 'error' : 'ok';
         finishJob(db, job.id, status, session?.last ?? '', sessionId);
       } catch (err) {
         await api.whenIdle(whenIdleOpts);
@@ -523,6 +531,7 @@ export async function runWorker({
     return { acquired: true, stepsByGoal, jobsRun };
   } finally {
     clearInterval(heartbeatTimer);
+    signal?.removeEventListener?.('abort', stopAgents);
     lock.release();
   }
 }

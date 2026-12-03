@@ -922,3 +922,26 @@ test('SessionChatPane redirects running agents on normal send, queues via /queue
   assert.match(plain, /Queue \(1 next/, 'queued prompt must be visible in the chat pane');
   assert.match(plain, /queued \[0\] after this/, 'queued prompt text must render');
 });
+
+test('SessionChatPane copies the last assistant reply with Ctrl+Y through OSC 52', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const db = createFixture();
+  const goalId = addGoal(db, { title: 'Copy Goal', project: 'alpha' });
+  createSession(db, { id: 'sess-copy', title: 'Copy Session', engine: 'claude', project: 'alpha', goalId });
+  const reply = '**Done.**\nSecond line, unwrapped.';
+  addTurn(db, { session: 'sess-copy', role: 'assistant', text: reply });
+  addTurn(db, { session: 'sess-copy', role: 'user', text: 'thanks' });
+
+  const { stdout, stdin, getOutput } = makeInkStreams(120, 28);
+  const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', api: { isStandalone: true }, stdout, stdin });
+  sendKeys(stdin, ['l', 'v', '\x19', 'q']);
+  await p;
+  db.close();
+
+  assert.ok(getOutput().includes(`\x1b]52;c;${Buffer.from(reply, 'utf8').toString('base64')}\x07`));
+});

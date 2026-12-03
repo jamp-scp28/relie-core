@@ -7,6 +7,7 @@ import { parseArgs } from 'node:util';
 import { resolveDbPath } from '../src/api/cli/args.mjs';
 import { openDb } from '../src/infra/db/mod.mjs';
 import { runCockpit } from '../src/app/cockpit.mjs';
+import { hostWorker } from '../src/app/worker-host.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..');
@@ -88,17 +89,21 @@ async function main() {
   const workspace = values.workspace ? resolve(process.cwd(), values.workspace) : dirname(dbPath);
   const db = openDb(dbPath, { readonly: false });
 
+  let stopWorker = async () => {};
   try {
     if (ensureUiDependencies({ noInstall: values['no-install'] })) {
       const uiEntry = pathToFileURL(join(UI_DIR, 'index.mjs')).href;
       const { runInkCockpit } = await import(uiEntry);
+      stopWorker = hostWorker({ db, workspace });
       await runInkCockpit({ db, workspace, tab: values.tab });
     } else {
       process.stderr.write(`Ink UI not installed (run "npm install" in ${UI_DIR}); using the zero-dependency cockpit.\n`);
+      stopWorker = hostWorker({ db, workspace });
       await runCockpit({ db, workspace, tab: values.tab });
     }
     return 0;
   } finally {
+    await stopWorker();
     db.close();
   }
 }
