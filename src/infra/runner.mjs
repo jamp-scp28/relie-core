@@ -301,6 +301,7 @@ export function createRunner({
     let agyResponseBuf = '';
     let streamTextBuf = '';
     let lastPartialWriteAt = 0;
+    let lastStderrActivityAt = 0;
 
     const writePartialActivity = (text, force = false) => {
       if (!workspace) return;
@@ -308,7 +309,7 @@ export function createRunner({
       if (!force && now - lastPartialWriteAt < 120) return;
       lastPartialWriteAt = now;
       currentActivity = {
-        activeStep: currentActivity?.activeStep || (text ? 'Responding' : ''),
+        activeStep: currentActivity?.activeStep && !currentActivity?.waiting ? currentActivity.activeStep : (text ? 'Responding' : ''),
         bullets: Array.isArray(currentActivity?.bullets) ? currentActivity.bullets : [],
         filesChanged: Array.isArray(currentActivity?.filesChanged) ? currentActivity.filesChanged : [],
         partialText: text || '',
@@ -574,6 +575,27 @@ export function createRunner({
     child.stderr?.on?.('data', (chunk) => {
       const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
       stderrBuf = (stderrBuf + text).slice(-2000);
+      if (workspace && !settled) {
+        const lastLine = text
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .pop();
+        const now = Date.now();
+        if (lastLine && now - lastStderrActivityAt >= 500) {
+          lastStderrActivityAt = now;
+          const clipped = lastLine.length > 70 ? `${lastLine.slice(0, 67)}...` : lastLine;
+          currentActivity = {
+            activeStep: clipped,
+            bullets: Array.isArray(currentActivity?.bullets) ? currentActivity.bullets : [],
+            filesChanged: Array.isArray(currentActivity?.filesChanged) ? currentActivity.filesChanged : [],
+            ...(currentActivity?.partialText ? { partialText: currentActivity.partialText } : {}),
+            waiting: clipped,
+            updatedAt: new Date().toISOString(),
+          };
+          writeActivity(workspace, id, currentActivity);
+        }
+      }
     });
 
     const finish = (code, signal, err = null) => {

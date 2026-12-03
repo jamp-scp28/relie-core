@@ -135,13 +135,39 @@ export function nextToolSteps(prev, activity) {
   return [...(sameCall ? prev.slice(0, -1) : prev), { log, text }].slice(-MAX_STEPS);
 }
 
-function liveStatus(activity) {
+function formatWaitElapsed(updatedAt, nowMs = Date.now()) {
+  if (!updatedAt) return '';
+  const ts = Date.parse(updatedAt);
+  if (!Number.isFinite(ts)) return '';
+  const sec = Math.floor((nowMs - ts) / 1000);
+  if (sec < 15) return '';
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem > 0 ? `${min}m ${rem}s` : `${min}m`;
+}
+
+function liveStatus(activity, nowMs = Date.now()) {
+  const elapsed = formatWaitElapsed(activity.updatedAt, nowMs);
+  const suffix = elapsed ? ` (${elapsed})` : '';
+  if (typeof activity.waiting === 'string' && activity.waiting.trim()) {
+    return `${activity.waiting.trim()}${suffix}`;
+  }
   const waiting = activity.bullets?.find?.((b) => WAITING_BULLET.test(b));
-  if (waiting) return waiting;
+  if (waiting) return `${waiting}${suffix}`;
   const files = (activity.filesChanged ?? []).map((f) => String(f).split(/[\\/]/).pop());
-  if (files.length === 0) return 'Working…';
+  if (files.length === 0) {
+    if (activity.activeStep === 'Thinking…') {
+      return `Thinking…${suffix}`;
+    }
+    if (elapsed) {
+      const step = typeof activity.activeStep === 'string' && activity.activeStep.trim() ? activity.activeStep.trim() : 'waiting';
+      return `Working · ${step} (${elapsed})`;
+    }
+    return 'Working…';
+  }
   const more = files.length > 3 ? ` +${files.length - 3} more` : '';
-  return `Working · changed ${files.slice(-3).join(', ')}${more}`;
+  return `Working · changed ${files.slice(-3).join(', ')}${more}${suffix}`;
 }
 
 function Spinner() {
@@ -230,7 +256,7 @@ function computeActivitySignature(act) {
       ? act.files.length
       : 0;
   const lastLog = Array.isArray(act.logs) ? (act.logs[act.logs.length - 1] ?? '') : '';
-  return `${act.updatedAt ?? ''}:${step}:${String(act.partialText ?? '').length}:${bullets}:${files}:${lastLog}`;
+  return `${act.updatedAt ?? ''}:${step}:${act.waiting ?? ''}:${String(act.partialText ?? '').length}:${bullets}:${files}:${lastLog}`;
 }
 
 export function SessionChatPane({

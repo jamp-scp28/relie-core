@@ -156,14 +156,69 @@ function extractToolUses(event) {
   return content.filter((b) => b?.type === 'tool_use' && typeof b.name === 'string' && b.name.trim() !== '');
 }
 
+function summarizeErrorText(raw) {
+  const line = firstLine(String(raw ?? ''));
+  if (!line) return '';
+  const httpMatch = line.match(/HTTP\s+(\d{3})[^:]*(?::\s*([^:]+))?/i);
+  if (httpMatch) {
+    const code = httpMatch[1];
+    const detail = (httpMatch[2] || '').trim();
+    return detail ? truncate(`HTTP ${code}: ${detail}`, 70) : `HTTP ${code}`;
+  }
+  return truncate(line, 70);
+}
+
+function extractRetryOrThinking(event) {
+  if (!event || typeof event !== 'object') return null;
+
+  if (event.type === 'ERROR_MESSAGE' || event.type === 'error') {
+    const msg = summarizeErrorText(event.error?.message ?? event.error ?? event.message);
+    if (msg) return { kind: 'waiting', label: `Retrying (${msg})…` };
+  }
+
+  if (event.event === 'step_update' && event.step_update && typeof event.step_update === 'object') {
+    const su = event.step_update;
+    const rawErr =
+      (typeof su.error === 'string' && su.error) ||
+      (su.error && typeof su.error === 'object' && su.error.message) ||
+      (su.step_type === 'error' && su.message) ||
+      (su.state === 'ERROR' && su.message);
+    if (rawErr) {
+      const msg = summarizeErrorText(rawErr);
+      if (msg) return { kind: 'waiting', label: `Retrying (${msg})…` };
+    }
+    if (
+      (su.step_type === 'thinking' || su.step_type === 'planner_response') &&
+      (!su.state || su.state === 'ACTIVE') &&
+      !su.text_delta
+    ) {
+      return { kind: 'thinking', label: 'Thinking…' };
+    }
+  }
+
+  return null;
+}
+
 /**
- * Maps a Claude `stream-json` event containing one or more `tool_use` blocks
- * into `{ activeStep, bullets, filesChanged, updatedAt }`.
- * Returns `null` when the event has no `tool_use` blocks.
+ * Maps a Claude `stream-json` or `agy` `step_update` event containing tool uses,
+ * thinking state, or error/retry notices into `{ activeStep, bullets, filesChanged, waiting?, updatedAt }`.
+ * Returns `null` when the event carries no activity signal.
  */
 export function parseActivityEvent(streamJsonEvent, prev = null) {
   const toolUses = extractToolUses(streamJsonEvent);
-  if (toolUses.length === 0) return null;
+  if (toolUses.length === 0) {
+    const signal = extractRetryOrThinking(streamJsonEvent);
+    if (!signal) return null;
+    const bullets = Array.isArray(prev?.bullets) ? [...prev.bullets] : [];
+    const filesChanged = Array.isArray(prev?.filesChanged) ? [...prev.filesChanged] : [];
+    return {
+      activeStep: signal.label,
+      bullets,
+      filesChanged,
+      ...(signal.kind === 'waiting' ? { waiting: signal.label } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+  }
 
   const bullets = Array.isArray(prev?.bullets) ? [...prev.bullets] : [];
   const filesChanged = Array.isArray(prev?.filesChanged) ? [...prev.filesChanged] : [];

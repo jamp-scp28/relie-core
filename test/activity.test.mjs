@@ -83,6 +83,34 @@ describe('parseActivityEvent', () => {
     assert.equal(parseActivityEvent(evDone, act1), null);
   });
 
+  it('maps agy thinking and error/retry events while preserving bullets and filesChanged', () => {
+    const prev = {
+      activeStep: 'Reading runner.mjs',
+      bullets: ['Reading runner.mjs'],
+      filesChanged: ['src/infra/runner.mjs'],
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+    const thinking = parseActivityEvent(
+      { event: 'step_update', step_update: { step_type: 'thinking', state: 'ACTIVE' } },
+      prev,
+    );
+    assert.equal(thinking.activeStep, 'Thinking…');
+    assert.equal(thinking.waiting, undefined);
+    assert.deepEqual(thinking.bullets, ['Reading runner.mjs']);
+
+    const retry = parseActivityEvent(
+      {
+        type: 'ERROR_MESSAGE',
+        error: 'API error (attempt 2): transport error (Unavailable, HTTP 503): No capacity available',
+      },
+      thinking,
+    );
+    assert.match(retry.waiting, /^Retrying \(HTTP 503: No capacity available/);
+    assert.equal(retry.activeStep, retry.waiting);
+    assert.deepEqual(retry.bullets, ['Reading runner.mjs']);
+    assert.deepEqual(retry.filesChanged, ['src/infra/runner.mjs']);
+  });
+
   it('replaces the placeholder of a streamed call once its input arrives', () => {
     const start = { type: 'content_block_start', content_block: { type: 'tool_use', name: 'PowerShell', input: {} } };
     const full = { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'PowerShell', input: { command: 'npm test' } }] } };

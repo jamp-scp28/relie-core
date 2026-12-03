@@ -248,6 +248,19 @@ test('new session redirects to home (goals) and buildTranscriptLines renders mar
   assert.match(joined, /Working/);
   assert.match(joined, /● Streaming partial reply/);
 
+  const retryLines = buildTranscriptLines(
+    [{ id: 1, role: 'user', text: 'Check goal' }],
+    80,
+    {
+      activeStep: 'Retrying (HTTP 503: No capacity)…',
+      waiting: 'Retrying (HTTP 503: No capacity)…',
+      bullets: ['Reading goals.mjs'],
+      updatedAt: new Date(Date.now() - 45_000).toISOString(),
+    },
+  );
+  const retryJoined = retryLines.map((l) => `${l.roleLabel}${stripAnsi(l.text)}`).join('\n');
+  assert.match(retryJoined, /Retrying \(HTTP 503: No capacity\)… \(45s\)/);
+
   const db = createFixture();
   addGoal(db, { title: 'Goal For Session', project: 'relie-core' });
   const fakeApi = {
