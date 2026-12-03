@@ -77,6 +77,7 @@ export function formatGoal(goal, events) {
   ];
   if (goal.doneWhen) lines.push(`doneWhen: ${goal.doneWhen}`);
   if (goal.nonGoals) lines.push(`nonGoals: ${goal.nonGoals}`);
+  if (goal.rules) lines.push(`rules: ${goal.rules}`);
   lines.push(`autopilot: ${goal.autopilot ? 'on' : 'off'}`);
   if (goal.reopenCount > 0) lines.push(`reopenCount: ${goal.reopenCount}`);
   lines.push(`createdAt: ${goal.createdAt}`);

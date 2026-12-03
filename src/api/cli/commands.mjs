@@ -19,6 +19,7 @@ import {
   goalEvents,
   listGoals,
   setGoalStatus,
+  updateGoal,
 } from '../../infra/db/goals.mjs';
 import { projectTree } from '../../infra/db/projects.mjs';
 import { getSession, getTurns, listSessions } from '../../infra/db/sessions.mjs';
@@ -120,6 +121,7 @@ async function handleGoal(db, positionals, values, json, ctx = {}) {
       title,
       doneWhen: values['done-when'] ?? '',
       nonGoals: values['non-goals'] ?? '',
+      rules: values.rules ?? '',
     });
     startAutoWorker(db, { workspace: ctx.workspace, goalId: id });
     const goal = getGoal(db, id);
@@ -167,6 +169,22 @@ async function handleGoal(db, positionals, values, json, ctx = {}) {
     return json
       ? JSON.stringify(res, null, 2) + '\n'
       : `Resumed goal #${id}\n`;
+  }
+
+  if (sub === 'rules') {
+    const rawId = positionals[2];
+    const text = positionals.slice(3).join(' ').trim();
+    if (!rawId) throw new CliError('Usage: relie goal rules <id> <text>');
+    const id = parsePositiveInt(rawId, 'goal id');
+    const goal = getGoal(db, id);
+    if (!goal) throw new CliError(`Goal #${id} not found`);
+    updateGoal(db, id, { rules: text });
+    const updated = getGoal(db, id);
+    return json
+      ? JSON.stringify(updated, null, 2) + '\n'
+      : text
+        ? `Updated rules for goal #${id}\n`
+        : `Cleared rules for goal #${id}\n`;
   }
 
   if (sub === 'note') {

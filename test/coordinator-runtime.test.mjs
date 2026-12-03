@@ -8,7 +8,7 @@ import { createFixture } from './fixtures/schema.mjs';
 import { buildTurnNote } from '../src/app/turn-note.mjs';
 import { planGoal, planGoals } from '../src/app/autopilot.mjs';
 import { runWorker } from '../src/app/worker.mjs';
-import { addGoal, getGoal, setGoalStatus, updateGoal } from '../src/infra/db/goals.mjs';
+import { addGoal, addNote, getGoal, setGoalStatus, updateGoal } from '../src/infra/db/goals.mjs';
 import {
   attachGoalLoop,
   createLoopTemplate,
@@ -456,6 +456,58 @@ describe('coordinator runtime wiring', () => {
       assert.equal(getSession(db, loop.coordinatorSessionId)?.engine, 'agy');
       assert.equal(runner.sent.length, 2);
       assert.equal(getSession(db, runner.sent[1].id)?.engine, 'agy');
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('injects per-goal rules and user notes into both coordinator prompt and spawned goal turn notes', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      const { goalId } = seedLoopGoal(db);
+      updateGoal(db, goalId, { rules: 'Never modify auth/; always run unit tests.' });
+      addNote(db, goalId, 'Focus on mobile layout first');
+      addNote(db, goalId, 'autopilot started: internal noise');
+
+      const runner = makeFakeRunner({
+        onSend: async ({ id, prompt }) => {
+          if (prompt.includes('You are the goal loop coordinator')) {
+            addTurn(db, {
+              session: id,
+              role: 'assistant',
+              text: '<loop-decision>{"action":"continue","step":1,"nextPrompt":"Execute step 1","reason":"Proceed"}</loop-decision>',
+            });
+          } else {
+            addTurn(db, {
+              session: id,
+              role: 'assistant',
+              text: 'Step done.',
+            });
+          }
+          return { status: 'idle', code: 0 };
+        },
+      });
+
+      await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        whenIdleOpts: { pollMs: 5, settleMs: 10 },
+        stdout: { write: () => {} },
+      });
+
+      assert.equal(runner.sent.length, 2);
+      const coordPrompt = runner.sent[0].prompt;
+      assert.match(coordPrompt, /## Task Rules \(MUST ENFORCE\)\nNever modify auth\/; always run unit tests\./);
+      assert.match(coordPrompt, /## Task Notes & Context\n- Focus on mobile layout first/);
+      assert.doesNotMatch(coordPrompt, /internal noise/);
+
+      const stepNote = runner.sent[1].opts.note;
+      assert.match(stepNote, /Rules \(MUST ENFORCE\): Never modify auth\/; always run unit tests\./);
+      assert.match(stepNote, /Task notes & context:\n- Focus on mobile layout first\n\nState of/);
     } finally {
       db.close();
       rmSync(ws, { recursive: true, force: true });

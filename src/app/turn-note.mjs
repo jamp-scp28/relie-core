@@ -171,6 +171,7 @@ export function buildTurnNote({
   linked = [],
   brief = '',
   goal = null,
+  goalNotes = [],
   priorSessions = [],
   memoriesBlock = '',
   postmortemsBlock = '',
@@ -201,7 +202,18 @@ export function buildTurnNote({
     if (goal.nonGoals && String(goal.nonGoals).trim() !== '') {
       lines.push(`Non-goals: ${clipText(goal.nonGoals, 240)}`);
     }
+    if (goal.rules && String(goal.rules).trim() !== '') {
+      lines.push(`Rules (MUST ENFORCE): ${clipText(goal.rules, 800)}`);
+    }
     note += `\n\nGoal context:\n${lines.join('\n')}`;
+  }
+
+  const userNotes = (Array.isArray(goalNotes) ? goalNotes : [])
+    .map((n) => (typeof n === 'string' ? n.trim() : String(n?.data ?? '').trim()))
+    .filter(Boolean)
+    .slice(0, 10);
+  if (userNotes.length > 0) {
+    note += `\n\nTask notes & context:\n${userNotes.map((t) => `- ${clipText(t, 240)}`).join('\n')}`;
   }
 
   if (Array.isArray(priorSessions) && priorSessions.length > 0) {

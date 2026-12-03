@@ -28,6 +28,7 @@ Commands:
   goal status <id> <to> [--reason <txt>] Transition goal status
   goal pause <id> [--reason <txt>]       Pause a goal's loop / autopilot
   goal resume <id>                       Resume a paused or blocked goal
+  goal rules <id> <text>                 Set enforced rules/context for a goal
   goal note <id> <text>                  Add a note event to a goal
   board                                  Show open proposals and parked items
   decide <id> accept|decline|park        Act on a proposal
@@ -73,6 +74,7 @@ const CLI_OPTIONS = {
   project: { type: 'string', short: 'p' },
   'done-when': { type: 'string' },
   'non-goals': { type: 'string' },
+  rules: { type: 'string' },
   reason: { type: 'string' },
   goal: { type: 'string', short: 'g' },
   only: { type: 'string' },

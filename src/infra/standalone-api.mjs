@@ -31,7 +31,9 @@ import {
   addGoal,
   autoStatus,
   closeGoal,
+  filterUserGoalNotes,
   getGoal,
+  goalEvents,
   reopenGoal as reopenGoalDb,
   setGoalStatus,
   updateGoal as updateGoalDb,
@@ -677,6 +679,15 @@ export function createStandaloneApi({
       }
     }
 
+    let goalNotes = [];
+    if (includeGoalContext && goal?.id != null) {
+      try {
+        goalNotes = filterUserGoalNotes(goalEvents(db, goal.id, { limit: 15 }));
+      } catch {
+        goalNotes = [];
+      }
+    }
+
     const note = buildTurnNoteImpl({
       workspace,
       prompt,
@@ -684,6 +695,7 @@ export function createStandaloneApi({
       linked,
       brief,
       goal: includeGoalContext ? goal : null,
+      goalNotes,
       priorSessions,
       memoriesBlock,
       postmortemsBlock,
@@ -1128,7 +1140,7 @@ export function createStandaloneApi({
 
     updateGoal: async (id, patch = {}) => {
       const goal = requireGoal(db, id);
-      const hasFields = ['title', 'doneWhen', 'nonGoals', 'maxOpen', 'autopilot'].some(
+      const hasFields = ['title', 'doneWhen', 'nonGoals', 'rules', 'maxOpen', 'autopilot'].some(
         (k) => patch[k] !== undefined,
       );
       if (hasFields) {

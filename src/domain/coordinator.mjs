@@ -291,6 +291,7 @@ export function buildCoordinatorPrompt({
   trigger = null,
   memories = [],
   postmortems = [],
+  notes = [],
 } = {}) {
   const sections = [];
 
@@ -308,10 +309,25 @@ export function buildCoordinatorPrompt({
     if (goal.repo) goalLines.push(`- repo: ${goal.repo}`);
     const doneWhen = goal.doneWhen ?? goal.done_when;
     if (doneWhen) goalLines.push(`- doneWhen: ${doneWhen}`);
+    const nonGoals = goal.nonGoals ?? goal.non_goals;
+    if (nonGoals) goalLines.push(`- nonGoals: ${nonGoals}`);
   } else {
     goalLines.push('- (none)');
   }
   sections.push(goalLines.join('\n'));
+
+  const goalRules = typeof goal?.rules === 'string' ? goal.rules.trim() : '';
+  if (goalRules) {
+    sections.push(`## Task Rules (MUST ENFORCE)\n${goalRules}`);
+  }
+
+  const noteLines = (Array.isArray(notes) ? notes : [])
+    .map((n) => (typeof n === 'string' ? n.trim() : String(n?.data ?? '').trim()))
+    .filter(Boolean)
+    .map((text) => `- ${text}`);
+  if (noteLines.length > 0) {
+    sections.push(`## Task Notes & Context\n${noteLines.join('\n')}`);
+  }
 
   // Loop & template section
   const currentStep =

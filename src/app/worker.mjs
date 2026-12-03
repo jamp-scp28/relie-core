@@ -11,7 +11,7 @@ import { isClosed } from '../domain/goals.mjs';
 import { clearActivity } from '../infra/activity.mjs';
 import { createApi } from '../infra/api.mjs';
 import { listPendingApprovals } from '../infra/approvals-store.mjs';
-import { getGoal, setGoalStatus } from '../infra/db/goals.mjs';
+import { filterUserGoalNotes, getGoal, goalEvents, setGoalStatus } from '../infra/db/goals.mjs';
 import { claimJob, dueAgentJobs, finishJob } from '../infra/db/jobs.mjs';
 import { getGoalLoop, getLoopTemplate, updateGoalLoopState } from '../infra/db/loops.mjs';
 import { ensureMemoriesSchema, listMemories } from '../infra/db/memories.mjs';
@@ -248,6 +248,12 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   }
 
   const { memories, postmortems } = loadCoordinatorContext(db, goal);
+  let notes = [];
+  try {
+    notes = filterUserGoalNotes(goalEvents(db, goal.id, { limit: 15 }));
+  } catch {
+    notes = [];
+  }
   const coordinatorPrompt = buildCoordinatorPrompt({
     goal,
     loop,
@@ -255,6 +261,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
     trigger: 'autopilot',
     memories,
     postmortems,
+    notes,
   });
 
   let coordSessionId = loop.coordinatorSessionId;

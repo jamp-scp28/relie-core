@@ -9,6 +9,25 @@ function oneLine(s) {
   return Array.from(collapsed).slice(0, 240).join('');
 }
 
+const ensuredRulesDbs = new WeakSet();
+
+/** Ensures `goals.rules` exists on older databases without touching `user_version`. */
+export function ensureGoalRulesColumn(db) {
+  if (!db || ensuredRulesDbs.has(db)) return;
+  const cols = db.prepare('PRAGMA table_info(goals)').all();
+  if (!cols.some((c) => c.name === 'rules')) {
+    db.exec("ALTER TABLE goals ADD COLUMN rules TEXT NOT NULL DEFAULT ''");
+  }
+  ensuredRulesDbs.add(db);
+}
+
+/** Filters goal_events to user-added context notes (excluding internal autopilot log notes). */
+export function filterUserGoalNotes(events) {
+  return (Array.isArray(events) ? events : []).filter(
+    (e) => e?.kind === 'note' && typeof e.data === 'string' && e.data.trim() !== '' && !/^autopilot (started|paused):/i.test(e.data),
+  );
+}
+
 function mapGoalRow(row) {
   if (!row) return null;
   return {
@@ -18,6 +37,7 @@ function mapGoalRow(row) {
     title: row.title,
     doneWhen: row.done_when,
     nonGoals: row.non_goals,
+    rules: row.rules ?? '',
     status: row.status,
     maxOpen: row.max_open,
     maxDepth: row.max_depth,
@@ -31,14 +51,22 @@ function mapGoalRow(row) {
 /** Creates an open goal and records a `created` event. Returns the new goal id. */
 export function addGoal(
   db,
-  { project = null, title, doneWhen = '', nonGoals = '', now = new Date().toISOString() },
+  { project = null, title, doneWhen = '', nonGoals = '', rules = '', now = new Date().toISOString() },
 ) {
+  ensureGoalRulesColumn(db);
   const info = db
     .prepare(
-      `INSERT INTO goals (project, kind, title, done_when, non_goals, status, created_at)
-       VALUES (?, 'goal', ?, ?, ?, 'open', ?)`,
+      `INSERT INTO goals (project, kind, title, done_when, non_goals, rules, status, created_at)
+       VALUES (?, 'goal', ?, ?, ?, ?, 'open', ?)`,
     )
-    .run(project ?? null, String(title).trim(), String(doneWhen).trim(), String(nonGoals).trim(), now);
+    .run(
+      project ?? null,
+      String(title).trim(),
+      String(doneWhen).trim(),
+      String(nonGoals).trim(),
+      String(rules).trim(),
+      now,
+    );
   const id = Number(info.lastInsertRowid);
   addEvent(db, { goal: id, kind: 'created', session: null, data: `title: ${oneLine(title)}`, now });
   return id;
@@ -46,9 +74,10 @@ export function addGoal(
 
 /** Fetches a single goal by id, or `null` if not found. */
 export function getGoal(db, id) {
+  ensureGoalRulesColumn(db);
   const row = db
     .prepare(
-      `SELECT id, project, kind, title, done_when, non_goals, status, max_open, max_depth,
+      `SELECT id, project, kind, title, done_when, non_goals, rules, status, max_open, max_depth,
               reopen_count, created_at, closed_at, autopilot
        FROM goals WHERE id = ?`,
     )
@@ -60,9 +89,10 @@ export function getGoal(db, id) {
  * Goals not closed (and the 20 most recently closed) plus groups, with progress counts.
  */
 export function listGoals(db) {
+  ensureGoalRulesColumn(db);
   const rows = db
     .prepare(
-      `SELECT g.id, g.project, g.title, g.done_when, g.non_goals, g.status, g.max_open, g.max_depth,
+      `SELECT g.id, g.project, g.title, g.done_when, g.non_goals, g.rules, g.status, g.max_open, g.max_depth,
               g.created_at, g.closed_at,
               (SELECT COUNT(*) FROM sessions s WHERE s.goal_id = g.id) AS sessions,
               (SELECT COALESCE(MAX(s.depth), 0) FROM sessions s WHERE s.goal_id = g.id) AS depth,
@@ -96,6 +126,7 @@ export function listGoals(db) {
     title: r.title,
     doneWhen: r.done_when,
     nonGoals: r.non_goals,
+    rules: r.rules ?? '',
     status: r.status,
     maxOpen: r.max_open,
     maxDepth: r.max_depth,
@@ -117,12 +148,14 @@ export function listGoals(db) {
   }));
 }
 
-/** Edits a goal's text, cap, or autopilot; omitted/`undefined` fields are left unchanged. */
+/** Edits a goal's text, rules, cap, or autopilot; omitted/`undefined` fields are left unchanged. */
 export function updateGoal(db, id, fields = {}) {
+  ensureGoalRulesColumn(db);
   const {
     title = null,
     doneWhen = null,
     nonGoals = null,
+    rules = null,
     maxOpen = null,
     autopilot = null,
   } = fields;
@@ -132,6 +165,7 @@ export function updateGoal(db, id, fields = {}) {
        SET title = COALESCE(?, title),
            done_when = COALESCE(?, done_when),
            non_goals = COALESCE(?, non_goals),
+           rules = COALESCE(?, rules),
            max_open = COALESCE(?, max_open),
            autopilot = COALESCE(?, autopilot)
        WHERE id = ?`,
@@ -140,6 +174,7 @@ export function updateGoal(db, id, fields = {}) {
       title ?? null,
       doneWhen ?? null,
       nonGoals ?? null,
+      rules ?? null,
       maxOpen ?? null,
       autopilot == null ? null : (autopilot ? 1 : 0),
       id,
