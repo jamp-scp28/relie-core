@@ -54,7 +54,7 @@ function fuzzyScore(query, target) {
   return score - Math.floor(t.length / 4);
 }
 
-function ListPane({ items, selectedIndex, emptyText, renderRow, width, height }) {
+function ListPane({ items, selectedIndex, emptyText, renderRow, focused = true, width, height }) {
   const visibleCount = Math.max(3, height - 2);
   const start = Math.max(0, Math.min(selectedIndex - Math.floor(visibleCount / 2), items.length - visibleCount));
   const slice = items.slice(start, start + visibleCount);
@@ -65,7 +65,7 @@ function ListPane({ items, selectedIndex, emptyText, renderRow, width, height })
       flexDirection: 'column',
       width,
       height,
-      ...BORDERS.panel,
+      ...(focused ? BORDERS.focused : BORDERS.panel),
       paddingX: 1,
     },
     items.length === 0
@@ -77,7 +77,7 @@ function ListPane({ items, selectedIndex, emptyText, renderRow, width, height })
   );
 }
 
-function PreviewPane({ targetPath, relPath, isDir, preview, scrollOffset, highlightLine, width, height }) {
+function PreviewPane({ targetPath, relPath, isDir, preview, scrollOffset, highlightLine, focused = false, width, height }) {
   const innerWidth = Math.max(10, width - 4);
   const bodyLines = Math.max(3, height - 3);
 
@@ -130,7 +130,7 @@ function PreviewPane({ targetPath, relPath, isDir, preview, scrollOffset, highli
       flexDirection: 'column',
       width,
       height,
-      ...BORDERS.panel,
+      ...(focused ? BORDERS.focused : BORDERS.panel),
       paddingX: 1,
     },
     h(Text, { bold: true, color: THEME.accent, wrap: 'truncate-end' }, truncateLine(headerText, innerWidth)),
@@ -143,6 +143,7 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
 
   const [cwd, setCwd] = useState(rootDir);
   const [mode, setMode] = useState('browse'); // 'browse' | 'find' | 'search'
+  const [focus, setFocus] = useState('list'); // 'list' | 'preview'
   const [query, setQuery] = useState('');
   const [showHidden, setShowHidden] = useState(false);
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -154,6 +155,7 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
   useEffect(() => {
     setCwd(rootDir);
     setMode('browse');
+    setFocus('list');
     setQuery('');
     setSelectedIdx(0);
     setPreviewScroll(0);
@@ -232,6 +234,14 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
 
   const bodyHeight = Math.max(6, height - 2);
   const previewBodyLines = Math.max(3, bodyHeight - 3);
+  const totalPreviewLines = preview?.kind === 'text' ? preview.lines.length : 0;
+  const maxPreviewScroll = Math.max(0, totalPreviewLines - previewBodyLines);
+
+  useEffect(() => {
+    if (focus === 'preview' && (!previewTarget || previewTarget.isDir)) {
+      setFocus('list');
+    }
+  }, [focus, previewTarget?.path, previewTarget?.isDir]);
 
   useEffect(() => {
     const active = mode === 'find' || mode === 'search';
@@ -253,6 +263,7 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
     if (mode === 'find' || mode === 'search') {
       if (key.escape) {
         setMode('browse');
+        setFocus('list');
         setQuery('');
         setSelectedIdx(0);
         setHighlightLine(null);
@@ -265,6 +276,7 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
           setCwd(targetDir);
           setPendingSelectPath(currentItem.path);
           setMode('browse');
+          setFocus('list');
           setQuery('');
           if (targetLine) {
             setHighlightLine(targetLine);
@@ -275,6 +287,7 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
           }
         } else {
           setMode('browse');
+          setFocus('list');
           setQuery('');
         }
         return;
@@ -299,15 +312,53 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
       return;
     }
 
-    // Browse mode
+    // Browse mode: preview pane focused
+    if (focus === 'preview') {
+      if (input === 'h' || key.leftArrow || key.escape) {
+        setFocus('list');
+        return;
+      }
+      if (key.downArrow || input === 'j') {
+        setPreviewScroll((s) => Math.min(maxPreviewScroll, s + 1));
+        return;
+      }
+      if (key.upArrow || input === 'k') {
+        setPreviewScroll((s) => Math.max(0, s - 1));
+        return;
+      }
+      if (key.pageDown || input === 'd') {
+        setPreviewScroll((s) => Math.min(maxPreviewScroll, s + Math.max(1, Math.floor(previewBodyLines / 2))));
+        return;
+      }
+      if (key.pageUp || input === 'u') {
+        setPreviewScroll((s) => Math.max(0, s - Math.max(1, Math.floor(previewBodyLines / 2))));
+        return;
+      }
+      if (input === 'g') {
+        setPreviewScroll(0);
+        return;
+      }
+      if (input === 'G') {
+        setPreviewScroll(maxPreviewScroll);
+        return;
+      }
+      if (input === 'r') {
+        setRefreshTick((t) => t + 1);
+      }
+      return;
+    }
+
+    // Browse mode: list pane focused
     if (input === '/') {
       setMode('find');
+      setFocus('list');
       setQuery('');
       setSelectedIdx(0);
       return;
     }
     if (input === '?') {
       setMode('search');
+      setFocus('list');
       setQuery('');
       setSelectedIdx(0);
       return;
@@ -342,6 +393,8 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
         setSelectedIdx(0);
         setPreviewScroll(0);
         setHighlightLine(null);
+      } else if (currentItem) {
+        setFocus('preview');
       }
       return;
     }
@@ -356,7 +409,7 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
       return;
     }
     if (key.pageDown || input === 'd') {
-      setPreviewScroll((s) => s + Math.max(1, Math.floor(previewBodyLines / 2)));
+      setPreviewScroll((s) => Math.min(maxPreviewScroll, s + Math.max(1, Math.floor(previewBodyLines / 2))));
       return;
     }
     if (key.pageUp || input === 'u') {
@@ -364,8 +417,8 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
     }
   });
 
-  const leftWidth = Math.max(28, Math.floor(width * 0.42));
-  const rightWidth = Math.max(28, width - leftWidth);
+  const leftWidth = Math.max(26, Math.floor(width * 0.3));
+  const rightWidth = Math.max(1, width - leftWidth);
   const relCwd = rootDir && cwd ? relative(rootDir, cwd).replace(/\\/g, '/') || '.' : '.';
 
   const topBarText =
@@ -398,6 +451,7 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
       h(ListPane, {
         items: activeItems,
         selectedIndex: clampedIdx,
+        focused: mode !== 'browse' || focus === 'list',
         width: leftWidth,
         height: bodyHeight,
         emptyText,
@@ -432,6 +486,7 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
         preview,
         scrollOffset: previewScroll,
         highlightLine,
+        focused: mode === 'browse' && focus === 'preview',
         width: rightWidth,
         height: bodyHeight,
       }),
@@ -443,7 +498,9 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
         Text,
         { color: THEME.textDim, wrap: 'truncate-end' },
         mode === 'browse'
-          ? '↑/↓ j/k: move · Enter/←/→: open/up · u/d: scroll · /: find · ?: search · .: hidden'
+          ? focus === 'preview'
+            ? '↑/↓ j/k: scroll · u/d: half page · g/G: top/end · h/←/Esc: back'
+            : '↑/↓ j/k: move · Enter/l/→: open/preview · h/←: up · u/d: scroll · /: find · ?: search · .: hidden'
           : 'Type to filter · ↑/↓: select · Enter: open · Esc: cancel',
       ),
     ),
