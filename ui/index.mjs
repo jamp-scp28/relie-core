@@ -9,6 +9,7 @@ import { listProposals } from '../src/infra/db/board.mjs';
 import { listPendingApprovals } from '../src/infra/approvals-store.mjs';
 import { parseChatCommand } from '../src/app/chat.mjs';
 import { createSeenStore, defaultSeenPath } from '../src/app/seen.mjs';
+import { createPinsStore, defaultPinsPath } from '../src/app/pins.mjs';
 import { connectApi } from '../src/infra/standalone-api.mjs';
 import { GoalsView } from './views/goals.mjs';
 import { ConfigView } from './views/config.mjs';
@@ -149,7 +150,15 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
   );
 }
 
-function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', api = null, seenFile = null }) {
+function CockpitApp({
+  db,
+  workspace,
+  initialTab = 'goals',
+  mode = 'standalone',
+  api = null,
+  seenFile = null,
+  pinsFile = null,
+}) {
   const { exit } = useApp();
   const { stdout } = useStdout();
   const [dims, setDims] = useState(() => ({
@@ -186,10 +195,15 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
   const [dbSig, setDbSig] = useState(() => getDbSignature(db));
   const [refreshTick, setRefreshTick] = useState(0);
   const [seenTick, setSeenTick] = useState(0);
+  const [pinsTick, setPinsTick] = useState(0);
+  const [jumpGoalRequest, setJumpGoalRequest] = useState(null);
+  const [lastPinnedJumpIdx, setLastPinnedJumpIdx] = useState(-1);
   const [statusMessage, setStatusMessage] = useState('');
   const [models, setModels] = useState(null);
 
   const seenStore = useMemo(() => createSeenStore({ file: seenFile ?? null }), [seenFile]);
+  const pinsStore = useMemo(() => createPinsStore({ file: pinsFile ?? null }), [pinsFile]);
+  const pinnedGoalIds = useMemo(() => pinsStore.ids(), [pinsStore, pinsTick]);
   const isUnseen = useCallback((s) => seenStore.isUnseen(s), [seenStore, seenTick]);
   const markSeen = useCallback(
     (s) => {
@@ -199,6 +213,55 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
     },
     [seenStore],
   );
+
+  useEffect(() => {
+    if (pinsStore.pruneClosed(data.goals)) {
+      setPinsTick((t) => t + 1);
+    }
+  }, [pinsStore, data.goals]);
+
+  const handleTogglePin = useCallback(
+    (goal) => {
+      if (!goal?.id) return;
+      const res = pinsStore.toggle(goal.id);
+      setPinsTick((t) => t + 1);
+      if (res.action === 'pinned') {
+        setStatusMessage(`Pinned goal #${goal.id} to MAIN.`);
+      } else if (res.action === 'unpinned') {
+        setStatusMessage(`Unpinned goal #${goal.id} from MAIN.`);
+      } else if (res.action === 'limit_reached') {
+        setStatusMessage(`MAIN is full (max ${res.maxPins} pinned goals). Unpin one first with P.`);
+      }
+    },
+    [pinsStore],
+  );
+
+  const handleJumpToPinned = useCallback(() => {
+    const activePinned = pinnedGoalIds
+      .map((id) => data.goals.find((g) => Number(g.id) === Number(id)))
+      .filter(Boolean);
+    if (activePinned.length === 0) {
+      setStatusMessage('No pinned MAIN goals yet. Press P on a goal to pin it.');
+      return;
+    }
+    const nextIdx = (lastPinnedJumpIdx + 1) % activePinned.length;
+    const target = activePinned[nextIdx];
+    setLastPinnedJumpIdx(nextIdx);
+    pinsStore.markVisited(target.id);
+    setPinsTick((t) => t + 1);
+    setActiveSessionId(null);
+    setTab('goals');
+    setJumpGoalRequest({ goalId: target.id, seq: Date.now() + Math.random() });
+
+    const goalSessions = data.sessions.filter((s) => Number(s.goalId) === Number(target.id));
+    const unseenFinished = goalSessions.filter((s) => isUnseen(s)).length;
+    const summaryParts = [];
+    if (target.liveSessions > 0) summaryParts.push(`${target.liveSessions} live`);
+    if (target.gates > 0) summaryParts.push(`${target.gates} gate${target.gates === 1 ? '' : 's'}`);
+    if (unseenFinished > 0) summaryParts.push(`${unseenFinished} finished`);
+    const detail = summaryParts.length > 0 ? summaryParts.join(' · ') : target.status;
+    setStatusMessage(`MAIN #${target.id}: ${detail}`);
+  }, [pinnedGoalIds, data.goals, data.sessions, lastPinnedJumpIdx, pinsStore, isUnseen]);
 
   useEffect(() => {
     let cancelled = false;
@@ -533,6 +596,10 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
         setStatusMessage('');
         return;
       }
+      if (input === '0') {
+        handleJumpToPinned();
+        return;
+      }
       if (input === 'A') {
         setOverlay('approvals');
         return;
@@ -591,8 +658,11 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
       selectedIndex: selected.goals ?? 0,
       selectedSessionIndex: selected.sessions ?? 0,
       activeSessionId,
+      pinnedGoalIds,
+      jumpGoalRequest,
       isUnseen,
       onMarkSessionSeen: markSeen,
+      onTogglePin: handleTogglePin,
       onSelect: (idx) => setSelected((prev) => ({ ...prev, goals: idx })),
       onSelectSession: (idx) => setSelected((prev) => ({ ...prev, sessions: idx })),
       onSendSession: handleSessionSend,
@@ -642,6 +712,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
 
   const keybinds = [
     ['1-3/Tab', 'tabs'],
+    ...(pinnedGoalIds.length > 0 ? [['0', 'main']] : []),
     ['A', 'approvals'],
     ['B', 'batches'],
     ['r', 'refresh'],
@@ -761,6 +832,7 @@ export async function runInkCockpit({
   mode,
   api: injectedApi = null,
   seenFile,
+  pinsFile,
   stdout,
   stdin,
 } = {}) {
@@ -774,6 +846,8 @@ export async function runInkCockpit({
   }
   const resolvedMode = mode ?? (api ? (api.isStandalone === false ? 'connected' : 'standalone') : 'standalone');
   const resolvedSeenFile = seenFile !== undefined ? seenFile : (db ? defaultSeenPath() : null);
+  const resolvedPinsFile =
+    pinsFile !== undefined ? pinsFile : (db && !stdout && !stdin ? defaultPinsPath() : null);
 
   const opts = {};
   if (stdin) opts.stdin = stdin;
@@ -785,7 +859,15 @@ export async function runInkCockpit({
     targetStdout.write('\x1b[?1049h');
   }
   const instance = render(
-    h(CockpitApp, { db, workspace, initialTab: tab, mode: resolvedMode, api, seenFile: resolvedSeenFile }),
+    h(CockpitApp, {
+      db,
+      workspace,
+      initialTab: tab,
+      mode: resolvedMode,
+      api,
+      seenFile: resolvedSeenFile,
+      pinsFile: resolvedPinsFile,
+    }),
     opts,
   );
   try {

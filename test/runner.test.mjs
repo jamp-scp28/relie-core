@@ -9,7 +9,17 @@ import { createFixture } from './fixtures/schema.mjs';
 import { readActivity } from '../src/infra/activity.mjs';
 import { listProposals } from '../src/infra/db/board.mjs';
 import { createSession, getSession, getTurns, setCliId, setStatus } from '../src/infra/db/sessions.mjs';
-import { buildAgyArgs, buildClaudeArgs, buildRunnerCommand, createRunner, readWorkspacePermissionMode } from '../src/infra/runner.mjs';
+import {
+  buildAgyArgs,
+  buildClaudeArgs,
+  buildRunnerCommand,
+  CLAUDE_AUTOCOMPACT_TOKENS,
+  CLAUDE_DISALLOWED_TOOLS,
+  CLAUDE_EFFICIENCY_SYSTEM_PROMPT,
+  CLAUDE_SESSION_SETTINGS,
+  createRunner,
+  readWorkspacePermissionMode,
+} from '../src/infra/runner.mjs';
 
 function makeFakeSpawn() {
   const calls = [];
@@ -81,6 +91,18 @@ describe('buildClaudeArgs', () => {
         'auto',
         '--permission-prompt-tool',
         'stdio',
+        '--strict-mcp-config',
+        '--no-chrome',
+        '--prompt-suggestions',
+        'false',
+        '--autocompact',
+        String(CLAUDE_AUTOCOMPACT_TOKENS),
+        '--disallowedTools',
+        CLAUDE_DISALLOWED_TOOLS.join(','),
+        '--settings',
+        CLAUDE_SESSION_SETTINGS,
+        '--append-system-prompt',
+        CLAUDE_EFFICIENCY_SYSTEM_PROMPT,
         '--resume',
         'cli-1',
         '--model',
@@ -104,6 +126,18 @@ describe('buildClaudeArgs', () => {
       'plan',
       '--permission-prompt-tool',
       'stdio',
+      '--strict-mcp-config',
+      '--no-chrome',
+      '--prompt-suggestions',
+      'false',
+      '--autocompact',
+      String(CLAUDE_AUTOCOMPACT_TOKENS),
+      '--disallowedTools',
+      CLAUDE_DISALLOWED_TOOLS.join(','),
+      '--settings',
+      CLAUDE_SESSION_SETTINGS,
+      '--append-system-prompt',
+      CLAUDE_EFFICIENCY_SYSTEM_PROMPT,
     ]);
   });
 });
@@ -208,6 +242,18 @@ describe('createRunner', () => {
       'auto',
       '--permission-prompt-tool',
       'stdio',
+      '--strict-mcp-config',
+      '--no-chrome',
+      '--prompt-suggestions',
+      'false',
+      '--autocompact',
+      String(CLAUDE_AUTOCOMPACT_TOKENS),
+      '--disallowedTools',
+      CLAUDE_DISALLOWED_TOOLS.join(','),
+      '--settings',
+      CLAUDE_SESSION_SETTINGS,
+      '--append-system-prompt',
+      CLAUDE_EFFICIENCY_SYSTEM_PROMPT,
       '--resume',
       'cli-prev',
       '--model',
@@ -229,6 +275,7 @@ describe('createRunner', () => {
     assert.equal(calls[0].opts.cwd, 'C:\\workspace');
     assert.equal(calls[0].opts.env.CLAUDECODE, undefined);
     assert.equal(calls[0].opts.env.CLAUDE_CODE_ENTRYPOINT, undefined);
+    assert.equal(calls[0].opts.env.ENABLE_CLAUDEAI_MCP_SERVERS, 'false');
     assert.equal(calls[0].opts.env.CUSTOM_VAR, 'keep-me');
     assert.equal(getSession(db, 's1').status, 'running');
 
@@ -886,5 +933,53 @@ describe('createRunner', () => {
     assert.equal(res.status, 'error');
     assert.equal(calls.length, 1);
     assert.ok(!calls[0].args.includes('--dangerously-skip-permissions'));
+  });
+
+  it('passes workspace .mcp.json when present and rotates --resume once context exceeds threshold', async () => {
+    const { writeFileSync } = await import('node:fs');
+    const ws = mkdtempSync(join(tmpdir(), 'relie-mcp-'));
+    const mcpPath = join(ws, '.mcp.json');
+    writeFileSync(mcpPath, JSON.stringify({ mcpServers: {} }));
+    try {
+      const db = createFixture();
+      createSession(db, { id: 's-rot', title: 'Rotate', engine: 'claude' });
+      const { spawn, calls, children } = makeFakeSpawn();
+      const runner = createRunner({ db, workspace: ws, spawn, env: {} });
+
+      // Turn 1: fresh session reports 150k context tokens
+      const p1 = runner.send('s-rot', 'First turn');
+      assert.equal(calls[0].args[calls[0].args.indexOf('--mcp-config') + 1], mcpPath);
+      assert.ok(!calls[0].args.includes('--resume'));
+      finishChild(
+        children[0],
+        [
+          {
+            type: 'assistant',
+            session_id: 'cli-big',
+            message: {
+              content: [{ type: 'text', text: 'Done 1' }],
+              usage: { input_tokens: 10, cache_creation_input_tokens: 20000, cache_read_input_tokens: 130000 },
+            },
+          },
+          { type: 'result', subtype: 'success', session_id: 'cli-big', result: 'Done 1' },
+        ],
+        0,
+      );
+      await p1;
+      assert.equal(getSession(db, 's-rot').cliId, 'cli-big');
+
+      // Turn 2: omits --resume because Turn 1 exceeded 140k context tokens
+      const p2 = runner.send('s-rot', 'Second turn');
+      assert.ok(!calls[1].args.includes('--resume'));
+      finishChild(
+        children[1],
+        [{ type: 'result', subtype: 'success', session_id: 'cli-fresh', result: 'Done 2' }],
+        0,
+      );
+      await p2;
+      assert.equal(getSession(db, 's-rot').cliId, 'cli-fresh');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
   });
 });

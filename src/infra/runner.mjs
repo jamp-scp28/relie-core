@@ -1,4 +1,6 @@
 import { spawn as nodeSpawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { cleanChildEnv } from '../app/windows.mjs';
 import { clearActivity, parseActivityEvent, writeActivity } from './activity.mjs';
 import { saveTurnProposals, splitNextSteps } from './db/board.mjs';
@@ -12,9 +14,44 @@ import {
 export { DEFAULT_PERMISSION_MODE, readWorkspacePermissionMode };
 
 /**
+ * Built-in Claude Code tools a headless Relie turn cannot use; excluding them
+ * saves ~2.9k tokens of tool schemas on every request.
+ */
+export const CLAUDE_DISALLOWED_TOOLS = [
+  'ScheduleWakeup',
+  'ReportFindings',
+  'ListAgents',
+  'RemoteTrigger',
+  'CronCreate',
+  'CronDelete',
+  'CronList',
+  'PushNotification',
+];
+
+export const CLAUDE_AUTOCOMPACT_TOKENS = 100_000;
+export const CLAUDE_RESUME_MAX_CONTEXT_TOKENS = 140_000;
+export const CLAUDE_RESUME_CACHE_TTL_MS = 5 * 60 * 1000;
+export const CLAUDE_RESUME_STALE_CACHE_MIN_TOKENS = 80_000;
+
+export const CLAUDE_SESSION_SETTINGS = JSON.stringify({
+  skillListingMaxDescChars: 250,
+  disableClaudeAiConnectors: true,
+});
+
+export const CLAUDE_EFFICIENCY_SYSTEM_PROMPT =
+  'Be token-efficient: use Grep and Read with offset/limit instead of reading large files whole, ' +
+  'pipe noisy Bash output (tests, git log/diff) through head/tail/grep, and use the Explore subagent for broad codebase sweeps.';
+
+/**
  * Builds the `claude` CLI argument list for a headless streaming turn.
  */
-export function buildClaudeArgs({ cliId = null, model = null, dirs = [], permissionMode = null } = {}) {
+export function buildClaudeArgs({
+  cliId = null,
+  model = null,
+  dirs = [],
+  permissionMode = null,
+  mcpConfig = null,
+} = {}) {
   const mode = typeof permissionMode === 'string' && permissionMode.length > 0 ? permissionMode : DEFAULT_PERMISSION_MODE;
   const args = [
     '-p',
@@ -28,7 +65,22 @@ export function buildClaudeArgs({ cliId = null, model = null, dirs = [], permiss
     mode,
     '--permission-prompt-tool',
     'stdio',
+    '--strict-mcp-config',
+    '--no-chrome',
+    '--prompt-suggestions',
+    'false',
+    '--autocompact',
+    String(CLAUDE_AUTOCOMPACT_TOKENS),
+    '--disallowedTools',
+    CLAUDE_DISALLOWED_TOOLS.join(','),
+    '--settings',
+    CLAUDE_SESSION_SETTINGS,
+    '--append-system-prompt',
+    CLAUDE_EFFICIENCY_SYSTEM_PROMPT,
   ];
+  if (typeof mcpConfig === 'string' && mcpConfig.length > 0) {
+    args.push('--mcp-config', mcpConfig);
+  }
   if (typeof cliId === 'string' && cliId.length > 0) {
     args.push('--resume', cliId);
   }
@@ -126,6 +178,8 @@ export function createRunner({
   const active = new Map();
   /** @type {Map<string, Array<{ prompt: string, opts: object, resolve: Function, reject: Function }>>} */
   const queues = new Map();
+  /** @type {Map<string, { cliId: string, contextTokens: number, updatedAt: number }>} */
+  const lastContextBySession = new Map();
 
   function getQueue(id) {
     const q = queues.get(id);
@@ -159,10 +213,23 @@ export function createRunner({
       return;
     }
 
-    const cliId = opts.cliId !== undefined ? opts.cliId : session.cliId;
+    const rawCliId = opts.cliId !== undefined ? opts.cliId : session.cliId;
     const model = opts.model !== undefined ? opts.model : getSessionModel(db, id);
     const dirs = opts.dirs !== undefined ? opts.dirs : session.dirs;
     const engine = session.engine || 'claude';
+    let cliId = rawCliId;
+    if (engine === 'claude' && opts.cliId === undefined && typeof rawCliId === 'string' && rawCliId.length > 0) {
+      const prevCtx = lastContextBySession.get(id);
+      if (prevCtx && prevCtx.cliId === rawCliId) {
+        const isTooLarge = prevCtx.contextTokens >= CLAUDE_RESUME_MAX_CONTEXT_TOKENS;
+        const isStaleLarge =
+          prevCtx.contextTokens >= CLAUDE_RESUME_STALE_CACHE_MIN_TOKENS &&
+          Date.now() - prevCtx.updatedAt > CLAUDE_RESUME_CACHE_TTL_MS;
+        if (isTooLarge || isStaleLarge) {
+          cliId = null;
+        }
+      }
+    }
     const permissionMode = opts.permissionMode !== undefined
       ? opts.permissionMode
       : session.permissionMode || readWorkspacePermissionMode(workspace, engine) || DEFAULT_PERMISSION_MODE;
@@ -171,8 +238,18 @@ export function createRunner({
       drainNext(id);
       return;
     }
+    const cwd = opts.cwd || workspace;
+    const workspaceMcpPath = cwd ? join(cwd, '.mcp.json') : null;
+    const mcpConfig = workspaceMcpPath && existsSync(workspaceMcpPath) ? workspaceMcpPath : null;
     const effectivePrompt = typeof opts.note === 'string' && opts.note.length > 0 ? `${prompt}${opts.note}` : prompt;
-    const { cmd, args } = buildRunnerCommand(engine, { prompt: effectivePrompt, cliId, model, dirs, permissionMode });
+    const { cmd, args } = buildRunnerCommand(engine, {
+      prompt: effectivePrompt,
+      cliId,
+      model,
+      dirs,
+      permissionMode,
+      mcpConfig,
+    });
 
     setStatus(db, id, 'running');
     if (!opts._skipUserTurn) {
@@ -182,6 +259,8 @@ export function createRunner({
     const childEnv = cleanChildEnv(env);
     if (engine === 'agy') {
       childEnv.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
+    } else if (engine === 'claude') {
+      childEnv.ENABLE_CLAUDEAI_MCP_SERVERS = 'false';
     }
     const spawnOpts = {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -189,7 +268,6 @@ export function createRunner({
       windowsHide: false,
       env: childEnv,
     };
-    const cwd = opts.cwd || workspace;
     if (cwd) {
       spawnOpts.cwd = cwd;
     }
@@ -210,6 +288,7 @@ export function createRunner({
     active.set(id, state);
 
     let currentCliId = cliId || null;
+    let lastTurnContextTokens = 0;
     let currentActivity = null;
     let stdoutBuf = '';
     let stderrBuf = '';
@@ -354,6 +433,17 @@ export function createRunner({
       if (eventCliId && eventCliId !== currentCliId) {
         currentCliId = eventCliId;
         setCliId(db, id, currentCliId);
+      }
+
+      const eventUsage = event.message?.usage || (event.type === 'result' ? event.usage : null);
+      if (eventUsage && typeof eventUsage === 'object') {
+        const ctxTokens =
+          (eventUsage.input_tokens || 0) +
+          (eventUsage.cache_creation_input_tokens || 0) +
+          (eventUsage.cache_read_input_tokens || 0);
+        if (ctxTokens > 0) {
+          lastTurnContextTokens = ctxTokens;
+        }
       }
 
       const nextActivity = parseActivityEvent(event, currentActivity);
@@ -559,6 +649,14 @@ export function createRunner({
         : failed
           ? 'error'
           : 'idle';
+
+      if (engine === 'claude' && currentCliId && lastTurnContextTokens > 0) {
+        lastContextBySession.set(id, {
+          cliId: currentCliId,
+          contextTokens: lastTurnContextTokens,
+          updatedAt: Date.now(),
+        });
+      }
 
       setStatus(db, id, finalStatus);
       resolve({
