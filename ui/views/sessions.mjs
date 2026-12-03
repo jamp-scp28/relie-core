@@ -113,6 +113,7 @@ export function SessionsView({
   onSelect,
   onSend,
   onNewSession,
+  onInputCapture,
   width = 100,
   height = 24,
 }) {
@@ -128,6 +129,11 @@ export function SessionsView({
   useEffect(() => {
     setScrollOffset(0);
   }, [selectedSession?.id]);
+
+  useEffect(() => {
+    onInputCapture?.(composing);
+    return () => onInputCapture?.(false);
+  }, [composing, onInputCapture]);
 
   const { rows: groupedRows, navOrder } = useMemo(
     () => groupSessionsByProject(safeSessions),

@@ -139,7 +139,7 @@ function PreviewPane({ targetPath, relPath, isDir, preview, scrollOffset, highli
   );
 }
 
-export function FilesView({ workspace, width = 100, height = 22 }) {
+export function FilesView({ workspace, onInputCapture, width = 100, height = 22 }) {
   const rootDir = useMemo(() => resolveRoot(workspace), [workspace]);
 
   const [cwd, setCwd] = useState(rootDir);
@@ -233,6 +233,12 @@ export function FilesView({ workspace, width = 100, height = 22 }) {
 
   const bodyHeight = Math.max(6, height - 2);
   const previewBodyLines = Math.max(3, bodyHeight - 3);
+
+  useEffect(() => {
+    const active = mode === 'find' || mode === 'search';
+    onInputCapture?.(active);
+    return () => onInputCapture?.(false);
+  }, [mode, onInputCapture]);
 
   useEffect(() => {
     if (mode === 'search' && previewTarget?.line) {
