@@ -382,6 +382,7 @@ export function createStandaloneApi({
   env = process.env,
   createRunnerImpl = createRunner,
   buildTurnNoteImpl = buildTurnNote,
+  startAutoWorkerImpl = startAutoWorker,
   unattended = null,
 } = {}) {
   if (!db) throw new RelieApiError('Database is required');
@@ -961,6 +962,7 @@ export function createStandaloneApi({
       }
       if (goalId != null) {
         autoStatus(db, goalId, 'working', { session: id, now });
+        if (!isUnattended) startAutoWorkerImpl(db, { workspace, goalId, env });
       }
 
       const resolved = prepareTurn(id, {
@@ -1147,7 +1149,7 @@ export function createStandaloneApi({
         doneWhen,
         nonGoals,
       });
-      if (!isUnattended) startAutoWorker(db, { workspace, goalId, env });
+      if (!isUnattended) startAutoWorkerImpl(db, { workspace, goalId, env });
       return { goalId };
     },
 

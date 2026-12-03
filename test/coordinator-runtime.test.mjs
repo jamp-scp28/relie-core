@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -22,7 +22,7 @@ import {
   listPostmortems,
 } from '../src/infra/db/postmortems.mjs';
 import { saveTurnProposals } from '../src/infra/db/board.mjs';
-import { addTurn, createSession } from '../src/infra/db/sessions.mjs';
+import { addTurn, createSession, getSession } from '../src/infra/db/sessions.mjs';
 import { createStandaloneApi } from '../src/infra/standalone-api.mjs';
 
 function makeTempWorkspace(prefix = 'relie-coord-rt-') {
@@ -361,6 +361,101 @@ describe('coordinator runtime wiring', () => {
       assert.match(loop.state.pauseReason, /2 consecutive failures/);
       assert.equal(getGoal(db, goalId).status, 'blocked');
       assert.equal(planGoals(db)[0].type, 'pause');
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('createSession triggers startAutoWorker for goal prompts unless unattended', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      ensureLoopsSchema(db);
+      const tpl = createLoopTemplate(db, {
+        name: 'smoke',
+        steps: ['inspect'],
+        doneWhen: 'done',
+      });
+      const started = [];
+      const runner = makeFakeRunner();
+      const api = createStandaloneApi({
+        db,
+        workspace: ws,
+        runner,
+        startAutoWorkerImpl: (_db, opts) => {
+          started.push(opts.goalId);
+          return true;
+        },
+      });
+
+      await api.createSession({ prompt: 'just a chat' });
+      assert.deepEqual(started, []);
+
+      const createdGoal = await api.createSession({
+        prompt: 'goal: test loop\nrun it',
+        loopId: tpl.id,
+      });
+      assert.equal(started.length, 1);
+      assert.equal(started[0], createdGoal.raw.goalId);
+      assert.equal(getGoalLoop(db, createdGoal.raw.goalId)?.templateId, tpl.id);
+
+      const unattendedApi = createStandaloneApi({
+        db,
+        workspace: ws,
+        runner,
+        unattended: { allowCommand: () => true },
+        startAutoWorkerImpl: (_db, opts) => {
+          started.push(opts.goalId);
+          return true;
+        },
+      });
+      await unattendedApi.createSession({ prompt: 'goal: unattended goal' });
+      assert.equal(started.length, 1);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('worker uses agy for coordinator and step sessions when engine is agy and agyUnattended is true', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      writeFileSync(join(ws, 'settings.json'), JSON.stringify({ engine: 'agy', agyUnattended: true }));
+      const { goalId } = seedLoopGoal(db);
+      const runner = makeFakeRunner({
+        onSend: async ({ id, prompt }) => {
+          if (prompt.includes('You are the goal loop coordinator')) {
+            addTurn(db, {
+              session: id,
+              role: 'assistant',
+              text: '<loop-decision>{"action":"continue","step":1,"nextPrompt":"Run agy step","reason":"Go"}</loop-decision>',
+            });
+          } else {
+            addTurn(db, {
+              session: id,
+              role: 'assistant',
+              text: 'Step done.',
+            });
+          }
+          return { status: 'idle', code: 0 };
+        },
+      });
+
+      await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        whenIdleOpts: { pollMs: 5, settleMs: 10 },
+        stdout: { write: () => {} },
+      });
+
+      const loop = getGoalLoop(db, goalId);
+      assert.equal(getSession(db, loop.coordinatorSessionId)?.engine, 'agy');
+      assert.equal(runner.sent.length, 2);
+      assert.equal(getSession(db, runner.sent[1].id)?.engine, 'agy');
     } finally {
       db.close();
       rmSync(ws, { recursive: true, force: true });

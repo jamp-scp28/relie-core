@@ -231,7 +231,7 @@ function loadCoordinatorContext(db, goal) {
   return { memories, postmortems };
 }
 
-async function runCoordinatorTurn({ db, api, goalId, whenIdleOpts, stdout }) {
+async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdleOpts, stdout }) {
   const goal = getGoal(db, goalId);
   const { loop, template } = loadLoopForGoal(db, goalId);
   if (!goal || !loop) return;
@@ -265,7 +265,7 @@ async function runCoordinatorTurn({ db, api, goalId, whenIdleOpts, stdout }) {
       const created = await api.createSession({
         prompt: coordinatorPrompt,
         project: goal.project ?? null,
-        engine: 'claude',
+        engine,
       });
       coordSessionId = created?.id ?? null;
       if (coordSessionId) {
@@ -347,7 +347,7 @@ async function runCoordinatorTurn({ db, api, goalId, whenIdleOpts, stdout }) {
     try {
       const started = await api.startForGoal(goal.id, {
         prompt: decision.nextPrompt,
-        engine: 'claude',
+        engine,
       });
       await api.whenIdle(whenIdleOpts);
       const stepSession = started?.id ? getSession(db, started.id) : null;
@@ -399,7 +399,11 @@ export async function runWorker({
     return { acquired: false, stepsByGoal: new Map(), jobsRun: 0 };
   }
 
-  const allowAgy = readWorkspaceSettings(workspace).agyUnattended === true;
+  const settings = readWorkspaceSettings(workspace);
+  const allowAgy = settings.agyUnattended === true;
+  const workerEngine =
+    allowAgy && String(settings.engine || '').toLowerCase() === 'agy' ? 'agy' : 'claude';
+  writeLog(stdout, `worker: started (pid=${pid}, engine=${workerEngine})`);
   const desktopApi = createApiImpl({ workspace });
   const api = createStandaloneApiImpl({
     db,
@@ -470,7 +474,7 @@ export async function runWorker({
       }
 
       writeLog(stdout, `worker: running coordinator for goal #${plan.goalId} (step ${count + 1}/${maxStepsPerGoal})`);
-      await runCoordinatorTurn({ db, api, goalId: plan.goalId, whenIdleOpts, stdout });
+      await runCoordinatorTurn({ db, api, goalId: plan.goalId, engine: workerEngine, whenIdleOpts, stdout });
       return;
     }
 
