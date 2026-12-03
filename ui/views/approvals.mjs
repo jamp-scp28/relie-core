@@ -1,6 +1,7 @@
 import React, { createElement as h, useCallback, useEffect, useMemo, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { listPendingApprovals, writeApprovalAnswer } from '../../src/infra/approvals-store.mjs';
+import { THEME } from '../theme.mjs';
 
 function oneLine(value, max = 80) {
   const collapsed = String(value ?? '').trim().split(/\s+/).filter(Boolean).join(' ');
@@ -73,7 +74,7 @@ function formatToolInputLines(input) {
   }
 }
 
-function ApprovalList({ approvals, cursor, width, height }) {
+function ApprovalList({ approvals, cursor, focused = true, width, height }) {
   const visibleCount = Math.max(4, height - 2);
   const start = Math.max(0, Math.min(cursor - Math.floor(visibleCount / 2), approvals.length - visibleCount));
   const slice = approvals.slice(start, start + visibleCount);
@@ -84,43 +85,34 @@ function ApprovalList({ approvals, cursor, width, height }) {
       flexDirection: 'column',
       width,
       height,
-      borderStyle: 'single',
-      borderColor: 'gray',
+      borderStyle: 'round',
+      borderColor: focused ? THEME.accent : THEME.border,
       paddingX: 1,
     },
     approvals.length === 0
-      ? h(Text, { dimColor: true }, 'No pending approvals.')
+      ? h(Text, { color: THEME.textDim }, 'No pending approvals.')
       : slice.map((item, idx) => {
           const actualIdx = start + idx;
           const selected = actualIdx === cursor;
           const isQuestion = isQuestionApproval(item);
           const badge = isQuestion ? '[ANSWER]' : '[APPROVE]';
-          const badgeColor = isQuestion ? 'cyan' : 'yellow';
+          const badgeColor = isQuestion ? THEME.accent : THEME.warning;
           const session = sessionLabel(item);
           const textBudget = Math.max(12, width - 18);
           const preview = oneLine(approvalPreview(item), textBudget);
 
           return h(
-            Box,
-            { key: item.id ?? actualIdx, gap: 1 },
-            h(
-              Text,
-              {
-                bold: selected,
-                color: selected ? 'black' : badgeColor,
-                backgroundColor: selected ? 'white' : undefined,
-              },
-              `${selected ? '\u203a' : ' '} ${badge}`,
-            ),
-            h(
-              Text,
-              {
-                bold: selected,
-                color: selected ? 'white' : undefined,
-                wrap: 'truncate-end',
-              },
-              session ? `${preview} (${oneLine(session, 16)})` : preview,
-            ),
+            Text,
+            {
+              key: item.id ?? actualIdx,
+              bold: selected,
+              color: selected ? THEME.activeText : THEME.text,
+              backgroundColor: selected ? THEME.activeFill : undefined,
+              wrap: 'truncate-end',
+            },
+            h(Text, { color: selected ? THEME.accent : THEME.textDim }, selected ? '▎ ' : '  '),
+            h(Text, { bold: selected, color: badgeColor }, badge),
+            ` ${session ? `${preview} (${oneLine(session, 16)})` : preview}`,
           );
         }),
   );
@@ -139,10 +131,10 @@ function QuestionDetail({ item, question, optionCursor, selectedIndices, replyMo
     h(
       Box,
       { gap: 1 },
-      h(Text, { bold: true, color: 'cyan' }, `${header}${progress}`),
-      session ? h(Text, { dimColor: true }, `(${session})`) : null,
+      h(Text, { bold: true, color: THEME.accent }, `${header}${progress}`),
+      session ? h(Text, { color: THEME.textDim }, `(${session})`) : null,
     ),
-    question.question ? h(Text, { bold: true, wrap: 'wrap' }, question.question) : null,
+    question.question ? h(Text, { bold: true, color: THEME.text, wrap: 'wrap' }, question.question) : null,
     h(
       Box,
       { flexDirection: 'column' },
@@ -155,29 +147,35 @@ function QuestionDetail({ item, question, optionCursor, selectedIndices, replyMo
           {
             key: idx,
             bold: focused,
-            color: focused ? 'black' : undefined,
-            backgroundColor: focused ? 'white' : undefined,
+            color: focused ? THEME.activeText : THEME.text,
+            backgroundColor: focused ? THEME.activeFill : undefined,
             wrap: 'truncate-end',
           },
-          `${focused ? '>' : ' '} [${idx + 1}] ${checked}${opt?.label ?? ''}${desc}`,
+          h(Text, { color: focused ? THEME.accent : THEME.textDim }, focused ? '▎ ' : '  '),
+          `[${idx + 1}] ${checked}${opt?.label ?? ''}${desc}`,
         );
       }),
       h(
         Text,
         {
           bold: !replyMode && clampedOptCursor === optCount,
-          color: !replyMode && clampedOptCursor === optCount ? 'black' : 'gray',
-          backgroundColor: !replyMode && clampedOptCursor === optCount ? 'white' : undefined,
+          color: !replyMode && clampedOptCursor === optCount ? THEME.activeText : THEME.textSecondary,
+          backgroundColor: !replyMode && clampedOptCursor === optCount ? THEME.activeFill : undefined,
         },
-        `${!replyMode && clampedOptCursor === optCount ? '>' : ' '} [r] Other (free-text reply)`,
+        h(
+          Text,
+          { color: !replyMode && clampedOptCursor === optCount ? THEME.accent : THEME.textDim },
+          !replyMode && clampedOptCursor === optCount ? '▎ ' : '  ',
+        ),
+        '[r] Other (free-text reply)',
       ),
     ),
     replyMode
       ? h(
           Box,
-          { borderStyle: 'single', borderColor: 'cyan', paddingX: 1 },
-          h(Text, { bold: true, color: 'cyan' }, 'Reply: '),
-          h(Text, null, `${replyText}_`),
+          { borderStyle: 'round', borderColor: THEME.accent, paddingX: 1 },
+          h(Text, { bold: true, color: THEME.accent }, 'Reply: '),
+          h(Text, { color: THEME.text }, `${replyText}_`),
         )
       : null,
   );
@@ -193,27 +191,27 @@ function ToolApprovalDetail({ item, replyMode, replyText }) {
     h(
       Box,
       { gap: 1 },
-      h(Text, { bold: true, color: 'yellow' }, item?.tool || 'Tool Approval'),
-      session ? h(Text, { dimColor: true }, `(${session})`) : null,
+      h(Text, { bold: true, color: THEME.warning }, item?.tool || 'Tool Approval'),
+      session ? h(Text, { color: THEME.textDim }, `(${session})`) : null,
     ),
-    item?.summary ? h(Text, { wrap: 'wrap' }, item.summary) : null,
-    item?.prompt && item.prompt !== item.summary ? h(Text, { dimColor: true, wrap: 'wrap' }, item.prompt) : null,
+    item?.summary ? h(Text, { color: THEME.text, wrap: 'wrap' }, item.summary) : null,
+    item?.prompt && item.prompt !== item.summary ? h(Text, { color: THEME.textSecondary, wrap: 'wrap' }, item.prompt) : null,
     inputLines.length > 0
       ? h(
           Box,
           { flexDirection: 'column', paddingLeft: 1 },
-          inputLines.map((line, idx) => h(Text, { key: idx, color: 'cyan', wrap: 'truncate-end' }, line)),
+          inputLines.map((line, idx) => h(Text, { key: idx, color: THEME.accent, wrap: 'truncate-end' }, line)),
         )
       : null,
     Array.isArray(item?.suggestions) && item.suggestions.length > 0
-      ? h(Text, { dimColor: true }, `Session rule available (press A to allow for session)`)
+      ? h(Text, { color: THEME.textDim }, `Session rule available (press A to allow for session)`)
       : null,
     replyMode
       ? h(
           Box,
-          { borderStyle: 'single', borderColor: 'yellow', paddingX: 1 },
-          h(Text, { bold: true, color: 'yellow' }, 'Deny message: '),
-          h(Text, null, `${replyText}_`),
+          { borderStyle: 'round', borderColor: THEME.warning, paddingX: 1 },
+          h(Text, { bold: true, color: THEME.warning }, 'Deny message: '),
+          h(Text, { color: THEME.text }, `${replyText}_`),
         )
       : null,
   );
@@ -465,28 +463,33 @@ export function ApprovalsView({ workspace, proposals, onClose, onRefresh, width 
     : [];
 
   const footerHint = replyMode
-    ? 'Type reply · Enter: submit · Esc: cancel'
+    ? 'Enter submit · Esc cancel'
     : activeQuestion
-      ? '↑/↓: item · ←/→: option · 1-9: pick · Space: toggle · Enter: submit · r: reply · Esc/q: close'
+      ? 'j/k item · h/l option · 1-9 pick · Space toggle · Enter submit · r reply · Esc close'
       : activeItem
-        ? '↑/↓: item · a/y/Enter: allow · A: allow session · d/n: deny · r: reply · Esc/q: close'
-        : '↑/↓: navigate · Esc/q: close';
+        ? 'j/k item · a/Enter allow · A session · d/n deny · r reply · Esc close'
+        : 'j/k move · Esc/q close';
 
   return h(
     Box,
     { flexDirection: 'column', width: safeWidth, height: safeHeight },
     h(
       Box,
-      { borderStyle: 'round', borderColor: 'yellow', paddingX: 1, justifyContent: 'space-between' },
+      {
+        borderStyle: 'round',
+        borderColor: approvals.length > 0 ? THEME.warning : THEME.border,
+        paddingX: 1,
+        justifyContent: 'space-between',
+      },
       h(
         Box,
         { gap: 1 },
-        h(Text, { bold: true, color: 'yellow' }, 'Pending Approvals'),
-        h(Text, { dimColor: true }, `(${approvals.length})`),
+        h(Text, { bold: true, color: approvals.length > 0 ? THEME.warning : THEME.accent }, 'Pending Approvals'),
+        h(Text, { color: THEME.textDim }, `(${approvals.length})`),
       ),
       statusMessage
-        ? h(Text, { color: 'green', wrap: 'truncate-end' }, oneLine(statusMessage, 36))
-        : h(Text, { dimColor: true }, 'Esc/q: close'),
+        ? h(Text, { color: THEME.success, wrap: 'truncate-end' }, oneLine(statusMessage, 36))
+        : h(Text, { color: THEME.textDim }, 'Esc/q close'),
     ),
     h(
       Box,
@@ -494,6 +497,7 @@ export function ApprovalsView({ workspace, proposals, onClose, onRefresh, width 
       h(ApprovalList, {
         approvals,
         cursor: clampedCursor,
+        focused: !replyMode,
         width: leftWidth,
         height: listHeight,
       }),
@@ -503,12 +507,12 @@ export function ApprovalsView({ workspace, proposals, onClose, onRefresh, width 
           flexDirection: 'column',
           width: rightWidth,
           height: detailHeight,
-          borderStyle: 'single',
-          borderColor: 'gray',
+          borderStyle: 'round',
+          borderColor: replyMode ? THEME.accent : THEME.border,
           paddingX: 1,
         },
         !activeItem
-          ? h(Text, { dimColor: true }, 'Select a pending approval to inspect.')
+          ? h(Text, { color: THEME.textDim }, 'Select a pending approval to inspect.')
           : activeQuestion
             ? h(QuestionDetail, {
                 item: activeItem,
@@ -528,7 +532,7 @@ export function ApprovalsView({ workspace, proposals, onClose, onRefresh, width 
     h(
       Box,
       { paddingX: 1 },
-      h(Text, { dimColor: true, wrap: 'truncate-end' }, footerHint),
+      h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, footerHint),
     ),
   );
 }
