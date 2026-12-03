@@ -734,3 +734,26 @@ test('NewChatGoalPane supports t/e/m/d/i hotkeys and goal-scoped session launch;
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('ui/theme.mjs BORDERS presets all render cleanly in Ink <Box>', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { createElement: h } = await import(pathToFileURL(join(ROOT, 'ui', 'node_modules', 'react', 'index.js')).href);
+  const { Box, Text, render } = await import(pathToFileURL(join(ROOT, 'ui', 'node_modules', 'ink', 'build', 'index.js')).href);
+  const { BORDERS } = await import(pathToFileURL(join(ROOT, 'ui', 'theme.mjs')).href);
+
+  for (const [name, preset] of Object.entries(BORDERS)) {
+    assert.ok(['single', 'round', 'double', 'bold', 'singleDouble', 'doubleSingle', 'classic'].includes(preset.borderStyle), `unexpected borderStyle for ${name}: ${preset.borderStyle}`);
+    const { stdout, stdin, getOutput } = makeInkStreams(40, 6);
+    const instance = render(
+      h(Box, { ...preset, paddingX: 1 }, h(Text, null, `preset:${name}`)),
+      { stdout, stdin, patchConsole: false, exitOnCtrlC: false },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    instance.unmount();
+    assert.match(getOutput(), new RegExp(`preset:${name}`));
+  }
+});
