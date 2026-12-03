@@ -313,4 +313,32 @@ describe('app/worker', () => {
       rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  it('recovers interrupted running sessions to idle on startup and resumes with current permissionMode', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      writeFileSync(join(ws, 'settings.json'), JSON.stringify({ workerPermissionMode: 'auto' }));
+      const goalId = seedAutopilotGoal(db, ['[Next] Resume after reboot']);
+      db.prepare("UPDATE sessions SET status = 'running' WHERE goal_id = ?1").run(goalId);
+
+      const runner = makeFakeRunner();
+      const res = await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        whenIdleOpts: { pollMs: 2, settleMs: 5 },
+        stdout: { write: () => {} },
+      });
+
+      assert.equal(res.acquired, true);
+      assert.equal(runner.sent.length, 1);
+      assert.equal(runner.sent[0].opts.permissionMode, 'auto');
+      assert.equal(db.prepare("SELECT status FROM sessions WHERE id = 's-seed'").get().status, 'idle');
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });

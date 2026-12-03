@@ -6,7 +6,7 @@ import { runChat } from '../../app/chat.mjs';
 import { runCockpit, snapshotCockpit } from '../../app/cockpit.mjs';
 import { defaultSeenPath } from '../../app/seen.mjs';
 import { startAutoWorker } from '../../infra/autoworker.mjs';
-import { connectApi } from '../../infra/standalone-api.mjs';
+import { connectApi, createStandaloneApi } from '../../infra/standalone-api.mjs';
 import { runResume } from '../../app/resume.mjs';
 import { runWorker } from '../../app/worker.mjs';
 import { hostWorker } from '../../app/worker-host.mjs';
@@ -90,10 +90,10 @@ function handleSession(db, positionals, _values, json) {
     : formatSession(session, turns);
 }
 
-function handleGoal(db, positionals, values, json, ctx = {}) {
+async function handleGoal(db, positionals, values, json, ctx = {}) {
   const sub = positionals[1];
   if (!sub) {
-    throw new CliError('Usage: relie goal list|show <id>|add <title>|status <id> <to>|note <id> <text>');
+    throw new CliError('Usage: relie goal list|show <id>|add <title>|status <id> <to>|pause <id>|resume <id>|note <id> <text>');
   }
 
   if (sub === 'list') {
@@ -145,6 +145,28 @@ function handleGoal(db, positionals, values, json, ctx = {}) {
     return json
       ? JSON.stringify({ id, from: goal.status, status: to, changed }, null, 2) + '\n'
       : `Goal #${id}: ${goal.status} -> ${to}\n`;
+  }
+
+  if (sub === 'pause') {
+    const rawId = positionals[2];
+    if (!rawId) throw new CliError('Usage: relie goal pause <id> [--reason <text>]');
+    const id = parsePositiveInt(rawId, 'goal id');
+    const api = createStandaloneApi({ db, workspace: ctx.workspace ?? null, runner: {} });
+    const res = await api.pauseGoal(id, { reason: values.reason || 'paused by user' });
+    return json
+      ? JSON.stringify(res, null, 2) + '\n'
+      : `Paused goal #${id}\n`;
+  }
+
+  if (sub === 'resume') {
+    const rawId = positionals[2];
+    if (!rawId) throw new CliError('Usage: relie goal resume <id>');
+    const id = parsePositiveInt(rawId, 'goal id');
+    const api = createStandaloneApi({ db, workspace: ctx.workspace ?? null, runner: {} });
+    const res = await api.resumeGoal(id);
+    return json
+      ? JSON.stringify(res, null, 2) + '\n'
+      : `Resumed goal #${id}\n`;
   }
 
   if (sub === 'note') {

@@ -8,6 +8,7 @@ import {
   parseLoopDecision,
 } from '../domain/coordinator.mjs';
 import { isClosed } from '../domain/goals.mjs';
+import { clearActivity } from '../infra/activity.mjs';
 import { createApi } from '../infra/api.mjs';
 import { listPendingApprovals } from '../infra/approvals-store.mjs';
 import { getGoal, setGoalStatus } from '../infra/db/goals.mjs';
@@ -15,7 +16,7 @@ import { claimJob, dueAgentJobs, finishJob } from '../infra/db/jobs.mjs';
 import { getGoalLoop, getLoopTemplate, updateGoalLoopState } from '../infra/db/loops.mjs';
 import { ensureMemoriesSchema, listMemories } from '../infra/db/memories.mjs';
 import { ensurePostmortemsSchema, listPostmortems } from '../infra/db/postmortems.mjs';
-import { getSession, listGoalSessions } from '../infra/db/sessions.mjs';
+import { getSession, listGoalSessions, setStatus as setSessionStatus } from '../infra/db/sessions.mjs';
 import { readWorkspaceSettings } from '../infra/settings.mjs';
 import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import { planGoals } from './autopilot.mjs';
@@ -419,6 +420,19 @@ export async function runWorker({
   const stepsByGoal = new Map();
   const cappedGoals = new Set();
   let jobsRun = 0;
+  let recoveredInterrupted = false;
+
+  const recoverInterruptedSessions = () => {
+    if (recoveredInterrupted) return;
+    recoveredInterrupted = true;
+    const running = db.prepare("SELECT id FROM sessions WHERE status = 'running'").all();
+    if (running.length === 0) return;
+    for (const s of running) {
+      setSessionStatus(db, s.id, 'idle');
+      if (workspace) clearActivity(workspace, s.id);
+    }
+    writeLog(stdout, `worker: recovered ${running.length} interrupted session(s) to idle`);
+  };
 
   const heartbeatMs = Math.max(50, Math.min(tickMs, Math.floor(staleLockMs / 3)));
   const heartbeatTimer = setInterval(() => lock.refresh(), heartbeatMs);
@@ -433,6 +447,8 @@ export async function runWorker({
       writeLog(stdout, 'worker: Desktop is reachable; skipping tick');
       return;
     }
+
+    recoverInterruptedSessions();
 
     const waitingSessions = new Set(
       workspace ? listPendingApprovals(workspace).map((a) => a.sessionId) : [],

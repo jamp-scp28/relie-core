@@ -2140,6 +2140,20 @@ export async function runCockpit({
               updateGoal(db, intent.goal.id, { autopilot: intent.autopilot });
             }
             statusMessage = `Goal #${intent.goal.id} autopilot ${intent.autopilot ? 'on' : 'off'}`;
+          } else if (intent.type === 'pauseGoal') {
+            if (apiReady() && typeof api.pauseGoal === 'function') {
+              await api.pauseGoal(intent.goal.id);
+            } else {
+              updateGoal(db, intent.goal.id, { autopilot: false });
+            }
+            statusMessage = `Paused Goal #${intent.goal.id}`;
+          } else if (intent.type === 'resumeGoal') {
+            if (apiReady() && typeof api.resumeGoal === 'function') {
+              await api.resumeGoal(intent.goal.id);
+            } else {
+              updateGoal(db, intent.goal.id, { autopilot: true });
+            }
+            statusMessage = `Resumed Goal #${intent.goal.id}`;
           } else if (intent.type === 'gateAction') {
             const gate = intent.gate ?? intent.gates?.[0] ?? null;
             if (!gate) {

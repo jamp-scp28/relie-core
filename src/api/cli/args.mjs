@@ -26,6 +26,8 @@ Commands:
   goal show <id>                         Show goal details and recent events
   goal add <title> [--project <name>]    Create a new goal
   goal status <id> <to> [--reason <txt>] Transition goal status
+  goal pause <id> [--reason <txt>]       Pause a goal's loop / autopilot
+  goal resume <id>                       Resume a paused or blocked goal
   goal note <id> <text>                  Add a note event to a goal
   board                                  Show open proposals and parked items
   decide <id> accept|decline|park        Act on a proposal

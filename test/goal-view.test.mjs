@@ -114,7 +114,7 @@ describe('renderGoalView', () => {
     assert.doesNotMatch(plain, /started batch|Added gates and claims/);
 
     assert.match(plain, /Saved note/);
-    assert.match(plain, /goal\s+s status · c close · r reopen · A autopilot · N note · G gate · Esc back/);
+    assert.match(plain, /goal\s+s status · c close · r reopen · A autopilot · p pause\/resume · N note · G gate · Esc back/);
     assert.match(plain, /session ↑\/↓ move · \/ filter · Enter chat · v\/→ transcript · w window · R raw CLI · n new session · X close session/);
     // No steps / batches → their keys are not advertised.
     assert.doesNotMatch(plain, /a approve|B batch draft|b batch/);

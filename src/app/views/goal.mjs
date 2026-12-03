@@ -489,6 +489,7 @@ function footerHints({ goal, steps, gates, batches, width }) {
         ['c', 'close'],
         ['r', 'reopen'],
         ['A', 'autopilot'],
+        ['p', 'pause/resume'],
         ['N', 'note'],
         ['G', 'gate'],
         ...(steps.length > 0 ? [['a', 'approve'], ['D', 'dismiss']] : []),
@@ -582,6 +583,10 @@ export function goalViewKey(state = {}, key) {
     }
     if (raw === 'A') {
       return { state, intent: { type: 'toggleAutopilot', goal, autopilot: !goal.autopilot } };
+    }
+    if (raw === 'p') {
+      const paused = Boolean(state?.loop?.state?.paused) || goal.status === 'blocked' || !goal.autopilot;
+      return { state, intent: { type: paused ? 'resumeGoal' : 'pauseGoal', goal } };
     }
     if (raw === 'N') {
       return { state, intent: { type: 'addNote', goal } };

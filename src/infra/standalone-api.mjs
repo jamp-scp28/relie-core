@@ -1054,6 +1054,10 @@ export function createStandaloneApi({
       for (const id of activeRunner.sessionIds?.() ?? []) {
         denyAndClearSessionApprovals(id, 'Worker stopped');
         activeRunner.stop(id);
+        const s = getSession(db, id);
+        if (s?.status === 'running') {
+          setStatus(db, id, 'idle');
+        }
       }
     },
 
@@ -1173,7 +1177,41 @@ export function createStandaloneApi({
       return { ok: true, goal: getGoal(db, goal.id), postmortem };
     },
 
-    /** Clears a paused loop and unblocks the goal so the next worker tick can pick it up. */
+    /** Stops active sessions for a goal and pauses its loop (or turns autopilot off) until resumed. */
+    pauseGoal: async (id, { reason = 'paused by user' } = {}) => {
+      const goal = requireGoal(db, id);
+      if (isClosed(goal.status)) {
+        throw new RelieApiError(`Goal #${goal.id} is closed`, 400);
+      }
+      ensureLoopsSchema(db);
+      const loop = getGoalLoop(db, goal.id);
+      const sessionIds = new Set(
+        db
+          .prepare("SELECT id FROM sessions WHERE goal_id = ?1 AND status != 'closed'")
+          .all(goal.id)
+          .map((s) => s.id),
+      );
+      if (loop?.coordinatorSessionId) sessionIds.add(loop.coordinatorSessionId);
+      for (const sid of sessionIds) {
+        denyAndClearSessionApprovals(sid, 'Paused by user');
+        activeRunner.stop?.(sid);
+        clearActivity(workspace, sid);
+        const s = getSession(db, sid);
+        if (s?.status === 'running') {
+          setStatus(db, sid, 'idle');
+        }
+      }
+      if (loop) {
+        updateGoalLoopState(db, goal.id, {
+          state: { ...(loop.state ?? {}), paused: true, pauseReason: reason || 'paused by user' },
+        });
+      } else {
+        updateGoalDb(db, goal.id, { autopilot: false });
+      }
+      return { ok: true, goal: getGoal(db, goal.id) };
+    },
+
+    /** Clears a paused loop, resets interrupted running sessions, and unblocks/enables autopilot so the next worker tick picks it up. */
     resumeGoal: async (id) => {
       const goal = requireGoal(db, id);
       if (isClosed(goal.status)) {
@@ -1181,11 +1219,28 @@ export function createStandaloneApi({
       }
       ensureLoopsSchema(db);
       const loop = getGoalLoop(db, goal.id);
+      const liveIds = new Set(activeRunner.sessionIds?.() ?? []);
+      const sessionIds = new Set(
+        db
+          .prepare("SELECT id FROM sessions WHERE goal_id = ?1 AND status = 'running'")
+          .all(goal.id)
+          .map((s) => s.id),
+      );
+      if (loop?.coordinatorSessionId) sessionIds.add(loop.coordinatorSessionId);
+      for (const sid of sessionIds) {
+        if (!liveIds.has(sid) && getSession(db, sid)?.status === 'running') {
+          setStatus(db, sid, 'idle');
+          clearActivity(workspace, sid);
+        }
+      }
       if (loop) {
         updateGoalLoopState(db, goal.id, {
           consecutiveFailures: 0,
           state: { ...(loop.state ?? {}), paused: false, pauseReason: null },
         });
+      }
+      if (!goal.autopilot) {
+        updateGoalDb(db, goal.id, { autopilot: true });
       }
       if (goal.status === 'blocked') {
         setGoalStatus(db, goal.id, 'working', { reason: 'resumed by user' });
