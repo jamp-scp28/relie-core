@@ -4,6 +4,7 @@ import { buildSources, currentToken, emptyInput, inputKey, renderSuggestions, su
 import { listProjects } from '../src/infra/db/projects.mjs';
 
 const EMPTY_SOURCES = { slash: [], at: [] };
+const EMPTY_SKILLS = [];
 
 function safeProjects(db) {
   if (!db) return [];
@@ -15,11 +16,17 @@ function safeProjects(db) {
 }
 
 /** Skills (`/`) and repos, plugins and projects (`@`) the composers can suggest. */
-export function useCompletionSources(api, db) {
+export function useCompletionSources(api, db, { extraSkills = EMPTY_SKILLS } = {}) {
   const [sources, setSources] = useState(EMPTY_SOURCES);
   useEffect(() => {
     let cancelled = false;
-    const lists = { projects: safeProjects(db) };
+    const mergeSkills = (items = []) => {
+      const base = Array.isArray(items) ? items : [];
+      if (!Array.isArray(extraSkills) || extraSkills.length === 0) return base;
+      const seen = new Set(base.map((s) => s?.name).filter(Boolean));
+      return [...base, ...extraSkills.filter((c) => !seen.has(c?.name))];
+    };
+    const lists = { skills: mergeSkills([]), projects: safeProjects(db) };
     setSources(buildSources(lists));
     // Each list lands on its own: a slow endpoint must not hold back the others.
     for (const name of ['skills', 'links', 'plugins']) {
@@ -28,7 +35,7 @@ export function useCompletionSources(api, db) {
         .then(() => api[name]())
         .then((items) => {
           if (cancelled || !Array.isArray(items)) return;
-          lists[name] = items;
+          lists[name] = name === 'skills' ? mergeSkills(items) : items;
           setSources(buildSources(lists));
         })
         .catch(() => {});
@@ -36,7 +43,7 @@ export function useCompletionSources(api, db) {
     return () => {
       cancelled = true;
     };
-  }, [api, db]);
+  }, [api, db, extraSkills]);
   return sources;
 }
 
@@ -53,7 +60,8 @@ export function useCompletion({ text, setText, sources, active }) {
   }, [text, tokenStart]);
 
   const state = { ...emptyInput(text), ...popup };
-  const count = active ? suggestions(state, sources).items.length : 0;
+  const match = active ? suggestions(state, sources) : { token: null, items: [] };
+  const count = match.items.length;
 
   const handleKey = (input, key) => {
     if (count === 0) return false;
@@ -62,7 +70,17 @@ export function useCompletion({ text, setText, sources, active }) {
     else if (key.downArrow) name = 'down';
     else if (key.escape) name = 'escape';
     else if (key.tab && !key.shift) name = 'tab';
-    else if (key.return && !key.shift && !key.meta) name = 'return';
+    else if (key.return && !key.shift && !key.meta) {
+      // If the user already typed the exact sole match (e.g. `/stop`), let Enter submit it.
+      if (
+        count === 1 &&
+        match.token &&
+        match.items[0]?.name?.toLowerCase() === match.token.query?.toLowerCase()
+      ) {
+        return false;
+      }
+      name = 'return';
+    }
     if (!name) return false;
     const { state: next } = inputKey(state, '', { name }, sources);
     setPopup({ sel: next.sel, dismissed: next.dismissed });

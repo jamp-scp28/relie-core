@@ -40,7 +40,7 @@ const ANSI = {
   cyan: '\x1b[36m',
 };
 
-const BUILTIN_COMMANDS = [
+export const BUILTIN_COMMANDS = [
   { name: 'stop', description: 'Stop the current running turn.' },
   { name: 'close', description: 'Close and archive this session.' },
   { name: 'queue', description: 'Queue a prompt, list, or remove queued prompts (/queue [<prompt> | rm <index>]).' },

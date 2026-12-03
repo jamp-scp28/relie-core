@@ -371,6 +371,45 @@ describe('createRunner', () => {
     assert.equal(getSession(db, 's-stop').status, 'idle');
   });
 
+  it('drains a redirect prompt sent right after stop() before the stopped child exits', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-redir', title: 'Redirect', engine: 'claude' });
+
+    const { spawn, children } = makeFakeSpawn();
+    const runner = createRunner({ db, spawn, env: {} });
+
+    const p1 = runner.send('s-redir', 'Old task');
+    const pOldQueued = runner.send('s-redir', 'Stale queued task');
+
+    // Override kill so child 0 does not close synchronously (simulates real OS process exit delay).
+    children[0].kill = (sig = 'SIGTERM') => {
+      children[0].killedWith = sig;
+      return true;
+    };
+
+    assert.equal(runner.stop('s-redir'), true);
+    assert.equal(children[0].killedWith, 'SIGTERM');
+    assert.deepEqual(await pOldQueued, { cancelled: true, status: 'stopped' });
+
+    // Send redirect message immediately while child 0 is still shutting down.
+    const pRedirect = runner.send('s-redir', 'Do this instead');
+    assert.equal(children.length, 1);
+
+    // Once child 0 finishes closing, the redirect turn must drain and spawn immediately.
+    finishChild(children[0], [], null);
+    const res1 = await p1;
+    assert.equal(res1.stopped, true);
+
+    assert.equal(children.length, 2, 'redirect prompt must spawn a new turn after stopped child exits');
+    assert.equal(getSession(db, 's-redir').status, 'running');
+    assert.equal(getTurns(db, 's-redir').at(-1)?.text, 'Do this instead');
+
+    finishChild(children[1], [{ type: 'result', subtype: 'success', result: 'Redirected OK' }], 0);
+    const res2 = await pRedirect;
+    assert.equal(res2.status, 'idle');
+    assert.equal(getSession(db, 's-redir').status, 'idle');
+  });
+
   it('writes sidecar activity during tool_use events and clears it when the turn ends', async () => {
     const db = createFixture();
     createSession(db, { id: 's-act', title: 'Activity', engine: 'claude' });

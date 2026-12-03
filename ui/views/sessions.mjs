@@ -11,6 +11,7 @@ import {
 import { readActivity } from '../../src/infra/activity.mjs';
 import { getTurns } from '../../src/infra/db/sessions.mjs';
 import { listBatchPlans } from '../../src/app/batch-draft.mjs';
+import { BUILTIN_COMMANDS, parseChatCommand, reconcilePendingTurns } from '../../src/app/chat.mjs';
 import { SPINNER_FRAMES } from '../../src/app/views/sessions.mjs';
 import { SuggestionList, useCompletion, useCompletionSources } from '../completion.mjs';
 import { useTextField } from '../text-field.mjs';
@@ -258,12 +259,16 @@ export function SessionChatPane({
   const [activity, setActivity] = useState(() => (workspace && session?.id ? readActivity(workspace, session.id) : null));
   const [notes, setNotes] = useState([]);
   const [steps, setSteps] = useState([]);
+  const [pendingTurns, setPendingTurns] = useState([]);
+  const [queue, setQueue] = useState([]);
   const [actSig, setActSig] = useState(() =>
     computeActivitySignature(workspace && session?.id ? readActivity(workspace, session.id) : null),
   );
 
   useEffect(() => {
     setScrollOffset(0);
+    setPendingTurns([]);
+    setQueue([]);
     setTurnsSig(computeTurnsSignature(db, session?.id));
     const initialAct = workspace && session?.id ? readActivity(workspace, session.id) : null;
     setActivity(initialAct);
@@ -312,6 +317,17 @@ export function SessionChatPane({
         // A note is only reported between tool calls, so the last few are kept on screen.
         if (said.length > 0) setNotes((prev) => [...prev.filter((n) => !said.includes(n)), ...said].slice(-4));
       }
+
+      if (typeof api?.getQueue === 'function' && (isLive || queue.length > 0)) {
+        try {
+          const nextQueue = await api.getQueue(session.id);
+          if (!cancelled && Array.isArray(nextQueue)) {
+            setQueue((prev) => (JSON.stringify(prev) === JSON.stringify(nextQueue) ? prev : nextQueue));
+          }
+        } catch {
+          // Ignore transient queue polling errors
+        }
+      }
     };
 
     void poll();
@@ -323,9 +339,9 @@ export function SessionChatPane({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [db, workspace, api, session?.id, isLive, turnsSig, actSig]);
+  }, [db, workspace, api, session?.id, isLive, turnsSig, actSig, queue.length]);
 
-  const turns = useMemo(() => {
+  const dbTurns = useMemo(() => {
     if (!db || !session?.id) return [];
     try {
       return getTurns(db, session.id);
@@ -333,6 +349,15 @@ export function SessionChatPane({
       return [];
     }
   }, [db, session?.id, session?.updatedAt, refreshTick, liveTick]);
+
+  const reconciled = useMemo(() => reconcilePendingTurns(dbTurns, pendingTurns), [dbTurns, pendingTurns]);
+  useEffect(() => {
+    if (reconciled.pending.length !== pendingTurns.length) {
+      setPendingTurns(reconciled.pending);
+    }
+  }, [reconciled.pending, pendingTurns.length]);
+
+  const turns = reconciled.turns;
 
   const batchPlan = useMemo(() => {
     if (!db || !session?.id || !onOpenBatchPlan) return null;
@@ -346,24 +371,94 @@ export function SessionChatPane({
   const completion = useCompletion({
     text: field.before,
     setText: field.setBefore,
-    sources: useCompletionSources(api, db),
+    sources: useCompletionSources(api, db, { extraSkills: BUILTIN_COMMANDS }),
     active: composing && field.atWordEnd,
   });
+
+  const queueDisplayLines = useMemo(() => {
+    if (!Array.isArray(queue) || queue.length === 0) return [];
+    const out = [{ key: 'q-hdr', kind: 'header', text: `Queue (${queue.length} next — /queue rm <n> to cancel):` }];
+    const shown = queue.slice(0, 3);
+    shown.forEach((item, idx) => {
+      const label = typeof item === 'string' ? item : item?.prompt ?? item?.text ?? item?.message ?? '';
+      out.push({ key: `q-${idx}`, kind: 'item', index: idx, text: truncateText(label, Math.max(8, width - 18)) });
+    });
+    if (queue.length > shown.length) {
+      out.push({ key: 'q-more', kind: 'more', text: `… +${queue.length - shown.length} more (/queue)` });
+    }
+    return out;
+  }, [queue, width]);
 
   const paneHeight = Math.max(1, height);
   const composerInnerWidth = Math.max(12, width - 6);
   const hintLines =
     composing || draft
       ? null
-      : wrapComposerText('Press i to type · / skills · @ mentions · Ctrl+V paste · h back', composerInnerWidth);
+      : wrapComposerText(
+          isLive
+            ? 'Press i to redirect · /queue to queue · /stop · h back'
+            : 'Press i to type · / skills · @ mentions · Ctrl+V paste · h back',
+          composerInnerWidth,
+        );
   const composerHeight = Math.min(8, Math.max(3, (hintLines?.length ?? field.rowCount) + 2));
   const visibleComposerLines = hintLines ?? field.lines(composing, composerHeight - 2);
 
   const headerHeight = 4;
-  const transcriptRoom = paneHeight - headerHeight - composerHeight - 2;
+  const transcriptRoom = paneHeight - headerHeight - composerHeight - queueDisplayLines.length - 2;
   const popupLines = completion.lines(width - 4, transcriptRoom - 2);
   const transcriptHeight = Math.max(2, transcriptRoom - popupLines.length);
   const transcriptContentWidth = Math.max(20, width - 4);
+
+  const submitDraft = (rawText) => {
+    const trimmed = String(rawText ?? '').trim();
+    if (!trimmed || typeof onSend !== 'function') {
+      field.setText('');
+      setScrollOffset(0);
+      setComposing(false);
+      return;
+    }
+    const cmd = session?.id ? parseChatCommand(trimmed) : null;
+    const optimisticText = !cmd ? trimmed : cmd.type === 'queue-add' && !isLive ? cmd.prompt : null;
+    const optimisticTurn = optimisticText
+      ? {
+          id: `pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          role: 'user',
+          text: optimisticText,
+          afterIndex: dbTurns.length,
+        }
+      : null;
+    if (optimisticTurn) {
+      setPendingTurns((prev) => [...prev, optimisticTurn]);
+    }
+    field.setText('');
+    setScrollOffset(0);
+    setComposing(false);
+
+    void Promise.resolve(onSend(trimmed, session))
+      .then((res) => {
+        if (Array.isArray(res?.queue)) {
+          setQueue(res.queue);
+        }
+        if (res?.ok === false) {
+          if (optimisticTurn) {
+            setPendingTurns((prev) => prev.filter((p) => p !== optimisticTurn));
+          }
+          if (res.restoreDraft !== false) {
+            field.setText(trimmed);
+          }
+        } else if (res?.queued && optimisticTurn) {
+          setPendingTurns((prev) => prev.filter((p) => p !== optimisticTurn));
+        }
+        setLiveTick((t) => t + 1);
+      })
+      .catch((err) => {
+        if (optimisticTurn) {
+          setPendingTurns((prev) => prev.filter((p) => p !== optimisticTurn));
+        }
+        field.setText(trimmed);
+        onStatus?.(err?.message || 'Send failed');
+      });
+  };
 
   const transcriptLines = useMemo(
     () => buildTranscriptLines(turns, transcriptContentWidth, isLive ? { ...activity, notes, steps } : null),
@@ -416,13 +511,7 @@ export function SessionChatPane({
           return;
         }
         if (key.return) {
-          const trimmed = draft.trim();
-          if (trimmed && typeof onSend === 'function') {
-            onSend(trimmed, session);
-          }
-          field.setText('');
-          setScrollOffset(0);
-          setComposing(false);
+          submitDraft(draft);
           return;
         }
         if (field.handleKey(input, key)) return;
@@ -463,9 +552,7 @@ export function SessionChatPane({
       if (key.return) {
         const trimmed = draft.trim();
         if (trimmed && typeof onSend === 'function') {
-          onSend(trimmed, session);
-          field.setText('');
-          setScrollOffset(0);
+          submitDraft(trimmed);
         } else {
           setComposing(true);
         }
@@ -528,7 +615,13 @@ export function SessionChatPane({
             h(
               Text,
               { color: THEME.textDim, wrap: 'truncate-end' },
-              composing ? '←/→ ↑/↓ Home/End: move cursor' : effectiveScroll > 0 ? `+${effectiveScroll} lines · PgUp/PgDn` : 'PgUp/PgDn scroll · h back',
+              composing
+                ? isLive
+                  ? 'Enter redirects · /queue to queue · Esc done'
+                  : '←/→ ↑/↓ Home/End: move cursor'
+                : effectiveScroll > 0
+                  ? `+${effectiveScroll} lines · PgUp/PgDn`
+                  : 'PgUp/PgDn scroll · h back',
             ),
           ),
           batchPlan
@@ -564,6 +657,30 @@ export function SessionChatPane({
           h(Text, { color: THEME.textMuted }, emptyMessage),
         ),
     h(SuggestionList, { lines: popupLines }),
+    queueDisplayLines.length > 0
+      ? h(
+          Box,
+          { flexDirection: 'column', flexShrink: 0, overflow: 'hidden' },
+          queueDisplayLines.map((line) =>
+            line.kind === 'item'
+              ? h(
+                  Text,
+                  { key: line.key, wrap: 'truncate-end', color: THEME.text },
+                  h(Text, { color: THEME.warning }, `queued [${line.index}] `),
+                  line.text,
+                )
+              : h(
+                  Text,
+                  {
+                    key: line.key,
+                    wrap: 'truncate-end',
+                    color: line.kind === 'header' ? THEME.accent : THEME.textDim,
+                  },
+                  line.text,
+                ),
+          ),
+        )
+      : null,
     h(
       Box,
       {

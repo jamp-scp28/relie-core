@@ -568,9 +568,9 @@ export function createRunner({
         cliId: currentCliId,
         stopped: state.stopped,
       });
-      if (!state.stopped) {
-        drainNext(id);
-      }
+      // stop() already clears any previously queued prompts, so anything left in
+      // the queue here was enqueued after stop() (e.g. an immediate redirect).
+      drainNext(id);
     };
 
     child.on?.('error', (err) => finish(null, null, err));

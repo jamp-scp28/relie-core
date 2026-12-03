@@ -167,7 +167,7 @@ test('the chat input suggests skills for / and repos for @, even when one list n
     await app.press('l', 'v', '/');
     assert.match(app.frame(), /\/batch-plan +Plans a batch/);
     assert.match(app.frame(), /\/brief/);
-    await app.press('\x1b[B', '\x1b[A', '\r');
+    await app.press('b', 'a', '\r');
     assert.match(app.frame(), /> \/batch-plan ?█/);
     assert.equal(sent.length, 0, 'Enter picks the suggestion instead of sending');
 

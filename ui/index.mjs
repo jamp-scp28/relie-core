@@ -1,10 +1,13 @@
+import { basename } from 'node:path';
 import React, { createElement as h, useCallback, useEffect, useMemo, useState } from 'react';
 import { Box, Text, render, useApp, useInput, useStdout } from 'ink';
 import { getDataVersion } from '../src/infra/db/mod.mjs';
 import { listGoals } from '../src/infra/db/goals.mjs';
-import { listSessions } from '../src/infra/db/sessions.mjs';
+import { attachGoalLoop, ensureLoopsSchema, getGoalLoop } from '../src/infra/db/loops.mjs';
+import { getSession, listSessions } from '../src/infra/db/sessions.mjs';
 import { listProposals } from '../src/infra/db/board.mjs';
 import { listPendingApprovals } from '../src/infra/approvals-store.mjs';
+import { parseChatCommand } from '../src/app/chat.mjs';
 import { createSeenStore, defaultSeenPath } from '../src/app/seen.mjs';
 import { connectApi } from '../src/infra/standalone-api.mjs';
 import { GoalsView } from './views/goals.mjs';
@@ -309,32 +312,165 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
         }
       } else if (action === 'add-note') {
         setStatusMessage(`Use relie goal note ${goal.id} to add notes.`);
+      } else if (action === 'loop-changed') {
+        refresh();
       }
     },
-    [runApiAction, data.sessions, markSeen],
+    [runApiAction, data.sessions, markSeen, refresh],
   );
 
   const handleSessionSend = useCallback(
     async (text, session) => {
-      await runApiAction(async (a) => {
-        if (session?.id) {
-          await a.sendMessage(session.id, text);
-        } else {
-          await a.createSession({ prompt: text });
+      const cmd = session?.id ? parseChatCommand(text) : null;
+      if (cmd?.type === 'queue-usage') {
+        setStatusMessage('Usage: /queue [<prompt> | rm <index>]');
+        return { ok: true };
+      }
+      if (cmd?.type === 'goal-usage') {
+        setStatusMessage('Usage: /goal <id> | none');
+        return { ok: true };
+      }
+      if (cmd?.type === 'remember-usage') {
+        setStatusMessage('Usage: /remember [--project <p>] [--repo <r>] [--kind <k>] <key>: <content>');
+        return { ok: true };
+      }
+      if (cmd?.type === 'goal-show') {
+        setStatusMessage(
+          session?.goalId
+            ? `Current goal: #${session.goalId} (use /goal <id> or /goal none)`
+            : 'Usage: /goal <id> | none',
+        );
+        return { ok: true };
+      }
+      if (cmd?.type === 'approvals') {
+        setOverlay('approvals');
+        setStatusMessage('');
+        return { ok: true };
+      }
+
+      if (!api || (typeof api.available === 'function' && !api.available())) {
+        setStatusMessage('API unavailable in this mode.');
+        return { ok: false, restoreDraft: !cmd || cmd.type === 'queue-add' || cmd.type === 'remember' };
+      }
+
+      const fetchQueue = async (id) => {
+        if (typeof api.getQueue !== 'function') return [];
+        try {
+          const list = await api.getQueue(id);
+          return Array.isArray(list) ? list : [];
+        } catch {
+          return [];
         }
-      }, session?.id ? 'Message sent.' : 'Session created.');
+      };
+
+      try {
+        if (!session?.id) {
+          await api.createSession({ prompt: text });
+          setStatusMessage('Session created.');
+          refresh();
+          return { ok: true };
+        }
+
+        const id = session.id;
+        if (cmd) {
+          if (cmd.type === 'stop') {
+            await api.stopSession(id);
+            setStatusMessage('Stopped current turn.');
+            refresh();
+            return { ok: true, queue: [] };
+          }
+          if (cmd.type === 'close') {
+            await api.closeSession(id);
+            setStatusMessage('Session closed.');
+            refresh();
+            return { ok: true, queue: [] };
+          }
+          if (cmd.type === 'queue-add') {
+            await api.sendMessage(id, cmd.prompt, { queue: true });
+            const nextQueue = await fetchQueue(id);
+            setStatusMessage(nextQueue.length > 0 ? `Queued (#${nextQueue.length - 1} next).` : 'Message sent.');
+            refresh();
+            return { ok: true, queued: nextQueue.length > 0, queue: nextQueue };
+          }
+          if (cmd.type === 'queue-list') {
+            const nextQueue = await fetchQueue(id);
+            setStatusMessage(nextQueue.length > 0 ? `Queue (${nextQueue.length}).` : 'Queue is empty.');
+            return { ok: true, queue: nextQueue };
+          }
+          if (cmd.type === 'queue-remove') {
+            const nextQueue =
+              typeof api.removeQueueItem === 'function' ? await api.removeQueueItem(id, cmd.index) : [];
+            setStatusMessage(
+              nextQueue.length > 0 ? `Removed #${cmd.index}; ${nextQueue.length} queued.` : 'Queue cleared.',
+            );
+            refresh();
+            return { ok: true, queue: nextQueue };
+          }
+          if (cmd.type === 'goal-set') {
+            await api.setSessionGoal(id, cmd.goalId);
+            setStatusMessage(cmd.goalId != null ? `Linked to goal #${cmd.goalId}.` : 'Unlinked from goal.');
+            refresh();
+            return { ok: true };
+          }
+          if (cmd.type === 'remember') {
+            if (typeof api.saveMemory !== 'function') {
+              throw new Error('Memory saving is not supported by this connection');
+            }
+            const project = cmd.project ?? session.project ?? null;
+            const repo = cmd.repo ?? session.repo ?? (session.dirs?.[0] ? basename(session.dirs[0]) : null);
+            const kind = cmd.kind ?? null;
+            await api.saveMemory({
+              key: cmd.key,
+              content: cmd.content,
+              ...(project ? { project } : {}),
+              ...(repo ? { repo } : {}),
+              ...(kind ? { kind } : {}),
+            });
+            setStatusMessage(`Saved memory: ${cmd.key}.`);
+            return { ok: true };
+          }
+        }
+
+        // Normal message: immediately redirect if the agent is currently running.
+        const freshStatus = db ? getSession(db, id)?.status ?? session.status : session.status;
+        const isActive = freshStatus === 'running' || freshStatus === 'working';
+        const canRedirect = isActive && typeof api.stopSession === 'function';
+        if (canRedirect) {
+          setStatusMessage('Redirecting…');
+          await api.stopSession(id);
+        }
+        await api.sendMessage(id, text);
+        const nextQueue = await fetchQueue(id);
+        setStatusMessage(canRedirect ? 'Redirected.' : 'Message sent.');
+        refresh();
+        return { ok: true, redirected: canRedirect, queue: nextQueue };
+      } catch (err) {
+        setStatusMessage(err?.message || 'Action failed');
+        return { ok: false, error: err, restoreDraft: !cmd || cmd.type === 'queue-add' || cmd.type === 'remember' };
+      }
     },
-    [runApiAction],
+    [api, db, refresh],
   );
 
   const handleCreateNew = useCallback(
-    async ({ prompt = '', engine = null, project = null, model = null, isGoal = false, goalId = null } = {}) => {
+    async ({ prompt = '', engine = null, project = null, model = null, loopId = null, isGoal = false, goalId = null } = {}) => {
       if (!goalId && !prompt) return;
       await runApiAction(
         async (a) => {
           const created = goalId
             ? await a.startForGoal(goalId, { prompt, engine, model })
-            : await a.createSession({ prompt, engine, project, model });
+            : await a.createSession({ prompt, engine, project, model, ...(loopId != null ? { loopId } : {}) });
+          const createdGoalId = created?.raw?.goalId ?? null;
+          if (!goalId && isGoal && loopId != null && createdGoalId != null && db) {
+            try {
+              ensureLoopsSchema(db);
+              if (!getGoalLoop(db, createdGoalId)) {
+                attachGoalLoop(db, { goalId: createdGoalId, templateId: loopId });
+              }
+            } catch {
+              // Best-effort attach if API did not already persist it.
+            }
+          }
           if (created?.id) {
             markSeen(created);
             setActiveSessionId(created.id);
@@ -344,11 +480,13 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
         goalId
           ? `Started session for goal #${goalId}.`
           : isGoal
-            ? 'Goal created and focused.'
+            ? loopId != null
+              ? 'Goal created with loop pinned.'
+              : 'Goal created and focused.'
             : 'Chat created and focused.',
       );
     },
-    [runApiAction, markSeen],
+    [runApiAction, markSeen, db],
   );
 
   const handleLaunchBatch = useCallback(

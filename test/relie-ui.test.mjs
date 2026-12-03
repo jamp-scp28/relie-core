@@ -827,3 +827,85 @@ test('closed goals are one filter press away and keep r:reopen visible while a s
   assert.match(focusedHint ?? '', /r:reopen/);
   assert.deepEqual(reopened, [goalId]);
 });
+
+test('SessionChatPane redirects running agents on normal send, queues via /queue, and shows optimistic turn + queue', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const db = createFixture();
+  const goalId = addGoal(db, { title: 'Live Redirect Goal', project: 'alpha' });
+  createSession(db, { id: 'sess-live-1', title: 'Live Session', engine: 'claude', project: 'alpha', goalId });
+  db.prepare(`UPDATE sessions SET status = 'running' WHERE id = ?`).run('sess-live-1');
+
+  const events = [];
+  let queue = [];
+  const api = {
+    isStandalone: true,
+    stopSession: async (id) => {
+      events.push({ type: 'stop', id });
+      queue = [];
+    },
+    sendMessage: async (id, prompt, opts = {}) => {
+      events.push({ type: 'send', id, prompt, queue: opts.queue ?? null });
+      if (opts.queue === true) {
+        queue = [...queue, { prompt }];
+      }
+    },
+    getQueue: async () => [...queue],
+    removeQueueItem: async (id, idx) => {
+      events.push({ type: 'queue-rm', id, idx });
+      queue = queue.filter((_, i) => i !== idx);
+      return [...queue];
+    },
+  };
+
+  const { stdout, stdin, getOutput } = makeInkStreams(120, 28);
+  const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', api, stdout, stdin });
+
+  // l: focus goal drilldown -> v: open session chat
+  // -> i: compose -> 'change course' + Enter (should stop then send, and render optimistically)
+  // -> i: compose -> '/queue after this' + Enter (should queue without stop, and render queue bar)
+  // -> i: compose -> '/queue rm 0' + Enter (should remove queued item)
+  // -> /stop + single Enter (should stop the agent immediately on first Enter)
+  // -> q: quit
+  sendKeys(
+    stdin,
+    [
+      'l',
+      'v',
+      'i',
+      'change course',
+      '\r',
+      'i',
+      '/queue after this',
+      '\r',
+      'i',
+      '/queue rm 0',
+      '\r',
+      '/',
+      'stop',
+      '\r',
+      'q',
+    ],
+    45,
+  );
+
+  await p;
+  db.close();
+
+  assert.deepEqual(events, [
+    { type: 'stop', id: 'sess-live-1' },
+    { type: 'send', id: 'sess-live-1', prompt: 'change course', queue: null },
+    { type: 'send', id: 'sess-live-1', prompt: 'after this', queue: true },
+    { type: 'queue-rm', id: 'sess-live-1', idx: 0 },
+    { type: 'stop', id: 'sess-live-1' },
+  ]);
+
+  const plain = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  assert.match(plain, /change course/, 'submitted redirect message must appear immediately as an optimistic turn');
+  assert.match(plain, /Queue \(1 next/, 'queued prompt must be visible in the chat pane');
+  assert.match(plain, /queued \[0\] after this/, 'queued prompt text must render');
+});
