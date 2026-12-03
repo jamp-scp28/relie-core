@@ -4,7 +4,8 @@
   "description": "Dependency-free Node.js CLI and terminal cockpit for Relie: manage AI coding agent goals, sessions, chats, and batches in restricted or headless environments.",
   "type": "module",
   "bin": {
-    "relie": "bin/relie.mjs"
+    "relie": "bin/relie.mjs",
+    "relie-ui": "bin/relie-ui.mjs"
   },
   "engines": {
     "node": ">=22.13"
