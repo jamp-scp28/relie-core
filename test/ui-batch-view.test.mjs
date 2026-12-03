@@ -1,0 +1,164 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createFixture } from './fixtures/schema.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ROOT = resolve(HERE, '..');
+const INK_MARKER = join(ROOT, 'ui', 'node_modules', 'ink', 'package.json');
+
+function createStreams(columns = 100, rows = 24) {
+  const stdout = new PassThrough();
+  stdout.columns = columns;
+  stdout.rows = rows;
+  let output = '';
+  stdout.on('data', (chunk) => {
+    output += chunk.toString('utf8');
+  });
+
+  const stdin = new PassThrough();
+  stdin.isTTY = true;
+  stdin.setRawMode = () => {};
+  stdin.ref = () => {};
+  stdin.unref = () => {};
+
+  return { stdout, stdin, getOutput: () => output };
+}
+
+function seedBatch(db, { goalId = 1, title = 'Wave 1 Batch', status = 'running' } = {}) {
+  const now = '2026-12-02T20:00:00Z';
+  const info = db
+    .prepare(
+      `INSERT INTO batches (goal_id, source_session_id, title, project, repo_root, base_branch, integration_branch, status, max_concurrency, created_at, updated_at, risk_tier)
+       VALUES (?, 'sess-1', ?, 'relie-core', '/repo', 'main', 'relie/batch-1', ?, 3, ?, ?, 'medium')`,
+    )
+    .run(goalId, title, status, now, now);
+  const batchId = Number(info.lastInsertRowid);
+
+  db.prepare(
+    `INSERT INTO batch_tasks (batch_id, ord, wave, title, prompt, engine, model, status, branch_name, owned_files, expected_outcome, created_at, updated_at)
+     VALUES (?, 0, 1, 'Create BatchView', 'Build ui/views/batch.mjs', 'claude', 'sonnet', 'done', 'relie/b1-t1', '["ui/views/batch.mjs"]', 'BatchView exports cleanly', ?, ?)`,
+  ).run(batchId, now, now);
+
+  db.prepare(
+    `INSERT INTO batch_tasks (batch_id, ord, wave, title, prompt, engine, status, branch_name, error, created_at, updated_at)
+     VALUES (?, 1, 1, 'Wire tests', 'Add tests', 'codex', 'failed', 'relie/b1-t2', 'Missing fixture', ?, ?)`,
+  ).run(batchId, now, now);
+
+  db.prepare(
+    `INSERT INTO batch_reviews (batch_id, round, profile, status, verdict, summary, created_at, updated_at)
+     VALUES (?, 1, 'two-stage', 'done', 'changes_requested', 'Check error display', ?, ?)`,
+  ).run(batchId, now, now);
+
+  return batchId;
+}
+
+test('BatchView renders batches, inspects task status, and triggers draft/launch/close callbacks', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const req = createRequire(join(ROOT, 'ui', 'views', 'batch.mjs'));
+  const React = await import(pathToFileURL(req.resolve('react')).href);
+  const { render } = await import(pathToFileURL(req.resolve('ink')).href);
+  const { BatchView } = await import(pathToFileURL(join(ROOT, 'ui', 'views', 'batch.mjs')).href);
+
+  assert.equal(typeof BatchView, 'function');
+
+  const db = createFixture();
+  const batchId = seedBatch(db, { goalId: 42, title: 'UI Views Batch', status: 'running' });
+
+  const { stdout, stdin, getOutput } = createStreams(110, 26);
+  const launchCalls = [];
+  let closed = false;
+
+  let instance;
+  const onClose = () => {
+    closed = true;
+    instance?.unmount();
+  };
+
+  instance = render(
+    React.createElement(BatchView, {
+      db,
+      goalId: 42,
+      onLaunchBatch: (payload) => launchCalls.push(payload),
+      onClose,
+      width: 110,
+      height: 26,
+    }),
+    { stdout, stdin },
+  );
+
+  await new Promise((r) => setTimeout(r, 80));
+  stdin.write('\t');
+  await new Promise((r) => setTimeout(r, 40));
+  stdin.write('j');
+  await new Promise((r) => setTimeout(r, 40));
+  stdin.write('e');
+  await new Promise((r) => setTimeout(r, 40));
+  stdin.write('n');
+  await new Promise((r) => setTimeout(r, 40));
+  stdin.write('L');
+  await new Promise((r) => setTimeout(r, 40));
+  stdin.write('q');
+
+  await instance.waitUntilExit();
+  db.close();
+
+  const out = getOutput();
+  assert.match(out, /Batch View · Goal #42/);
+  assert.match(out, /UI Views Batch/);
+  assert.match(out, /Create BatchView/);
+  assert.match(out, /Wire tests/);
+  assert.match(out, /Missing fixture/);
+  assert.match(out, /changes_requested/);
+
+  assert.equal(closed, true);
+  assert.equal(launchCalls.length, 2);
+  assert.equal(launchCalls[0].mode, 'draft');
+  assert.equal(launchCalls[0].goalId, 42);
+  assert.equal(launchCalls[1].mode, 'launch');
+  assert.equal(launchCalls[1].batch?.id, batchId);
+});
+
+test('BatchView handles empty state and missing db gracefully', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const req = createRequire(join(ROOT, 'ui', 'views', 'batch.mjs'));
+  const React = await import(pathToFileURL(req.resolve('react')).href);
+  const { render } = await import(pathToFileURL(req.resolve('ink')).href);
+  const { BatchView } = await import(pathToFileURL(join(ROOT, 'ui', 'views', 'batch.mjs')).href);
+
+  const { stdout, stdin, getOutput } = createStreams(90, 20);
+  let closed = false;
+  let instance;
+  instance = render(
+    React.createElement(BatchView, {
+      db: null,
+      goalId: null,
+      onClose: () => {
+        closed = true;
+        instance?.unmount();
+      },
+      width: 90,
+      height: 20,
+    }),
+    { stdout, stdin },
+  );
+
+  await new Promise((r) => setTimeout(r, 60));
+  stdin.write('\x1b');
+  await instance.waitUntilExit();
+
+  assert.equal(closed, true);
+  assert.match(getOutput(), /No batches found/);
+});
