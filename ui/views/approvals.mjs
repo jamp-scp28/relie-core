@@ -108,7 +108,7 @@ function ApprovalList({ approvals, cursor, width, height }) {
               {
                 bold: selected,
                 color: selected ? 'black' : badgeColor,
-                backgroundColor: selected ? 'cyan' : undefined,
+                backgroundColor: selected ? 'white' : undefined,
               },
               `${selected ? '\u203a' : ' '} ${badge}`,
             ),
@@ -156,7 +156,7 @@ function QuestionDetail({ item, question, optionCursor, selectedIndices, replyMo
             key: idx,
             bold: focused,
             color: focused ? 'black' : undefined,
-            backgroundColor: focused ? 'cyan' : undefined,
+            backgroundColor: focused ? 'white' : undefined,
             wrap: 'truncate-end',
           },
           `${focused ? '>' : ' '} [${idx + 1}] ${checked}${opt?.label ?? ''}${desc}`,
@@ -167,7 +167,7 @@ function QuestionDetail({ item, question, optionCursor, selectedIndices, replyMo
         {
           bold: !replyMode && clampedOptCursor === optCount,
           color: !replyMode && clampedOptCursor === optCount ? 'black' : 'gray',
-          backgroundColor: !replyMode && clampedOptCursor === optCount ? 'cyan' : undefined,
+          backgroundColor: !replyMode && clampedOptCursor === optCount ? 'white' : undefined,
         },
         `${!replyMode && clampedOptCursor === optCount ? '>' : ' '} [r] Other (free-text reply)`,
       ),
@@ -245,7 +245,12 @@ export function ApprovalsView({ workspace, proposals, onClose, onRefresh, width 
   useEffect(() => {
     if (!workspace) return undefined;
     const timer = setInterval(() => {
-      setApprovals(listPendingApprovals(workspace));
+      const next = listPendingApprovals(workspace);
+      setApprovals((prev) => {
+        if (prev.length !== next.length) return next;
+        const same = prev.every((item, idx) => item.id === next[idx]?.id && item.updatedAt === next[idx]?.updatedAt);
+        return same ? prev : next;
+      });
     }, 1000);
     return () => clearInterval(timer);
   }, [workspace]);

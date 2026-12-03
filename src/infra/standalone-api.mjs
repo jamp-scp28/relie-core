@@ -439,7 +439,7 @@ export function createStandaloneApi({
   const activeRunner = runner ?? createRunnerImpl({ db, workspace, env, onPermissionRequest });
 
   const dispatchTurn = (id, prompt, opts = {}) => {
-    const p = activeRunner.send(id, prompt, opts);
+    const p = activeRunner.send(id, prompt, { onPermissionRequest, ...opts });
     if (p && typeof p.catch === 'function') {
       p.catch(() => {});
     }

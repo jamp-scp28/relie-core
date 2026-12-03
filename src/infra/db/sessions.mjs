@@ -63,7 +63,7 @@ export function listSessions(db, { open = true, q = '', limit = 50 } = {}) {
   const rows = db.prepare(
     `SELECT ${SESSION_COLS} FROM sessions s
      WHERE status ${op} 'closed' AND title LIKE ?1
-     ORDER BY created_at DESC LIMIT ?2`
+     ORDER BY updated_at DESC, created_at DESC LIMIT ?2`
   ).all(`%${q ?? ''}%`, limit);
   return rows.map(mapSession);
 }

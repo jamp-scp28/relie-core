@@ -72,6 +72,11 @@ export function listGoals(db) {
               (SELECT COUNT(*) FROM tasks t WHERE t.goal_id = g.id AND t.done_at IS NULL) AS tasks,
               (SELECT COUNT(*) FROM parked k WHERE k.goal_id = g.id) AS parked,
               (SELECT MAX(e.at) FROM goal_events e WHERE e.goal_id = g.id) AS lastEventAt,
+              MAX(
+                COALESCE((SELECT MAX(e.at) FROM goal_events e WHERE e.goal_id = g.id), ''),
+                COALESCE((SELECT MAX(s.updated_at) FROM sessions s WHERE s.goal_id = g.id), ''),
+                COALESCE(g.created_at, '')
+              ) AS lastActiveAt,
               (SELECT COUNT(*) FROM proposals p WHERE p.goal_id = g.id AND p.kind = 'gate') AS gates,
               t.short AS shortTitle
        FROM goals g
@@ -81,7 +86,7 @@ export function listGoals(db) {
               SELECT id FROM goals WHERE kind = 'goal' AND status IN ('done', 'dropped')
               ORDER BY closed_at DESC LIMIT 20
           ))
-       ORDER BY g.status IN ('done', 'dropped'), g.kind = 'group', g.id DESC`,
+       ORDER BY g.status IN ('done', 'dropped'), g.kind = 'group', lastActiveAt DESC, g.id DESC`,
     )
     .all();
 
@@ -106,6 +111,7 @@ export function listGoals(db) {
     tasks: r.tasks,
     parked: r.parked,
     lastEventAt: r.lastEventAt,
+    lastActiveAt: r.lastActiveAt,
     gates: r.gates,
     shortTitle: r.shortTitle,
   }));

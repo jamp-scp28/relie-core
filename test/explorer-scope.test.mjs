@@ -38,7 +38,10 @@ describe('explorer-scope', () => {
         alpha: { src: { 'a.mjs': '' }, 'README.md': '' },
         beta: { lib: { 'b.mjs': '' }, 'package.json': '' },
       });
-      const state = explorerState({ roots: ['/alpha', { path: '/beta', name: 'Beta Repo' }] });
+      const state = {
+        ...explorerState({ roots: ['/alpha', { path: '/beta', name: 'Beta Repo' }] }),
+        expanded: new Set(['/alpha', '/beta']),
+      };
       const items = buildVisibleTree(state, fs);
       // /alpha, /alpha/src, /alpha/README.md, /beta, /beta/lib, /beta/package.json
       assert.equal(activeRootForState({ ...state, cursor: 1 }, items)?.path, '/alpha');

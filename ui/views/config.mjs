@@ -118,7 +118,7 @@ function SectionTabs({ section, data }) {
           key: sec,
           bold: active,
           color: active ? 'black' : 'gray',
-          backgroundColor: active ? 'cyan' : undefined,
+          backgroundColor: active ? 'white' : undefined,
         },
         ` ${idx + 1}:${SECTION_LABELS[sec]} (${count}) `,
       );
@@ -337,7 +337,7 @@ export function ConfigView({ db, workspace, onRefresh, width = 96, height = 24 }
                   key: item.id ?? item.key ?? item.name ?? actualIdx,
                   bold: isSelected,
                   color: isSelected ? 'black' : undefined,
-                  backgroundColor: isSelected ? 'cyan' : undefined,
+                  backgroundColor: isSelected ? 'white' : undefined,
                   wrap: 'truncate-end',
                 },
                 `${isSelected ? '› ' : '  '}${truncateText(label, leftWidth - 6)}`,

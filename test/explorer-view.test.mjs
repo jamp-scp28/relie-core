@@ -307,6 +307,7 @@ describe('explorer view', () => {
     let state = explorerState({ roots });
     assert.equal(state.dirCache instanceof Map, true);
     assert.equal(state.fuzzyIndex, null);
+    state = { ...state, expanded: new Set(roots) };
 
     // Initial tree build caches all 80 root directories.
     const items = buildVisibleTree(state, countingFs);

@@ -89,7 +89,7 @@ describe('chat UX: search, turn-jump, Ctrl+Y copy, and footer hint', () => {
       renderChat({
         session: { id: 's1', title: 'UX Chat', engine: 'claude', status: 'idle' },
         turns: [],
-        width: 100,
+        width: 200,
         height: 16,
       }),
     );

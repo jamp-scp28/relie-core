@@ -418,7 +418,7 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
               key: item.path ? `${item.path}:${item.line ?? idx}` : idx,
               bold: isSelected,
               color: isSelected ? 'black' : item.isDir ? 'cyan' : undefined,
-              backgroundColor: isSelected ? 'cyan' : undefined,
+              backgroundColor: isSelected ? 'white' : undefined,
               wrap: 'truncate-end',
             },
             `${isSelected ? '› ' : '  '}${truncateLine(label, leftWidth - 6)}`,
