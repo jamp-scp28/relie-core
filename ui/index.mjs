@@ -602,6 +602,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
       db,
       workspace,
       onRefresh: refresh,
+      onInputCapture: setInputCaptured,
       width: cols,
       height: bodyHeight,
     });
