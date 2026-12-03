@@ -2,8 +2,15 @@ import React, { createElement as h, useCallback, useEffect, useMemo, useRef, use
 import { Box, Text, useInput } from 'ink';
 import { getBatch, listBatches } from '../../src/infra/db/batches.mjs';
 import { summarizeBatch } from '../../src/domain/batches.mjs';
-import { listBatchPlans, openBatchDraft } from '../../src/app/batch-draft.mjs';
-import { batchDraftKey, batchLaunchRequest, renderBatchDraft } from '../../src/app/views/batch.mjs';
+import { listBatchPlans, openBatchDraft, readSourcePlan, withPlan } from '../../src/app/batch-draft.mjs';
+import {
+  batchDraftKey,
+  batchLaunchRequest,
+  capLines,
+  renderBatchDraft,
+  taskDetailBlock,
+  wrapText,
+} from '../../src/app/views/batch.mjs';
 import { getDataVersion } from '../../src/infra/db/mod.mjs';
 import { THEME, statusColor } from '../theme.mjs';
 
@@ -81,13 +88,41 @@ function draftKeyName(input, key) {
   return input === ' ' ? 'space' : input;
 }
 
-function safeGetBatch(db, batchId) {
-  if (!db || typeof batchId !== 'number') return null;
+/** A listed batch or plan with its current tasks, plus what its /batch-plan promised (most batches don't store that). */
+function loadBatch(db, listed) {
+  if (!db || !listed) return listed ?? null;
   try {
-    return getBatch(db, batchId) ?? null;
+    const batch = (isPlan(listed) ? null : getBatch(db, listed.id)) ?? listed;
+    return withPlan(batch, readSourcePlan(db, batch.sourceSessionId ?? batch.sessionId));
   } catch {
-    return null;
+    return listed;
   }
+}
+
+const heading = (text, color = THEME.accent) => ({ text, color, bold: true });
+
+/** Rows of text that each take exactly one line, so a pane can budget its height. */
+function renderLines(lines) {
+  return lines.map((line, i) => {
+    const { text, color = THEME.text, bold = false } = typeof line === 'string' ? { text: line } : line;
+    return h(Text, { key: `line-${i}`, color, bold, wrap: 'truncate-end' }, text || ' ');
+  });
+}
+
+function expectedLines(batch, width) {
+  const body = wrapText(batch?.expectedResult, width);
+  return body.length > 0 ? [heading('Expected result'), ...body] : [];
+}
+
+/** Everything the plan promised: the expected result, then each task's outcome, files and checks. */
+function planLines(batch, width) {
+  const expected = expectedLines(batch, width);
+  const lines = expected.length > 0 ? expected : [{ text: 'No expected result was recorded for this batch.', color: THEME.textDim }];
+  for (const task of batch?.tasks ?? []) {
+    lines.push('', heading(`w${task.wave}.${task.ord} [${task.status}] ${truncateText(task.title, width - 16)}`, statusColor(task.status)));
+    lines.push(...taskDetailBlock(task, width, { withPrompt: false }));
+  }
+  return lines;
 }
 
 function BatchListPane({ batches, selectedIndex, focused, width, height }) {
@@ -139,37 +174,19 @@ function BatchListPane({ batches, selectedIndex, focused, width, height }) {
   );
 }
 
-function TaskInspector({ task, width }) {
-  if (!task) return null;
-  const maxLine = Math.max(20, width - 6);
-  return h(
-    Box,
-    {
-      flexDirection: 'column',
-      borderStyle: 'round',
-      borderColor: THEME.warning,
-      paddingX: 1,
-      marginTop: 1,
-    },
-    h(
-      Box,
-      { gap: 1 },
-      h(Text, { bold: true, color: THEME.warning }, `Task #${task.id}`),
-      h(Text, { color: statusColor(task.status), bold: true }, `[${task.status}]`),
-      h(Text, { color: THEME.textDim }, `wave ${task.wave} · ord ${task.ord}`),
-      task.engine ? h(Text, { color: THEME.accent }, task.model ? `${task.engine}/${task.model}` : task.engine) : null,
-    ),
-    h(Text, { bold: true, color: THEME.text, wrap: 'wrap' }, truncateText(task.title, maxLine * 2)),
-    task.branchName ? h(Text, { color: THEME.textSecondary }, `Branch: ${truncateText(task.branchName, maxLine - 8)}`) : null,
-    task.sessionId ? h(Text, { color: THEME.textSecondary }, `Session: ${truncateText(task.sessionId, maxLine - 9)}`) : null,
-    task.ownedFiles?.length > 0
-      ? h(Text, { color: THEME.textSecondary }, `Files: ${truncateText(task.ownedFiles.join(', '), maxLine - 7)}`)
-      : null,
-    task.expectedOutcome
-      ? h(Text, { color: THEME.textSecondary }, `Outcome: ${truncateText(task.expectedOutcome, maxLine - 9)}`)
-      : null,
-    task.error ? h(Text, { color: THEME.error, wrap: 'wrap' }, `Error: ${truncateText(task.error, maxLine * 2)}`) : null,
-  );
+/** The selected task under the list: what it should deliver, and with `expanded` how it ran. */
+function taskLines(task, width, expanded) {
+  const planned = taskDetailBlock(task, width, { withPrompt: expanded });
+  if (!expanded) return planned.length > 0 ? [heading('Selected task'), ...planned] : [];
+  const engine = task.engine ? ` · ${task.model ? `${task.engine}/${task.model}` : task.engine}` : '';
+  const error = wrapText(task.error, width).map((text) => ({ text, color: THEME.error }));
+  return [
+    heading(`Task #${task.id} [${task.status}]${engine}`, THEME.warning),
+    ...(error.length > 0 ? [heading('  Error:', THEME.error), ...error] : []),
+    ...(task.branchName ? [{ text: `  Branch: ${task.branchName}`, color: THEME.textSecondary }] : []),
+    ...(task.sessionId ? [{ text: `  Session: ${task.sessionId}`, color: THEME.textSecondary }] : []),
+    ...planned,
+  ];
 }
 
 function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, height }) {
@@ -196,11 +213,22 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
 
   const actionKeys = batchActionKeys(batch);
 
-  // Rows that don't fit overlap the ones above, so short panes drop the spacer and show fewer tasks.
+  // Rows that don't fit overlap the ones above, so every block gets a share of the height: a few tasks
+  // first, then the selected task while browsing tasks, then the expected result.
   const spacer = height < 16 ? 0 : 1;
-  const reservedLines =
-    (expandedTask && selectedTask ? 13 : 7) + spacer + (latestReview ? 1 : 0) + (actionKeys.length > 0 ? 1 : 0);
-  const visibleTasks = Math.max(1, height - reservedLines);
+  const room = Math.max(1, height - 7 - spacer - (latestReview ? 1 : 0) - (actionKeys.length > 0 ? 1 : 0));
+  let spare = room - Math.max(1, Math.min(3, tasks.length));
+  const fit = (lines, max, hint) => {
+    const shown = max < 2 ? [] : capLines(lines, max, hint);
+    spare -= shown.length;
+    return shown;
+  };
+  const detail =
+    focused && selectedTask
+      ? fit(taskLines(selectedTask, width - 4, expandedTask), expandedTask ? spare : Math.min(spare, 6), expandedTask ? '' : ' · e expands')
+      : [];
+  const expected = fit(expectedLines(batch, width - 4), spare, ' · i: read all');
+  const visibleTasks = Math.max(1, room - detail.length - expected.length);
   const start = Math.max(
     0,
     Math.min(taskIndex - Math.floor(visibleTasks / 2), Math.max(0, tasks.length - visibleTasks)),
@@ -219,13 +247,13 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
       paddingX: 1,
     },
     h(
-      Box,
-      { gap: 1 },
+      Text,
+      { wrap: 'truncate-end' },
       h(Text, { bold: true, color: THEME.accent }, isPlan(batch) ? 'Batch plan' : `Batch #${batch.id}`),
-      h(Text, { color: statusColor(batch.status), bold: true }, `[${batch.status}]`),
-      batch.goalId != null ? h(Text, { color: THEME.textSecondary }, `Goal #${batch.goalId}`) : null,
-      batch.project ? h(Text, { color: THEME.accent }, `@${batch.project}`) : null,
-      batch.riskTier ? h(Text, { color: THEME.warning }, `risk:${batch.riskTier}`) : null,
+      h(Text, { color: statusColor(batch.status), bold: true }, ` [${batch.status}]`),
+      batch.goalId != null ? h(Text, { color: THEME.textSecondary }, ` Goal #${batch.goalId}`) : null,
+      batch.project ? h(Text, { color: THEME.accent }, ` @${batch.project}`) : null,
+      batch.riskTier ? h(Text, { color: THEME.warning }, ` risk:${batch.riskTier}`) : null,
     ),
     h(Text, { bold: true, color: THEME.text, wrap: 'truncate-end' }, truncateText(batch.title || 'Untitled batch', maxLine)),
     h(
@@ -257,6 +285,7 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
           actionKeys.map((k) => `${k}: ${BATCH_ACTIONS[k].label}`).join(' · '),
         )
       : null,
+    renderLines(expected),
     h(Box, { marginTop: spacer }, h(Text, { bold: true, color: focused ? THEME.accent : THEME.text }, `Items (${tasks.length}):`)),
     tasks.length === 0
       ? h(Text, { color: THEME.textDim }, 'No tasks in this batch.')
@@ -278,7 +307,17 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
             truncateText(rowText, maxLine),
           );
         }),
-    expandedTask && selectedTask ? h(TaskInspector, { task: selectedTask, width }) : null,
+    renderLines(detail),
+  );
+}
+
+/** The whole plan of one batch, over the full width. */
+function BatchPlanPane({ batch, lines, scroll, width, height }) {
+  return h(
+    Box,
+    { flexDirection: 'column', width, height, overflow: 'hidden', borderStyle: 'round', borderColor: THEME.accent, paddingX: 1 },
+    h(Text, { bold: true, color: THEME.text, wrap: 'truncate-end' }, truncateText(batch.title || 'Untitled batch', width - 4)),
+    renderLines(lines.slice(scroll, scroll + height - 3)),
   );
 }
 
@@ -343,11 +382,12 @@ export function BatchView({
   const [batchIdx, setBatchIdx] = useState(0);
   const [selectedBatch, setSelectedBatch] = useState(() => {
     const initial = safeListBatches(db, goalId);
-    return initial[0] ? safeGetBatch(db, initial[0].id) ?? initial[0] : null;
+    return loadBatch(db, initial[0]);
   });
   const [focus, setFocus] = useState('batches');
   const [taskIdx, setTaskIdx] = useState(0);
   const [expandedTask, setExpandedTask] = useState(false);
+  const [planScroll, setPlanScroll] = useState(null); // null while the full plan is closed
   const [statusMessage, setStatusMessage] = useState('');
   const [planDraft, setPlanDraft] = useState(() => {
     const plan = planSessionId ? batches.find((b) => b.id === `plan:${planSessionId}`) : null;
@@ -365,12 +405,7 @@ export function BatchView({
       const nextBatches = safeListBatches(db, goalId);
       setBatches(nextBatches);
       const idToLoad = targetBatchId ?? nextBatches[Math.min(batchIdx, Math.max(0, nextBatches.length - 1))]?.id;
-      if (idToLoad != null) {
-        const hydrated = safeGetBatch(db, idToLoad);
-        setSelectedBatch(hydrated ?? nextBatches.find((b) => b.id === idToLoad) ?? null);
-      } else {
-        setSelectedBatch(null);
-      }
+      setSelectedBatch(loadBatch(db, nextBatches.find((b) => b.id === idToLoad)));
     },
     [db, goalId, batchIdx],
   );
@@ -380,16 +415,10 @@ export function BatchView({
   }, [db, goalId]);
 
   useEffect(() => {
-    if (activeSummaryBatch?.id != null) {
-      const hydrated = safeGetBatch(db, activeSummaryBatch.id);
-      setSelectedBatch(hydrated ?? activeSummaryBatch);
-      setTaskIdx(0);
-      setExpandedTask(false);
-    } else {
-      setSelectedBatch(null);
-      setTaskIdx(0);
-      setExpandedTask(false);
-    }
+    setSelectedBatch(loadBatch(db, activeSummaryBatch));
+    setTaskIdx(0);
+    setExpandedTask(false);
+    setPlanScroll(null);
   }, [activeSummaryBatch?.id]);
 
   useEffect(() => {
@@ -405,6 +434,11 @@ export function BatchView({
 
   const tasks = useMemo(() => (Array.isArray(selectedBatch?.tasks) ? selectedBatch.tasks : []), [selectedBatch]);
   const clampedTaskIdx = Math.min(taskIdx, Math.max(0, tasks.length - 1));
+
+  const bodyHeight = Math.max(6, safeHeight - (embedded ? 2 : 4));
+  const planOpen = planScroll !== null && selectedBatch !== null;
+  const fullPlan = useMemo(() => (planOpen ? planLines(selectedBatch, safeWidth - 4) : []), [planOpen, selectedBatch, safeWidth]);
+  const maxPlanScroll = Math.max(0, fullPlan.length - (bodyHeight - 3));
 
   const triggerLaunch = useCallback(
     (mode) => {
@@ -514,6 +548,18 @@ export function BatchView({
         }
         return;
       }
+      if (planOpen) {
+        const page = Math.max(1, bodyHeight - 4);
+        const step =
+          key.downArrow || input === 'j' ? 1 : key.upArrow || input === 'k' ? -1 : key.pageDown ? page : key.pageUp ? -page : 0;
+        if (step !== 0) setPlanScroll((prev) => Math.max(0, Math.min(maxPlanScroll, prev + step)));
+        else if (key.escape || key.leftArrow || ['i', 'h', 'q'].includes(input)) setPlanScroll(null);
+        return;
+      }
+      if (input === 'i' && selectedBatch) {
+        setPlanScroll(0);
+        return;
+      }
       if (!embedded && input === 'q') {
         onClose?.();
         return;
@@ -583,7 +629,6 @@ export function BatchView({
     { isActive },
   );
 
-  const bodyHeight = Math.max(6, safeHeight - (embedded ? 2 : 4));
   const leftWidth = Math.max(20, Math.floor(safeWidth * (embedded ? 0.38 : 0.4)));
   const rightWidth = Math.max(20, safeWidth - leftWidth);
 
@@ -612,34 +657,44 @@ export function BatchView({
           ),
           statusMessage ? h(Text, { color: THEME.warning }, truncateText(statusMessage, Math.floor(safeWidth * 0.5))) : null,
         ),
-    h(
-      Box,
-      { flexDirection: 'row', height: bodyHeight },
-      h(BatchListPane, {
-        batches,
-        selectedIndex: clampedBatchIdx,
-        focused: focus === 'batches',
-        width: leftWidth,
-        height: bodyHeight,
-      }),
-      h(BatchDetailPane, {
-        batch: selectedBatch,
-        taskIndex: clampedTaskIdx,
-        focused: focus === 'tasks',
-        expandedTask,
-        width: rightWidth,
-        height: bodyHeight,
-      }),
-    ),
+    planOpen
+      ? h(BatchPlanPane, {
+          batch: selectedBatch,
+          lines: fullPlan,
+          scroll: Math.min(planScroll, maxPlanScroll),
+          width: safeWidth,
+          height: bodyHeight,
+        })
+      : h(
+          Box,
+          { flexDirection: 'row', height: bodyHeight },
+          h(BatchListPane, {
+            batches,
+            selectedIndex: clampedBatchIdx,
+            focused: focus === 'batches',
+            width: leftWidth,
+            height: bodyHeight,
+          }),
+          h(BatchDetailPane, {
+            batch: selectedBatch,
+            taskIndex: clampedTaskIdx,
+            focused: focus === 'tasks',
+            expandedTask,
+            width: rightWidth,
+            height: bodyHeight,
+          }),
+        ),
     h(
       Box,
       { paddingX: 1, justifyContent: 'space-between' },
       h(
         Text,
         embedded && statusMessage ? { color: THEME.warning, wrap: 'truncate-end' } : { color: THEME.textDim, wrap: 'truncate-end' },
-        embedded
-          ? statusMessage || 'j/k: move · Enter/l: tasks · e: detail · n: launch plan · h/Esc: back'
-          : '↑/↓ j/k: move · Tab/Enter: inspect items · e: task detail · n: launch plan · q/Esc: close',
+        planOpen
+          ? 'j/k PgUp/PgDn: scroll · i/Esc: back'
+          : embedded
+            ? statusMessage || 'j/k: move · Enter/l: tasks · i: expected result · e: detail · n: launch plan · h/Esc: back'
+            : '↑/↓ j/k: move · Tab/Enter: inspect items · i: expected result · e: task detail · n: launch plan · q/Esc: close',
       ),
     ),
   );

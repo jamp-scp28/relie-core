@@ -794,3 +794,36 @@ test('ui/index.mjs keeps the tabs, chat and composer readable at 80x24', async (
   assert.match(output, /\[e\] Engine:/);
   assert.match(output, /\[m\] Model:/);
 });
+
+test('closed goals are one filter press away and keep r:reopen visible while a session row is selected', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const db = createFixture();
+  const goalId = addGoal(db, { title: 'Finished Goal', project: 'alpha' });
+  setGoalStatus(db, goalId, 'done');
+  createSession(db, { id: 'sess-closed-1', title: 'Old Session', engine: 'claude', project: 'alpha', goalId });
+
+  const reopened = [];
+  const api = {
+    isStandalone: true,
+    reopenGoal: async (id) => {
+      reopened.push(id);
+    },
+  };
+  const { stdout, stdin, getOutput } = makeInkStreams(80, 24);
+  const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', api, stdout, stdin });
+  // s: active -> closed, l: focus the goal (its session row is selected), r: reopen
+  sendKeys(stdin, ['s', 'l', 'r', 'q']);
+  await p;
+  db.close();
+
+  const out = getOutput();
+  assert.match(out, /Finished Goal/);
+  const focusedHint = out.split('\n').find((line) => line.includes('1-5:tab'));
+  assert.match(focusedHint ?? '', /r:reopen/);
+  assert.deepEqual(reopened, [goalId]);
+});

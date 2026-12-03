@@ -127,7 +127,7 @@ function taskTitle(task) {
 }
 
 /** Wraps Markdown-ish text to `width`, bullets as `•` with hanging indent, every line prefixed by `indent`. */
-function wrapText(text, width, indent = '  ') {
+export function wrapText(text, width, indent = '  ') {
   const w = Math.max(20, (width || 100) - indent.length - 3);
   const out = [];
   for (const raw of String(text ?? '').split(/\r?\n/)) {
@@ -143,7 +143,7 @@ function wrapText(text, width, indent = '  ') {
 }
 
 /** Keeps the first `max` lines of a block, replacing the rest with a dim "… N more" line. */
-function capLines(lines, max, hint = '') {
+export function capLines(lines, max, hint = '') {
   if (!Number.isFinite(max) || lines.length <= max) return lines;
   const keep = Math.max(1, max - 1);
   return [...lines.slice(0, keep), `${ANSI.dim}    … ${lines.length - keep} more line(s)${hint}${ANSI.reset}`];
@@ -166,7 +166,7 @@ function taskFiles(task) {
 }
 
 /** Detail lines for the selected task: planned outcome, owned files, verification, then its prompt. */
-function taskDetailBlock(task, width, { withPrompt = true } = {}) {
+export function taskDetailBlock(task, width, { withPrompt = true } = {}) {
   if (!task) return [];
   const lines = [];
   const label = (name, text) => {

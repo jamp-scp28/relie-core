@@ -20,7 +20,7 @@ import { BatchView } from './batch.mjs';
 import { SessionChatPane, groupSessionsByProject, wrapComposerText } from './sessions.mjs';
 
 const UNSEEN_INDICATOR = { symbol: '●', color: THEME.accent };
-export const STATUS_FILTERS = Object.freeze(['all', 'active', ...GOAL_STATUSES]);
+export const STATUS_FILTERS = Object.freeze(['all', 'active', 'closed', ...GOAL_STATUSES]);
 export const DRILLDOWN_SECTIONS = Object.freeze(['overview', 'batches', 'notes', 'gates', 'tasks']);
 
 export function StatusIndicator({ status, unseen = false, isSelected = false }) {
@@ -101,6 +101,9 @@ export function filterGoals(goals, { project = 'all', status = 'all' } = {}) {
     }
     if (status === 'active') {
       return !isClosed(g.status);
+    }
+    if (status === 'closed') {
+      return isClosed(g.status);
     }
     if (status !== 'all') {
       return g.status === status;
@@ -814,13 +817,14 @@ function GoalDrillDown({
   }
 
   const closed = isClosed(goal.status);
+  const reopenable = closed && canReopen(goal);
   const clampedOverviewIdx =
     overviewItems.length === 0 ? 0 : Math.max(0, Math.min(overviewIdx, overviewItems.length - 1));
   const selectedOverview = overviewItems[clampedOverviewIdx] ?? null;
   let actionHints;
   if (!isFocused) {
     actionHints = closed
-      ? 'l:focus · Enter:open · r:reopen · a:autopilot · v:chat'
+      ? 'l:focus · Enter:open · a:autopilot · v:chat'
       : 'l:focus · Enter:open · d:done · x:drop · a:autopilot · S:session · v:chat';
   } else if (section === 'batches') {
     actionHints = '1-5:tab · h/Esc:back';
@@ -830,7 +834,7 @@ function GoalDrillDown({
     actionHints = '1-5:tab · j/k:hop · Enter/v:chat · n/S:launch · x:dismiss · h/Esc:back';
   } else {
     actionHints = closed
-      ? '1-5:tab · h/Esc:back · Enter:open · r:reopen · a:autopilot · v:chat'
+      ? '1-5:tab · h/Esc:back · Enter:open · a:autopilot · v:chat'
       : '1-5:tab · h/Esc:back · Enter:open · d:done · x:drop · a:autopilot · S:session · v:chat';
   }
 
@@ -909,7 +913,15 @@ function GoalDrillDown({
       ),
       body,
     ),
-    isBatches ? null : h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, actionHints),
+    isBatches
+      ? null
+      : h(
+          Text,
+          { color: THEME.textDim, wrap: 'truncate-end' },
+          reopenable ? h(Text, { bold: true, color: THEME.base, backgroundColor: THEME.accent }, ' r:reopen ') : null,
+          reopenable ? ' · ' : null,
+          actionHints,
+        ),
   );
 }
 

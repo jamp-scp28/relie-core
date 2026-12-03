@@ -256,6 +256,41 @@ test('a running chat shows what the agent says, its last tool calls only under t
   }
 });
 
+test("the goal's batches tab shows what a batch is expected to deliver", { skip }, async () => {
+  const { db, goalId } = seed();
+  db.prepare('DELETE FROM proposals').run();
+  const now = new Date().toISOString();
+  // Like most batches, this one doesn't store its expected result: it comes from the plan in its source session.
+  const id = Number(
+    db
+      .prepare(
+        `INSERT INTO batches (goal_id, source_session_id, title, base_branch, integration_branch, status, created_at, updated_at)
+         VALUES (?, 'sess-plan', 'Widgets', 'main', 'relie/b1', 'completed', ?, ?)`,
+      )
+      .run(goalId, now, now).lastInsertRowid,
+  );
+  db.prepare(
+    `INSERT INTO batch_tasks (batch_id, ord, wave, title, prompt, engine, status, created_at, updated_at)
+     VALUES (?, 0, 1, 'Build the widget store', 'Build it', 'claude', 'done', ?, ?)`,
+  ).run(id, now, now);
+  const app = await startCockpit(db, {});
+  try {
+    await app.press('l', '2');
+    assert.match(app.frame(), /Expected result/);
+    assert.match(app.frame(), /• The widget works end to end\./);
+    await app.press('l');
+    assert.match(app.frame(), /Outcome: +Store saves widgets/);
+    await app.press('i');
+    assert.match(app.frame(), /Expected result[\s\S]*Build the widget store[\s\S]*Verify: +node --test/);
+    await app.press('i');
+    assert.match(app.frame(), /Items \(1\)/);
+  } finally {
+    await app.press('\x1b');
+    await app.quit();
+    db.close();
+  }
+});
+
 test('a finished batch can be reviewed, fixed and merged from the batches window', { skip }, async () => {
   const db = createFixture();
   const now = new Date().toISOString();
