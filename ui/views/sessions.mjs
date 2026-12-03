@@ -15,19 +15,7 @@ import { SPINNER_FRAMES } from '../../src/app/views/sessions.mjs';
 import { SuggestionList, useCompletion, useCompletionSources } from '../completion.mjs';
 import { useTextField } from '../text-field.mjs';
 
-const STATUS_COLORS = {
-  working: 'green',
-  running: 'green',
-  open: 'cyan',
-  idle: 'blueBright',
-  paused: 'yellow',
-  waiting: 'yellow',
-  done: 'gray',
-  closed: 'gray',
-  dropped: 'red',
-  failed: 'red',
-  error: 'red',
-};
+import { THEME, statusColor } from '../theme.mjs';
 
 const STATUS_SYMBOLS = {
   working: '●',
@@ -43,9 +31,7 @@ const STATUS_SYMBOLS = {
   error: '✕',
 };
 
-export function statusColor(status) {
-  return STATUS_COLORS[status] ?? 'white';
-}
+export { statusColor };
 
 function statusSymbol(status) {
   return STATUS_SYMBOLS[status] ?? '•';
@@ -154,8 +140,8 @@ export function buildTranscriptLines(turns, contentWidth, activity = null) {
   turns.forEach((turn, turnIdx) => {
     const role = turn.role || 'assistant';
     const isUser = role === 'user';
-    const roleColor = isUser ? 'cyan' : role === 'system' ? 'yellow' : 'green';
-    const textColor = isUser ? 'cyanBright' : undefined;
+    const roleColor = isUser ? THEME.accent : role === 'system' ? THEME.warning : THEME.success;
+    const textColor = isUser ? THEME.accent : undefined;
     const rendered = renderMarkdownCached(String(turn.text ?? ''), textWidth, mdOpts).split('\n');
 
     if (turnIdx > 0) {
@@ -193,7 +179,7 @@ export function buildTranscriptLines(turns, contentWidth, activity = null) {
     if (lines.length > 0) add('sep', ' ');
     notes.forEach((note, i) => addMarkdown(`note-${i}`, note, { dim: Boolean(partialText) || i < notes.length - 1 }));
     if (partialText) addMarkdown('partial', partialText);
-    add('status', truncateText(liveStatus(activity), textWidth), { roleColor: 'cyan', spinner: true, dim: true });
+    add('status', truncateText(liveStatus(activity), textWidth), { roleColor: THEME.accent, spinner: true, dim: true });
   }
 
   return lines;
@@ -482,8 +468,8 @@ export function SessionChatPane({
       width,
       height: paneHeight,
       overflow: 'hidden',
-      borderStyle: 'single',
-      borderColor: isFocused || composing ? 'cyan' : 'gray',
+      borderStyle: 'round',
+      borderColor: isFocused || composing ? THEME.accent : THEME.border,
       paddingX: 1,
       justifyContent: 'space-between',
     },
@@ -495,24 +481,24 @@ export function SessionChatPane({
             Box,
             { gap: 1 },
             h(Text, { color: statusColor(session.status), bold: true }, statusSymbol(session.status)),
-            h(Text, { color: 'yellow' }, session.engine || 'cli'),
+            h(Text, { color: THEME.warning }, session.engine || 'cli'),
             session.project
-              ? h(Text, { color: 'magenta' }, `@${session.project}`)
-              : h(Text, { dimColor: true }, 'General'),
-            session.goalId ? h(Text, { dimColor: true }, `Goal #${session.goalId}`) : null,
+              ? h(Text, { color: THEME.accent }, `@${session.project}`)
+              : h(Text, { color: THEME.textDim }, 'General'),
+            session.goalId ? h(Text, { color: THEME.textSecondary }, `Goal #${session.goalId}`) : null,
           ),
-          h(Text, { bold: true, wrap: 'truncate-end' }, truncateText(session.title || session.id, width - 4)),
+          h(Text, { bold: true, color: THEME.text, wrap: 'truncate-end' }, truncateText(session.title || session.id, width - 4)),
           h(
             Box,
             { justifyContent: 'space-between' },
             h(
               Text,
-              { dimColor: true },
+              { color: THEME.textSecondary },
               `Transcript (${turns.length} turns)`,
             ),
             h(
               Text,
-              { dimColor: true },
+              { color: THEME.textDim },
               composing ? '←/→ ↑/↓ Home/End: move cursor' : effectiveScroll > 0 ? `+${effectiveScroll} lines · PgUp/PgDn` : 'PgUp/PgDn scroll · h back',
             ),
           ),
@@ -527,7 +513,7 @@ export function SessionChatPane({
             Box,
             { flexDirection: 'column', height: transcriptHeight, overflow: 'hidden' },
             visibleTranscript.length === 0
-              ? h(Text, { dimColor: true }, 'No turns recorded yet.')
+              ? h(Text, { color: THEME.textDim }, 'No turns recorded yet.')
               : visibleTranscript.map((line) =>
                   h(
                     Text,
@@ -535,7 +521,7 @@ export function SessionChatPane({
                       key: line.key,
                       wrap: 'truncate-end',
                       dimColor: Boolean(line.dim),
-                      color: line.textColor,
+                      color: line.textColor ?? (line.dim ? THEME.textDim : THEME.text),
                     },
                     h(Text, { bold: line.isHeader, color: line.roleColor }, line.spinner ? h(Spinner) : line.roleLabel),
                     line.text,
@@ -546,15 +532,15 @@ export function SessionChatPane({
       : h(
           Box,
           { flexDirection: 'column', height: Math.max(1, paneHeight - composerHeight - 2), overflow: 'hidden' },
-          h(Text, { dimColor: true }, emptyMessage),
+          h(Text, { color: THEME.textMuted }, emptyMessage),
         ),
     h(SuggestionList, { lines: popupLines }),
     h(
       Box,
       {
         flexDirection: 'column',
-        borderStyle: 'single',
-        borderColor: composing ? 'cyan' : 'gray',
+        borderStyle: 'round',
+        borderColor: composing ? THEME.accent : THEME.border,
         paddingX: 1,
         height: composerHeight,
         overflow: 'hidden',
@@ -562,7 +548,7 @@ export function SessionChatPane({
       visibleComposerLines.map((lineText, idx) =>
         h(
           Text,
-          { key: `comp-${idx}`, wrap: 'truncate-end', color: composing ? 'white' : 'gray' },
+          { key: `comp-${idx}`, wrap: 'truncate-end', color: composing ? THEME.text : THEME.textDim },
           lineText,
         ),
       ),
@@ -665,33 +651,37 @@ export function SessionsView({
         flexDirection: 'column',
         width: leftWidth,
         height: paneHeight,
-        borderStyle: 'single',
-        borderColor: focusPane === 'left' && !composingChild ? 'cyan' : 'gray',
+        borderStyle: 'round',
+        borderColor: focusPane === 'left' && !composingChild ? THEME.accent : THEME.border,
         paddingX: 1,
       },
       groupedRows.length === 0
-        ? h(Text, { dimColor: true }, 'No sessions. Press n for new.')
+        ? h(Text, { color: THEME.textDim }, 'No sessions. Press n for new.')
         : visibleLeftRows.map((row, idx) => {
             if (row.type === 'header') {
               return h(
                 Text,
-                { key: `hdr-${row.project}-${leftStart + idx}`, bold: true, color: 'magenta', wrap: 'truncate-end' },
+                { key: `hdr-${row.project}-${leftStart + idx}`, bold: true, color: THEME.accent, wrap: 'truncate-end' },
                 truncateText(`${row.project === 'General' ? 'General' : `@${row.project}`} (${row.count})`, leftWidth - 4),
               );
             }
             const s = row.session;
             const isSelected = row.index === clampedIndex;
-            const label = `[${s.status}] ${s.shortTitle || s.title || s.id}`;
+            const statusTag = `[${s.status}]`;
+            const titleMax = Math.max(4, leftWidth - 6 - statusTag.length - 1);
+            const titleText = truncateText(s.shortTitle || s.title || s.id, titleMax);
             return h(
               Text,
               {
                 key: s.id ?? `sess-${row.index}`,
                 bold: isSelected,
-                color: isSelected ? (focusPane === 'left' ? 'black' : 'white') : undefined,
-                backgroundColor: isSelected ? (focusPane === 'left' ? 'white' : 'gray') : undefined,
+                color: isSelected ? THEME.activeText : THEME.text,
+                backgroundColor: isSelected ? THEME.activeFill : undefined,
                 wrap: 'truncate-end',
               },
-              `${isSelected ? '› ' : '  '}${truncateText(label, leftWidth - 6)}`,
+              h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
+              h(Text, { color: statusColor(s.status), bold: isSelected }, statusTag),
+              ` ${titleText}`,
             );
           }),
     ),
