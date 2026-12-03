@@ -201,6 +201,7 @@ function formatClaim(c) {
 export function renderGoalView({
   goal,
   loop = null,
+  loopTemplate = null,
   sessions = [],
   claims = [],
   gates = [],
@@ -236,6 +237,12 @@ export function renderGoalView({
   if (goal.doneWhen) header.push(`  ${ANSI.dim}Done when:${ANSI.reset} ${oneLine(goal.doneWhen, 90)}`);
   if (goal.nonGoals) header.push(`  ${ANSI.dim}Out of scope:${ANSI.reset} ${oneLine(goal.nonGoals, 90)}`);
   if (goal.rules) header.push(`  ${ANSI.dim}Rules:${ANSI.reset} ${oneLine(goal.rules, 90)}`);
+  if (loop) {
+    const tplName = loopTemplate?.name ?? `#${loop.templateId}`;
+    const totalSteps = Array.isArray(loopTemplate?.steps) ? loopTemplate.steps.length : null;
+    const stepInfo = totalSteps != null ? `step ${Number(loop.currentStep ?? 0) + 1}/${totalSteps}` : `step ${loop.currentStep ?? 0}`;
+    header.push(`  ${ANSI.dim}Loop:${ANSI.reset} ${tplName} (${stepInfo})`);
+  }
   if (loop?.state?.paused) {
     const reason = loop.state.pauseReason ? `: ${oneLine(loop.state.pauseReason, 80)}` : '';
     header.push(`  ${ANSI.yellow}Paused${reason} (press p to resume)${ANSI.reset}`);
@@ -496,6 +503,8 @@ function footerHints({ goal, steps, gates, batches, width }) {
         ['r', 'reopen'],
         ['A', 'autopilot'],
         ['p', 'pause/resume'],
+        ['u', 'rules'],
+        ['L', 'loop'],
         ['N', 'note'],
         ['G', 'gate'],
         ...(steps.length > 0 ? [['a', 'approve'], ['D', 'dismiss']] : []),
@@ -593,6 +602,12 @@ export function goalViewKey(state = {}, key) {
     if (raw === 'p') {
       const paused = Boolean(state?.loop?.state?.paused) || goal.status === 'blocked' || !goal.autopilot;
       return { state, intent: { type: paused ? 'resumeGoal' : 'pauseGoal', goal } };
+    }
+    if (raw === 'u') {
+      return { state, intent: { type: 'setRules', goal } };
+    }
+    if (raw === 'L') {
+      return { state, intent: { type: 'manageLoop', goal, loop: state?.loop ?? null } };
     }
     if (raw === 'N') {
       return { state, intent: { type: 'addNote', goal } };

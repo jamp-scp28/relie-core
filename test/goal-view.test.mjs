@@ -114,7 +114,7 @@ describe('renderGoalView', () => {
     assert.doesNotMatch(plain, /started batch|Added gates and claims/);
 
     assert.match(plain, /Saved note/);
-    assert.match(plain, /goal\s+s status · c close · r reopen · A autopilot · p pause\/resume · N note · G gate · Esc back/);
+    assert.match(plain, /goal\s+s status · c close · r reopen · A autopilot · p pause\/resume · u rules · L loop · N note · G gate · Esc back/);
     assert.match(plain, /session ↑\/↓ move · \/ filter · Enter chat · v\/→ transcript · w window · R raw CLI · n new session · X close session/);
     // No steps / batches → their keys are not advertised.
     assert.doesNotMatch(plain, /a approve|B batch draft|b batch/);
@@ -559,14 +559,26 @@ describe('renderGoalView notes', () => {
     assert.doesNotMatch(strip(renderGoalView({ goal })), /Notes \(/);
   });
 
-  it('renders rules and paused loop banner and emits resumeGoal on p when paused', () => {
+  it('renders rules, loop info, and paused loop banner, and emits resumeGoal/setRules/manageLoop intents', () => {
     const pausedGoal = { ...goal, autopilot: true, rules: 'Plan before coding' };
-    const loop = { state: { paused: true, pauseReason: 'Waiting for plan review' } };
-    const out = strip(renderGoalView({ goal: pausedGoal, loop }));
+    const loop = { templateId: 1, currentStep: 1, state: { paused: true, pauseReason: 'Waiting for plan review' } };
+    const loopTemplate = { id: 1, name: 'tdd', steps: ['plan', 'implement', 'verify'] };
+    const out = strip(renderGoalView({ goal: pausedGoal, loop, loopTemplate }));
     assert.match(out, /Rules: Plan before coding/);
+    assert.match(out, /Loop: tdd \(step 2\/3\)/);
     assert.match(out, /Paused: Waiting for plan review \(press p to resume\)/);
 
-    const { intent } = goalViewKey({ goal: pausedGoal, loop, sessions: [] }, { name: 'p', sequence: 'p' });
-    assert.deepEqual(intent, { type: 'resumeGoal', goal: pausedGoal });
+    assert.deepEqual(
+      goalViewKey({ goal: pausedGoal, loop, sessions: [] }, { name: 'p', sequence: 'p' }).intent,
+      { type: 'resumeGoal', goal: pausedGoal },
+    );
+    assert.deepEqual(
+      goalViewKey({ goal: pausedGoal, loop, sessions: [] }, { name: 'u', sequence: 'u' }).intent,
+      { type: 'setRules', goal: pausedGoal },
+    );
+    assert.deepEqual(
+      goalViewKey({ goal: pausedGoal, loop, sessions: [] }, { name: 'L', sequence: 'L', shift: true }).intent,
+      { type: 'manageLoop', goal: pausedGoal, loop },
+    );
   });
 });

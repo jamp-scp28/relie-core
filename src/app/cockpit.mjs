@@ -42,7 +42,15 @@ import {
   listTasks as listTasksDb,
   updateTask as updateTaskDb,
 } from '../infra/db/tasks.mjs';
-import { getGoalLoop, updateGoalLoopState } from '../infra/db/loops.mjs';
+import {
+  attachGoalLoop,
+  detachGoalLoop,
+  ensureLoopsSchema,
+  getGoalLoop,
+  getLoopTemplate,
+  listLoopTemplates,
+  updateGoalLoopState,
+} from '../infra/db/loops.mjs';
 import { getSession, getTurns, listGoalSessions, mapSession, setStatus, SESSION_COLS } from '../infra/db/sessions.mjs';
 import { runChat } from './chat.mjs';
 import { composeKey, extractDraft, newComposer, renderComposer } from './compose.mjs';
@@ -251,6 +259,7 @@ function readGoalDetailState(db, goalId, prevState = null) {
   const steps = safe(() => listProposals(db), []).filter((p) => p.goal === goalId && p.kind !== 'gate');
   const batches = safe(() => listBatches(db, goalId), []);
   const loop = safe(() => getGoalLoop(db, goalId), null);
+  const loopTemplate = loop ? safe(() => getLoopTemplate(db, loop.templateId), null) : null;
   const { notes, total: notesTotal } = safe(() => goalNotes(db, goalId), { notes: [], total: 0 });
   // The `/` filter survives refreshes; the cursor indexes the filtered list, so follow the selected id within it.
   const filter = prevState?.filter ?? '';
@@ -259,7 +268,7 @@ function readGoalDetailState(db, goalId, prevState = null) {
   const cursor = shown.length === 0 ? 0 : Math.max(0, keepCursorById(prevState ? visibleGoalSessions(prevState) : [], prevState?.cursor ?? 0, shown, (s) => s.id));
   const stepCursor = steps.length === 0 ? 0 : Math.max(0, keepCursorById(prevState?.steps ?? [], prevState?.stepCursor ?? 0, steps, (s) => s.id));
   const gateCursor = gates.length === 0 ? 0 : Math.max(0, keepCursorById(prevState?.gates ?? [], prevState?.gateCursor ?? 0, gates, (g) => g.id));
-  return { goal, loop, sessions, claims, gates, steps, batches, notes, notesTotal, cursor, stepCursor, gateCursor, filter, filterTyping };
+  return { goal, loop, loopTemplate, sessions, claims, gates, steps, batches, notes, notesTotal, cursor, stepCursor, gateCursor, filter, filterTyping };
 }
 
 function buildBatchDetailState(batch, prev = null, db = null) {
@@ -2114,6 +2123,53 @@ export async function runCockpit({
               if (!trimmed) return;
               addNote(db, intent.goal.id, trimmed);
               statusMessage = `Added note to Goal #${intent.goal.id}`;
+            },
+          };
+          draw();
+          return;
+        }
+        if (intent.type === 'setRules') {
+          prompt = {
+            label: `Rules for Goal #${intent.goal.id} (empty clears)`,
+            text: intent.goal.rules ?? '',
+            onSubmit: async (text) => {
+              const trimmed = text.trim();
+              if (apiReady()) {
+                await api.updateGoal(intent.goal.id, { rules: trimmed });
+              } else {
+                updateGoal(db, intent.goal.id, { rules: trimmed });
+              }
+              statusMessage = trimmed
+                ? `Updated rules for Goal #${intent.goal.id}`
+                : `Cleared rules for Goal #${intent.goal.id}`;
+            },
+          };
+          draw();
+          return;
+        }
+        if (intent.type === 'manageLoop') {
+          ensureLoopsSchema(db);
+          const templates = safe(() => listLoopTemplates(db), []);
+          const currentTpl = intent.loop ? templates.find((t) => t.id === intent.loop.templateId) : null;
+          const names = templates.map((t) => t.name).join(', ') || 'none';
+          prompt = {
+            label: `Loop for Goal #${intent.goal.id} [${names} | detach]`,
+            text: currentTpl?.name ?? '',
+            onSubmit: async (text) => {
+              const trimmed = text.trim();
+              if (!trimmed || trimmed.toLowerCase() === 'detach') {
+                const detached = detachGoalLoop(db, intent.goal.id);
+                statusMessage = detached
+                  ? `Detached loop from Goal #${intent.goal.id}`
+                  : `No loop attached to Goal #${intent.goal.id}`;
+                return;
+              }
+              const tpl = getLoopTemplate(db, trimmed);
+              if (!tpl) {
+                throw new Error(`Loop template "${trimmed}" not found`);
+              }
+              attachGoalLoop(db, { goalId: intent.goal.id, templateId: tpl.id });
+              statusMessage = `Attached loop "${tpl.name}" to Goal #${intent.goal.id}`;
             },
           };
           draw();
