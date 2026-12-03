@@ -75,7 +75,7 @@ describe('src/app/pins.mjs', () => {
   });
 });
 
-describe('GoalsView MAIN pinned goals strip & one-key return', () => {
+describe('GoalsView MAIN pinned goals group & one-key return', () => {
   it('pins with P, separates MAIN from other goals, returns with 0 from another tab, and unpins with P', async (t) => {
     if (!existsSync(INK_MARKER)) {
       t.skip('ui/node_modules/ink not installed');
@@ -99,26 +99,65 @@ describe('GoalsView MAIN pinned goals strip & one-key return', () => {
 
       // Goal #11 is first (newest); move down to #10, press P to pin to MAIN,
       // jump to 2:config, press 0 to return to MAIN #10, then quit.
-      sendKeys(stdin, ['j', 'P', '2', '0', 'q'], 45);
+      sendKeys(stdin, ['j', 'P', '2', '0', 'q'], 150);
       await runPromise;
 
       const store = createPinsStore({ file: pinsFile });
       assert.deepStrictEqual(store.ids(), [10]);
 
       const out = getOutput();
-      assert.match(out, /★ MAIN \(1\/3\)/);
+      assert.match(out, /★ MAIN is empty/);
+      assert.match(out, /★ MAIN \(1\)/);
       assert.match(out, /Pinned goal #10 to MAIN/);
       assert.match(out, /MAIN #10:/);
 
       // Reopen and unpin with P
       const s2 = makeInkStreams(110, 28);
       const p2 = runInkCockpit({ db, workspace, tab: 'goals', pinsFile, stdout: s2.stdout, stdin: s2.stdin });
-      sendKeys(s2.stdin, ['P', 'q'], 45);
+      sendKeys(s2.stdin, ['P', 'q'], 150);
       await p2;
 
       const afterUnpin = createPinsStore({ file: pinsFile });
       assert.deepStrictEqual(afterUnpin.ids(), []);
       assert.match(s2.getOutput(), /Unpinned goal #10 from MAIN/);
+    } finally {
+      db.close();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it('shows expected result and pending work, edits it with e, and keeps the selection on the pinned goal', async (t) => {
+    if (!existsSync(INK_MARKER)) {
+      t.skip('ui/node_modules/ink not installed');
+      return;
+    }
+
+    const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+    const db = createFixture();
+    const workspace = mkdtempSync(join(tmpdir(), 'relie-pins-ui-'));
+    const pinsFile = join(workspace, 'pins.json');
+
+    try {
+      db.prepare(
+        `INSERT INTO goals (id, project, title, status, autopilot, created_at)
+         VALUES (10, 'Sprint', 'Sprint 4 core work', 'working', 0, '2026-12-03T10:00:00.000Z'),
+                (11, 'Support', 'Prod support ticket', 'working', 0, '2026-12-03T11:00:00.000Z')`,
+      ).run();
+
+      const { stdout, stdin, getOutput } = makeInkStreams(110, 34);
+      const runPromise = runInkCockpit({ db, workspace, tab: 'goals', pinsFile, stdout, stdin });
+      // After P the goal moves to the top; e must still edit #10.
+      sendKeys(stdin, ['j', 'P', 'e', 'Ship it', '\r', 'q'], 150);
+      await runPromise;
+
+      const doneWhen = (id) => db.prepare('SELECT done_when AS d FROM goals WHERE id = ?').get(id).d;
+      assert.equal(doneWhen(10), 'Ship it');
+      assert.ok(!doneWhen(11));
+      const out = getOutput();
+      assert.match(out, /DONE WHEN/);
+      assert.match(out, /PENDING/);
+      assert.match(out, /──────────/);
+      assert.match(out, /Ship it/);
     } finally {
       db.close();
       rmSync(workspace, { recursive: true, force: true });

@@ -1,4 +1,4 @@
-import React, { createElement as h, useEffect, useMemo, useState } from 'react';
+import React, { createElement as h, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { GOAL_STATUSES, canReopen, isClosed } from '../../src/domain/goals.mjs';
 import { goalNotes, listGoalGates } from '../../src/infra/db/goals.mjs';
@@ -160,6 +160,7 @@ export function groupGoalsByProject(goals, pinnedIds = []) {
       rows.push({ type: 'goal', goal, index: navGoals.length });
       navGoals.push(goal);
     }
+    if (projectNames.length > 0) rows.push({ type: 'divider' });
   }
   for (const project of projectNames) {
     const items = byProject.get(project) ?? [];
@@ -365,60 +366,19 @@ function sliceByLineBudget(items, selectedPos, lineHeightOf, maxLines) {
   return items.slice(start, end);
 }
 
-function MainPinnedStrip({
-  pinnedGoals,
-  currentGoalId = null,
-  attachedLoops = null,
-  sessions = [],
-  isUnseen = null,
-  width,
-}) {
-  if (!Array.isArray(pinnedGoals) || pinnedGoals.length === 0) return null;
-  const innerWidth = Math.max(24, width - 4);
-  return h(
-    Box,
-    {
-      flexDirection: 'column',
-      width,
-      height: pinnedGoals.length + 3,
-      overflow: 'hidden',
-      borderStyle: 'round',
-      borderColor: THEME.warning,
-      paddingX: SPACING.panelPaddingX,
-    },
-    h(
-      Box,
-      { justifyContent: 'space-between', height: 1, overflow: 'hidden' },
-      h(Text, { bold: true, color: THEME.warning }, `★ MAIN (${pinnedGoals.length}/3)`),
-      h(Text, { color: THEME.textDim }, '0:return · P:pin/unpin'),
-    ),
-    pinnedGoals.map((goal) => {
-      const isCurrent = Number(goal.id) === Number(currentGoalId);
-      const loopName = attachedLoops?.get(goal.id) ?? null;
-      const unseenCount = isUnseen
-        ? sessions.filter((s) => Number(s.goalId) === Number(goal.id) && isUnseen(s)).length
-        : 0;
-      const titleBudget = Math.max(12, innerWidth - 28 - (loopName ? loopName.length + 4 : 0));
-      return h(
-        Text,
-        {
-          key: `main-${goal.id}`,
-          bold: isCurrent,
-          color: isCurrent ? THEME.activeText : THEME.text,
-          backgroundColor: isCurrent ? THEME.activeFill : undefined,
-          wrap: 'truncate-end',
-        },
-        h(Text, { color: isCurrent ? THEME.warning : THEME.textDim }, isCurrent ? '▸ ' : '  '),
-        h(StatusIndicator, { status: goal.status, isSelected: isCurrent, isFocused: true }),
-        h(Text, { bold: true, color: THEME.accent }, `#${goal.id} `),
-        truncateText(goal.shortTitle || goal.title || '(untitled)', titleBudget),
-        loopName ? h(Text, { color: THEME.accent }, `  ↻ ${loopName}`) : null,
-        goal.liveSessions > 0 ? h(Text, { bold: true, color: THEME.success }, `  ●${goal.liveSessions}`) : null,
-        goal.gates > 0 ? h(Text, { bold: true, color: THEME.warning }, `  ⚑${goal.gates}`) : null,
-        unseenCount > 0 ? h(Text, { bold: true, color: UNSEEN_INDICATOR.color }, `  ${UNSEEN_INDICATOR.symbol}${unseenCount} fin`) : null,
-      );
-    }),
-  );
+/** What is still outstanding on a goal, most urgent first. */
+function pendingSummary(details, isUnseen = null) {
+  const { gates = [], tasks = [], sessions = [] } = details ?? {};
+  const openTasks = tasks.filter((t) => !t.doneAt);
+  const running = sessions.filter((s) => s.status === 'running' || s.status === 'working').length;
+  const unseen = isUnseen ? sessions.filter((s) => isUnseen(s)).length : 0;
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const parts = [];
+  if (gates.length > 0) parts.push(`⚑ ${plural(gates.length, 'gate')}: ${truncateText(gates[0].text, 50)}`);
+  if (openTasks.length > 0) parts.push(`${plural(openTasks.length, 'open task')}: ${truncateText(openTasks[0].title, 40)}`);
+  if (unseen > 0) parts.push(`${unseen} finished, unread`);
+  if (running > 0) parts.push(`${running} running`);
+  return parts.join(' · ');
 }
 
 function renderGoalRow(goal, { isSelected, isFocused, showProject, isPinned = false, loopName = null, width, key }) {
@@ -520,7 +480,22 @@ function GoalListPane({
   }
 
   const selectedRowPos = rows.findIndex((r) => r.type === 'goal' && r.index === selectedIndex);
-  const slice = sliceByLineBudget(rows, selectedRowPos, (r) => (r.type === 'header' ? 1 : 2), innerLines);
+  const rowLines = (r) => (r.type === 'goal' ? 2 : 1);
+  // MAIN stays put while the other goals scroll under the divider.
+  const dividerPos = rows.findIndex((r) => r.type === 'divider');
+  const head = dividerPos >= 0 ? rows.slice(0, dividerPos + 1) : [];
+  const headLines = head.reduce((n, r) => n + rowLines(r), 0);
+  const sticky = head.length > 0 && innerLines - headLines >= 3 ? head : [];
+  const body = rows.slice(sticky.length);
+  const slice = [
+    ...sticky,
+    ...sliceByLineBudget(
+      body,
+      Math.max(-1, selectedRowPos - sticky.length),
+      rowLines,
+      innerLines - (sticky.length > 0 ? headLines : 0),
+    ),
+  ];
 
   return h(
     Box,
@@ -540,6 +515,9 @@ function GoalListPane({
       rows.length === 0
         ? h(Text, { color: THEME.textDim }, 'No goals match the current filter. Press n for new.')
         : slice.map((row, idx) => {
+            if (row.type === 'divider') {
+              return h(Text, { key: 'main-divider', color: THEME.warning, wrap: 'truncate-end' }, '─'.repeat(Math.max(1, width - 4)));
+            }
             if (row.type === 'header') {
               const headerLabel = row.isMain
                 ? `★ MAIN (${row.count})`
@@ -714,14 +692,20 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
     Box,
     { flexDirection: 'column', gap: SPACING.gap },
     h(GoalMetricsBar, { details }),
-    goal.doneWhen
-      ? h(
-          Box,
-          { flexDirection: 'column' },
-          h(Text, { bold: true, color: THEME.accent }, 'DONE WHEN'),
-          h(Text, { color: THEME.text, wrap: 'wrap' }, truncateText(goal.doneWhen, maxLineWidth * 2)),
-        )
-      : null,
+    h(
+      Box,
+      { flexDirection: 'column' },
+      h(Text, { bold: true, color: THEME.accent }, 'DONE WHEN'),
+      goal.doneWhen
+        ? h(Text, { color: THEME.text, wrap: 'wrap' }, truncateText(goal.doneWhen, maxLineWidth * 2))
+        : h(Text, { color: THEME.textDim }, isClosed(goal.status) ? '  not set' : '  not set. Press e to write the expected result.'),
+    ),
+    h(
+      Text,
+      { wrap: 'truncate-end' },
+      h(Text, { bold: true, color: THEME.accent }, 'PENDING  '),
+      pendingSummary(details, isUnseen) || 'nothing open',
+    ),
     shownGates.length > 0
       ? h(
           Box,
@@ -785,7 +769,7 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
           Box,
           { flexDirection: 'column' },
           h(Text, { bold: true, color: THEME.textSecondary }, `TASKS (${openTasks.length}/${tasks.length})`),
-          tasks.slice(0, 3).map((t) =>
+          [...openTasks, ...tasks.filter((t) => t.doneAt)].slice(0, 3).map((t) =>
             h(
               Text,
               { key: t.id, color: t.doneAt ? THEME.textDim : THEME.text, wrap: 'truncate-end' },
@@ -960,7 +944,7 @@ function GoalDrillDown({
   const clampedOverviewIdx =
     overviewItems.length === 0 ? 0 : Math.max(0, Math.min(overviewIdx, overviewItems.length - 1));
   const selectedOverview = overviewItems[clampedOverviewIdx] ?? null;
-  const pinHint = isPinned ? 'P:unpin' : 'P:pin';
+  const pinHint = isPinned ? 'e:done when · P:unpin' : 'e:done when · P:pin';
   let actionHints;
   if (!isFocused) {
     actionHints = closed
@@ -1070,6 +1054,36 @@ function GoalDrillDown({
           reopenable ? ' · ' : null,
           actionHints,
         ),
+  );
+}
+
+function DoneWhenPane({ goal, onSave, onCancel, width, height }) {
+  const field = useTextField(width - 4);
+  useEffect(() => {
+    field.setText(goal.doneWhen ?? '');
+  }, [goal.id]);
+
+  useInput((input, key) => {
+    if (key.escape) onCancel();
+    else if (key.return) onSave(field.text.trim());
+    else if (field.handleKey(input, key)) return;
+    else if (input && !key.ctrl && !key.meta && !key.tab) field.insert(input);
+  });
+
+  return h(
+    Box,
+    {
+      flexDirection: 'column',
+      width,
+      height,
+      overflow: 'hidden',
+      borderStyle: 'round',
+      borderColor: THEME.accent,
+      paddingX: SPACING.panelPaddingX,
+    },
+    h(Text, { bold: true, color: THEME.accent, wrap: 'truncate-end' }, `DONE WHEN · #${goal.id} ${goal.shortTitle || goal.title}`),
+    h(Text, { color: THEME.textDim }, 'The result you expect. Enter:save · Esc:cancel'),
+    field.lines(true, Math.max(3, height - 5)).map((line, i) => h(Text, { key: i, color: THEME.text }, line)),
   );
 }
 
@@ -1708,6 +1722,8 @@ export function GoalsView({
   const [newComposeGoal, setNewComposeGoal] = useState(null);
   const [loopPickerGoal, setLoopPickerGoal] = useState(null);
   const [loopTick, setLoopTick] = useState(0);
+  const [doneWhenGoal, setDoneWhenGoal] = useState(null);
+  const selectedIdRef = useRef(null);
 
   const safeSessions = useMemo(
     () => sortSessionsNewestFirst(Array.isArray(sessions) ? sessions : []),
@@ -1759,8 +1775,21 @@ export function GoalsView({
   }, [filtered, isGrouped, pinnedSet, pinnedGoalIds]);
 
   const displayGoals = isGrouped ? navGoals : flatGoals;
-  const clampedIdx = displayGoals.length === 0 ? 0 : Math.max(0, Math.min(selectedIndex, displayGoals.length - 1));
+  // Pinning and activity re-sort the list, so the selection follows the goal rather than the row.
+  const followedIdx = displayGoals.findIndex((g) => g.id === selectedIdRef.current);
+  const clampedIdx =
+    followedIdx >= 0 ? followedIdx : Math.max(0, Math.min(selectedIndex, displayGoals.length - 1));
   const currentGoal = displayGoals[clampedIdx] ?? null;
+  selectedIdRef.current = currentGoal?.id ?? null;
+  const selectGoal = (idx, goal) => {
+    selectedIdRef.current = goal?.id ?? null;
+    onSelect?.(idx, goal);
+  };
+
+  useEffect(() => {
+    if (currentGoal && clampedIdx !== selectedIndex) onSelect?.(clampedIdx, currentGoal);
+  }, [clampedIdx, selectedIndex, currentGoal?.id]);
+
 
   useEffect(() => {
     if (!jumpGoalRequest?.goalId) return;
@@ -1769,6 +1798,7 @@ export function GoalsView({
     setNewComposeMode(null);
     setNewComposeGoal(null);
     setLoopPickerGoal(null);
+    setDoneWhenGoal(null);
     setSection('overview');
     setFocusPane('left');
     let nextProject = activeProject;
@@ -1782,9 +1812,9 @@ export function GoalsView({
       const nextFiltered = filterGoals(goals, { project: nextProject, status: nextStatus });
       const nextList = groupByProject ? groupGoalsByProject(nextFiltered, pinnedGoalIds).navGoals : nextFiltered;
       idx = nextList.findIndex((g) => Number(g.id) === targetId);
-      if (idx >= 0) onSelect?.(idx, nextList[idx]);
+      if (idx >= 0) selectGoal(idx, nextList[idx]);
     } else {
-      onSelect?.(idx, displayGoals[idx]);
+      selectGoal(idx, displayGoals[idx]);
     }
   }, [jumpGoalRequest?.seq]);
 
@@ -1833,8 +1863,8 @@ export function GoalsView({
   }, [currentGoal?.id]);
 
   useEffect(() => {
-    onInputCapture?.(Boolean(newComposeMode) || Boolean(loopPickerGoal) || chatCapturing);
-  }, [newComposeMode, loopPickerGoal, chatCapturing, onInputCapture]);
+    onInputCapture?.(Boolean(newComposeMode) || Boolean(loopPickerGoal) || Boolean(doneWhenGoal) || chatCapturing);
+  }, [newComposeMode, loopPickerGoal, doneWhenGoal, chatCapturing, onInputCapture]);
 
   const rightSession =
     explicitActiveSession ?? (listMode === 'sessions' ? selectedSidebarSession : null);
@@ -1974,6 +2004,9 @@ export function GoalsView({
             onAction?.('toggle-autopilot', currentGoal);
           } else if (input === 'P' && currentGoal && !isClosed(currentGoal.status)) {
             onTogglePin?.(currentGoal);
+          } else if (input === 'e' && currentGoal && !isClosed(currentGoal.status)) {
+            onClearActiveSession?.();
+            setDoneWhenGoal(currentGoal);
           } else if (input === 'L' && currentGoal) {
             onClearActiveSession?.();
             setLoopPickerGoal(currentGoal);
@@ -2017,36 +2050,36 @@ export function GoalsView({
         if (displayGoals.length > 0) {
           const next = Math.min(displayGoals.length - 1, clampedIdx + 1);
           onClearActiveSession?.();
-          onSelect?.(next, displayGoals[next] ?? null);
+          selectGoal(next, displayGoals[next] ?? null);
         }
       } else if (key.upArrow || input === 'k') {
         if (displayGoals.length > 0) {
           const prev = Math.max(0, clampedIdx - 1);
           onClearActiveSession?.();
-          onSelect?.(prev, displayGoals[prev] ?? null);
+          selectGoal(prev, displayGoals[prev] ?? null);
         }
       } else if (input === 'p') {
         const nextIdx = (projectOptions.indexOf(activeProject) + 1) % projectOptions.length;
         const nextProject = projectOptions[nextIdx];
         setProjectFilter(nextProject);
         const nextFiltered = filterGoals(goals, { project: nextProject, status: statusFilter });
-        const nextList = nextProject === 'all' && groupByProject ? groupGoalsByProject(nextFiltered).navGoals : nextFiltered;
-        onSelect?.(0, nextList[0] ?? null);
+        const nextList = nextProject === 'all' && groupByProject ? groupGoalsByProject(nextFiltered, pinnedGoalIds).navGoals : nextFiltered;
+        selectGoal(0, nextList[0] ?? null);
       } else if (input === 's') {
         const nextIdx = (STATUS_FILTERS.indexOf(statusFilter) + 1) % STATUS_FILTERS.length;
         const nextStatus = STATUS_FILTERS[nextIdx];
         setStatusFilter(nextStatus);
         const nextFiltered = filterGoals(goals, { project: activeProject, status: nextStatus });
-        const nextList = isGrouped ? groupGoalsByProject(nextFiltered).navGoals : nextFiltered;
-        onSelect?.(0, nextList[0] ?? null);
+        const nextList = isGrouped ? groupGoalsByProject(nextFiltered, pinnedGoalIds).navGoals : nextFiltered;
+        selectGoal(0, nextList[0] ?? null);
       } else if (input === 'g' && activeProject === 'all') {
         setGroupByProject((prev) => !prev);
       } else if (input === 'c') {
         setProjectFilter('all');
         setStatusFilter('active');
         const nextFiltered = filterGoals(goals, { project: 'all', status: 'active' });
-        const nextList = groupByProject ? groupGoalsByProject(nextFiltered).navGoals : nextFiltered;
-        onSelect?.(0, nextList[0] ?? null);
+        const nextList = groupByProject ? groupGoalsByProject(nextFiltered, pinnedGoalIds).navGoals : nextFiltered;
+        selectGoal(0, nextList[0] ?? null);
       } else if (input === 'v') {
         setSection((prev) => DRILLDOWN_SECTIONS[(DRILLDOWN_SECTIONS.indexOf(prev) + 1) % DRILLDOWN_SECTIONS.length]);
       } else if (key.return && currentGoal) {
@@ -2061,6 +2094,10 @@ export function GoalsView({
         onAction?.('toggle-autopilot', currentGoal);
       } else if (input === 'P' && currentGoal && !isClosed(currentGoal.status)) {
         onTogglePin?.(currentGoal);
+      } else if (input === 'e' && currentGoal && !isClosed(currentGoal.status)) {
+        onClearActiveSession?.();
+        setDoneWhenGoal(currentGoal);
+        setFocusPane('right');
       } else if (input === 'L' && currentGoal) {
         onClearActiveSession?.();
         setLoopPickerGoal(currentGoal);
@@ -2077,13 +2114,13 @@ export function GoalsView({
         setFocusPane('right');
       }
     },
-    { isActive: !chatCapturing && !newComposeMode && !loopPickerGoal },
+    { isActive: !chatCapturing && !newComposeMode && !loopPickerGoal && !doneWhenGoal },
   );
 
   const remainingHeight = Math.max(12, height - 3);
-  const showMainStrip = pinnedGoals.length > 0 && remainingHeight >= pinnedGoals.length + 11;
-  const mainStripHeight = showMainStrip ? pinnedGoals.length + 3 : 0;
-  const upperHeight = Math.max(8, remainingHeight - mainStripHeight);
+  // With nothing pinned, say how to pin: the feature is otherwise invisible.
+  const showPinHint = pinnedGoals.length === 0 && Boolean(currentGoal) && remainingHeight >= 12;
+  const upperHeight = Math.max(8, remainingHeight - (showPinHint ? 1 : 0));
   const leftWidth = collapsed ? 0 : Math.max(26, Math.floor(width * 0.3));
   const rightWidth = collapsed ? width : Math.max(28, width - leftWidth);
 
@@ -2101,16 +2138,13 @@ export function GoalsView({
       section,
       activeSession: rightSession,
     }),
-    showMainStrip
-      ? h(MainPinnedStrip, {
-          pinnedGoals,
-          currentGoalId: listMode === 'goals' ? currentGoal?.id ?? null : null,
-          attachedLoops,
-          sessions: safeSessions,
-          isUnseen,
-          width,
-        })
-      : null,
+    showPinHint
+        ? h(
+            Text,
+            { color: THEME.accent, wrap: 'truncate-end' },
+            ' ★ MAIN is empty: select your main goal and press Shift+P (up to 3)',
+          )
+        : null,
     h(
       Box,
       { flexDirection: 'row', height: upperHeight },
@@ -2136,7 +2170,24 @@ export function GoalsView({
               height: upperHeight,
             })
         : null,
-      loopPickerGoal
+      doneWhenGoal
+        ? h(DoneWhenPane, {
+            goal: doneWhenGoal,
+            onSave: (text) => {
+              setDoneWhenGoal(null);
+              setFocusPane('left');
+              if (collapsed) setCollapsed(false);
+              onAction?.('set-done-when', { ...doneWhenGoal, doneWhen: text });
+            },
+            onCancel: () => {
+              setDoneWhenGoal(null);
+              setFocusPane('left');
+              if (collapsed) setCollapsed(false);
+            },
+            width: rightWidth,
+            height: upperHeight,
+          })
+        : loopPickerGoal
         ? h(LoopPickerPane, {
             db,
             goal: loopPickerGoal,

@@ -17,6 +17,7 @@ import { FilesView } from './views/files.mjs';
 import { ApprovalsView } from './views/approvals.mjs';
 import { BatchView } from './views/batch.mjs';
 import { BORDERS, SPACING, STATUS_GLYPHS, THEME, statusColor } from './theme.mjs';
+import { RESET_KEY_MODES } from '../src/app/input.mjs';
 
 export const TABS = Object.freeze(['goals', 'config', 'files']);
 
@@ -373,6 +374,11 @@ function CockpitApp({
         } else {
           setStatusMessage(`Goal #${goal.id}: ${goal.status}`);
         }
+      } else if (action === 'set-done-when') {
+        await runApiAction(
+          (a) => a.updateGoal(goal.id, { doneWhen: goal.doneWhen }),
+          `Goal #${goal.id} "done when" saved.`,
+        );
       } else if (action === 'add-note') {
         setStatusMessage(`Use relie goal note ${goal.id} to add notes.`);
       } else if (action === 'loop-changed') {
@@ -856,7 +862,9 @@ export async function runInkCockpit({
   const renderStdout = useAltScreen ? createFlickerFreeStdout(targetStdout) : stdout;
   if (renderStdout) opts.stdout = renderStdout;
   if (useAltScreen) {
-    targetStdout.write('\x1b[?1049h');
+    // A claude/agy that ran here may have left extended key reporting on, which turns
+    // Shift+P into a CSI-u sequence Ink can't read (see goal 107).
+    targetStdout.write(`\x1b[?1049h${RESET_KEY_MODES}`);
   }
   const instance = render(
     h(CockpitApp, {
