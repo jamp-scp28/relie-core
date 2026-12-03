@@ -13,7 +13,7 @@ const REPO_ROOT = resolve(HERE, '..');
 const UI_DIR = join(REPO_ROOT, 'ui');
 const INK_MARKER = join(UI_DIR, 'node_modules', 'ink', 'package.json');
 
-const VALID_TABS = ['goals', 'sessions', 'board', 'config', 'files'];
+const VALID_TABS = ['goals', 'sessions', 'config', 'files'];
 
 const HELP = `Usage: relie-ui [cockpit] [options]
 
@@ -25,7 +25,7 @@ falls back to the zero-dependency cockpit.
 Options:
   -w, --workspace <path>  Workspace directory
       --db <path>         Path to relie SQLite database
-      --tab <name>        Initial tab: goals, sessions, board, config, or files (default: goals)
+      --tab <name>        Initial tab: goals, sessions, config, or files (default: goals)
       --no-install        Skip auto-installing ui/ dependencies (use fallback if missing)
   -h, --help              Show this help message
 `;

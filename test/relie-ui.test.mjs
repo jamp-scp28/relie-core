@@ -50,7 +50,7 @@ function sendKeys(stdin, sequence) {
 test('relie-ui --help prints usage and exits 0 without requiring ui/node_modules', () => {
   const out = execFileSync(process.execPath, [BIN_UI, '--help'], { encoding: 'utf8' });
   assert.match(out, /Usage: relie-ui/);
-  assert.match(out, /goals, sessions, board, config, or files/);
+  assert.match(out, /goals, sessions, config, or files/);
   assert.match(out, /--no-install/);
 });
 
@@ -66,6 +66,11 @@ test('relie-ui accepts optional cockpit subcommand and rejects unknown positiona
   assert.throws(
     () => execFileSync(process.execPath, [BIN_UI, '--tab', 'bogus'], { encoding: 'utf8', stdio: 'pipe' }),
     (err) => err.status === 2 && /Invalid --tab: bogus/.test(err.stderr),
+  );
+
+  assert.throws(
+    () => execFileSync(process.execPath, [BIN_UI, '--tab', 'board'], { encoding: 'utf8', stdio: 'pipe' }),
+    (err) => err.status === 2 && /Invalid --tab: board/.test(err.stderr),
   );
 });
 
@@ -92,15 +97,15 @@ test('ui/index.mjs renders CockpitApp with real SQLite goals and exits on q', as
   assert.match(output, /relie-ui/);
   assert.match(output, /Test Ink Goal/);
   assert.match(output, /1:goals \(1\)/);
-  assert.match(output, /2:board \(0\)/);
-  assert.match(output, /3:config/);
-  assert.match(output, /4:files/);
+  assert.match(output, /2:config/);
+  assert.match(output, /3:files/);
+  assert.doesNotMatch(output, /board/);
   assert.doesNotMatch(output, /2:sessions/);
   assert.match(output, /A:approvals \(0\)/);
   assert.match(output, /B:batches/);
 });
 
-test('ui/index.mjs switches across all 4 tabs (1-4) and opens A (approvals) and B (batches) overlays', async (t) => {
+test('ui/index.mjs switches across all 3 tabs (1-3) and opens A (approvals) and B (batches) overlays', async (t) => {
   if (!existsSync(INK_MARKER)) {
     t.skip('ui/node_modules/ink not installed');
     return;
@@ -110,23 +115,18 @@ test('ui/index.mjs switches across all 4 tabs (1-4) and opens A (approvals) and 
   const db = createFixture();
   const goalId = addGoal(db, { title: 'Tab Switch Goal', project: 'relie-core' });
   createSession(db, { id: 'sess-ui-1', title: 'Test Ink Session', engine: 'claude', project: 'relie-core', goalId });
-  saveTurnProposals(db, {
-    sessionId: 'sess-ui-1',
-    steps: ['[Next] Test Board Proposal'],
-  });
 
   const { stdout, stdin, getOutput } = makeInkStreams(100, 26);
   const runPromise = runInkCockpit({ db, workspace: ROOT, tab: 'goals', stdout, stdin });
 
-  // Cycle tabs 2 (board), 3 (config), 4 (files), then A (approvals) -> Esc, B (batch) -> Esc, q (quit)
-  sendKeys(stdin, ['2', '3', '4', 'A', '\x1B', 'B', '\x1B', 'q']);
+  // Cycle tabs 2 (config), 3 (files), then A (approvals) -> Esc, B (batch) -> Esc, q (quit)
+  sendKeys(stdin, ['2', '3', 'A', '\x1B', 'B', '\x1B', 'q']);
 
   await runPromise;
   db.close();
 
   const output = getOutput();
   assert.match(output, /Tab Switch Goal/);
-  assert.match(output, /Test Board Proposal/);
   assert.match(output, /Settings/);
   assert.match(output, /DIR:/);
   assert.match(output, /Pending Approvals/);
@@ -789,7 +789,7 @@ test('ui/index.mjs keeps the tabs, chat and composer readable at 80x24', async (
   db.close();
 
   const output = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
-  assert.match(output, / 1:goals \(1\) +2:board \(0\) +3:config +4:files +│ +A:approvals \(0\) +B:batches/);
+  assert.match(output, / 1:goals \(1\) +2:config +3:files +│ +A:approvals \(0\) +B:batches/);
   assert.match(output, /Transcript \(1 turns\) +PgUp/);
   assert.match(output, /\[e\] Engine:/);
   assert.match(output, /\[m\] Model:/);
