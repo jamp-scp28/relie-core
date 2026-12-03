@@ -13,6 +13,8 @@ const REPO_ROOT = resolve(HERE, '..');
 const UI_DIR = join(REPO_ROOT, 'ui');
 const INK_MARKER = join(UI_DIR, 'node_modules', 'ink', 'package.json');
 
+const VALID_TABS = ['goals', 'sessions', 'board', 'config', 'files'];
+
 const HELP = `Usage: relie-ui [cockpit] [options]
 
 Launches the Ink-based terminal UI for Relie.
@@ -23,7 +25,7 @@ falls back to the zero-dependency cockpit.
 Options:
   -w, --workspace <path>  Workspace directory
       --db <path>         Path to relie SQLite database
-      --tab <name>        Initial tab: goals, sessions, or board (default: goals)
+      --tab <name>        Initial tab: goals, sessions, board, config, or files (default: goals)
       --no-install        Skip auto-installing ui/ dependencies (use fallback if missing)
   -h, --help              Show this help message
 `;
@@ -74,6 +76,11 @@ async function main() {
     return 2;
   }
 
+  if (!VALID_TABS.includes(values.tab)) {
+    process.stderr.write(`Invalid --tab: ${values.tab}. Expected one of: ${VALID_TABS.join(', ')}.\n\n${HELP}`);
+    return 2;
+  }
+
   const dbPath = resolveDbPath({
     db: values.db,
     workspace: values.workspace,
@@ -90,10 +97,7 @@ async function main() {
       const { runInkCockpit } = await import(uiEntry);
       await runInkCockpit({ db, workspace, tab: values.tab });
     } else {
-      const fallbackTab = ['sessions', 'goals', 'board', 'config', 'files'].includes(values.tab)
-        ? values.tab
-        : 'goals';
-      await runCockpit({ db, workspace, tab: fallbackTab });
+      await runCockpit({ db, workspace, tab: values.tab });
     }
     return 0;
   } finally {

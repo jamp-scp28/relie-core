@@ -1,69 +1,107 @@
-import React, { createElement as h, useEffect, useMemo, useState } from 'react';
+import React, { createElement as h, useCallback, useEffect, useMemo, useState } from 'react';
 import { Box, Text, render, useApp, useInput, useStdout } from 'ink';
 import { getDataVersion } from '../src/infra/db/mod.mjs';
-import { goalNotes, listGoalGates, listGoals } from '../src/infra/db/goals.mjs';
-import { getTurns, listGoalSessions, listSessions } from '../src/infra/db/sessions.mjs';
+import { listGoals } from '../src/infra/db/goals.mjs';
+import { listSessions } from '../src/infra/db/sessions.mjs';
 import { listProposals } from '../src/infra/db/board.mjs';
+import { listPendingApprovals } from '../src/infra/approvals-store.mjs';
+import { connectApi } from '../src/infra/standalone-api.mjs';
+import { GoalsView } from './views/goals.mjs';
+import { SessionsView } from './views/sessions.mjs';
+import { ConfigView } from './views/config.mjs';
+import { FilesView } from './views/files.mjs';
+import { ApprovalsView } from './views/approvals.mjs';
+import { BatchView } from './views/batch.mjs';
 
-const TABS = ['goals', 'sessions', 'board'];
-
-const STATUS_COLORS = {
-  working: 'green',
-  running: 'green',
-  open: 'cyan',
-  idle: 'cyan',
-  paused: 'yellow',
-  waiting: 'yellow',
-  done: 'gray',
-  closed: 'gray',
-  dropped: 'red',
-  failed: 'red',
-};
-
-function statusColor(status) {
-  return STATUS_COLORS[status] ?? 'white';
-}
+export const TABS = Object.freeze(['goals', 'sessions', 'board', 'config', 'files']);
 
 function truncateText(str, max) {
   if (!str) return '';
   const single = String(str).replace(/\s+/g, ' ').trim();
+  if (max <= 0) return '';
   if (single.length <= max) return single;
   return max > 1 ? `${single.slice(0, max - 1)}…` : single.slice(0, max);
 }
 
-function loadSnapshot(db) {
+function safeReadApprovals(workspace) {
+  if (!workspace) return [];
+  try {
+    return listPendingApprovals(workspace) ?? [];
+  } catch {
+    return [];
+  }
+}
+
+function loadSnapshot(db, workspace) {
   return {
-    goals: listGoals(db),
-    sessions: listSessions(db, { open: true, limit: 50 }),
-    proposals: listProposals(db),
+    goals: db ? listGoals(db) : [],
+    sessions: db ? listSessions(db, { open: true, limit: 50 }) : [],
+    proposals: db ? listProposals(db) : [],
+    approvals: safeReadApprovals(workspace),
   };
 }
 
-function Header({ workspace, tab, mode, counts }) {
+function Header({ workspace, tab, overlay, mode, counts, cols }) {
+  const showWorkspace = cols >= 120 && workspace;
   return h(
     Box,
-    { borderStyle: 'round', borderColor: 'cyan', paddingX: 1, justifyContent: 'space-between' },
-    h(
-      Box,
-      { gap: 2 },
-      h(Text, { bold: true, color: 'cyan' }, 'relie-ui'),
-      TABS.map((t, i) => {
-        const active = t === tab;
-        const count =
-          t === 'goals' ? counts.goals : t === 'sessions' ? counts.sessions : counts.proposals;
-        return h(
-          Text,
-          { key: t, bold: active, color: active ? 'black' : 'gray', backgroundColor: active ? 'cyan' : undefined },
-          ` ${i + 1}:${t} (${count}) `,
-        );
-      }),
-    ),
+    { borderStyle: 'round', borderColor: 'cyan', paddingX: 1, height: 3, justifyContent: 'space-between' },
     h(
       Box,
       { gap: 1 },
-      h(Text, { dimColor: true }, mode),
-      h(Text, { dimColor: true }, truncateText(workspace, 32)),
+      h(Text, { bold: true, color: 'cyan', wrap: 'truncate-end' }, 'relie-ui'),
+      TABS.map((t, i) => {
+        const active = !overlay && t === tab;
+        const count =
+          t === 'goals'
+            ? counts.goals
+            : t === 'sessions'
+              ? counts.sessions
+              : t === 'board'
+                ? counts.proposals
+                : null;
+        const label = count != null ? `${i + 1}:${t} (${count})` : `${i + 1}:${t}`;
+        return h(
+          Text,
+          {
+            key: t,
+            bold: active,
+            color: active ? 'black' : 'gray',
+            backgroundColor: active ? 'cyan' : undefined,
+            wrap: 'truncate-end',
+          },
+          label,
+        );
+      }),
+      h(
+        Text,
+        {
+          bold: overlay === 'approvals' || counts.approvals > 0,
+          color: overlay === 'approvals' ? 'black' : counts.approvals > 0 ? 'yellow' : 'gray',
+          backgroundColor: overlay === 'approvals' ? 'yellow' : undefined,
+          wrap: 'truncate-end',
+        },
+        `A:approvals (${counts.approvals})`,
+      ),
+      h(
+        Text,
+        {
+          bold: overlay === 'batch',
+          color: overlay === 'batch' ? 'black' : 'gray',
+          backgroundColor: overlay === 'batch' ? 'cyan' : undefined,
+          wrap: 'truncate-end',
+        },
+        'B:batches',
+      ),
     ),
+    showWorkspace
+      ? h(
+          Box,
+          { gap: 1 },
+          h(Text, { dimColor: true }, mode),
+          h(Text, { dimColor: true }, truncateText(workspace, 20)),
+        )
+      : null,
   );
 }
 
@@ -91,93 +129,6 @@ function ListPane({ items, selectedIndex, emptyText, renderRow, width, height })
   );
 }
 
-function GoalDetail({ db, goal }) {
-  if (!goal) return h(Text, { dimColor: true }, 'Select a goal to inspect.');
-  const notes = goalNotes(db, goal.id, 3);
-  const gates = listGoalGates(db, goal.id);
-  const sessions = listGoalSessions(db, goal.id, { includeClosed: false });
-
-  return h(
-    Box,
-    { flexDirection: 'column', gap: 1 },
-    h(
-      Box,
-      { gap: 1 },
-      h(Text, { bold: true, color: 'cyan' }, `#${goal.id}`),
-      h(Text, { color: statusColor(goal.status), bold: true }, `[${goal.status}]`),
-      goal.project ? h(Text, { color: 'magenta' }, `@${goal.project}`) : null,
-    ),
-    h(Text, { bold: true, wrap: 'wrap' }, goal.title),
-    goal.doneWhen
-      ? h(Box, { flexDirection: 'column' }, h(Text, { dimColor: true }, 'Done when:'), h(Text, { wrap: 'wrap' }, truncateText(goal.doneWhen, 180)))
-      : null,
-    h(
-      Text,
-      { dimColor: true },
-      `Sessions: ${goal.sessions ?? 0} (${goal.liveSessions ?? 0} live) · Gates: ${gates.length} · Tasks: ${goal.tasks ?? 0}`,
-    ),
-    sessions.length > 0
-      ? h(
-          Box,
-          { flexDirection: 'column' },
-          h(Text, { bold: true, dimColor: true }, 'Active Sessions:'),
-          sessions.slice(0, 3).map((s) =>
-            h(
-              Text,
-              { key: s.id },
-              `• `,
-              h(Text, { color: statusColor(s.status) }, `[${s.status}] `),
-              truncateText(s.shortTitle || s.title || s.id, 46),
-            ),
-          ),
-        )
-      : null,
-    notes.length > 0
-      ? h(
-          Box,
-          { flexDirection: 'column' },
-          h(Text, { bold: true, dimColor: true }, 'Recent Notes:'),
-          notes.map((n, idx) => h(Text, { key: idx, dimColor: true }, `• ${truncateText(n.text ?? n.note ?? '', 64)}`)),
-        )
-      : null,
-  );
-}
-
-function SessionDetail({ db, session }) {
-  if (!session) return h(Text, { dimColor: true }, 'Select a session to inspect.');
-  const turns = getTurns(db, session.id);
-  const recent = turns.slice(-3);
-
-  return h(
-    Box,
-    { flexDirection: 'column', gap: 1 },
-    h(
-      Box,
-      { gap: 1 },
-      h(Text, { color: statusColor(session.status), bold: true }, `[${session.status}]`),
-      h(Text, { color: 'yellow' }, session.engine || 'cli'),
-      session.project ? h(Text, { color: 'magenta' }, `@${session.project}`) : null,
-    ),
-    h(Text, { bold: true, wrap: 'wrap' }, session.title || session.id),
-    h(Text, { dimColor: true }, `ID: ${session.id}${session.goalId ? ` · Goal #${session.goalId}` : ''}`),
-    recent.length > 0
-      ? h(
-          Box,
-          { flexDirection: 'column' },
-          h(Text, { bold: true, dimColor: true }, `Recent Turns (${turns.length} total):`),
-          recent.map((t, idx) =>
-            h(
-              Text,
-              { key: t.id ?? idx, wrap: 'truncate-end' },
-              h(Text, { bold: true, color: t.role === 'user' ? 'cyan' : 'green' }, `${t.role}: `),
-              truncateText(t.text, 120),
-            ),
-          ),
-        )
-      : h(Text, { dimColor: true }, 'No turns recorded yet.'),
-  );
-}
-
 function BoardDetail({ proposal }) {
   if (!proposal) return h(Text, { dimColor: true }, 'Select a proposal to inspect.');
   return h(
@@ -193,69 +144,300 @@ function BoardDetail({ proposal }) {
     h(Text, { wrap: 'wrap' }, proposal.text),
     proposal.goalTitle ? h(Text, { dimColor: true }, `Goal #${proposal.goal}: ${truncateText(proposal.goalTitle, 60)}`) : null,
     h(Text, { dimColor: true }, `Session: ${truncateText(proposal.title || proposal.session, 56)}`),
+    h(Text, { dimColor: true }, 'a/Enter: approve · d/x: dismiss · p: promote to goal'),
   );
 }
 
-function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone' }) {
+function BoardPane({ proposals, selectedIndex, width, height }) {
+  const leftWidth = Math.max(28, Math.floor(width * 0.45));
+  const rightWidth = Math.max(28, width - leftWidth);
+  const clampedIdx = proposals.length === 0 ? 0 : Math.max(0, Math.min(selectedIndex, proposals.length - 1));
+  const currentItem = proposals[clampedIdx] ?? null;
+
+  return h(
+    Box,
+    { flexDirection: 'row', width, height },
+    h(ListPane, {
+      items: proposals,
+      selectedIndex: clampedIdx,
+      width: leftWidth,
+      height,
+      emptyText: 'No board proposals found.',
+      renderRow: (item, isSelected, idx) => {
+        const label = `[${item.kind || 'next'}] ${item.shortTitle || item.text}`;
+        return h(
+          Text,
+          {
+            key: item.id ?? idx,
+            bold: isSelected,
+            color: isSelected ? 'black' : undefined,
+            backgroundColor: isSelected ? 'cyan' : undefined,
+            wrap: 'truncate-end',
+          },
+          `${isSelected ? '› ' : '  '}${truncateText(label, leftWidth - 6)}`,
+        );
+      },
+    }),
+    h(
+      Box,
+      {
+        flexDirection: 'column',
+        width: rightWidth,
+        height,
+        borderStyle: 'single',
+        borderColor: 'gray',
+        paddingX: 1,
+      },
+      h(BoardDetail, { proposal: currentItem }),
+    ),
+  );
+}
+
+function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', api = null }) {
   const { exit } = useApp();
   const { stdout } = useStdout();
   const cols = stdout?.columns ?? 100;
   const rows = stdout?.rows ?? 28;
 
   const [tab, setTab] = useState(TABS.includes(initialTab) ? initialTab : 'goals');
+  const [overlay, setOverlay] = useState(null);
+  const [inputCaptured, setInputCaptured] = useState(false);
   const [selected, setSelected] = useState({ goals: 0, sessions: 0, board: 0 });
-  const [data, setData] = useState(() => loadSnapshot(db));
-  const [version, setVersion] = useState(() => getDataVersion(db));
+  const [data, setData] = useState(() => loadSnapshot(db, workspace));
+  const [version, setVersion] = useState(() => (db ? getDataVersion(db) : 0));
+  const [statusMessage, setStatusMessage] = useState('');
+
+  const refresh = useCallback(() => {
+    setData(loadSnapshot(db, workspace));
+    if (db) {
+      setVersion(getDataVersion(db));
+    }
+  }, [db, workspace]);
 
   useEffect(() => {
+    if (!db) return undefined;
     const timer = setInterval(() => {
       try {
         const nextVer = getDataVersion(db);
-        if (nextVer !== version) {
+        const nextApprovals = safeReadApprovals(workspace);
+        if (nextVer !== version || nextApprovals.length !== data.approvals.length) {
           setVersion(nextVer);
-          setData(loadSnapshot(db));
+          setData(loadSnapshot(db, workspace));
         }
       } catch {
         // Keep UI alive if DB is briefly busy
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [db, version]);
+  }, [db, workspace, version, data.approvals.length]);
 
-  const items = useMemo(() => {
-    if (tab === 'goals') return data.goals;
-    if (tab === 'sessions') return data.sessions;
-    return data.proposals;
-  }, [tab, data]);
+  const runApiAction = useCallback(
+    async (fn, successMsg) => {
+      if (!api) {
+        setStatusMessage('API unavailable in this mode.');
+        return;
+      }
+      try {
+        await fn(api);
+        if (successMsg) setStatusMessage(successMsg);
+        refresh();
+      } catch (err) {
+        setStatusMessage(err?.message || 'Action failed');
+      }
+    },
+    [api, refresh],
+  );
 
-  const currentIdx = Math.min(selected[tab] ?? 0, Math.max(0, items.length - 1));
-  const currentItem = items[currentIdx] ?? null;
+  const handleGoalAction = useCallback(
+    async (action, goal) => {
+      if (!goal) return;
+      if (action === 'done') {
+        await runApiAction((a) => a.updateGoal(goal.id, { status: 'done' }), `Goal #${goal.id} marked done.`);
+      } else if (action === 'drop') {
+        await runApiAction((a) => a.updateGoal(goal.id, { status: 'dropped' }), `Goal #${goal.id} dropped.`);
+      } else if (action === 'reopen') {
+        await runApiAction((a) => a.reopenGoal(goal.id, 'Reopened from relie-ui'), `Goal #${goal.id} reopened.`);
+      } else if (action === 'toggle-autopilot') {
+        await runApiAction(
+          (a) => a.updateGoal(goal.id, { autopilot: !goal.autopilot }),
+          `Goal #${goal.id} autopilot ${!goal.autopilot ? 'on' : 'off'}.`,
+        );
+      } else if (action === 'new-session') {
+        await runApiAction(async (a) => {
+          await a.startForGoal(goal.id);
+          setTab('sessions');
+        }, `Started session for goal #${goal.id}.`);
+      } else if (action === 'open') {
+        const matchIdx = data.sessions.findIndex((s) => s.goalId === goal.id);
+        if (matchIdx >= 0) {
+          setSelected((prev) => ({ ...prev, sessions: matchIdx }));
+          setTab('sessions');
+        } else {
+          setStatusMessage(`Goal #${goal.id}: ${goal.status}`);
+        }
+      } else if (action === 'add-note') {
+        setStatusMessage(`Use relie goal note ${goal.id} to add notes.`);
+      }
+    },
+    [runApiAction, data.sessions],
+  );
 
-  useInput((input, key) => {
-    if (input === 'q' || (key.ctrl && input === 'c')) {
-      exit();
-      return;
-    }
-    if (input === '1') setTab('goals');
-    else if (input === '2') setTab('sessions');
-    else if (input === '3') setTab('board');
-    else if (key.tab || key.rightArrow) {
-      setTab((prev) => TABS[(TABS.indexOf(prev) + 1) % TABS.length]);
-    } else if (key.leftArrow) {
-      setTab((prev) => TABS[(TABS.indexOf(prev) - 1 + TABS.length) % TABS.length]);
-    } else if (input === 'r') {
-      setData(loadSnapshot(db));
-      setVersion(getDataVersion(db));
-    } else if (key.downArrow || input === 'j') {
-      setSelected((prev) => ({ ...prev, [tab]: Math.min(items.length - 1, (prev[tab] ?? 0) + 1) }));
-    } else if (key.upArrow || input === 'k') {
-      setSelected((prev) => ({ ...prev, [tab]: Math.max(0, (prev[tab] ?? 0) - 1) }));
-    }
-  });
+  const handleSessionSend = useCallback(
+    async (text, session) => {
+      await runApiAction(async (a) => {
+        if (session?.id) {
+          await a.sendMessage(session.id, text);
+        } else {
+          await a.createSession({ prompt: text });
+        }
+      }, session?.id ? 'Message sent.' : 'Session created.');
+    },
+    [runApiAction],
+  );
 
-  const bodyHeight = Math.max(10, rows - 6);
-  const leftWidth = Math.max(32, Math.floor(cols * 0.45));
-  const rightWidth = Math.max(32, cols - leftWidth);
+  const handleNewSession = useCallback(async () => {
+    await runApiAction(
+      (a) => a.createSession({ prompt: 'New session' }),
+      'New session created.',
+    );
+  }, [runApiAction]);
+
+  const handleLaunchBatch = useCallback(
+    async (payload) => {
+      if (!api?.startBatch || !payload?.batch) return;
+      await runApiAction(
+        (a) => a.startBatch({ goalId: payload.goalId ?? payload.batch.goalId, tasks: payload.batch.tasks ?? [] }),
+        `Launched batch #${payload.batch.id}.`,
+      );
+    },
+    [api, runApiAction],
+  );
+
+  const boardIdx = useMemo(
+    () => (data.proposals.length === 0 ? 0 : Math.max(0, Math.min(selected.board ?? 0, data.proposals.length - 1))),
+    [data.proposals.length, selected.board],
+  );
+
+  useInput(
+    (input, key) => {
+      if (input === 'q' || (key.ctrl && input === 'c')) {
+        exit();
+        return;
+      }
+      if (/^[1-5]$/.test(input)) {
+        setTab(TABS[Number(input) - 1]);
+        setStatusMessage('');
+        return;
+      }
+      if (key.tab) {
+        setTab((prev) => {
+          const delta = key.shift ? -1 : 1;
+          return TABS[(TABS.indexOf(prev) + delta + TABS.length) % TABS.length];
+        });
+        setStatusMessage('');
+        return;
+      }
+      if (input === 'A') {
+        setOverlay('approvals');
+        return;
+      }
+      if (input === 'B') {
+        setOverlay('batch');
+        return;
+      }
+      if (input === 'r') {
+        refresh();
+        setStatusMessage('Refreshed.');
+        return;
+      }
+
+      if (tab === 'board') {
+        const proposal = data.proposals[boardIdx] ?? null;
+        if (key.downArrow || input === 'j') {
+          setSelected((prev) => ({
+            ...prev,
+            board: Math.min(Math.max(0, data.proposals.length - 1), (prev.board ?? 0) + 1),
+          }));
+        } else if (key.upArrow || input === 'k') {
+          setSelected((prev) => ({ ...prev, board: Math.max(0, (prev.board ?? 0) - 1) }));
+        } else if (proposal && (input === 'a' || key.return)) {
+          runApiAction((a) => a.approveProposal(proposal.id), `Approved #${proposal.id}.`);
+        } else if (proposal && (input === 'd' || input === 'x')) {
+          runApiAction((a) => a.dismissProposal(proposal.id), `Dismissed #${proposal.id}.`);
+        } else if (proposal && input === 'p') {
+          runApiAction((a) => a.promoteProposal(proposal.id), `Promoted #${proposal.id} to goal.`);
+        }
+      }
+    },
+    { isActive: !overlay && !inputCaptured },
+  );
+
+  const bodyHeight = Math.max(10, rows - 4);
+
+  let body;
+  if (overlay === 'approvals') {
+    body = h(ApprovalsView, {
+      workspace,
+      proposals: data.proposals,
+      onClose: () => setOverlay(null),
+      onRefresh: refresh,
+      width: cols,
+      height: bodyHeight,
+    });
+  } else if (overlay === 'batch') {
+    body = h(BatchView, {
+      db,
+      goalId: null,
+      onLaunchBatch: handleLaunchBatch,
+      onClose: () => setOverlay(null),
+      width: cols,
+      height: bodyHeight,
+    });
+  } else if (tab === 'goals') {
+    body = h(GoalsView, {
+      db,
+      goals: data.goals,
+      selectedIndex: selected.goals ?? 0,
+      onSelect: (idx) => setSelected((prev) => ({ ...prev, goals: idx })),
+      onAction: handleGoalAction,
+      width: cols,
+      height: bodyHeight,
+    });
+  } else if (tab === 'sessions') {
+    body = h(SessionsView, {
+      db,
+      sessions: data.sessions,
+      selectedIndex: selected.sessions ?? 0,
+      onSelect: (idx) => setSelected((prev) => ({ ...prev, sessions: idx })),
+      onSend: handleSessionSend,
+      onNewSession: handleNewSession,
+      onInputCapture: setInputCaptured,
+      width: cols,
+      height: bodyHeight,
+    });
+  } else if (tab === 'board') {
+    body = h(BoardPane, {
+      proposals: data.proposals,
+      selectedIndex: boardIdx,
+      width: cols,
+      height: bodyHeight,
+    });
+  } else if (tab === 'config') {
+    body = h(ConfigView, {
+      db,
+      workspace,
+      onRefresh: refresh,
+      width: cols,
+      height: bodyHeight,
+    });
+  } else {
+    body = h(FilesView, {
+      workspace,
+      onInputCapture: setInputCaptured,
+      width: cols,
+      height: bodyHeight,
+    });
+  }
 
   return h(
     Box,
@@ -263,73 +445,54 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone' }
     h(Header, {
       workspace,
       tab,
+      overlay,
       mode,
+      cols,
       counts: {
         goals: data.goals.length,
         sessions: data.sessions.length,
         proposals: data.proposals.length,
+        approvals: data.approvals.length,
       },
     }),
-    h(
-      Box,
-      { flexDirection: 'row', height: bodyHeight },
-      h(ListPane, {
-        items,
-        selectedIndex: currentIdx,
-        width: leftWidth,
-        height: bodyHeight,
-        emptyText: `No ${tab} found.`,
-        renderRow: (item, isSelected, idx) => {
-          const label =
-            tab === 'goals'
-              ? `#${item.id} [${item.status}] ${item.shortTitle || item.title}`
-              : tab === 'sessions'
-                ? `[${item.status}] ${item.shortTitle || item.title || item.id}`
-                : `[${item.kind || 'next'}] ${item.shortTitle || item.text}`;
-          return h(
-            Text,
-            {
-              key: item.id ?? idx,
-              bold: isSelected,
-              color: isSelected ? 'black' : undefined,
-              backgroundColor: isSelected ? 'cyan' : undefined,
-              wrap: 'truncate-end',
-            },
-            `${isSelected ? '› ' : '  '}${truncateText(label, leftWidth - 6)}`,
-          );
-        },
-      }),
-      h(
-        Box,
-        {
-          flexDirection: 'column',
-          width: rightWidth,
-          height: bodyHeight,
-          borderStyle: 'single',
-          borderColor: 'gray',
-          paddingX: 1,
-        },
-        tab === 'goals'
-          ? h(GoalDetail, { db, goal: currentItem })
-          : tab === 'sessions'
-            ? h(SessionDetail, { db, session: currentItem })
-            : h(BoardDetail, { proposal: currentItem }),
-      ),
-    ),
+    body,
     h(
       Box,
       { paddingX: 1, justifyContent: 'space-between' },
-      h(Text, { dimColor: true }, '↑/↓ or j/k: navigate · Tab or 1-3: switch tab · r: refresh · q: quit'),
-      h(Text, { dimColor: true }, `v${version}`),
+      h(Text, { dimColor: true }, '1-5 or Tab: tabs · A: approvals · B: batches · r: refresh · q: quit'),
+      h(
+        Box,
+        { gap: 2 },
+        statusMessage ? h(Text, { color: 'green' }, truncateText(statusMessage, 28)) : null,
+        h(Text, { dimColor: true }, `${mode} · v${version}`),
+      ),
     ),
   );
 }
 
-export async function runInkCockpit({ db, workspace, tab = 'goals', mode = 'standalone', stdout, stdin } = {}) {
+export async function runInkCockpit({
+  db,
+  workspace,
+  tab = 'goals',
+  mode,
+  api: injectedApi = null,
+  stdout,
+  stdin,
+} = {}) {
+  let api = injectedApi;
+  if (!api && db) {
+    try {
+      api = await connectApi({ db, workspace });
+    } catch {
+      api = null;
+    }
+  }
+  const resolvedMode = mode ?? (api ? (api.isStandalone === false ? 'connected' : 'standalone') : 'standalone');
+
   const opts = {};
   if (stdout) opts.stdout = stdout;
   if (stdin) opts.stdin = stdin;
-  const instance = render(h(CockpitApp, { db, workspace, initialTab: tab, mode }), opts);
+  const instance = render(h(CockpitApp, { db, workspace, initialTab: tab, mode: resolvedMode, api }), opts);
   await instance.waitUntilExit();
 }
 
