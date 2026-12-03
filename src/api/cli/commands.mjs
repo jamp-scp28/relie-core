@@ -59,7 +59,10 @@ export function isReadOnlyCommand(positionals, values = {}) {
   if (cmd === 'loop') return sub === 'list' || sub === 'show';
   if (cmd === 'postmortem') return sub === 'list';
   if (cmd === 'worker') return false;
-  if (cmd === 'goal' && (sub === 'add' || sub === 'status' || sub === 'note')) {
+  if (
+    cmd === 'goal' &&
+    (sub === 'add' || sub === 'status' || sub === 'pause' || sub === 'resume' || sub === 'rules' || sub === 'note')
+  ) {
     return false;
   }
   if (cmd === 'link' || cmd === 'project' || cmd === 'note' || cmd === 'reminder') {

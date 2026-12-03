@@ -8,7 +8,9 @@ import { createLoopTemplate, attachGoalLoop, ensureLoopsSchema, getGoalLoop } fr
 import { createSession, getSession, setStatus } from '../src/infra/db/sessions.mjs';
 import { createStandaloneApi } from '../src/infra/standalone-api.mjs';
 import { planGoals } from '../src/app/autopilot.mjs';
-import { createFixture } from './fixtures/schema.mjs';
+import { createFixture, SCHEMA_SQL, SCHEMA_VERSION } from './fixtures/schema.mjs';
+import { openDb } from '../src/infra/db/mod.mjs';
+import { runCli } from '../src/api/cli/index.mjs';
 
 test('resumeGoal unblocks a goal and rejects a closed one', async () => {
   const db = createFixture();
@@ -83,6 +85,54 @@ test('pauseGoal stops active sessions, pauses loop, and resumeGoal picks up flip
     await api.sendMessage('s-active', 'Continue');
     assert.equal(sent[0].opts.permissionMode, 'auto');
   } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('relie goal pause, resume, and rules open DB read-write via CLI', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'relie-goal-cli-rw-'));
+  const dbPath = join(ws, 'relie.db');
+  let db = openDb(dbPath);
+  try {
+    db.exec(SCHEMA_SQL);
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    const goalId = Number(addGoal(db, { title: 'CLI rw test', project: 'Relie' }));
+    setGoalStatus(db, goalId, 'blocked', { reason: 'hard stop' });
+    db.close();
+    db = null;
+
+    let out = '';
+    let errOut = '';
+    const code1 = await runCli(['goal', 'resume', String(goalId), '--db', dbPath], {
+      stdout: { write: (s) => { out += s; } },
+      stderr: { write: (s) => { errOut += s; } },
+    });
+    assert.equal(code1, 0, errOut);
+    assert.match(out, new RegExp(`Resumed goal #${goalId}`));
+
+    let outRules = '';
+    const code2 = await runCli(['goal', 'rules', String(goalId), 'Always test', '--db', dbPath], {
+      stdout: { write: (s) => { outRules += s; } },
+      stderr: { write: (s) => { errOut += s; } },
+    });
+    assert.equal(code2, 0, errOut);
+    assert.match(outRules, new RegExp(`Updated rules for goal #${goalId}`));
+
+    let outPause = '';
+    const code3 = await runCli(['goal', 'pause', String(goalId), '--db', dbPath], {
+      stdout: { write: (s) => { outPause += s; } },
+      stderr: { write: (s) => { errOut += s; } },
+    });
+    assert.equal(code3, 0, errOut);
+    assert.match(outPause, new RegExp(`Paused goal #${goalId}`));
+
+    db = openDb(dbPath, { readonly: true });
+    const g = getGoal(db, goalId);
+    assert.equal(g.status, 'working');
+    assert.equal(g.rules, 'Always test');
+    assert.equal(g.autopilot, false);
+  } finally {
+    db?.close();
     rmSync(ws, { recursive: true, force: true });
   }
 });
