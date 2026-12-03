@@ -75,6 +75,15 @@
 
 ---
 
+## Two terminal UIs
+
+| Command | What it is | Code |
+| :--- | :--- | :--- |
+| `node bin/relie-ui.mjs cockpit` | Richer UI built on [Ink](https://github.com/vadimdemedes/ink). Installs its `ui/` dependencies on first run (`--no-install` skips it); if that fails, opens the cockpit below. | `bin/relie-ui.mjs`, `ui/` |
+| `relie cockpit` | Zero-dependency UI. The features and shortcuts in this README describe this one. | `src/app/` |
+
+---
+
 ## Requirements
 
 - **Node.js `>= 22.13`** (required for built-in `node:sqlite`).

@@ -18,39 +18,37 @@ const VALID_TABS = ['goals', 'sessions', 'config', 'files'];
 const HELP = `Usage: relie-ui [cockpit] [options]
 
 Launches the Ink-based terminal UI for Relie.
-On first run, automatically installs UI dependencies in ui/ if needed.
-If installation is skipped or fails (e.g. offline/restricted environment),
-falls back to the zero-dependency cockpit.
+On first run, installs the dependencies in ui/ (npm install, run by this Node
+binary without a shell, package scripts disabled). If that is skipped or fails,
+opens the zero-dependency cockpit.
 
 Options:
   -w, --workspace <path>  Workspace directory
       --db <path>         Path to relie SQLite database
       --tab <name>        Initial tab: goals, sessions, config, or files (default: goals)
-      --no-install        Skip auto-installing ui/ dependencies (use fallback if missing)
+      --no-install        Do not install missing ui/ dependencies
   -h, --help              Show this help message
 `;
 
 function ensureUiDependencies({ noInstall }) {
   if (existsSync(INK_MARKER)) return true;
-  if (noInstall || process.env.RELIE_NO_AUTO_INSTALL === '1') {
-    process.stderr.write('Ink UI dependencies not installed and auto-install disabled; falling back to zero-dep cockpit.\n');
-    return false;
-  }
+  if (noInstall || process.env.RELIE_NO_AUTO_INSTALL === '1') return false;
 
-  process.stderr.write('Ink UI dependencies not found. Installing in ui/ (one-time setup)...\n');
-  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  const res = spawnSync(npmCmd, ['install', '--no-audit', '--no-fund'], {
-    cwd: UI_DIR,
-    stdio: 'inherit',
-    shell: process.platform === 'win32',
-  });
+  // npm's JS entry point, next to this Node binary: Node runs it directly, no shell.
+  const nodeDir = dirname(process.execPath);
+  const npmCli = [
+    join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    join(nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+  ].find((path) => existsSync(path));
+  if (!npmCli) return false;
 
-  if (res.status === 0 && existsSync(INK_MARKER)) {
-    return true;
-  }
-
-  process.stderr.write('Could not install Ink UI dependencies; falling back to zero-dep cockpit.\n');
-  return false;
+  process.stderr.write('Installing the Ink UI dependencies in ui/ (one-time setup)...\n');
+  const res = spawnSync(
+    process.execPath,
+    [npmCli, 'install', '--no-audit', '--no-fund', '--ignore-scripts'],
+    { cwd: UI_DIR, stdio: 'inherit' },
+  );
+  return res.status === 0 && existsSync(INK_MARKER);
 }
 
 async function main() {
@@ -91,12 +89,12 @@ async function main() {
   const db = openDb(dbPath, { readonly: false });
 
   try {
-    const hasInk = ensureUiDependencies({ noInstall: values['no-install'] });
-    if (hasInk) {
+    if (ensureUiDependencies({ noInstall: values['no-install'] })) {
       const uiEntry = pathToFileURL(join(UI_DIR, 'index.mjs')).href;
       const { runInkCockpit } = await import(uiEntry);
       await runInkCockpit({ db, workspace, tab: values.tab });
     } else {
+      process.stderr.write(`Ink UI not installed (run "npm install" in ${UI_DIR}); using the zero-dependency cockpit.\n`);
       await runCockpit({ db, workspace, tab: values.tab });
     }
     return 0;
