@@ -7,13 +7,12 @@ import { listProposals } from '../src/infra/db/board.mjs';
 import { listPendingApprovals } from '../src/infra/approvals-store.mjs';
 import { connectApi } from '../src/infra/standalone-api.mjs';
 import { GoalsView } from './views/goals.mjs';
-import { SessionsView } from './views/sessions.mjs';
 import { ConfigView } from './views/config.mjs';
 import { FilesView } from './views/files.mjs';
 import { ApprovalsView } from './views/approvals.mjs';
 import { BatchView } from './views/batch.mjs';
 
-export const TABS = Object.freeze(['goals', 'sessions', 'board', 'config', 'files']);
+export const TABS = Object.freeze(['goals', 'board', 'config', 'files']);
 
 function truncateText(str, max) {
   if (!str) return '';
@@ -55,11 +54,9 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
         const count =
           t === 'goals'
             ? counts.goals
-            : t === 'sessions'
-              ? counts.sessions
-              : t === 'board'
-                ? counts.proposals
-                : null;
+            : t === 'board'
+              ? counts.proposals
+              : null;
         const label = count != null ? `${i + 1}:${t} (${count})` : `${i + 1}:${t}`;
         return h(
           Text,
@@ -202,6 +199,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
   const [tab, setTab] = useState(TABS.includes(initialTab) ? initialTab : 'goals');
   const [overlay, setOverlay] = useState(null);
   const [inputCaptured, setInputCaptured] = useState(false);
+  const [goalRightFocused, setGoalRightFocused] = useState(false);
   const [selected, setSelected] = useState({ goals: 0, sessions: 0, board: 0 });
   const [activeSessionId, setActiveSessionId] = useState(null);
   const [data, setData] = useState(() => loadSnapshot(db, workspace));
@@ -335,7 +333,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
         exit();
         return;
       }
-      if (/^[1-5]$/.test(input)) {
+      if (/^[1-4]$/.test(input) && !(tab === 'goals' && goalRightFocused)) {
         setTab(TABS[Number(input) - 1]);
         setStatusMessage('');
         return;
@@ -417,21 +415,10 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
       onSelectSession: (idx) => setSelected((prev) => ({ ...prev, sessions: idx })),
       onSendSession: handleSessionSend,
       onAction: handleGoalAction,
+      onLaunchBatch: handleLaunchBatch,
       onInputCapture: setInputCaptured,
+      onRightFocusChange: setGoalRightFocused,
       onClearActiveSession: () => setActiveSessionId(null),
-      width: cols,
-      height: bodyHeight,
-    });
-  } else if (tab === 'sessions') {
-    body = h(SessionsView, {
-      db,
-      workspace,
-      sessions: data.sessions,
-      selectedIndex: selected.sessions ?? 0,
-      onSelect: (idx) => setSelected((prev) => ({ ...prev, sessions: idx })),
-      onSend: handleSessionSend,
-      onNewSession: handleNewSession,
-      onInputCapture: setInputCaptured,
       width: cols,
       height: bodyHeight,
     });
@@ -479,7 +466,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
     h(
       Box,
       { paddingX: 1, justifyContent: 'space-between' },
-      h(Text, { dimColor: true }, '1-5 or Tab: tabs · A: approvals · B: batches · r: refresh · q: quit'),
+      h(Text, { dimColor: true }, '1-4 or Tab: tabs · A: approvals · B: batches · r: refresh · q: quit'),
       h(
         Box,
         { gap: 2 },

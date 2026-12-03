@@ -92,13 +92,15 @@ test('ui/index.mjs renders CockpitApp with real SQLite goals and exits on q', as
   assert.match(output, /relie-ui/);
   assert.match(output, /Test Ink Goal/);
   assert.match(output, /1:goals \(1\)/);
-  assert.match(output, /4:config/);
-  assert.match(output, /5:files/);
+  assert.match(output, /2:board \(0\)/);
+  assert.match(output, /3:config/);
+  assert.match(output, /4:files/);
+  assert.doesNotMatch(output, /2:sessions/);
   assert.match(output, /A:approvals \(0\)/);
   assert.match(output, /B:batches/);
 });
 
-test('ui/index.mjs switches across all 5 tabs (1-5) and opens A (approvals) and B (batches) overlays', async (t) => {
+test('ui/index.mjs switches across all 4 tabs (1-4) and opens A (approvals) and B (batches) overlays', async (t) => {
   if (!existsSync(INK_MARKER)) {
     t.skip('ui/node_modules/ink not installed');
     return;
@@ -116,15 +118,14 @@ test('ui/index.mjs switches across all 5 tabs (1-5) and opens A (approvals) and 
   const { stdout, stdin, getOutput } = makeInkStreams(100, 26);
   const runPromise = runInkCockpit({ db, workspace: ROOT, tab: 'goals', stdout, stdin });
 
-  // Cycle tabs 2 (sessions), 3 (board), 4 (config), 5 (files), then A (approvals) -> Esc, B (batch) -> Esc, q (quit)
-  sendKeys(stdin, ['2', '3', '4', '5', 'A', '\x1B', 'B', '\x1B', 'q']);
+  // Cycle tabs 2 (board), 3 (config), 4 (files), then A (approvals) -> Esc, B (batch) -> Esc, q (quit)
+  sendKeys(stdin, ['2', '3', '4', 'A', '\x1B', 'B', '\x1B', 'q']);
 
   await runPromise;
   db.close();
 
   const output = getOutput();
   assert.match(output, /Tab Switch Goal/);
-  assert.match(output, /Test Ink Session/);
   assert.match(output, /Test Board Proposal/);
   assert.match(output, /Settings/);
   assert.match(output, /DIR:/);
@@ -242,22 +243,91 @@ test('new session redirects to home (goals) and buildTranscriptLines renders mar
   assert.match(joined, /Streaming partial reply/);
 
   const db = createFixture();
+  addGoal(db, { title: 'Goal For Session', project: 'relie-core' });
   const fakeApi = {
     isStandalone: true,
-    createSession: async () => {
-      createSession(db, { id: 'sess-home-1', title: 'New Home Session', engine: 'claude' });
+    startForGoal: async (goalId) => {
+      createSession(db, { id: 'sess-home-1', title: 'New Home Session', engine: 'claude', goalId });
       return { id: 'sess-home-1' };
     },
   };
 
   const { stdout, stdin, getOutput } = makeInkStreams(100, 24);
-  const p = runInkCockpit({ db, workspace: ROOT, tab: 'sessions', api: fakeApi, stdout, stdin });
-  // Press n to create a new session -> should switch back to goals (home) and show Right: chat
-  sendKeys(stdin, ['n', 'q']);
+  const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', api: fakeApi, stdout, stdin });
+  // Press S to start a new session for the goal -> stays on goals (home) and shows Right:chat
+  sendKeys(stdin, ['S', 'q']);
   await p;
   db.close();
 
   const out = getOutput();
   assert.match(out, /New Home Session/);
   assert.match(out, /Right:chat/);
+});
+
+test('GoalDrillDown supports 1-6 section jumps, embedded batches (2:batches) with j/k + Enter, and sessions j/k -> v chat -> Esc back', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const { DRILLDOWN_SECTIONS } = await import(pathToFileURL(join(ROOT, 'ui', 'views', 'goals.mjs')).href);
+  assert.deepEqual(DRILLDOWN_SECTIONS, ['overview', 'batches', 'notes', 'gates', 'sessions', 'tasks']);
+
+  const db = createFixture();
+  const goalId = addGoal(db, { title: 'Drilldown Goal', project: 'relie-core' });
+  createSession(db, { id: 'sess-g-1', title: 'First Goal Session', engine: 'claude', project: 'relie-core', goalId });
+  createSession(db, { id: 'sess-g-2', title: 'Second Goal Session', engine: 'codex', project: 'relie-core', goalId });
+
+  const now = new Date().toISOString();
+  const b1 = db
+    .prepare(
+      `INSERT INTO batches (goal_id, source_session_id, title, project, base_branch, integration_branch, status, created_at, updated_at)
+       VALUES (?, 'sess-g-1', ?, 'relie-core', 'main', 'relie/batch-1', 'running', ?, ?)`,
+    )
+    .run(goalId, 'Batch Alpha', now, now).lastInsertRowid;
+  const b2 = db
+    .prepare(
+      `INSERT INTO batches (goal_id, source_session_id, title, project, base_branch, integration_branch, status, created_at, updated_at)
+       VALUES (?, 'sess-g-1', ?, 'relie-core', 'main', 'relie/batch-2', 'done', ?, ?)`,
+    )
+    .run(goalId, 'Batch Beta', now, now).lastInsertRowid;
+  db.prepare(
+    `INSERT INTO batch_tasks (batch_id, ord, wave, title, prompt, status, created_at, updated_at)
+     VALUES (?, 1, 1, 'Alpha Task One', 'Do alpha', 'running', ?, ?)`,
+  ).run(b1, now, now);
+  db.prepare(
+    `INSERT INTO batch_tasks (batch_id, ord, wave, title, prompt, status, created_at, updated_at)
+     VALUES (?, 1, 1, 'Beta Task One', 'Do beta', 'done', ?, ?)`,
+  ).run(b2, now, now);
+
+  const sent = [];
+  const fakeApi = {
+    isStandalone: true,
+    sendMessage: async (sessionId, text) => {
+      sent.push({ sessionId, text });
+    },
+  };
+
+  const { stdout, stdin, getOutput } = makeInkStreams(120, 28);
+  const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', api: fakeApi, stdout, stdin });
+
+  // l: focus right -> 2: batches -> j: move to second batch -> Enter: inspect tasks -> Esc: back to batches
+  // -> 5: sessions -> j: move to second session -> v: enter chat -> i: compose -> 'hi' + Enter -> Esc: back to goal drilldown -> q: quit
+  sendKeys(stdin, ['l', '2', 'j', '\r', '\x1B', '5', 'j', 'v', 'i', 'hi', '\r', '\x1B', 'q']);
+
+  await p;
+  db.close();
+
+  const out = getOutput();
+  assert.match(out, /1:overview/);
+  assert.match(out, /2:batches\(2\)/);
+  assert.match(out, /Batch Alpha/);
+  assert.match(out, /Batch Beta/);
+  assert.match(out, /Beta Task One|Alpha Task One/);
+  assert.match(out, /First Goal Session/);
+  assert.match(out, /Second Goal Session/);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].text, 'hi');
+  assert.ok(['sess-g-1', 'sess-g-2'].includes(sent[0].sessionId));
 });

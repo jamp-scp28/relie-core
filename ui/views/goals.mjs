@@ -4,6 +4,8 @@ import { GOAL_STATUSES, canReopen, isClosed } from '../../src/domain/goals.mjs';
 import { goalNotes, listGoalGates } from '../../src/infra/db/goals.mjs';
 import { listGoalSessions } from '../../src/infra/db/sessions.mjs';
 import { listTasks } from '../../src/infra/db/tasks.mjs';
+import { listBatches } from '../../src/infra/db/batches.mjs';
+import { BatchView } from './batch.mjs';
 import { SessionChatPane, groupSessionsByProject } from './sessions.mjs';
 
 const STATUS_COLORS = {
@@ -22,7 +24,7 @@ const STATUS_COLORS = {
 };
 
 export const STATUS_FILTERS = Object.freeze(['all', 'active', ...GOAL_STATUSES]);
-export const DRILLDOWN_SECTIONS = Object.freeze(['overview', 'notes', 'gates', 'sessions', 'tasks']);
+export const DRILLDOWN_SECTIONS = Object.freeze(['overview', 'batches', 'notes', 'gates', 'sessions', 'tasks']);
 
 function statusColor(status) {
   return STATUS_COLORS[status] ?? 'white';
@@ -97,13 +99,14 @@ export function groupGoalsByProject(goals) {
 
 function loadGoalDetails(db, goalId) {
   if (!db || goalId == null) {
-    return { notes: [], totalNotes: 0, gates: [], sessions: [], tasks: [] };
+    return { notes: [], totalNotes: 0, gates: [], sessions: [], tasks: [], batchesCount: 0 };
   }
   let notes = [];
   let totalNotes = 0;
   let gates = [];
   let sessions = [];
   let tasks = [];
+  let batchesCount = 0;
 
   try {
     const res = goalNotes(db, goalId, 15);
@@ -122,6 +125,11 @@ function loadGoalDetails(db, goalId) {
 
   try {
     sessions = listGoalSessions(db, goalId, { includeClosed: true }) ?? [];
+    sessions.sort((a, b) => {
+      const aClosed = a?.status === 'closed' ? 1 : 0;
+      const bClosed = b?.status === 'closed' ? 1 : 0;
+      return aClosed - bClosed;
+    });
   } catch {
     sessions = [];
   }
@@ -133,7 +141,13 @@ function loadGoalDetails(db, goalId) {
     tasks = [];
   }
 
-  return { notes, totalNotes, gates, sessions, tasks };
+  try {
+    batchesCount = (listBatches(db, goalId) ?? []).length;
+  } catch {
+    batchesCount = 0;
+  }
+
+  return { notes, totalNotes, gates, sessions, tasks, batchesCount };
 }
 
 function FilterBar({
@@ -351,28 +365,33 @@ function SessionListPane({ groupedRows, selectedIndex, isFocused, width, height 
 function SectionTabs({ section, counts }) {
   return h(
     Box,
-    { gap: 1 },
-    DRILLDOWN_SECTIONS.map((name) => {
+    { gap: 1, flexWrap: 'wrap' },
+    DRILLDOWN_SECTIONS.map((name, idx) => {
       const active = name === section;
       const suffix =
-        name === 'notes'
-          ? `(${counts.notes})`
-          : name === 'gates'
-            ? `(${counts.gates})`
-            : name === 'sessions'
-              ? `(${counts.sessions})`
-              : name === 'tasks'
-                ? `(${counts.tasks})`
-                : '';
+        name === 'batches'
+          ? `(${counts.batches ?? 0})`
+          : name === 'notes'
+            ? `(${counts.notes})`
+            : name === 'gates'
+              ? `(${counts.gates})`
+              : name === 'sessions'
+                ? `(${counts.sessions})`
+                : name === 'tasks'
+                  ? `(${counts.tasks})`
+                  : '';
       return h(
-        Text,
-        {
-          key: name,
-          bold: active,
-          color: active ? 'black' : 'gray',
-          backgroundColor: active ? 'cyan' : undefined,
-        },
-        ` ${name}${suffix} `,
+        Box,
+        { key: name, flexShrink: 0 },
+        h(
+          Text,
+          {
+            bold: active,
+            color: active ? 'black' : 'gray',
+            backgroundColor: active ? 'cyan' : undefined,
+          },
+          `${idx + 1}:${name}${suffix}`,
+        ),
       );
     }),
   );
@@ -548,6 +567,8 @@ function GoalDrillDown({
   section,
   isFocused,
   selectedSessionIdx,
+  onLaunchBatch,
+  onCloseSection,
   width,
   height,
 }) {
@@ -571,13 +592,24 @@ function GoalDrillDown({
   }
 
   const closed = isClosed(goal.status);
-  const focusHint = isFocused ? 'h:back · ' : 'l:focus · ';
+  const focusHint = isFocused ? '1-6:tab · h/Esc:back · ' : 'l:focus · ';
   const actionHints = closed
-    ? `${focusHint}Enter:open · r:reopen · a:autopilot · v:view`
-    : `${focusHint}Enter:open · d:done · x:drop · a:autopilot · S:session · v:view`;
+    ? `${focusHint}Enter:open · r:reopen · a:autopilot · v:chat`
+    : `${focusHint}Enter:open · d:done · x:drop · a:autopilot · S:session · v:chat`;
 
   let body;
-  if (section === 'notes') body = renderNotesSection(details, maxRows, maxLineWidth);
+  if (section === 'batches') {
+    body = h(BatchView, {
+      db,
+      goalId: goal.id,
+      onLaunchBatch,
+      onClose: onCloseSection,
+      isActive: isFocused,
+      embedded: true,
+      width: Math.max(40, width - 4),
+      height: Math.max(10, height - 9),
+    });
+  } else if (section === 'notes') body = renderNotesSection(details, maxRows, maxLineWidth);
   else if (section === 'gates') body = renderGatesSection(details, maxRows, maxLineWidth);
   else if (section === 'sessions') {
     body = renderSessionsSection(details, selectedSessionIdx, isFocused, maxRows, maxLineWidth);
@@ -611,6 +643,7 @@ function GoalDrillDown({
       h(SectionTabs, {
         section,
         counts: {
+          batches: details.batchesCount,
           notes: details.totalNotes,
           gates: details.gates.length,
           sessions: details.sessions.length,
@@ -640,7 +673,9 @@ export function GoalsView({
   onSelectSession,
   onSendSession,
   onAction,
+  onLaunchBatch,
   onInputCapture,
+  onRightFocusChange,
   onClearActiveSession,
   width = 100,
   height = 24,
@@ -709,8 +744,18 @@ export function GoalsView({
     }
   }, [activeSessionId]);
 
+  useEffect(() => {
+    setDrillSessionIdx(0);
+  }, [currentGoal?.id]);
+
   const rightSession =
     listMode === 'sessions' ? selectedSidebarSession : explicitActiveSession;
+
+  const isGoalDrillFocused = focusPane === 'right' && !rightSession;
+  useEffect(() => {
+    onRightFocusChange?.(isGoalDrillFocused);
+    return () => onRightFocusChange?.(false);
+  }, [isGoalDrillFocused, onRightFocusChange]);
 
   const handleChatCapture = useMemo(
     () => (capturing) => {
@@ -749,17 +794,31 @@ export function GoalsView({
 
       if (focusPane === 'right') {
         if (!rightSession) {
+          if (/^[1-6]$/.test(input)) {
+            const idx = Number(input) - 1;
+            if (DRILLDOWN_SECTIONS[idx]) setSection(DRILLDOWN_SECTIONS[idx]);
+            return;
+          }
+          if (section === 'batches') {
+            return;
+          }
           if (input === 'h' || key.leftArrow || key.escape) {
             setFocusPane('left');
             if (collapsed) setCollapsed(false);
             return;
           }
+          const goalSessions = activeGoalDetails.sessions ?? [];
           if (input === 'v') {
-            setSection((prev) => DRILLDOWN_SECTIONS[(DRILLDOWN_SECTIONS.indexOf(prev) + 1) % DRILLDOWN_SECTIONS.length]);
+            const target =
+              goalSessions[drillSessionIdx] ??
+              goalSessions.find((s) => s.status !== 'closed') ??
+              goalSessions[0];
+            if (target) {
+              onAction?.('open-session', target);
+            }
             return;
           }
           if (section === 'sessions') {
-            const goalSessions = activeGoalDetails.sessions ?? [];
             if (key.downArrow || input === 'j') {
               setDrillSessionIdx((prev) => Math.min(Math.max(0, goalSessions.length - 1), prev + 1));
               return;
@@ -913,9 +972,14 @@ export function GoalsView({
             isFocused: focusPane === 'right',
             isInputActive: focusPane === 'right',
             onExitFocus: () => {
-              onClearActiveSession?.();
-              setFocusPane('left');
-              if (collapsed) setCollapsed(false);
+              if (listMode === 'goals' && explicitActiveSession) {
+                onClearActiveSession?.();
+                setFocusPane('right');
+              } else {
+                onClearActiveSession?.();
+                setFocusPane('left');
+                if (collapsed) setCollapsed(false);
+              }
             },
             width: rightWidth,
             height: bodyHeight,
@@ -926,6 +990,11 @@ export function GoalsView({
             section,
             isFocused: focusPane === 'right',
             selectedSessionIdx: drillSessionIdx,
+            onLaunchBatch,
+            onCloseSection: () => {
+              setFocusPane('left');
+              if (collapsed) setCollapsed(false);
+            },
             width: rightWidth,
             height: bodyHeight,
           }),

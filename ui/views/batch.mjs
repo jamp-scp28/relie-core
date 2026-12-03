@@ -253,9 +253,18 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
   );
 }
 
-export function BatchView({ db, goalId = null, onLaunchBatch, onClose, width = 100, height = 24 }) {
-  const safeWidth = Math.max(48, Number(width) || 100);
-  const safeHeight = Math.max(12, Number(height) || 24);
+export function BatchView({
+  db,
+  goalId = null,
+  onLaunchBatch,
+  onClose,
+  isActive = true,
+  embedded = false,
+  width = 100,
+  height = 24,
+}) {
+  const safeWidth = Math.max(40, Number(width) || 100);
+  const safeHeight = Math.max(10, Number(height) || 24);
 
   const [batches, setBatches] = useState(() => safeListBatches(db, goalId));
   const [batchIdx, setBatchIdx] = useState(0);
@@ -341,78 +350,85 @@ export function BatchView({ db, goalId = null, onLaunchBatch, onClose, width = 1
     [onLaunchBatch, selectedBatch, goalId],
   );
 
-  useInput((input, key) => {
-    if (input === 'q') {
-      onClose?.();
-      return;
-    }
-    if (key.escape) {
-      if (expandedTask) {
-        setExpandedTask(false);
-      } else if (focus === 'tasks') {
-        setFocus('batches');
-      } else {
+  useInput(
+    (input, key) => {
+      if (!embedded && input === 'q') {
         onClose?.();
+        return;
       }
-      return;
-    }
-    if (key.tab) {
-      if (focus === 'batches' && tasks.length > 0) setFocus('tasks');
-      else setFocus('batches');
-      return;
-    }
-    if (input === 'r') {
-      refreshFromDb(activeSummaryBatch?.id ?? null);
-      setStatusMessage('Refreshed batches.');
-      return;
-    }
-    if (input === 'n' || input === 'd') {
-      triggerLaunch('draft');
-      return;
-    }
-    if (input === 'L' || input === 's') {
-      triggerLaunch(selectedBatch ? 'launch' : 'draft');
-      return;
-    }
+      if (key.escape) {
+        if (expandedTask) {
+          setExpandedTask(false);
+        } else if (focus === 'tasks') {
+          setFocus('batches');
+        } else {
+          onClose?.();
+        }
+        return;
+      }
+      if (key.tab) {
+        if (focus === 'batches' && tasks.length > 0) setFocus('tasks');
+        else setFocus('batches');
+        return;
+      }
+      if (input === 'r') {
+        refreshFromDb(activeSummaryBatch?.id ?? null);
+        setStatusMessage('Refreshed batches.');
+        return;
+      }
+      if (input === 'n' || input === 'd') {
+        triggerLaunch('draft');
+        return;
+      }
+      if (input === 'L' || input === 's') {
+        triggerLaunch(selectedBatch ? 'launch' : 'draft');
+        return;
+      }
 
-    if (focus === 'batches') {
-      if (key.downArrow || input === 'j') {
-        setBatchIdx((prev) => Math.min(Math.max(0, batches.length - 1), prev + 1));
-      } else if (key.upArrow || input === 'k') {
-        setBatchIdx((prev) => Math.max(0, prev - 1));
-      } else if ((key.rightArrow || input === 'l' || key.return) && tasks.length > 0) {
-        setFocus('tasks');
+      if (focus === 'batches') {
+        if (key.downArrow || input === 'j') {
+          setBatchIdx((prev) => Math.min(Math.max(0, batches.length - 1), prev + 1));
+        } else if (key.upArrow || input === 'k') {
+          setBatchIdx((prev) => Math.max(0, prev - 1));
+        } else if ((key.rightArrow || input === 'l' || key.return) && tasks.length > 0) {
+          setFocus('tasks');
+        } else if (embedded && (key.leftArrow || input === 'h')) {
+          onClose?.();
+        }
+      } else {
+        if (key.downArrow || input === 'j') {
+          setTaskIdx((prev) => Math.min(Math.max(0, tasks.length - 1), prev + 1));
+        } else if (key.upArrow || input === 'k') {
+          setTaskIdx((prev) => Math.max(0, prev - 1));
+        } else if (key.leftArrow || input === 'h') {
+          setFocus('batches');
+        } else if (key.return || input === 'e') {
+          setExpandedTask((prev) => !prev);
+        }
       }
-    } else {
-      if (key.downArrow || input === 'j') {
-        setTaskIdx((prev) => Math.min(Math.max(0, tasks.length - 1), prev + 1));
-      } else if (key.upArrow || input === 'k') {
-        setTaskIdx((prev) => Math.max(0, prev - 1));
-      } else if (key.leftArrow || input === 'h') {
-        setFocus('batches');
-      } else if (key.return || input === 'e') {
-        setExpandedTask((prev) => !prev);
-      }
-    }
-  });
+    },
+    { isActive },
+  );
 
-  const bodyHeight = Math.max(8, safeHeight - 4);
-  const leftWidth = Math.max(24, Math.floor(safeWidth * 0.4));
-  const rightWidth = Math.max(24, safeWidth - leftWidth);
+  const bodyHeight = Math.max(6, safeHeight - (embedded ? 2 : 4));
+  const leftWidth = Math.max(20, Math.floor(safeWidth * (embedded ? 0.38 : 0.4)));
+  const rightWidth = Math.max(20, safeWidth - leftWidth);
 
   return h(
     Box,
     { flexDirection: 'column', width: safeWidth, height: safeHeight },
-    h(
-      Box,
-      { justifyContent: 'space-between', paddingX: 1 },
-      h(
-        Text,
-        { bold: true, color: 'cyan' },
-        goalId != null ? `Batch View · Goal #${goalId}` : 'Batch View · All Goals',
-      ),
-      statusMessage ? h(Text, { color: 'yellow' }, truncateText(statusMessage, Math.floor(safeWidth * 0.5))) : null,
-    ),
+    embedded
+      ? null
+      : h(
+          Box,
+          { justifyContent: 'space-between', paddingX: 1 },
+          h(
+            Text,
+            { bold: true, color: 'cyan' },
+            goalId != null ? `Batch View · Goal #${goalId}` : 'Batch View · All Goals',
+          ),
+          statusMessage ? h(Text, { color: 'yellow' }, truncateText(statusMessage, Math.floor(safeWidth * 0.5))) : null,
+        ),
     h(
       Box,
       { flexDirection: 'row', height: bodyHeight },
@@ -437,8 +453,10 @@ export function BatchView({ db, goalId = null, onLaunchBatch, onClose, width = 1
       { paddingX: 1, justifyContent: 'space-between' },
       h(
         Text,
-        { dimColor: true },
-        '↑/↓ j/k: move · Tab/Enter: inspect items · e: task detail · n: draft · L: launch · r: refresh · q/Esc: close',
+        { dimColor: true, wrap: 'truncate-end' },
+        embedded
+          ? 'j/k: move · Enter/l: tasks · e: detail · n: draft · L: launch · h/Esc: back'
+          : '↑/↓ j/k: move · Tab/Enter: inspect items · e: task detail · n: draft · L: launch · r: refresh · q/Esc: close',
       ),
     ),
   );
