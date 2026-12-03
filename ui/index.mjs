@@ -717,11 +717,14 @@ function CockpitApp({
   }, [data.goals]);
 
   const keybinds = [
-    ['1-3/Tab', 'tabs'],
+    // Inside a goal the number keys pick the goal's sections, not the top tabs.
+    ...(tab === 'goals' && goalRightFocused
+      ? [['1-5', 'sections'], ['Tab', 'tabs']]
+      : [['1-3/Tab', 'tabs']]),
     ...(pinnedGoalIds.length > 0 ? [['0', 'main']] : []),
     ['A', 'approvals'],
     ['B', 'batches'],
-    ['r', 'refresh'],
+    ...(cols >= 90 ? [['r', 'refresh']] : []),
     ['q', 'quit'],
   ];
 

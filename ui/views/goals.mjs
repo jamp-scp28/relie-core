@@ -611,10 +611,10 @@ function SessionListPane({ groupedRows, selectedIndex, isFocused, isUnseen = nul
   );
 }
 
-function SectionTabs({ section, counts }) {
+function SectionTabs({ section, counts, compact = false }) {
   return h(
     Box,
-    { gap: SPACING.gap, flexWrap: 'wrap' },
+    { gap: compact ? 0 : SPACING.gap, flexWrap: 'wrap' },
     DRILLDOWN_SECTIONS.map((name, idx) => {
       const active = name === section;
       const suffix =
@@ -627,6 +627,7 @@ function SectionTabs({ section, counts }) {
               : name === 'tasks'
                 ? `(${counts.tasks})`
                 : '';
+      const shownSuffix = compact && suffix === '(0)' ? '' : suffix;
       return h(
         Box,
         { key: name, flexShrink: 0 },
@@ -637,7 +638,7 @@ function SectionTabs({ section, counts }) {
             color: active ? THEME.base : THEME.textDim,
             backgroundColor: active ? THEME.accent : undefined,
           },
-          ` ${idx + 1}:${name}${suffix} `,
+          ` ${idx + 1}:${name}${shownSuffix} `,
         ),
       );
     }),
@@ -675,12 +676,16 @@ function GoalMetricsBar({ details }) {
   );
 }
 
-function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, maxRows = 12, isUnseen = null) {
+function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, maxRows = 12, isUnseen = null, compactHeight = 0) {
+  const compact = compactHeight > 0;
   const { notes, totalNotes, gates, sessions, tasks } = details;
   const openTasks = tasks.filter((t) => !t.doneAt);
   const unseenCount = isUnseen ? sessions.filter((s) => isUnseen(s)).length : 0;
   const shownGates = gates.slice(0, 3);
-  const sessionBudget = Math.max(3, maxRows - (shownGates.length > 0 ? shownGates.length + 2 : 0) - 2);
+  // Compact: border, key hints, id, title, tabs, PENDING and SESSIONS take 8 rows.
+  const sessionBudget = compact
+    ? Math.max(1, compactHeight - 8 - (shownGates.length > 0 ? shownGates.length + 1 : 0) - (goal.doneWhen ? 1 : 0))
+    : Math.max(3, maxRows - (shownGates.length > 0 ? shownGates.length + 2 : 0) - 2);
   const selectedSessPos = overviewIdx - shownGates.length;
   const sessStart =
     sessions.length > sessionBudget && selectedSessPos >= 0
@@ -690,9 +695,18 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
 
   return h(
     Box,
-    { flexDirection: 'column', gap: SPACING.gap },
-    h(GoalMetricsBar, { details }),
-    h(
+    { flexDirection: 'column', gap: compact ? 0 : SPACING.gap, flexShrink: 0 },
+    compact ? null : h(GoalMetricsBar, { details }),
+    compact
+      ? goal.doneWhen
+        ? h(
+            Text,
+            { wrap: 'truncate-end' },
+            h(Text, { bold: true, color: THEME.accent }, 'DONE WHEN  '),
+            truncateText(goal.doneWhen, maxLineWidth - 11),
+          )
+        : null
+      : h(
       Box,
       { flexDirection: 'column' },
       h(Text, { bold: true, color: THEME.accent }, 'DONE WHEN'),
@@ -740,7 +754,7 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
           h(Text, { bold: true, color: THEME.accent }, `SESSIONS (${sessions.length})`),
           unseenCount > 0 ? h(Text, { bold: true, color: UNSEEN_INDICATOR.color }, `${UNSEEN_INDICATOR.symbol} ${unseenCount} new`) : null,
         ),
-        h(Text, { color: THEME.textDim }, 'n/S:Launch · x:Dismiss · Enter/v:Chat'),
+        compact ? null : h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, 'n/S:Launch · x:Dismiss · Enter/v:Chat'),
       ),
       shownSessions.length === 0
         ? h(Text, { color: THEME.textDim }, '  No sessions yet. Press n or S to launch.')
@@ -922,6 +936,7 @@ function GoalDrillDown({
   const overviewItems = useMemo(() => buildOverviewItems(details), [details]);
   const maxLineWidth = Math.max(24, width - 4);
   const maxRows = Math.max(3, height - 10);
+  const compact = height < 17;
 
   if (!goal) {
     return h(
@@ -980,7 +995,7 @@ function GoalDrillDown({
   } else if (section === 'notes') body = renderNotesSection(details, maxRows, maxLineWidth);
   else if (section === 'gates') body = renderGatesSection(details, maxRows, maxLineWidth);
   else if (section === 'tasks') body = renderTasksSection(details, maxRows, maxLineWidth);
-  else body = renderOverview(goal, details, clampedOverviewIdx, isFocused, maxLineWidth, maxRows, isUnseen);
+  else body = renderOverview(goal, details, clampedOverviewIdx, isFocused, maxLineWidth, maxRows, isUnseen, compact ? height : 0);
 
   const divider = '─'.repeat(Math.max(12, maxLineWidth));
 
@@ -1027,13 +1042,18 @@ function GoalDrillDown({
                   )
                 : h(Text, { color: THEME.textDim }, 'loop:none'),
             ),
-            h(Text, { bold: true, color: THEME.text, wrap: 'wrap' }, truncateText(goal.title, maxLineWidth * 2)),
+            h(
+              Text,
+              { bold: true, color: THEME.text, wrap: compact ? 'truncate-end' : 'wrap' },
+              truncateText(goal.title, compact ? maxLineWidth : maxLineWidth * 2),
+            ),
           ),
       h(
         Box,
         { flexDirection: 'column', flexShrink: 0 },
         h(SectionTabs, {
           section,
+          compact,
           counts: {
             batches: details.batchesCount,
             notes: details.totalNotes,
@@ -1041,9 +1061,9 @@ function GoalDrillDown({
             tasks: details.tasks.length,
           },
         }),
-        isBatches ? null : h(Text, { color: THEME.border, wrap: 'truncate-end' }, divider),
+        isBatches || compact ? null : h(Text, { color: THEME.border, wrap: 'truncate-end' }, divider),
       ),
-      body,
+      h(Box, { flexDirection: 'column', flexShrink: 0 }, body),
     ),
     isBatches
       ? null
@@ -2119,7 +2139,7 @@ export function GoalsView({
 
   const remainingHeight = Math.max(12, height - 3);
   // With nothing pinned, say how to pin: the feature is otherwise invisible.
-  const showPinHint = pinnedGoals.length === 0 && Boolean(currentGoal) && remainingHeight >= 12;
+  const showPinHint = pinnedGoals.length === 0 && Boolean(currentGoal) && remainingHeight >= 20;
   const upperHeight = Math.max(8, remainingHeight - (showPinHint ? 1 : 0));
   const leftWidth = collapsed ? 0 : Math.max(26, Math.floor(width * 0.3));
   const rightWidth = collapsed ? width : Math.max(28, width - leftWidth);
