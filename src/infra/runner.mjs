@@ -1,5 +1,5 @@
 import { spawn as nodeSpawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cleanChildEnv } from '../app/windows.mjs';
 import { clearActivity, parseActivityEvent, writeActivity } from './activity.mjs';
@@ -33,10 +33,38 @@ export const CLAUDE_RESUME_MAX_CONTEXT_TOKENS = 140_000;
 export const CLAUDE_RESUME_CACHE_TTL_MS = 5 * 60 * 1000;
 export const CLAUDE_RESUME_STALE_CACHE_MIN_TOKENS = 80_000;
 
-export const CLAUDE_SESSION_SETTINGS = JSON.stringify({
-  skillListingMaxDescChars: 250,
-  disableClaudeAiConnectors: true,
-});
+/**
+ * Builds the `--settings` JSON for a Claude turn. Remote MCP servers and claude.ai connectors
+ * (Atlassian Rovo, Drive...) load as configured in Claude. Local stdio servers would spawn
+ * npx/cmd on every turn, which EDR flags, so only those in the workspace `.mcp.json` may start.
+ */
+export function buildClaudeSettings(mcpConfig = null) {
+  const localCommands = [];
+  if (mcpConfig) {
+    try {
+      const { mcpServers } = JSON.parse(readFileSync(mcpConfig, 'utf8'));
+      for (const server of Object.values(mcpServers ?? {})) {
+        if (typeof server?.command === 'string') {
+          localCommands.push({ serverCommand: [server.command, ...(server.args ?? [])] });
+        }
+      }
+    } catch {
+      // Unreadable config: claude reports it itself through --mcp-config.
+    }
+  }
+  return JSON.stringify({
+    skillListingMaxDescChars: 250,
+    allowedMcpServers: [
+      { serverUrl: 'https://*' },
+      { serverUrl: 'http://*' },
+      // Without at least one command entry, Claude would not match local servers by command.
+      { serverCommand: ['relie-no-local-mcp'] },
+      ...localCommands,
+    ],
+  });
+}
+
+export const CLAUDE_SESSION_SETTINGS = buildClaudeSettings();
 
 export const CLAUDE_EFFICIENCY_SYSTEM_PROMPT =
   'Be token-efficient: use Grep and Read with offset/limit instead of reading large files whole, ' +
@@ -65,7 +93,6 @@ export function buildClaudeArgs({
     mode,
     '--permission-prompt-tool',
     'stdio',
-    '--strict-mcp-config',
     '--no-chrome',
     '--prompt-suggestions',
     'false',
@@ -74,7 +101,7 @@ export function buildClaudeArgs({
     '--disallowedTools',
     CLAUDE_DISALLOWED_TOOLS.join(','),
     '--settings',
-    CLAUDE_SESSION_SETTINGS,
+    buildClaudeSettings(mcpConfig),
     '--append-system-prompt',
     CLAUDE_EFFICIENCY_SYSTEM_PROMPT,
   ];
@@ -260,8 +287,6 @@ export function createRunner({
     const childEnv = cleanChildEnv(env);
     if (engine === 'agy') {
       childEnv.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
-    } else if (engine === 'claude') {
-      childEnv.ENABLE_CLAUDEAI_MCP_SERVERS = 'false';
     }
     const spawnOpts = {
       stdio: ['pipe', 'pipe', 'pipe'],

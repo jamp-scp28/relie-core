@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -17,6 +17,7 @@ import {
   CLAUDE_DISALLOWED_TOOLS,
   CLAUDE_EFFICIENCY_SYSTEM_PROMPT,
   CLAUDE_SESSION_SETTINGS,
+  buildClaudeSettings,
   createRunner,
   readWorkspacePermissionMode,
 } from '../src/infra/runner.mjs';
@@ -91,7 +92,6 @@ describe('buildClaudeArgs', () => {
         'auto',
         '--permission-prompt-tool',
         'stdio',
-        '--strict-mcp-config',
         '--no-chrome',
         '--prompt-suggestions',
         'false',
@@ -126,7 +126,6 @@ describe('buildClaudeArgs', () => {
       'plan',
       '--permission-prompt-tool',
       'stdio',
-      '--strict-mcp-config',
       '--no-chrome',
       '--prompt-suggestions',
       'false',
@@ -242,7 +241,6 @@ describe('createRunner', () => {
       'auto',
       '--permission-prompt-tool',
       'stdio',
-      '--strict-mcp-config',
       '--no-chrome',
       '--prompt-suggestions',
       'false',
@@ -275,7 +273,7 @@ describe('createRunner', () => {
     assert.equal(calls[0].opts.cwd, 'C:\\workspace');
     assert.equal(calls[0].opts.env.CLAUDECODE, undefined);
     assert.equal(calls[0].opts.env.CLAUDE_CODE_ENTRYPOINT, undefined);
-    assert.equal(calls[0].opts.env.ENABLE_CLAUDEAI_MCP_SERVERS, 'false');
+    assert.equal(calls[0].opts.env.ENABLE_CLAUDEAI_MCP_SERVERS, undefined);
     assert.equal(calls[0].opts.env.CUSTOM_VAR, 'keep-me');
     assert.equal(getSession(db, 's1').status, 'running');
 
@@ -933,6 +931,27 @@ describe('createRunner', () => {
     assert.equal(res.status, 'error');
     assert.equal(calls.length, 1);
     assert.ok(!calls[0].args.includes('--dangerously-skip-permissions'));
+  });
+
+  it('loads remote MCP servers but only local ones from the workspace .mcp.json', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relie-mcp-'));
+    const file = join(dir, '.mcp.json');
+    writeFileSync(file, JSON.stringify({
+      mcpServers: { local: { command: 'node', args: ['s.mjs'] }, remote: { type: 'http', url: 'https://x.test' } },
+    }));
+    try {
+      const base = JSON.parse(buildClaudeSettings());
+      assert.equal(base.disableClaudeAiConnectors, undefined);
+      assert.ok(base.allowedMcpServers.some((e) => e.serverUrl === 'https://*'));
+      assert.ok(base.allowedMcpServers.some((e) => e.serverCommand));
+      const args = buildClaudeArgs({ mcpConfig: file });
+      assert.ok(!args.includes('--strict-mcp-config'));
+      const withLocal = JSON.parse(args[args.indexOf('--settings') + 1]);
+      assert.deepEqual(withLocal.allowedMcpServers.at(-1), { serverCommand: ['node', 's.mjs'] });
+      assert.equal(withLocal.allowedMcpServers.length, base.allowedMcpServers.length + 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('passes workspace .mcp.json when present and rotates --resume once context exceeds threshold', async () => {
