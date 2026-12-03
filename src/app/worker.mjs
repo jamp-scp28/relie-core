@@ -16,6 +16,7 @@ import { getGoalLoop, getLoopTemplate, updateGoalLoopState } from '../infra/db/l
 import { ensureMemoriesSchema, listMemories } from '../infra/db/memories.mjs';
 import { ensurePostmortemsSchema, listPostmortems } from '../infra/db/postmortems.mjs';
 import { getSession, listGoalSessions } from '../infra/db/sessions.mjs';
+import { readWorkspaceSettings } from '../infra/settings.mjs';
 import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import { planGoals } from './autopilot.mjs';
 
@@ -398,13 +399,14 @@ export async function runWorker({
     return { acquired: false, stepsByGoal: new Map(), jobsRun: 0 };
   }
 
+  const allowAgy = readWorkspaceSettings(workspace).agyUnattended === true;
   const desktopApi = createApiImpl({ workspace });
   const api = createStandaloneApiImpl({
     db,
     workspace,
     runner,
     env,
-    unattended: { allowCommand: isRoutineCommand },
+    unattended: { allowCommand: isRoutineCommand, ...(allowAgy ? { allowAgy } : {}) },
   });
 
   const stepsByGoal = new Map();
@@ -426,7 +428,7 @@ export async function runWorker({
     const waitingSessions = new Set(
       workspace ? listPendingApprovals(workspace).map((a) => a.sessionId) : [],
     );
-    const plans = planGoals(db, { waiting: (sid) => waitingSessions.has(sid) });
+    const plans = planGoals(db, { waiting: (sid) => waitingSessions.has(sid), allowAgy });
 
     for (const plan of plans) {
       if (plan.type !== 'run') continue;

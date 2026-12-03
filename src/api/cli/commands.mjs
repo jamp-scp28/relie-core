@@ -5,6 +5,7 @@ import { buildBrief } from '../../app/brief.mjs';
 import { runChat } from '../../app/chat.mjs';
 import { runCockpit, snapshotCockpit } from '../../app/cockpit.mjs';
 import { defaultSeenPath } from '../../app/seen.mjs';
+import { startAutoWorker } from '../../infra/autoworker.mjs';
 import { connectApi } from '../../infra/standalone-api.mjs';
 import { runResume } from '../../app/resume.mjs';
 import { runWorker } from '../../app/worker.mjs';
@@ -88,7 +89,7 @@ function handleSession(db, positionals, _values, json) {
     : formatSession(session, turns);
 }
 
-function handleGoal(db, positionals, values, json) {
+function handleGoal(db, positionals, values, json, ctx = {}) {
   const sub = positionals[1];
   if (!sub) {
     throw new CliError('Usage: relie goal list|show <id>|add <title>|status <id> <to>|note <id> <text>');
@@ -119,6 +120,7 @@ function handleGoal(db, positionals, values, json) {
       doneWhen: values['done-when'] ?? '',
       nonGoals: values['non-goals'] ?? '',
     });
+    startAutoWorker(db, { workspace: ctx.workspace, goalId: id, spawn: ctx.spawn });
     const goal = getGoal(db, id);
     if (json) return JSON.stringify(goal, null, 2) + '\n';
     const proj = goal.project ? ` (${goal.project})` : '';

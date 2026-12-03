@@ -233,7 +233,8 @@ export function createRunner({
     const permissionMode = opts.permissionMode !== undefined
       ? opts.permissionMode
       : session.permissionMode || readWorkspacePermissionMode(workspace, engine) || DEFAULT_PERMISSION_MODE;
-    if (allowBypass === false && isBypassPermissionMode(permissionMode)) {
+    const bypassOk = allowBypass === true || allowBypass === engine;
+      if (!bypassOk && isBypassPermissionMode(permissionMode)) {
       reject(new Error(`Bypass permission mode is not allowed (${permissionMode})`));
       drainNext(id);
       return;
@@ -626,7 +627,7 @@ export function createRunner({
           (!hasAssistantTurn && stderrBuf.trim() !== ''));
 
       const shouldRetryAgyBypass =
-        allowBypass !== false &&
+        (allowBypass === true || allowBypass === engine) &&
         engine === 'agy' &&
         failed &&
         !hasAssistantTurn &&

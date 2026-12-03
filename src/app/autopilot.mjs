@@ -44,7 +44,7 @@ function hasBatchRunning(db, goalId) {
  * @param {{ live?: (sid: string) => boolean, waiting?: (sid: string) => boolean }} [opts]
  * @returns {{ goalId: number, type: 'run' | 'pause' | 'idle', proposalId: number | null, reason: string | null }}
  */
-export function planGoal(db, goalId, status, { live = () => false, waiting = () => false } = {}) {
+export function planGoal(db, goalId, status, { live = () => false, waiting = () => false, allowAgy = false } = {}) {
   if (status === 'blocked') {
     return { goalId, type: 'pause', proposalId: null, reason: 'the goal is blocked' };
   }
@@ -186,7 +186,8 @@ export function planGoal(db, goalId, status, { live = () => false, waiting = () 
     return { goalId, type: 'idle', proposalId: null, reason: null };
   }
 
-  if (String(nextStep.engine ?? '').toLowerCase() !== 'claude') {
+  const stepEngine = String(nextStep.engine ?? '').toLowerCase();
+  if (stepEngine !== 'claude' && !(allowAgy && stepEngine === 'agy')) {
     return {
       goalId,
       type: 'pause',

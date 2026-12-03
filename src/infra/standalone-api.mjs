@@ -1,3 +1,4 @@
+import { startAutoWorker } from './autoworker.mjs';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
@@ -9,6 +10,7 @@ import { clearActivity, readActivity } from './activity.mjs';
 import { createApi, modelSettingKey, RelieApiError } from './api.mjs';
 import {
   getConfigurableSettings,
+  readWorkspacePermissionMode,
   normalizePermissionMode,
   writeWorkspaceSettings,
 } from './settings.mjs';
@@ -93,9 +95,9 @@ function extractShellCommand(toolName, input) {
   return null;
 }
 
-function assertUnattendedEngine(engine) {
+function assertUnattendedEngine(engine, allowAgy = false) {
   const resolved = engine || 'claude';
-  if (resolved !== 'claude') {
+  if (resolved !== 'claude' && !(allowAgy && resolved === 'agy')) {
     throw new RelieApiError(
       `Engine "${resolved}" is not allowed in unattended mode (only "claude" is supported)`,
       400,
@@ -386,6 +388,7 @@ export function createStandaloneApi({
 
   const isUnattended = Boolean(unattended);
   const allowCommand = typeof unattended?.allowCommand === 'function' ? unattended.allowCommand : null;
+  const allowAgy = unattended?.allowAgy === true;
   const pendingWaiters = new Map();
   const approvalTimeoutMs = resolveApprovalTimeoutMs(env);
 
@@ -496,12 +499,15 @@ export function createStandaloneApi({
       workspace,
       env,
       onPermissionRequest,
-      ...(isUnattended ? { allowBypass: false } : {}),
+      ...(isUnattended ? { allowBypass: allowAgy ? 'agy' : false } : {}),
     });
 
   const dispatchTurn = (id, prompt, opts = {}) => {
+    // Opted-in agy turns keep the workspace's agy permission mode; everything else is clamped.
+    const freeAgy = allowAgy && getSession(db, id)?.engine === 'agy';
+    const unattendedMode = freeAgy ? readWorkspacePermissionMode(workspace, 'agy') || 'acceptEdits' : 'acceptEdits';
     const turnOpts = isUnattended
-      ? { ...opts, permissionMode: 'acceptEdits', onPermissionRequest }
+      ? { ...opts, permissionMode: unattendedMode, onPermissionRequest }
       : { onPermissionRequest, ...opts };
     const p = activeRunner.send(id, prompt, turnOpts);
     if (p && typeof p.catch === 'function') {
@@ -675,7 +681,7 @@ export function createStandaloneApi({
 
   const startGoalSession = async (goalId, { prompt = '', engine = null, model = null } = {}) => {
     const resolvedEngine = engine || 'claude';
-    if (isUnattended) assertUnattendedEngine(resolvedEngine);
+    if (isUnattended) assertUnattendedEngine(resolvedEngine, allowAgy);
     const goal = requireGoal(db, goalId);
     if (!isOpen(goal)) {
       throw new RelieApiError(`Goal #${goal.id} is not open (${goal.status})`, 400);
@@ -934,7 +940,7 @@ export function createStandaloneApi({
         throw new RelieApiError('Prompt must be a non-empty string', 400);
       }
       const resolvedEngine = engine || 'claude';
-      if (isUnattended) assertUnattendedEngine(resolvedEngine);
+      if (isUnattended) assertUnattendedEngine(resolvedEngine, allowAgy);
       const now = new Date().toISOString();
       const goalTitle = parseGoalPrompt(prompt);
       const goalId = goalTitle ? addGoal(db, { project, title: goalTitle, now }) : null;
@@ -977,7 +983,7 @@ export function createStandaloneApi({
 
     sendMessage: async (id, prompt, { queue = null } = {}) => {
       const existing = requireSession(db, id);
-      if (isUnattended) assertUnattendedEngine(existing.engine);
+      if (isUnattended) assertUnattendedEngine(existing.engine, allowAgy);
       if (typeof prompt !== 'string' || prompt.trim() === '') {
         throw new RelieApiError('Prompt must be a non-empty string', 400);
       }
@@ -1112,7 +1118,7 @@ export function createStandaloneApi({
     },
 
     approveProposal: async (id, { details = null, engine = null } = {}) => {
-      if (isUnattended && engine) assertUnattendedEngine(engine);
+      if (isUnattended && engine) assertUnattendedEngine(engine, allowAgy);
       const taken = takeProposalOrThrow(db, id);
       const session = taken.session ? getSession(db, taken.session) : null;
       const prompt =
@@ -1141,6 +1147,7 @@ export function createStandaloneApi({
         doneWhen,
         nonGoals,
       });
+      if (!isUnattended) startAutoWorker(db, { workspace, goalId, env });
       return { goalId };
     },
 
@@ -1151,7 +1158,7 @@ export function createStandaloneApi({
     startBatch: (body) => {
       if (isUnattended && Array.isArray(body?.tasks)) {
         for (const task of body.tasks) {
-          if (task?.engine) assertUnattendedEngine(task.engine);
+          if (task?.engine) assertUnattendedEngine(task.engine, allowAgy);
         }
       }
       return batchRunner.startBatch(body);
