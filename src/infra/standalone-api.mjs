@@ -9,9 +9,12 @@ import { isClosed, isOpen } from '../domain/goals.mjs';
 import { clearActivity, readActivity } from './activity.mjs';
 import { createApi, modelSettingKey, RelieApiError } from './api.mjs';
 import {
+  DEFAULT_PERMISSION_MODE,
   getConfigurableSettings,
-  readWorkspacePermissionMode,
+  isBypassPermissionMode,
   normalizePermissionMode,
+  readWorkspacePermissionMode,
+  resolveUnattendedClaudePermissionMode,
   writeWorkspaceSettings,
 } from './settings.mjs';
 import {
@@ -505,9 +508,11 @@ export function createStandaloneApi({
     });
 
   const dispatchTurn = (id, prompt, opts = {}) => {
-    // Opted-in agy turns keep the workspace's agy permission mode; everything else is clamped.
+    // Opted-in agy turns keep the workspace's agy permission mode; claude uses workerPermissionMode (or inherits permissionMode, clamping bypass).
     const freeAgy = allowAgy && getSession(db, id)?.engine === 'agy';
-    const unattendedMode = freeAgy ? readWorkspacePermissionMode(workspace, 'agy') || 'acceptEdits' : 'acceptEdits';
+    const unattendedMode = freeAgy
+      ? readWorkspacePermissionMode(workspace, 'agy') || DEFAULT_PERMISSION_MODE
+      : effectiveWorkerMode();
     const turnOpts = isUnattended
       ? { ...opts, permissionMode: unattendedMode, onPermissionRequest }
       : { onPermissionRequest, ...opts };
@@ -546,6 +551,13 @@ export function createStandaloneApi({
     agyModel: initialSettings.agyModel,
     permissionMode: initialSettings.permissionMode,
     agyPermissionMode: initialSettings.agyPermissionMode,
+    workerPermissionMode: initialSettings.workerPermissionMode,
+  };
+
+  const effectiveWorkerMode = () => {
+    if (workspace) return resolveUnattendedClaudePermissionMode(workspace);
+    const candidate = settings.workerPermissionMode || settings.permissionMode || DEFAULT_PERMISSION_MODE;
+    return isBypassPermissionMode(candidate) ? DEFAULT_PERMISSION_MODE : candidate;
   };
 
   const resolveModelFor = (engine, explicitModel = null) => {
@@ -876,12 +888,21 @@ export function createStandaloneApi({
     plugins: async () => listWorkspacePlugins(workspace),
 
     getSettings: async () => {
-      const base = workspace ? getConfigurableSettings(workspace) : { ...settings };
+      const base = workspace
+        ? getConfigurableSettings(workspace)
+        : {
+            ...settings,
+            effectiveClaudePermissionMode: settings.permissionMode,
+            effectiveAgyPermissionMode: settings.agyPermissionMode || settings.permissionMode,
+            effectiveWorkerPermissionMode: effectiveWorkerMode(),
+          };
       if (!isUnattended) return base;
+      const workerMode = effectiveWorkerMode();
       return {
         ...base,
-        permissionMode: 'acceptEdits',
-        effectiveClaudePermissionMode: 'acceptEdits',
+        permissionMode: workerMode,
+        effectiveClaudePermissionMode: workerMode,
+        effectiveWorkerPermissionMode: workerMode,
       };
     },
 
@@ -917,6 +938,18 @@ export function createStandaloneApi({
             throw new RelieApiError(err.message, 400);
           }
         }
+        if (patch.workerPermissionMode !== undefined) {
+          try {
+            const normalized = normalizePermissionMode(patch.workerPermissionMode, {
+              allowEmpty: true,
+              allowBypass: false,
+            });
+            settings.workerPermissionMode = normalized;
+            toPersist.workerPermissionMode = normalized;
+          } catch (err) {
+            throw new RelieApiError(err.message, 400);
+          }
+        }
         if (typeof patch.agyDangerouslySkipPermissions === 'boolean') {
           toPersist.agyDangerouslySkipPermissions = patch.agyDangerouslySkipPermissions;
           if (patch.agyPermissionMode === undefined) {
@@ -928,11 +961,24 @@ export function createStandaloneApi({
           writeWorkspaceSettings(workspace, toPersist);
         }
       }
-      const next = workspace ? getConfigurableSettings(workspace) : { ...settings };
+      const next = workspace
+        ? getConfigurableSettings(workspace)
+        : {
+            ...settings,
+            effectiveClaudePermissionMode: settings.permissionMode,
+            effectiveAgyPermissionMode: settings.agyPermissionMode || settings.permissionMode,
+            effectiveWorkerPermissionMode: effectiveWorkerMode(),
+          };
+      const workerMode = isUnattended ? effectiveWorkerMode() : null;
       return {
         ok: true,
         settings: isUnattended
-          ? { ...next, permissionMode: 'acceptEdits', effectiveClaudePermissionMode: 'acceptEdits' }
+          ? {
+              ...next,
+              permissionMode: workerMode,
+              effectiveClaudePermissionMode: workerMode,
+              effectiveWorkerPermissionMode: workerMode,
+            }
           : next,
       };
     },

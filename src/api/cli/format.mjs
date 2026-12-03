@@ -339,9 +339,13 @@ export function formatResult(result, { json = false } = {}) {
       const agyVal = data.agyPermissionMode
         ? data.agyPermissionMode
         : `inherit (${data.effectiveAgyPermissionMode})`;
+      const workerVal = data.workerPermissionMode
+        ? data.workerPermissionMode
+        : `inherit (${data.effectiveWorkerPermissionMode})`;
       const lines = [
         `permissionMode: ${data.permissionMode}`,
         `agyPermissionMode: ${agyVal}`,
+        `workerPermissionMode: ${workerVal}`,
         `claudeModel: ${data.claudeModel || '(CLI default)'}`,
         `agyModel: ${data.agyModel || '(CLI default)'}`,
       ];

@@ -22,6 +22,13 @@ export const AGY_PERMISSION_MODES = Object.freeze([
   'plan',
 ]);
 
+export const WORKER_PERMISSION_MODES = Object.freeze([
+  '',
+  'auto',
+  'acceptEdits',
+  'plan',
+]);
+
 /**
  * Returns true if the given permission mode string means bypass / skip-permissions mode.
  */
@@ -39,7 +46,7 @@ export function isBypassPermissionMode(mode) {
 /**
  * Normalizes a permission mode string to its canonical value, or throws on invalid input.
  */
-export function normalizePermissionMode(value, { allowEmpty = false } = {}) {
+export function normalizePermissionMode(value, { allowEmpty = false, allowBypass = true } = {}) {
   if (value === null || value === undefined) {
     if (allowEmpty) return '';
     throw new Error(`Invalid permission mode: ${String(value)}`);
@@ -51,8 +58,15 @@ export function normalizePermissionMode(value, { allowEmpty = false } = {}) {
   if (raw === 'auto') return 'auto';
   if (raw === 'plan') return 'plan';
   if (raw === 'acceptEdits' || raw === 'accept-edits') return 'acceptEdits';
-  if (isBypassPermissionMode(raw)) return 'bypassPermissions';
-  const allowed = allowEmpty ? ['inherit', ...PERMISSION_MODES] : PERMISSION_MODES;
+  if (isBypassPermissionMode(raw)) {
+    if (!allowBypass) {
+      const allowed = allowEmpty ? ['inherit', ...WORKER_PERMISSION_MODES.filter(Boolean)] : WORKER_PERMISSION_MODES.filter(Boolean);
+      throw new Error(`Bypass permission mode is not allowed here. Expected one of: ${allowed.join(', ')}`);
+    }
+    return 'bypassPermissions';
+  }
+  const baseModes = allowBypass ? PERMISSION_MODES : WORKER_PERMISSION_MODES.filter(Boolean);
+  const allowed = allowEmpty ? ['inherit', ...baseModes] : baseModes;
   throw new Error(`Invalid permission mode "${raw}". Expected one of: ${allowed.join(', ')}`);
 }
 
@@ -108,6 +122,23 @@ export function readWorkspacePermissionMode(workspace, engine = null) {
 }
 
 /**
+ * Resolves the effective permission mode for unattended Claude worker turns.
+ * Inherits `permissionMode` when `workerPermissionMode` is unset, and clamps bypass to `auto`.
+ */
+export function resolveUnattendedClaudePermissionMode(workspace, override = null) {
+  const raw = readWorkspaceSettings(workspace);
+  const configured =
+    typeof override === 'string' && override.trim().length > 0
+      ? override.trim()
+      : typeof raw.workerPermissionMode === 'string' && raw.workerPermissionMode.trim().length > 0
+        ? raw.workerPermissionMode.trim()
+        : typeof raw.permissionMode === 'string' && raw.permissionMode.trim().length > 0
+          ? raw.permissionMode.trim()
+          : DEFAULT_PERMISSION_MODE;
+  return isBypassPermissionMode(configured) ? DEFAULT_PERMISSION_MODE : configured;
+}
+
+/**
  * Returns the configurable runner settings for display in the Config TUI and CLI.
  */
 export function getConfigurableSettings(workspace) {
@@ -122,11 +153,18 @@ export function getConfigurableSettings(workspace) {
   } else if (raw.agyDangerouslySkipPermissions === true) {
     agyPermissionMode = 'bypassPermissions';
   }
+  const workerPermissionMode =
+    typeof raw.workerPermissionMode === 'string' && raw.workerPermissionMode.trim().length > 0
+      ? raw.workerPermissionMode.trim()
+      : '';
+  const effectiveWorkerPermissionMode = resolveUnattendedClaudePermissionMode(workspace);
   return {
     permissionMode,
     agyPermissionMode,
+    workerPermissionMode,
     effectiveClaudePermissionMode: permissionMode,
     effectiveAgyPermissionMode: agyPermissionMode || permissionMode,
+    effectiveWorkerPermissionMode,
     claudeModel: typeof raw.claudeModel === 'string' ? raw.claudeModel : '',
     agyModel: typeof raw.agyModel === 'string' ? raw.agyModel : '',
   };
@@ -160,6 +198,19 @@ export function buildSettingsItems(workspace) {
         : s.agyPermissionMode
           ? `passes --mode ${s.agyPermissionMode === 'acceptEdits' ? 'accept-edits' : s.agyPermissionMode} to agy`
           : `inherits Permission mode (${s.permissionMode})`,
+    },
+    {
+      key: 'workerPermissionMode',
+      label: 'Worker permission mode',
+      kind: 'enum',
+      value: s.workerPermissionMode,
+      options: WORKER_PERMISSION_MODES,
+      effective: s.effectiveWorkerPermissionMode,
+      hint: s.workerPermissionMode
+        ? 'overrides Permission mode for unattended worker'
+        : isBypassPermissionMode(s.permissionMode)
+          ? `clamps Permission mode (${s.permissionMode}) to ${s.effectiveWorkerPermissionMode}`
+          : `inherits Permission mode (${s.effectiveWorkerPermissionMode})`,
     },
     {
       key: 'claudeModel',

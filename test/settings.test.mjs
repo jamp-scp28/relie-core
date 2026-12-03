@@ -55,10 +55,14 @@ describe('workspace settings', () => {
       assert.equal(readWorkspacePermissionMode(ws, 'agy'), 'bypassPermissions');
 
       const items = buildSettingsItems(ws);
-      assert.equal(items.length, 4);
+      assert.equal(items.length, 5);
       const agyItem = items.find((i) => i.key === 'agyPermissionMode');
       assert.equal(agyItem.value, 'bypassPermissions');
       assert.match(agyItem.hint, /--dangerously-skip-permissions/);
+      const workerItem = items.find((i) => i.key === 'workerPermissionMode');
+      assert.equal(workerItem.value, '');
+      assert.equal(workerItem.effective, 'auto');
+      assert.match(workerItem.hint, /inherits Permission mode \(auto\)/);
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
@@ -114,6 +118,14 @@ describe('workspace settings', () => {
       const res3 = runCli(['settings', 'set', '--agy-permission-mode', 'inherit'], { db, cwd: ws });
       assert.match(res3.output, /agyPermissionMode: inherit \(auto\)/);
       assert.equal(readWorkspaceSettings(ws).agyPermissionMode, '');
+
+      const res4 = runCli(['settings', 'set', '--worker-permission-mode', 'acceptEdits'], { db, cwd: ws });
+      assert.match(res4.output, /workerPermissionMode: acceptEdits/);
+      assert.equal(readWorkspaceSettings(ws).workerPermissionMode, 'acceptEdits');
+
+      const res5 = runCli(['settings', 'set', '--worker-permission-mode', 'inherit'], { db, cwd: ws });
+      assert.match(res5.output, /workerPermissionMode: inherit \(auto\)/);
+      assert.equal(readWorkspaceSettings(ws).workerPermissionMode, '');
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }

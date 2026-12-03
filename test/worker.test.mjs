@@ -69,7 +69,7 @@ describe('app/worker', () => {
         delayMs: 30,
         onSend: async ({ id, opts }) => {
           lockSeenDuringRun = existsSync(join(ws, '.relie-core', 'worker.lock'));
-          assert.equal(opts.permissionMode, 'acceptEdits');
+          assert.equal(opts.permissionMode, 'auto');
           allowCheckResult = await opts.onPermissionRequest({
             sessionId: id,
             requestId: 'req-1',

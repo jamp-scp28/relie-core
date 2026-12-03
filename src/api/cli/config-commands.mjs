@@ -631,6 +631,12 @@ function runSettingsCommand(subcommand, parsed, ctx) {
           patch.agyDangerouslySkipPermissions = false;
         }
       }
+      if (options.workerPermissionMode !== undefined) {
+        patch.workerPermissionMode = normalizePermissionMode(options.workerPermissionMode, {
+          allowEmpty: true,
+          allowBypass: false,
+        });
+      }
       if (options.claudeModel !== undefined) {
         patch.claudeModel = String(options.claudeModel).trim();
       }

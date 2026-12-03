@@ -25,7 +25,7 @@ function makeFakeRunner() {
 }
 
 describe('createStandaloneApi unattended mode', () => {
-  it('forces acceptEdits across settings and dispatched turns, and passes allowBypass: false to runner', async () => {
+  it('clamps bypassPermissions to auto by default and honors workerPermissionMode across settings and dispatched turns, passing allowBypass: false to runner', async () => {
     const db = createFixture();
     const ws = mkdtempSync(join(tmpdir(), 'relie-unattended-mode-'));
     try {
@@ -46,23 +46,31 @@ describe('createStandaloneApi unattended mode', () => {
       assert.equal(capturedRunnerOpts.allowBypass, false);
 
       const settings = await api.getSettings();
-      assert.equal(settings.permissionMode, 'acceptEdits');
-      assert.equal(settings.effectiveClaudePermissionMode, 'acceptEdits');
+      assert.equal(settings.permissionMode, 'auto');
+      assert.equal(settings.effectiveClaudePermissionMode, 'auto');
+      assert.equal(settings.effectiveWorkerPermissionMode, 'auto');
 
       const patched = await api.patchSettings({ permissionMode: 'bypassPermissions', claudeModel: 'sonnet' });
-      assert.equal(patched.settings.permissionMode, 'acceptEdits');
+      assert.equal(patched.settings.permissionMode, 'auto');
       assert.equal(patched.settings.claudeModel, 'sonnet');
 
       const created = await api.createSession({ prompt: 'Hello' });
       assert.equal(fakeRunner.sent[0].id, created.id);
-      assert.equal(fakeRunner.sent[0].opts.permissionMode, 'acceptEdits');
+      assert.equal(fakeRunner.sent[0].opts.permissionMode, 'auto');
 
+      await api.patchSettings({ workerPermissionMode: 'acceptEdits' });
       await api.sendMessage(created.id, 'Follow up');
       assert.equal(fakeRunner.sent[1].opts.permissionMode, 'acceptEdits');
 
+      await assert.rejects(
+        () => api.patchSettings({ workerPermissionMode: 'bypassPermissions' }),
+        (err) => err instanceof RelieApiError && err.status === 400,
+      );
+
+      await api.patchSettings({ workerPermissionMode: 'inherit' });
       db.prepare("INSERT INTO goals (id, project, title, status, created_at) VALUES (1, 'p', 'Goal', 'open', '2026-12-01T00:00:00Z')").run();
       await api.startForGoal(1, { prompt: 'Work on goal' });
-      assert.equal(fakeRunner.sent[2].opts.permissionMode, 'acceptEdits');
+      assert.equal(fakeRunner.sent[2].opts.permissionMode, 'auto');
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }

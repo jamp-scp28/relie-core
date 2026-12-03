@@ -56,6 +56,7 @@ Commands:
     show
     set [--permission-mode <auto|acceptEdits|bypassPermissions|plan>]
         [--agy-permission-mode <inherit|auto|acceptEdits|bypassPermissions|plan>]
+        [--worker-permission-mode <inherit|auto|acceptEdits|plan>]
         [--claude-model <model>] [--agy-model <model>]
 
   memory
@@ -125,8 +126,9 @@ Subcommands:
 
 Subcommands:
   show
-      Show workspace runner settings (permissionMode, agyPermissionMode, models).
+      Show workspace runner settings (permissionMode, agyPermissionMode, workerPermissionMode, models).
   set [--permission-mode <mode>] [--agy-permission-mode <mode|inherit>]
+      [--worker-permission-mode <mode|inherit>]
       [--claude-model <model>] [--agy-model <model>]
       Update workspace settings in <workspace>/settings.json.
 `,
@@ -173,6 +175,7 @@ const VALUE_FLAGS = new Set([
   'title',
   'permission-mode',
   'agy-permission-mode',
+  'worker-permission-mode',
   'claude-model',
   'agy-model',
   'repo',
@@ -575,22 +578,25 @@ function parseCommandArgs(command, subcommand, rest, flags) {
     case 'settings:set': {
       const permissionMode = flags['permission-mode'];
       const agyPermissionMode = flags['agy-permission-mode'];
+      const workerPermissionMode = flags['worker-permission-mode'];
       const claudeModel = flags['claude-model'];
       const agyModel = flags['agy-model'];
       if (
         permissionMode === undefined &&
         agyPermissionMode === undefined &&
+        workerPermissionMode === undefined &&
         claudeModel === undefined &&
         agyModel === undefined
       ) {
         throw new Error(
-          'Usage: relie settings set [--permission-mode <mode>] [--agy-permission-mode <mode|inherit>] [--claude-model <model>] [--agy-model <model>]',
+          'Usage: relie settings set [--permission-mode <mode>] [--agy-permission-mode <mode|inherit>] [--worker-permission-mode <mode|inherit>] [--claude-model <model>] [--agy-model <model>]',
         );
       }
       return {
         options: {
           permissionMode,
           agyPermissionMode,
+          workerPermissionMode,
           claudeModel,
           agyModel,
         },
