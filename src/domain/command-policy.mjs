@@ -7,7 +7,36 @@ const GIT_ALLOWED_SUBCOMMANDS = new Set(['status', 'diff', 'log', 'show']);
 const NPM_ALLOWED_SCRIPTS = new Set(['test', 'build', 'lint']);
 const CARGO_ALLOWED_SUBCOMMANDS = new Set(['test', 'build', 'check']);
 
-const FORBIDDEN_UNQUOTED_CHARS = new Set(['$', '`', ';', '|', '<', '>', '(', ')']);
+const FORBIDDEN_UNQUOTED_CHARS = new Set([
+  '$',
+  '`',
+  ';',
+  '|',
+  '<',
+  '>',
+  '(',
+  ')',
+  '{',
+  '}',
+  '*',
+  '?',
+  '[',
+  ']',
+]);
+
+const NODE_UNSAFE_FLAGS = [
+  '--import',
+  '-r',
+  '--require',
+  '-e',
+  '--eval',
+  '-p',
+  '--print',
+  '--loader',
+  '--experimental-loader',
+];
+const NPM_UNSAFE_FLAGS = ['--script-shell', '--prefix'];
+const CARGO_UNSAFE_FLAGS = ['--config'];
 
 /**
  * Splits a command string on unquoted `&&` and whitespace into per-command
@@ -29,7 +58,7 @@ function parseCommandParts(cmd) {
     const ch = cmd[i];
 
     if (quote !== null) {
-      if (ch === '$' || ch === '`') {
+      if (ch === '$' || ch === '`' || (quote === '"' && ch === '\\')) {
         return null;
       }
       if (ch === quote) {
@@ -37,6 +66,15 @@ function parseCommandParts(cmd) {
       } else {
         token += ch;
       }
+      continue;
+    }
+
+    if (ch === '\\') {
+      if (i + 1 >= cmd.length || !/[A-Za-z0-9_.]/.test(cmd[i + 1])) {
+        return null;
+      }
+      token += ch;
+      hasToken = true;
       continue;
     }
 
@@ -96,6 +134,16 @@ function parseCommandParts(cmd) {
   return parts;
 }
 
+function hasBlockedFlag(tokens, startIndex, blockedFlags) {
+  for (let i = startIndex; i < tokens.length; i += 1) {
+    const arg = tokens[i];
+    if (blockedFlags.some((flag) => arg === flag || arg.startsWith(`${flag}=`))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isAllowedGitCommand(tokens) {
   const sub = tokens[1];
   if (!GIT_ALLOWED_SUBCOMMANDS.has(sub)) {
@@ -103,12 +151,7 @@ function isAllowedGitCommand(tokens) {
   }
   for (let i = 2; i < tokens.length; i += 1) {
     const arg = tokens[i];
-    if (
-      arg === '--output' ||
-      arg.startsWith('--output=') ||
-      arg === '--ext-diff' ||
-      arg.startsWith('--ext-diff=')
-    ) {
+    if (arg.startsWith('--ou') || arg.startsWith('--ext')) {
       return false;
     }
   }
@@ -116,6 +159,10 @@ function isAllowedGitCommand(tokens) {
 }
 
 function isAllowedPart(tokens) {
+  if (tokens.some((t) => t.startsWith('-') && t.includes('\\'))) {
+    return false;
+  }
+
   const [bin, sub, arg2] = tokens;
 
   switch (bin) {
@@ -124,11 +171,14 @@ function isAllowedPart(tokens) {
     case 'git':
       return isAllowedGitCommand(tokens);
     case 'npm':
-      return sub === 'test' || (sub === 'run' && NPM_ALLOWED_SCRIPTS.has(arg2));
+      return (
+        (sub === 'test' || (sub === 'run' && NPM_ALLOWED_SCRIPTS.has(arg2))) &&
+        !hasBlockedFlag(tokens, 2, NPM_UNSAFE_FLAGS)
+      );
     case 'node':
-      return sub === '--test';
+      return sub === '--test' && !hasBlockedFlag(tokens, 2, NODE_UNSAFE_FLAGS);
     case 'cargo':
-      return CARGO_ALLOWED_SUBCOMMANDS.has(sub);
+      return CARGO_ALLOWED_SUBCOMMANDS.has(sub) && !hasBlockedFlag(tokens, 2, CARGO_UNSAFE_FLAGS);
     default:
       return false;
   }

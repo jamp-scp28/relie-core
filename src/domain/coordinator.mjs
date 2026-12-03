@@ -1,0 +1,476 @@
+/**
+ * Domain rules for the goal loop coordinator: default hard stops, hard-stop matching,
+ * coordinator prompt construction, and fail-safe `<loop-decision>` parsing.
+ */
+
+const CONSECUTIVE_FAILURE_EXPR_RE =
+  /^consecutive[_\s-]*failures\s*(>=|>|=)\s*(\d+)$/i;
+
+const DECISION_BLOCK_RE = /<loop-decision\b[^>]*>([\s\S]*?)<\/loop-decision>/gi;
+
+export const VALID_DECISION_ACTIONS = Object.freeze([
+  'continue',
+  'pause',
+  'stop',
+  'done',
+  'retry',
+  'escalate',
+]);
+
+const VALID_ACTION_SET = new Set(VALID_DECISION_ACTIONS);
+
+/**
+ * Default hard stops that always require halting autonomous execution for human review.
+ */
+export const DEFAULT_HARD_STOPS = Object.freeze([
+  Object.freeze({
+    id: 'merge',
+    label: 'merge',
+    description: 'Merging branches or pull requests',
+    patterns: Object.freeze([/\bmerg(?:e|ed|es|ing)\b/i]),
+  }),
+  Object.freeze({
+    id: 'prod_release',
+    label: 'prod release',
+    description: 'Releasing or deploying to production',
+    patterns: Object.freeze([
+      /\bprod(?:uction)?[\s_-]+(?:release|deploy(?:ment)?|push|rollout)\b/i,
+      /\b(?:release|deploy|push|ship)\s+(?:to\s+)?prod(?:uction)?\b/i,
+    ]),
+  }),
+  Object.freeze({
+    id: 'coursework_submit_post',
+    label: 'coursework submit/post',
+    description: 'Submitting or posting coursework, assignments, or grades',
+    patterns: Object.freeze([
+      /\bcoursework[\s_-]+(?:submit|post)\b/i,
+      /\bcoursework\b.*\b(?:submit|post|turn\s*in|upload)\b/i,
+      /\b(?:submit|post|turn\s*in)\b.*\b(?:coursework|assignment|homework|lab|quiz|exam)\b/i,
+    ]),
+  }),
+  Object.freeze({
+    id: 'delete',
+    label: 'delete',
+    description: 'Deleting files, branches, records, or resources',
+    patterns: Object.freeze([/\bdelet(?:e|ed|es|ing|ion)\b/i]),
+  }),
+  Object.freeze({
+    id: 'goal_close',
+    label: 'goal close',
+    description: 'Closing, completing, or dropping a goal',
+    patterns: Object.freeze([
+      /\bgoal[\s_-]+clos(?:e|ed|ing)\b/i,
+      /\bclos(?:e|ed|ing)\s+(?:the\s+)?goal\b/i,
+      /\bmark\s+goal\s+(?:done|closed|dropped)\b/i,
+    ]),
+  }),
+  Object.freeze({
+    id: 'consecutive_failures_2',
+    label: '2 consecutive failures',
+    description: 'Two or more consecutive loop failures',
+    patterns: Object.freeze([
+      /\b[2-9]\d*\s+consecutive\s+failures?\b/i,
+      /\bconsecutive[\s_-]+failures?\s*(?:>=|:|=)\s*[2-9]\d*\b/i,
+      /\b(?:two|2)\s+failures?\s+in\s+a\s+row\b/i,
+    ]),
+    minConsecutiveFailures: 2,
+  }),
+]);
+
+function extractActionDetails(action) {
+  if (typeof action === 'string') {
+    return {
+      text: action.trim(),
+      consecutiveFailures: null,
+    };
+  }
+  if (!action || typeof action !== 'object') {
+    return { text: '', consecutiveFailures: null };
+  }
+
+  const textParts = [
+    action.action,
+    action.type,
+    action.kind,
+    action.label,
+    action.command,
+    action.summary,
+    action.description,
+    action.reason,
+    action.nextPrompt,
+    action.text,
+  ]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .map((v) => v.trim());
+
+  const failuresRaw = action.consecutiveFailures ?? action.consecutive_failures;
+  const consecutiveFailures =
+    typeof failuresRaw === 'number' && Number.isFinite(failuresRaw)
+      ? failuresRaw
+      : null;
+
+  return {
+    text: textParts.join(' '),
+    consecutiveFailures,
+  };
+}
+
+function matchesFailureThreshold(expr, consecutiveFailures) {
+  if (consecutiveFailures === null) return false;
+  const match = CONSECUTIVE_FAILURE_EXPR_RE.exec(expr.trim());
+  if (!match) return false;
+  const op = match[1];
+  const threshold = Number.parseInt(match[2], 10);
+  if (op === '>=') return consecutiveFailures >= threshold;
+  if (op === '>') return consecutiveFailures > threshold;
+  return consecutiveFailures === threshold;
+}
+
+function matchesCustomStop(stop, action, actionText, consecutiveFailures) {
+  if (!stop) return false;
+  if (typeof stop === 'function') {
+    return Boolean(stop(action));
+  }
+  if (stop instanceof RegExp) {
+    return Boolean(actionText && stop.test(actionText));
+  }
+  if (typeof stop === 'string') {
+    const trimmed = stop.trim();
+    if (!trimmed) return false;
+    if (matchesFailureThreshold(trimmed, consecutiveFailures)) {
+      return true;
+    }
+    return Boolean(actionText && actionText.toLowerCase().includes(trimmed.toLowerCase()));
+  }
+  if (typeof stop === 'object') {
+    if (Array.isArray(stop.patterns)) {
+      return stop.patterns.some((p) => p instanceof RegExp && p.test(actionText));
+    }
+    if (stop.pattern instanceof RegExp) {
+      return Boolean(actionText && stop.pattern.test(actionText));
+    }
+    if (typeof stop.pattern === 'string' && stop.pattern.trim()) {
+      return Boolean(
+        actionText && actionText.toLowerCase().includes(stop.pattern.trim().toLowerCase()),
+      );
+    }
+    const label = typeof stop.label === 'string' ? stop.label.trim() : '';
+    if (label && actionText.toLowerCase().includes(label.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns `true` if `action` matches any default hard stop or any entry in `customStops`.
+ * @param {string | Record<string, unknown> | null | undefined} action
+ * @param {Array<string | RegExp | Record<string, unknown> | ((action: unknown) => boolean)>} [customStops]
+ * @returns {boolean}
+ */
+export function matchesHardStop(action, customStops = []) {
+  if (action == null || action === '') {
+    return false;
+  }
+  const { text, consecutiveFailures } = extractActionDetails(action);
+  if (!text && consecutiveFailures === null && typeof action !== 'object') {
+    return false;
+  }
+
+  for (const stop of DEFAULT_HARD_STOPS) {
+    if (
+      typeof stop.minConsecutiveFailures === 'number' &&
+      consecutiveFailures !== null &&
+      consecutiveFailures >= stop.minConsecutiveFailures
+    ) {
+      return true;
+    }
+    if (text && stop.patterns.some((re) => re.test(text))) {
+      return true;
+    }
+  }
+
+  if (Array.isArray(customStops)) {
+    for (const custom of customStops) {
+      if (matchesCustomStop(custom, action, text, consecutiveFailures)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function formatStep(step, index, currentStep) {
+  const marker = index === currentStep ? '-> ' : '   ';
+  if (typeof step === 'string') {
+    return `${marker}${index}. ${step}`;
+  }
+  if (step && typeof step === 'object') {
+    const label = step.id ?? step.name ?? step.title ?? `step-${index}`;
+    const detail = step.prompt ?? step.description ?? '';
+    return detail ? `${marker}${index}. ${label}: ${detail}` : `${marker}${index}. ${label}`;
+  }
+  return `${marker}${index}. ${String(step)}`;
+}
+
+function formatMemory(item) {
+  if (typeof item === 'string') return `- ${item}`;
+  if (!item || typeof item !== 'object') return null;
+  const kind = item.kind ? `[${item.kind}] ` : '';
+  const key = item.key ?? item.title ?? 'memory';
+  const content = item.content ?? item.summary ?? '';
+  return content ? `- ${kind}${key}: ${content}` : `- ${kind}${key}`;
+}
+
+function formatPostmortem(item) {
+  if (typeof item === 'string') return `- ${item}`;
+  if (!item || typeof item !== 'object') return null;
+  const title = item.title ?? item.key ?? 'postmortem';
+  const body = item.summary ?? item.rootCause ?? item.lesson ?? item.content ?? '';
+  return body ? `- ${title}: ${body}` : `- ${title}`;
+}
+
+function formatTrigger(trigger) {
+  if (trigger == null || trigger === '') return 'manual';
+  if (typeof trigger === 'string') return trigger;
+  if (typeof trigger === 'object') {
+    try {
+      return JSON.stringify(trigger);
+    } catch {
+      return String(trigger);
+    }
+  }
+  return String(trigger);
+}
+
+/**
+ * Builds the coordinator prompt for a goal loop evaluation turn.
+ * @param {{
+ *   goal?: Record<string, unknown> | null,
+ *   loop?: Record<string, unknown> | null,
+ *   template?: Record<string, unknown> | null,
+ *   trigger?: string | Record<string, unknown> | null,
+ *   memories?: Array<string | Record<string, unknown>>,
+ *   postmortems?: Array<string | Record<string, unknown>>,
+ * }} [input]
+ * @returns {string}
+ */
+export function buildCoordinatorPrompt({
+  goal = null,
+  loop = null,
+  template = null,
+  trigger = null,
+  memories = [],
+  postmortems = [],
+} = {}) {
+  const sections = [];
+
+  sections.push(
+    'You are the goal loop coordinator. Evaluate the current state and decide the next step.',
+  );
+
+  // Goal section
+  const goalLines = ['## Goal'];
+  if (goal && typeof goal === 'object') {
+    if (goal.id != null) goalLines.push(`- id: ${goal.id}`);
+    if (goal.title) goalLines.push(`- title: ${goal.title}`);
+    if (goal.status) goalLines.push(`- status: ${goal.status}`);
+    if (goal.project) goalLines.push(`- project: ${goal.project}`);
+    if (goal.repo) goalLines.push(`- repo: ${goal.repo}`);
+    const doneWhen = goal.doneWhen ?? goal.done_when;
+    if (doneWhen) goalLines.push(`- doneWhen: ${doneWhen}`);
+  } else {
+    goalLines.push('- (none)');
+  }
+  sections.push(goalLines.join('\n'));
+
+  // Loop & template section
+  const currentStep =
+    loop && typeof loop.currentStep === 'number' && Number.isFinite(loop.currentStep)
+      ? loop.currentStep
+      : 0;
+  const consecutiveFailures =
+    loop &&
+    typeof loop.consecutiveFailures === 'number' &&
+    Number.isFinite(loop.consecutiveFailures)
+      ? loop.consecutiveFailures
+      : 0;
+
+  const loopLines = ['## Loop'];
+  if (template && typeof template === 'object') {
+    if (template.name) loopLines.push(`- template: ${template.name}`);
+    if (template.description) loopLines.push(`- description: ${template.description}`);
+    if (template.doneWhen) loopLines.push(`- doneWhen: ${template.doneWhen}`);
+  }
+  loopLines.push(`- currentStep: ${currentStep}`);
+  loopLines.push(`- consecutiveFailures: ${consecutiveFailures}`);
+
+  if (loop && loop.state && typeof loop.state === 'object' && Object.keys(loop.state).length > 0) {
+    loopLines.push(`- state: ${JSON.stringify(loop.state)}`);
+  }
+
+  const steps = Array.isArray(template?.steps) ? template.steps : [];
+  if (steps.length > 0) {
+    loopLines.push('- steps:');
+    steps.forEach((step, idx) => {
+      loopLines.push(formatStep(step, idx, currentStep));
+    });
+  }
+  sections.push(loopLines.join('\n'));
+
+  // Trigger section
+  sections.push(`## Trigger\n- ${formatTrigger(trigger)}`);
+
+  // Hard stops section
+  const customStops = Array.isArray(template?.hardStops) ? template.hardStops : [];
+  const stopLines = ['## Hard Stops (pause and request human approval before proceeding)'];
+  for (const stop of DEFAULT_HARD_STOPS) {
+    stopLines.push(`- ${stop.label}: ${stop.description}`);
+  }
+  for (const custom of customStops) {
+    if (typeof custom === 'string' && custom.trim()) {
+      stopLines.push(`- ${custom.trim()}`);
+    } else if (custom && typeof custom === 'object' && (custom.label || custom.description)) {
+      stopLines.push(`- ${custom.label ?? custom.id ?? 'custom'}: ${custom.description ?? ''}`);
+    }
+  }
+  sections.push(stopLines.join('\n'));
+
+  // Memories section
+  const memoryLines = (Array.isArray(memories) ? memories : []).map(formatMemory).filter(Boolean);
+  if (memoryLines.length > 0) {
+    sections.push(`## Memories\n${memoryLines.join('\n')}`);
+  }
+
+  // Postmortems section
+  const postmortemLines = (Array.isArray(postmortems) ? postmortems : [])
+    .map(formatPostmortem)
+    .filter(Boolean);
+  if (postmortemLines.length > 0) {
+    sections.push(`## Postmortems\n${postmortemLines.join('\n')}`);
+  }
+
+  // Output contract
+  sections.push(
+    [
+      '## Decision Format',
+      'Respond with a single `<loop-decision>` block containing valid JSON:',
+      '<loop-decision>',
+      '{',
+      '  "action": "continue" | "pause" | "stop" | "done" | "retry" | "escalate",',
+      '  "step": 0,',
+      '  "nextPrompt": "instruction for the next step (optional)",',
+      '  "reason": "brief explanation",',
+      '  "requiresApproval": false',
+      '}',
+      '</loop-decision>',
+    ].join('\n'),
+  );
+
+  return sections.join('\n\n');
+}
+
+function stripCodeFences(raw) {
+  const trimmed = raw.trim();
+  const fenceMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  return fenceMatch ? fenceMatch[1].trim() : trimmed;
+}
+
+function failSafeDecision(reason, { error = reason, raw = null } = {}) {
+  return {
+    ok: false,
+    action: 'pause',
+    step: null,
+    nextPrompt: null,
+    reason,
+    requiresApproval: true,
+    error,
+    raw,
+    data: null,
+  };
+}
+
+/**
+ * Fail-safe parser for `<loop-decision>...</loop-decision>` blocks.
+ * Never throws; returns a safe `pause` decision with `ok: false` on any parse or validation failure.
+ * @param {string | null | undefined} text
+ * @returns {{
+ *   ok: boolean,
+ *   action: 'continue' | 'pause' | 'stop' | 'done' | 'retry' | 'escalate',
+ *   step: number | null,
+ *   nextPrompt: string | null,
+ *   reason: string,
+ *   requiresApproval: boolean,
+ *   error: string | null,
+ *   raw: string | null,
+ *   data: Record<string, unknown> | null,
+ * }}
+ */
+export function parseLoopDecision(text) {
+  if (typeof text !== 'string' || !text.trim()) {
+    return failSafeDecision('Empty or missing coordinator output');
+  }
+
+  const matches = [...text.matchAll(DECISION_BLOCK_RE)];
+  if (matches.length === 0) {
+    return failSafeDecision('Missing <loop-decision> block');
+  }
+
+  const rawInner = matches[matches.length - 1][1];
+  const cleaned = stripCodeFences(rawInner);
+  if (!cleaned) {
+    return failSafeDecision('Empty <loop-decision> block', { raw: rawInner });
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch (err) {
+    return failSafeDecision('Invalid JSON in <loop-decision> block', {
+      error: err instanceof Error ? err.message : String(err),
+      raw: rawInner,
+    });
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return failSafeDecision('Loop decision must be a JSON object', { raw: rawInner });
+  }
+
+  const actionRaw = typeof parsed.action === 'string' ? parsed.action.trim().toLowerCase() : '';
+  if (!VALID_ACTION_SET.has(actionRaw)) {
+    return failSafeDecision(
+      actionRaw
+        ? `Invalid loop decision action: ${actionRaw}`
+        : 'Missing loop decision action',
+      { raw: rawInner },
+    );
+  }
+
+  const stepRaw = parsed.step ?? parsed.nextStep ?? parsed.currentStep;
+  const step = typeof stepRaw === 'number' && Number.isFinite(stepRaw) ? stepRaw : null;
+
+  const promptRaw = parsed.nextPrompt ?? parsed.prompt;
+  const nextPrompt = typeof promptRaw === 'string' && promptRaw.trim() ? promptRaw.trim() : null;
+
+  const reason =
+    typeof parsed.reason === 'string' && parsed.reason.trim() ? parsed.reason.trim() : '';
+
+  const requiresApproval =
+    parsed.requiresApproval === true ||
+    actionRaw === 'pause' ||
+    actionRaw === 'stop' ||
+    actionRaw === 'escalate';
+
+  return {
+    ok: true,
+    action: actionRaw,
+    step,
+    nextPrompt,
+    reason,
+    requiresApproval,
+    error: null,
+    raw: rawInner,
+    data: parsed,
+  };
+}

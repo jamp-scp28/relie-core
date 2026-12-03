@@ -1,7 +1,31 @@
 import { executeCommand } from '../src/api/cli/config-commands.mjs';
+import {
+  createLoopTemplate,
+  deleteLoopTemplate,
+  ensureLoopsSchema,
+  getLoopTemplate,
+  updateLoopTemplate,
+} from '../src/infra/db/loops.mjs';
+import { deleteMemory, ensureMemoriesSchema, upsertMemory } from '../src/infra/db/memories.mjs';
+import {
+  createPostmortem,
+  deletePostmortem,
+  ensurePostmortemsSchema,
+  updatePostmortem,
+} from '../src/infra/db/postmortems.mjs';
 import { addTask, deleteTask, updateTask } from '../src/infra/db/tasks.mjs';
 
-const VALID_SECTIONS = new Set(['links', 'projects', 'notes', 'reminders', 'settings']);
+const VALID_SECTIONS = new Set([
+  'links',
+  'projects',
+  'notes',
+  'reminders',
+  'settings',
+  'loops',
+  'postmortems',
+  'memories',
+  'plans',
+]);
 const EDITABLE_SETTINGS = new Set([
   'permissionMode',
   'agyPermissionMode',
@@ -57,6 +81,40 @@ function parseOptionalBool(raw) {
   if (raw === 'true' || raw === '1') return true;
   if (raw === 'false' || raw === '0') return false;
   throw new Error(`Invalid boolean value: ${String(raw)}`);
+}
+
+function formatListField(list) {
+  if (!Array.isArray(list)) {
+    return list != null ? String(list) : '';
+  }
+  if (list.length === 0) return '';
+  if (list.every((entry) => typeof entry === 'string')) {
+    return list.join(', ');
+  }
+  return JSON.stringify(list);
+}
+
+function parseListInput(raw, label) {
+  if (raw === undefined || raw === null) return [];
+  if (Array.isArray(raw)) return raw;
+  const text = String(raw).trim();
+  if (!text) return [];
+  if (text.startsWith('[')) {
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error(`Invalid ${label} JSON array`);
+    }
+    if (!Array.isArray(parsed)) {
+      throw new Error(`Invalid ${label}: expected JSON array`);
+    }
+    return parsed;
+  }
+  return text
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
 }
 
 /**
@@ -126,6 +184,56 @@ export function fieldsFor(section, item = null) {
           value: item.value != null ? String(item.value) : '',
         },
       ];
+
+    case 'loops':
+      return [
+        { key: 'name', label: 'Name', value: item?.name ? String(item.name) : '' },
+        {
+          key: 'description',
+          label: 'Description',
+          value: item?.description ? String(item.description) : '',
+        },
+        { key: 'steps', label: 'Steps', value: formatListField(item?.steps) },
+        { key: 'doneWhen', label: 'Done when', value: item?.doneWhen ? String(item.doneWhen) : '' },
+        { key: 'hardStops', label: 'Hard stops', value: formatListField(item?.hardStops) },
+      ];
+
+    case 'postmortems':
+      return [
+        { key: 'title', label: 'Title', value: item?.title ? String(item.title) : '' },
+        { key: 'kind', label: 'Kind', value: item?.kind ? String(item.kind) : 'postmortem' },
+        { key: 'status', label: 'Status', value: item?.status ? String(item.status) : 'active' },
+        { key: 'summary', label: 'Summary', value: item?.summary ? String(item.summary) : '' },
+        { key: 'lesson', label: 'Lesson', value: item?.lesson ? String(item.lesson) : '' },
+        { key: 'project', label: 'Project', value: item?.project ? String(item.project) : '' },
+        { key: 'repo', label: 'Repo', value: item?.repo ? String(item.repo) : '' },
+        {
+          key: 'goalId',
+          label: 'Goal ID',
+          value: item?.goalId != null ? String(item.goalId) : '',
+        },
+        {
+          key: 'loopId',
+          label: 'Loop ID',
+          value: item?.loopId != null ? String(item.loopId) : '',
+        },
+      ];
+
+    case 'memories':
+      return [
+        { key: 'key', label: 'Key', value: item?.key ? String(item.key) : '' },
+        {
+          key: 'content',
+          label: 'Content',
+          value: item?.content != null ? String(item.content) : '',
+        },
+        { key: 'kind', label: 'Kind', value: item?.kind ? String(item.kind) : 'memory' },
+        { key: 'project', label: 'Project', value: item?.project ? String(item.project) : '' },
+        { key: 'repo', label: 'Repo', value: item?.repo ? String(item.repo) : '' },
+      ];
+
+    case 'plans':
+      throw new Error('Plans are read-only');
   }
 }
 
@@ -400,7 +508,192 @@ export function saveItem(ctx, section, item, values) {
         { db, cwd: workspace },
       );
     }
+
+    case 'loops': {
+      assertDb(db);
+      ensureLoopsSchema(db);
+      if (!item) {
+        const name = typeof values.name === 'string' ? values.name.trim() : '';
+        if (!name) {
+          throw new Error('Loop template name is required');
+        }
+        if (getLoopTemplate(db, name)) {
+          throw new Error(`Loop "${name}" already exists`);
+        }
+        return createLoopTemplate(db, {
+          name,
+          description: values.description != null ? String(values.description) : '',
+          steps: values.steps !== undefined ? parseListInput(values.steps, 'steps') : [],
+          doneWhen: values.doneWhen != null ? String(values.doneWhen) : '',
+          hardStops:
+            values.hardStops !== undefined ? parseListInput(values.hardStops, 'hardStops') : [],
+        });
+      }
+
+      if (item.id == null) {
+        throw new Error('Existing loop item must have an id');
+      }
+      const patch = {};
+      if (values.name !== undefined) {
+        const nextName = typeof values.name === 'string' ? values.name.trim() : '';
+        if (!nextName) {
+          throw new Error('Loop template name is required');
+        }
+        patch.name = nextName;
+      }
+      if (values.description !== undefined) {
+        patch.description = String(values.description ?? '');
+      }
+      if (values.steps !== undefined) {
+        patch.steps = parseListInput(values.steps, 'steps');
+      }
+      if (values.doneWhen !== undefined) {
+        patch.doneWhen = String(values.doneWhen ?? '');
+      }
+      if (values.hardStops !== undefined) {
+        patch.hardStops = parseListInput(values.hardStops, 'hardStops');
+      }
+      const updated = updateLoopTemplate(db, item.id, patch);
+      if (!updated) {
+        throw new Error(`Loop #${item.id} not found`);
+      }
+      return updated;
+    }
+
+    case 'postmortems': {
+      assertDb(db);
+      ensurePostmortemsSchema(db);
+      if (!item) {
+        return createPostmortem(db, {
+          title: values.title,
+          kind: values.kind != null && String(values.kind).trim() !== '' ? values.kind : 'postmortem',
+          status: values.status != null && String(values.status).trim() !== '' ? values.status : 'active',
+          summary: values.summary ?? '',
+          lesson: values.lesson ?? '',
+          project: values.project ?? null,
+          repo: values.repo ?? null,
+          goalId: values.goalId ?? null,
+          loopId: values.loopId ?? null,
+        });
+      }
+
+      if (item.id == null) {
+        throw new Error('Existing postmortem item must have an id');
+      }
+      const patch = {};
+      if (values.title !== undefined) patch.title = values.title;
+      if (values.kind !== undefined) patch.kind = values.kind;
+      if (values.status !== undefined) patch.status = values.status;
+      if (values.summary !== undefined) patch.summary = values.summary;
+      if (values.lesson !== undefined) patch.lesson = values.lesson;
+      if (values.project !== undefined) patch.project = values.project;
+      if (values.repo !== undefined) patch.repo = values.repo;
+      if (values.goalId !== undefined) patch.goalId = values.goalId;
+      if (values.loopId !== undefined) patch.loopId = values.loopId;
+      const updated = updatePostmortem(db, item.id, patch);
+      if (!updated) {
+        throw new Error(`Postmortem #${item.id} not found`);
+      }
+      return updated;
+    }
+
+    case 'memories': {
+      assertDb(db);
+      ensureMemoriesSchema(db);
+      if (!item) {
+        return upsertMemory(db, {
+          key: values.key,
+          content: values.content,
+          kind: values.kind != null && String(values.kind).trim() !== '' ? values.kind : 'memory',
+          project: values.project ?? null,
+          repo: values.repo ?? null,
+        });
+      }
+
+      if (item.id == null) {
+        throw new Error('Existing memory item must have an id');
+      }
+      const cleanKey = values.key !== undefined ? String(values.key ?? '').trim() : String(item.key ?? '').trim();
+      if (!cleanKey) {
+        throw new Error('Memory key is required');
+      }
+      const cleanContent =
+        values.content !== undefined ? String(values.content ?? '').trim() : String(item.content ?? '').trim();
+      if (!cleanContent) {
+        throw new Error('Memory content is required');
+      }
+      const cleanKind =
+        values.kind !== undefined
+          ? String(values.kind ?? '').trim() || 'memory'
+          : String(item.kind ?? 'memory').trim() || 'memory';
+      const cleanProject =
+        values.project !== undefined
+          ? String(values.project ?? '').trim() || null
+          : item.project ?? null;
+      const cleanRepo =
+        values.repo !== undefined ? String(values.repo ?? '').trim() || null : item.repo ?? null;
+
+      const now = new Date().toISOString();
+      const row = db
+        .prepare(
+          `UPDATE memories
+           SET key = ?1, content = ?2, kind = ?3, project = ?4, repo = ?5, updated_at = ?6
+           WHERE id = ?7
+           RETURNING id, key, content, kind, project, repo, source_session, created_at, updated_at`,
+        )
+        .get(cleanKey, cleanContent, cleanKind, cleanProject, cleanRepo, now, Number(item.id));
+      if (!row) {
+        throw new Error(`Memory #${item.id} not found`);
+      }
+      return {
+        id: Number(row.id),
+        key: row.key,
+        content: row.content,
+        kind: row.kind,
+        project: row.project ?? null,
+        repo: row.repo ?? null,
+        sourceSession: row.source_session ?? null,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      };
+    }
+
+    case 'plans':
+      throw new Error('Plans are read-only');
   }
+}
+
+/**
+ * Evaluates a postmortem item, transitioning its status to `'evaluated'` and
+ * optionally updating `lesson` or `summary`.
+ *
+ * @param {{ db?: import('node:sqlite').DatabaseSync }} ctx
+ * @param {'postmortems'} section
+ * @param {Record<string, any>} item
+ * @param {{ lesson?: string, summary?: string }} [values]
+ */
+export function evaluateItem(ctx, section, item, values = {}) {
+  assertSection(section);
+  if (section !== 'postmortems') {
+    throw new Error(`Evaluate is only supported for postmortems (got: ${section})`);
+  }
+  if (!ctx || typeof ctx !== 'object') {
+    throw new Error('Context { db } is required');
+  }
+  assertDb(ctx.db);
+  assertItemObject(item, 'Item');
+  if (item.id == null) {
+    throw new Error('Postmortem item must have an id');
+  }
+  ensurePostmortemsSchema(ctx.db);
+  const patch = { status: 'evaluated' };
+  if (values?.lesson !== undefined) patch.lesson = values.lesson;
+  if (values?.summary !== undefined) patch.summary = values.summary;
+  const updated = updatePostmortem(ctx.db, item.id, patch);
+  if (!updated) {
+    throw new Error(`Postmortem #${item.id} not found`);
+  }
+  return updated;
 }
 
 /**
@@ -415,6 +708,9 @@ export function deleteItem(ctx, section, item) {
   assertSection(section);
   if (section === 'settings') {
     throw new Error('Settings are edit-only and cannot be deleted');
+  }
+  if (section === 'plans') {
+    throw new Error('Plans are read-only and cannot be deleted');
   }
   if (!ctx || typeof ctx !== 'object') {
     throw new Error('Context { db } is required');
@@ -459,6 +755,58 @@ export function deleteItem(ctx, section, item) {
         throw new Error(`Reminder #${item.id} not found`);
       }
       return { id: item.id };
+    }
+
+    case 'loops': {
+      if (item.id == null) {
+        throw new Error('Loop item must have an id');
+      }
+      ensureLoopsSchema(ctx.db);
+      let ok;
+      try {
+        ok = deleteLoopTemplate(ctx.db, item.id);
+      } catch (err) {
+        if (/FOREIGN KEY constraint failed/i.test(err?.message)) {
+          throw new Error('Cannot delete loop: still attached to one or more goals');
+        }
+        throw err;
+      }
+      if (!ok) {
+        throw new Error(`Loop #${item.id} not found`);
+      }
+      return { id: item.id };
+    }
+
+    case 'postmortems': {
+      if (item.id == null) {
+        throw new Error('Postmortem item must have an id');
+      }
+      ensurePostmortemsSchema(ctx.db);
+      const ok = deletePostmortem(ctx.db, item.id);
+      if (!ok) {
+        throw new Error(`Postmortem #${item.id} not found`);
+      }
+      return { id: item.id };
+    }
+
+    case 'memories': {
+      ensureMemoriesSchema(ctx.db);
+      let ok;
+      if (item.id != null) {
+        ok = deleteMemory(ctx.db, Number(item.id));
+      } else if (typeof item.key === 'string' && item.key.trim()) {
+        ok = deleteMemory(ctx.db, {
+          key: item.key,
+          project: item.project ?? null,
+          repo: item.repo ?? null,
+        });
+      } else {
+        throw new Error('Memory item must have an id or key');
+      }
+      if (!ok) {
+        throw new Error('Memory not found');
+      }
+      return { id: item.id ?? null, key: item.key ?? null };
     }
   }
 }

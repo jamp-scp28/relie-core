@@ -2,10 +2,20 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isRoutineCommand } from '../domain/command-policy.mjs';
+import {
+  buildCoordinatorPrompt,
+  matchesHardStop,
+  parseLoopDecision,
+} from '../domain/coordinator.mjs';
+import { isClosed } from '../domain/goals.mjs';
 import { createApi } from '../infra/api.mjs';
 import { listPendingApprovals } from '../infra/approvals-store.mjs';
+import { getGoal, setGoalStatus } from '../infra/db/goals.mjs';
 import { claimJob, dueAgentJobs, finishJob } from '../infra/db/jobs.mjs';
-import { getSession } from '../infra/db/sessions.mjs';
+import { getGoalLoop, getLoopTemplate, updateGoalLoopState } from '../infra/db/loops.mjs';
+import { ensureMemoriesSchema, listMemories } from '../infra/db/memories.mjs';
+import { ensurePostmortemsSchema, listPostmortems } from '../infra/db/postmortems.mjs';
+import { getSession, listGoalSessions } from '../infra/db/sessions.mjs';
 import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import { planGoals } from './autopilot.mjs';
 
@@ -141,6 +151,221 @@ function sleepAbortable(ms, signal) {
   });
 }
 
+function loadLoopForGoal(db, goalId) {
+  try {
+    const loop = getGoalLoop(db, goalId);
+    if (!loop) return { loop: null, template: null };
+    const template = getLoopTemplate(db, loop.templateId);
+    return { loop, template };
+  } catch {
+    return { loop: null, template: null };
+  }
+}
+
+function pauseGoalLoop(db, goal, loop, reason, { consecutiveFailures, currentStep, lastDecision } = {}) {
+  const nextState = {
+    ...(loop.state && typeof loop.state === 'object' ? loop.state : {}),
+    paused: true,
+    pauseReason: reason,
+  };
+  if (lastDecision !== undefined) {
+    nextState.lastDecision = lastDecision;
+  }
+  const patch = { state: nextState };
+  if (consecutiveFailures !== undefined) patch.consecutiveFailures = consecutiveFailures;
+  if (currentStep !== undefined) patch.currentStep = currentStep;
+  updateGoalLoopState(db, goal.id, patch);
+  if (!isClosed(goal.status) && goal.status !== 'blocked') {
+    setGoalStatus(db, goal.id, 'blocked', { reason });
+  }
+}
+
+function recordLoopFailure(db, goal, loop, reason, stdout, { currentStep, forcePause = false } = {}) {
+  const nextFailures = (loop.consecutiveFailures ?? 0) + 1;
+  if (forcePause || nextFailures >= 2) {
+    const pauseReason =
+      nextFailures >= 2 ? `loop paused after ${nextFailures} consecutive failures` : reason;
+    pauseGoalLoop(db, goal, loop, pauseReason, {
+      consecutiveFailures: nextFailures,
+      currentStep,
+    });
+    writeLog(stdout, `worker: goal #${goal.id} paused (${pauseReason})`);
+    return nextFailures;
+  }
+  const patch = { consecutiveFailures: nextFailures };
+  if (currentStep !== undefined) patch.currentStep = currentStep;
+  updateGoalLoopState(db, goal.id, patch);
+  return nextFailures;
+}
+
+function loadCoordinatorContext(db, goal) {
+  let memories = [];
+  try {
+    ensureMemoriesSchema(db);
+    memories = listMemories(db, { project: goal.project ?? null });
+  } catch {
+    memories = [];
+  }
+
+  let postmortems = [];
+  try {
+    ensurePostmortemsSchema(db);
+    const seen = new Set();
+    const add = (rows) => {
+      for (const row of rows) {
+        if (!seen.has(row.id)) {
+          seen.add(row.id);
+          postmortems.push(row);
+        }
+      }
+    };
+    add(listPostmortems(db, { goalId: goal.id, status: ['active', 'evaluated'], limit: 10 }));
+    if (goal.project) {
+      add(listPostmortems(db, { project: goal.project, status: ['active', 'evaluated'], limit: 5 }));
+    }
+  } catch {
+    postmortems = [];
+  }
+
+  return { memories, postmortems };
+}
+
+async function runCoordinatorTurn({ db, api, goalId, whenIdleOpts, stdout }) {
+  const goal = getGoal(db, goalId);
+  const { loop, template } = loadLoopForGoal(db, goalId);
+  if (!goal || !loop) return;
+
+  if (loop.consecutiveFailures >= 2) {
+    pauseGoalLoop(
+      db,
+      goal,
+      loop,
+      `loop paused after ${loop.consecutiveFailures} consecutive failures`,
+    );
+    return;
+  }
+
+  const { memories, postmortems } = loadCoordinatorContext(db, goal);
+  const coordinatorPrompt = buildCoordinatorPrompt({
+    goal,
+    loop,
+    template,
+    trigger: 'autopilot',
+    memories,
+    postmortems,
+  });
+
+  let coordSessionId = loop.coordinatorSessionId;
+  try {
+    const existingCoord = coordSessionId ? getSession(db, coordSessionId) : null;
+    if (existingCoord && existingCoord.status !== 'closed') {
+      await api.sendMessage(coordSessionId, coordinatorPrompt);
+    } else {
+      const created = await api.createSession({
+        prompt: coordinatorPrompt,
+        project: goal.project ?? null,
+        engine: 'claude',
+      });
+      coordSessionId = created?.id ?? null;
+      if (coordSessionId) {
+        updateGoalLoopState(db, goal.id, { coordinatorSessionId: coordSessionId });
+      }
+    }
+  } catch (err) {
+    const msg = err?.message ?? String(err);
+    writeLog(stdout, `worker: coordinator turn for goal #${goal.id} failed: ${msg}`);
+    recordLoopFailure(db, goal, loop, msg, stdout);
+    await api.whenIdle(whenIdleOpts);
+    return;
+  }
+
+  await api.whenIdle(whenIdleOpts);
+
+  const coordSession = coordSessionId ? getSession(db, coordSessionId) : null;
+  if (!coordSession || coordSession.status === 'error') {
+    recordLoopFailure(db, goal, loop, 'coordinator session errored', stdout);
+    return;
+  }
+
+  const decision = parseLoopDecision(coordSession.last);
+  if (!decision.ok) {
+    recordLoopFailure(db, goal, loop, decision.reason || 'invalid coordinator decision', stdout, {
+      forcePause: true,
+    });
+    return;
+  }
+
+  const nextFailures = decision.action === 'retry' ? (loop.consecutiveFailures ?? 0) + 1 : 0;
+  const nextStep = decision.step ?? loop.currentStep;
+  const hitHardStop = matchesHardStop(
+    {
+      action: decision.action,
+      nextPrompt: decision.nextPrompt,
+      reason: decision.reason,
+      consecutiveFailures: nextFailures,
+    },
+    template?.hardStops ?? [],
+  );
+
+  if (
+    hitHardStop ||
+    decision.requiresApproval ||
+    decision.action === 'pause' ||
+    decision.action === 'stop' ||
+    decision.action === 'escalate' ||
+    decision.action === 'done' ||
+    nextFailures >= 2
+  ) {
+    const pauseReason =
+      nextFailures >= 2
+        ? `loop paused after ${nextFailures} consecutive failures`
+        : hitHardStop
+          ? `hard stop matched: ${decision.nextPrompt || decision.reason || decision.action}`
+          : decision.reason || `coordinator requested ${decision.action}`;
+    pauseGoalLoop(db, goal, loop, pauseReason, {
+      consecutiveFailures: nextFailures,
+      currentStep: nextStep,
+      lastDecision: decision.action,
+    });
+    writeLog(stdout, `worker: goal #${goal.id} paused (${pauseReason})`);
+    return;
+  }
+
+  updateGoalLoopState(db, goal.id, {
+    currentStep: nextStep,
+    consecutiveFailures: nextFailures,
+    state: {
+      ...(loop.state && typeof loop.state === 'object' ? loop.state : {}),
+      paused: false,
+      pauseReason: null,
+      lastDecision: decision.action,
+    },
+  });
+
+  if (decision.nextPrompt) {
+    try {
+      const started = await api.startForGoal(goal.id, {
+        prompt: decision.nextPrompt,
+        engine: 'claude',
+      });
+      await api.whenIdle(whenIdleOpts);
+      const stepSession = started?.id ? getSession(db, started.id) : null;
+      if (stepSession?.status === 'error') {
+        const latestLoop = loadLoopForGoal(db, goal.id).loop ?? loop;
+        recordLoopFailure(db, goal, latestLoop, 'step session errored', stdout, {
+          currentStep: nextStep,
+        });
+      }
+    } catch (err) {
+      await api.whenIdle(whenIdleOpts);
+      const latestLoop = loadLoopForGoal(db, goal.id).loop ?? loop;
+      const msg = err?.message ?? String(err);
+      writeLog(stdout, `worker: goal #${goal.id} step failed: ${msg}`);
+      recordLoopFailure(db, goal, latestLoop, msg, stdout, { currentStep: nextStep });
+    }
+  }
+}
+
 /**
  * Runs the unattended background worker loop (or a single tick when `once: true`).
  * Processes one session at a time across `planGoals` and `dueAgentJobs`,
@@ -204,7 +429,7 @@ export async function runWorker({
     const plans = planGoals(db, { waiting: (sid) => waitingSessions.has(sid) });
 
     for (const plan of plans) {
-      if (plan.type !== 'run' || plan.proposalId == null) continue;
+      if (plan.type !== 'run') continue;
       const count = stepsByGoal.get(plan.goalId) ?? 0;
       if (count >= maxStepsPerGoal) {
         if (!cappedGoals.has(plan.goalId)) {
@@ -215,13 +440,35 @@ export async function runWorker({
       }
 
       stepsByGoal.set(plan.goalId, count + 1);
-      writeLog(stdout, `worker: running goal #${plan.goalId} proposal #${plan.proposalId} (step ${count + 1}/${maxStepsPerGoal})`);
-      try {
-        await api.approveProposal(plan.proposalId);
-      } catch (err) {
-        writeLog(stdout, `worker: proposal #${plan.proposalId} failed: ${err?.message ?? err}`);
+      if (plan.proposalId != null) {
+        writeLog(stdout, `worker: running goal #${plan.goalId} proposal #${plan.proposalId} (step ${count + 1}/${maxStepsPerGoal})`);
+        let failed = false;
+        let failReason = '';
+        try {
+          await api.approveProposal(plan.proposalId);
+        } catch (err) {
+          failed = true;
+          failReason = err?.message ?? String(err);
+          writeLog(stdout, `worker: proposal #${plan.proposalId} failed: ${failReason}`);
+        }
+        await api.whenIdle(whenIdleOpts);
+        const { loop } = loadLoopForGoal(db, plan.goalId);
+        if (loop) {
+          const latest = listGoalSessions(db, plan.goalId, { includeClosed: false })[0];
+          if (failed || latest?.status === 'error') {
+            const goal = getGoal(db, plan.goalId);
+            if (goal) {
+              recordLoopFailure(db, goal, loop, failReason || 'step session errored', stdout);
+            }
+          } else {
+            updateGoalLoopState(db, plan.goalId, { consecutiveFailures: 0 });
+          }
+        }
+        return;
       }
-      await api.whenIdle(whenIdleOpts);
+
+      writeLog(stdout, `worker: running coordinator for goal #${plan.goalId} (step ${count + 1}/${maxStepsPerGoal})`);
+      await runCoordinatorTurn({ db, api, goalId: plan.goalId, whenIdleOpts, stdout });
       return;
     }
 

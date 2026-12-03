@@ -38,6 +38,9 @@ Commands:
   batch fix <id> [--review <id>]         Spawn a fix wave for a batch
   step approve|dismiss <id>              Approve or dismiss a step proposal
   job list|add|approve|pause|resume|rm   Manage scheduled background jobs
+  loop list|show|add|edit|rm|attach <goalId> <loop>
+                                         Manage loop templates and goal loops
+  postmortem list|add|edit|evaluate|rm   Manage postmortems, gotchas, and lessons
   worker [--once]                        Run unattended autopilot and scheduled jobs
   brief [--project <p>] [--goal <id>]    Print the agent brief
         [--only <list>] [--since <days>] [--all] [--tldr]
@@ -84,6 +87,17 @@ const CLI_OPTIONS = {
   every: { type: 'string' },
   prompt: { type: 'string' },
   once: { type: 'boolean', default: false },
+  description: { type: 'string' },
+  steps: { type: 'string' },
+  'hard-stops': { type: 'string' },
+  name: { type: 'string' },
+  loop: { type: 'string' },
+  repo: { type: 'string' },
+  kind: { type: 'string' },
+  status: { type: 'string' },
+  title: { type: 'string' },
+  summary: { type: 'string' },
+  lesson: { type: 'string' },
 };
 
 /** Formats help text globally or for a specific config command. */

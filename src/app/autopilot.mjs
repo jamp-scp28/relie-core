@@ -3,6 +3,9 @@
  * Ported from `plan_goal` in relie/server/src/app/autopilot.rs.
  */
 import { isWaveStep } from '../domain/batches.mjs';
+import { matchesHardStop } from '../domain/coordinator.mjs';
+import { getGoalLoop, getLoopTemplate } from '../infra/db/loops.mjs';
+import { getSession } from '../infra/db/sessions.mjs';
 
 function clip(s, n) {
   const chars = Array.from(String(s ?? ''));
@@ -64,8 +67,53 @@ export function planGoal(db, goalId, status, { live = () => false, waiting = () 
     return { goalId, type: 'idle', proposalId: null, reason: null };
   }
 
+  let loop = null;
+  let template = null;
+  try {
+    loop = getGoalLoop(db, goalId);
+    if (loop) {
+      template = getLoopTemplate(db, loop.templateId);
+    }
+  } catch {
+    loop = null;
+    template = null;
+  }
+
+  if (loop?.coordinatorSessionId) {
+    if (waiting(loop.coordinatorSessionId)) {
+      return {
+        goalId,
+        type: 'pause',
+        proposalId: null,
+        reason: `coordinator session ${loop.coordinatorSessionId} is waiting on your answer`,
+      };
+    }
+    const coordSession = getSession(db, loop.coordinatorSessionId);
+    if (live(loop.coordinatorSessionId) || coordSession?.status === 'running') {
+      return { goalId, type: 'idle', proposalId: null, reason: null };
+    }
+  }
+
   if (hasBatchRunning(db, goalId)) {
     return { goalId, type: 'idle', proposalId: null, reason: null };
+  }
+
+  if (loop && loop.consecutiveFailures >= 2) {
+    return {
+      goalId,
+      type: 'pause',
+      proposalId: null,
+      reason: `loop paused after ${loop.consecutiveFailures} consecutive failures`,
+    };
+  }
+
+  if (loop && loop.state?.paused) {
+    return {
+      goalId,
+      type: 'pause',
+      proposalId: null,
+      reason: loop.state.pauseReason || 'loop is paused',
+    };
   }
 
   const latestSession = db
@@ -132,6 +180,9 @@ export function planGoal(db, goalId, status, { live = () => false, waiting = () 
 
   const nextStep = proposals.find((p) => p.kind === 'step');
   if (!nextStep) {
+    if (loop) {
+      return { goalId, type: 'run', proposalId: null, reason: null };
+    }
     return { goalId, type: 'idle', proposalId: null, reason: null };
   }
 
@@ -141,6 +192,21 @@ export function planGoal(db, goalId, status, { live = () => false, waiting = () 
       type: 'pause',
       proposalId: null,
       reason: `engine ${nextStep.engine} requires manual approval (claude only)`,
+    };
+  }
+
+  if (
+    loop &&
+    matchesHardStop(
+      { text: nextStep.text, consecutiveFailures: loop.consecutiveFailures ?? 0 },
+      template?.hardStops ?? [],
+    )
+  ) {
+    return {
+      goalId,
+      type: 'pause',
+      proposalId: null,
+      reason: `hard stop matched: ${clip(nextStep.text, 120)}`,
     };
   }
 

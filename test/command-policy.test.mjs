@@ -15,9 +15,13 @@ describe('isRoutineCommand', () => {
   it('rejects git --output, --ext-diff, and non-read git subcommands', () => {
     assert.equal(isRoutineCommand('git diff --output out.patch'), false);
     assert.equal(isRoutineCommand('git diff --output=out.patch'), false);
+    assert.equal(isRoutineCommand('git diff --ou out.patch'), false);
+    assert.equal(isRoutineCommand('git diff --out=out.patch'), false);
     assert.equal(isRoutineCommand('git log --output=log.txt'), false);
     assert.equal(isRoutineCommand('git show --ext-diff HEAD'), false);
     assert.equal(isRoutineCommand('git diff --ext-diff=evil'), false);
+    assert.equal(isRoutineCommand('git show --ext HEAD'), false);
+    assert.equal(isRoutineCommand('git diff --ext-d'), false);
     assert.equal(isRoutineCommand('git'), false);
     assert.equal(isRoutineCommand('git commit -m "msg"'), false);
     assert.equal(isRoutineCommand('git push'), false);
@@ -38,17 +42,28 @@ describe('isRoutineCommand', () => {
     assert.equal(isRoutineCommand('npm run'), false);
     assert.equal(isRoutineCommand('npm run dev'), false);
     assert.equal(isRoutineCommand('npm run start'), false);
+    assert.equal(isRoutineCommand('npm test --script-shell=bash'), false);
+    assert.equal(isRoutineCommand('npm test --script-shell /bin/sh'), false);
+    assert.equal(isRoutineCommand('npm run build --prefix=/tmp/evil'), false);
+    assert.equal(isRoutineCommand('npm run test --prefix /tmp/evil'), false);
   });
 
   it('allows node --test and rejects other node invocations', () => {
     assert.equal(isRoutineCommand('node --test'), true);
     assert.equal(isRoutineCommand('node --test test/command-policy.test.mjs'), true);
-    assert.equal(isRoutineCommand('node --test --test-name-pattern=routine test/*.test.mjs'), true);
+    assert.equal(isRoutineCommand('node --test --test-name-pattern=routine "test/*.test.mjs"'), true);
 
     assert.equal(isRoutineCommand('node'), false);
     assert.equal(isRoutineCommand('node script.mjs'), false);
     assert.equal(isRoutineCommand('node -e "console.log(1)"'), false);
     assert.equal(isRoutineCommand('node -e "console.log(1)" --test'), false);
+    assert.equal(isRoutineCommand('node --test --import=evil.mjs'), false);
+    assert.equal(isRoutineCommand('node --test --import evil.mjs'), false);
+    assert.equal(isRoutineCommand('node --test -r evil.cjs'), false);
+    assert.equal(isRoutineCommand('node --test --require=evil.cjs'), false);
+    assert.equal(isRoutineCommand('node --test --require evil.cjs'), false);
+    assert.equal(isRoutineCommand('node --test --eval "console.log(1)"'), false);
+    assert.equal(isRoutineCommand('node --test --loader=evil.mjs'), false);
   });
 
   it('allows cargo test/build/check and rejects other cargo subcommands', () => {
@@ -61,6 +76,9 @@ describe('isRoutineCommand', () => {
     assert.equal(isRoutineCommand('cargo run'), false);
     assert.equal(isRoutineCommand('cargo install foo'), false);
     assert.equal(isRoutineCommand('cargo clean'), false);
+    assert.equal(isRoutineCommand('cargo test --config evil.toml'), false);
+    assert.equal(isRoutineCommand('cargo build --config=build.rustc="evil"'), false);
+    assert.equal(isRoutineCommand('cargo check --config target.x86_64.runner=evil'), false);
   });
 
   it('allows cd and && chaining when every part passes', () => {
@@ -102,6 +120,28 @@ describe('isRoutineCommand', () => {
 
     assert.equal(isRoutineCommand('git status\nrm -rf /'), false);
     assert.equal(isRoutineCommand('git status\r\nnpm test'), false);
+  });
+
+  it('rejects brace expansion, globs, and backslash escapes', () => {
+    assert.equal(isRoutineCommand('git status {a,b}'), false);
+    assert.equal(isRoutineCommand('node --test {a,b}.test.mjs'), false);
+    assert.equal(isRoutineCommand('git log --grep="{fix}"'), true);
+
+    assert.equal(isRoutineCommand('node --test test/*.test.mjs'), false);
+    assert.equal(isRoutineCommand('git diff *'), false);
+    assert.equal(isRoutineCommand('git status ?'), false);
+    assert.equal(isRoutineCommand('git diff [a-z]*'), false);
+
+    assert.equal(isRoutineCommand('git diff \\--output=evil'), false);
+    assert.equal(isRoutineCommand('git diff --\\output=evil'), false);
+    assert.equal(isRoutineCommand('node --\\import=evil.mjs --test'), false);
+    assert.equal(isRoutineCommand('npm test --\\script-shell=evil'), false);
+    assert.equal(isRoutineCommand('cargo test --\\config=evil'), false);
+    assert.equal(isRoutineCommand('git status "foo\\" && git status \\""'), false);
+    assert.equal(isRoutineCommand('git status \\" && rm -rf /'), false);
+    assert.equal(isRoutineCommand('git\\ status'), false);
+    assert.equal(isRoutineCommand('git status \\&& ls'), false);
+    assert.equal(isRoutineCommand('git status \\'), false);
   });
 
   it('rejects empty, non-string, and unclosed-quote inputs', () => {

@@ -5,7 +5,9 @@ import {
   buildBatchDraft,
   buildBatchWakePrompt,
   isWaveStep,
+  parseReviewResult,
   parseWaveTag,
+  REVIEW_RESULT_RULE,
   shouldOfferBatchRun,
   stepSummary,
   summarizeBatch,
@@ -235,5 +237,44 @@ describe('domain/batches: buildBatchWakePrompt', () => {
     const empty = buildBatchWakePrompt({ id: 1, title: '', status: 'cancelled', tasks: [] });
     assert.match(empty, /0 done, 0 failed, 0 conflict, 0 cancelled/);
     assert.ok(!empty.includes('Failing tasks'));
+  });
+});
+
+describe('domain/batches: REVIEW_RESULT_RULE & parseReviewResult', () => {
+  it('passes only on APPROVE and APPROVE_WITH_NOTES', () => {
+    assert.match(REVIEW_RESULT_RULE, /APPROVE/);
+    assert.match(REVIEW_RESULT_RULE, /APPROVE_WITH_NOTES/);
+    assert.match(REVIEW_RESULT_RULE, /NEEDS_FIX/);
+
+    assert.deepEqual(parseReviewResult('All good.\nRESULT: APPROVE'), {
+      result: 'APPROVE',
+      verdict: 'pass',
+      pass: true,
+    });
+    assert.deepEqual(parseReviewResult('Minor nit.\n**RESULT: APPROVE_WITH_NOTES**'), {
+      result: 'APPROVE_WITH_NOTES',
+      verdict: 'pass',
+      pass: true,
+    });
+    assert.deepEqual(parseReviewResult('Tests fail.\nRESULT: NEEDS_FIX'), {
+      result: 'NEEDS_FIX',
+      verdict: 'needs_fix',
+      pass: false,
+    });
+    assert.deepEqual(parseReviewResult('RESULT: APPROVE\nActually broken.\nRESULT: NEEDS_FIX'), {
+      result: 'NEEDS_FIX',
+      verdict: 'needs_fix',
+      pass: false,
+    });
+    assert.deepEqual(parseReviewResult('No explicit result line here'), {
+      result: null,
+      verdict: 'needs_fix',
+      pass: false,
+    });
+    assert.deepEqual(parseReviewResult(''), {
+      result: null,
+      verdict: 'needs_fix',
+      pass: false,
+    });
   });
 });

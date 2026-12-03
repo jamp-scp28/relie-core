@@ -6,6 +6,14 @@ import { getSession, listGoalSessions } from '../../src/infra/db/sessions.mjs';
 import { listTasks } from '../../src/infra/db/tasks.mjs';
 import { listBatches } from '../../src/infra/db/batches.mjs';
 import {
+  attachGoalLoop,
+  detachGoalLoop,
+  ensureLoopsSchema,
+  getGoalLoop,
+  getLoopTemplate,
+  listLoopTemplates,
+} from '../../src/infra/db/loops.mjs';
+import {
   extractLocalImagePath,
   handleClipboardPaste,
   handlePastedText,
@@ -188,13 +196,44 @@ function loadGoalDetails(db, goalId) {
     tasks = [];
   }
 
+  let goalLoop = null;
+  let loopTemplate = null;
+
   try {
     batchesCount = (listBatches(db, goalId) ?? []).length + listBatchPlans(db, { goalId }).length;
   } catch {
     batchesCount = 0;
   }
 
-  return { notes, totalNotes, gates, sessions, tasks, batchesCount };
+  try {
+    goalLoop = getGoalLoop(db, goalId);
+    loopTemplate = goalLoop ? getLoopTemplate(db, goalLoop.templateId) : null;
+  } catch {
+    goalLoop = null;
+    loopTemplate = null;
+  }
+
+  return { notes, totalNotes, gates, sessions, tasks, batchesCount, goalLoop, loopTemplate };
+}
+
+function loadAttachedLoopMap(db) {
+  const map = new Map();
+  if (!db) return map;
+  try {
+    const rows = db
+      .prepare(
+        `SELECT gl.goal_id AS goalId, lt.name AS name
+         FROM goal_loops gl
+         JOIN loop_templates lt ON lt.id = gl.template_id`,
+      )
+      .all();
+    for (const row of rows) {
+      map.set(Number(row.goalId), String(row.name));
+    }
+  } catch {
+    // Table may not exist yet on older DBs.
+  }
+  return map;
 }
 
 function statusGlyph(status) {
@@ -310,13 +349,14 @@ function sliceByLineBudget(items, selectedPos, lineHeightOf, maxLines) {
   return items.slice(start, end);
 }
 
-function renderGoalRow(goal, { isSelected, isFocused, showProject, width, key }) {
+function renderGoalRow(goal, { isSelected, isFocused, showProject, loopName = null, width, key }) {
   const selectedBg = THEME.activeFill;
   const selectedFg = THEME.activeText;
   const metaMax = Math.max(10, width - 6);
   const titleMax = Math.max(10, width - 8);
   const live = goal.liveSessions > 0 ? `●${goal.liveSessions}` : '';
   const gateBadge = goal.gates > 0 ? `⚑${goal.gates}` : '';
+  const loopBadge = loopName ? '↻' : '';
   const title = goal.shortTitle || goal.title || '(untitled)';
 
   return h(
@@ -335,6 +375,7 @@ function renderGoalRow(goal, { isSelected, isFocused, showProject, width, key })
       h(Text, { bold: true, color: isSelected ? THEME.accent : THEME.accent }, `#${goal.id}`),
       live ? h(Text, { bold: true, color: isSelected ? selectedFg : THEME.success }, ` ${live}`) : null,
       gateBadge ? h(Text, { bold: true, color: isSelected ? selectedFg : THEME.warning }, ` ${gateBadge}`) : null,
+      loopBadge ? h(Text, { bold: true, color: isSelected ? selectedFg : THEME.accent }, ` ${loopBadge}`) : null,
       showProject && goal.project
         ? h(Text, { color: isSelected ? selectedFg : THEME.textSecondary }, ` ${truncateText(`@${goal.project}`, Math.max(6, metaMax - 12))}`)
         : null,
@@ -353,7 +394,7 @@ function renderGoalRow(goal, { isSelected, isFocused, showProject, width, key })
   );
 }
 
-function GoalListPane({ goals, rows, grouped, selectedIndex, isFocused, width, height }) {
+function GoalListPane({ goals, rows, grouped, selectedIndex, isFocused, attachedLoops = null, width, height }) {
   const showLegend = height >= 8;
   const innerLines = Math.max(2, height - (showLegend ? 3 : 2));
 
@@ -383,6 +424,7 @@ function GoalListPane({ goals, rows, grouped, selectedIndex, isFocused, width, h
                 isSelected: actualIdx === selectedIndex,
                 isFocused,
                 showProject: true,
+                loopName: attachedLoops?.get(goal.id) ?? null,
                 width,
                 key: goal.id ?? actualIdx,
               });
@@ -426,6 +468,7 @@ function GoalListPane({ goals, rows, grouped, selectedIndex, isFocused, width, h
               isSelected: row.index === selectedIndex,
               isFocused,
               showProject: false,
+              loopName: attachedLoops?.get(goal.id) ?? null,
               width,
               key: goal.id ?? row.index,
             });
@@ -824,18 +867,18 @@ function GoalDrillDown({
   let actionHints;
   if (!isFocused) {
     actionHints = closed
-      ? 'l:focus · Enter:open · a:autopilot · v:chat'
-      : 'l:focus · Enter:open · d:done · x:drop · a:autopilot · S:session · v:chat';
+      ? 'l:focus · Enter:open · a:autopilot · L:loop · v:chat'
+      : 'l:focus · Enter:open · d:done · x:drop · a:autopilot · L:loop · S:session · v:chat';
   } else if (section === 'batches') {
     actionHints = '1-5:tab · h/Esc:back';
   } else if (section === 'overview' && selectedOverview?.type === 'gate') {
-    actionHints = '1-5:tab · j/k:hop · Enter:gates · a:approve · x:dismiss · h/Esc:back';
+    actionHints = '1-5:tab · j/k:hop · Enter:gates · a:approve · x:dismiss · L:loop · h/Esc:back';
   } else if (section === 'overview' && selectedOverview?.type === 'session') {
-    actionHints = '1-5:tab · j/k:hop · Enter/v:chat · n/S:launch · x:dismiss · h/Esc:back';
+    actionHints = '1-5:tab · j/k:hop · Enter/v:chat · n/S:launch · x:dismiss · L:loop · h/Esc:back';
   } else {
     actionHints = closed
-      ? '1-5:tab · h/Esc:back · Enter:open · a:autopilot · v:chat'
-      : '1-5:tab · h/Esc:back · Enter:open · d:done · x:drop · a:autopilot · S:session · v:chat';
+      ? '1-5:tab · h/Esc:back · Enter:open · a:autopilot · L:loop · v:chat'
+      : '1-5:tab · h/Esc:back · Enter:open · d:done · x:drop · a:autopilot · L:loop · S:session · v:chat';
   }
 
   const isBatches = section === 'batches';
@@ -894,6 +937,13 @@ function GoalDrillDown({
               goal.kind === 'group' ? h(Text, { color: THEME.textDim }, '[group]') : null,
               goal.project ? h(Text, { color: THEME.accent }, `@${goal.project}`) : null,
               h(Text, { color: goal.autopilot ? THEME.success : THEME.textDim }, `autopilot:${goal.autopilot ? 'on' : 'off'}`),
+              details.loopTemplate
+                ? h(
+                    Text,
+                    { bold: true, color: THEME.accent },
+                    `↻ loop:${details.loopTemplate.name} (step ${details.goalLoop?.currentStep ?? 0})`,
+                  )
+                : h(Text, { color: THEME.textDim }, 'loop:none'),
             ),
             h(Text, { bold: true, color: THEME.text, wrap: 'wrap' }, truncateText(goal.title, maxLineWidth * 2)),
           ),
@@ -922,6 +972,170 @@ function GoalDrillDown({
           reopenable ? ' · ' : null,
           actionHints,
         ),
+  );
+}
+
+function LoopPickerPane({ db, goal, currentLoop = null, onDone, onCancel, onStatus, width, height }) {
+  const templates = useMemo(() => {
+    if (!db) return [];
+    try {
+      ensureLoopsSchema(db);
+      return listLoopTemplates(db) ?? [];
+    } catch {
+      return [];
+    }
+  }, [db]);
+
+  const items = useMemo(() => {
+    const list = templates.map((template) => ({ type: 'template', template }));
+    if (currentLoop) {
+      list.push({ type: 'detach' });
+    }
+    return list;
+  }, [templates, currentLoop]);
+
+  const initialIdx = useMemo(() => {
+    if (!currentLoop) return 0;
+    const idx = items.findIndex((item) => item.type === 'template' && item.template.id === currentLoop.templateId);
+    return idx >= 0 ? idx : 0;
+  }, [items, currentLoop]);
+
+  const [cursor, setCursor] = useState(initialIdx);
+  const clamped = items.length === 0 ? 0 : Math.max(0, Math.min(cursor, items.length - 1));
+  const selected = items[clamped] ?? null;
+
+  useInput((input, key) => {
+    if (key.escape || input === 'h' || key.leftArrow) {
+      onCancel?.();
+      return;
+    }
+    if (key.downArrow || input === 'j') {
+      if (items.length > 0) setCursor((prev) => Math.min(items.length - 1, prev + 1));
+      return;
+    }
+    if (key.upArrow || input === 'k') {
+      if (items.length > 0) setCursor((prev) => Math.max(0, prev - 1));
+      return;
+    }
+    if (key.return && selected && db && goal) {
+      try {
+        ensureLoopsSchema(db);
+        if (selected.type === 'detach') {
+          detachGoalLoop(db, goal.id);
+          const msg = `Detached loop from goal #${goal.id}.`;
+          onStatus?.(msg);
+          onDone?.(msg);
+        } else {
+          attachGoalLoop(db, { goalId: goal.id, templateId: selected.template.id });
+          const msg = `Pinned loop "${selected.template.name}" to goal #${goal.id}.`;
+          onStatus?.(msg);
+          onDone?.(msg);
+        }
+      } catch (err) {
+        onStatus?.(err?.message || 'Failed to update goal loop.');
+      }
+    }
+  });
+
+  const maxLineWidth = Math.max(24, width - 4);
+  const formatStep = (step) => {
+    if (typeof step === 'string') return step;
+    if (step && typeof step === 'object') return step.id || step.prompt || JSON.stringify(step);
+    return String(step);
+  };
+
+  return h(
+    Box,
+    {
+      flexDirection: 'column',
+      width,
+      height,
+      overflow: 'hidden',
+      borderStyle: 'round',
+      borderColor: THEME.accent,
+      paddingX: SPACING.panelPaddingX,
+      justifyContent: 'space-between',
+    },
+    h(
+      Box,
+      { flexDirection: 'column', gap: SPACING.xs, overflow: 'hidden' },
+      h(
+        Text,
+        { bold: true, color: THEME.accent, wrap: 'truncate-end' },
+        `Pin / Attach Loop to Goal #${goal?.id ?? ''}`,
+      ),
+      h(Text, { color: THEME.textSecondary, wrap: 'truncate-end' }, truncateText(goal?.title ?? '', maxLineWidth)),
+      h(Text, { color: THEME.border, wrap: 'truncate-end' }, '─'.repeat(Math.max(12, maxLineWidth))),
+      items.length === 0
+        ? h(
+            Box,
+            { flexDirection: 'column', gap: SPACING.xs },
+            h(Text, { color: THEME.textDim }, 'No loop templates found yet.'),
+            h(
+              Text,
+              { color: THEME.textSecondary, wrap: 'wrap' },
+              'Create one in 2:config -> Loops (press a), or run: relie loop add <name> --steps "step1,step2"',
+            ),
+          )
+        : h(
+            Box,
+            { flexDirection: 'column' },
+            items.map((item, idx) => {
+              const isSelected = idx === clamped;
+              if (item.type === 'detach') {
+                return h(
+                  Text,
+                  {
+                    key: 'detach',
+                    bold: isSelected,
+                    color: isSelected ? THEME.warning : THEME.textDim,
+                    backgroundColor: isSelected ? THEME.activeFill : undefined,
+                    wrap: 'truncate-end',
+                  },
+                  isSelected ? '▎ ' : '  ',
+                  '✕ Detach current loop',
+                );
+              }
+              const tpl = item.template;
+              const isAttached = currentLoop && currentLoop.templateId === tpl.id;
+              return h(
+                Text,
+                {
+                  key: tpl.id,
+                  bold: isSelected,
+                  color: isSelected ? THEME.activeText : THEME.text,
+                  backgroundColor: isSelected ? THEME.activeFill : undefined,
+                  wrap: 'truncate-end',
+                },
+                h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
+                `#${tpl.id} ${tpl.name} (${tpl.steps.length} steps)`,
+                isAttached ? h(Text, { color: THEME.success, bold: true }, ' ● pinned') : null,
+              );
+            }),
+          ),
+      selected?.type === 'template'
+        ? h(
+            Box,
+            { flexDirection: 'column', marginTop: 1 },
+            selected.template.description
+              ? h(Text, { color: THEME.textSecondary, wrap: 'wrap' }, truncateText(selected.template.description, maxLineWidth * 2))
+              : null,
+            h(
+              Text,
+              { color: THEME.textDim, wrap: 'wrap' },
+              `Steps: ${selected.template.steps.length > 0 ? selected.template.steps.map(formatStep).join(' → ') : '(none)'}`,
+            ),
+            selected.template.hardStops?.length > 0
+              ? h(
+                  Text,
+                  { color: THEME.warning, wrap: 'truncate-end' },
+                  `Hard stops: ${selected.template.hardStops.join(', ')}`,
+                )
+              : null,
+          )
+        : null,
+    ),
+    h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, 'j/k:select · Enter:pin/detach · Esc:cancel'),
   );
 }
 
@@ -958,6 +1172,19 @@ function NewChatGoalPane({
     return ['(default)', ...ids];
   }, [models, engine]);
   const [model, setModel] = useState('(default)');
+  const loopChoices = useMemo(() => {
+    const base = [{ id: null, label: '(none)' }];
+    if (!db) return base;
+    try {
+      ensureLoopsSchema(db);
+      const list = listLoopTemplates(db) ?? [];
+      return [...base, ...list.map((t) => ({ id: t.id, label: `${t.name} (${t.steps.length} steps)` }))];
+    } catch {
+      return base;
+    }
+  }, [db]);
+  const [loopId, setLoopId] = useState(null);
+  const selectedLoop = loopChoices.find((c) => c.id === loopId) ?? loopChoices[0];
   const titleField = useTextField(width - 30, { singleLine: true });
   const messageField = useTextField(width - 8);
   const goalTitle = titleField.text;
@@ -965,7 +1192,7 @@ function NewChatGoalPane({
   const fields = isGoalSession
     ? ['engine', 'model', 'message']
     : type === 'goal'
-      ? ['type', 'project', 'engine', 'model', 'title', 'message']
+      ? ['type', 'project', 'engine', 'model', 'loop', 'title', 'message']
       : ['type', 'project', 'engine', 'model', 'message'];
   const [fieldIdx, setFieldIdx] = useState(0);
   const [editingField, setEditingField] = useState(null);
@@ -1018,6 +1245,7 @@ function NewChatGoalPane({
       engine,
       project: project === '(none)' ? null : project,
       model: model === '(default)' ? null : model,
+      loopId: type === 'goal' ? selectedLoop.id : null,
       isGoal: type === 'goal',
     });
   };
@@ -1141,9 +1369,18 @@ function NewChatGoalPane({
       setModel((prev) => cycleOption(modelChoices, prev, 1));
       return;
     }
+    if (input === 'l' && !isGoalSession) {
+      if (type !== 'goal') setType('goal');
+      const goalFields = ['type', 'project', 'engine', 'model', 'loop', 'title', 'message'];
+      setFieldIdx(goalFields.indexOf('loop'));
+      setEditingField(null);
+      const ids = loopChoices.map((c) => c.id);
+      setLoopId((prev) => cycleOption(ids, prev, 1));
+      return;
+    }
     if (input === 'd' && !isGoalSession) {
       if (type !== 'goal') setType('goal');
-      const goalFields = ['type', 'project', 'engine', 'model', 'title', 'message'];
+      const goalFields = ['type', 'project', 'engine', 'model', 'loop', 'title', 'message'];
       setFieldIdx(goalFields.indexOf('title'));
       setEditingField('title');
       return;
@@ -1173,6 +1410,12 @@ function NewChatGoalPane({
     } else if (activeField === 'model') {
       if (key.leftArrow || key.rightArrow || input === ' ') {
         setModel((prev) => cycleOption(modelChoices, prev, key.leftArrow ? -1 : 1));
+        return;
+      }
+    } else if (activeField === 'loop' && !isGoalSession && type === 'goal') {
+      if (key.leftArrow || key.rightArrow || input === ' ') {
+        const ids = loopChoices.map((c) => c.id);
+        setLoopId((prev) => cycleOption(ids, prev, key.leftArrow ? -1 : 1));
         return;
       }
     } else if (activeField === 'title' && !isGoalSession) {
@@ -1264,6 +1507,7 @@ function NewChatGoalPane({
         !isGoalSession ? renderOptionRow('project', 'p', 'Project', project) : null,
         renderOptionRow('engine', 'e', 'Engine', engine),
         renderOptionRow('model', 'm', 'Model', model),
+        !isGoalSession && type === 'goal' ? renderOptionRow('loop', 'l', 'Loop', selectedLoop.label) : null,
       ),
       !isGoalSession && type === 'goal'
         ? h(
@@ -1303,7 +1547,7 @@ function NewChatGoalPane({
         ),
       ),
       h(SuggestionList, {
-        lines: completion.lines(width - 4, height - msgBoxHeight - (isGoalSession ? 9 : type === 'goal' ? 15 : 11)),
+        lines: completion.lines(width - 4, height - msgBoxHeight - (isGoalSession ? 9 : type === 'goal' ? 16 : 11)),
       }),
     ),
     h(
@@ -1313,7 +1557,7 @@ function NewChatGoalPane({
         ? 'Typing · Ctrl+V/Alt+V:paste · Shift+Enter/Ctrl+J:newline · Enter:send · Esc:hotkeys'
         : isGoalSession
           ? 'e:engine · m:model · i:prompt · Left/Right:option · Enter:launch · Esc:cancel'
-          : 't:type · p:project · e:engine · m:model · d:title · i:prompt · Enter:send · Esc:cancel',
+          : 't:type · p:project · e:engine · m:model · l:loop · d:title · i:prompt · Enter:send · Esc:cancel',
     ),
   );
 }
@@ -1361,6 +1605,8 @@ export function GoalsView({
   const [chatCapturing, setChatCapturing] = useState(false);
   const [newComposeMode, setNewComposeMode] = useState(null);
   const [newComposeGoal, setNewComposeGoal] = useState(null);
+  const [loopPickerGoal, setLoopPickerGoal] = useState(null);
+  const [loopTick, setLoopTick] = useState(0);
 
   const safeSessions = useMemo(
     () => sortSessionsNewestFirst(Array.isArray(sessions) ? sessions : []),
@@ -1403,12 +1649,14 @@ export function GoalsView({
     safeSessions.length > 0 ? Math.max(0, Math.min(selectedSessionIndex, safeSessions.length - 1)) : -1;
   const selectedSidebarSession = clampedSessIdx >= 0 ? safeSessions[clampedSessIdx] : null;
 
+  const attachedLoops = useMemo(() => loadAttachedLoopMap(db), [db, refreshTick, loopTick]);
+
   const activeGoalDetails = useMemo(
     () =>
       currentGoal
         ? loadGoalDetails(db, currentGoal.id)
-        : { notes: [], totalNotes: 0, gates: [], sessions: [], tasks: [], batchesCount: 0 },
-    [db, currentGoal?.id, refreshTick],
+        : { notes: [], totalNotes: 0, gates: [], sessions: [], tasks: [], batchesCount: 0, goalLoop: null, loopTemplate: null },
+    [db, currentGoal?.id, refreshTick, loopTick],
   );
 
   const explicitActiveSession = useMemo(() => {
@@ -1438,8 +1686,8 @@ export function GoalsView({
   }, [currentGoal?.id]);
 
   useEffect(() => {
-    onInputCapture?.(Boolean(newComposeMode) || chatCapturing);
-  }, [newComposeMode, chatCapturing, onInputCapture]);
+    onInputCapture?.(Boolean(newComposeMode) || Boolean(loopPickerGoal) || chatCapturing);
+  }, [newComposeMode, loopPickerGoal, chatCapturing, onInputCapture]);
 
   const rightSession =
     explicitActiveSession ?? (listMode === 'sessions' ? selectedSidebarSession : null);
@@ -1577,6 +1825,10 @@ export function GoalsView({
             onAction?.('reopen', currentGoal);
           } else if (input === 'a' && currentGoal) {
             onAction?.('toggle-autopilot', currentGoal);
+          } else if (input === 'L' && currentGoal) {
+            onClearActiveSession?.();
+            setLoopPickerGoal(currentGoal);
+            setFocusPane('right');
           } else if (input === 'n' && currentGoal) {
             onAction?.('add-note', currentGoal);
           } else if (input === 'S' && currentGoal) {
@@ -1658,6 +1910,10 @@ export function GoalsView({
         onAction?.('reopen', currentGoal);
       } else if (input === 'a' && currentGoal) {
         onAction?.('toggle-autopilot', currentGoal);
+      } else if (input === 'L' && currentGoal) {
+        onClearActiveSession?.();
+        setLoopPickerGoal(currentGoal);
+        setFocusPane('right');
       } else if (input === 'n') {
         onClearActiveSession?.();
         setNewComposeGoal(null);
@@ -1670,7 +1926,7 @@ export function GoalsView({
         setFocusPane('right');
       }
     },
-    { isActive: !chatCapturing && !newComposeMode },
+    { isActive: !chatCapturing && !newComposeMode && !loopPickerGoal },
   );
 
   const remainingHeight = Math.max(12, height - 3);
@@ -1711,11 +1967,29 @@ export function GoalsView({
               grouped: isGrouped,
               selectedIndex: clampedIdx,
               isFocused: focusPane === 'left',
+              attachedLoops,
               width: leftWidth,
               height: upperHeight,
             })
         : null,
-      newComposeMode
+      loopPickerGoal
+        ? h(LoopPickerPane, {
+            db,
+            goal: loopPickerGoal,
+            currentLoop: activeGoalDetails.goalLoop,
+            onStatus,
+            onDone: () => {
+              setLoopPickerGoal(null);
+              setLoopTick((t) => t + 1);
+              onAction?.('loop-changed', loopPickerGoal);
+            },
+            onCancel: () => {
+              setLoopPickerGoal(null);
+            },
+            width: rightWidth,
+            height: upperHeight,
+          })
+        : newComposeMode
         ? h(NewChatGoalPane, {
             db,
             defaultType: newComposeMode,

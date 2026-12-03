@@ -7,6 +7,7 @@ import { join } from 'node:path';
 
 import { createBatchRunner } from '../src/infra/batch-runner.mjs';
 import { getBatch } from '../src/infra/db/batches.mjs';
+import { addTurn } from '../src/infra/db/sessions.mjs';
 import { createFixture } from './fixtures/schema.mjs';
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -180,6 +181,150 @@ describe('batch runner stores the plan', () => {
       assert.deepEqual(batch.tasks[1].ownedFiles, []);
       assert.equal(batch.tasks[1].expectedOutcome, '');
       await waitFor(() => getBatch(db, id).status !== 'running');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('batch runner worktree isolation, wave merging, fixWave, and review verdicts', () => {
+  it('excludes main repoRoot from isolated task dirs and merges integrationBranch into wave > 1 worktrees', async () => {
+    const { root, repo } = makeRepo();
+    try {
+      const db = createFixture();
+      const seen = [];
+      const runner = {
+        send: async (_sessionId, prompt, opts) => {
+          seen.push({ prompt, cwd: opts.cwd, dirs: opts.dirs });
+          if (prompt === 'wave-1') {
+            writeFileSync(join(opts.cwd, 'w1.txt'), 'from wave 1\n');
+          } else if (prompt === 'wave-2') {
+            assert.equal(existsSync(join(opts.cwd, 'w1.txt')), true, 'wave 2 worktree should have wave 1 changes');
+            writeFileSync(join(opts.cwd, 'w2.txt'), 'from wave 2\n');
+          }
+          return { status: 'idle', code: 0, stopped: false };
+        },
+        stop: () => true,
+      };
+      const br = createBatchRunner({ db, runner, workspace: repo });
+      const { id } = await br.startBatch({
+        title: 'Multi-wave',
+        tasks: [
+          { title: 'W1', prompt: 'wave-1', wave: 1 },
+          { title: 'W2', prompt: 'wave-2', wave: 2 },
+        ],
+      });
+      const batch = await waitFor(() => {
+        const cur = getBatch(db, id);
+        return cur.status === 'completed' ? cur : null;
+      });
+      assert.equal(seen.length, 2);
+      for (const call of seen) {
+        assert.equal(call.dirs.some((d) => d.replace(/\\/g, '/').toLowerCase() === repo.replace(/\\/g, '/').toLowerCase()), false, 'repoRoot excluded from dirs');
+      }
+      assert.equal(existsSync(join(batch.integrationWorktree, 'w1.txt')), true);
+      assert.equal(existsSync(join(batch.integrationWorktree, 'w2.txt')), true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('runs and commits fixWave inside integrationWorktree and merges into base', async () => {
+    const { root, repo } = makeRepo();
+    try {
+      const db = createFixture();
+      const fixCalls = [];
+      const runner = {
+        send: async (_sessionId, prompt, opts) => {
+          if (prompt.includes('Fix the issues reported')) {
+            fixCalls.push({ cwd: opts.cwd, dirs: opts.dirs });
+            writeFileSync(join(opts.cwd, 'fixed.txt'), 'fixed in intWt\n');
+          } else {
+            writeFileSync(join(opts.cwd, 'initial.txt'), 'initial\n');
+          }
+          return { status: 'idle', code: 0, stopped: false };
+        },
+        stop: () => true,
+      };
+      const br = createBatchRunner({ db, runner, workspace: repo });
+      const { id } = await br.startBatch({
+        title: 'Fix wave git',
+        tasks: [{ title: 'T1', prompt: 't1', wave: 1 }],
+      });
+      const completed = await waitFor(() => {
+        const cur = getBatch(db, id);
+        return cur.status === 'completed' ? cur : null;
+      });
+
+      await br.fixWave(id);
+      await waitFor(() => {
+        const cur = getBatch(db, id);
+        return cur.status === 'completed' && cur.tasks.length === 2 && cur.tasks.every((t) => t.status === 'done');
+      });
+
+      assert.equal(fixCalls.length, 1);
+      assert.equal(fixCalls[0].cwd, completed.integrationWorktree);
+      assert.equal(fixCalls[0].dirs.some((d) => d.replace(/\\/g, '/').toLowerCase() === repo.replace(/\\/g, '/').toLowerCase()), false);
+      assert.equal(git(completed.integrationWorktree, 'status', '--porcelain'), '', 'fixWave changes committed');
+      assert.equal(existsSync(join(repo, 'fixed.txt')), false, 'main repoRoot untouched before merge');
+
+      const merged = await br.mergeBatch(id);
+      assert.equal(merged.batch.status, 'merged');
+      assert.equal(readFileSync(join(repo, 'fixed.txt'), 'utf8').replace(/\r\n/g, '\n'), 'fixed in intWt\n');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('passes reviews only on APPROVE or APPROVE_WITH_NOTES', async () => {
+    const { root, repo } = makeRepo();
+    try {
+      const db = createFixture();
+      let reviewReply = 'RESULT: NEEDS_FIX';
+      const runner = {
+        send: async (sessionId, prompt) => {
+          if (prompt.startsWith('Review batch')) {
+            assert.match(prompt, /RESULT:/);
+            addTurn(db, { session: sessionId, role: 'assistant', text: reviewReply });
+          }
+          return { status: 'idle', code: 0, stopped: false };
+        },
+        stop: () => true,
+      };
+      const br = createBatchRunner({ db, runner, workspace: repo });
+      const { id } = await br.startBatch({ title: 'Reviewed', tasks: [{ title: 'T1', prompt: 't1', wave: 1 }] });
+      await waitFor(() => getBatch(db, id).status === 'completed');
+
+      const r1 = await br.startReview(id);
+      const rev1 = await waitFor(() => {
+        const found = getBatch(db, id).reviews.find((r) => r.id === r1.review.id);
+        return found?.status === 'completed' ? found : null;
+      });
+      assert.equal(rev1.verdict, 'needs_fix');
+
+      reviewReply = 'Looks good, minor note.\nRESULT: APPROVE_WITH_NOTES';
+      const r2 = await br.startReview(id);
+      const rev2 = await waitFor(() => {
+        const found = getBatch(db, id).reviews.find((r) => r.id === r2.review.id);
+        return found?.status === 'completed' ? found : null;
+      });
+      assert.equal(rev2.verdict, 'pass');
+
+      reviewReply = 'No result token emitted';
+      const r3 = await br.startReview(id);
+      const rev3 = await waitFor(() => {
+        const found = getBatch(db, id).reviews.find((r) => r.id === r3.review.id);
+        return found?.status === 'completed' ? found : null;
+      });
+      assert.equal(rev3.verdict, 'needs_fix');
+
+      reviewReply = 'Clean.\nRESULT: APPROVE';
+      const r4 = await br.startReview(id);
+      const rev4 = await waitFor(() => {
+        const found = getBatch(db, id).reviews.find((r) => r.id === r4.review.id);
+        return found?.status === 'completed' ? found : null;
+      });
+      assert.equal(rev4.verdict, 'pass');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

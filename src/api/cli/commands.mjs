@@ -22,6 +22,7 @@ import { projectTree } from '../../infra/db/projects.mjs';
 import { getSession, getTurns, listSessions } from '../../infra/db/sessions.mjs';
 import { CliError } from './args.mjs';
 import { handleJob } from './job-commands.mjs';
+import { handleLoop, handlePostmortem } from './loop-commands.mjs';
 import {
   formatBatch,
   formatBatches,
@@ -52,6 +53,8 @@ export function isReadOnlyCommand(positionals, values = {}) {
   if (cmd === 'step') return false;
   if (cmd === 'batch') return sub === 'list' || sub === 'show';
   if (cmd === 'job') return sub === 'list';
+  if (cmd === 'loop') return sub === 'list' || sub === 'show';
+  if (cmd === 'postmortem') return sub === 'list';
   if (cmd === 'worker') return false;
   if (cmd === 'goal' && (sub === 'add' || sub === 'status' || sub === 'note')) {
     return false;
@@ -467,6 +470,8 @@ const HANDLERS = {
   batch: handleBatch,
   step: handleStep,
   job: handleJob,
+  loop: handleLoop,
+  postmortem: handlePostmortem,
   worker: handleWorker,
   brief: handleBrief,
 };

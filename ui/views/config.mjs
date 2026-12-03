@@ -1,11 +1,15 @@
 import React, { createElement as h, useCallback, useEffect, useMemo, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
+import { listBatchPlans } from '../../src/app/batch-draft.mjs';
 import { buildSettingsItems, writeWorkspaceSettings } from '../../src/infra/settings.mjs';
-import { listProjectMeta } from '../../src/infra/db/projects.mjs';
+import { ensureLoopsSchema, listLoopTemplates } from '../../src/infra/db/loops.mjs';
+import { ensureMemoriesSchema } from '../../src/infra/db/memories.mjs';
 import { listNotes } from '../../src/infra/db/notes.mjs';
+import { ensurePostmortemsSchema, listPostmortems } from '../../src/infra/db/postmortems.mjs';
+import { listProjectMeta } from '../../src/infra/db/projects.mjs';
 import { listTasks, updateTask } from '../../src/infra/db/tasks.mjs';
 import { BORDERS, THEME } from '../theme.mjs';
-import { deleteItem, fieldsFor, saveItem } from '../config-actions.mjs';
+import { deleteItem, evaluateItem, fieldsFor, saveItem } from '../config-actions.mjs';
 import { useTextField } from '../text-field.mjs';
 
 export const CONFIG_SECTIONS = Object.freeze([
@@ -14,6 +18,10 @@ export const CONFIG_SECTIONS = Object.freeze([
   'notes',
   'reminders',
   'settings',
+  'loops',
+  'postmortems',
+  'memories',
+  'plans',
 ]);
 
 const SECTION_LABELS = Object.freeze({
@@ -22,6 +30,22 @@ const SECTION_LABELS = Object.freeze({
   notes: 'Notes',
   reminders: 'Reminders',
   settings: 'Settings',
+  loops: 'Loops',
+  postmortems: 'Postmortems',
+  memories: 'Memories',
+  plans: 'Plans',
+});
+
+const SINGULAR_LABELS = Object.freeze({
+  links: 'Link',
+  projects: 'Project',
+  notes: 'Note',
+  reminders: 'Reminder',
+  settings: 'Setting',
+  loops: 'Loop',
+  postmortems: 'Postmortem',
+  memories: 'Memory',
+  plans: 'Plan',
 });
 
 function safe(fn, fallback) {
@@ -40,8 +64,31 @@ function truncateText(str, max) {
   return max > 1 ? `${single.slice(0, max - 1)}…` : single.slice(0, max);
 }
 
+function loadAllMemories(db) {
+  if (!db) return [];
+  return safe(() => {
+    ensureMemoriesSchema(db);
+    return db
+      .prepare(
+        'SELECT id, key, content, kind, project, repo, source_session, created_at, updated_at FROM memories ORDER BY updated_at DESC, id DESC',
+      )
+      .all()
+      .map((row) => ({
+        id: Number(row.id),
+        key: row.key,
+        content: row.content,
+        kind: row.kind,
+        project: row.project ?? null,
+        repo: row.repo ?? null,
+        sourceSession: row.source_session ?? null,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      }));
+  }, []);
+}
+
 /**
- * Loads all five config sections from SQLite and workspace settings.
+ * Loads all config sections from SQLite and workspace settings.
  */
 export function loadConfigData(db, workspace) {
   const linkRows = db
@@ -65,8 +112,28 @@ export function loadConfigData(db, workspace) {
     enabled: !t.doneAt,
   }));
   const settings = safe(() => buildSettingsItems(workspace), []);
+  const loops = db
+    ? safe(
+        () => {
+          ensureLoopsSchema(db);
+          return listLoopTemplates(db);
+        },
+        safe(() => listLoopTemplates(db), []),
+      )
+    : [];
+  const postmortems = db
+    ? safe(
+        () => {
+          ensurePostmortemsSchema(db);
+          return listPostmortems(db);
+        },
+        safe(() => listPostmortems(db), []),
+      )
+    : [];
+  const memories = loadAllMemories(db);
+  const plans = db ? safe(() => listBatchPlans(db), []) : [];
 
-  return { links, projects, notes, reminders, settings };
+  return { links, projects, notes, reminders, settings, loops, postmortems, memories, plans };
 }
 
 function formatRowLabel(section, item) {
@@ -103,6 +170,30 @@ function formatRowLabel(section, item) {
             : String(item.value);
       return `${label}: ${val}`;
     }
+    case 'loops': {
+      const name = item.name ?? '(unnamed)';
+      const count = Array.isArray(item.steps) ? item.steps.length : 0;
+      return `${name} (${count} steps)`;
+    }
+    case 'postmortems': {
+      const kind = item.kind ?? 'postmortem';
+      const status = item.status ?? 'active';
+      const title = item.title ?? '(untitled)';
+      return `[${kind}/${status}] ${title}`;
+    }
+    case 'memories': {
+      const scope = item.repo
+        ? `repo:${item.repo}`
+        : item.project
+          ? `project:${item.project}`
+          : 'global';
+      return `(${scope}) ${item.key ?? '(unnamed)'}`;
+    }
+    case 'plans': {
+      const title = item.title ?? '(untitled)';
+      const count = Array.isArray(item.tasks) ? item.tasks.length : 0;
+      return `${title} (${count} tasks)`;
+    }
     default:
       return String(item.name ?? item.title ?? '');
   }
@@ -111,7 +202,7 @@ function formatRowLabel(section, item) {
 function SectionTabs({ section, data }) {
   return h(
     Box,
-    { ...BORDERS.panel, paddingX: 1, gap: 1 },
+    { ...BORDERS.panel, paddingX: 1, gap: 1, flexWrap: 'wrap' },
     CONFIG_SECTIONS.map((sec, idx) => {
       const active = sec === section;
       const count = Array.isArray(data[sec]) ? data[sec].length : 0;
@@ -206,6 +297,114 @@ function SectionDetail({ section, item }) {
           : null,
         item.hint ? h(Text, { color: THEME.textDim, wrap: 'wrap' }, item.hint) : null,
       );
+    case 'loops': {
+      const steps = Array.isArray(item.steps) ? item.steps : [];
+      const hardStops = Array.isArray(item.hardStops) ? item.hardStops : [];
+      const formatStep = (step, idx) => {
+        if (typeof step === 'string') return `${idx + 1}. ${step}`;
+        if (step && typeof step === 'object') {
+          const head = step.id ? `${step.id}: ` : '';
+          const body = step.prompt ?? JSON.stringify(step);
+          return `${idx + 1}. ${head}${body}`;
+        }
+        return `${idx + 1}. ${String(step)}`;
+      };
+      return h(
+        Box,
+        { flexDirection: 'column', gap: 1 },
+        h(Text, { bold: true, color: THEME.accent }, `#${item.id} ${item.name ?? '(unnamed)'}`),
+        item.description ? h(Text, { color: THEME.text, wrap: 'wrap' }, item.description) : null,
+        h(
+          Box,
+          { flexDirection: 'column' },
+          h(Text, { color: THEME.textMuted }, `Steps (${steps.length}):`),
+          steps.length > 0
+            ? steps.map((s, idx) =>
+                h(Text, { key: idx, color: THEME.text, wrap: 'wrap' }, `  ${formatStep(s, idx)}`),
+              )
+            : h(Text, { color: THEME.textDim }, '  (none)'),
+        ),
+        item.doneWhen ? h(Text, { color: THEME.text, wrap: 'wrap' }, `Done when: ${item.doneWhen}`) : null,
+        hardStops.length > 0
+          ? h(Text, { color: THEME.warning, wrap: 'wrap' }, `Hard stops: ${hardStops.join(', ')}`)
+          : null,
+        item.updatedAt ? h(Text, { color: THEME.textDim }, `Updated: ${item.updatedAt}`) : null,
+      );
+    }
+    case 'postmortems': {
+      const statusColor =
+        item.status === 'evaluated'
+          ? THEME.success
+          : item.status === 'archived'
+            ? THEME.textDim
+            : THEME.warning;
+      const scopeParts = [];
+      if (item.project) scopeParts.push(`Project: ${item.project}`);
+      if (item.repo) scopeParts.push(`Repo: ${item.repo}`);
+      if (item.goalId != null) scopeParts.push(`Goal: #${item.goalId}`);
+      if (item.loopId != null) scopeParts.push(`Loop: #${item.loopId}`);
+      return h(
+        Box,
+        { flexDirection: 'column', gap: 1 },
+        h(
+          Box,
+          { gap: 1 },
+          h(Text, { bold: true, color: THEME.accent }, `#${item.id}`),
+          h(Text, { color: statusColor }, `[${item.kind ?? 'postmortem'}/${item.status ?? 'active'}]`),
+        ),
+        h(Text, { bold: true, color: THEME.text, wrap: 'wrap' }, item.title ?? '(untitled)'),
+        scopeParts.length > 0 ? h(Text, { color: THEME.textDim }, scopeParts.join(' · ')) : null,
+        item.summary ? h(Text, { color: THEME.text, wrap: 'wrap' }, `Summary: ${item.summary}`) : null,
+        item.lesson ? h(Text, { color: THEME.success, wrap: 'wrap' }, `Lesson: ${item.lesson}`) : null,
+        item.updatedAt ? h(Text, { color: THEME.textDim }, `Updated: ${item.updatedAt}`) : null,
+      );
+    }
+    case 'memories': {
+      const scope = item.repo
+        ? `repo:${item.repo}`
+        : item.project
+          ? `project:${item.project}`
+          : 'global';
+      return h(
+        Box,
+        { flexDirection: 'column', gap: 1 },
+        h(Text, { bold: true, color: THEME.accent }, `#${item.id} ${item.key ?? '(unnamed)'}`),
+        h(Text, { color: THEME.textDim }, `Kind: ${item.kind || 'memory'} · Scope: ${scope}`),
+        h(Text, { color: THEME.text, wrap: 'wrap' }, item.content || '(empty)'),
+        item.updatedAt ? h(Text, { color: THEME.textDim }, `Updated: ${item.updatedAt}`) : null,
+      );
+    }
+    case 'plans': {
+      const tasks = Array.isArray(item.tasks) ? item.tasks : [];
+      const metaParts = [`Session: ${item.sessionId || '(unknown)'}`];
+      if (item.goalId != null) metaParts.push(`Goal: #${item.goalId}`);
+      if (item.project) metaParts.push(`Project: ${item.project}`);
+      return h(
+        Box,
+        { flexDirection: 'column', gap: 1 },
+        h(
+          Box,
+          { gap: 1 },
+          h(Text, { bold: true, color: THEME.accent }, item.title ?? '(untitled)'),
+          h(Text, { color: THEME.textDim }, '[read-only]'),
+        ),
+        h(Text, { color: THEME.textDim }, metaParts.join(' · ')),
+        h(
+          Box,
+          { flexDirection: 'column' },
+          h(Text, { color: THEME.textMuted }, `Tasks (${tasks.length}):`),
+          tasks.length > 0
+            ? tasks.map((t, idx) =>
+                h(
+                  Text,
+                  { key: t.id ?? idx, color: THEME.text, wrap: 'truncate-end' },
+                  `  Wave ${t.wave ?? 1}: ${t.title ?? '(untitled)'}`,
+                ),
+              )
+            : h(Text, { color: THEME.textDim }, '  (none)'),
+        ),
+      );
+    }
     default:
       return null;
   }
@@ -213,7 +412,7 @@ function SectionDetail({ section, item }) {
 
 function FormPane({ form, formError, textField, width }) {
   const titleAction = form.mode === 'add' ? 'Add' : 'Edit';
-  const singular = SECTION_LABELS[form.section].replace(/s$/, '');
+  const singular = SINGULAR_LABELS[form.section] ?? SECTION_LABELS[form.section].replace(/s$/, '');
   const maxRows = form.section === 'notes' ? 4 : 1;
   const innerWidth = Math.max(12, width - 4);
 
@@ -256,7 +455,7 @@ function FormPane({ form, formError, textField, width }) {
 }
 
 function ConfirmDeletePane({ section, item }) {
-  const singular = SECTION_LABELS[section].replace(/s$/, '');
+  const singular = SINGULAR_LABELS[section] ?? SECTION_LABELS[section].replace(/s$/, '');
   return h(
     Box,
     { flexDirection: 'column', gap: 1 },
@@ -268,7 +467,7 @@ function ConfirmDeletePane({ section, item }) {
 
 /**
  * Ink ConfigView component with h/l section switching and CRUD forms across
- * links, projects, notes, reminders, and workspace settings.
+ * links, projects, notes, reminders, settings, loops, postmortems, memories, and plans.
  */
 export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 96, height = 24 }) {
   const [section, setSection] = useState(CONFIG_SECTIONS[0]);
@@ -278,6 +477,10 @@ export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 9
     notes: 0,
     reminders: 0,
     settings: 0,
+    loops: 0,
+    postmortems: 0,
+    memories: 0,
+    plans: 0,
   });
   const [data, setData] = useState(() => loadConfigData(db, workspace));
   const [statusMessage, setStatusMessage] = useState('');
@@ -341,7 +544,8 @@ export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 9
       saveItem({ db, workspace }, form.section, form.item, nextValues);
       setForm(null);
       setFormError('');
-      setStatusMessage(`${form.mode === 'add' ? 'Added' : 'Saved'} ${form.section.replace(/s$/, '')}`);
+      const singular = SINGULAR_LABELS[form.section] ?? form.section.replace(/s$/, '');
+      setStatusMessage(`${form.mode === 'add' ? 'Added' : 'Saved'} ${singular.toLowerCase()}`);
       reload();
     } catch (err) {
       setForm((prev) => (prev ? { ...prev, values: nextValues } : prev));
@@ -359,7 +563,9 @@ export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 9
       if (input === 'y' || input === 'Y') {
         try {
           deleteItem({ db, workspace }, confirmDelete.section, confirmDelete.item);
-          setStatusMessage(`Deleted ${confirmDelete.section.replace(/s$/, '')}`);
+          const singular =
+            SINGULAR_LABELS[confirmDelete.section] ?? confirmDelete.section.replace(/s$/, '');
+          setStatusMessage(`Deleted ${singular.toLowerCase()}`);
           reload();
         } catch (err) {
           setStatusMessage(err?.message || String(err));
@@ -450,17 +656,41 @@ export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 9
         setStatusMessage('Settings are edit-only');
         return;
       }
+      if (section === 'plans') {
+        setStatusMessage('Plans are read-only');
+        return;
+      }
       openForm('add', section, null);
       return;
     }
     if (input === 'e') {
+      if (section === 'plans') {
+        setStatusMessage('Plans are read-only');
+        return;
+      }
       if (!currentItem) return;
       openForm('edit', section, currentItem);
+      return;
+    }
+    if (input === 'v') {
+      if (section === 'postmortems' && currentItem) {
+        try {
+          evaluateItem({ db, workspace }, 'postmortems', currentItem);
+          setStatusMessage(`Evaluated #${currentItem.id}`);
+          reload();
+        } catch (err) {
+          setStatusMessage(err?.message || String(err));
+        }
+      }
       return;
     }
     if (input === 'd') {
       if (section === 'settings') {
         setStatusMessage('Settings cannot be deleted');
+        return;
+      }
+      if (section === 'plans') {
+        setStatusMessage('Plans are read-only');
         return;
       }
       if (!currentItem) return;
@@ -564,7 +794,11 @@ export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 9
           ? 'h/l: section · j/k: move · e: edit · Space/Enter: toggle · r: refresh'
           : section === 'reminders'
             ? 'h/l: section · j/k: move · a: add · e: edit · d: del · Space/Enter: toggle'
-            : 'h/l: section · j/k: move · a: add · e: edit · d: del · r: refresh',
+            : section === 'postmortems'
+              ? 'h/l: section · j/k: move · a: add · e: edit · v: evaluate · d: del · r: refresh'
+              : section === 'plans'
+                ? 'h/l: section · j/k: move · r: refresh · (read-only)'
+                : 'h/l: section · j/k: move · a: add · e: edit · d: del · r: refresh',
       ),
       statusMessage ? h(Text, { color: THEME.success }, truncateText(statusMessage, 36)) : null,
     ),

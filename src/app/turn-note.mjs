@@ -173,6 +173,9 @@ export function buildTurnNote({
   goal = null,
   priorSessions = [],
   memoriesBlock = '',
+  postmortemsBlock = '',
+  loop = null,
+  loopTemplate = null,
 } = {}) {
   let note = '';
 
@@ -216,6 +219,51 @@ export function buildTurnNote({
 
   if (memoriesBlock && String(memoriesBlock).trim() !== '') {
     note += `\n\n${String(memoriesBlock).trim()}`;
+  }
+
+  if (loop && typeof loop === 'object') {
+    const tpl = loopTemplate || loop.template || null;
+    const loopLines = [];
+    if (tpl?.name) {
+      loopLines.push(
+        `Template: ${clipText(tpl.name, 120)}${tpl.description ? ` — ${clipText(tpl.description, 160)}` : ''}`,
+      );
+    }
+    const stepIdx = loop.currentStep ?? 0;
+    const steps = Array.isArray(tpl?.steps) ? tpl.steps : [];
+    const stepEntry =
+      typeof stepIdx === 'number'
+        ? steps[stepIdx]
+        : steps.find((s) => s?.id === stepIdx || s?.name === stepIdx);
+    const stepLabel = stepEntry
+      ? typeof stepEntry === 'string'
+        ? stepEntry
+        : stepEntry.id ?? stepEntry.name ?? stepEntry.title ?? stepEntry.prompt ?? String(stepIdx)
+      : null;
+    loopLines.push(
+      stepLabel
+        ? `Current step: ${stepIdx} (${clipText(stepLabel, 140)})`
+        : `Current step: ${stepIdx}`,
+    );
+    if (typeof loop.consecutiveFailures === 'number' && loop.consecutiveFailures > 0) {
+      loopLines.push(`Consecutive failures: ${loop.consecutiveFailures}`);
+    }
+    if (tpl?.doneWhen && String(tpl.doneWhen).trim() !== '') {
+      loopLines.push(`Loop done when: ${clipText(tpl.doneWhen, 240)}`);
+    }
+    if (loop.coordinatorSessionId) {
+      loopLines.push(`Coordinator session: ${loop.coordinatorSessionId}`);
+    }
+    if (loop.state && typeof loop.state === 'object' && Object.keys(loop.state).length > 0) {
+      loopLines.push(`Loop state: ${clipText(JSON.stringify(loop.state), 240)}`);
+    }
+    if (loopLines.length > 0) {
+      note += `\n\nLoop context:\n${loopLines.join('\n')}`;
+    }
+  }
+
+  if (postmortemsBlock && String(postmortemsBlock).trim() !== '') {
+    note += `\n\n${String(postmortemsBlock).trim()}`;
   }
 
   note += skillNote(workspace, prompt);

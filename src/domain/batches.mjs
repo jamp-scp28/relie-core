@@ -383,3 +383,37 @@ export function buildBatchWakePrompt(batch) {
   );
   return lines.join('\n');
 }
+
+/**
+ * Prompt rule instructing batch reviewers to emit a machine-parseable final verdict line.
+ */
+export const REVIEW_RESULT_RULE =
+  'End your response with a final line in the exact format `RESULT: <TOKEN>`, ' +
+  'where `<TOKEN>` is one of `APPROVE`, `APPROVE_WITH_NOTES`, or `NEEDS_FIX`.';
+
+const PASSING_REVIEW_RESULTS = new Set(['APPROVE', 'APPROVE_WITH_NOTES']);
+
+/**
+ * Parses the final `RESULT: <TOKEN>` line from a batch review response.
+ * Only `APPROVE` and `APPROVE_WITH_NOTES` pass (`verdict: 'pass'`); all other
+ * tokens or missing/unparseable results map to `verdict: 'needs_fix'`.
+ * @param {string} text
+ * @returns {{ result: string | null, verdict: 'pass' | 'needs_fix', pass: boolean }}
+ */
+export function parseReviewResult(text) {
+  const lines = String(text ?? '').split(/\r?\n/);
+  let result = null;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const match = /^(?:[*_`>\-\s]*)RESULT\s*:\s*[*_`]*([A-Za-z][A-Za-z0-9_]*)/i.exec(lines[i].trim());
+    if (match) {
+      result = match[1].toUpperCase();
+      break;
+    }
+  }
+  const pass = result !== null && PASSING_REVIEW_RESULTS.has(result);
+  return {
+    result,
+    verdict: pass ? 'pass' : 'needs_fix',
+    pass,
+  };
+}

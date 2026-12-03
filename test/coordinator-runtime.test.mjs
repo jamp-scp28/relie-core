@@ -1,0 +1,369 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { createFixture } from './fixtures/schema.mjs';
+import { buildTurnNote } from '../src/app/turn-note.mjs';
+import { planGoal, planGoals } from '../src/app/autopilot.mjs';
+import { runWorker } from '../src/app/worker.mjs';
+import { addGoal, getGoal, setGoalStatus, updateGoal } from '../src/infra/db/goals.mjs';
+import {
+  attachGoalLoop,
+  createLoopTemplate,
+  ensureLoopsSchema,
+  getGoalLoop,
+  updateGoalLoopState,
+} from '../src/infra/db/loops.mjs';
+import {
+  createPostmortem,
+  ensurePostmortemsSchema,
+  listPostmortems,
+} from '../src/infra/db/postmortems.mjs';
+import { saveTurnProposals } from '../src/infra/db/board.mjs';
+import { addTurn, createSession } from '../src/infra/db/sessions.mjs';
+import { createStandaloneApi } from '../src/infra/standalone-api.mjs';
+
+function makeTempWorkspace(prefix = 'relie-coord-rt-') {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function makeFakeRunner({ delayMs = 5, onSend = null } = {}) {
+  let inFlight = 0;
+  const sent = [];
+
+  return {
+    sent,
+    busy: () => inFlight > 0,
+    stop: () => true,
+    getQueue: () => [],
+    removeQueueItem: () => [],
+    send: async (id, prompt, opts = {}) => {
+      inFlight += 1;
+      sent.push({ id, prompt, opts });
+      try {
+        if (delayMs > 0) {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
+        if (onSend) {
+          return (await onSend({ id, prompt, opts })) ?? { status: 'idle', code: 0 };
+        }
+        return { status: 'idle', code: 0 };
+      } finally {
+        inFlight -= 1;
+      }
+    },
+  };
+}
+
+function seedLoopGoal(
+  db,
+  {
+    title = 'Ship coordinator runtime',
+    project = 'relie',
+    steps = [{ id: 'plan', prompt: 'Plan next step' }, { id: 'verify', prompt: 'Run tests' }],
+    hardStops = ['--force'],
+    autopilot = true,
+  } = {},
+) {
+  ensureLoopsSchema(db);
+  ensurePostmortemsSchema(db);
+
+  const template = createLoopTemplate(db, {
+    name: `tpl-${Math.random().toString(36).slice(2, 8)}`,
+    description: 'Standard delivery loop',
+    steps,
+    doneWhen: 'All checks pass',
+    hardStops,
+  });
+
+  const goalId = addGoal(db, {
+    project,
+    title,
+    doneWhen: 'All checks pass',
+  });
+  if (autopilot) {
+    updateGoal(db, goalId, { autopilot: true });
+  }
+  const loop = attachGoalLoop(db, {
+    goalId,
+    templateId: template.id,
+    currentStep: 0,
+  });
+  return { goalId, template, loop };
+}
+
+describe('coordinator runtime wiring', () => {
+  it('buildTurnNote renders loop context and postmortemsBlock when provided', () => {
+    const note = buildTurnNote({
+      goal: { id: 7, status: 'working', title: 'Stabilize worker' },
+      loop: {
+        goalId: 7,
+        templateId: 1,
+        coordinatorSessionId: 'sess-coord-1',
+        currentStep: 1,
+        consecutiveFailures: 1,
+        state: { attempt: 2 },
+      },
+      loopTemplate: {
+        id: 1,
+        name: 'triage-loop',
+        description: 'Triage and fix',
+        steps: [{ id: 'scan' }, { id: 'fix', prompt: 'Apply minimal fix' }],
+        doneWhen: 'Green suite',
+      },
+      postmortemsBlock: '## Postmortems\n- (project:relie) [postmortem] Flaky lock: Reclaim stale lock',
+    });
+
+    assert.match(note, /Loop context:/);
+    assert.match(note, /Template: triage-loop — Triage and fix/);
+    assert.match(note, /Current step: 1 \(fix\)/);
+    assert.match(note, /Consecutive failures: 1/);
+    assert.match(note, /Loop done when: Green suite/);
+    assert.match(note, /Coordinator session: sess-coord-1/);
+    assert.match(note, /Loop state: \{"attempt":2\}/);
+    assert.match(note, /## Postmortems\n- \(project:relie\) \[postmortem\] Flaky lock/);
+  });
+
+  it('standalone-api injects loop context + DB postmortems into goal turns and records postmortem on reopenGoal', async () => {
+    const db = createFixture();
+    const runner = makeFakeRunner();
+    try {
+      const { goalId, template } = seedLoopGoal(db, { project: 'Engineering' });
+      createPostmortem(db, {
+        goalId,
+        loopId: template.id,
+        project: 'Engineering',
+        kind: 'gotcha',
+        title: 'Watch out for stale locks',
+        summary: 'Always check worker.lock age',
+        status: 'active',
+      });
+
+      const api = createStandaloneApi({ db, runner });
+      await api.startForGoal(goalId, { prompt: 'Run verification step' });
+
+      assert.equal(runner.sent.length, 1);
+      const sentNote = runner.sent[0].opts.note;
+      assert.match(sentNote, /Loop context:/);
+      assert.match(sentNote, /Current step: 0 \(plan\)/);
+      assert.match(sentNote, /## Postmortems/);
+      assert.match(sentNote, /Watch out for stale locks/);
+
+      // Close and reopen the goal -> should record a postmortem in DB
+      await api.updateGoal(goalId, { status: 'done' });
+      const reopened = await api.reopenGoal(goalId, 'Regression in worker lock');
+      assert.equal(reopened.ok, true);
+      assert.equal(reopened.goal.status, 'reopened');
+      assert.ok(reopened.postmortem);
+
+      const postmortems = listPostmortems(db, { goalId });
+      assert.equal(postmortems.length, 2);
+      assert.equal(postmortems[0].kind, 'postmortem');
+      assert.match(postmortems[0].title, /Goal #\d+ reopened/);
+      assert.equal(postmortems[0].summary, 'Regression in worker lock');
+      assert.equal(postmortems[0].loopId, template.id);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('autopilot pauses on hard stops and consecutiveFailures >= 2, and schedules coordinator when no steps exist', () => {
+    const db = createFixture();
+    try {
+      const { goalId } = seedLoopGoal(db, { hardStops: ['--force'] });
+
+      // No proposals yet on a loop-attached goal -> schedule coordinator run (proposalId: null)
+      let plan = planGoal(db, goalId, 'open');
+      assert.deepEqual(plan, { goalId, type: 'run', proposalId: null, reason: null });
+
+      // Hard stop on step proposal -> pause
+      createSession(db, { id: 's-step', title: 'Step', engine: 'claude', project: 'relie', goalId });
+      saveTurnProposals(db, { sessionId: 's-step', steps: ['[Next] git push --force origin main'] });
+      plan = planGoal(db, goalId, 'open');
+      assert.equal(plan.type, 'pause');
+      assert.match(plan.reason, /hard stop matched/);
+
+      // Clear proposals and set consecutiveFailures >= 2 -> pause
+      db.prepare('DELETE FROM proposals WHERE goal_id = ?1').run(goalId);
+      updateGoalLoopState(db, goalId, { consecutiveFailures: 2 });
+      plan = planGoal(db, goalId, 'open');
+      assert.equal(plan.type, 'pause');
+      assert.match(plan.reason, /2 consecutive failures/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('worker reuses lasting coordinator_session_id across turns and injects loop + postmortem context into spawned goal turn', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      const { goalId } = seedLoopGoal(db, { project: 'relie' });
+      createPostmortem(db, {
+        goalId,
+        project: 'relie',
+        kind: 'lesson',
+        title: 'Keep tests deterministic',
+        summary: 'Use in-memory fixture',
+        status: 'active',
+      });
+
+      let turnCount = 0;
+      const runner = makeFakeRunner({
+        onSend: async ({ id, prompt }) => {
+          if (prompt.includes('You are the goal loop coordinator')) {
+            turnCount += 1;
+            const decision =
+              turnCount === 1
+                ? { action: 'continue', step: 1, nextPrompt: 'Run unit tests', reason: 'Step 1 ready' }
+                : { action: 'continue', step: 1, nextPrompt: '', reason: 'Waiting on verification' };
+            addTurn(db, {
+              session: id,
+              role: 'assistant',
+              text: `<loop-decision>${JSON.stringify(decision)}</loop-decision>`,
+            });
+          } else {
+            addTurn(db, {
+              session: id,
+              role: 'assistant',
+              text: 'Unit tests passed.',
+            });
+          }
+          return { status: 'idle', code: 0 };
+        },
+      });
+
+      // Tick 1: creates coordinator session, persists coordinator_session_id, spawns worker goal turn
+      await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        whenIdleOpts: { pollMs: 5, settleMs: 10 },
+        stdout: { write: () => {} },
+      });
+
+      const loopAfterTick1 = getGoalLoop(db, goalId);
+      assert.ok(loopAfterTick1.coordinatorSessionId);
+      assert.equal(loopAfterTick1.currentStep, 1);
+      assert.equal(loopAfterTick1.consecutiveFailures, 0);
+      assert.equal(runner.sent.length, 2);
+      assert.equal(runner.sent[0].id, loopAfterTick1.coordinatorSessionId);
+      assert.match(runner.sent[0].prompt, /Keep tests deterministic/);
+      assert.equal(runner.sent[1].prompt, 'Run unit tests');
+      assert.match(runner.sent[1].opts.note, /Loop context:/);
+      assert.match(runner.sent[1].opts.note, /Coordinator session:/);
+      assert.match(runner.sent[1].opts.note, /Keep tests deterministic/);
+
+      // Tick 2: reuses the exact same coordinator_session_id via sendMessage
+      await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        whenIdleOpts: { pollMs: 5, settleMs: 10 },
+        stdout: { write: () => {} },
+      });
+
+      const loopAfterTick2 = getGoalLoop(db, goalId);
+      assert.equal(loopAfterTick2.coordinatorSessionId, loopAfterTick1.coordinatorSessionId);
+      assert.equal(runner.sent.length, 3);
+      assert.equal(runner.sent[2].id, loopAfterTick1.coordinatorSessionId);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('worker pauses goal on hard stop decision from coordinator', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      const { goalId } = seedLoopGoal(db);
+      const runner = makeFakeRunner({
+        onSend: async ({ id }) => {
+          addTurn(db, {
+            session: id,
+            role: 'assistant',
+            text: '<loop-decision>{"action":"continue","step":1,"nextPrompt":"git merge feature-branch","reason":"Ready to merge"}</loop-decision>',
+          });
+          return { status: 'idle', code: 0 };
+        },
+      });
+
+      const logs = [];
+      await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        whenIdleOpts: { pollMs: 5, settleMs: 10 },
+        stdout: { write: (s) => logs.push(s) },
+      });
+
+      // Only the coordinator ran; the merge prompt was NOT dispatched
+      assert.equal(runner.sent.length, 1);
+      const loop = getGoalLoop(db, goalId);
+      assert.equal(loop.state.paused, true);
+      assert.match(loop.state.pauseReason, /hard stop matched/);
+      assert.equal(getGoal(db, goalId).status, 'blocked');
+      assert.equal(planGoals(db)[0].type, 'pause');
+      assert.ok(logs.some((l) => l.includes('paused')));
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('worker pauses goal after consecutiveFailures >= 2', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      const { goalId } = seedLoopGoal(db);
+      const runner = makeFakeRunner({
+        onSend: async ({ id }) => {
+          addTurn(db, {
+            session: id,
+            role: 'assistant',
+            text: '<loop-decision>{"action":"retry","step":0,"reason":"Transient flake"}</loop-decision>',
+          });
+          return { status: 'idle', code: 0 };
+        },
+      });
+
+      // First failure: consecutiveFailures becomes 1, goal stays open
+      await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        whenIdleOpts: { pollMs: 5, settleMs: 10 },
+        stdout: { write: () => {} },
+      });
+      let loop = getGoalLoop(db, goalId);
+      assert.equal(loop.consecutiveFailures, 1);
+      assert.notEqual(getGoal(db, goalId).status, 'blocked');
+
+      // Second consecutive failure: consecutiveFailures becomes 2 -> pauses & blocks
+      await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        whenIdleOpts: { pollMs: 5, settleMs: 10 },
+        stdout: { write: () => {} },
+      });
+      loop = getGoalLoop(db, goalId);
+      assert.equal(loop.consecutiveFailures, 2);
+      assert.equal(loop.state.paused, true);
+      assert.match(loop.state.pauseReason, /2 consecutive failures/);
+      assert.equal(getGoal(db, goalId).status, 'blocked');
+      assert.equal(planGoals(db)[0].type, 'pause');
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});

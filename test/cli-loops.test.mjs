@@ -1,0 +1,336 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import { HELP_TEXT, parseCliArgs } from '../src/api/cli/args.mjs';
+import { isReadOnlyCommand } from '../src/api/cli/commands.mjs';
+import { runCli } from '../src/api/cli/index.mjs';
+import { addGoal } from '../src/infra/db/goals.mjs';
+import { getGoalLoop } from '../src/infra/db/loops.mjs';
+import { openDb } from '../src/infra/db/mod.mjs';
+import { createFixture, SCHEMA_SQL, SCHEMA_VERSION } from './fixtures/schema.mjs';
+
+function makeStream() {
+  let buf = '';
+  return {
+    write(chunk) {
+      buf += String(chunk);
+    },
+    toString() {
+      return buf;
+    },
+  };
+}
+
+async function invoke(db, argv, extra = {}) {
+  const stdout = makeStream();
+  const stderr = makeStream();
+  const code = await runCli(argv, { db, stdout, stderr, ...extra });
+  return { code, stdout: stdout.toString(), stderr: stderr.toString() };
+}
+
+describe('CLI loop and postmortem args & readonly classification', () => {
+  it('registers loop and postmortem in HELP_TEXT, parseCliArgs, and isReadOnlyCommand', () => {
+    assert.match(HELP_TEXT, /loop list\|show\|add\|edit\|rm\|attach <goalId> <loop>/);
+    assert.match(HELP_TEXT, /postmortem list\|add\|edit\|evaluate\|rm/);
+
+    assert.equal(isReadOnlyCommand(['loop', 'list']), true);
+    assert.equal(isReadOnlyCommand(['loop', 'show']), true);
+    assert.equal(isReadOnlyCommand(['loop', 'add']), false);
+    assert.equal(isReadOnlyCommand(['loop', 'edit']), false);
+    assert.equal(isReadOnlyCommand(['loop', 'rm']), false);
+    assert.equal(isReadOnlyCommand(['loop', 'attach']), false);
+
+    assert.equal(isReadOnlyCommand(['postmortem', 'list']), true);
+    assert.equal(isReadOnlyCommand(['postmortem', 'add']), false);
+    assert.equal(isReadOnlyCommand(['postmortem', 'edit']), false);
+    assert.equal(isReadOnlyCommand(['postmortem', 'evaluate']), false);
+    assert.equal(isReadOnlyCommand(['postmortem', 'rm']), false);
+
+    const loopAdd = parseCliArgs([
+      'loop',
+      'add',
+      'triage',
+      '--description',
+      'Triage issues',
+      '--steps',
+      'scan,act',
+      '--done-when',
+      'Inbox empty',
+      '--hard-stops',
+      '["failures>=3"]',
+      '--json',
+    ]);
+    assert.deepEqual(loopAdd.positionals, ['loop', 'add', 'triage']);
+    assert.equal(loopAdd.values.description, 'Triage issues');
+    assert.equal(loopAdd.values.steps, 'scan,act');
+    assert.equal(loopAdd.values['done-when'], 'Inbox empty');
+    assert.equal(loopAdd.values['hard-stops'], '["failures>=3"]');
+    assert.equal(loopAdd.values.json, true);
+
+    const pmAdd = parseCliArgs([
+      'postmortem',
+      'add',
+      'Missed lock',
+      '--kind',
+      'gotcha',
+      '--project',
+      'relie',
+      '--repo',
+      'relie-core',
+      '--goal',
+      '7',
+      '--loop',
+      'triage',
+      '--summary',
+      'Forgot lock',
+      '--lesson',
+      'Always lock',
+      '--status',
+      'active',
+    ]);
+    assert.deepEqual(pmAdd.positionals, ['postmortem', 'add', 'Missed lock']);
+    assert.equal(pmAdd.values.kind, 'gotcha');
+    assert.equal(pmAdd.values.project, 'relie');
+    assert.equal(pmAdd.values.repo, 'relie-core');
+    assert.equal(pmAdd.values.goal, '7');
+    assert.equal(pmAdd.values.loop, 'triage');
+    assert.equal(pmAdd.values.summary, 'Forgot lock');
+    assert.equal(pmAdd.values.lesson, 'Always lock');
+    assert.equal(pmAdd.values.status, 'active');
+  });
+});
+
+describe('CLI loop commands', () => {
+  it('supports list, add, show, edit, attach, and rm in text and --json modes', async () => {
+    const db = createFixture();
+    try {
+      const empty = await invoke(db, ['loop', 'list']);
+      assert.equal(empty.code, 0);
+      assert.equal(empty.stdout, '(no loops)\n');
+
+      const emptyJson = await invoke(db, ['loop', 'list', '--json']);
+      assert.equal(emptyJson.code, 0);
+      assert.deepEqual(JSON.parse(emptyJson.stdout), []);
+
+      const added = await invoke(db, [
+        'loop',
+        'add',
+        'build-verify',
+        '--description',
+        'Build and test',
+        '--steps',
+        '[{"id":"build","prompt":"Run build"},{"id":"test","prompt":"Run tests"}]',
+        '--done-when',
+        'All tests pass',
+        '--hard-stops',
+        'consecutive_failures>=3,budget_exceeded',
+        '--json',
+      ]);
+      assert.equal(added.code, 0, added.stderr);
+      const created = JSON.parse(added.stdout);
+      assert.equal(created.name, 'build-verify');
+      assert.equal(created.description, 'Build and test');
+      assert.deepEqual(created.steps, [
+        { id: 'build', prompt: 'Run build' },
+        { id: 'test', prompt: 'Run tests' },
+      ]);
+      assert.equal(created.doneWhen, 'All tests pass');
+      assert.deepEqual(created.hardStops, ['consecutive_failures>=3', 'budget_exceeded']);
+
+      const dup = await invoke(db, ['loop', 'add', 'BUILD-VERIFY']);
+      assert.equal(dup.code, 1);
+      assert.match(dup.stderr, /already exists/);
+
+      const listed = await invoke(db, ['loop', 'list']);
+      assert.equal(listed.code, 0);
+      assert.match(listed.stdout, /#1 build-verify \(2 steps\)  Build and test/);
+
+      const shown = await invoke(db, ['loop', 'show', 'build-verify']);
+      assert.equal(shown.code, 0);
+      assert.match(shown.stdout, /#1 build-verify/);
+      assert.match(shown.stdout, /done_when: All tests pass/);
+      assert.match(shown.stdout, /build: Run build -> test: Run tests/);
+
+      const shownJson = await invoke(db, ['loop', 'show', '1', '--json']);
+      assert.equal(shownJson.code, 0);
+      assert.equal(JSON.parse(shownJson.stdout).id, created.id);
+
+      const edited = await invoke(db, [
+        'loop',
+        'edit',
+        'build-verify',
+        '--description',
+        'Updated desc',
+        '--steps',
+        'lint,build,test',
+        '--json',
+      ]);
+      assert.equal(edited.code, 0, edited.stderr);
+      const updated = JSON.parse(edited.stdout);
+      assert.equal(updated.description, 'Updated desc');
+      assert.deepEqual(updated.steps, ['lint', 'build', 'test']);
+
+      const goalId = addGoal(db, { project: 'relie', title: 'Ship loops' });
+      const attached = await invoke(db, ['loop', 'attach', String(goalId), 'build-verify', '--json']);
+      assert.equal(attached.code, 0, attached.stderr);
+      const goalLoop = JSON.parse(attached.stdout);
+      assert.equal(goalLoop.goalId, goalId);
+      assert.equal(goalLoop.templateId, created.id);
+      assert.deepEqual(getGoalLoop(db, goalId), goalLoop);
+
+      // Removing a template attached to a goal returns a clean CLI error
+      const blockedRm = await invoke(db, ['loop', 'rm', 'build-verify']);
+      assert.equal(blockedRm.code, 1);
+      assert.match(blockedRm.stderr, /still attached/);
+
+      // Adding and removing an unattached template succeeds
+      const tempAdd = await invoke(db, ['loop', 'add', 'temp-loop']);
+      assert.equal(tempAdd.code, 0);
+      assert.match(tempAdd.stdout, /Added loop #\d+ "temp-loop"/);
+
+      const removed = await invoke(db, ['loop', 'rm', 'temp-loop', '--json']);
+      assert.equal(removed.code, 0, removed.stderr);
+      assert.deepEqual(JSON.parse(removed.stdout), { id: 2, name: 'temp-loop', deleted: true });
+
+      const missingShow = await invoke(db, ['loop', 'show', 'temp-loop']);
+      assert.equal(missingShow.code, 1);
+      assert.match(missingShow.stderr, /Loop not found/);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('CLI postmortem commands', () => {
+  it('supports list, add, edit, evaluate, and rm in text and --json modes', async () => {
+    const db = createFixture();
+    try {
+      const empty = await invoke(db, ['postmortem', 'list']);
+      assert.equal(empty.code, 0);
+      assert.equal(empty.stdout, '(no postmortems)\n');
+
+      const goalId = addGoal(db, { project: 'relie', title: 'Stabilize worker' });
+      await invoke(db, ['loop', 'add', 'worker-loop']);
+
+      const add1 = await invoke(db, [
+        'postmortem',
+        'add',
+        'Lock',
+        'timeout',
+        '--kind',
+        'gotcha',
+        '--project',
+        'relie',
+        '--repo',
+        'relie-core',
+        '--goal',
+        String(goalId),
+        '--loop',
+        'worker-loop',
+        '--summary',
+        'SQLite busy_timeout was too short',
+        '--lesson',
+        'Set busy_timeout = 5000',
+        '--json',
+      ]);
+      assert.equal(add1.code, 0, add1.stderr);
+      const pm1 = JSON.parse(add1.stdout);
+      assert.equal(pm1.title, 'Lock timeout');
+      assert.equal(pm1.kind, 'gotcha');
+      assert.equal(pm1.status, 'active');
+      assert.equal(pm1.goalId, goalId);
+      assert.equal(pm1.loopId, 1);
+      assert.equal(pm1.project, 'relie');
+      assert.equal(pm1.repo, 'relie-core');
+
+      const add2 = await invoke(db, [
+        'postmortem',
+        'add',
+        'Check stderr on failure',
+        '--kind',
+        'lesson',
+        '--project',
+        'other',
+      ]);
+      assert.equal(add2.code, 0, add2.stderr);
+      assert.match(add2.stdout, /Added lesson #2: Check stderr on failure/);
+
+      const filtered = await invoke(db, [
+        'postmortem',
+        'list',
+        '--project',
+        'relie',
+        '--kind',
+        'gotcha',
+        '--loop',
+        'worker-loop',
+        '--json',
+      ]);
+      assert.equal(filtered.code, 0, filtered.stderr);
+      const rows = JSON.parse(filtered.stdout);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].id, pm1.id);
+
+      const edited = await invoke(db, [
+        'postmortem',
+        'edit',
+        String(pm1.id),
+        '--summary',
+        'Updated summary',
+        '--json',
+      ]);
+      assert.equal(edited.code, 0, edited.stderr);
+      assert.equal(JSON.parse(edited.stdout).summary, 'Updated summary');
+
+      const evaluated = await invoke(db, [
+        'postmortem',
+        'evaluate',
+        String(pm1.id),
+        '--lesson',
+        'Always set busy_timeout = 5000',
+        '--json',
+      ]);
+      assert.equal(evaluated.code, 0, evaluated.stderr);
+      const evalRow = JSON.parse(evaluated.stdout);
+      assert.equal(evalRow.status, 'evaluated');
+      assert.equal(evalRow.lesson, 'Always set busy_timeout = 5000');
+
+      const listText = await invoke(db, ['postmortem', 'list', '--status', 'evaluated']);
+      assert.equal(listText.code, 0, listText.stderr);
+      assert.match(listText.stdout, /#1 \[gotcha\/evaluated\] Lock timeout \(repo:relie-core\)/);
+
+      const rm = await invoke(db, ['postmortem', 'rm', String(pm1.id), '--json']);
+      assert.equal(rm.code, 0, rm.stderr);
+      assert.deepEqual(JSON.parse(rm.stdout), { id: pm1.id, deleted: true });
+
+      const missingEdit = await invoke(db, ['postmortem', 'edit', String(pm1.id), '--title', 'x']);
+      assert.equal(missingEdit.code, 1);
+      assert.match(missingEdit.stderr, /not found/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('handles readonly file-backed DBs gracefully when loop/postmortem tables do not exist yet', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relie-cli-loops-ro-'));
+    const dbFile = join(dir, 'relie.db');
+    try {
+      const seed = openDb(dbFile);
+      seed.exec(SCHEMA_SQL);
+      seed.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      seed.close();
+
+      const loopList = await invoke(null, ['loop', 'list', '--db', dbFile, '--json']);
+      assert.equal(loopList.code, 0, loopList.stderr);
+      assert.deepEqual(JSON.parse(loopList.stdout), []);
+
+      const pmList = await invoke(null, ['postmortem', 'list', '--db', dbFile, '--json']);
+      assert.equal(pmList.code, 0, pmList.stderr);
+      assert.deepEqual(JSON.parse(pmList.stdout), []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

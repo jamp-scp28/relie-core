@@ -54,6 +54,18 @@ import {
   upsertMemory,
 } from './db/memories.mjs';
 import {
+  attachGoalLoop,
+  ensureLoopsSchema,
+  getGoalLoop,
+  getLoopTemplate,
+} from './db/loops.mjs';
+import {
+  createPostmortem as createPostmortemDb,
+  ensurePostmortemsSchema,
+  formatPostmortemsBlock,
+  listPostmortems as listPostmortemsDb,
+} from './db/postmortems.mjs';
+import {
   addTask as addTaskDb,
   deleteTask as deleteTaskDb,
   updateTask as updateTaskDb,
@@ -579,12 +591,70 @@ export function createStandaloneApi({
       }
     }
     let memoriesBlock = '';
+    const repos = linked.flatMap((l) => [l?.name, l?.path]).filter(Boolean);
     try {
       ensureMemoriesSchema(db);
-      const repos = linked.flatMap((l) => [l?.name, l?.path]).filter(Boolean);
       memoriesBlock = formatMemoriesBlock(listMemoriesDb(db, { project, repos }));
     } catch {
       memoriesBlock = '';
+    }
+
+    let loop = null;
+    let loopTemplate = null;
+    let postmortemsBlock = '';
+    if (goal && includeGoalContext) {
+      try {
+        ensureLoopsSchema(db);
+        loop = getGoalLoop(db, goal.id);
+        if (loop) {
+          loopTemplate = getLoopTemplate(db, loop.templateId);
+        }
+      } catch {
+        loop = null;
+        loopTemplate = null;
+      }
+
+      try {
+        ensurePostmortemsSchema(db);
+        const seenIds = new Set();
+        const combined = [];
+        const addRows = (rows) => {
+          for (const row of rows) {
+            if (!seenIds.has(row.id)) {
+              seenIds.add(row.id);
+              combined.push(row);
+            }
+          }
+        };
+        addRows(
+          listPostmortemsDb(db, {
+            goalId: goal.id,
+            status: ['active', 'evaluated'],
+            limit: 10,
+          }),
+        );
+        for (const repo of repos) {
+          addRows(
+            listPostmortemsDb(db, {
+              repo,
+              status: ['active', 'evaluated'],
+              limit: 5,
+            }),
+          );
+        }
+        if (project) {
+          addRows(
+            listPostmortemsDb(db, {
+              project,
+              status: ['active', 'evaluated'],
+              limit: 5,
+            }),
+          );
+        }
+        postmortemsBlock = formatPostmortemsBlock(combined);
+      } catch {
+        postmortemsBlock = '';
+      }
     }
 
     const note = buildTurnNoteImpl({
@@ -596,6 +666,9 @@ export function createStandaloneApi({
       goal: includeGoalContext ? goal : null,
       priorSessions,
       memoriesBlock,
+      postmortemsBlock,
+      loop,
+      loopTemplate,
     });
     return { dirs, note };
   };
@@ -856,7 +929,7 @@ export function createStandaloneApi({
       };
     },
 
-    createSession: async ({ prompt, engine = null, project = null, model = null, dirs = null } = {}) => {
+    createSession: async ({ prompt, engine = null, project = null, model = null, dirs = null, loopId = null } = {}) => {
       if (typeof prompt !== 'string' || prompt.trim() === '') {
         throw new RelieApiError('Prompt must be a non-empty string', 400);
       }
@@ -865,6 +938,13 @@ export function createStandaloneApi({
       const now = new Date().toISOString();
       const goalTitle = parseGoalPrompt(prompt);
       const goalId = goalTitle ? addGoal(db, { project, title: goalTitle, now }) : null;
+      if (goalId != null && loopId != null) {
+        ensureLoopsSchema(db);
+        const tpl = getLoopTemplate(db, loopId);
+        if (tpl) {
+          attachGoalLoop(db, { goalId, templateId: tpl.id, now });
+        }
+      }
       const id = `sess-${randomUUID()}`;
       const resolvedModel = resolveModelFor(resolvedEngine, model);
       const title = deriveTitle(prompt);
@@ -1005,7 +1085,30 @@ export function createStandaloneApi({
       if (!ok) {
         throw new RelieApiError(`Cannot reopen goal #${goal.id}`, 400);
       }
-      return { ok: true, goal: getGoal(db, goal.id) };
+      let loopId = null;
+      try {
+        ensureLoopsSchema(db);
+        loopId = getGoalLoop(db, goal.id)?.templateId ?? null;
+      } catch {
+        loopId = null;
+      }
+      let postmortem = null;
+      try {
+        ensurePostmortemsSchema(db);
+        const cleanReason = typeof reason === 'string' ? reason.trim() : String(reason ?? '').trim();
+        postmortem = createPostmortemDb(db, {
+          goalId: goal.id,
+          loopId,
+          project: goal.project ?? null,
+          kind: 'postmortem',
+          title: goal.title ? `Goal #${goal.id} reopened: ${goal.title}` : `Goal #${goal.id} reopened`,
+          summary: cleanReason || 'Goal reopened',
+          status: 'active',
+        });
+      } catch {
+        postmortem = null;
+      }
+      return { ok: true, goal: getGoal(db, goal.id), postmortem };
     },
 
     approveProposal: async (id, { details = null, engine = null } = {}) => {
