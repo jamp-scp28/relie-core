@@ -52,7 +52,8 @@ export function extractExpectedResult(text) {
   return out.join('\n').trim();
 }
 
-function splitRow(line) {
+/** Splits a Markdown table row into trimmed cells (`\|` and pipes inside `code` stay in their cell). */
+export function splitRow(line) {
   let t = line.trim();
   if (t.startsWith('|')) t = t.slice(1);
   if (t.endsWith('|')) t = t.slice(0, -1);
@@ -62,6 +63,10 @@ function splitRow(line) {
   let inCode = false;
   for (const ch of t) {
     if (ch === '`') inCode = !inCode;
+    if (ch === '|' && cur.endsWith('\\')) {
+      cur = `${cur.slice(0, -1)}|`;
+      continue;
+    }
     if (ch === '|' && !inCode) {
       cells.push(cur.trim());
       cur = '';

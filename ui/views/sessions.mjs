@@ -3,6 +3,8 @@ import { Box, Text, useInput } from 'ink';
 import { renderMarkdownCached } from '../../src/app/markdown.mjs';
 import { readActivity } from '../../src/infra/activity.mjs';
 import { getTurns } from '../../src/infra/db/sessions.mjs';
+import { listBatchPlans } from '../../src/app/batch-draft.mjs';
+import { SuggestionList, useCompletion, useCompletionSources } from '../completion.mjs';
 
 const STATUS_COLORS = {
   working: 'green',
@@ -158,8 +160,10 @@ export function buildTranscriptLines(turns, contentWidth, activity = null) {
 export function SessionChatPane({
   db,
   workspace = null,
+  api = null,
   session = null,
   onSend,
+  onOpenBatchPlan = null,
   onInputCapture,
   isFocused = true,
   isInputActive = true,
@@ -205,10 +209,28 @@ export function SessionChatPane({
     return readActivity(workspace, session.id);
   }, [workspace, session?.id, session?.updatedAt, activityTick]);
 
+  const batchPlan = useMemo(() => {
+    if (!db || !session?.id || !onOpenBatchPlan) return null;
+    try {
+      return listBatchPlans(db, { sessionId: session.id })[0] ?? null;
+    } catch {
+      return null;
+    }
+  }, [db, session?.id, session?.updatedAt, onOpenBatchPlan, activityTick]);
+
+  const completion = useCompletion({
+    text: draft,
+    setText: setDraft,
+    sources: useCompletionSources(api, db),
+    active: composing,
+  });
+
   const paneHeight = Math.max(10, height);
-  const headerHeight = 3;
+  const headerHeight = batchPlan ? 4 : 3;
   const composerHeight = 3;
-  const transcriptHeight = Math.max(3, paneHeight - headerHeight - composerHeight - 4);
+  const transcriptRoom = paneHeight - headerHeight - composerHeight - 4;
+  const popupLines = completion.lines(width - 4, transcriptRoom - 3);
+  const transcriptHeight = Math.max(3, transcriptRoom - popupLines.length);
   const transcriptContentWidth = Math.max(20, width - 4);
 
   const transcriptLines = useMemo(
@@ -236,6 +258,7 @@ export function SessionChatPane({
       }
 
       if (composing) {
+        if (completion.handleKey(input, key)) return;
         if (key.escape) {
           setComposing(false);
           return;
@@ -260,8 +283,17 @@ export function SessionChatPane({
         return;
       }
 
-      if (input === 'i' || input === 'c' || input === '/') {
+      if (input === 'i' || input === 'c') {
         setComposing(true);
+        return;
+      }
+      if (input === '/' || input === '@') {
+        setDraft((prev) => (prev === '' || /\s$/.test(prev) ? prev + input : `${prev} ${input}`));
+        setComposing(true);
+        return;
+      }
+      if (input === 'b' && batchPlan) {
+        onOpenBatchPlan(session.id);
         return;
       }
 
@@ -337,6 +369,13 @@ export function SessionChatPane({
               effectiveScroll > 0 ? `+${effectiveScroll} lines · PgUp/PgDn` : 'PgUp/PgDn scroll · h back',
             ),
           ),
+          batchPlan
+            ? h(
+                Text,
+                { bold: true, color: 'yellow', wrap: 'truncate-end' },
+                `Batch plan ready (${batchPlan.tasks.length} tasks) · b: review & launch`,
+              )
+            : null,
           h(
             Box,
             { flexDirection: 'column', height: transcriptHeight },
@@ -357,6 +396,7 @@ export function SessionChatPane({
           { flexDirection: 'column', height: paneHeight - composerHeight - 2 },
           h(Text, { dimColor: true }, emptyMessage),
         ),
+    h(SuggestionList, { lines: popupLines }),
     h(
       Box,
       {
@@ -372,7 +412,7 @@ export function SessionChatPane({
           ? `> ${truncateText(draft, Math.max(10, width - 10))}█`
           : draft
             ? `> ${truncateText(draft, Math.max(10, width - 10))} (Enter send)`
-            : 'Press i to type · Enter send · h back',
+            : 'Press i to type · / skills · @ mentions · Enter send · h back',
       ),
     ),
   );

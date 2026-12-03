@@ -234,6 +234,34 @@ describe('hyperlinks and baseDirs', () => {
   });
 });
 
+describe('renderMarkdown tables', () => {
+  const plain = (text, width) => renderMarkdown(text, width, { ansi: false });
+
+  it('aligns columns, keeps pipes in code or escaped, and ends at the next paragraph', () => {
+    assert.equal(
+      plain('intro\n| Name | N |\n| :--- | --: |\n| a \\| b | 1 |\n| `x|y` | 200 |\nafter', 40),
+      ['intro', '', 'Name  │   N', '──────┼────', 'a | b │   1', 'x|y   │ 200', '', 'after'].join('\n'),
+    );
+  });
+
+  it('wraps long cells inside their column and never exceeds the width', () => {
+    const out = renderMarkdown(`| Wave | Task |\n|---|---|\n| 1 | **${'long words '.repeat(12)}** |\n| 2 | short |`, 50);
+    const lines = out.split('\n').map(stripAnsi);
+    assert.ok(lines.every((l) => l.length <= 50));
+    assert.ok(lines.slice(3, 5).every((l) => l.includes('│')));
+  });
+
+  it('stacks rows as "Header: value" when columns would be too narrow', () => {
+    const cell = 'some long text in here';
+    const out = plain(`| A | B | C |\n|---|---|---|\n| ${cell} | ${cell} | ${cell} |`, 30);
+    assert.equal(out, [`A: ${cell}`, `B: ${cell}`, `C: ${cell}`].join('\n'));
+  });
+
+  it('leaves piped text without a delimiter row alone', () => {
+    assert.equal(plain('a | b\nc | d', 40), 'a | b c | d');
+  });
+});
+
 describe('renderMarkdownCached', () => {
   it('matches renderMarkdown and caches up to 200 entries by width+text', () => {
     const a = renderMarkdownCached('hello **world**', 40);

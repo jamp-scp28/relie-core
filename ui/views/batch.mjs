@@ -1,7 +1,9 @@
-import React, { createElement as h, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { createElement as h, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { getBatch, listBatches } from '../../src/infra/db/batches.mjs';
 import { getDataVersion } from '../../src/infra/db/mod.mjs';
+import { listBatchPlans, openBatchDraft } from '../../src/app/batch-draft.mjs';
+import { batchDraftKey, batchLaunchRequest, renderBatchDraft } from '../../src/app/views/batch.mjs';
 
 const STATUS_COLORS = {
   running: 'green',
@@ -51,17 +53,45 @@ function summarizeTasks(tasks = []) {
   return { total: tasks.length, done, running, failed, pending };
 }
 
-function safeListBatches(db, goalId) {
-  if (!db) return [];
+function safeListPlans(db, goalId) {
   try {
-    return listBatches(db, goalId ?? null) ?? [];
+    return listBatchPlans(db, { goalId });
   } catch {
     return [];
   }
 }
 
+const isPlan = (batch) => String(batch?.id ?? '').startsWith('plan:');
+
+const planSignature = (list) =>
+  list
+    .filter(isPlan)
+    .map((p) => `${p.id}:${p.tasks.map((t) => t.id).join('+')}`)
+    .join(',');
+
+/** Plans waiting to be launched, then the batches already started. */
+function safeListBatches(db, goalId) {
+  if (!db) return [];
+  const plans = safeListPlans(db, goalId);
+  try {
+    return [...plans, ...(listBatches(db, goalId ?? null) ?? [])];
+  } catch {
+    return plans;
+  }
+}
+
+/** An Ink keypress as the key name `batchDraftKey` expects. */
+function draftKeyName(input, key) {
+  if (key.escape) return 'escape';
+  if (key.return) return 'return';
+  if (key.upArrow) return 'up';
+  if (key.downArrow) return 'down';
+  if (key.ctrl || key.meta) return '';
+  return input === ' ' ? 'space' : input;
+}
+
 function safeGetBatch(db, batchId) {
-  if (!db || batchId == null) return null;
+  if (!db || typeof batchId !== 'number') return null;
   try {
     return getBatch(db, batchId) ?? null;
   } catch {
@@ -103,12 +133,14 @@ function BatchListPane({ batches, selectedIndex, focused, width, height }) {
       h(Text, { dimColor: true }, focused ? '[active]' : ''),
     ),
     batches.length === 0
-      ? h(Text, { dimColor: true }, 'No batches found. Press n to draft a batch.')
+      ? h(Text, { dimColor: true }, 'No batches found. Run /batch-plan in a session to draft one.')
       : slice.map((batch, idx) => {
           const actualIdx = start + idx;
           const isSelected = actualIdx === selectedIndex;
           const counts = summarizeTasks(batch.tasks);
-          const label = `#${batch.id} [${batch.status}] ${batch.title || 'Untitled'} (${counts.done}/${counts.total})`;
+          const label = isPlan(batch)
+            ? `[plan] ${batch.title} (${counts.total} tasks)`
+            : `#${batch.id} [${batch.status}] ${batch.title || 'Untitled'} (${counts.done}/${counts.total})`;
           return h(
             Text,
             {
@@ -201,7 +233,7 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
     h(
       Box,
       { gap: 1 },
-      h(Text, { bold: true, color: 'cyan' }, `Batch #${batch.id}`),
+      h(Text, { bold: true, color: 'cyan' }, isPlan(batch) ? 'Batch plan' : `Batch #${batch.id}`),
       h(Text, { color: statusColor(batch.status), bold: true }, `[${batch.status}]`),
       batch.goalId != null ? h(Text, { dimColor: true }, `Goal #${batch.goalId}`) : null,
       batch.project ? h(Text, { color: 'magenta' }, `@${batch.project}`) : null,
@@ -212,7 +244,9 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
       Text,
       { dimColor: true, wrap: 'truncate-end' },
       truncateText(
-        `${batch.baseBranch || '?'} → ${batch.integrationBranch || '?'} · maxConcurrency:${batch.maxConcurrency ?? 1}`,
+        isPlan(batch)
+          ? 'Not launched yet · Enter: review, configure & launch'
+          : `${batch.baseBranch || '?'} → ${batch.integrationBranch || '?'} · maxConcurrency:${batch.maxConcurrency ?? 1}`,
         maxLine,
       ),
     ),
@@ -253,9 +287,52 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
   );
 }
 
+function BatchDraftPane({ draft, cursor, expanded, statusMessage, width, height }) {
+  const frameHeight = Math.max(6, height - 4);
+  const lines = renderBatchDraft({
+    draft,
+    cursor,
+    expanded,
+    statusMessage,
+    width: width - 4,
+    height: frameHeight,
+    chrome: false,
+  }).split('\n');
+  return h(
+    Box,
+    {
+      flexDirection: 'column',
+      width,
+      height,
+      overflow: 'hidden',
+      borderStyle: 'single',
+      borderColor: 'cyan',
+      paddingX: 1,
+      justifyContent: 'space-between',
+    },
+    h(
+      Box,
+      { flexDirection: 'column', height: frameHeight, overflow: 'hidden' },
+      lines.slice(0, frameHeight).map((line, i) => h(Text, { key: i, wrap: 'truncate-end' }, line || ' ')),
+    ),
+    h(
+      Text,
+      { dimColor: true, wrap: 'wrap' },
+      'Enter: launch · Esc: back · e: agent · m/M: model · [ ]: parallel tasks · Space: skip task · +/-: wave · i: details',
+    ),
+  );
+}
+
+/**
+ * Batches and the plans waiting to become one. Opening a plan shows its draft to configure and launch;
+ * `onOpenPlan(sessionId)` hands that to the caller instead, and `planSessionId` starts on that plan's draft.
+ */
 export function BatchView({
   db,
   goalId = null,
+  models = null,
+  planSessionId = null,
+  onOpenPlan = null,
   onLaunchBatch,
   onClose,
   isActive = true,
@@ -277,6 +354,11 @@ export function BatchView({
   const [expandedTask, setExpandedTask] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [version, setVersion] = useState(() => safeGetVersion(db));
+  const [planDraft, setPlanDraft] = useState(() => {
+    const plan = planSessionId ? batches.find((b) => b.id === `plan:${planSessionId}`) : null;
+    return plan ? { draft: openBatchDraft(db, plan.goal, plan.steps), cursor: 0 } : null;
+  });
+  const launching = useRef(false);
 
   const clampedBatchIdx = Math.min(batchIdx, Math.max(0, batches.length - 1));
   const activeSummaryBatch = batches[clampedBatchIdx] ?? null;
@@ -318,12 +400,12 @@ export function BatchView({
     if (!db) return undefined;
     const timer = setInterval(() => {
       const nextVer = safeGetVersion(db);
-      if (nextVer !== version) {
+      if (nextVer !== version || planSignature(safeListPlans(db, goalId)) !== planSignature(batches)) {
         refreshFromDb(activeSummaryBatch?.id ?? null);
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [db, version, activeSummaryBatch?.id, refreshFromDb]);
+  }, [db, goalId, version, batches, activeSummaryBatch?.id, refreshFromDb]);
 
   const tasks = useMemo(() => (Array.isArray(selectedBatch?.tasks) ? selectedBatch.tasks : []), [selectedBatch]);
   const clampedTaskIdx = Math.min(taskIdx, Math.max(0, tasks.length - 1));
@@ -343,15 +425,71 @@ export function BatchView({
       onLaunchBatch(payload);
       setStatusMessage(
         mode === 'draft'
-          ? `Triggered batch draft${targetGoalId != null ? ` for goal #${targetGoalId}` : ''}.`
+          ? 'No plan to launch. Run /batch-plan in a session first.'
           : `Triggered batch launch${selectedBatch ? ` for #${selectedBatch.id}` : ''}.`,
       );
     },
     [onLaunchBatch, selectedBatch, goalId],
   );
 
+  const openPlan = (plan) => {
+    if (onOpenPlan) {
+      onOpenPlan(plan.sessionId);
+      return;
+    }
+    setStatusMessage('');
+    setPlanDraft({ draft: openBatchDraft(db, plan.goal, plan.steps), cursor: 0 });
+  };
+
+  const launchPlan = async (draft) => {
+    if (launching.current) return;
+    const request = batchLaunchRequest(draft);
+    if (request.tasks.length === 0) {
+      setStatusMessage('Every task is skipped: nothing to launch.');
+      return;
+    }
+    if (typeof onLaunchBatch !== 'function') {
+      setStatusMessage('No batch launch handler configured.');
+      return;
+    }
+    launching.current = true;
+    setStatusMessage('Launching batch…');
+    let error = null;
+    try {
+      await onLaunchBatch({ mode: 'launch-plan', goalId: request.goalId, batch: null, request });
+    } catch (err) {
+      error = err?.message || 'Launch failed';
+    }
+    launching.current = false;
+    // A timed-out launch may still have gone through, which uses up the plan: don't offer it again.
+    const planId = `plan:${draft.sourceSessionId}`;
+    if (error && safeListPlans(db, null).some((p) => p.id === planId)) {
+      setStatusMessage(error);
+      return;
+    }
+    setStatusMessage(error ?? 'Batch launched.');
+    setPlanDraft(null);
+    setBatchIdx(0);
+    refreshFromDb(safeListBatches(db, goalId)[0]?.id ?? null);
+  };
+
   useInput(
     (input, key) => {
+      if (planDraft) {
+        const current = { ...planDraft, draft: { ...planDraft.draft, models: models ?? {} } };
+        const { state, intent } = batchDraftKey(current, draftKeyName(input, key));
+        if (intent?.type === 'launchBatch') {
+          void launchPlan(intent.draft);
+        } else if (intent?.type === 'cancel') {
+          if (launching.current) return;
+          setStatusMessage('');
+          setPlanDraft(null);
+          if (planSessionId) onClose?.();
+        } else {
+          setPlanDraft(state);
+        }
+        return;
+      }
       if (!embedded && input === 'q') {
         onClose?.();
         return;
@@ -376,8 +514,16 @@ export function BatchView({
         setStatusMessage('Refreshed batches.');
         return;
       }
+      const opensPlan =
+        input === 'L' || input === 's' || (focus === 'batches' && (key.return || key.rightArrow || input === 'l'));
+      if (opensPlan && isPlan(activeSummaryBatch)) {
+        openPlan(activeSummaryBatch);
+        return;
+      }
       if (input === 'n' || input === 'd') {
-        triggerLaunch('draft');
+        const plan = isPlan(activeSummaryBatch) ? activeSummaryBatch : batches.find(isPlan);
+        if (plan) openPlan(plan);
+        else triggerLaunch('draft');
         return;
       }
       if (input === 'L' || input === 's') {
@@ -413,6 +559,16 @@ export function BatchView({
   const bodyHeight = Math.max(6, safeHeight - (embedded ? 2 : 4));
   const leftWidth = Math.max(20, Math.floor(safeWidth * (embedded ? 0.38 : 0.4)));
   const rightWidth = Math.max(20, safeWidth - leftWidth);
+
+  if (planDraft) {
+    return h(BatchDraftPane, {
+      ...planDraft,
+      draft: { ...planDraft.draft, models: models ?? {} },
+      statusMessage,
+      width: safeWidth,
+      height: safeHeight,
+    });
+  }
 
   return h(
     Box,
@@ -455,8 +611,8 @@ export function BatchView({
         Text,
         { dimColor: true, wrap: 'truncate-end' },
         embedded
-          ? 'j/k: move · Enter/l: tasks · e: detail · n: draft · L: launch · h/Esc: back'
-          : '↑/↓ j/k: move · Tab/Enter: inspect items · e: task detail · n: draft · L: launch · r: refresh · q/Esc: close',
+          ? 'j/k: move · Enter/l: tasks · e: detail · n: launch plan · h/Esc: back'
+          : '↑/↓ j/k: move · Tab/Enter: inspect items · e: task detail · n: launch plan · r: refresh · q/Esc: close',
       ),
     ),
   );

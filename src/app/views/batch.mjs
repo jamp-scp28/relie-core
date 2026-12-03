@@ -224,6 +224,7 @@ function contextBlocks({ expected, task, width, height, fixed, expanded, taskHea
 /**
  * Pure renderer for the Batch Draft sub-view:
  * shows planned waves, task skip state, concurrency setting, and keybinding hints.
+ * `chrome: false` leaves out the app title and the key hints (the caller draws its own).
  */
 export function renderBatchDraft({
   draft = null,
@@ -232,6 +233,7 @@ export function renderBatchDraft({
   width = null,
   statusMessage = '',
   expanded = false,
+  chrome = true,
 } = {}) {
   if (!draft) return `${ANSI.dim}(no batch draft)${ANSI.reset}`;
 
@@ -245,9 +247,9 @@ export function renderBatchDraft({
   const skippedCount = tasks.length - activeCount;
   const maxWave = tasks.reduce((m, t) => Math.max(m, Number(t?.wave) || 1), 1);
 
-  const header = [
-    `${ANSI.bold}Relie Cockpit${ANSI.reset}  ${ANSI.bold}${ANSI.magenta}Batch Draft${ANSI.reset}${goalTag}`,
-  ];
+  const header = chrome
+    ? [`${ANSI.bold}Relie Cockpit${ANSI.reset}  ${ANSI.bold}${ANSI.magenta}Batch Draft${ANSI.reset}${goalTag}`]
+    : [];
   if (title) header.push(`  ${ANSI.bold}${oneLine(title, 100)}${ANSI.reset}`);
   header.push(
     `  ${ANSI.cyan}concurrency:${ANSI.reset} ${concurrency} ${ANSI.dim}· ${activeCount} active · ${skippedCount} skipped · ${maxWave} wave(s)${ANSI.reset}`,
@@ -294,6 +296,7 @@ export function renderBatchDraft({
   if (statusMessage) {
     lines.push(`${ANSI.yellow}${statusMessage}${ANSI.reset}`);
   }
+  if (!chrome) return lines.join('\n');
   lines.push(
     `${ANSI.dim}↑/↓ move · Space skip · +/- wave · [/] concurrency · e agent · m/M model · i details · Enter launch · Esc cancel${ANSI.reset}`,
   );

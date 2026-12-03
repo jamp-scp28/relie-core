@@ -5,6 +5,7 @@ import { goalNotes, listGoalGates } from '../../src/infra/db/goals.mjs';
 import { listGoalSessions } from '../../src/infra/db/sessions.mjs';
 import { listTasks } from '../../src/infra/db/tasks.mjs';
 import { listBatches } from '../../src/infra/db/batches.mjs';
+import { listBatchPlans } from '../../src/app/batch-draft.mjs';
 import { BatchView } from './batch.mjs';
 import { SessionChatPane, groupSessionsByProject } from './sessions.mjs';
 
@@ -142,7 +143,7 @@ function loadGoalDetails(db, goalId) {
   }
 
   try {
-    batchesCount = (listBatches(db, goalId) ?? []).length;
+    batchesCount = (listBatches(db, goalId) ?? []).length + listBatchPlans(db, { goalId }).length;
   } catch {
     batchesCount = 0;
   }
@@ -568,6 +569,7 @@ function GoalDrillDown({
   isFocused,
   selectedSessionIdx,
   onLaunchBatch,
+  onOpenBatchPlan = null,
   onCloseSection,
   width,
   height,
@@ -603,6 +605,7 @@ function GoalDrillDown({
       db,
       goalId: goal.id,
       onLaunchBatch,
+      onOpenPlan: onOpenBatchPlan,
       onClose: onCloseSection,
       isActive: isFocused,
       embedded: true,
@@ -664,6 +667,7 @@ function GoalDrillDown({
 export function GoalsView({
   db,
   workspace = null,
+  api = null,
   goals = [],
   sessions = [],
   selectedIndex = 0,
@@ -674,6 +678,7 @@ export function GoalsView({
   onSendSession,
   onAction,
   onLaunchBatch,
+  onOpenBatchPlan = null,
   onInputCapture,
   onRightFocusChange,
   onClearActiveSession,
@@ -966,8 +971,10 @@ export function GoalsView({
         ? h(SessionChatPane, {
             db,
             workspace,
+            api,
             session: rightSession,
             onSend: onSendSession,
+            onOpenBatchPlan,
             onInputCapture: handleChatCapture,
             isFocused: focusPane === 'right',
             isInputActive: focusPane === 'right',
@@ -991,6 +998,7 @@ export function GoalsView({
             isFocused: focusPane === 'right',
             selectedSessionIdx: drillSessionIdx,
             onLaunchBatch,
+            onOpenBatchPlan,
             onCloseSection: () => {
               setFocusPane('left');
               if (collapsed) setCollapsed(false);

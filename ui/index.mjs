@@ -198,6 +198,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
 
   const [tab, setTab] = useState(TABS.includes(initialTab) ? initialTab : 'goals');
   const [overlay, setOverlay] = useState(null);
+  const [planSessionId, setPlanSessionId] = useState(null);
   const [inputCaptured, setInputCaptured] = useState(false);
   const [goalRightFocused, setGoalRightFocused] = useState(false);
   const [selected, setSelected] = useState({ goals: 0, sessions: 0, board: 0 });
@@ -205,6 +206,21 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
   const [data, setData] = useState(() => loadSnapshot(db, workspace));
   const [version, setVersion] = useState(() => (db ? getDataVersion(db) : 0));
   const [statusMessage, setStatusMessage] = useState('');
+  const [models, setModels] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (typeof api?.models === 'function') {
+      Promise.resolve(api.models())
+        .then((res) => {
+          if (!cancelled && res) setModels(res);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
 
   const refresh = useCallback(() => {
     setData(loadSnapshot(db, workspace));
@@ -313,14 +329,28 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
 
   const handleLaunchBatch = useCallback(
     async (payload) => {
+      if (payload?.request) {
+        // Errors go back to the draft so it stays open to retry.
+        if (!api?.startBatch) throw new Error('Relie is not connected: cannot launch batches.');
+        const created = await api.startBatch(payload.request);
+        const id = created?.batch?.id ?? created?.id;
+        setStatusMessage(id != null ? `Started batch #${id}.` : 'Started batch.');
+        refresh();
+        return;
+      }
       if (!api?.startBatch || !payload?.batch) return;
       await runApiAction(
         (a) => a.startBatch({ goalId: payload.goalId ?? payload.batch.goalId, tasks: payload.batch.tasks ?? [] }),
         `Launched batch #${payload.batch.id}.`,
       );
     },
-    [api, runApiAction],
+    [api, runApiAction, refresh],
   );
+
+  const handleOpenBatchPlan = useCallback((sessionId) => {
+    setPlanSessionId(sessionId);
+    setOverlay('batch');
+  }, []);
 
   const boardIdx = useMemo(
     () => (data.proposals.length === 0 ? 0 : Math.max(0, Math.min(selected.board ?? 0, data.proposals.length - 1))),
@@ -351,6 +381,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
         return;
       }
       if (input === 'B') {
+        setPlanSessionId(null);
         setOverlay('batch');
         return;
       }
@@ -397,6 +428,8 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
     body = h(BatchView, {
       db,
       goalId: null,
+      models,
+      planSessionId,
       onLaunchBatch: handleLaunchBatch,
       onClose: () => setOverlay(null),
       width: cols,
@@ -406,6 +439,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
     body = h(GoalsView, {
       db,
       workspace,
+      api,
       goals: data.goals,
       sessions: data.sessions,
       selectedIndex: selected.goals ?? 0,
@@ -416,6 +450,7 @@ function CockpitApp({ db, workspace, initialTab = 'goals', mode = 'standalone', 
       onSendSession: handleSessionSend,
       onAction: handleGoalAction,
       onLaunchBatch: handleLaunchBatch,
+      onOpenBatchPlan: handleOpenBatchPlan,
       onInputCapture: setInputCaptured,
       onRightFocusChange: setGoalRightFocused,
       onClearActiveSession: () => setActiveSessionId(null),

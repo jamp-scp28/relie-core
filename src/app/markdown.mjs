@@ -4,7 +4,7 @@
 //
 // Supports ATX/setext headings, fenced code blocks (rendered indented, never
 // reflowed), bullet/ordered lists with hanging indents and nesting,
-// blockquotes (nestable), horizontal rules, **bold**, *italic*, ~~strike~~,
+// blockquotes (nestable), tables, horizontal rules, **bold**, *italic*, ~~strike~~,
 // `inline code`, [links](url) and <autolinks>. Wrapping is ANSI-aware: escape
 // sequences have zero width and styles are closed at the end of each wrapped
 // line and reopened at the start of the next.
@@ -12,6 +12,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { splitRow } from '../domain/batch-plan.mjs';
+import { stringWidth } from './term/width.mjs';
 
 const ESC = '\x1b[';
 const OSC8_CLOSE = '\x1b]8;;\x1b\\';
@@ -254,6 +256,14 @@ function startsBlock(line) {
     || QUOTE_RE.test(line) || (LIST_RE.test(line) && !isBlank(line.replace(LIST_RE, '$4')));
 }
 
+/** True when `lines[i]` is a table header: a piped row followed by a `| --- |` row with as many cells. */
+function isTableStart(lines, i) {
+  const next = lines[i + 1];
+  if (next === undefined || !lines[i].includes('|') || !next.includes('|')) return false;
+  const delims = splitRow(next);
+  return delims.every((d) => /^:?-+:?$/.test(d)) && splitRow(lines[i]).length === delims.length;
+}
+
 const BULLETS = ['•', '◦', '▪'];
 
 function renderBlocks(lines, width, ctx) {
@@ -333,6 +343,21 @@ function renderBlocks(lines, width, ctx) {
       continue;
     }
 
+    // Table.
+    if (isTableStart(lines, i)) {
+      const header = splitRow(line);
+      const aligns = splitRow(lines[i + 1]).map((d) => (d.endsWith(':') ? (d.startsWith(':') ? 'center' : 'right') : 'left'));
+      const rows = [];
+      i += 2;
+      while (i < lines.length && lines[i].includes('|') && !startsBlock(lines[i])) {
+        const cells = splitRow(lines[i]);
+        rows.push(header.map((_, c) => cells[c] ?? ''));
+        i++;
+      }
+      blocks.push(renderTable(header, aligns, rows, width, ctx));
+      continue;
+    }
+
     // Paragraph (possibly a setext heading).
     const para = [];
     let setext = 0;
@@ -342,7 +367,7 @@ function renderBlocks(lines, width, ctx) {
         i++;
         break;
       }
-      if (para.length && startsBlock(lines[i])) break;
+      if (para.length && (startsBlock(lines[i]) || isTableStart(lines, i))) break;
       para.push(lines[i].trim());
       i++;
     }
@@ -365,6 +390,59 @@ function renderHeading(level, text, width, st, opts) {
     : level === 2 ? st.bold(st.heading(body))
       : st.bold(body);
   return wrapAnsi(styled, width);
+}
+
+const MIN_COL = 14;
+
+/** Shares `avail` columns out: narrow columns keep their natural width, wide ones split what is left. */
+function fitColumns(natural, avail) {
+  const widths = [...natural];
+  let left = avail;
+  natural
+    .map((w, c) => ({ w, c }))
+    .sort((a, b) => a.w - b.w)
+    .forEach(({ w, c }, k) => {
+      widths[c] = Math.min(w, Math.floor(left / (natural.length - k)));
+      left -= widths[c];
+    });
+  return widths;
+}
+
+function padCell(text, width, align) {
+  const gap = Math.max(0, width - stringWidth(text));
+  const before = align === 'right' ? gap : align === 'center' ? Math.floor(gap / 2) : 0;
+  return ' '.repeat(before) + text + ' '.repeat(gap - before);
+}
+
+function renderTable(header, aligns, rows, width, { st, opts }) {
+  const inline = (cell) => cell.split(/<br\s*\/?>/i).map((part) => renderInline(part.trim(), opts));
+  const head = header.map((c) => inline(c).map((part) => st.bold(part)));
+  const body = rows.map((r) => r.map(inline));
+  const natural = header.map((_, c) =>
+    Math.max(1, ...[head, ...body].flatMap((r) => r[c].map((part) => stringWidth(part)))));
+  const widths = fitColumns(natural, width - 3 * (header.length - 1));
+
+  // Too narrow for columns: one "Header: value" block per row.
+  if (widths.some((w, c) => w < Math.min(natural[c], MIN_COL))) {
+    return body.flatMap((r, k) => [
+      ...(k > 0 ? [st.dim('─'.repeat(width))] : []),
+      ...r.flatMap((cell, c) =>
+        wrapAnsi(`${st.bold(renderInline(header[c], opts))}: ${cell.join(' ')}`, width - 2)
+          .map((l, j) => (j === 0 ? l : `  ${l}`))),
+    ]);
+  }
+
+  const layout = (r) => {
+    const cells = r.map((parts, c) => parts.flatMap((part) => wrapAnsi(part, widths[c])));
+    const height = Math.max(...cells.map((c) => c.length));
+    return Array.from({ length: height }, (_, j) =>
+      cells.map((c, k) => padCell(c[j] ?? '', widths[k], aligns[k])).join(st.dim(' │ ')));
+  };
+  const rule = st.dim(widths.map((w) => '─'.repeat(w)).join('─┼─'));
+  const laid = body.map(layout);
+  // Rows that wrap need a rule between them to stay readable.
+  const ruled = laid.some((l) => l.length > 1);
+  return [...layout(head), rule, ...laid.flatMap((l, k) => (ruled && k > 0 ? [rule, ...l] : l))];
 }
 
 const listKind = (marker) => (/\d/.test(marker) ? marker.slice(-1) : marker);

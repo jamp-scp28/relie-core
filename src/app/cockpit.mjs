@@ -1,8 +1,7 @@
 import nodeFs from 'node:fs';
 import readline from 'node:readline';
 import { modelSettingKey } from '../infra/api.mjs';
-import { buildBatchDraft, summarizeBatch } from '../domain/batches.mjs';
-import { applyPlanToTasks, planFromTurns } from '../domain/batch-plan.mjs';
+import { summarizeBatch } from '../domain/batches.mjs';
 import { getBatch, listBatches } from '../infra/db/batches.mjs';
 import { listProposals } from '../infra/db/board.mjs';
 import { getDataVersion } from '../infra/db/mod.mjs';
@@ -64,7 +63,8 @@ import { createSeenStore } from './seen.mjs';
 import { createNotifier } from './notify.mjs';
 import { createScreen } from './term/screen.mjs';
 import { approvalsKey, renderApprovalsView, triageBadge } from './views/approvals.mjs';
-import { batchDraftKey, batchLaunchRequest, batchViewKey, draftEngine, renderBatchDraft, renderBatchView } from './views/batch.mjs';
+import { batchDraftKey, batchLaunchRequest, batchViewKey, renderBatchDraft, renderBatchView } from './views/batch.mjs';
+import { openBatchDraft, readSourcePlan, withPlan } from './batch-draft.mjs';
 import { configViewKey, renderConfigView } from './views/config.mjs';
 import { explorerKey, explorerState, renderExplorer } from './views/explorer.mjs';
 import { activeGoals, goalsKey, renderGoalsView } from './views/goals.mjs';
@@ -258,24 +258,6 @@ function readGoalDetailState(db, goalId, prevState = null) {
   const stepCursor = steps.length === 0 ? 0 : Math.max(0, keepCursorById(prevState?.steps ?? [], prevState?.stepCursor ?? 0, steps, (s) => s.id));
   const gateCursor = gates.length === 0 ? 0 : Math.max(0, keepCursorById(prevState?.gates ?? [], prevState?.gateCursor ?? 0, gates, (g) => g.id));
   return { goal, sessions, claims, gates, steps, batches, notes, notesTotal, cursor, stepCursor, gateCursor, filter, filterTyping };
-}
-
-/** The /batch-plan reply (Expected result + wave table) in the session a batch or draft came from. */
-function readSourcePlan(db, sessionId) {
-  const id = String(sessionId ?? '').trim();
-  if (!db || !id || id === 'standalone') return null;
-  return safe(() => planFromTurns(getTurns(db, id)), null);
-}
-
-/** Fills a batch's (or draft's) missing Expected result and per-task plan fields from `plan`. */
-function withPlan(target, plan) {
-  if (!target || !plan) return target;
-  const own = String(target.expectedResult ?? '').trim();
-  return {
-    ...target,
-    expectedResult: own || plan.expectedResult || '',
-    tasks: applyPlanToTasks(Array.isArray(target.tasks) ? target.tasks : [], plan.rows),
-  };
 }
 
 function buildBatchDetailState(batch, prev = null, db = null) {
@@ -2080,18 +2062,7 @@ export async function runCockpit({
           return;
         }
         if (intent.type === 'openBatchDraft') {
-          const built = buildBatchDraft(intent.goal, intent.steps);
-          const rawDraft = withPlan(built, readSourcePlan(db, built.sourceSessionId));
-          batchDraft = {
-            draft: {
-              ...rawDraft,
-              concurrency: rawDraft.maxConcurrency ?? 3,
-              engine: draftEngine(rawDraft),
-              model: '',
-              models: {},
-            },
-            cursor: 0,
-          };
+          batchDraft = { draft: openBatchDraft(db, intent.goal, intent.steps), cursor: 0 };
           statusMessage = '';
           draw();
           if (apiReady() && typeof api.models === 'function') {
