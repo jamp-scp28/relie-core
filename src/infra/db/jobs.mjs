@@ -1,0 +1,258 @@
+/**
+ * Background jobs: scheduled plugin-tool runs or agent prompts, filed under a project.
+ * Ported from relie/server/src/infra/db/jobs.rs.
+ */
+
+const JOB_COLS = `id, name, project, kind, tool, args, prompt, every_min, out_dir,
+  enabled, approved, created_by, last_run_at, next_run_at, last_status,
+  last_output, last_session, created_at`;
+
+function parseJsonArray(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function jobFromRow(row) {
+  return {
+    id: Number(row.id),
+    name: row.name,
+    project: row.project ?? null,
+    kind: row.kind,
+    tool: row.tool ?? null,
+    args: parseJsonArray(row.args),
+    prompt: row.prompt ?? null,
+    everyMin: Number(row.every_min),
+    outDir: row.out_dir ?? null,
+    enabled: Boolean(row.enabled),
+    approved: Boolean(row.approved),
+    createdBy: row.created_by,
+    lastRunAt: row.last_run_at ?? null,
+    nextRunAt: row.next_run_at != null ? Number(row.next_run_at) : null,
+    lastStatus: row.last_status ?? null,
+    lastOutput: row.last_output ?? null,
+    lastSession: row.last_session ?? null,
+    createdAt: row.created_at,
+  };
+}
+
+/**
+ * List all jobs ordered by project (case-insensitive), then name (case-insensitive).
+ * @param {import('node:sqlite').DatabaseSync} db
+ */
+export function listJobs(db) {
+  return db
+    .prepare(`SELECT ${JOB_COLS} FROM jobs ORDER BY project COLLATE NOCASE, name COLLATE NOCASE`)
+    .all()
+    .map(jobFromRow);
+}
+
+/**
+ * Fetch a job by numeric id, or by name (case-insensitive) when `key` isn't an integer.
+ * Returns `null` if not found.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number | string} key
+ */
+export function getJob(db, key) {
+  const isId =
+    (typeof key === 'number' && Number.isInteger(key)) ||
+    (typeof key === 'string' && /^-?\d+$/.test(key));
+  const row = isId
+    ? db.prepare(`SELECT ${JOB_COLS} FROM jobs WHERE id = ?1`).get(Number(key))
+    : db.prepare(`SELECT ${JOB_COLS} FROM jobs WHERE name = ?1 COLLATE NOCASE`).get(String(key));
+  return row ? jobFromRow(row) : null;
+}
+
+/**
+ * Create a new job (always inserted with `approved = 0` and `enabled = 1`).
+ * Returns the new row id.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{
+ *   name: string,
+ *   project?: string | null,
+ *   kind?: string,
+ *   tool?: string | null,
+ *   args?: string[],
+ *   prompt?: string | null,
+ *   everyMin: number,
+ *   outDir?: string | null,
+ *   createdBy?: string,
+ *   nextRunAt?: number | null,
+ *   now?: string,
+ * }} input
+ * @returns {number}
+ */
+export function addJob(
+  db,
+  {
+    name,
+    project = null,
+    kind,
+    tool = null,
+    args = [],
+    prompt = null,
+    everyMin,
+    outDir = null,
+    createdBy = 'user',
+    nextRunAt = Math.floor(Date.now() / 1000),
+    now = new Date().toISOString(),
+  },
+) {
+  const resolvedKind = kind ?? (tool ? 'tool' : 'agent');
+  const encodedArgs = JSON.stringify(Array.isArray(args) ? args : []);
+  const info = db
+    .prepare(
+      `INSERT INTO jobs (
+         name, project, kind, tool, args, prompt, every_min, out_dir,
+         enabled, approved, created_by, next_run_at, created_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 0, ?9, ?10, ?11)`,
+    )
+    .run(
+      name,
+      project ?? null,
+      resolvedKind,
+      tool ?? null,
+      encodedArgs,
+      prompt ?? null,
+      Number(everyMin),
+      outDir ?? null,
+      createdBy,
+      nextRunAt ?? null,
+      now,
+    );
+  return Number(info.lastInsertRowid);
+}
+
+/**
+ * Partially update a job by id. Returns `false` when the job does not exist.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number} id
+ * @param {{
+ *   enabled?: boolean,
+ *   approved?: boolean,
+ *   everyMin?: number,
+ *   args?: string[],
+ *   prompt?: string | null,
+ *   outDir?: string | null,
+ *   project?: string | null,
+ *   tool?: string | null,
+ *   nextRunAt?: number | null,
+ * }} patch
+ * @returns {boolean}
+ */
+export function updateJob(db, id, patch = {}) {
+  const setCol = (col, value) => {
+    db.prepare(`UPDATE jobs SET ${col} = ?2 WHERE id = ?1`).run(id, value);
+  };
+
+  if (typeof patch.enabled === 'boolean') {
+    setCol('enabled', patch.enabled ? 1 : 0);
+  }
+  if (typeof patch.approved === 'boolean') {
+    setCol('approved', patch.approved ? 1 : 0);
+  }
+  if (typeof patch.everyMin === 'number') {
+    setCol('every_min', patch.everyMin);
+  }
+  if (Array.isArray(patch.args)) {
+    setCol('args', JSON.stringify(patch.args));
+  }
+  if (patch.prompt !== undefined) {
+    setCol('prompt', patch.prompt ?? null);
+  }
+  if (patch.outDir !== undefined) {
+    setCol('out_dir', patch.outDir ?? null);
+  }
+  if (patch.project !== undefined) {
+    setCol('project', patch.project ?? null);
+  }
+  if (patch.tool !== undefined) {
+    setCol('tool', patch.tool ?? null);
+  }
+  if (patch.nextRunAt !== undefined) {
+    setCol('next_run_at', patch.nextRunAt ?? null);
+  }
+
+  const row = db.prepare('SELECT COUNT(*) AS count FROM jobs WHERE id = ?1').get(id);
+  return Number(row?.count) === 1;
+}
+
+/**
+ * Delete a job by id. Returns `false` when no such job exists.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number} id
+ * @returns {boolean}
+ */
+export function deleteJob(db, id) {
+  const info = db.prepare('DELETE FROM jobs WHERE id = ?1').run(id);
+  return info.changes === 1;
+}
+
+/**
+ * Enabled, approved `agent` jobs whose `next_run_at` is null or `<= nowSec`.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number} nowSec
+ */
+export function dueAgentJobs(db, nowSec) {
+  return db
+    .prepare(
+      `SELECT ${JOB_COLS} FROM jobs
+       WHERE kind = 'agent' AND enabled = 1 AND approved = 1
+         AND (next_run_at IS NULL OR next_run_at <= ?1)
+       ORDER BY next_run_at ASC, id ASC`,
+    )
+    .all(nowSec)
+    .map(jobFromRow);
+}
+
+/**
+ * Atomically claim a job run using a conditional UPDATE on `next_run_at`.
+ * Returns `true` if this caller claimed the run, `false` if another worker already updated `next_run_at`.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number} id
+ * @param {number | null | undefined} expectedNextRunAt
+ * @param {number} nextRunAt
+ * @param {string} [now]
+ * @returns {boolean}
+ */
+export function claimJob(
+  db,
+  id,
+  expectedNextRunAt,
+  nextRunAt,
+  now = new Date().toISOString(),
+) {
+  const info = db
+    .prepare(
+      `UPDATE jobs
+       SET next_run_at = ?2, last_run_at = ?3, last_status = 'running'
+       WHERE id = ?1 AND next_run_at IS ?4`,
+    )
+    .run(id, nextRunAt, now, expectedNextRunAt ?? null);
+  return info.changes === 1;
+}
+
+/**
+ * Record the completion status, output, and optional session id of a job run.
+ * Preserves existing `last_session` when `session` is null/undefined.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number} id
+ * @param {string} status
+ * @param {string} [output]
+ * @param {string | null} [session]
+ * @returns {boolean}
+ */
+export function finishJob(db, id, status, output = '', session = null) {
+  const info = db
+    .prepare(
+      `UPDATE jobs
+       SET last_status = ?2, last_output = ?3, last_session = COALESCE(?4, last_session)
+       WHERE id = ?1`,
+    )
+    .run(id, status, output ?? '', session ?? null);
+  return info.changes === 1;
+}

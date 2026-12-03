@@ -70,6 +70,26 @@ import { createRunner } from './runner.mjs';
 const GOAL_LINE_RE = /^\s*goal:\s*/i;
 const APPROVAL_POLL_MS = 250;
 const DEFAULT_APPROVAL_TIMEOUT_MS = 600000;
+const SHELL_TOOLS = new Set(['bash', 'run_command', 'shell', 'execute']);
+
+function extractShellCommand(toolName, input) {
+  const key = typeof toolName === 'string' ? toolName.trim().toLowerCase() : '';
+  if (!SHELL_TOOLS.has(key) || !input || typeof input !== 'object') return null;
+  if (typeof input.command === 'string') return input.command;
+  if (typeof input.cmd === 'string') return input.cmd;
+  if (typeof input.CommandLine === 'string') return input.CommandLine;
+  return null;
+}
+
+function assertUnattendedEngine(engine) {
+  const resolved = engine || 'claude';
+  if (resolved !== 'claude') {
+    throw new RelieApiError(
+      `Engine "${resolved}" is not allowed in unattended mode (only "claude" is supported)`,
+      400,
+    );
+  }
+}
 
 function resolveApprovalTimeoutMs(env) {
   const raw = env?.RELIE_APPROVAL_TIMEOUT_MS;
@@ -348,9 +368,12 @@ export function createStandaloneApi({
   env = process.env,
   createRunnerImpl = createRunner,
   buildTurnNoteImpl = buildTurnNote,
+  unattended = null,
 } = {}) {
   if (!db) throw new RelieApiError('Database is required');
 
+  const isUnattended = Boolean(unattended);
+  const allowCommand = typeof unattended?.allowCommand === 'function' ? unattended.allowCommand : null;
   const pendingWaiters = new Map();
   const approvalTimeoutMs = resolveApprovalTimeoutMs(env);
 
@@ -388,6 +411,24 @@ export function createStandaloneApi({
     const id = requestId != null && requestId !== '' ? String(requestId) : randomUUID();
     const resolvedTool = toolName ?? request?.tool_name ?? null;
     const resolvedInput = input ?? request?.input ?? {};
+
+    if (isUnattended && allowCommand) {
+      const command = extractShellCommand(resolvedTool, resolvedInput);
+      if (command !== null) {
+        let allowed = false;
+        try {
+          allowed = Boolean(await allowCommand(command));
+        } catch {
+          allowed = false;
+        }
+        if (allowed) {
+          return {
+            behavior: 'allow',
+            updatedInput: resolvedInput && typeof resolvedInput === 'object' ? resolvedInput : {},
+          };
+        }
+      }
+    }
 
     writePendingApproval(workspace, {
       id,
@@ -436,10 +477,21 @@ export function createStandaloneApi({
     });
   };
 
-  const activeRunner = runner ?? createRunnerImpl({ db, workspace, env, onPermissionRequest });
+  const activeRunner =
+    runner ??
+    createRunnerImpl({
+      db,
+      workspace,
+      env,
+      onPermissionRequest,
+      ...(isUnattended ? { allowBypass: false } : {}),
+    });
 
   const dispatchTurn = (id, prompt, opts = {}) => {
-    const p = activeRunner.send(id, prompt, { onPermissionRequest, ...opts });
+    const turnOpts = isUnattended
+      ? { ...opts, permissionMode: 'acceptEdits', onPermissionRequest }
+      : { onPermissionRequest, ...opts };
+    const p = activeRunner.send(id, prompt, turnOpts);
     if (p && typeof p.catch === 'function') {
       p.catch(() => {});
     }
@@ -549,6 +601,8 @@ export function createStandaloneApi({
   };
 
   const startGoalSession = async (goalId, { prompt = '', engine = null, model = null } = {}) => {
+    const resolvedEngine = engine || 'claude';
+    if (isUnattended) assertUnattendedEngine(resolvedEngine);
     const goal = requireGoal(db, goalId);
     if (!isOpen(goal)) {
       throw new RelieApiError(`Goal #${goal.id} is not open (${goal.status})`, 400);
@@ -556,7 +610,6 @@ export function createStandaloneApi({
 
     const now = new Date().toISOString();
     const id = `sess-${randomUUID()}`;
-    const resolvedEngine = engine || 'claude';
     const resolvedModel = resolveModelFor(resolvedEngine, model);
     const effectivePrompt =
       typeof prompt === 'string' && prompt.trim() !== ''
@@ -741,7 +794,15 @@ export function createStandaloneApi({
 
     plugins: async () => listWorkspacePlugins(workspace),
 
-    getSettings: async () => (workspace ? getConfigurableSettings(workspace) : { ...settings }),
+    getSettings: async () => {
+      const base = workspace ? getConfigurableSettings(workspace) : { ...settings };
+      if (!isUnattended) return base;
+      return {
+        ...base,
+        permissionMode: 'acceptEdits',
+        effectiveClaudePermissionMode: 'acceptEdits',
+      };
+    },
 
     patchSettings: async (patch = {}) => {
       if (patch && typeof patch === 'object') {
@@ -786,18 +847,25 @@ export function createStandaloneApi({
           writeWorkspaceSettings(workspace, toPersist);
         }
       }
-      return { ok: true, settings: workspace ? getConfigurableSettings(workspace) : { ...settings } };
+      const next = workspace ? getConfigurableSettings(workspace) : { ...settings };
+      return {
+        ok: true,
+        settings: isUnattended
+          ? { ...next, permissionMode: 'acceptEdits', effectiveClaudePermissionMode: 'acceptEdits' }
+          : next,
+      };
     },
 
     createSession: async ({ prompt, engine = null, project = null, model = null, dirs = null } = {}) => {
       if (typeof prompt !== 'string' || prompt.trim() === '') {
         throw new RelieApiError('Prompt must be a non-empty string', 400);
       }
+      const resolvedEngine = engine || 'claude';
+      if (isUnattended) assertUnattendedEngine(resolvedEngine);
       const now = new Date().toISOString();
       const goalTitle = parseGoalPrompt(prompt);
       const goalId = goalTitle ? addGoal(db, { project, title: goalTitle, now }) : null;
       const id = `sess-${randomUUID()}`;
-      const resolvedEngine = engine || 'claude';
       const resolvedModel = resolveModelFor(resolvedEngine, model);
       const title = deriveTitle(prompt);
 
@@ -829,6 +897,7 @@ export function createStandaloneApi({
 
     sendMessage: async (id, prompt, { queue = null } = {}) => {
       const existing = requireSession(db, id);
+      if (isUnattended) assertUnattendedEngine(existing.engine);
       if (typeof prompt !== 'string' || prompt.trim() === '') {
         throw new RelieApiError('Prompt must be a non-empty string', 400);
       }
@@ -940,6 +1009,7 @@ export function createStandaloneApi({
     },
 
     approveProposal: async (id, { details = null, engine = null } = {}) => {
+      if (isUnattended && engine) assertUnattendedEngine(engine);
       const taken = takeProposalOrThrow(db, id);
       const session = taken.session ? getSession(db, taken.session) : null;
       const prompt =
@@ -975,7 +1045,14 @@ export function createStandaloneApi({
 
     getBatch: async (id) => getBatchDb(db, id),
 
-    startBatch: (body) => batchRunner.startBatch(body),
+    startBatch: (body) => {
+      if (isUnattended && Array.isArray(body?.tasks)) {
+        for (const task of body.tasks) {
+          if (task?.engine) assertUnattendedEngine(task.engine);
+        }
+      }
+      return batchRunner.startBatch(body);
+    },
 
     mergeBatch: (id) => batchRunner.mergeBatch(id),
 

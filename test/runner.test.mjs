@@ -798,4 +798,54 @@ describe('createRunner', () => {
       rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  it('blocks bypass permission modes when allowBypass is false', async () => {
+    const { writeFileSync } = await import('node:fs');
+    const ws = mkdtempSync(join(tmpdir(), 'relie-no-bypass-'));
+    try {
+      writeFileSync(join(ws, 'settings.json'), JSON.stringify({ permissionMode: 'bypassPermissions' }));
+      const db = createFixture();
+      createSession(db, { id: 's-ws', title: 'WS bypass', engine: 'claude' });
+      createSession(db, { id: 's-sess', title: 'Session bypass', engine: 'claude' });
+      db.prepare("UPDATE sessions SET permission_mode = 'dangerously-skip-permissions' WHERE id = 's-sess'").run();
+      createSession(db, { id: 's-ok', title: 'Accept edits', engine: 'claude' });
+
+      const { spawn, calls, children } = makeFakeSpawn();
+      const runner = createRunner({ db, workspace: ws, spawn, env: {}, allowBypass: false });
+
+      await assert.rejects(() => runner.send('s-ws', 'hi'), /Bypass permission mode is not allowed/);
+      await assert.rejects(() => runner.send('s-sess', 'hi'), /Bypass permission mode is not allowed/);
+      await assert.rejects(
+        () => runner.send('s-ok', 'hi', { permissionMode: 'bypassPermissions' }),
+        /Bypass permission mode is not allowed/,
+      );
+      assert.equal(calls.length, 0);
+
+      const p = runner.send('s-ok', 'hi', { permissionMode: 'acceptEdits' });
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].args[calls[0].args.indexOf('--permission-mode') + 1], 'acceptEdits');
+      finishChild(children[0], [{ type: 'result', subtype: 'success', is_error: false, result: 'ok' }], 0);
+      const res = await p;
+      assert.equal(res.status, 'idle');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('does not retry agy with --dangerously-skip-permissions when allowBypass is false', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-agy-no-retry', title: 'Agy no retry', engine: 'agy' });
+
+    const { spawn, calls, children } = makeFakeSpawn();
+    const runner = createRunner({ db, spawn, env: {}, allowBypass: false });
+    const p = runner.send('s-agy-no-retry', 'Run');
+
+    children[0].stderr.write('Error: --mode auto is not available for this account\n');
+    finishChild(children[0], [], 1);
+
+    const res = await p;
+    assert.equal(res.status, 'error');
+    assert.equal(calls.length, 1);
+    assert.ok(!calls[0].args.includes('--dangerously-skip-permissions'));
+  });
 });

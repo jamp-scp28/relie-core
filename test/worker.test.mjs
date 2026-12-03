@@ -1,0 +1,316 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createFixture } from './fixtures/schema.mjs';
+import { addGoal, updateGoal } from '../src/infra/db/goals.mjs';
+import { addJob, getJob, updateJob } from '../src/infra/db/jobs.mjs';
+import { saveTurnProposals } from '../src/infra/db/board.mjs';
+import { addTurn, createSession, setStatus } from '../src/infra/db/sessions.mjs';
+import { runWorker } from '../src/app/worker.mjs';
+
+function makeTempWorkspace(prefix = 'relie-worker-') {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function makeFakeRunner({ delayMs = 15, onSend = null } = {}) {
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  const sent = [];
+
+  return {
+    sent,
+    get maxConcurrent() {
+      return maxConcurrent;
+    },
+    busy: () => inFlight > 0,
+    stop: () => true,
+    getQueue: () => [],
+    removeQueueItem: () => [],
+    send: async (id, prompt, opts = {}) => {
+      inFlight += 1;
+      if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+      sent.push({ id, prompt, opts });
+      try {
+        if (delayMs > 0) {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
+        if (onSend) {
+          await onSend({ id, prompt, opts });
+        }
+        return { status: 'idle', code: 0 };
+      } finally {
+        inFlight -= 1;
+      }
+    },
+  };
+}
+
+function seedAutopilotGoal(db, steps, { title = 'Ship feature', sessionId = 's-seed' } = {}) {
+  const goalId = addGoal(db, { project: 'relie', title, doneWhen: 'tests pass' });
+  updateGoal(db, goalId, { autopilot: true });
+  createSession(db, { id: sessionId, title: 'Seed', engine: 'claude', project: 'relie', goalId });
+  saveTurnProposals(db, { sessionId, steps });
+  return goalId;
+}
+
+describe('app/worker', () => {
+  it('runs one goal step in once mode, awaits whenIdle, uses unattended isRoutineCommand, and releases lock', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      seedAutopilotGoal(db, ['[Next] Run tests']);
+      let lockSeenDuringRun = false;
+      let allowCheckResult = null;
+      let denyCheckResult = null;
+
+      const runner = makeFakeRunner({
+        delayMs: 30,
+        onSend: async ({ id, opts }) => {
+          lockSeenDuringRun = existsSync(join(ws, '.relie-core', 'worker.lock'));
+          assert.equal(opts.permissionMode, 'acceptEdits');
+          allowCheckResult = await opts.onPermissionRequest({
+            sessionId: id,
+            requestId: 'req-1',
+            toolName: 'Bash',
+            input: { command: 'git status' },
+          });
+          // Non-routine command should not be auto-allowed; use short approval timeout via env
+          const deniedPromise = opts.onPermissionRequest({
+            sessionId: id,
+            requestId: 'req-2',
+            toolName: 'Bash',
+            input: { command: 'rm -rf /tmp/something' },
+          });
+          denyCheckResult = await deniedPromise;
+        },
+      });
+
+      const logs = [];
+      const res = await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        env: { RELIE_APPROVAL_TIMEOUT_MS: '30' },
+        whenIdleOpts: { pollMs: 5, settleMs: 15 },
+        stdout: { write: (s) => logs.push(s) },
+      });
+
+      assert.equal(res.acquired, true);
+      assert.equal(runner.sent.length, 1);
+      assert.equal(lockSeenDuringRun, true);
+      assert.equal(existsSync(join(ws, '.relie-core', 'worker.lock')), false);
+      assert.equal(allowCheckResult.behavior, 'allow');
+      assert.equal(denyCheckResult.behavior, 'deny');
+      assert.ok(logs.some((l) => l.includes('running goal #1')));
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('runs one session at a time and caps each goal at 10 steps per run', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    const ctrl = new AbortController();
+    try {
+      const g1 = seedAutopilotGoal(db, ['[Next] Step 1'], { title: 'Goal 1', sessionId: 's-g1' });
+      const g2 = seedAutopilotGoal(db, ['[Next] Other goal step'], { title: 'Goal 2', sessionId: 's-g2' });
+
+      let totalTurns = 0;
+      const runner = makeFakeRunner({
+        delayMs: 5,
+        onSend: async ({ id }) => {
+          totalTurns += 1;
+          setStatus(db, id, 'idle');
+          // Keep feeding new steps for Goal 1 so it would loop forever without the 10-step cap
+          if (totalTurns <= 11) {
+            saveTurnProposals(db, { sessionId: id, steps: [`[Next] Followup ${totalTurns + 1}`] });
+          }
+          if (totalTurns >= 11) {
+            ctrl.abort();
+          }
+        },
+      });
+
+      const res = await runWorker({
+        db,
+        workspace: ws,
+        once: false,
+        signal: ctrl.signal,
+        runner,
+        tickMs: 5,
+        whenIdleOpts: { pollMs: 2, settleMs: 5 },
+        stdout: { write: () => {} },
+      });
+
+      assert.equal(res.acquired, true);
+      assert.equal(runner.maxConcurrent, 1);
+      assert.equal(res.stepsByGoal.get(g1), 10);
+      assert.equal(res.stepsByGoal.get(g2), 1);
+      assert.equal(runner.sent.length, 11);
+      assert.equal(existsSync(join(ws, '.relie-core', 'worker.lock')), false);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('claims and runs due approved agent jobs and records finishJob', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      const dueId = addJob(db, {
+        name: 'nightly-audit',
+        project: 'relie',
+        kind: 'agent',
+        prompt: 'Audit repo status',
+        everyMin: 15,
+        nextRunAt: 1000,
+      });
+      updateJob(db, dueId, { approved: true });
+
+      addJob(db, {
+        name: 'unapproved-job',
+        project: 'relie',
+        kind: 'agent',
+        prompt: 'Should not run',
+        everyMin: 15,
+        nextRunAt: 500,
+      });
+
+      const runner = makeFakeRunner({
+        delayMs: 5,
+        onSend: async ({ id }) => {
+          addTurn(db, { session: id, role: 'assistant', text: 'Audit complete: all green' });
+          setStatus(db, id, 'idle');
+        },
+      });
+
+      const res = await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        now: () => 2000 * 1000,
+        whenIdleOpts: { pollMs: 2, settleMs: 10 },
+        stdout: { write: () => {} },
+      });
+
+      assert.equal(res.jobsRun, 1);
+      assert.equal(runner.sent.length, 1);
+      assert.equal(runner.sent[0].prompt, 'Audit repo status');
+
+      const job = getJob(db, dueId);
+      assert.equal(job.lastStatus, 'ok');
+      assert.equal(job.lastOutput, 'Audit complete: all green');
+      assert.ok(job.lastSession);
+      assert.equal(job.nextRunAt, 2000 + 15 * 60);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('skips tick when Desktop is reachable()', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      seedAutopilotGoal(db, ['[Next] Should be skipped']);
+      const jobId = addJob(db, {
+        name: 'skipped-job',
+        kind: 'agent',
+        prompt: 'Should be skipped',
+        everyMin: 5,
+        nextRunAt: 100,
+      });
+      updateJob(db, jobId, { approved: true });
+
+      const runner = makeFakeRunner();
+      const res = await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        createApiImpl: () => ({ reachable: async () => true }),
+        whenIdleOpts: { pollMs: 2, settleMs: 5 },
+        stdout: { write: () => {} },
+      });
+
+      assert.equal(res.acquired, true);
+      assert.equal(runner.sent.length, 0);
+      assert.equal(res.stepsByGoal.size, 0);
+      assert.equal(res.jobsRun, 0);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('respects fresh .relie-core/worker.lock and reclaims stale locks', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      seedAutopilotGoal(db, ['[Next] Work']);
+      const lockPath = join(ws, '.relie-core', 'worker.lock');
+      mkdirSync(join(ws, '.relie-core'), { recursive: true });
+
+      // Fresh lock held by current process -> second worker exits without running
+      const nowMs = Date.now();
+      writeFileSync(
+        lockPath,
+        JSON.stringify({
+          pid: process.pid,
+          token: 'other-worker',
+          startedAt: new Date(nowMs).toISOString(),
+          updatedAt: new Date(nowMs).toISOString(),
+          heartbeatMs: nowMs,
+        }),
+      );
+
+      const runner1 = makeFakeRunner();
+      const blocked = await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner: runner1,
+        whenIdleOpts: { pollMs: 2, settleMs: 5 },
+        stdout: { write: () => {} },
+      });
+      assert.equal(blocked.acquired, false);
+      assert.equal(runner1.sent.length, 0);
+      assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).token, 'other-worker');
+
+      // Stale lock (old heartbeat) -> reclaimed and released after run
+      const staleMs = nowMs - 200_000;
+      writeFileSync(
+        lockPath,
+        JSON.stringify({
+          pid: process.pid,
+          token: 'stale-worker',
+          startedAt: new Date(staleMs).toISOString(),
+          updatedAt: new Date(staleMs).toISOString(),
+          heartbeatMs: staleMs,
+        }),
+      );
+
+      const runner2 = makeFakeRunner();
+      const reclaimed = await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner: runner2,
+        whenIdleOpts: { pollMs: 2, settleMs: 5 },
+        stdout: { write: () => {} },
+      });
+      assert.equal(reclaimed.acquired, true);
+      assert.equal(runner2.sent.length, 1);
+      assert.equal(existsSync(lockPath), false);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});

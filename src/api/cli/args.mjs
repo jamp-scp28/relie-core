@@ -37,6 +37,8 @@ Commands:
   batch review <id> [--profile <name>]   Start a review on a batch
   batch fix <id> [--review <id>]         Spawn a fix wave for a batch
   step approve|dismiss <id>              Approve or dismiss a step proposal
+  job list|add|approve|pause|resume|rm   Manage scheduled background jobs
+  worker [--once]                        Run unattended autopilot and scheduled jobs
   brief [--project <p>] [--goal <id>]    Print the agent brief
         [--only <list>] [--since <days>] [--all] [--tldr]
   link list|add|add-each|set|rm          Manage folder links (@name -> path)
@@ -79,6 +81,9 @@ const CLI_OPTIONS = {
   model: { type: 'string' },
   profile: { type: 'string' },
   review: { type: 'string' },
+  every: { type: 'string' },
+  prompt: { type: 'string' },
+  once: { type: 'boolean', default: false },
 };
 
 /** Formats help text globally or for a specific config command. */

@@ -7,6 +7,7 @@ import { runCockpit, snapshotCockpit } from '../../app/cockpit.mjs';
 import { defaultSeenPath } from '../../app/seen.mjs';
 import { connectApi } from '../../infra/standalone-api.mjs';
 import { runResume } from '../../app/resume.mjs';
+import { runWorker } from '../../app/worker.mjs';
 import { getBatch, listBatches } from '../../infra/db/batches.mjs';
 import { decide, listParked, listProposals } from '../../infra/db/board.mjs';
 import {
@@ -20,6 +21,7 @@ import {
 import { projectTree } from '../../infra/db/projects.mjs';
 import { getSession, getTurns, listSessions } from '../../infra/db/sessions.mjs';
 import { CliError } from './args.mjs';
+import { handleJob } from './job-commands.mjs';
 import {
   formatBatch,
   formatBatches,
@@ -49,6 +51,8 @@ export function isReadOnlyCommand(positionals, values = {}) {
   if (cmd === 'decide') return false;
   if (cmd === 'step') return false;
   if (cmd === 'batch') return sub === 'list' || sub === 'show';
+  if (cmd === 'job') return sub === 'list';
+  if (cmd === 'worker') return false;
   if (cmd === 'goal' && (sub === 'add' || sub === 'status' || sub === 'note')) {
     return false;
   }
@@ -404,6 +408,52 @@ async function handleStep(db, positionals, _values, json, ctx = {}) {
     : `Dismissed step #${id}\n`;
 }
 
+async function handleWorker(db, _positionals, values, json, ctx = {}) {
+  const ctrl = new AbortController();
+  const onExternalAbort = () => ctrl.abort();
+  if (ctx.signal) {
+    if (ctx.signal.aborted) {
+      ctrl.abort();
+    } else {
+      ctx.signal.addEventListener?.('abort', onExternalAbort, { once: true });
+    }
+  }
+  const onSigint = () => ctrl.abort();
+  const proc = ctx.process ?? process;
+  proc.on?.('SIGINT', onSigint);
+  proc.on?.('SIGTERM', onSigint);
+
+  const workerFn = ctx.runWorker ?? runWorker;
+  try {
+    const res = await workerFn({
+      db,
+      workspace: ctx.workspace,
+      once: Boolean(values.once),
+      signal: ctrl.signal,
+      stdout: json ? null : ctx.stdout,
+      ...(ctx.workerOpts ?? {}),
+    });
+    if (json) {
+      return (
+        JSON.stringify(
+          {
+            acquired: res.acquired,
+            stepsByGoal: Object.fromEntries(res.stepsByGoal ?? []),
+            jobsRun: res.jobsRun ?? 0,
+          },
+          null,
+          2,
+        ) + '\n'
+      );
+    }
+    return '';
+  } finally {
+    proc.off?.('SIGINT', onSigint);
+    proc.off?.('SIGTERM', onSigint);
+    ctx.signal?.removeEventListener?.('abort', onExternalAbort);
+  }
+}
+
 const HANDLERS = {
   ls: handleLs,
   sessions: handleSessions,
@@ -416,6 +466,8 @@ const HANDLERS = {
   decide: handleDecide,
   batch: handleBatch,
   step: handleStep,
+  job: handleJob,
+  worker: handleWorker,
   brief: handleBrief,
 };
 

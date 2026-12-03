@@ -120,6 +120,7 @@ export function createRunner({
   spawn = nodeSpawn,
   env = process.env,
   onPermissionRequest = null,
+  allowBypass = true,
 } = {}) {
   /** @type {Map<string, { child: any, stopped: boolean }>} */
   const active = new Map();
@@ -165,6 +166,11 @@ export function createRunner({
     const permissionMode = opts.permissionMode !== undefined
       ? opts.permissionMode
       : session.permissionMode || readWorkspacePermissionMode(workspace, engine) || DEFAULT_PERMISSION_MODE;
+    if (allowBypass === false && isBypassPermissionMode(permissionMode)) {
+      reject(new Error(`Bypass permission mode is not allowed (${permissionMode})`));
+      drainNext(id);
+      return;
+    }
     const effectivePrompt = typeof opts.note === 'string' && opts.note.length > 0 ? `${prompt}${opts.note}` : prompt;
     const { cmd, args } = buildRunnerCommand(engine, { prompt: effectivePrompt, cliId, model, dirs, permissionMode });
 
@@ -508,6 +514,7 @@ export function createRunner({
           (!hasAssistantTurn && stderrBuf.trim() !== ''));
 
       const shouldRetryAgyBypass =
+        allowBypass !== false &&
         engine === 'agy' &&
         failed &&
         !hasAssistantTurn &&

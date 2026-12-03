@@ -66,6 +66,10 @@
   - Create and transition goals (`goal add`, `goal status`, `goal note`), review open proposals and parked items (`board`, `decide`, `step approve|dismiss`), and print compact project briefs (`relie brief`) built directly from `relie.db`.
 - **Parallel Batches:**
   - List, inspect, start, merge, cancel, resolve, review, and trigger fix waves for parallel worktree batches (`relie batch ...`).
+- **Unattended Worker & Scheduled Jobs (`relie worker`, `relie job`):**
+  - Run `relie worker` (or `relie worker --once` for a single tick) to process one session at a time across autopilot goals (capped at 10 steps per goal per run) and due scheduled jobs. Holds `<workspace>/.relie-core/worker.lock` (reclaimed when stale after 90s) and stops cleanly on `Ctrl+C`.
+  - **Approvals:** Unattended worker turns only run on `claude` sessions and auto-allow routine read-only/check commands (`git status/diff/log/show`, `npm test/build/lint`, `cargo test/build/check`, `node --test`); non-routine tool requests wait for approval or deny on timeout. Scheduled jobs created via `relie job add` start unapproved and must be explicitly approved with `relie job approve <id|name>` in an interactive TTY (typing `yes`) before the worker runs them.
+  - **Desktop deferral:** On each tick, the worker checks whether Relie Desktop's local API is `reachable()`; when Desktop is running, the worker skips the tick so Desktop remains the sole orchestrator.
 - **Automation-friendly:**
   - `--json` output across CLI commands and `relie cockpit --snapshot` for single-frame rendering in scripts and tests.
 
@@ -143,6 +147,8 @@ Usage: relie <command> [options]
 | `batch merge\|cancel\|resolve <id>` | Merge, cancel, or resolve a batch |
 | `batch review <id> [--profile <name>]` | Start a review on a batch |
 | `batch fix <id> [--review <id>]` | Spawn a fix wave for a batch |
+| `job list\|add\|approve\|pause\|resume\|rm` | Manage scheduled background jobs (`add` uses `--every <min> --prompt <text>`, `approve` requires TTY) |
+| `worker [--once]` | Run unattended autopilot goals and approved scheduled jobs (`Ctrl+C` stops cleanly) |
 | `brief [--project <p>] [--goal <id>] [--only <list>] [--since <days>] [--all] [--tldr]` | Print the agent brief |
 
 **Global options:** `--json`, `--db <path>`, `--workspace <path>`, `-h` / `--help`.
