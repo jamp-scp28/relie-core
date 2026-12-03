@@ -17,6 +17,7 @@ import {
   closeGoal,
   getGoal,
   goalEvents,
+  goalNotes,
   lastGoalDefaults,
   lessons,
   listGoalClaims,
@@ -312,5 +313,29 @@ describe('infra/db/goals', () => {
     const g2 = addGoal(db, { project: 'Engineering', title: 'Second goal', now: '2026-12-01T11:00:00Z' });
     assert.deepEqual(lastGoalDefaults(db), { engine: 'agy', model: 'gemini-2.5-pro', project: 'Engineering' });
     assert.deepEqual(lastGoalDefaults(db, g2), { engine: null, model: null, project: 'Engineering' });
+  });
+});
+
+describe('goalNotes', () => {
+  it('returns only note events, newest first, limited, with the full total', () => {
+    const db = createFixture();
+    const id = addGoal(db, { project: 'relie', title: 'Notes', now: '2026-12-01T10:00:00Z' });
+    const other = addGoal(db, { project: 'relie', title: 'Other', now: '2026-12-01T10:00:00Z' });
+    assert.deepEqual(goalNotes(db, id), { notes: [], total: 0 });
+
+    for (let i = 1; i <= 7; i += 1) addNote(db, id, `note ${i}`, `2026-12-01T10:0${i}:00Z`);
+    addNote(db, other, 'not mine', '2026-12-01T10:09:00Z');
+    setGoalStatus(db, id, 'working', { now: '2026-12-01T10:09:00Z' });
+
+    const { notes, total } = goalNotes(db, id);
+    assert.equal(total, 7);
+    assert.deepEqual(notes.map((n) => n.text), ['note 7', 'note 6', 'note 5', 'note 4', 'note 3']);
+    assert.equal(notes[0].at, '2026-12-01T10:07:00Z');
+    assert.equal(notes[0].session, null);
+    assert.equal(typeof notes[0].id, 'number');
+
+    const two = goalNotes(db, id, 2);
+    assert.equal(two.total, 7);
+    assert.deepEqual(two.notes.map((n) => n.text), ['note 7', 'note 6']);
   });
 });

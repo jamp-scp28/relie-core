@@ -38,6 +38,33 @@ describe('paste collector never traps the keyboard', () => {
     assert.deepEqual(c.feed('\x1b', { name: 'escape', sequence: '\x1b' }), { type: 'key', flushed: 'x' });
     assert.deepEqual(c.feed('y', { name: 'y' }), { type: 'key' });
   });
+
+  it('Ctrl+C right after paste-start ends it with nothing flushed', () => {
+    const c = createPasteCollector();
+    c.feed(undefined, { name: 'paste-start', sequence: '[200~' });
+    assert.deepEqual(c.feed('', {}), { type: 'key' });
+    assert.equal(c.isBuffering(), false);
+  });
+
+  it('a steady stream of chunks keeps buffering; only a gap ends it', () => {
+    let t = 0;
+    const c = createPasteCollector({ staleMs: 100, now: () => t });
+    c.feed(undefined, { name: 'paste-start', sequence: '[200~' });
+    for (const ch of 'hello') {
+      t += 90; // each gap under staleMs, total well over it
+      assert.deepEqual(c.feed(ch, { name: ch }), { type: 'buffering' });
+    }
+    assert.deepEqual(c.feed(undefined, { name: 'paste-end', sequence: '[201~' }), { type: 'paste', text: 'hello' });
+  });
+
+  it('staleMs: 0 disables the pause timeout', () => {
+    let t = 0;
+    const c = createPasteCollector({ staleMs: 0, now: () => t });
+    c.feed(undefined, { name: 'paste-start', sequence: '[200~' });
+    t = 1e9;
+    assert.deepEqual(c.feed('a', { name: 'a' }), { type: 'buffering' });
+    assert.deepEqual(c.feed(undefined, { name: 'paste-end', sequence: '[201~' }), { type: 'paste', text: 'a' });
+  });
 });
 
 describe('transcript memo', () => {
@@ -71,6 +98,36 @@ describe('transcript memo', () => {
     }
   });
 
+  it('re-renders when baseDirs change or the same array grows in place', () => {
+    const turns = makeTurns(3);
+    const cache = createTranscriptCache();
+    const a = buildTranscriptLines(turns, 80, { baseDirs: [], cache });
+    const b = buildTranscriptLines(turns, 80, { baseDirs: ['/x'], cache });
+    assert.notEqual(b, a, 'baseDirs change misses the memo');
+    assert.deepEqual(b, buildTranscriptLines(turns, 80, { baseDirs: ['/x'] }));
+
+    turns.push({ role: 'user', text: 'appended in place' });
+    const c = buildTranscriptLines(turns, 80, { baseDirs: ['/x'], cache });
+    assert.deepEqual(c, buildTranscriptLines(turns, 80, { baseDirs: ['/x'] }));
+    assert.match(stripAnsi(c.join('\n')), /appended in place/);
+  });
+
+  it('drops turns that left the list and handles duplicate turns', () => {
+    const cache = createTranscriptCache();
+    const dup = { role: 'user', text: 'same' };
+    buildTranscriptLines([dup, { role: 'assistant', text: 'gone soon' }, { ...dup }], 80, { cache });
+    assert.equal(cache.turns.size, 2, 'identical turns share one entry');
+    const lines = buildTranscriptLines([{ ...dup }], 80, { cache });
+    assert.equal(cache.turns.size, 1);
+    assert.deepEqual(lines, buildTranscriptLines([{ ...dup }], 80));
+  });
+
+  it('an empty list renders the placeholder with or without a cache', () => {
+    const cache = createTranscriptCache();
+    assert.deepEqual(buildTranscriptLines([], 80, { cache }), buildTranscriptLines([], 80));
+    assert.match(stripAnsi(buildTranscriptLines(null, 80, { cache })[0]), /no turns/);
+  });
+
   it('reconcilePendingTurns keeps the DB array when nothing is pending', () => {
     const base = [{ role: 'user', text: 'a' }];
     assert.equal(reconcilePendingTurns(base, []).turns, base);
@@ -87,6 +144,18 @@ describe('incremental turn polling', () => {
     addTurn(db, { session: 's1', role: 'assistant', text: 'two' });
     assert.deepEqual(getTurnsAfter(db, 's1', first).map((t) => t.text), ['two']);
     assert.deepEqual(getTurnsAfter(db, 's1', 0).map((t) => t.text), ['one', 'two']);
+  });
+
+  it('getTurnsAfter maps fields and treats a missing or bad id as "from the start"', () => {
+    const db = createFixture();
+    createSession(db, { id: 's1', title: 'A', engine: 'claude', now: '2026-01-01T00:00:00Z' });
+    const id = addTurn(db, { session: 's1', role: 'user', text: 'hi', now: '2026-01-02T00:00:00Z' });
+    assert.deepEqual(getTurnsAfter(db, 's1', undefined), [
+      { id, role: 'user', text: 'hi', createdAt: '2026-01-02T00:00:00Z' },
+    ]);
+    assert.equal(getTurnsAfter(db, 's1', 'nope').length, 1);
+    assert.deepEqual(getTurnsAfter(db, 's1', id), []);
+    assert.deepEqual(getTurnsAfter(db, 'missing', 0), []);
   });
 });
 
