@@ -550,43 +550,16 @@ function GoalMetricsBar({ details }) {
 
   return h(
     Box,
-    {
-      borderStyle: 'round',
-      borderColor: THEME.border,
-      paddingX: SPACING.panelPaddingX,
-      gap: SPACING.sectionGap,
-      flexWrap: 'wrap',
-    },
-    h(
-      Text,
-      null,
-      h(Text, { color: THEME.textDim }, 'Sessions '),
-      h(Text, { bold: true, color: activeSessions.length > 0 ? THEME.success : THEME.text }, `${activeSessions.length}/${sessions.length}`),
-    ),
-    h(
-      Text,
-      null,
-      h(Text, { color: THEME.textDim }, 'Gates '),
-      h(Text, { bold: true, color: gates.length > 0 ? THEME.warning : THEME.textDim }, String(gates.length)),
-    ),
-    h(
-      Text,
-      null,
-      h(Text, { color: THEME.textDim }, 'Tasks '),
-      h(Text, { bold: true, color: openTasks.length > 0 ? THEME.accent : THEME.text }, `${openTasks.length}/${tasks.length}`),
-    ),
-    h(
-      Text,
-      null,
-      h(Text, { color: THEME.textDim }, 'Batches '),
-      h(Text, { bold: true, color: batchesCount > 0 ? THEME.accent : THEME.textDim }, String(batchesCount ?? 0)),
-    ),
-    h(
-      Text,
-      null,
-      h(Text, { color: THEME.textDim }, 'Notes '),
-      h(Text, { bold: true, color: THEME.textSecondary }, String(totalNotes)),
-    ),
+    { gap: SPACING.gap, flexWrap: 'wrap' },
+    h(Text, { color: THEME.accent }, `Sessions:${sessions.length}(${activeSessions.length} open)`),
+    h(Text, { color: THEME.textDim }, '·'),
+    h(Text, { color: gates.length > 0 ? THEME.warning : THEME.textDim }, `Gates:${gates.length}`),
+    h(Text, { color: THEME.textDim }, '·'),
+    h(Text, { color: openTasks.length > 0 ? THEME.accent : THEME.textDim }, `Tasks:${openTasks.length}/${tasks.length}`),
+    h(Text, { color: THEME.textDim }, '·'),
+    h(Text, { color: batchesCount > 0 ? THEME.accent : THEME.textDim }, `Batches:${batchesCount ?? 0}`),
+    h(Text, { color: THEME.textDim }, '·'),
+    h(Text, { color: THEME.textDim }, `Notes:${totalNotes}`),
   );
 }
 
@@ -868,8 +841,9 @@ function GoalDrillDown({
       : '1-5:tab · h/Esc:back · Enter:open · d:done · x:drop · a:autopilot · S:session · v:chat';
   }
 
+  const isBatches = section === 'batches';
   let body;
-  if (section === 'batches') {
+  if (isBatches) {
     body = h(BatchView, {
       db,
       goalId: goal.id,
@@ -880,7 +854,7 @@ function GoalDrillDown({
       isActive: isFocused,
       embedded: true,
       width: Math.max(40, width - 4),
-      height: Math.max(4, height - 9),
+      height: Math.max(9, height - 5),
     });
   } else if (section === 'notes') body = renderNotesSection(details, maxRows, maxLineWidth);
   else if (section === 'gates') body = renderGatesSection(details, maxRows, maxLineWidth);
@@ -896,31 +870,39 @@ function GoalDrillDown({
       width,
       height,
       overflow: 'hidden',
-      borderStyle: 'single',
-      borderColor: isFocused ? 'cyan' : 'gray',
-      paddingX: 1,
+      borderStyle: 'round',
+      borderColor: isFocused ? THEME.accent : THEME.border,
+      paddingX: SPACING.panelPaddingX,
       justifyContent: 'space-between',
     },
     h(
       Box,
-      { flexDirection: 'column', gap: 1, overflow: 'hidden' },
+      { flexDirection: 'column', overflow: 'hidden' },
+      isBatches
+        ? h(
+            Text,
+            { wrap: 'truncate-end', flexShrink: 0 },
+            h(Text, { bold: true, color: THEME.accent }, `#${goal.id} `),
+            h(Text, { bold: true, color: statusColor(goal.status) }, `[${goal.status}] `),
+            h(Text, { bold: true, color: THEME.text }, truncateText(goal.title, maxLineWidth - 20)),
+          )
+        : h(
+            Box,
+            { flexDirection: 'column', flexShrink: 0 },
+            h(
+              Box,
+              { gap: SPACING.gap },
+              h(Text, { bold: true, color: THEME.accent }, `#${goal.id}`),
+              h(Text, { bold: true, color: statusColor(goal.status) }, `[${goal.status}]`),
+              goal.kind === 'group' ? h(Text, { color: THEME.textDim }, '[group]') : null,
+              goal.project ? h(Text, { color: THEME.accent }, `@${goal.project}`) : null,
+              h(Text, { color: goal.autopilot ? THEME.success : THEME.textDim }, `autopilot:${goal.autopilot ? 'on' : 'off'}`),
+            ),
+            h(Text, { bold: true, color: THEME.text, wrap: 'wrap' }, truncateText(goal.title, maxLineWidth * 2)),
+          ),
       h(
         Box,
-        { flexDirection: 'column' },
-        h(
-          Box,
-          { gap: 1 },
-          h(Text, { bold: true, color: 'cyan' }, `#${goal.id}`),
-          h(Text, { bold: true, color: statusColor(goal.status) }, `[${goal.status}]`),
-          goal.kind === 'group' ? h(Text, { dimColor: true }, '[group]') : null,
-          goal.project ? h(Text, { color: 'magenta' }, `@${goal.project}`) : null,
-          h(Text, { color: goal.autopilot ? 'green' : 'gray' }, `autopilot:${goal.autopilot ? 'on' : 'off'}`),
-        ),
-        h(Text, { bold: true, wrap: 'wrap' }, truncateText(goal.title, maxLineWidth * 2)),
-      ),
-      h(
-        Box,
-        { flexDirection: 'column' },
+        { flexDirection: 'column', flexShrink: 0 },
         h(SectionTabs, {
           section,
           counts: {
@@ -930,11 +912,11 @@ function GoalDrillDown({
             tasks: details.tasks.length,
           },
         }),
-        h(Text, { dimColor: true, wrap: 'truncate-end' }, divider),
+        isBatches ? null : h(Text, { color: THEME.border, wrap: 'truncate-end' }, divider),
       ),
       body,
     ),
-    h(Text, { dimColor: true, wrap: 'truncate-end' }, actionHints),
+    isBatches ? null : h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, actionHints),
   );
 }
 
@@ -1229,15 +1211,14 @@ function NewChatGoalPane({
       Text,
       {
         bold: active,
-        color: active ? 'black' : undefined,
-        backgroundColor: active ? 'white' : undefined,
+        color: active ? THEME.activeText : THEME.text,
+        backgroundColor: active ? THEME.activeFill : undefined,
         wrap: 'truncate-end',
       },
-      `${active ? '› ' : '  '}[${hotkey}] ${label}: ◀ ${value} ▶`,
+      h(Text, { color: active ? THEME.accent : THEME.textDim }, active ? '▎ ' : '  '),
+      `[${hotkey}] ${label}: ◀ ${value} ▶`,
     );
   };
-
-  const isBatches = section === 'batches';
 
   return h(
     Box,
