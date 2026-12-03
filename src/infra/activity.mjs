@@ -75,8 +75,9 @@ function formatToolStep(name, input) {
     };
   }
 
-  if (BASH_TOOLS.has(key)) {
-    const cmd = firstLine(pickString(input, ['command', 'cmd', 'CommandLine']));
+  // Shell tools go by many names, but only they take a command.
+  const cmd = firstLine(pickString(input, ['command', 'cmd', 'CommandLine']));
+  if (BASH_TOOLS.has(key) || cmd) {
     return {
       label: cmd ? `Running ${truncate(cmd, 60)}` : 'Running command',
       fileChanged: null,
@@ -171,6 +172,9 @@ export function parseActivityEvent(streamJsonEvent, prev = null) {
   for (const tool of toolUses) {
     const { label, fileChanged } = formatToolStep(tool.name, tool.input);
     activeStep = label;
+    // A streamed call is announced before its input arrives: the full label replaces that placeholder.
+    const placeholder = formatToolStep(tool.name, {}).label;
+    if (label !== placeholder && bullets[bullets.length - 1] === placeholder) bullets.pop();
     if (bullets[bullets.length - 1] !== label) {
       bullets.push(label);
     }

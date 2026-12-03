@@ -105,12 +105,33 @@ export function wrapComposerText(text, maxWidth) {
 const TOOL_BULLET = /^(Now: |Searched: |Inspecting \d|Changes \(\d|Checks: |Check \(|Running check: |Ran \d+ commands|Read \d+ file)/;
 const WAITING_BULLET = /^Waiting for approval: /;
 
+const MAX_STEPS = 2;
+// Relie's log lines for tool calls start with one of these icons. Plan steps, warnings and approvals don't.
+const TOOL_LOG = /^(?:📄|✎|🗑|📁|🔎|⚡|🌐|🤖|⚙)\s*/u;
+
+// Sidecar activity (the only kind with these fields) lists nothing but tool calls: there the agent's
+// words arrive as turns and `partialText`.
+const isSidecar = (activity) => Boolean(activity) && ('updatedAt' in activity || 'partialText' in activity);
+
 /** What the agent itself said in a live activity snapshot, without the tool log. */
 export function agentNotes(activity) {
-  // Sidecar activity (the only kind with these fields) lists nothing but tool calls: there the agent's
-  // words arrive as turns and `partialText`.
-  if (!Array.isArray(activity?.bullets) || 'updatedAt' in activity || 'partialText' in activity) return [];
+  if (!Array.isArray(activity?.bullets) || isSidecar(activity)) return [];
   return activity.bullets.filter((b) => !TOOL_BULLET.test(b) && !WAITING_BULLET.test(b));
+}
+
+/**
+ * The last tool calls, as `{ log, text }`, after a new Relie snapshot. `Now:` has the full command but only while
+ * the tool runs; the log also has the calls that finished between two polls.
+ */
+export function nextToolSteps(prev, activity) {
+  if (!activity || isSidecar(activity)) return prev;
+  const now = activity.bullets?.find?.((b) => b.startsWith('Now: '))?.slice(5);
+  const log = activity.logs?.findLast?.((line) => TOOL_LOG.test(line)) ?? null;
+  const last = prev[prev.length - 1];
+  const sameCall = Boolean(last) && log !== null && last.log === log;
+  const text = now ?? (sameCall ? null : log?.replace(TOOL_LOG, ''));
+  if (!text || text === last?.text) return prev;
+  return [...(sameCall ? prev.slice(0, -1) : prev), { log, text }].slice(-MAX_STEPS);
 }
 
 function liveStatus(activity) {
@@ -131,7 +152,7 @@ function Spinner() {
   return h(Text, null, `${SPINNER_FRAMES[frame]} `);
 }
 
-/** Transcript rows. `activity` is set while the agent works: `notes` are its remarks so far this turn. */
+/** Transcript rows. `activity` is set while the agent works: `notes` are its remarks and `steps` its last tool calls. */
 export function buildTranscriptLines(turns, contentWidth, activity = null) {
   const lines = [];
   const textWidth = Math.max(12, contentWidth - 2);
@@ -170,7 +191,7 @@ export function buildTranscriptLines(turns, contentWidth, activity = null) {
     const notes = activity.notes ?? agentNotes(activity);
     const partialText = typeof activity.partialText === 'string' ? activity.partialText.trim() : '';
     const add = (key, text, extra = {}) =>
-      lines.push({ key: `live-${key}`, roleLabel: '  ', roleColor: 'green', text, isHeader: false, ...extra });
+      lines.push({ key: `live-${key}`, roleLabel: '  ', roleColor: THEME.success, text, isHeader: false, ...extra });
     const addMarkdown = (key, text, extra) =>
       renderMarkdownCached(text, textWidth, mdOpts)
         .split('\n')
@@ -180,6 +201,8 @@ export function buildTranscriptLines(turns, contentWidth, activity = null) {
     notes.forEach((note, i) => addMarkdown(`note-${i}`, note, { dim: Boolean(partialText) || i < notes.length - 1 }));
     if (partialText) addMarkdown('partial', partialText);
     add('status', truncateText(liveStatus(activity), textWidth), { roleColor: THEME.accent, spinner: true, dim: true });
+    const steps = isSidecar(activity) ? (activity.bullets ?? []).slice(-MAX_STEPS) : (activity.steps ?? []).map((s) => s.text);
+    steps.forEach((step, i) => add(`step-${i}`, truncateText(step, textWidth), { dim: true }));
   }
 
   return lines;
@@ -205,7 +228,8 @@ function computeActivitySignature(act) {
     : Array.isArray(act.files)
       ? act.files.length
       : 0;
-  return `${act.updatedAt ?? ''}:${step}:${String(act.partialText ?? '').length}:${bullets}:${files}`;
+  const lastLog = Array.isArray(act.logs) ? (act.logs[act.logs.length - 1] ?? '') : '';
+  return `${act.updatedAt ?? ''}:${step}:${String(act.partialText ?? '').length}:${bullets}:${files}:${lastLog}`;
 }
 
 export function SessionChatPane({
@@ -233,6 +257,7 @@ export function SessionChatPane({
   const [turnsSig, setTurnsSig] = useState(() => computeTurnsSignature(db, session?.id));
   const [activity, setActivity] = useState(() => (workspace && session?.id ? readActivity(workspace, session.id) : null));
   const [notes, setNotes] = useState([]);
+  const [steps, setSteps] = useState([]);
   const [actSig, setActSig] = useState(() =>
     computeActivitySignature(workspace && session?.id ? readActivity(workspace, session.id) : null),
   );
@@ -252,7 +277,10 @@ export function SessionChatPane({
 
   // Relie keeps the last turn's activity after it ends, so only the status says whether the agent is working.
   const isLive = session?.status === 'running' || session?.status === 'working';
-  useEffect(() => setNotes([]), [session?.id, isLive]);
+  useEffect(() => {
+    setNotes([]);
+    setSteps([]);
+  }, [session?.id, isLive]);
   useEffect(() => {
     if (!session?.id || (!db && !workspace && typeof api?.getActivity !== 'function')) return undefined;
     let cancelled = false;
@@ -279,6 +307,7 @@ export function SessionChatPane({
       if (nextActSig !== actSig) {
         setActSig(nextActSig);
         setActivity(nextAct);
+        setSteps((prev) => nextToolSteps(prev, nextAct));
         const said = agentNotes(nextAct);
         // A note is only reported between tool calls, so the last few are kept on screen.
         if (said.length > 0) setNotes((prev) => [...prev.filter((n) => !said.includes(n)), ...said].slice(-4));
@@ -337,8 +366,8 @@ export function SessionChatPane({
   const transcriptContentWidth = Math.max(20, width - 4);
 
   const transcriptLines = useMemo(
-    () => buildTranscriptLines(turns, transcriptContentWidth, isLive ? { ...activity, notes } : null),
-    [turns, transcriptContentWidth, activity, notes, isLive],
+    () => buildTranscriptLines(turns, transcriptContentWidth, isLive ? { ...activity, notes, steps } : null),
+    [turns, transcriptContentWidth, activity, notes, steps, isLive],
   );
 
   const maxScroll = Math.max(0, transcriptLines.length - transcriptHeight);
@@ -490,25 +519,25 @@ export function SessionChatPane({
           h(Text, { bold: true, color: THEME.text, wrap: 'truncate-end' }, truncateText(session.title || session.id, width - 4)),
           h(
             Box,
-            { justifyContent: 'space-between' },
+            { justifyContent: 'space-between', gap: 1 },
             h(
-              Text,
-              { color: THEME.textSecondary },
-              `Transcript (${turns.length} turns)`,
+              Box,
+              { flexShrink: 0 },
+              h(Text, { color: THEME.textSecondary }, `Transcript (${turns.length} turns)`),
             ),
             h(
               Text,
-              { color: THEME.textDim },
+              { color: THEME.textDim, wrap: 'truncate-end' },
               composing ? '←/→ ↑/↓ Home/End: move cursor' : effectiveScroll > 0 ? `+${effectiveScroll} lines · PgUp/PgDn` : 'PgUp/PgDn scroll · h back',
             ),
           ),
           batchPlan
             ? h(
                 Text,
-                { bold: true, color: 'yellow', wrap: 'truncate-end' },
+                { bold: true, color: THEME.warning, wrap: 'truncate-end' },
                 `Batch plan ready (${batchPlan.tasks.length} tasks) · b: review & launch`,
               )
-            : h(Text, { dimColor: true, wrap: 'truncate-end' }, '─'.repeat(Math.max(10, width - 4))),
+            : h(Text, { color: THEME.border, wrap: 'truncate-end' }, '─'.repeat(Math.max(10, width - 4))),
           h(
             Box,
             { flexDirection: 'column', height: transcriptHeight, overflow: 'hidden' },
@@ -543,6 +572,7 @@ export function SessionChatPane({
         borderColor: composing ? THEME.accent : THEME.border,
         paddingX: 1,
         height: composerHeight,
+        flexShrink: 0,
         overflow: 'hidden',
       },
       visibleComposerLines.map((lineText, idx) =>

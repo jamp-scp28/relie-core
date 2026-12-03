@@ -83,6 +83,14 @@ describe('parseActivityEvent', () => {
     assert.equal(parseActivityEvent(evDone, act1), null);
   });
 
+  it('replaces the placeholder of a streamed call once its input arrives', () => {
+    const start = { type: 'content_block_start', content_block: { type: 'tool_use', name: 'PowerShell', input: {} } };
+    const full = { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'PowerShell', input: { command: 'npm test' } }] } };
+    const first = parseActivityEvent({ type: 'stream_event', event: start });
+    assert.deepEqual(first.bullets, ['Using PowerShell']);
+    assert.deepEqual(parseActivityEvent(full, first).bullets, ['Running npm test']);
+  });
+
   it('returns null for events without tool_use blocks', () => {
     assert.equal(parseActivityEvent(null), null);
     assert.equal(parseActivityEvent({ type: 'system', subtype: 'init' }), null);

@@ -25,8 +25,8 @@ export const THEME = Object.freeze({
 });
 
 export const BORDERS = Object.freeze({
-  panel: Object.freeze({ borderStyle: 'single', borderColor: THEME.border }),
-  focused: Object.freeze({ borderStyle: 'single', borderColor: THEME.accent }),
+  panel: Object.freeze({ borderStyle: 'round', borderColor: THEME.border }),
+  focused: Object.freeze({ borderStyle: 'round', borderColor: THEME.accent }),
   header: Object.freeze({ borderStyle: 'round', borderColor: THEME.border }),
   modal: Object.freeze({ borderStyle: 'round', borderColor: THEME.accent }),
   warning: Object.freeze({ borderStyle: 'round', borderColor: THEME.warning }),

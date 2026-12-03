@@ -1,7 +1,7 @@
 import React, { createElement as h, useEffect, useMemo, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { GOAL_STATUSES, canReopen, isClosed } from '../../src/domain/goals.mjs';
-import { goalEvents, goalNotes, listGoalGates } from '../../src/infra/db/goals.mjs';
+import { goalNotes, listGoalGates } from '../../src/infra/db/goals.mjs';
 import { getSession, listGoalSessions } from '../../src/infra/db/sessions.mjs';
 import { listTasks } from '../../src/infra/db/tasks.mjs';
 import { listBatches } from '../../src/infra/db/batches.mjs';
@@ -148,11 +148,10 @@ export function groupGoalsByProject(goals) {
 
 function loadGoalDetails(db, goalId) {
   if (!db || goalId == null) {
-    return { notes: [], totalNotes: 0, events: [], gates: [], sessions: [], tasks: [], batchesCount: 0 };
+    return { notes: [], totalNotes: 0, gates: [], sessions: [], tasks: [], batchesCount: 0 };
   }
   let notes = [];
   let totalNotes = 0;
-  let events = [];
   let gates = [];
   let sessions = [];
   let tasks = [];
@@ -165,12 +164,6 @@ function loadGoalDetails(db, goalId) {
   } catch {
     notes = [];
     totalNotes = 0;
-  }
-
-  try {
-    events = goalEvents(db, goalId, { limit: 15 }) ?? [];
-  } catch {
-    events = [];
   }
 
   try {
@@ -198,7 +191,7 @@ function loadGoalDetails(db, goalId) {
     batchesCount = 0;
   }
 
-  return { notes, totalNotes, events, gates, sessions, tasks, batchesCount };
+  return { notes, totalNotes, gates, sessions, tasks, batchesCount };
 }
 
 function statusGlyph(status) {
@@ -1233,7 +1226,7 @@ function NewChatGoalPane({
     },
     h(
       Box,
-      { flexDirection: 'column', gap: SPACING.gap },
+      { flexDirection: 'column', gap: height < 20 ? 0 : SPACING.gap },
       h(
         Box,
         { gap: SPACING.gap },
@@ -1291,7 +1284,7 @@ function NewChatGoalPane({
             {
               key: `new-msg-${idx}`,
               wrap: 'truncate-end',
-              color: editingField === 'message' || activeField === 'message' ? 'white' : 'gray',
+              color: editingField === 'message' || activeField === 'message' ? THEME.text : THEME.textMuted,
             },
             lineText,
           ),
@@ -1310,62 +1303,6 @@ function NewChatGoalPane({
           ? 'e:engine · m:model · i:prompt · Left/Right:option · Enter:launch · Esc:cancel'
           : 't:type · p:project · e:engine · m:model · d:title · i:prompt · Enter:send · Esc:cancel',
     ),
-  );
-}
-
-function eventKindColor(kind) {
-  const k = String(kind ?? '').toLowerCase();
-  if (k === 'gate' || k === 'status' || k === 'reopen') return THEME.warning;
-  if (k === 'done' || k === 'lesson' || k === 'decision') return THEME.success;
-  if (k === 'error' || k === 'blocked' || k === 'drop') return THEME.error;
-  return THEME.accent;
-}
-
-function TimelineFeed({ goal, activeSession, events = [], width, height }) {
-  const maxRows = Math.max(1, height - 5);
-  const maxLineWidth = Math.max(20, width - 26);
-  const visibleEvents = events.slice(0, maxRows);
-
-  return h(
-    Box,
-    {
-      flexDirection: 'column',
-      width,
-      height,
-      borderStyle: 'round',
-      borderColor: THEME.border,
-      paddingX: 2,
-      paddingY: 1,
-    },
-    h(
-      Box,
-      { justifyContent: 'space-between' },
-      h(
-        Text,
-        null,
-        h(Text, { bold: true, color: THEME.accent }, 'Timeline / Activity'),
-        goal ? h(Text, { color: THEME.textSecondary }, ` · #${goal.id}`) : null,
-        !goal && activeSession
-          ? h(Text, { color: THEME.textSecondary }, ` · ${activeSession.shortTitle || activeSession.title || activeSession.id}`)
-          : null,
-      ),
-      h(Text, { color: THEME.textDim }, `${events.length} events`),
-    ),
-    visibleEvents.length === 0
-      ? h(
-          Text,
-          { color: THEME.textDim },
-          goal ? 'No recent activity recorded for this goal.' : 'Select a goal to view activity.',
-        )
-      : visibleEvents.map((ev, idx) =>
-          h(
-            Text,
-            { key: ev.id ?? `ev-${idx}`, color: THEME.text, wrap: 'truncate-end' },
-            h(Text, { color: THEME.textDim }, `${formatTime(ev.at)} `),
-            h(Text, { bold: true, color: eventKindColor(ev.kind) }, `[${ev.kind}] `),
-            truncateText(ev.data, maxLineWidth),
-          ),
-        ),
   );
 }
 
@@ -1458,7 +1395,7 @@ export function GoalsView({
     () =>
       currentGoal
         ? loadGoalDetails(db, currentGoal.id)
-        : { notes: [], totalNotes: 0, events: [], gates: [], sessions: [], tasks: [], batchesCount: 0 },
+        : { notes: [], totalNotes: 0, gates: [], sessions: [], tasks: [], batchesCount: 0 },
     [db, currentGoal?.id, refreshTick],
   );
 
@@ -1725,9 +1662,8 @@ export function GoalsView({
   );
 
   const remainingHeight = Math.max(12, height - 3);
-  const timelineHeight = Math.max(6, Math.min(8, Math.floor(remainingHeight * 0.3)));
-  const upperHeight = Math.max(8, remainingHeight - timelineHeight);
-  const leftWidth = collapsed ? 0 : Math.max(26, Math.floor(width * 0.4));
+  const upperHeight = remainingHeight;
+  const leftWidth = collapsed ? 0 : Math.max(26, Math.floor(width * 0.3));
   const rightWidth = collapsed ? width : Math.max(28, width - leftWidth);
 
   return h(
@@ -1838,12 +1774,5 @@ export function GoalsView({
               height: upperHeight,
             }),
     ),
-    h(TimelineFeed, {
-      goal: currentGoal,
-      activeSession: rightSession,
-      events: activeGoalDetails.events ?? [],
-      width,
-      height: timelineHeight,
-    }),
   );
 }

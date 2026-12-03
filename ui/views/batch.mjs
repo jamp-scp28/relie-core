@@ -300,19 +300,19 @@ function BatchDraftPane({ draft, cursor, expanded, statusMessage, width, height 
       width,
       height,
       overflow: 'hidden',
-      borderStyle: 'single',
-      borderColor: 'cyan',
+      borderStyle: 'round',
+      borderColor: THEME.accent,
       paddingX: 1,
       justifyContent: 'space-between',
     },
     h(
       Box,
       { flexDirection: 'column', height: frameHeight, overflow: 'hidden' },
-      lines.slice(0, frameHeight).map((line, i) => h(Text, { key: i, wrap: 'truncate-end' }, line || ' ')),
+      lines.slice(0, frameHeight).map((line, i) => h(Text, { key: i, color: THEME.text, wrap: 'truncate-end' }, line || ' ')),
     ),
     h(
       Text,
-      { dimColor: true, wrap: 'wrap' },
+      { color: THEME.textDim, wrap: 'wrap' },
       'Enter: launch · Esc: back · e: agent · m/M: model · [ ]: parallel tasks · Space: skip task · +/-: wave · i: details',
     ),
   );

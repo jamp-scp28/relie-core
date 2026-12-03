@@ -4,6 +4,7 @@ import { buildSettingsItems, writeWorkspaceSettings } from '../../src/infra/sett
 import { listProjectMeta } from '../../src/infra/db/projects.mjs';
 import { listNotes } from '../../src/infra/db/notes.mjs';
 import { listTasks, updateTask } from '../../src/infra/db/tasks.mjs';
+import { BORDERS, THEME } from '../theme.mjs';
 
 export const CONFIG_SECTIONS = Object.freeze([
   'links',
@@ -108,7 +109,7 @@ function formatRowLabel(section, item) {
 function SectionTabs({ section, data }) {
   return h(
     Box,
-    { borderStyle: 'single', borderColor: 'gray', paddingX: 1, gap: 1 },
+    { ...BORDERS.panel, paddingX: 1, gap: 1 },
     CONFIG_SECTIONS.map((sec, idx) => {
       const active = sec === section;
       const count = Array.isArray(data[sec]) ? data[sec].length : 0;
@@ -117,8 +118,8 @@ function SectionTabs({ section, data }) {
         {
           key: sec,
           bold: active,
-          color: active ? 'black' : 'gray',
-          backgroundColor: active ? 'white' : undefined,
+          color: active ? THEME.activeText : THEME.textMuted,
+          backgroundColor: active ? THEME.activeFill : undefined,
         },
         ` ${idx + 1}:${SECTION_LABELS[sec]} (${count}) `,
       );
@@ -128,7 +129,7 @@ function SectionTabs({ section, data }) {
 
 function SectionDetail({ section, item }) {
   if (!item) {
-    return h(Text, { dimColor: true }, `No ${section} item selected.`);
+    return h(Text, { color: THEME.textDim }, `No ${section} item selected.`);
   }
 
   switch (section) {
@@ -136,9 +137,9 @@ function SectionDetail({ section, item }) {
       return h(
         Box,
         { flexDirection: 'column', gap: 1 },
-        h(Text, { bold: true, color: 'cyan' }, `@${String(item.name ?? '').replace(/^@/, '')}`),
-        h(Text, { wrap: 'wrap' }, `Path: ${item.path || '(none)'}`),
-        h(Text, { color: item.project ? 'magenta' : 'gray' }, `Project: ${item.project || '(unmapped)'}`),
+        h(Text, { bold: true, color: THEME.accent }, `@${String(item.name ?? '').replace(/^@/, '')}`),
+        h(Text, { color: THEME.text, wrap: 'wrap' }, `Path: ${item.path || '(none)'}`),
+        h(Text, { color: item.project ? THEME.accent : THEME.textDim }, `Project: ${item.project || '(unmapped)'}`),
       );
     case 'projects':
       return h(
@@ -147,22 +148,22 @@ function SectionDetail({ section, item }) {
         h(
           Box,
           { gap: 1 },
-          h(Text, { bold: true, color: 'cyan' }, item.name ?? '(unnamed)'),
-          item.archived ? h(Text, { color: 'yellow' }, '[archived]') : null,
+          h(Text, { bold: true, color: THEME.accent }, item.name ?? '(unnamed)'),
+          item.archived ? h(Text, { color: THEME.warning }, '[archived]') : null,
         ),
-        h(Text, null, `Category: ${item.category || 'Uncategorized'}`),
+        h(Text, { color: THEME.text }, `Category: ${item.category || 'Uncategorized'}`),
         Array.isArray(item.tools) && item.tools.length > 0
-          ? h(Text, { dimColor: true, wrap: 'wrap' }, `Tools: ${item.tools.join(', ')}`)
+          ? h(Text, { color: THEME.textDim, wrap: 'wrap' }, `Tools: ${item.tools.join(', ')}`)
           : null,
-        item.updatedAt ? h(Text, { dimColor: true }, `Updated: ${item.updatedAt}`) : null,
+        item.updatedAt ? h(Text, { color: THEME.textDim }, `Updated: ${item.updatedAt}`) : null,
       );
     case 'notes':
       return h(
         Box,
         { flexDirection: 'column', gap: 1 },
-        h(Text, { bold: true, color: 'cyan' }, `Note #${item.id}`),
-        h(Text, { wrap: 'wrap' }, item.text || '(empty)'),
-        item.updatedAt ? h(Text, { dimColor: true }, `Updated: ${item.updatedAt}`) : null,
+        h(Text, { bold: true, color: THEME.accent }, `Note #${item.id}`),
+        h(Text, { color: THEME.text, wrap: 'wrap' }, item.text || '(empty)'),
+        item.updatedAt ? h(Text, { color: THEME.textDim }, `Updated: ${item.updatedAt}`) : null,
       );
     case 'reminders':
       return h(
@@ -171,23 +172,23 @@ function SectionDetail({ section, item }) {
         h(
           Box,
           { gap: 1 },
-          h(Text, { bold: true, color: 'cyan' }, `#${item.id}`),
-          h(Text, { color: item.enabled ? 'green' : 'gray' }, item.enabled ? '[open]' : '[done]'),
-          item.project ? h(Text, { color: 'magenta' }, `@${item.project}`) : null,
+          h(Text, { bold: true, color: THEME.accent }, `#${item.id}`),
+          h(Text, { color: item.enabled ? THEME.success : THEME.textDim }, item.enabled ? '[open]' : '[done]'),
+          item.project ? h(Text, { color: THEME.accent }, `@${item.project}`) : null,
         ),
-        h(Text, { bold: true, wrap: 'wrap' }, item.title || '(untitled)'),
-        item.schedule ? h(Text, null, `Schedule: ${item.schedule}`) : null,
-        h(Text, { dimColor: true }, `Priority: P${item.priority ?? 2}`),
+        h(Text, { bold: true, color: THEME.text, wrap: 'wrap' }, item.title || '(untitled)'),
+        item.schedule ? h(Text, { color: THEME.text }, `Schedule: ${item.schedule}`) : null,
+        h(Text, { color: THEME.textDim }, `Priority: P${item.priority ?? 2}`),
       );
     case 'settings':
       return h(
         Box,
         { flexDirection: 'column', gap: 1 },
-        h(Text, { bold: true, color: 'cyan' }, item.label ?? item.key),
-        h(Text, { dimColor: true }, `Key: ${item.key}`),
+        h(Text, { bold: true, color: THEME.accent }, item.label ?? item.key),
+        h(Text, { color: THEME.textDim }, `Key: ${item.key}`),
         h(
           Text,
-          null,
+          { color: THEME.text },
           `Value: ${
             item.kind === 'enum' && item.value === ''
               ? `inherit (${item.effective || 'auto'})`
@@ -197,11 +198,11 @@ function SectionDetail({ section, item }) {
         Array.isArray(item.options)
           ? h(
               Text,
-              { dimColor: true, wrap: 'wrap' },
+              { color: THEME.textDim, wrap: 'wrap' },
               `Options: ${item.options.map((o) => (o === '' ? 'inherit' : o)).join(' | ')}`,
             )
           : null,
-        item.hint ? h(Text, { dimColor: true, wrap: 'wrap' }, item.hint) : null,
+        item.hint ? h(Text, { color: THEME.textDim, wrap: 'wrap' }, item.hint) : null,
       );
     default:
       return null;
@@ -321,12 +322,11 @@ export function ConfigView({ db, workspace, onRefresh, width = 96, height = 24 }
           flexDirection: 'column',
           width: leftWidth,
           height: bodyHeight,
-          borderStyle: 'single',
-          borderColor: 'gray',
+          ...BORDERS.panel,
           paddingX: 1,
         },
         items.length === 0
-          ? h(Text, { dimColor: true }, `(no ${section} configured)`)
+          ? h(Text, { color: THEME.textDim }, `(no ${section} configured)`)
           : slice.map((item, idx) => {
               const actualIdx = start + idx;
               const isSelected = actualIdx === currentIdx;
@@ -336,11 +336,12 @@ export function ConfigView({ db, workspace, onRefresh, width = 96, height = 24 }
                 {
                   key: item.id ?? item.key ?? item.name ?? actualIdx,
                   bold: isSelected,
-                  color: isSelected ? 'black' : undefined,
-                  backgroundColor: isSelected ? 'white' : undefined,
+                  color: isSelected ? THEME.activeText : THEME.text,
+                  backgroundColor: isSelected ? THEME.activeFill : undefined,
                   wrap: 'truncate-end',
                 },
-                `${isSelected ? '› ' : '  '}${truncateText(label, leftWidth - 6)}`,
+                h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
+                truncateText(label, leftWidth - 6),
               );
             }),
       ),
@@ -350,8 +351,7 @@ export function ConfigView({ db, workspace, onRefresh, width = 96, height = 24 }
           flexDirection: 'column',
           width: rightWidth,
           height: bodyHeight,
-          borderStyle: 'single',
-          borderColor: 'gray',
+          ...BORDERS.panel,
           paddingX: 1,
         },
         h(SectionDetail, { section, item: currentItem }),
@@ -362,12 +362,12 @@ export function ConfigView({ db, workspace, onRefresh, width = 96, height = 24 }
       { paddingX: 1, justifyContent: 'space-between' },
       h(
         Text,
-        { dimColor: true },
+        { color: THEME.textDim },
         section === 'settings' || section === 'reminders'
           ? 'h/l or 1-5: section · j/k: move · Space/Enter: toggle · r: refresh'
           : 'h/l or 1-5: section · j/k: move · r: refresh',
       ),
-      statusMessage ? h(Text, { color: 'green' }, truncateText(statusMessage, 36)) : null,
+      statusMessage ? h(Text, { color: THEME.success }, truncateText(statusMessage, 36)) : null,
     ),
   );
 }

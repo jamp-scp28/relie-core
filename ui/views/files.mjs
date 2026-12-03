@@ -3,6 +3,7 @@ import { dirname, relative, resolve } from 'node:path';
 import React, { createElement as h, useEffect, useMemo, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { listDir, readPreview, searchText, walkFiles } from '../../src/infra/fs-browse.mjs';
+import { BORDERS, THEME } from '../theme.mjs';
 
 function resolveRoot(workspace) {
   if (typeof workspace !== 'string' || !workspace) return '';
@@ -64,12 +65,11 @@ function ListPane({ items, selectedIndex, emptyText, renderRow, width, height })
       flexDirection: 'column',
       width,
       height,
-      borderStyle: 'single',
-      borderColor: 'gray',
+      ...BORDERS.panel,
       paddingX: 1,
     },
     items.length === 0
-      ? h(Text, { dimColor: true }, emptyText)
+      ? h(Text, { color: THEME.textDim }, emptyText)
       : slice.map((item, idx) => {
           const actualIdx = start + idx;
           return renderRow(item, actualIdx === selectedIndex, actualIdx);
@@ -85,18 +85,18 @@ function PreviewPane({ targetPath, relPath, isDir, preview, scrollOffset, highli
   let contentNode = null;
 
   if (!targetPath) {
-    contentNode = h(Text, { dimColor: true }, 'Select a file to preview.');
+    contentNode = h(Text, { color: THEME.textDim }, 'Select a file to preview.');
   } else if (isDir) {
     headerText = `${relPath}/`;
-    contentNode = h(Text, { dimColor: true }, 'Directory — press Enter to open.');
+    contentNode = h(Text, { color: THEME.textDim }, 'Directory — press Enter to open.');
   } else if (!preview || preview.kind === 'error') {
-    contentNode = h(Text, { color: 'red' }, 'Unable to read file preview.');
+    contentNode = h(Text, { color: THEME.error }, 'Unable to read file preview.');
   } else if (preview.kind === 'binary') {
-    contentNode = h(Text, { color: 'yellow' }, 'Binary file (preview unavailable).');
+    contentNode = h(Text, { color: THEME.warning }, 'Binary file (preview unavailable).');
   } else if (preview.kind === 'too-large') {
-    contentNode = h(Text, { color: 'yellow' }, 'File too large to preview.');
+    contentNode = h(Text, { color: THEME.warning }, 'File too large to preview.');
   } else if (preview.lines.length === 0) {
-    contentNode = h(Text, { dimColor: true }, '(empty file)');
+    contentNode = h(Text, { color: THEME.textDim }, '(empty file)');
   } else {
     const total = preview.lines.length;
     const maxOffset = Math.max(0, total - bodyLines);
@@ -114,11 +114,11 @@ function PreviewPane({ targetPath, relPath, isDir, preview, scrollOffset, highli
         Text,
         {
           key: lineNum,
-          color: isHighlight ? 'black' : undefined,
-          backgroundColor: isHighlight ? 'yellow' : undefined,
+          color: isHighlight ? THEME.activeText : THEME.text,
+          backgroundColor: isHighlight ? THEME.activeFill : undefined,
           wrap: 'truncate-end',
         },
-        h(Text, { dimColor: !isHighlight, color: isHighlight ? 'black' : 'gray' }, `${numStr} │ `),
+        h(Text, { color: isHighlight ? THEME.warning : THEME.textDim }, `${numStr} │ `),
         truncateLine(line, codeWidth),
       );
     });
@@ -130,11 +130,10 @@ function PreviewPane({ targetPath, relPath, isDir, preview, scrollOffset, highli
       flexDirection: 'column',
       width,
       height,
-      borderStyle: 'single',
-      borderColor: 'gray',
+      ...BORDERS.panel,
       paddingX: 1,
     },
-    h(Text, { bold: true, color: 'cyan', wrap: 'truncate-end' }, truncateLine(headerText, innerWidth)),
+    h(Text, { bold: true, color: THEME.accent, wrap: 'truncate-end' }, truncateLine(headerText, innerWidth)),
     contentNode,
   );
 }
@@ -391,7 +390,7 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
     h(
       Box,
       { paddingX: 1, justifyContent: 'space-between' },
-      h(Text, { bold: true, color: mode === 'browse' ? 'cyan' : 'yellow', wrap: 'truncate-end' }, truncateLine(topBarText, Math.max(20, width - 2))),
+      h(Text, { bold: true, color: mode === 'browse' ? THEME.accent : THEME.warning, wrap: 'truncate-end' }, truncateLine(topBarText, Math.max(20, width - 2))),
     ),
     h(
       Box,
@@ -417,11 +416,12 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
             {
               key: item.path ? `${item.path}:${item.line ?? idx}` : idx,
               bold: isSelected,
-              color: isSelected ? 'black' : item.isDir ? 'cyan' : undefined,
-              backgroundColor: isSelected ? 'white' : undefined,
+              color: isSelected ? THEME.activeText : item.isDir ? THEME.accent : THEME.text,
+              backgroundColor: isSelected ? THEME.activeFill : undefined,
               wrap: 'truncate-end',
             },
-            `${isSelected ? '› ' : '  '}${truncateLine(label, leftWidth - 6)}`,
+            h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
+            truncateLine(label, leftWidth - 6),
           );
         },
       }),
@@ -441,7 +441,7 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
       { paddingX: 1 },
       h(
         Text,
-        { dimColor: true, wrap: 'truncate-end' },
+        { color: THEME.textDim, wrap: 'truncate-end' },
         mode === 'browse'
           ? '↑/↓ j/k: move · Enter/←/→: open/up · u/d: scroll · /: find · ?: search · .: hidden'
           : 'Type to filter · ↑/↓: select · Enter: open · Esc: cancel',

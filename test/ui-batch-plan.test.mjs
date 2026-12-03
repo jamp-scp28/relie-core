@@ -219,24 +219,36 @@ test('the chat and new-chat inputs can be edited anywhere, not just at the end',
   }
 });
 
-test('a running chat shows what the agent says, not its tool calls, and stops when the turn ends', { skip }, async () => {
+test('a running chat shows what the agent says, its last tool calls only under the spinner, and stops when the turn ends', { skip }, async () => {
   const { db } = seed();
   db.prepare("UPDATE sessions SET status = 'running' WHERE id = 'sess-plan'").run();
+  let logs = [];
   let bullets = ['The store drops widgets on save.', 'Changes (1 file): src/store.mjs'];
-  const api = { isStandalone: false, getActivity: async () => ({ bullets, filesChanged: ['src/store.mjs'], activeStep: 'Reading panel.mjs' }) };
+  const api = { isStandalone: false, getActivity: async () => ({ bullets, logs, filesChanged: ['src/store.mjs'], activeStep: 'Reading panel.mjs' }) };
   const app = await startCockpit(db, api);
   try {
     await app.press('l', 'v');
     assert.match(app.frame(), /● The store drops widgets on save\./);
+    logs = ['⚡ Run Terminal'];
+    bullets = ['Now: Running npm test'];
+    await new Promise((r) => setTimeout(r, 500));
+    logs = [...logs, '📄 Read panel.mjs', '! Held for your approval'];
     bullets = ['Now: Reading panel.mjs', 'Searched: files', 'Checks: 2 of 16 failed (last: Terminal)'];
     await new Promise((r) => setTimeout(r, 500));
     assert.match(app.frame(), /The store drops widgets on save\./, 'the last note stays while tools run');
     assert.match(app.frame(), /Working · changed store\.mjs/);
-    assert.doesNotMatch(app.frame(), /Reading panel|Searched|Checks:/);
+    assert.match(app.frame(), /Working · changed[^\n]*\n[^\n]*Running npm test[^\n]*\n[^\n]*Reading panel\.mjs/);
+    assert.doesNotMatch(app.frame(), /● (Running|Reading)|Searched|Checks:|Held for/);
+
+    logs = [...logs, '🔎 Search "widget"'];
+    bullets = ['Searched: widget'];
+    await new Promise((r) => setTimeout(r, 500));
+    assert.match(app.frame(), /Reading panel\.mjs[^\n]*\n[^\n]*Search "widget"/, 'a call that ended between polls still shows');
+    assert.doesNotMatch(app.frame(), /Running npm test/, 'only the last two calls stay');
 
     setStatus(db, 'sess-plan', 'idle');
     await new Promise((r) => setTimeout(r, 2500));
-    assert.doesNotMatch(app.frame(), /Working|drops widgets/);
+    assert.doesNotMatch(app.frame(), /Working|drops widgets|Search "widget"/);
   } finally {
     await app.press('\x1b');
     await app.quit();

@@ -73,6 +73,21 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
     statusItems.push({ key: 'blocked', label: 'blocked', count: counts.blocked });
   }
 
+  const tabLabels = TABS.map((t, i) => {
+    const count = t === 'goals' ? counts.goals : t === 'board' ? counts.proposals : null;
+    return count != null ? ` ${i + 1}:${t} (${count}) ` : ` ${i + 1}:${t} `;
+  });
+  const approvalsLabel = ` A:approvals (${counts.approvals}) `;
+  const batchesLabel = ' B:batches ';
+
+  // Keep the tabs readable on narrow terminals: drop the status counts, then the brand, then the gaps.
+  const nav = [...tabLabels, '│', approvalsLabel, batchesLabel];
+  const widthOf = (parts) => parts.join(' ').length;
+  const statusLabels = statusItems.map((item) => `${STATUS_GLYPHS[item.key] ?? '·'}${item.count}`);
+  const showStatus = widthOf(['relie-ui', ...nav, ...statusLabels]) <= cols;
+  const showBrand = widthOf(['relie-ui', ...nav]) <= cols;
+  const gap = widthOf(nav) <= cols ? SPACING.gap : 0;
+
   return h(
     Box,
     {
@@ -82,17 +97,10 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
     },
     h(
       Box,
-      { gap: SPACING.gap },
-      h(Text, { bold: true, color: THEME.accent, wrap: 'truncate-end' }, 'relie-ui'),
+      { gap },
+      showBrand ? h(Text, { bold: true, color: THEME.accent, wrap: 'truncate-end' }, 'relie-ui') : null,
       TABS.map((t, i) => {
         const active = !overlay && t === tab;
-        const count =
-          t === 'goals'
-            ? counts.goals
-            : t === 'board'
-              ? counts.proposals
-              : null;
-        const label = count != null ? ` ${i + 1}:${t} (${count}) ` : ` ${i + 1}:${t} `;
         return h(
           Text,
           {
@@ -102,10 +110,10 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
             backgroundColor: active ? THEME.activeFill : undefined,
             wrap: 'truncate-end',
           },
-          label,
+          tabLabels[i],
         );
       }),
-      h(Text, { dimColor: true }, '│'),
+      h(Text, { color: THEME.border }, '│'),
       h(
         Text,
         {
@@ -114,7 +122,7 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
           backgroundColor: overlay === 'approvals' ? THEME.activeFill : undefined,
           wrap: 'truncate-end',
         },
-        ` A:approvals (${counts.approvals}) `,
+        approvalsLabel,
       ),
       h(
         Text,
@@ -124,15 +132,13 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
           backgroundColor: overlay === 'batch' ? THEME.activeFill : undefined,
           wrap: 'truncate-end',
         },
-        ' B:batches ',
+        batchesLabel,
       ),
-      statusItems.map((item) =>
-        h(
-          Text,
-          { key: item.key, color: statusColor(item.key), wrap: 'truncate-end' },
-          `${STATUS_GLYPHS[item.key] ?? '·'}${item.count}`,
-        ),
-      ),
+      showStatus
+        ? statusItems.map((item, i) =>
+            h(Text, { key: item.key, color: statusColor(item.key), wrap: 'truncate-end' }, statusLabels[i]),
+          )
+        : null,
       showWorkspace
         ? h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, `${mode}:${truncateText(workspace, 16)}`)
         : null,

@@ -244,7 +244,7 @@ test('new session redirects to home (goals) and buildTranscriptLines renders mar
   assert.match(joined, /│ Second paragraph/);
   assert.match(joined, /● .*Heading/);
   assert.match(joined, /Bold item with code/);
-  assert.doesNotMatch(joined, /Editing index\.mjs|Reading goals\.mjs/, 'tool calls are not listed');
+  assert.match(joined, /Working…\n  Reading goals\.mjs\n  Editing index\.mjs$/, 'tool calls only show under the spinner');
   assert.match(joined, /Working/);
   assert.match(joined, /● Streaming partial reply/);
 
@@ -638,7 +638,7 @@ test('NewChatGoalPane supports t/e/m/d/i hotkeys and goal-scoped session launch;
   const sepLine = tLines.find((l) => l.key.endsWith('-sep'));
   assert.ok(sepLine, 'separator line should exist between turns');
   assert.equal(sepLine.text, ' ', 'separator line must contain a space so Ink renders a visible blank row');
-  assert.ok(!tLines.some((l) => l.text.includes('Reading index.mjs')), 'tool calls are not listed');
+  assert.equal(tLines.at(-1).text, 'Reading index.mjs', 'tool calls only show under the spinner');
   assert.ok(tLines.some((l) => l.text.includes('Working...')), 'partialText should render');
 
   // 2) Verify NewChatGoalPane hotkeys (e/m/d/i/t), goal-scoped session launch, long prompt offload, and api.getActivity
@@ -756,4 +756,41 @@ test('ui/theme.mjs BORDERS presets all render cleanly in Ink <Box>', async (t) =
     instance.unmount();
     assert.match(getOutput(), new RegExp(`preset:${name}`));
   }
+});
+
+test('ui/index.mjs keeps the tabs, chat and composer readable at 80x24', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const db = createFixture();
+  const goalId = addGoal(db, { title: 'Narrow Goal', project: 'relie-core' });
+  createSession(db, { id: 'sess-narrow', title: 'Narrow Session', engine: 'claude', project: 'relie-core', goalId });
+  addTurn(db, { session: 'sess-narrow', role: 'user', text: 'hello' });
+
+  const { stdout, stdin, getOutput } = makeInkStreams(80, 24);
+  const runPromise = runInkCockpit({
+    db,
+    workspace: ROOT,
+    tab: 'goals',
+    api: { isStandalone: true },
+    seenFile: null,
+    stdout,
+    stdin,
+  });
+  const pause = () => new Promise((r) => setTimeout(r, 250));
+  for (const key of ['\r', '\x1B', 'n', '\x1B', 'q']) {
+    await pause();
+    stdin.write(key);
+  }
+  await runPromise;
+  db.close();
+
+  const output = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  assert.match(output, / 1:goals \(1\) +2:board \(0\) +3:config +4:files +│ +A:approvals \(0\) +B:batches/);
+  assert.match(output, /Transcript \(1 turns\) +PgUp/);
+  assert.match(output, /\[e\] Engine:/);
+  assert.match(output, /\[m\] Model:/);
 });
