@@ -24,6 +24,33 @@ function makeFakeRunner() {
   return runner;
 }
 
+describe('Claude in Chrome', () => {
+  it('is enabled only for attended messages that mention claude-in-chrome', async () => {
+    const ws = mkdtempSync(join(tmpdir(), 'relie-chrome-'));
+    try {
+      for (const unattended of [null, { allowCommand: () => false }]) {
+        const runner = makeFakeRunner();
+        const api = createStandaloneApi({
+          db: createFixture(),
+          workspace: ws,
+          runner,
+          unattended,
+          buildTurnNoteImpl: () => ' Earlier session: @claude-in-chrome',
+        });
+        const { id } = await api.createSession({ prompt: 'Hello' });
+        await api.sendMessage(id, 'Edit the doc with @claude-in-chrome');
+        await api.sendMessage(id, 'Thanks');
+        assert.deepEqual(
+          runner.sent.map((s) => s.opts.chrome === true),
+          [false, unattended === null, false],
+        );
+      }
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('createStandaloneApi unattended mode', () => {
   it('clamps bypassPermissions to auto by default and honors workerPermissionMode across settings and dispatched turns, passing allowBypass: false to runner', async () => {
     const db = createFixture();

@@ -529,6 +529,8 @@ export function createStandaloneApi({
     const turnOpts = isUnattended
       ? { ...opts, permissionMode: unattendedMode, onPermissionRequest }
       : { onPermissionRequest, ...opts };
+    // Only the user's own message opens their browser: not the context note, nor unattended turns.
+    if (!isUnattended && /claude-in-chrome/i.test(prompt)) turnOpts.chrome = true;
     const p = activeRunner.send(id, prompt, turnOpts);
     if (p && typeof p.catch === 'function') {
       p.catch(() => {});

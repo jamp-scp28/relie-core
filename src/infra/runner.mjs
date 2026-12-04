@@ -79,6 +79,7 @@ export function buildClaudeArgs({
   dirs = [],
   permissionMode = null,
   mcpConfig = null,
+  chrome = false,
 } = {}) {
   const mode = typeof permissionMode === 'string' && permissionMode.length > 0 ? permissionMode : DEFAULT_PERMISSION_MODE;
   const args = [
@@ -93,7 +94,8 @@ export function buildClaudeArgs({
     mode,
     '--permission-prompt-tool',
     'stdio',
-    '--no-chrome',
+    // Headless turns only get the browser tools with an explicit --chrome.
+    chrome ? '--chrome' : '--no-chrome',
     '--prompt-suggestions',
     'false',
     '--autocompact',
@@ -277,6 +279,7 @@ export function createRunner({
       dirs,
       permissionMode,
       mcpConfig,
+      chrome: opts.chrome === true,
     });
 
     setStatus(db, id, 'running');

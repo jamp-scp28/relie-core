@@ -141,6 +141,23 @@ describe('buildClaudeArgs', () => {
   });
 });
 
+describe('runner chrome option', () => {
+  it('passes --chrome instead of --no-chrome only when the turn asks for it', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-chrome', title: 'Chrome', engine: 'claude' });
+    const { spawn, calls, children } = makeFakeSpawn();
+    const runner = createRunner({ db, spawn, env: {} });
+    for (const chrome of [true, undefined]) {
+      const p = runner.send('s-chrome', 'Hi', { chrome });
+      const { args } = calls.at(-1);
+      assert.equal(args.includes('--chrome'), chrome === true);
+      assert.equal(args.includes('--no-chrome'), chrome !== true);
+      finishChild(children.at(-1), [{ type: 'result', subtype: 'success', result: 'ok' }], 0);
+      await p;
+    }
+  });
+});
+
 describe('permission mode resolution', () => {
   it('uses workspace settings.json permissionMode, with the session override winning', async () => {
     const { writeFileSync } = await import('node:fs');
