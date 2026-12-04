@@ -26,6 +26,7 @@ import { SuggestionList, useCompletion, useCompletionSources } from '../completi
 import { useTextField } from '../text-field.mjs';
 import { SPACING, STATUS_GLYPHS, THEME, statusColor } from '../theme.mjs';
 import { BatchView } from './batch.mjs';
+import { loopStatus } from '../../src/app/loop-status.mjs';
 import { SessionChatPane, groupSessionsByProject, wrapComposerText } from './sessions.mjs';
 
 const UNSEEN_INDICATOR = { symbol: '●', color: THEME.accent };
@@ -394,7 +395,7 @@ function renderBlocker(details, maxLineWidth) {
   const actions = ['u:resume'];
   if (pending && pending.kind !== 'done') actions.push('y:run pending');
   if (pending) actions.push('X:dismiss pending');
-  if (gates.length > 0) actions.push('3:review gates');
+  if (gates.length > 0) actions.push('4:review gates');
   return h(
     Box,
     { flexDirection: 'column', flexShrink: 0 },
@@ -963,6 +964,7 @@ function renderTasksSection(details, maxRows, maxLineWidth) {
 
 function GoalDrillDown({
   db,
+  workspace = null,
   goal,
   details: passedDetails,
   section,
@@ -986,6 +988,13 @@ function GoalDrillDown({
   const maxLineWidth = Math.max(24, width - 4);
   const maxRows = Math.max(3, height - 10);
   const compact = height < 17;
+  const [, setStatusTick] = useState(0);
+  useEffect(() => {
+    if (!workspace || !goal) return undefined;
+    const timer = setInterval(() => setStatusTick((t) => t + 1), 3000);
+    return () => clearInterval(timer);
+  }, [workspace, goal?.id, goal?.autopilot]);
+  const loopLine = loopStatus({ db, workspace, goal });
 
   if (!goal) {
     return h(
@@ -1111,7 +1120,17 @@ function GoalDrillDown({
             tasks: details.tasks.length,
           },
         }),
-        isBatches || compact ? null : h(Text, { color: THEME.border, wrap: 'truncate-end' }, divider),
+        isBatches
+          ? null
+          : loopLine
+            ? h(
+                Text,
+                { color: loopLine.state === 'stopped' ? THEME.warning : THEME.success, wrap: 'truncate-end' },
+                loopLine.text.replace(/\s+/g, ' '),
+              )
+            : compact
+              ? null
+              : h(Text, { color: THEME.border, wrap: 'truncate-end' }, divider),
       ),
       h(Box, { flexDirection: 'column', flexShrink: 0 }, body),
     ),
@@ -2029,6 +2048,12 @@ export function GoalsView({
         setConfirmClose(null);
         return;
       }
+      if (input === 'w' && !rightSession && currentGoal && onOpenBatchPlan) {
+        const [plan] = listBatchPlans(db, { goalId: currentGoal.id });
+        if (plan) onOpenBatchPlan(plan.sessionId);
+        else onStatus?.(`Goal #${currentGoal.id} has no batch plan waiting.`);
+        return;
+      }
       const onGoal = focusPane === 'right' ? !rightSession && section !== 'batches' : listMode === 'goals';
       if (onGoal && currentGoal && !isClosed(currentGoal.status)) {
         if (activeGoalDetails.blockedReason) {
@@ -2434,6 +2459,7 @@ export function GoalsView({
             })
           : h(GoalDrillDown, {
               db,
+              workspace,
               goal: currentGoal,
               details: activeGoalDetails,
               section,

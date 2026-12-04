@@ -234,7 +234,7 @@ function loadCoordinatorContext(db, goal) {
   return { memories, postmortems };
 }
 
-async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdleOpts, stdout, signal }) {
+async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdleOpts, stdout, signal, onError = () => {} }) {
   const goal = getGoal(db, goalId);
   const { loop, template } = loadLoopForGoal(db, goalId);
   if (!goal || !loop) return;
@@ -288,6 +288,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   } catch (err) {
     const msg = err?.message ?? String(err);
     writeLog(stdout, `worker: coordinator turn for goal #${goal.id} failed: ${msg}`);
+    onError(msg);
     recordLoopFailure(db, goal, loop, msg, stdout);
     await api.whenIdle(whenIdleOpts);
     return;
@@ -299,6 +300,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
 
   const coordSession = coordSessionId ? getSession(db, coordSessionId) : null;
   if (!coordSession || coordSession.status === 'error') {
+    onError('coordinator session errored');
     recordLoopFailure(db, goal, loop, 'coordinator session errored', stdout);
     return;
   }
@@ -393,6 +395,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
       const latestLoop = loadLoopForGoal(db, goal.id).loop ?? loop;
       const msg = err?.message ?? String(err);
       writeLog(stdout, `worker: goal #${goal.id} step failed: ${msg}`);
+      onError(msg);
       recordLoopFailure(db, goal, latestLoop, msg, stdout, { currentStep: nextStep });
     }
   }
@@ -448,6 +451,34 @@ export async function runWorker({
   const cappedGoals = new Set();
   let jobsRun = 0;
   let recoveredInterrupted = false;
+  const resumeSeen = new Map();
+  const errors = {};
+  const status = { pid, desktop: false, current: null };
+
+  // Read by the UI (loop-status.mjs) to explain what the worker is doing.
+  const publish = (patch = {}) => {
+    Object.assign(status, patch);
+    if (!workspace) return;
+    try {
+      writeFileSync(
+        join(workspace, '.relie-core', 'worker-state.json'),
+        JSON.stringify({ ...status, capped: [...cappedGoals], errors }),
+      );
+    } catch {
+      // Status is informational; never stop the worker over it.
+    }
+  };
+
+  // Resuming a loop gives it a fresh step budget and clears its last error.
+  const noteResume = (goalId) => {
+    const at = loadLoopForGoal(db, goalId).loop?.state?.resumedAt ?? null;
+    if (at && resumeSeen.get(goalId) !== at) {
+      stepsByGoal.delete(goalId);
+      cappedGoals.delete(goalId);
+      delete errors[goalId];
+    }
+    resumeSeen.set(goalId, at);
+  };
 
   const recoverInterruptedSessions = () => {
     if (recoveredInterrupted) return;
@@ -470,7 +501,9 @@ export async function runWorker({
   const runTick = async () => {
     lock.refresh();
 
-    if (await desktopApi.reachable()) {
+    const desktop = await desktopApi.reachable();
+    publish({ desktop, current: null });
+    if (desktop) {
       writeLog(stdout, 'worker: Desktop is reachable; skipping tick');
       return;
     }
@@ -485,16 +518,20 @@ export async function runWorker({
     for (const plan of plans) {
       if (signal?.aborted) return;
       if (plan.type !== 'run') continue;
+      noteResume(plan.goalId);
       const count = stepsByGoal.get(plan.goalId) ?? 0;
       if (count >= maxStepsPerGoal) {
         if (!cappedGoals.has(plan.goalId)) {
           cappedGoals.add(plan.goalId);
           writeLog(stdout, `worker: goal #${plan.goalId} reached max ${maxStepsPerGoal} steps for this run`);
+          publish();
         }
         continue;
       }
 
       stepsByGoal.set(plan.goalId, count + 1);
+      delete errors[plan.goalId];
+      publish({ current: plan.goalId });
       if (plan.proposalId != null) {
         writeLog(stdout, `worker: running goal #${plan.goalId} proposal #${plan.proposalId} (step ${count + 1}/${maxStepsPerGoal})`);
         let failed = false;
@@ -524,7 +561,11 @@ export async function runWorker({
       }
 
       writeLog(stdout, `worker: running coordinator for goal #${plan.goalId} (step ${count + 1}/${maxStepsPerGoal})`);
-      await runCoordinatorTurn({ db, api, goalId: plan.goalId, engine: workerEngine, whenIdleOpts, stdout, signal });
+      await runCoordinatorTurn({
+        db, api, goalId: plan.goalId, engine: workerEngine,
+        whenIdleOpts, stdout, signal,
+        onError: (msg) => { errors[plan.goalId] = msg; },
+      });
       return;
     }
 
@@ -567,7 +608,15 @@ export async function runWorker({
     }
 
     while (!signal?.aborted) {
-      await runTick();
+      try {
+        await runTick();
+      } catch (err) {
+        // One bad tick must not end the worker for the rest of the session.
+        const msg = err?.message ?? String(err);
+        if (status.current != null) errors[status.current] = msg;
+        writeLog(stdout, `worker: tick failed: ${msg}`);
+      }
+      publish({ current: null });
       if (signal?.aborted) break;
       await sleepAbortable(tickMs, signal);
     }

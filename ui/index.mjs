@@ -8,6 +8,8 @@ import { getSession, listSessions } from '../src/infra/db/sessions.mjs';
 import { listProposals } from '../src/infra/db/board.mjs';
 import { listPendingApprovals } from '../src/infra/approvals-store.mjs';
 import { parseChatCommand } from '../src/app/chat.mjs';
+import { loopStatus } from '../src/app/loop-status.mjs';
+import { listBatchPlans } from '../src/app/batch-draft.mjs';
 import { createSeenStore, defaultSeenPath } from '../src/app/seen.mjs';
 import { createPinsStore, defaultPinsPath } from '../src/app/pins.mjs';
 import { connectApi } from '../src/infra/standalone-api.mjs';
@@ -64,6 +66,7 @@ function loadSnapshot(db, workspace) {
     sessions: db ? listSessions(db, { open: true, limit: 50 }) : [],
     proposals: db ? listProposals(db) : [],
     approvals: safeReadApprovals(workspace),
+    batchPlans: db ? listBatchPlans(db).length : 0,
   };
 }
 
@@ -83,7 +86,8 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
     return count != null ? ` ${i + 1}:${t} (${count}) ` : ` ${i + 1}:${t} `;
   });
   const approvalsLabel = ` A:approvals (${counts.approvals}) `;
-  const batchesLabel = ' B:batches ';
+  const plans = counts.batchPlans ?? 0;
+  const batchesLabel = plans > 0 ? ` B:batches (${plans} to launch) ` : ' B:batches ';
 
   // Keep the tabs readable on narrow terminals: drop the status counts, then the brand, then the gaps.
   const nav = [...tabLabels, '│', approvalsLabel, batchesLabel];
@@ -132,8 +136,8 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
       h(
         Text,
         {
-          bold: overlay === 'batch',
-          color: overlay === 'batch' ? THEME.accent : THEME.textDim,
+          bold: overlay === 'batch' || plans > 0,
+          color: plans > 0 ? THEME.warning : overlay === 'batch' ? THEME.accent : THEME.textDim,
           backgroundColor: overlay === 'batch' ? THEME.activeFill : undefined,
           wrap: 'truncate-end',
         },
@@ -330,7 +334,13 @@ function CockpitApp({
       } else if (action === 'drop') {
         await runApiAction((a) => a.updateGoal(goal.id, { status: 'dropped' }), `Goal #${goal.id} dropped.`);
       } else if (action === 'resume') {
-        await runApiAction((a) => a.resumeGoal(goal.id), `Goal #${goal.id} resumed.`);
+        let note = '';
+        await runApiAction(async (a) => {
+          const res = await a.resumeGoal(goal.id);
+          const status = loopStatus({ db, workspace, goal: res?.goal ?? goal });
+          note = `Goal #${goal.id} resumed. ${status?.text ?? ''}`;
+        });
+        if (note) setStatusMessage(note);
       } else if (action === 'pause') {
         await runApiAction((a) => a.pauseGoal(goal.id), `Goal #${goal.id} paused.`);
       } else if (action === 'run-pending') {
@@ -755,6 +765,7 @@ function CockpitApp({
         goals: data.goals.length,
         sessions: data.sessions.length,
         approvals: data.approvals.length,
+        batchPlans: data.batchPlans,
         ...statusCounts,
       },
     }),
