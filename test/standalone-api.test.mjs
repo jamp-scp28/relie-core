@@ -411,7 +411,8 @@ describe('createStandaloneApi', () => {
           db.prepare("INSERT INTO turns (session_id, role, text, created_at) VALUES (?1, 'assistant', 'boom', '2026-12-01T00:00:00Z')").run(sessionId);
           return { status: 'error', code: 1, cliId: null, stopped: false };
         }
-        db.prepare("INSERT INTO turns (session_id, role, text, created_at) VALUES (?1, 'assistant', 'ok', '2026-12-01T00:00:00Z')").run(sessionId);
+        const reply = /review/i.test(prompt) ? 'RESULT: APPROVE' : 'ok';
+        db.prepare("INSERT INTO turns (session_id, role, text, created_at) VALUES (?1, 'assistant', ?2, '2026-12-01T00:00:00Z')").run(sessionId, reply);
         return { status: 'idle', code: 0, cliId: 'c1', stopped: false };
       },
       stop: (sessionId) => {

@@ -27,7 +27,14 @@ describe('startAutoWorker', () => {
   it('only turns autopilot on', () =>
     withWorkspace({ autoWorker: true }, (ws) => {
       const updates = [];
-      const db = { prepare: () => ({ run: (...args) => (updates.push(args), { changes: 1 }), get: () => ({}) }) };
+      const db = {
+        prepare: () => ({
+          run: (...args) => (updates.push(args), { changes: 1 }),
+          get: () => ({}),
+          all: () => [{ name: 'rules' }],
+        }),
+        exec: () => {},
+      };
       assert.equal(startAutoWorker(db, { workspace: ws, goalId: 7 }), true);
       assert.ok(updates.length > 0);
     }));
