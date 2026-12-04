@@ -1,3 +1,4 @@
+import { buildComposerModels, DEFAULT_ENGINES, listEngineIds, resolveEngine } from '../domain/engines.mjs';
 import { emptyInput, inputKey, renderInputLines, renderSuggestions } from './input.mjs';
 import { historyPicker, historyPickerKey, renderHistoryPicker } from './history.mjs';
 
@@ -15,7 +16,7 @@ const ANSI = {
   yellow: '\x1b[33m',
 };
 
-export const ENGINES = ['claude', 'agy', 'deepseek'];
+export const ENGINES = DEFAULT_ENGINES;
 export const AUTO_PROJECT = '';
 const GOAL_RE = /^\s*goal:\s*/i;
 
@@ -44,12 +45,8 @@ export function newComposer({
   const effectiveProject = draftHasProject ? draft.project : project;
   const effectiveText = hasDraft && draft.text != null ? String(draft.text) : text;
 
-  const resolvedEngine = ENGINES.includes(effectiveEngine) ? effectiveEngine : 'claude';
-  const mergedModels = {
-    claude: [{ id: '', label: 'Default (CLI)' }, ...(models.claude ?? [])],
-    agy: [{ id: '', label: 'Default (CLI)' }, ...(models.agy ?? [])],
-    deepseek: [{ id: '', label: 'Default (deepseek-chat)' }, ...(models.deepseek ?? [])],
-  };
+  const resolvedEngine = resolveEngine(effectiveEngine, { models });
+  const mergedModels = buildComposerModels(models);
   const modelList = mergedModels[resolvedEngine] ?? [];
   const wantedModel = effectiveModel ?? '';
   const matchedModelIdx = wantedModel ? modelList.findIndex((m) => m.id === wantedModel) : 0;
@@ -136,7 +133,8 @@ export function composeKey(c, str, key = {}, sources = {}) {
     return { state: { ...c, history: historyPicker(sources.history ?? []), error: '' } };
   }
   if (key?.ctrl && name === 'e') {
-    const engine = ENGINES[(ENGINES.indexOf(c.engine) + 1) % ENGINES.length];
+    const engines = listEngineIds(c.models);
+    const engine = engines[(engines.indexOf(c.engine) + 1) % engines.length];
     return { state: { ...c, engine, modelIdx: 0, error: '' } };
   }
   if (key?.ctrl && name === 'o') {

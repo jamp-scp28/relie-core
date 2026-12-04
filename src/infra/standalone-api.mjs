@@ -8,6 +8,7 @@ import { resolveGrants } from '../domain/grants.mjs';
 import { isDisallowedByEffects } from '../domain/command-policy.mjs';
 import { isClosed, isOpen } from '../domain/goals.mjs';
 import { clearActivity, readActivity } from './activity.mjs';
+import { buildModelsMap } from '../domain/engines.mjs';
 import { createApi, modelSettingKey, RelieApiError } from './api.mjs';
 import {
   DEFAULT_PERMISSION_MODE,
@@ -148,47 +149,21 @@ function buildPermissionDecision(answer, input, request) {
   return decision;
 }
 
-const DEFAULT_MODELS = Object.freeze({
-  claude: [
-    { id: 'sonnet', label: 'Sonnet' },
-    { id: 'opus', label: 'Opus' },
-    { id: 'haiku', label: 'Haiku' },
-  ],
-  agy: [],
-});
-
-function normalizeModelList(list, fallback) {
-  if (!Array.isArray(list)) return fallback.map((m) => ({ ...m }));
-  const out = [];
-  for (const item of list) {
-    if (item && typeof item.id === 'string' && item.id.trim() !== '') {
-      out.push({ id: item.id.trim(), label: typeof item.label === 'string' && item.label.trim() ? item.label.trim() : item.id.trim() });
-    }
-  }
-  return out;
-}
-
 export function loadWorkspaceModels(workspace) {
   if (workspace) {
     const file = join(workspace, 'models.json');
     if (existsSync(file)) {
       try {
         const parsed = JSON.parse(readFileSync(file, 'utf8'));
-        if (parsed && typeof parsed === 'object') {
-          return {
-            claude: normalizeModelList(parsed.claude, DEFAULT_MODELS.claude),
-            agy: normalizeModelList(parsed.agy, DEFAULT_MODELS.agy),
-          };
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return buildModelsMap(parsed);
         }
       } catch {
         // Fall back to built-in defaults if models.json is unreadable or malformed.
       }
     }
   }
-  return {
-    claude: DEFAULT_MODELS.claude.map((m) => ({ ...m })),
-    agy: DEFAULT_MODELS.agy.map((m) => ({ ...m })),
-  };
+  return buildModelsMap();
 }
 
 function parseGoalPrompt(prompt) {

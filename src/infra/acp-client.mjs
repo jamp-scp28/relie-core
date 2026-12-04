@@ -3,11 +3,11 @@ import { cleanChildEnv } from '../app/windows.mjs';
 
 /**
  * Minimal zero-dependency Agent Client Protocol (ACP) JSON-RPC 2.0 client over stdio.
- * Speaks newline-delimited JSON-RPC with ACP agents (`opencode acp`, `claude-agent-acp`, etc.).
+ * Speaks newline-delimited JSON-RPC with ACP agents (`claude-agent-acp`, `agy acp`, `deepseek-acp.mjs`, etc.).
  */
 export function createAcpClient({
-  cmd = 'opencode',
-  args = ['acp'],
+  cmd = 'claude-agent-acp',
+  args = [],
   cwd = null,
   env = process.env,
   spawn = nodeSpawn,

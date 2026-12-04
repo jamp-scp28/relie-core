@@ -1,3 +1,4 @@
+import { listEngineIds } from '../../domain/engines.mjs';
 import { ENGINES } from '../compose.mjs';
 import { applyRunOptions } from '../../domain/batches.mjs';
 import { isEscapeKey } from '../input.mjs';
@@ -17,8 +18,9 @@ export function batchModelChoices(models, engine) {
 /** The draft's agent (engine): its own pick, else the first task's engine, else claude. */
 export function draftEngine(draft) {
   const own = draft?.engine;
-  if (ENGINES.includes(own)) return own;
-  const fromTask = (draft?.tasks ?? []).find((t) => ENGINES.includes(t?.engine))?.engine;
+  const valid = listEngineIds(draft?.models);
+  if (valid.includes(own)) return own;
+  const fromTask = (draft?.tasks ?? []).find((t) => valid.includes(t?.engine))?.engine;
   return fromTask ?? ENGINES[0];
 }
 
@@ -337,7 +339,8 @@ export function batchDraftKey(state = {}, key) {
   }
 
   if (raw === 'e') {
-    const engine = ENGINES[(ENGINES.indexOf(draftEngine(draft)) + 1) % ENGINES.length];
+    const engines = listEngineIds(draft?.models);
+    const engine = engines[(engines.indexOf(draftEngine(draft)) + 1) % engines.length];
     return { state: { ...state, draft: { ...draft, engine, model: '' } }, intent: null };
   }
   if (raw === 'm' || raw === 'M') {

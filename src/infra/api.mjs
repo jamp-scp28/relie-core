@@ -1,3 +1,4 @@
+import { modelSettingKey } from '../domain/engines.mjs';
 import { readFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
@@ -277,9 +278,4 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
   };
 }
 
-/** The settings key Relie uses for each engine's default model. */
-export function modelSettingKey(engine) {
-  if (engine === 'claude') return 'claudeModel';
-  if (engine === 'agy') return 'agyModel';
-  return null;
-}
+export { modelSettingKey };

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 
 import { extractWavePlan } from '../src/domain/batch-plan.mjs';
+import { buildComposerModels, buildModelsMap, listEngineIds, modelSettingKey } from '../src/domain/engines.mjs';
 import { createBatchRunner } from '../src/infra/batch-runner.mjs';
 import { getBatch } from '../src/infra/db/batches.mjs';
 import { createSession, getSession, getTurns } from '../src/infra/db/sessions.mjs';
@@ -297,5 +298,24 @@ describe('infra/acp-deps + deepseek-acp', () => {
       acp.close();
       await acp.exitPromise;
     }
+  });
+});
+
+describe('domain/engines registry', () => {
+  it('includes deepseek defaults and dynamically adds custom engines from models.json overrides', () => {
+    const map = buildModelsMap({
+      groq: [{ id: 'llama-3.3-70b', label: 'Llama 3.3 70B' }],
+    });
+    assert.ok(Array.isArray(map.claude));
+    assert.ok(Array.isArray(map.agy));
+    assert.equal(map.deepseek.length, 2);
+    assert.deepEqual(map.groq, [{ id: 'llama-3.3-70b', label: 'Llama 3.3 70B' }]);
+    assert.deepEqual(listEngineIds(map), ['claude', 'agy', 'deepseek', 'groq']);
+    assert.equal(modelSettingKey('deepseek'), 'deepseekModel');
+    assert.equal(modelSettingKey('groq'), 'groqModel');
+
+    const composerModels = buildComposerModels(map);
+    assert.equal(composerModels.deepseek[0].id, '');
+    assert.equal(composerModels.groq[0].id, '');
   });
 });

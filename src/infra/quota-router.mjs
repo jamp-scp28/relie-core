@@ -15,6 +15,7 @@ export const DEFAULT_TIER_MAP = Object.freeze({
 export const DEFAULT_FALLBACK_CHAIN = Object.freeze([
   { engine: 'claude', model: '' },
   { engine: 'agy', model: '' },
+  { engine: 'deepseek', model: 'deepseek-chat' },
 ]);
 
 /**
