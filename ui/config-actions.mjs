@@ -1,3 +1,4 @@
+import { writeProviderSecrets } from '../src/infra/settings.mjs';
 import { executeCommand } from '../src/api/cli/config-commands.mjs';
 import {
   createLoopTemplate,
@@ -29,8 +30,12 @@ const VALID_SECTIONS = new Set([
 const EDITABLE_SETTINGS = new Set([
   'permissionMode',
   'agyPermissionMode',
+  'workerPermissionMode',
   'claudeModel',
   'agyModel',
+  'deepseekModel',
+  'acpMode',
+  'deepseekApiKey',
 ]);
 
 function assertSection(section) {
@@ -181,7 +186,7 @@ export function fieldsFor(section, item = null) {
         {
           key: item.key,
           label: item.label ?? item.key,
-          value: item.value != null ? String(item.value) : '',
+          value: item.kind === 'secret' ? '' : (item.value != null ? String(item.value) : ''),
         },
       ];
 
@@ -499,6 +504,10 @@ export function saveItem(ctx, section, item, values) {
         throw new Error(`Missing value for setting "${item.key}"`);
       }
       const rawValue = hasKey ? values[item.key] : values.value;
+      if (item.kind === 'secret' || item.key === 'deepseekApiKey') {
+        writeProviderSecrets(workspace, { [item.key]: String(rawValue ?? '').trim() });
+        return { kind: 'settings:secret', data: { key: item.key, saved: Boolean(String(rawValue ?? '').trim()) } };
+      }
       return executeCommand(
         {
           command: 'settings',

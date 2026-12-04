@@ -643,6 +643,16 @@ function runSettingsCommand(subcommand, parsed, ctx) {
       if (options.agyModel !== undefined) {
         patch.agyModel = String(options.agyModel).trim();
       }
+      if (options.deepseekModel !== undefined) {
+        patch.deepseekModel = String(options.deepseekModel).trim();
+      }
+      if (options.acpMode !== undefined) {
+        const mode = String(options.acpMode).trim().toLowerCase();
+        if (mode !== 'on' && mode !== 'off') {
+          throw new Error(`Invalid acpMode "${options.acpMode}". Expected one of: on, off`);
+        }
+        patch.acpMode = mode;
+      }
       writeWorkspaceSettings(workspace, patch);
       return { kind: 'settings:set', data: getConfigurableSettings(workspace) };
     }

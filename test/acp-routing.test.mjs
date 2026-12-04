@@ -1,13 +1,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 
 import { extractWavePlan } from '../src/domain/batch-plan.mjs';
 import { renderConfigView } from '../src/app/views/config.mjs';
+import { fieldsFor, saveItem } from '../ui/config-actions.mjs';
 import { buildComposerModels, buildModelsMap, listEngineIds, modelSettingKey } from '../src/domain/engines.mjs';
 import { buildSettingsItems, readProviderSecrets, writeProviderSecrets, writeWorkspaceSettings } from '../src/infra/settings.mjs';
 import { createBatchRunner } from '../src/infra/batch-runner.mjs';
@@ -330,11 +331,21 @@ describe('infra/settings + views/config ACP and DeepSeek secrets', () => {
       writeProviderSecrets(ws, { deepseekApiKey: 'sk-test-secret-9876' });
 
       assert.equal(readProviderSecrets(ws).deepseekApiKey, 'sk-test-secret-9876');
+      const encRaw = readFileSync(join(ws, 'secrets', 'providers.enc.json'), 'utf8');
+      assert.ok(!encRaw.includes('sk-test-secret-9876'), 'secret must be encrypted on disk');
+      assert.equal(existsSync(join(ws, 'secrets', 'providers.json')), false, 'no plaintext providers.json');
+
       const items = buildSettingsItems(ws);
       const acpItem = items.find((i) => i.key === 'acpMode');
       const keyItem = items.find((i) => i.key === 'deepseekApiKey');
       assert.equal(acpItem.value, 'on');
       assert.equal(keyItem.value, 'sk-t•••9876');
+
+      const fields = fieldsFor('settings', keyItem);
+      assert.equal(fields[0].value, '', 'secret edit field must start empty');
+      saveItem({ workspace: ws }, 'settings', keyItem, { deepseekApiKey: 'sk-ui-saved-1111' });
+      assert.equal(readProviderSecrets(ws).deepseekApiKey, 'sk-ui-saved-1111');
+      writeProviderSecrets(ws, { deepseekApiKey: 'sk-test-secret-9876' });
 
       const rendered = renderConfigView({ section: 'settings', settings: items });
       assert.ok(rendered.includes('ACP transport: on'));

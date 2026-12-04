@@ -2477,7 +2477,7 @@ export async function runCockpit({
                   }
                 }
                 statusMessage = isSecret
-                  ? `${intent.item.label}: ${nextVal ? 'saved in secrets/providers.json' : 'cleared'}`
+                  ? `${intent.item.label}: ${nextVal ? 'encrypted in secrets/providers.enc.json' : 'cleared'}`
                   : `${intent.item.label}: ${nextVal || '(CLI default)'}`;
                 refreshDb();
                 draw();

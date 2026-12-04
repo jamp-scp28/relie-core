@@ -163,11 +163,15 @@ function formatRowLabel(section, item) {
     case 'settings': {
       const label = item.label ?? item.key ?? '(setting)';
       const val =
-        item.kind === 'enum' && item.value === ''
-          ? `inherit (${item.effective || 'auto'})`
-          : item.value === '' || item.value == null
-            ? '(CLI default)'
-            : String(item.value);
+        item.kind === 'secret'
+          ? item.value
+            ? String(item.value)
+            : '(not set)'
+          : item.kind === 'enum' && item.value === ''
+            ? `inherit (${item.effective || 'auto'})`
+            : item.value === '' || item.value == null
+              ? '(CLI default)'
+              : String(item.value);
       return `${label}: ${val}`;
     }
     case 'loops': {

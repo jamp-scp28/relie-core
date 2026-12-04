@@ -1,4 +1,6 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { hostname, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 
 /**
@@ -110,9 +112,57 @@ export function writeWorkspaceSettings(workspace, patch = {}) {
  * Returns null if no mode is configured in `<workspace>/settings.json`.
  */
 
-/** Reads `<workspace>/secrets/providers.json` (or `{}` if missing/invalid). */
+function deriveHostSecretKey(masterKeyHex) {
+  let user = 'relie';
+  try {
+    user = userInfo().username || 'relie';
+  } catch {
+    // Ignore restricted userInfo environments.
+  }
+  const salt = `relie-core:${hostname()}:${user}`;
+  return scryptSync(Buffer.from(masterKeyHex, 'hex'), salt, 32);
+}
+
+function loadOrCreateMasterKey(secretsDir) {
+  const keyPath = join(secretsDir, '.master.key');
+  if (existsSync(keyPath)) {
+    const existing = readFileSync(keyPath, 'utf8').trim();
+    if (/^[0-9a-f]{64}$/i.test(existing)) return existing;
+  }
+  mkdirSync(secretsDir, { recursive: true });
+  const generated = randomBytes(32).toString('hex');
+  writeFileSync(keyPath, `${generated}
+`, { encoding: 'utf8', mode: 0o600 });
+  return generated;
+}
+
+/**
+ * Reads provider secrets from `<workspace>/secrets/providers.enc.json` (AES-256-GCM),
+ * falling back to legacy plaintext `<workspace>/secrets/providers.json` if present.
+ */
 export function readProviderSecrets(workspace) {
   if (!workspace) return {};
+  const encPath = join(workspace, 'secrets', 'providers.enc.json');
+  const keyPath = join(workspace, 'secrets', '.master.key');
+  if (existsSync(encPath) && existsSync(keyPath)) {
+    try {
+      const payload = JSON.parse(readFileSync(encPath, 'utf8'));
+      if (payload?.v === 1 && payload.iv && payload.tag && payload.data) {
+        const masterHex = readFileSync(keyPath, 'utf8').trim();
+        const key = deriveHostSecretKey(masterHex);
+        const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(payload.iv, 'base64'));
+        decipher.setAuthTag(Buffer.from(payload.tag, 'base64'));
+        const plain = Buffer.concat([
+          decipher.update(Buffer.from(payload.data, 'base64')),
+          decipher.final(),
+        ]).toString('utf8');
+        const parsed = JSON.parse(plain);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      }
+    } catch {
+      return {};
+    }
+  }
   try {
     const parsed = JSON.parse(readFileSync(join(workspace, 'secrets', 'providers.json'), 'utf8'));
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
@@ -121,12 +171,17 @@ export function readProviderSecrets(workspace) {
   }
 }
 
-/** Merges `patch` into `<workspace>/secrets/providers.json` with 0600 permissions. */
+/**
+ * Encrypts and persists `patch` into `<workspace>/secrets/providers.enc.json` (AES-256-GCM, 0600)
+ * and removes any legacy plaintext `secrets/providers.json`.
+ */
 export function writeProviderSecrets(workspace, patch = {}) {
   if (!workspace) {
     throw new Error('Workspace path is required to save provider secrets');
   }
-  const filePath = join(workspace, 'secrets', 'providers.json');
+  const secretsDir = join(workspace, 'secrets');
+  const encPath = join(secretsDir, 'providers.enc.json');
+  const legacyPath = join(secretsDir, 'providers.json');
   const existing = readProviderSecrets(workspace);
   const next = { ...existing };
   for (const [key, value] of Object.entries(patch || {})) {
@@ -137,9 +192,28 @@ export function writeProviderSecrets(workspace, patch = {}) {
       next[key] = value;
     }
   }
-  mkdirSync(dirname(filePath), { recursive: true });
-  writeFileSync(filePath, `${JSON.stringify(next, null, 2)}
+  const masterHex = loadOrCreateMasterKey(secretsDir);
+  const key = deriveHostSecretKey(masterHex);
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify(next), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const envelope = {
+    v: 1,
+    alg: 'aes-256-gcm',
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    data: encrypted.toString('base64'),
+  };
+  writeFileSync(encPath, `${JSON.stringify(envelope, null, 2)}
 `, { encoding: 'utf8', mode: 0o600 });
+  if (existsSync(legacyPath)) {
+    try {
+      rmSync(legacyPath, { force: true });
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
   return next;
 }
 
@@ -296,7 +370,7 @@ export function buildSettingsItems(workspace) {
       label: 'DeepSeek API key',
       kind: 'secret',
       value: maskSecret(readProviderSecrets(workspace).deepseekApiKey),
-      hint: 'saved in secrets/providers.json (0600)',
+      hint: 'encrypted in secrets/providers.enc.json (AES-256-GCM)',
     },
   ];
 }
