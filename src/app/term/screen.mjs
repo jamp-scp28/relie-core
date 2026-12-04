@@ -1,3 +1,5 @@
+import { truncate } from './width.mjs';
+
 const ENTER_ALT_SCREEN = '\x1b[?1049h\x1b[?25l';
 const LEAVE_ALT_SCREEN = '\x1b[?1049l\x1b[?25h';
 const CLEAR_HOME = '\x1b[2J\x1b[H';
@@ -32,7 +34,13 @@ export function createScreen({ stdout = process.stdout } = {}) {
       return;
     }
 
-    const nextLines = text.split(/\r?\n/);
+    // Last line of defence: a row wider or lower than the terminal would wrap or scroll it,
+    // leaving the line diff below out of step with what is on screen.
+    let nextLines = text.split(/\r?\n/);
+    if (stdout.rows > 0) nextLines = nextLines.slice(0, stdout.rows);
+    if (stdout.columns > 0) {
+      nextLines = nextLines.map((line) => truncate(line.replace(/\t/g, '    '), stdout.columns));
+    }
     let out = '';
 
     for (let i = 0; i < nextLines.length; i += 1) {

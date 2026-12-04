@@ -8,6 +8,8 @@
  * Sources: { slash: [{ name, hint }], at: [{ name, hint }] }
  */
 
+import { stringWidth, wrap } from './term/width.mjs';
+
 const ANSI = {
   reset: '\x1b[0m',
   bold: '\x1b[1m',
@@ -249,7 +251,9 @@ export function renderInputLines(state, { width = 80, prompt = '› ', placehold
     return [`${ANSI.bold}${promptStr}${ANSI.reset}${ANSI.reverse} ${ANSI.reset}${ANSI.dim}${clip(placeholder, avail - 1)}${ANSI.reset}`];
   }
   const paragraphs = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
-  const allRows = paragraphs.flatMap((p) => wrapInputParagraph(p, avail));
+  const allRows = paragraphs
+    .flatMap((p) => wrapInputParagraph(p.replace(/\t/g, '    '), avail))
+    .flatMap((row) => (stringWidth(row) <= avail ? [row] : wrap(row, avail)));
   const limit = Number.isFinite(maxRows) && maxRows > 0 ? Math.floor(maxRows) : allRows.length;
   const hidden = Math.max(0, allRows.length - limit);
   const visible = hidden > 0 ? allRows.slice(hidden) : allRows;

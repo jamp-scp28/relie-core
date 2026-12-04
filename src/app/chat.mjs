@@ -20,7 +20,8 @@ import { approvalsKey, renderApprovalsView, triageBadge } from './views/approval
 import { createPreviewCache, renderFilePreview } from './views/file-preview.mjs';
 import { linkPickerKey, linkPickerState, renderLinkPicker } from './views/link-picker.mjs';
 import { createHistoryStore, defaultHistoryPath, historyPicker, historyPickerKey, renderHistoryPicker } from './history.mjs';
-import { buildTranscriptLines, createTranscriptCache } from './views/transcript.mjs';
+import { buildTranscriptLines, createTranscriptCache, isReplyRole } from './views/transcript.mjs';
+import { blockViewKey, blockViewState, renderBlockView } from './views/blocks.mjs';
 import { extractLinks, osc52Copy, resolveFileLink } from './links.mjs';
 import { createScreen } from './term/screen.mjs';
 import { truncate } from './term/width.mjs';
@@ -220,7 +221,7 @@ export function buildBaseDirs(session = {}, workspace = null) {
 /** Extracts unique links across the last `limit` assistant turns in order. */
 export function collectRecentAssistantLinks(turns = [], limit = 5) {
   const list = Array.isArray(turns) ? turns : [];
-  const assistantTurns = list.filter((t) => String(t?.role ?? '').toLowerCase() === 'assistant');
+  const assistantTurns = list.filter((t) => isReplyRole(t?.role));
   const recent = limit > 0 ? assistantTurns.slice(-limit) : [];
   const seen = new Set();
   const out = [];
@@ -258,7 +259,7 @@ export function lastAssistantReply(turns = []) {
   const list = Array.isArray(turns) ? turns : [];
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const turn = list[i];
-    if (String(turn?.role ?? '').toLowerCase() === 'assistant') {
+    if (isReplyRole(turn?.role)) {
       const text = String(turn?.text ?? '');
       if (text.trim()) return text;
     }
@@ -356,6 +357,7 @@ export function renderChat({
   approvalMode = false,
   linkPicker = null,
   filePreview = null,
+  blockView = null,
   history = null,
   search = null,
   palette = null,
@@ -412,6 +414,10 @@ export function renderChat({
     return [...previewHeader, ...body, ...previewFooter].join('\n');
   }
 
+  if (blockView) {
+    return renderBlockView(blockView, { width: w, height: h, status });
+  }
+
   if (linkPicker) {
     return renderLinkPicker(linkPicker, { width: w, height: h });
   }
@@ -465,8 +471,8 @@ export function renderChat({
     );
   }
   const footerHint = status
-    ? `${ANSI.yellow}${status}${ANSI.reset}`
-    : `${ANSI.dim}Enter send · Ctrl+K palette · Ctrl+F search · Ctrl+R history · Ctrl+Y copy · Ctrl+O links · Ctrl+A approvals · [/] turns · /stop /close /queue /goal /approvals /remember · PgUp/PgDn scroll · Esc close${ANSI.reset}`;
+    ? `${ANSI.yellow}${String(status).replace(/\s+/g, ' ')}${ANSI.reset}`
+    : `${ANSI.dim}Enter send · Ctrl+Y copy reply · Ctrl+B copy blocks · Ctrl+K palette · Ctrl+F search · Ctrl+R history · Ctrl+O links · Ctrl+A approvals · [/] turns · /stop /close /queue /goal /approvals /remember · PgUp/PgDn scroll · Esc close${ANSI.reset}`;
   const footer = [
     rule,
     ...queueLines,
@@ -588,6 +594,7 @@ export async function runChat({
   };
   let linkPicker = null;
   let filePreview = null;
+  let blockView = null;
   let history = null;
   let search = null;
   let palette = null;
@@ -618,6 +625,7 @@ export async function runChat({
       approvalMode,
       linkPicker,
       filePreview,
+      blockView,
       history,
       search,
       palette,
@@ -1133,7 +1141,7 @@ export async function runChat({
       const collected = pasteCollector.feed(rawStr, rawKey);
       if (collected.type === 'buffering') return;
       if (collected.type === 'paste') {
-        if (!approvalMode && !linkPicker && !filePreview && !history) {
+        if (!approvalMode && !linkPicker && !filePreview && !blockView && !history) {
           await applyPastedText(collected.text);
         }
         return;
@@ -1147,6 +1155,22 @@ export async function runChat({
       const key = decodedKey ?? {};
       const normKey = isEscapeKey(str, key) && key?.name !== 'escape' ? { ...key, name: 'escape' } : key;
       if (normKey.ctrl && normKey.name === 'c') return stop();
+
+      if (blockView) {
+        const { state: nextBlocks, action } = blockViewKey(blockView, str, normKey, {
+          width: stdout.columns,
+          height: stdout.rows,
+        });
+        blockView = nextBlocks;
+        status = '';
+        if (action?.type === 'close') {
+          blockView = null;
+        } else if (action?.type === 'copy') {
+          stdout.write(osc52Copy(action.text));
+          status = `Copied ${action.label} (${action.text.length} chars)`;
+        }
+        return draw();
+      }
 
       if (palette) {
         const res = paletteKey(palette, str, normKey);
@@ -1292,6 +1316,13 @@ export async function runChat({
         } else {
           status = 'No assistant reply to copy';
         }
+        return draw();
+      }
+
+      if (normKey.ctrl && normKey.name === 'b') {
+        const next = blockViewState(displayedTurns);
+        if (next) blockView = next;
+        status = next ? '' : 'Nothing to copy yet';
         return draw();
       }
 

@@ -1,4 +1,5 @@
 import { renderMarkdownCached, stripAnsi } from '../markdown.mjs';
+import { stringWidth, wrap } from '../term/width.mjs';
 
 const ANSI = {
   reset: '\x1b[0m',
@@ -78,6 +79,7 @@ export function wrapText(text, width) {
 const ROLE_GUTTERS = {
   user: { first: '▎ ', rest: '▎ ', color: ANSI.cyan, every: true },
   assistant: { first: '● ', rest: '  ', color: ANSI.dim },
+  agent: { first: '● ', rest: '  ', color: ANSI.dim },
   system: { first: '· ', rest: '  ', color: ANSI.yellow },
   tool: { first: '· ', rest: '  ', color: ANSI.magenta },
 };
@@ -108,11 +110,28 @@ export function stripRelieContext(text) {
   return kept || raw;
 }
 
+/** Replies are stored as `assistant` by this runner and as `agent` by the Relie server. */
+export function isReplyRole(role) {
+  const r = String(role ?? '').toLowerCase();
+  return r === 'assistant' || r === 'agent';
+}
+
+/**
+ * Re-wraps a rendered line that is wider than the terminal (emoji and CJK take two columns, tabs
+ * expand): a line the terminal wraps by itself shifts the whole frame and hides other rows.
+ */
+export function fitLine(line, width) {
+  const text = String(line ?? '').replace(/\t/g, '    ');
+  return stringWidth(text) <= width ? [text] : wrap(text, width);
+}
+
 function renderTurnLines(turn, contentWidth, mdOpts) {
   const role = String(turn?.role ?? '').toLowerCase();
   const gutter = gutterFor(role);
   const body = role === 'user' ? stripRelieContext(turn?.text) : turn?.text ?? '';
-  const wrapped = renderMarkdownCached(body, contentWidth, mdOpts).split('\n');
+  const wrapped = renderMarkdownCached(body, contentWidth, mdOpts)
+    .split('\n')
+    .flatMap((line) => fitLine(line, contentWidth));
   while (wrapped.length > 1 && wrapped[wrapped.length - 1] === '') wrapped.pop();
   return wrapped.map((w, j) => {
     if (j === 0) return `${gutter.color}${gutter.first}${ANSI.reset}${w}`;
@@ -224,7 +243,7 @@ export function lastAssistantReply(turns) {
   const list = Array.isArray(turns) ? turns : [];
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const turn = list[i];
-    if (String(turn?.role ?? '').toLowerCase() !== 'assistant') continue;
+    if (!isReplyRole(turn?.role)) continue;
     const text = String(turn?.text ?? '');
     if (text.trim()) return text;
   }
