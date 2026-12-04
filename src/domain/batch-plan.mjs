@@ -100,7 +100,47 @@ const COLUMN_KEYS = [
  * @param {string} text
  * @returns {Array<{ wave: number | null, task: string, ownedFiles: string[], expectedOutcome: string, verification: string }>}
  */
+const WAVE_PLAN_RE = /<wave-plan>\s*([\s\S]*?)\s*<\/wave-plan>/gi;
+
+function extractWavePlanJson(text) {
+  const matches = [...String(text ?? '').matchAll(WAVE_PLAN_RE)];
+  if (matches.length === 0) return null;
+  const raw = matches[matches.length - 1][1]
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    const parsed = JSON.parse(raw);
+    const items = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.tasks) ? parsed.tasks : null);
+    if (!items || items.length === 0) return null;
+    return items
+      .map((item) => {
+        const waveNum = Number(item?.wave);
+        const task = String(item?.task ?? item?.title ?? '').trim();
+        if (!task) return null;
+        return {
+          wave: Number.isFinite(waveNum) && waveNum > 0 ? waveNum : null,
+          task,
+          ownedFiles: Array.isArray(item?.ownedFiles)
+            ? item.ownedFiles.map((f) => String(f ?? '').trim()).filter(Boolean)
+            : [],
+          expectedOutcome: String(item?.expectedOutcome ?? '').trim(),
+          verification: String(item?.verification ?? '').trim(),
+          ...(typeof item?.engine === 'string' && item.engine ? { engine: item.engine } : {}),
+          ...(typeof item?.model === 'string' && item.model ? { model: item.model } : {}),
+          ...(typeof item?.role === 'string' && item.role ? { role: item.role } : {}),
+        };
+      })
+      .filter(Boolean);
+  } catch {
+    return null;
+  }
+}
+
 export function extractWavePlan(text) {
+  const fromJson = extractWavePlanJson(text);
+  if (fromJson && fromJson.length > 0) return fromJson;
   const lines = String(text ?? '').split(/\r?\n/);
   for (let i = 0; i < lines.length - 1; i += 1) {
     if (!lines[i].trim().startsWith('|')) continue;

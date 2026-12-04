@@ -146,3 +146,126 @@ export function getBatch(db, id) {
     .get(id);
   return row ? batchToJson(db, row) : null;
 }
+
+/** Inserts a new batch row and returns its numeric id. */
+export function createBatchRecord(
+  db,
+  { goalId = null, sourceSessionId = 'standalone', title, project = null, repoRoot = '', baseBranch = '', maxConcurrency = 3, expectedResult = null, now = new Date().toISOString() },
+) {
+  const res = db
+    .prepare(
+      `INSERT INTO batches (
+         goal_id, source_session_id, title, project, repo_root, base_branch,
+         integration_branch, integration_worktree, status, max_concurrency, expected_result, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', '', 'running', ?7, ?9, ?8, ?8)`,
+    )
+    .run(goalId, sourceSessionId, title, project, repoRoot, baseBranch, maxConcurrency, now, expectedResult);
+  return Number(res.lastInsertRowid);
+}
+
+/** Updates a batch's integration branch and worktree path. */
+export function updateBatchWorktree(db, batchId, { integrationBranch = '', integrationWorktree = '' }) {
+  db.prepare('UPDATE batches SET integration_branch = ?1, integration_worktree = ?2 WHERE id = ?3').run(
+    integrationBranch,
+    integrationWorktree,
+    batchId,
+  );
+}
+
+/** Inserts a batch task row. */
+export function insertBatchTask(
+  db,
+  {
+    batchId,
+    ord = 0,
+    wave = 1,
+    title,
+    prompt,
+    engine = null,
+    model = null,
+    worktreePath = '',
+    branchName = '',
+    ownedFiles = [],
+    expectedOutcome = '',
+    now = new Date().toISOString(),
+  },
+) {
+  db.prepare(
+    `INSERT INTO batch_tasks (
+       batch_id, ord, wave, title, prompt, extra_context, engine, model,
+       status, worktree_path, branch_name, owned_files, expected_outcome, created_at, updated_at
+     ) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, 'queued', ?8, ?9, ?11, ?12, ?10, ?10)`,
+  ).run(
+    batchId,
+    ord,
+    wave,
+    title,
+    prompt,
+    engine,
+    model,
+    worktreePath,
+    branchName,
+    now,
+    JSON.stringify(ownedFiles),
+    expectedOutcome,
+  );
+}
+
+/** Updates a batch's status only when it differs from `status`. Returns true if changed. */
+export function updateBatchStatus(db, batchId, status, now = new Date().toISOString()) {
+  const res = db.prepare('UPDATE batches SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status != ?1').run(
+    status,
+    now,
+    batchId,
+  );
+  return res.changes === 1;
+}
+
+/** Updates a task's status (and optional error). */
+export function updateTaskStatus(db, taskId, status, { error = null, sessionId = undefined, now = new Date().toISOString() } = {}) {
+  if (sessionId !== undefined) {
+    db.prepare('UPDATE batch_tasks SET status = ?1, session_id = ?2, error = ?3, updated_at = ?4 WHERE id = ?5').run(
+      status,
+      sessionId,
+      error,
+      now,
+      taskId,
+    );
+    return;
+  }
+  db.prepare('UPDATE batch_tasks SET status = ?1, error = ?2, updated_at = ?3 WHERE id = ?4').run(
+    status,
+    error,
+    now,
+    taskId,
+  );
+}
+
+/**
+ * Marks any `running` tasks belonging to active (`running`) batches as `failed`
+ * when their session is no longer active in-process, returning affected batch IDs.
+ */
+export function reconcileOrphanedBatches(db, { activeSessionIds = [], now = new Date().toISOString() } = {}) {
+  const activeSet = new Set(activeSessionIds);
+  const rows = db
+    .prepare(
+      `SELECT bt.id AS task_id, bt.batch_id AS batch_id, bt.session_id AS session_id
+       FROM batch_tasks bt
+       JOIN batches b ON b.id = bt.batch_id
+       WHERE b.status = 'running' AND bt.status = 'running'`,
+    )
+    .all();
+
+  const touchedBatches = new Set();
+  for (const row of rows) {
+    if (row.session_id && activeSet.has(row.session_id)) continue;
+    updateTaskStatus(db, row.task_id, 'failed', {
+      error: 'Interrupted by process restart',
+      now,
+    });
+    touchedBatches.add(row.batch_id);
+  }
+  const runningBatches = db.prepare("SELECT id FROM batches WHERE status = 'running'").all();
+  for (const b of runningBatches) touchedBatches.add(b.id);
+  return [...touchedBatches];
+}

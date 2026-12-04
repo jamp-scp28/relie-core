@@ -10,7 +10,16 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { buildBatchWakePrompt, parseReviewResult, REVIEW_RESULT_RULE } from '../domain/batches.mjs';
 import { RelieApiError } from './api.mjs';
-import { getBatch } from './db/batches.mjs';
+import {
+  createBatchRecord,
+  getBatch,
+  insertBatchTask,
+  reconcileOrphanedBatches,
+  updateBatchStatus,
+  updateBatchWorktree,
+  updateTaskStatus,
+} from './db/batches.mjs';
+import { selectRouteForTask } from './quota-router.mjs';
 import { addEvent } from './db/goals.mjs';
 import { createSession as createSessionDb, getTurns } from './db/sessions.mjs';
 
@@ -25,12 +34,20 @@ const RESOLVER_PREFIX = '[Resolve & Unblock]';
 const MERGE_PREFIX = '[Merge into base]';
 const FAILED_STATUSES = new Set(['failed', 'blocked', 'conflict']);
 
+function taskKind(task) {
+  if (task?.taskKind) return task.taskKind;
+  const title = String(task?.title ?? '');
+  if (title.startsWith(RESOLVER_PREFIX)) return 'resolve';
+  if (title.startsWith(MERGE_PREFIX)) return 'merge';
+  return 'work';
+}
+
 function isResolverTask(task) {
-  return String(task?.title ?? '').startsWith(RESOLVER_PREFIX);
+  return taskKind(task) === 'resolve';
 }
 
 function isMergeTask(task) {
-  return String(task?.title ?? '').startsWith(MERGE_PREFIX);
+  return taskKind(task) === 'merge';
 }
 
 /** A `git merge` hit conflicts; the merge was aborted so the checkout is back to its prior state. */
@@ -272,7 +289,9 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
   function launchTask(batch, task) {
     const now = nowFn();
     const sessionId = `sess-${randomUUID()}`;
-    const engine = task.engine || 'claude';
+    const route = selectRouteForTask({ db, task });
+    const engine = route.engine || task.engine || 'claude';
+    const effectiveModel = route.model || task.model || null;
     const dirs = resolveSessionDirs(batch, task);
 
     createSessionDb(db, {
@@ -283,16 +302,14 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
       goalId: batch.goalId ?? null,
       now,
     });
-    if (task.model) {
-      db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run(task.model, sessionId);
+    if (effectiveModel) {
+      db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run(effectiveModel, sessionId);
     }
     if (dirs.length > 0) {
       db.prepare('UPDATE sessions SET dirs = ?1 WHERE id = ?2').run(JSON.stringify(dirs), sessionId);
     }
 
-    db.prepare(
-      "UPDATE batch_tasks SET status = 'running', session_id = ?1, error = NULL, updated_at = ?2 WHERE id = ?3",
-    ).run(sessionId, now, task.id);
+    updateTaskStatus(db, task.id, 'running', { error: null, sessionId, now });
 
     const cwd = task.worktreePath && existsSync(task.worktreePath)
       ? task.worktreePath
@@ -315,7 +332,8 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
       .then(() =>
         runner.send(sessionId, prompt, {
           ...(cwd ? { cwd } : {}),
-          ...(task.model ? { model: task.model } : {}),
+          ...(batch.repoRoot ? { repoRoot: batch.repoRoot } : {}),
+          ...(effectiveModel ? { model: effectiveModel } : {}),
           dirs,
         }))
       .then(async (res) => {
@@ -438,22 +456,12 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
 
       if (queued.length === 0 && running.length === 0) {
         const nextStatus = failed.length > 0 ? 'blocked' : 'completed';
-        const res = db.prepare('UPDATE batches SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status != ?1').run(
-          nextStatus,
-          nowFn(),
-          batchId,
-        );
-        if (res.changes === 1) wakeOrigin(batchId);
+        if (updateBatchStatus(db, batchId, nextStatus, nowFn())) wakeOrigin(batchId);
         return;
       }
 
       if (failed.length > 0 && running.length === 0) {
-        const res = db.prepare('UPDATE batches SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status != ?1').run(
-          'blocked',
-          nowFn(),
-          batchId,
-        );
-        if (res.changes === 1) wakeOrigin(batchId);
+        if (updateBatchStatus(db, batchId, 'blocked', nowFn())) wakeOrigin(batchId);
         return;
       }
 
@@ -502,16 +510,17 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
     const hintText = [title, ...tasksInput.map((t) => `${t?.title ?? ''} ${t?.prompt ?? ''}`)].join('\n');
     const { repoRoot, baseBranch } = await detectGitRepo(candidateDirs, hintText);
 
-    const res = db
-      .prepare(
-        `INSERT INTO batches (
-           goal_id, source_session_id, title, project, repo_root, base_branch,
-           integration_branch, integration_worktree, status, max_concurrency, expected_result, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', '', 'running', ?7, ?9, ?8, ?8)`,
-      )
-      .run(goalId, sourceSessionId, title, project, repoRoot, baseBranch, maxConcurrency, now, expectedResult);
-
-    const batchId = Number(res.lastInsertRowid);
+    const batchId = createBatchRecord(db, {
+      goalId,
+      sourceSessionId,
+      title,
+      project,
+      repoRoot,
+      baseBranch,
+      maxConcurrency,
+      expectedResult,
+      now,
+    });
     const wtBase = worktreeRootFor(repoRoot, workspace);
     let integrationBranch = '';
     let integrationWorktree = '';
@@ -521,22 +530,12 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
       integrationWorktree = join(wtBase, `batch-${batchId}-int`);
       try {
         await setupTaskWorktree(repoRoot, baseBranch, integrationWorktree, integrationBranch);
-        db.prepare(
-          'UPDATE batches SET integration_branch = ?1, integration_worktree = ?2 WHERE id = ?3',
-        ).run(integrationBranch, integrationWorktree, batchId);
-      } catch {
-        // Fallback to running without worktree isolation if worktree creation fails.
-        integrationBranch = '';
-        integrationWorktree = '';
+        updateBatchWorktree(db, batchId, { integrationBranch, integrationWorktree });
+      } catch (err) {
+        updateBatchStatus(db, batchId, 'blocked', now);
+        throw new RelieApiError(`Failed to create integration worktree: ${gitErrorText(err)}`, 500);
       }
     }
-
-    const insertTask = db.prepare(
-      `INSERT INTO batch_tasks (
-         batch_id, ord, wave, title, prompt, extra_context, engine, model,
-         status, worktree_path, branch_name, owned_files, expected_outcome, created_at, updated_at
-       ) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, 'queued', ?8, ?9, ?11, ?12, ?10, ?10)`,
-    );
 
     for (let i = 0; i < tasksInput.length; i += 1) {
       const t = tasksInput[i];
@@ -553,9 +552,9 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
         worktreePath = join(wtBase, `batch-${batchId}-t${i + 1}`);
         try {
           await setupTaskWorktree(repoRoot, integrationBranch, worktreePath, branchName);
-        } catch {
-          worktreePath = '';
-          branchName = '';
+        } catch (err) {
+          updateBatchStatus(db, batchId, 'blocked', now);
+          throw new RelieApiError(`Failed to create task worktree for "${taskTitle}": ${gitErrorText(err)}`, 500);
         }
       }
 
@@ -563,10 +562,20 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
         ? t.ownedFiles.map((f) => String(f ?? '').trim()).filter(Boolean)
         : [];
       const expectedOutcome = String(t?.expectedOutcome ?? '').trim();
-      insertTask.run(
-        batchId, i, wave, taskTitle, prompt, engine, model, worktreePath, branchName, now,
-        JSON.stringify(ownedFiles), expectedOutcome,
-      );
+      insertBatchTask(db, {
+        batchId,
+        ord: i,
+        wave,
+        title: taskTitle,
+        prompt,
+        engine,
+        model,
+        worktreePath,
+        branchName,
+        ownedFiles,
+        expectedOutcome,
+        now,
+      });
     }
 
     if (Array.isArray(body.proposalIdsToConsume) && body.proposalIdsToConsume.length > 0) {
@@ -948,8 +957,18 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
     return activeBatches.size > 0 || integrationLocks.size > 0;
   }
 
+  function recoverBatches() {
+    const activeSessionIds = typeof runner?.sessionIds === 'function' ? runner.sessionIds() : [];
+    const batchIds = reconcileOrphanedBatches(db, { activeSessionIds, now: nowFn() });
+    for (const bid of batchIds) {
+      scheduleNext(bid);
+    }
+    return batchIds;
+  }
+
   return {
     busy,
+    recoverBatches,
     startBatch,
     cancelBatch,
     resolveBatch,

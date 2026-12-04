@@ -1,6 +1,10 @@
 import { spawn as nodeSpawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createAcpClient } from './acp-client.mjs';
+import { ensureClaudeAcpInstalled, resolveClaudeAcpEntry } from './acp-deps.mjs';
+import { readMcpServers, resolveMcpConfigPath } from './mcp-config.mjs';
 import { cleanChildEnv } from '../app/windows.mjs';
 import { clearActivity, parseActivityEvent, writeActivity } from './activity.mjs';
 import { saveTurnProposals, splitNextSteps } from './db/board.mjs';
@@ -160,7 +164,31 @@ export function buildAgyArgs({ prompt, cliId = null, model = null, dirs = [], pe
   return args;
 }
 
+const DEEPSEEK_ACP_ENTRY = join(dirname(fileURLToPath(import.meta.url)), 'deepseek-acp.mjs');
+
+export function buildAcpCommand(engine, { env: targetEnv = process.env, autoInstall = false } = {}) {
+  if (engine === 'agy') {
+    const bin = targetEnv?.RELIE_AGY_BIN || 'agy';
+    return { cmd: bin, args: ['acp'] };
+  }
+  if (engine === 'deepseek') {
+    return { cmd: process.execPath, args: [DEEPSEEK_ACP_ENTRY] };
+  }
+  // Claude ACP runs purely on node.exe via @agentclientprotocol/claude-agent-acp (no extra .exe).
+  let claudeAcpEntry = resolveClaudeAcpEntry({ env: targetEnv });
+  if (!claudeAcpEntry && autoInstall) {
+    claudeAcpEntry = ensureClaudeAcpInstalled({ env: targetEnv });
+  }
+  if (typeof claudeAcpEntry === 'string' && claudeAcpEntry.length > 0) {
+    return { cmd: process.execPath, args: [claudeAcpEntry] };
+  }
+  return { cmd: 'claude-agent-acp', args: [] };
+}
+
 export function buildRunnerCommand(engine, opts) {
+  if (opts?.transport === 'acp') {
+    return buildAcpCommand(engine, opts);
+  }
   if (engine === 'agy') {
     return { cmd: 'agy', args: buildAgyArgs(opts) };
   }
@@ -235,6 +263,180 @@ export function createRunner({
     }
   }
 
+
+  function runAcpTurn({
+    id,
+    prompt,
+    effectivePrompt,
+    opts,
+    engine,
+    cwd,
+    cliId,
+    model,
+    mcpConfig,
+    resolve,
+    reject,
+  }) {
+    setStatus(db, id, 'running');
+    if (!opts._skipUserTurn) {
+      addTurn(db, { session: id, role: 'user', text: prompt });
+    }
+
+    const { cmd, args } = buildRunnerCommand(engine, { transport: 'acp', env, autoInstall: true });
+    const mcpServers = readMcpServers(mcpConfig);
+    let acpSessionId = cliId || null;
+    let streamTextBuf = '';
+    let stderrBuf = '';
+    let settled = false;
+    let lastPartialWriteAt = 0;
+
+    const writePartialActivity = (text, force = false) => {
+      if (!workspace) return;
+      const now = Date.now();
+      if (!force && now - lastPartialWriteAt < 120) return;
+      lastPartialWriteAt = now;
+      writeActivity(workspace, id, {
+        activeStep: text ? 'Responding' : '',
+        bullets: [],
+        filesChanged: [],
+        partialText: text || '',
+        updatedAt: new Date().toISOString(),
+      });
+    };
+
+    const permHandler = typeof opts.onPermissionRequest === 'function'
+      ? opts.onPermissionRequest
+      : typeof onPermissionRequest === 'function'
+        ? onPermissionRequest
+        : null;
+
+    let acp;
+    try {
+      acp = createAcpClient({
+        cmd,
+        args,
+        cwd,
+        env,
+        spawn,
+        onStderr: (chunk) => {
+          stderrBuf += chunk;
+          if (stderrBuf.length > 4000) stderrBuf = stderrBuf.slice(-4000);
+        },
+        onPermissionRequest: async (params) => {
+          if (!permHandler) return { allow: false };
+          return permHandler({
+            sessionId: id,
+            requestId: params?.toolCall?.toolCallId ?? null,
+            toolName: params?.toolCall?.title ?? params?.toolName ?? 'tool',
+            input: params?.toolCall?.rawInput ?? {},
+            request: params,
+          });
+        },
+        onUpdate: (params) => {
+          const update = params?.update;
+          if (!update) return;
+          if (update.sessionUpdate === 'agent_message_chunk' && typeof update.content?.text === 'string') {
+            streamTextBuf += update.content.text;
+            writePartialActivity(streamTextBuf);
+          } else if (update.sessionUpdate === 'tool_call' && workspace) {
+            writeActivity(workspace, id, {
+              activeStep: update.title || 'Running tool',
+              bullets: [],
+              filesChanged: [],
+              partialText: streamTextBuf,
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        },
+      });
+    } catch (err) {
+      clearActivity(workspace, id);
+      addTurn(db, { session: id, role: 'assistant', text: `[error] Failed to start ${cmd}: ${err?.message ?? err}` });
+      setStatus(db, id, 'error');
+      reject(err);
+      drainNext(id);
+      return;
+    }
+
+    const state = {
+      child: acp.child,
+      stopped: false,
+      cancel: () => {
+        if (acpSessionId) acp.cancel({ sessionId: acpSessionId });
+        acp.close();
+      },
+    };
+    active.set(id, state);
+
+    const finalize = ({ status = 'idle', code = 0, errorText = '' } = {}) => {
+      if (settled) return;
+      settled = true;
+      active.delete(id);
+      clearActivity(workspace, id);
+      acp.close();
+
+      if (state.stopped) {
+        const current = getSession(db, id);
+        if (current && current.status !== 'closed') setStatus(db, id, 'idle');
+        resolve({ cliId: acpSessionId, status: 'idle', code, stopped: true });
+        drainNext(id);
+        return;
+      }
+
+      if (status === 'error') {
+        const msg = errorText || stderrBuf.trim() || `${cmd} exited with code ${code}`;
+        addTurn(db, { session: id, role: 'assistant', text: `[error] ${msg}` });
+        const current = getSession(db, id);
+        if (current && current.status !== 'closed') setStatus(db, id, 'error');
+        resolve({ cliId: acpSessionId, status: 'error', code, stopped: false });
+        drainNext(id);
+        return;
+      }
+
+      const trimmed = streamTextBuf.trim();
+      if (trimmed) {
+        const { cleanText, steps } = splitNextSteps(trimmed);
+        addTurn(db, { session: id, role: 'assistant', text: cleanText || trimmed });
+        if (steps.length > 0) {
+          saveTurnProposals(db, { sessionId: id, steps });
+        }
+      }
+      const current = getSession(db, id);
+      if (current && current.status !== 'closed') setStatus(db, id, 'idle');
+      resolve({ cliId: acpSessionId, status: 'idle', code: 0, stopped: false });
+      drainNext(id);
+    };
+
+    (async () => {
+      await acp.initialize({ subagents: {} });
+      let sessionRes = null;
+      if (acpSessionId) {
+        try {
+          sessionRes = await acp.loadSession({ sessionId: acpSessionId, cwd, mcpServers });
+        } catch {
+          acpSessionId = null;
+        }
+      }
+      if (!sessionRes) {
+        sessionRes = await acp.newSession({ cwd, mcpServers });
+        acpSessionId = sessionRes?.sessionId ?? acpSessionId;
+      }
+      if (acpSessionId) {
+        setCliId(db, id, acpSessionId);
+      }
+      if (typeof model === 'string' && model.length > 0 && acpSessionId) {
+        await acp.setConfigOption({ sessionId: acpSessionId, configId: 'model', value: model });
+      }
+      if (typeof opts.effort === 'string' && opts.effort.length > 0 && acpSessionId) {
+        await acp.setConfigOption({ sessionId: acpSessionId, configId: 'effort', value: opts.effort });
+      }
+      await acp.prompt({ sessionId: acpSessionId, prompt: effectivePrompt });
+      finalize({ status: 'idle', code: 0 });
+    })().catch((err) => {
+      finalize({ status: 'error', code: 1, errorText: err?.message ?? String(err) });
+    });
+  }
+
   function runTurn(id, prompt, opts, resolve, reject) {
     const session = getSession(db, id);
     if (!session) {
@@ -269,9 +471,30 @@ export function createRunner({
       return;
     }
     const cwd = opts.cwd || workspace;
-    const workspaceMcpPath = cwd ? join(cwd, '.mcp.json') : null;
-    const mcpConfig = workspaceMcpPath && existsSync(workspaceMcpPath) ? workspaceMcpPath : null;
+    const mcpConfig = resolveMcpConfigPath({
+      cwd,
+      repoRoot: opts.repoRoot ?? null,
+      workspace,
+      dirs,
+    });
     const effectivePrompt = typeof opts.note === 'string' && opts.note.length > 0 ? `${prompt}${opts.note}` : prompt;
+    const useAcp = engine === 'deepseek' || opts.transport === 'acp' || env?.RELIE_ACP === '1';
+    if (useAcp) {
+      runAcpTurn({
+        id,
+        prompt,
+        effectivePrompt,
+        opts,
+        engine,
+        cwd,
+        cliId,
+        model,
+        mcpConfig,
+        resolve,
+        reject,
+      });
+      return;
+    }
     const { cmd, args } = buildRunnerCommand(engine, {
       prompt: effectivePrompt,
       cliId,
@@ -773,6 +996,7 @@ export function createRunner({
     if (!state) return false;
     state.stopped = true;
     try {
+      state.cancel?.();
       state.child.kill?.('SIGTERM');
     } catch {
       // Ignore kill errors if the process already exited.

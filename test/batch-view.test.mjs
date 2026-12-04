@@ -249,6 +249,8 @@ describe('Batch Draft agent and model', () => {
     state = batchDraftKey(state, 'm').state;
     assert.equal(state.draft.model, 'gemini-pro');
     state = batchDraftKey(state, 'e').state;
+    assert.equal(state.draft.engine, 'deepseek');
+    state = batchDraftKey(state, 'e').state;
     assert.equal(state.draft.engine, 'claude');
   });
 

@@ -15,7 +15,7 @@ const ANSI = {
   yellow: '\x1b[33m',
 };
 
-export const ENGINES = ['claude', 'agy'];
+export const ENGINES = ['claude', 'agy', 'deepseek'];
 export const AUTO_PROJECT = '';
 const GOAL_RE = /^\s*goal:\s*/i;
 
@@ -48,6 +48,7 @@ export function newComposer({
   const mergedModels = {
     claude: [{ id: '', label: 'Default (CLI)' }, ...(models.claude ?? [])],
     agy: [{ id: '', label: 'Default (CLI)' }, ...(models.agy ?? [])],
+    deepseek: [{ id: '', label: 'Default (deepseek-chat)' }, ...(models.deepseek ?? [])],
   };
   const modelList = mergedModels[resolvedEngine] ?? [];
   const wantedModel = effectiveModel ?? '';

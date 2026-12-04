@@ -1,0 +1,301 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+
+import { extractWavePlan } from '../src/domain/batch-plan.mjs';
+import { createBatchRunner } from '../src/infra/batch-runner.mjs';
+import { getBatch } from '../src/infra/db/batches.mjs';
+import { createSession, getSession, getTurns } from '../src/infra/db/sessions.mjs';
+import { createAcpClient } from '../src/infra/acp-client.mjs';
+import { ensureClaudeAcpInstalled } from '../src/infra/acp-deps.mjs';
+import { readMcpServers, resolveMcpConfigPath } from '../src/infra/mcp-config.mjs';
+import { readQuotaSnapshot, selectRouteForTask } from '../src/infra/quota-router.mjs';
+import { buildAcpCommand, createRunner } from '../src/infra/runner.mjs';
+import { createFixture } from './fixtures/schema.mjs';
+
+function makeFakeAcpSpawn(responder) {
+  const calls = [];
+  const spawn = (cmd, args, opts) => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {
+      queueMicrotask(() => child.emit('close', 0));
+      return true;
+    };
+
+    let buf = '';
+    child.stdin.on('data', (chunk) => {
+      buf += String(chunk);
+      let idx;
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        responder(msg, (reply) => child.stdout.write(`${JSON.stringify(reply)}\n`), child);
+      }
+    });
+
+    calls.push({ cmd, args, opts, child });
+    return child;
+  };
+  return { spawn, calls };
+}
+
+describe('infra/mcp-config', () => {
+  it('resolves .mcp.json from repoRoot when cwd is an isolated worktree without .mcp.json', () => {
+    const root = mkdtempSync(join(tmpdir(), 'relie-mcp-wt-'));
+    const worktree = join(root, 'wt-1');
+    const repoRoot = join(root, 'repo');
+    mkdirSync(worktree, { recursive: true });
+    mkdirSync(repoRoot, { recursive: true });
+    const mcpFile = join(repoRoot, '.mcp.json');
+    writeFileSync(
+      mcpFile,
+      JSON.stringify({
+        mcpServers: {
+          docs: { type: 'http', url: 'https://mcp.example.com', headers: { Authorization: 'Bearer x' } },
+          local: { command: 'node', args: ['server.mjs'], env: { FOO: 'bar' } },
+        },
+      }),
+    );
+
+    try {
+      const resolved = resolveMcpConfigPath({ cwd: worktree, repoRoot, workspace: root });
+      assert.equal(resolved, mcpFile);
+      const servers = readMcpServers(resolved);
+      assert.equal(servers.length, 2);
+      assert.deepEqual(servers[0], {
+        name: 'docs',
+        type: 'http',
+        url: 'https://mcp.example.com',
+        headers: [{ name: 'Authorization', value: 'Bearer x' }],
+      });
+      assert.deepEqual(servers[1], {
+        name: 'local',
+        command: 'node',
+        args: ['server.mjs'],
+        env: [{ name: 'FOO', value: 'bar' }],
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('infra/acp-client + agy/claude ACP runner', () => {
+  it('resolves claude ACP purely through node.exe when RELIE_CLAUDE_ACP_ENTRY is set', () => {
+    const spec = buildAcpCommand('claude', {
+      env: { RELIE_CLAUDE_ACP_ENTRY: 'C:\\node_modules\\@agentclientprotocol\\claude-agent-acp\\dist\\index.js' },
+    });
+    assert.equal(spec.cmd, process.execPath);
+    assert.deepEqual(spec.args, ['C:\\node_modules\\@agentclientprotocol\\claude-agent-acp\\dist\\index.js']);
+  });
+
+  it('drives agy acp initialize, session/new with mcpServers, set_config_option, permission, and streaming', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'relie-acp-'));
+    const repoRoot = join(root, 'repo');
+    const wt = join(root, 'wt');
+    mkdirSync(repoRoot, { recursive: true });
+    mkdirSync(wt, { recursive: true });
+    writeFileSync(
+      join(repoRoot, '.mcp.json'),
+      JSON.stringify({ mcpServers: { search: { command: 'node', args: ['mcp.mjs'] } } }),
+    );
+
+    try {
+      const db = createFixture();
+      createSession(db, { id: 's-acp-1', title: 'Agy ACP', engine: 'agy' });
+      const seenMethods = [];
+      let sawMcpServers = [];
+
+      const { spawn, calls } = makeFakeAcpSpawn((msg, send) => {
+        if (msg.method) seenMethods.push(msg.method);
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === 'session/new') {
+          sawMcpServers = msg.params?.mcpServers ?? [];
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-sess-42' } });
+        } else if (msg.method === 'session/set_config_option') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [] } });
+        } else if (msg.method === 'session/prompt') {
+          send({
+            jsonrpc: '2.0',
+            id: 999,
+            method: 'session/request_permission',
+            params: {
+              sessionId: 'acp-sess-42',
+              toolCall: { toolCallId: 'tc-1', title: 'Read file', rawInput: { path: 'README.md' } },
+              options: [{ optionId: 'allow_once', kind: 'allow_once' }],
+            },
+          });
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 'acp-sess-42',
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Refactored via ACP.' } },
+            },
+          });
+          setTimeout(() => {
+            send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+          }, 15);
+        }
+      });
+
+      const runner = createRunner({
+        db,
+        workspace: root,
+        spawn,
+        env: {},
+        onPermissionRequest: async () => ({ allow: true }),
+      });
+
+      const res = await runner.send('s-acp-1', 'Run refactor', {
+        transport: 'acp',
+        cwd: wt,
+        repoRoot,
+        model: 'gemini-3-flash',
+        effort: 'high',
+      });
+
+      assert.equal(res.status, 'idle');
+      assert.equal(res.cliId, 'acp-sess-42');
+      assert.equal(calls[0].cmd, 'agy');
+      assert.deepEqual(calls[0].args, ['acp']);
+      assert.equal(calls[0].opts.cwd, wt);
+      assert.deepEqual(seenMethods, [
+        'initialize',
+        'session/new',
+        'session/set_config_option',
+        'session/set_config_option',
+        'session/prompt',
+      ]);
+      assert.equal(sawMcpServers.length, 1);
+      assert.equal(sawMcpServers[0].name, 'search');
+      assert.equal(getSession(db, 's-acp-1').cliId, 'acp-sess-42');
+      const turns = getTurns(db, 's-acp-1');
+      assert.equal(turns.at(-1).text, 'Refactored via ACP.');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('infra/quota-router', () => {
+  it('selects claude/agy tiers and falls back when primary engine quota is exhausted', () => {
+    const db = createFixture();
+    const now = 2_000_000;
+    db.prepare(
+      `INSERT INTO usage_limits (engine, pool, win, remaining, status, resets_at, models, updated_at)
+       VALUES ('claude', 'default', '5h', 0, 'exhausted', ?1, '[]', ?2)`,
+    ).run(now + 3600, now);
+
+    const snap = readQuotaSnapshot(db, now);
+    assert.equal(snap.claude.exhausted, true);
+
+    const searchRoute = selectRouteForTask({ db, task: { role: 'search' }, nowSec: now });
+    assert.equal(searchRoute.engine, 'agy');
+
+    const planRoute = selectRouteForTask({ db, task: { role: 'plan' }, nowSec: now });
+    assert.equal(planRoute.engine, 'agy');
+    assert.equal(planRoute.fallbackUsed, true);
+    assert.equal(planRoute.reason, 'quota_fallback:claude->agy');
+  });
+});
+
+describe('domain/batch-plan JSON + batch-runner recovery', () => {
+  it('parses <wave-plan> JSON with engine, model, and role before Markdown fallback', () => {
+    const reply = `Here is the plan:
+<wave-plan>
+[
+  { "wave": 1, "task": "Map auth routes", "role": "search", "engine": "agy", "model": "gemini-3-flash", "ownedFiles": ["src/auth.mjs"] },
+  { "wave": 2, "task": "Refactor handler", "role": "plan", "ownedFiles": ["src/handler.mjs"] }
+]
+</wave-plan>`;
+    const rows = extractWavePlan(reply);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].engine, 'agy');
+    assert.equal(rows[0].model, 'gemini-3-flash');
+    assert.equal(rows[0].role, 'search');
+  });
+
+  it('reconciles orphaned running tasks on recoverBatches()', () => {
+    const db = createFixture();
+    const now = new Date().toISOString();
+    const bid = Number(
+      db
+        .prepare(
+          `INSERT INTO batches (source_session_id, title, status, created_at, updated_at)
+           VALUES ('standalone', 'Restarted batch', 'running', ?1, ?1)`,
+        )
+        .run(now).lastInsertRowid,
+    );
+    db.prepare(
+      `INSERT INTO batch_tasks (batch_id, ord, wave, title, prompt, status, session_id, created_at, updated_at)
+       VALUES (?1, 0, 1, 'Orphaned task', 'do work', 'running', 'dead-sess', ?2, ?2)`,
+    ).run(bid, now);
+
+    const runner = { send: async () => ({ status: 'idle' }), stop: () => true, sessionIds: () => [] };
+    const br = createBatchRunner({ db, runner });
+    const touched = br.recoverBatches();
+    assert.deepEqual(touched, [bid]);
+
+    const batch = getBatch(db, bid);
+    assert.equal(batch.status, 'blocked');
+    assert.equal(batch.tasks[0].status, 'failed');
+    assert.match(batch.tasks[0].error, /process restart/i);
+  });
+});
+
+describe('infra/acp-deps + deepseek-acp', () => {
+  it('auto-installs claude-agent-acp with node + npm-cli --ignore-scripts when missing', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relie-acp-deps-'));
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'test', private: true }));
+    let spawnArgs = null;
+    try {
+      const result = ensureClaudeAcpInstalled({
+        acpDir: dir,
+        env: {},
+        spawnSyncFn: (cmd, args, opts) => {
+          spawnArgs = { cmd, args, opts };
+          const target = join(dir, 'node_modules', '@agentclientprotocol', 'claude-agent-acp', 'dist');
+          mkdirSync(target, { recursive: true });
+          writeFileSync(join(target, 'index.js'), 'export {};\n');
+          return { status: 0 };
+        },
+      });
+      assert.ok(result && result.endsWith('index.js'));
+      assert.equal(spawnArgs.cmd, process.execPath);
+      assert.ok(spawnArgs.args.includes('--ignore-scripts'));
+      assert.equal(spawnArgs.opts.shell, false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('spawns deepseek-acp.mjs on node.exe and completes initialize + session/new + set_config_option', async () => {
+    const spec = buildAcpCommand('deepseek');
+    assert.equal(spec.cmd, process.execPath);
+    assert.ok(spec.args[0].endsWith('deepseek-acp.mjs'));
+
+    const acp = createAcpClient({ cmd: spec.cmd, args: spec.args });
+    try {
+      const init = await acp.initialize();
+      assert.equal(init.agentInfo.name, 'relie-deepseek-acp');
+      const sess = await acp.newSession({ cwd: process.cwd() });
+      assert.ok(sess.sessionId.startsWith('ds-'));
+      const cfg = await acp.setConfigOption({ sessionId: sess.sessionId, configId: 'model', value: 'deepseek-reasoner' });
+      assert.equal(cfg.configOptions[0].currentValue, 'deepseek-reasoner');
+    } finally {
+      acp.close();
+      await acp.exitPromise;
+    }
+  });
+});

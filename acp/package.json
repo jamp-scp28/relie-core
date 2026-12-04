@@ -1,0 +1,8 @@
+{
+  "name": "relie-acp-runtime",
+  "private": true,
+  "description": "Optional pure-Node.js ACP adapter dependencies installed on first ACP run",
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "^0.114.0"
+  }
+}
