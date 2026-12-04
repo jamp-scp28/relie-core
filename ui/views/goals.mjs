@@ -1,3 +1,4 @@
+import { listEngineIds } from '../../src/domain/engines.mjs';
 import React, { createElement as h, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { GOAL_STATUSES, canReopen, isClosed } from '../../src/domain/goals.mjs';
@@ -1357,7 +1358,7 @@ function LoopPickerPane({ db, goal, currentLoop = null, onDone, onCancel, onEdit
   );
 }
 
-const ENGINE_OPTIONS = ['claude', 'agy'];
+const ENGINE_OPTIONS = listEngineIds();
 
 function NewChatGoalPane({
   db = null,
@@ -1577,7 +1578,7 @@ function NewChatGoalPane({
     }
     if (input === 'e') {
       focusField('engine', false);
-      const nextEng = cycleOption(ENGINE_OPTIONS, engine, 1);
+      const nextEng = cycleOption(listEngineIds(models), engine, 1);
       setEngine(nextEng);
       setModel('(default)');
       return;
@@ -1620,7 +1621,7 @@ function NewChatGoalPane({
       }
     } else if (activeField === 'engine') {
       if (key.leftArrow || key.rightArrow || input === ' ') {
-        const nextEng = cycleOption(ENGINE_OPTIONS, engine, key.leftArrow ? -1 : 1);
+        const nextEng = cycleOption(listEngineIds(models), engine, key.leftArrow ? -1 : 1);
         setEngine(nextEng);
         setModel('(default)');
         return;
