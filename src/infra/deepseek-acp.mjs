@@ -8,7 +8,24 @@ import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 
 const DEFAULT_ENDPOINT = 'https://api.deepseek.com/chat/completions';
-const DEFAULT_MODEL = 'deepseek-chat';
+const DEFAULT_MODEL = 'deepseek-v4-flash';
+
+// DeepSeek retired the `deepseek-chat` / `deepseek-reasoner` aliases on 2026-07-24;
+// both pointed at deepseek-v4-flash. Map saved settings/env values so they keep working.
+const LEGACY_MODEL_ALIASES = Object.freeze({
+  'deepseek-chat': 'deepseek-v4-flash',
+  'deepseek-reasoner': 'deepseek-v4-flash',
+});
+
+const MODEL_OPTIONS = Object.freeze([
+  { value: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash' },
+  { value: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
+]);
+
+function normalizeModel(value) {
+  const id = String(value ?? '').trim();
+  return LEGACY_MODEL_ALIASES[id] ?? id;
+}
 
 const sessions = new Map();
 
@@ -118,7 +135,7 @@ rl.on('line', (line) => {
     sessions.set(sessionId, {
       id: sessionId,
       cwd: params?.cwd ?? process.cwd(),
-      model: process.env.DEEPSEEK_MODEL || DEFAULT_MODEL,
+      model: normalizeModel(process.env.DEEPSEEK_MODEL) || DEFAULT_MODEL,
       messages: [],
       abortController: null,
     });
@@ -129,11 +146,8 @@ rl.on('line', (line) => {
           id: 'model',
           category: 'model',
           type: 'select',
-          currentValue: process.env.DEEPSEEK_MODEL || DEFAULT_MODEL,
-          options: [
-            { value: 'deepseek-chat', label: 'DeepSeek Chat' },
-            { value: 'deepseek-reasoner', label: 'DeepSeek Reasoner' },
-          ],
+          currentValue: normalizeModel(process.env.DEEPSEEK_MODEL) || DEFAULT_MODEL,
+          options: MODEL_OPTIONS.map((o) => ({ ...o })),
         },
       ],
     });
@@ -147,7 +161,7 @@ rl.on('line', (line) => {
       return;
     }
     if (params?.configId === 'model' && typeof params?.value === 'string' && params.value) {
-      session.model = params.value;
+      session.model = normalizeModel(params.value);
     }
     sendResult(id, { configOptions: [{ id: 'model', currentValue: session.model }] });
     return;

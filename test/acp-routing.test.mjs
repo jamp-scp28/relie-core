@@ -299,8 +299,10 @@ describe('infra/acp-deps + deepseek-acp', () => {
       assert.equal(init.agentInfo.name, 'relie-deepseek-acp');
       const sess = await acp.newSession({ cwd: process.cwd() });
       assert.ok(sess.sessionId.startsWith('ds-'));
-      const cfg = await acp.setConfigOption({ sessionId: sess.sessionId, configId: 'model', value: 'deepseek-reasoner' });
-      assert.equal(cfg.configOptions[0].currentValue, 'deepseek-reasoner');
+      const cfg = await acp.setConfigOption({ sessionId: sess.sessionId, configId: 'model', value: 'deepseek-v4-pro' });
+      assert.equal(cfg.configOptions[0].currentValue, 'deepseek-v4-pro');
+      const legacy = await acp.setConfigOption({ sessionId: sess.sessionId, configId: 'model', value: 'deepseek-reasoner' });
+      assert.equal(legacy.configOptions[0].currentValue, 'deepseek-v4-flash');
     } finally {
       acp.close();
       await acp.exitPromise;
@@ -331,7 +333,7 @@ describe('infra/settings + views/config ACP and DeepSeek secrets', () => {
   it('stores deepseekApiKey in secrets/providers.json, masks it in Config, and enables ACP via settings.json', async () => {
     const ws = mkdtempSync(join(tmpdir(), 'relie-cfg-acp-'));
     try {
-      writeWorkspaceSettings(ws, { acpMode: 'on', deepseekModel: 'deepseek-reasoner' });
+      writeWorkspaceSettings(ws, { acpMode: 'on', deepseekModel: 'deepseek-v4-pro' });
       writeProviderSecrets(ws, { deepseekApiKey: 'sk-test-secret-9876' });
 
       assert.equal(readProviderSecrets(ws).deepseekApiKey, 'sk-test-secret-9876');
@@ -353,7 +355,7 @@ describe('infra/settings + views/config ACP and DeepSeek secrets', () => {
 
       const rendered = renderConfigView({ section: 'settings', settings: items });
       assert.ok(rendered.includes('ACP transport: on'));
-      assert.ok(rendered.includes('DeepSeek model: deepseek-reasoner'));
+      assert.ok(rendered.includes('DeepSeek model: deepseek-v4-pro'));
       assert.ok(rendered.includes('DeepSeek API key: sk-t•••9876'));
       assert.ok(!rendered.includes('sk-test-secret-9876'));
 

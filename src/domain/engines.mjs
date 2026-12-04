@@ -13,15 +13,15 @@ export const DEFAULT_MODELS = Object.freeze({
   ]),
   agy: Object.freeze([]),
   deepseek: Object.freeze([
-    Object.freeze({ id: 'deepseek-chat', label: 'DeepSeek Chat' }),
-    Object.freeze({ id: 'deepseek-reasoner', label: 'DeepSeek Reasoner' }),
+    Object.freeze({ id: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash' }),
+    Object.freeze({ id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' }),
   ]),
 });
 
 export const DEFAULT_MODEL_LABELS = Object.freeze({
   claude: 'Default (CLI)',
   agy: 'Default (CLI)',
-  deepseek: 'Default (deepseek-chat)',
+  deepseek: 'Default (deepseek-v4-flash)',
 });
 
 /** Normalizes a raw `[{ id, label }]` list, cloning objects and falling back cleanly. */
