@@ -1,10 +1,11 @@
+import { fileURLToPath } from 'node:url';
 /**
  * Per-turn system context appended to headless agent prompts.
  * Ported from `start_turn` (relie/server/src/app/sessions.rs) and
  * `skill_note` (relie/server/src/app/plugins.rs:297).
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 const RESERVED_SLASH = new Set([
   'help',
@@ -154,6 +155,24 @@ export function skillNote(workspace, msg) {
   return out;
 }
 
+
+const RELIE_BIN_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'bin', 'relie.mjs');
+
+export function relieCliCommand() {
+  return `node "${RELIE_BIN_PATH}"`;
+}
+
+export const NEXT_STEPS_RULE =
+  'When proposing follow-up steps or a multi-step plan, append a `<next-steps>` block with one step per line ' +
+  '(prefix parallelizable waves as `[W1]`, `[W2]`, ...):\n' +
+  '<next-steps>\n- [W1] Concrete step description\n- [W2] Dependent step description\n</next-steps>';
+
+export const WAVE_PLAN_RULE =
+  'For parallel batch plans, you may also emit a `<wave-plan>` JSON block so Relie can launch tasks directly with per-task models:\n' +
+  '<wave-plan>\n' +
+  '[{"wave":1,"task":"Short title","repo":"repo-name","role":"search","engine":"agy","model":"gemini-4-hydrogen-medium","ownedFiles":["src/a.mjs"],"expectedOutcome":"What changes","verification":"node --test"}]\n' +
+  '</wave-plan>';
+
 function clipText(s, max = 220) {
   const collapsed = String(s ?? '').trim().split(/\s+/).filter(Boolean).join(' ');
   const chars = Array.from(collapsed);
@@ -177,6 +196,7 @@ export function buildTurnNote({
   postmortemsBlock = '',
   loop = null,
   loopTemplate = null,
+  includeNextSteps = false,
 } = {}) {
   let note = '';
 
@@ -279,5 +299,9 @@ export function buildTurnNote({
   }
 
   note += skillNote(workspace, prompt);
+  if (includeNextSteps) {
+    note += `\n\nRelie CLI command (use full command when relie is not on PATH):\n${relieCliCommand()}`;
+    note += `\n\n${NEXT_STEPS_RULE}\n\n${WAVE_PLAN_RULE}`;
+  }
   return note;
 }

@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { buildBatchWakePrompt, parseReviewResult, REVIEW_RESULT_RULE } from '../domain/batches.mjs';
+import { buildBatchWakePrompt, formatTaskCommitMessage, parseReviewResult, proposeBranchName, REVIEW_RESULT_RULE } from '../domain/batches.mjs';
 import { RelieApiError } from './api.mjs';
 import {
   createBatchRecord,
@@ -171,6 +171,19 @@ function samePath(a, b) {
   return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
 }
 
+async function resolveUniqueBranchName(repoRoot, desired) {
+  const valid = await gitTry(repoRoot, ['check-ref-format', '--branch', desired]);
+  const base = valid ? desired : 'feature/batch-work';
+  const exists = await gitTry(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${base}`]);
+  if (!exists) return base;
+  for (let suffix = 2; suffix <= 50; suffix += 1) {
+    const candidate = `${base}-${suffix}`;
+    const taken = await gitTry(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${candidate}`]);
+    if (!taken) return candidate;
+  }
+  return `${base}-${Date.now()}`;
+}
+
 async function setupTaskWorktree(repoRoot, integrationBranch, wtPath, branchName) {
   mkdirSync(dirname(wtPath), { recursive: true });
   await gitRun(repoRoot, ['worktree', 'add', '-b', branchName, wtPath, integrationBranch]);
@@ -197,7 +210,7 @@ async function commitAndMergeTask(repoRoot, integrationBranch, task) {
   const { stdout: dirty } = await gitRun(task.worktreePath, ['status', '--porcelain']);
   if (dirty) {
     await gitRun(task.worktreePath, ['add', '-A']);
-    await gitRun(task.worktreePath, ['commit', '-m', `relie(batch): ${task.title}`]);
+    await gitRun(task.worktreePath, ['commit', '-m', formatTaskCommitMessage({ title: task.title, integrationBranch })]);
   }
 
   if (task.branchName === integrationBranch) return;
@@ -230,7 +243,7 @@ function parseBatchId(id) {
 /**
  * Creates a standalone batch orchestrator backed by `db` and `runner`.
  */
-export function createBatchRunner({ db, runner, workspace = null, nowFn = () => new Date().toISOString() }) {
+export function createBatchRunner({ db, runner, dispatchTurn = null, workspace = null, nowFn = () => new Date().toISOString() }) {
   const activeBatches = new Set();
   /** Per-batch promise chain: parallel tasks that finish together must merge into the integration worktree one at a time. */
   const integrationLocks = new Map();
@@ -291,7 +304,7 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
     const sessionId = `sess-${randomUUID()}`;
     const route = selectRouteForTask({ db, task });
     const engine = route.engine || task.engine || 'claude';
-    const effectiveModel = route.model || task.model || null;
+    const effectiveModel = route.fallbackUsed ? (route.model || null) : (route.model || task.model || null);
     const dirs = resolveSessionDirs(batch, task);
 
     createSessionDb(db, {
@@ -315,7 +328,25 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
       ? task.worktreePath
       : (batch.repoRoot && existsSync(batch.repoRoot) ? batch.repoRoot : workspace);
 
+    let handoffNote = '';
+    if (task.wave > 1 && Array.isArray(batch.tasks)) {
+      const priorDone = batch.tasks.filter((t) => t.wave < task.wave && t.status === 'done' && t.sessionId);
+      const snippets = [];
+      for (const prev of priorDone.slice(-5)) {
+        const lastReply = getTurns(db, prev.sessionId).filter((t) => t.role === 'assistant').pop()?.text;
+        if (lastReply) {
+          snippets.push(`### [W${prev.wave}] ${prev.title}\n${lastReply.slice(0, 600)}`);
+        }
+      }
+      if (snippets.length > 0) {
+        handoffNote = `\n\nPrior wave findings:\n${snippets.join('\n\n')}`;
+      }
+    }
+    const commitPolicy = batch.integrationBranch
+      ? `\n\nCommit policy: commit your finished changes on your task branch (do not merge into ${batch.baseBranch || 'base'} or push).`
+      : '';
     const prompt = task.extraContext ? `${task.prompt}\n\n${task.extraContext}` : task.prompt;
+    const taskNote = `${handoffNote}${commitPolicy}`;
 
     const prepare =
       task.wave > 1 &&
@@ -334,6 +365,7 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
           ...(cwd ? { cwd } : {}),
           ...(batch.repoRoot ? { repoRoot: batch.repoRoot } : {}),
           ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(taskNote ? { note: taskNote } : {}),
           dirs,
         }))
       .then(async (res) => {
@@ -426,8 +458,12 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
       } catch {
         // Ignore malformed dirs JSON.
       }
+      if (batch.integrationWorktree && !dirs.some((d) => samePath(d, batch.integrationWorktree))) {
+        dirs.push(batch.integrationWorktree);
+      }
+      const sendWake = typeof dispatchTurn === 'function' ? dispatchTurn : runner.send;
       Promise.resolve()
-        .then(() => runner.send(src, buildBatchWakePrompt(batch), { dirs }))
+        .then(() => sendWake(src, buildBatchWakePrompt(batch), { dirs, ...(batch.integrationWorktree ? { cwd: batch.integrationWorktree } : {}) }))
         .catch(() => {});
     } catch {
       // Waking the origin session is best-effort.
@@ -526,7 +562,8 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
     let integrationWorktree = '';
 
     if (repoRoot && baseBranch && wtBase) {
-      integrationBranch = `relie/batch-${batchId}`;
+      const proposedBranch = proposeBranchName({ branch: body.branch, title, goalId });
+      integrationBranch = await resolveUniqueBranchName(repoRoot, proposedBranch);
       integrationWorktree = join(wtBase, `batch-${batchId}-int`);
       try {
         await setupTaskWorktree(repoRoot, baseBranch, integrationWorktree, integrationBranch);
@@ -542,13 +579,17 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
       const wave = Math.max(1, Number(t?.wave) || 1);
       const taskTitle = String(t?.title ?? `Task ${i + 1}`).trim() || `Task ${i + 1}`;
       const prompt = String(t?.prompt ?? taskTitle);
-      const engine = typeof t?.engine === 'string' && t.engine ? t.engine : null;
-      const model = typeof t?.model === 'string' && t.model ? t.model : null;
+      const resolvedRoute =
+        !t?.engine && typeof t?.role === 'string' && t.role
+          ? selectRouteForTask({ db, task: { role: t.role, model: t.model } })
+          : null;
+      const engine = typeof t?.engine === 'string' && t.engine ? t.engine : (resolvedRoute?.engine ?? null);
+      const model = typeof t?.model === 'string' && t.model ? t.model : (resolvedRoute?.model || null);
 
       let worktreePath = '';
       let branchName = '';
       if (repoRoot && integrationBranch && wtBase) {
-        branchName = `relie/batch-${batchId}-t${i + 1}`;
+        branchName = `${integrationBranch}-t${i + 1}`;
         worktreePath = join(wtBase, `batch-${batchId}-t${i + 1}`);
         try {
           await setupTaskWorktree(repoRoot, integrationBranch, worktreePath, branchName);
@@ -776,7 +817,9 @@ export function createBatchRunner({ db, runner, workspace = null, nowFn = () => 
     for (const t of batch.tasks ?? []) {
       if (t.branchName) await gitTry(repo, ['branch', '-d', t.branchName]);
     }
-    await gitTry(repo, ['branch', '-d', batch.integrationBranch]);
+    if (batch.integrationBranch && batch.integrationBranch.startsWith('relie/')) {
+      await gitTry(repo, ['branch', '-d', batch.integrationBranch]);
+    }
     if (!batch.integrationWorktree || !existsSync(batch.integrationWorktree)) {
       db.prepare("UPDATE batches SET integration_worktree = '' WHERE id = ?1").run(batch.id);
     }

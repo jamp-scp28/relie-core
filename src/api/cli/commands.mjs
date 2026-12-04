@@ -1,4 +1,9 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { extractExpectedResult, extractWavePlan } from '../../domain/batch-plan.mjs';
 import { applyRunOptions, buildBatchDraft } from '../../domain/batches.mjs';
+import { ensureClaudeAcpInstalled } from '../../infra/acp-deps.mjs';
+import { selectRouteForTask } from '../../infra/quota-router.mjs';
 import { ENGINES } from '../../app/compose.mjs';
 import { GOAL_STATUSES, isValidStatus } from '../../domain/goals.mjs';
 import { buildBrief } from '../../app/brief.mjs';
@@ -58,7 +63,7 @@ export function isReadOnlyCommand(positionals, values = {}) {
   if (cmd === 'job') return sub === 'list';
   if (cmd === 'loop') return sub === 'list' || sub === 'show';
   if (cmd === 'postmortem') return sub === 'list';
-  if (cmd === 'worker') return false;
+  if (cmd === 'worker' || cmd === 'delegate' || cmd === 'acp') return false;
   if (
     cmd === 'goal' &&
     (sub === 'add' || sub === 'status' || sub === 'pause' || sub === 'resume' || sub === 'rules' || sub === 'note')
@@ -377,17 +382,57 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
     }
     const goal = getGoal(db, goalId);
     if (!goal) throw new CliError(`Goal #${goalId} not found`);
-    const steps = listProposals(db).filter((p) => p.goal === goalId && p.kind === 'step');
-    if (steps.length === 0) {
-      throw new CliError(`Goal #${goalId} has no open step proposals`);
-    }
     const engine = values.engine != null ? String(values.engine).trim().toLowerCase() : '';
     if (engine && !ENGINES.includes(engine)) {
       throw new CliError(`Invalid engine: ${values.engine} (use ${ENGINES.join(' or ')})`);
     }
     const model = values.model != null ? String(values.model).trim() : '';
-    const base = buildBatchDraft(goal, steps);
-    const draft = { ...base, maxConcurrency, tasks: applyRunOptions(base.tasks, { engine, model }) };
+    const branch = values.branch != null ? String(values.branch).trim() : '';
+
+    let base;
+    if (values.plan) {
+      const planPath = resolve(ctx.cwd || process.cwd(), String(values.plan));
+      if (!existsSync(planPath)) {
+        throw new CliError(`Plan file not found: ${planPath}`);
+      }
+      const planText = readFileSync(planPath, 'utf8');
+      const rows = extractWavePlan(planText);
+      if (rows.length === 0) {
+        throw new CliError(`No <wave-plan> JSON or wave table found in ${planPath}`);
+      }
+      const expectedResult = extractExpectedResult(planText) || null;
+      base = {
+        title: goal.title || `Goal #${goalId} batch`,
+        goalId,
+        sourceSessionId: null,
+        maxConcurrency,
+        ...(expectedResult ? { expectedResult } : {}),
+        tasks: rows.map((row) => ({
+          title: row.task,
+          prompt: row.verification
+            ? `${row.task}\n\nExpected outcome: ${row.expectedOutcome || '(see plan)'}\nVerification: ${row.verification}`
+            : row.task,
+          wave: row.wave ?? 1,
+          ...(row.engine ? { engine: row.engine } : {}),
+          ...(row.model ? { model: row.model } : {}),
+          ...(row.role ? { role: row.role } : {}),
+          ownedFiles: row.ownedFiles ?? [],
+          expectedOutcome: row.expectedOutcome ?? '',
+        })),
+      };
+    } else {
+      const steps = listProposals(db).filter((p) => p.goal === goalId && p.kind === 'step');
+      if (steps.length === 0) {
+        throw new CliError(`Goal #${goalId} has no open step proposals`);
+      }
+      base = buildBatchDraft(goal, steps);
+    }
+    const draft = {
+      ...base,
+      maxConcurrency,
+      ...(branch ? { branch } : {}),
+      tasks: applyRunOptions(base.tasks, { engine, model }),
+    };
     const api = await resolveApi(db, ctx);
     const result = await api.startBatch(draft);
     const batch = result?.batch ?? result;
@@ -508,6 +553,46 @@ async function handleWorker(db, _positionals, values, json, ctx = {}) {
   }
 }
 
+async function handleAcp(_db, positionals, _values, json, ctx) {
+  const sub = positionals[1];
+  if (sub === 'install') {
+    const installed = ensureClaudeAcpInstalled({ env: ctx.env ?? process.env });
+    if (!installed) {
+      throw new CliError('Failed to install @agentclientprotocol/claude-agent-acp in acp/');
+    }
+    return json
+      ? JSON.stringify({ ok: true, entry: installed }, null, 2) + '\n'
+      : `Installed Claude ACP adapter at ${installed}\n`;
+  }
+  throw new CliError('Usage: relie acp install');
+}
+
+async function handleDelegate(db, positionals, values, json, ctx) {
+  const depth = Number(ctx.env?.RELIE_DELEGATE_DEPTH ?? process.env.RELIE_DELEGATE_DEPTH ?? 0);
+  if (depth >= 1) {
+    throw new CliError('Delegation depth limit (1) reached; answer directly without spawning another delegate.');
+  }
+  const question = positionals.slice(1).join(' ').trim();
+  if (!question) {
+    throw new CliError('Usage: relie delegate [--role <search|plan|execute>] [--goal <id>] "<question>"');
+  }
+  const role = values.role ? String(values.role).trim().toLowerCase() : 'search';
+  const route = selectRouteForTask({ db, task: { role, engine: values.engine || '', model: values.model || '' } });
+  const goalId = values.goal != null ? parsePositiveInt(values.goal, 'goal id') : null;
+  const api = await resolveApi(db, ctx);
+  const created = await api.createSession({
+    prompt: question,
+    engine: route.engine,
+    ...(route.model ? { model: route.model } : {}),
+    ...(goalId != null ? { goalId } : {}),
+    permissionMode: 'plan',
+  });
+  const out = json
+    ? JSON.stringify({ ...created, route }, null, 2) + '\n'
+    : `Delegated (${role} -> ${route.engine}${route.model ? `/${route.model}` : ''}): session ${created?.id ?? '(created)'}\n`;
+  return finishLocalWork(api, ctx, json, out);
+}
+
 const HANDLERS = {
   ls: handleLs,
   sessions: handleSessions,
@@ -525,6 +610,8 @@ const HANDLERS = {
   postmortem: handlePostmortem,
   worker: handleWorker,
   brief: handleBrief,
+  acp: handleAcp,
+  delegate: handleDelegate,
 };
 
 export async function dispatchCommand(db, { positionals, values }, ctx = {}) {

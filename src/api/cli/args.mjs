@@ -34,7 +34,9 @@ Commands:
   decide <id> accept|decline|park        Act on a proposal
   batch list [--goal <id>]               List parallel batches
   batch show <id>                        Show batch details, tasks, and reviews
-  batch start --goal <id> [--concurrency <n>] [--engine <claude|agy>] [--model <id>]
+  batch start --goal <id> [--plan <file>] [--branch <name>] [--concurrency <n>] [--engine <claude|agy|deepseek>] [--model <id>]
+  delegate [--role <search|plan|execute>] [--goal <id>] "<question>"
+  acp install
                                          Start a batch from a goal's step proposals
   batch merge|cancel|resolve <id>        Merge, cancel, or resolve a batch
   batch review <id> [--profile <name>]   Start a review on a batch
@@ -102,6 +104,9 @@ const CLI_OPTIONS = {
   title: { type: 'string' },
   summary: { type: 'string' },
   lesson: { type: 'string' },
+  plan: { type: 'string' },
+  branch: { type: 'string' },
+  role: { type: 'string' },
 };
 
 /** Formats help text globally or for a specific config command. */

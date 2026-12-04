@@ -17,7 +17,11 @@ import { createSession, getSession, getTurns } from '../src/infra/db/sessions.mj
 import { createAcpClient } from '../src/infra/acp-client.mjs';
 import { ensureClaudeAcpInstalled } from '../src/infra/acp-deps.mjs';
 import { readMcpServers, resolveMcpConfigPath } from '../src/infra/mcp-config.mjs';
-import { readQuotaSnapshot, selectRouteForTask } from '../src/infra/quota-router.mjs';
+import { clearCooldowns, markEngineCooldown, readQuotaSnapshot, selectRouteForTask } from '../src/infra/quota-router.mjs';
+import { buildTurnNote, NEXT_STEPS_RULE, relieCliCommand, WAVE_PLAN_RULE } from '../src/app/turn-note.mjs';
+import { buildBatchWakePrompt, formatTaskCommitMessage, proposeBranchName } from '../src/domain/batches.mjs';
+import { parseCliArgs } from '../src/api/cli/args.mjs';
+import { dispatchCommand } from '../src/api/cli/commands.mjs';
 import { buildAcpCommand, createRunner } from '../src/infra/runner.mjs';
 import { createFixture } from './fixtures/schema.mjs';
 
@@ -369,5 +373,121 @@ describe('infra/settings + views/config ACP and DeepSeek secrets', () => {
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Goal #151 handoff: turn-note rules, branch naming, ACP load clear, routing pairs, and delegate depth', () => {
+  it('appends NEXT_STEPS_RULE, WAVE_PLAN_RULE, and full node bin/relie.mjs path when includeNextSteps is true', () => {
+    const note = buildTurnNote({ prompt: 'Plan refactor', includeNextSteps: true });
+    assert.ok(note.includes(NEXT_STEPS_RULE));
+    assert.ok(note.includes(WAVE_PLAN_RULE));
+    assert.ok(note.includes(relieCliCommand()));
+  });
+
+  it('proposes conventional branch names and commit messages without relie/ prefix', () => {
+    assert.equal(
+      proposeBranchName({ title: 'PRF-938 wholesale price refactor' }),
+      'feature/PRF-938-wholesale-price-refactor',
+    );
+    assert.equal(
+      proposeBranchName({ title: 'Fix login crash on PRF-12' }),
+      'fix/PRF-12-login-crash-on',
+    );
+    assert.equal(
+      proposeBranchName({ branch: 'feature/custom-name', title: 'Ignored' }),
+      'feature/custom-name',
+    );
+    assert.equal(
+      formatTaskCommitMessage({ title: 'update pricing service', integrationBranch: 'feature/PRF-938-wholesale-price' }),
+      'feat(PRF-938): update pricing service',
+    );
+  });
+
+  it('includes audit & patch instructions in completed wake prompt without merging into base', () => {
+    const prompt = buildBatchWakePrompt({
+      id: 7,
+      title: 'PRF-938 wholesale price',
+      status: 'completed',
+      baseBranch: 'main',
+      integrationBranch: 'feature/PRF-938-wholesale-price',
+      integrationWorktree: '/wt/batch-7-int',
+      tasks: [{ id: 1, wave: 1, title: 'Task 1', status: 'done' }],
+    });
+    assert.match(prompt, /Integration worktree: \/wt\/batch-7-int/);
+    assert.match(prompt, /Audit and patch instructions:/);
+    assert.match(prompt, /do NOT merge into main and do NOT push/);
+  });
+
+  it('clears replayed session/load chunks before prompt so resumed ACP replies do not duplicate history', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-acp-resume', title: 'Resume ACP', engine: 'agy' });
+    db.prepare('UPDATE sessions SET cli_id = ?1 WHERE id = ?2').run('existing-acp-1', 's-acp-resume');
+
+    const { spawn } = makeFakeAcpSpawn((msg, send) => {
+      if (msg.method === 'initialize') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+      } else if (msg.method === 'session/load') {
+        // Simulate history replay chunks during session/load
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'existing-acp-1',
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OLD HISTORY ' } },
+          },
+        });
+        send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'existing-acp-1' } });
+      } else if (msg.method === 'session/prompt') {
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'existing-acp-1',
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'NEW REPLY' } },
+          },
+        });
+        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      }
+    });
+
+    const runner = createRunner({ db, spawn, env: {} });
+    const res = await runner.send('s-acp-resume', 'Continue', { transport: 'acp' });
+    assert.equal(res.status, 'idle');
+    const lastTurn = getTurns(db, 's-acp-resume').at(-1);
+    assert.equal(lastTurn.text, 'NEW REPLY');
+  });
+
+  it('routes matched (engine, model) pairs, treats stale quotas as unknown, honors cooldowns, and excludes deepseek from fallback', () => {
+    clearCooldowns();
+    const db = createFixture();
+    const now = 3_000_000;
+    // Stale exhausted row (2 hours old) should be treated as unknown, not exhausted
+    db.prepare(
+      `INSERT INTO usage_limits (engine, pool, win, remaining, status, resets_at, models, updated_at)
+       VALUES ('claude', 'default', '5h', 0, 'exhausted', ?1, '[]', ?2)`,
+    ).run(now + 3600, now - 7200);
+
+    const staleRoute = selectRouteForTask({ db, task: { role: 'plan' }, nowSec: now });
+    assert.equal(staleRoute.engine, 'claude');
+    assert.equal(staleRoute.model, 'opus');
+    assert.equal(staleRoute.fallbackUsed, false);
+
+    // Cooldown forces fallback to matched agy model (never giving agy a Claude model from task)
+    markEngineCooldown('claude', { durationMs: 60_000, nowMs: now * 1000 });
+    const fallbackRoute = selectRouteForTask({ db, task: { role: 'plan' }, nowSec: now });
+    assert.equal(fallbackRoute.engine, 'agy');
+    assert.equal(fallbackRoute.model, 'claude-opus-5-5-medium');
+    assert.equal(fallbackRoute.fallbackUsed, true);
+    assert.notEqual(fallbackRoute.engine, 'deepseek');
+    clearCooldowns();
+  });
+
+  it('enforces RELIE_DELEGATE_DEPTH limit of 1 on relie delegate', async () => {
+    const db = createFixture();
+    const parsed = parseCliArgs(['delegate', '--role', 'search', 'Find auth routes']);
+    await assert.rejects(
+      () => dispatchCommand(db, parsed, { env: { RELIE_DELEGATE_DEPTH: '1' } }),
+      /Delegation depth limit/,
+    );
   });
 });

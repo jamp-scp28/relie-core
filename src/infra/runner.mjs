@@ -86,6 +86,7 @@ export function buildClaudeArgs({
   permissionMode = null,
   mcpConfig = null,
   chrome = false,
+  agents = null,
 } = {}) {
   const mode = typeof permissionMode === 'string' && permissionMode.length > 0 ? permissionMode : DEFAULT_PERMISSION_MODE;
   const args = [
@@ -115,6 +116,9 @@ export function buildClaudeArgs({
   ];
   if (typeof mcpConfig === 'string' && mcpConfig.length > 0) {
     args.push('--mcp-config', mcpConfig);
+  }
+  if (agents && typeof agents === 'object' && Object.keys(agents).length > 0) {
+    args.push('--agents', JSON.stringify(agents));
   }
   if (typeof cliId === 'string' && cliId.length > 0) {
     args.push('--resume', cliId);
@@ -275,6 +279,9 @@ export function createRunner({
     cwd,
     cliId,
     model,
+    dirs = [],
+    permissionMode = null,
+    chrome = false,
     mcpConfig,
     resolve,
     reject,
@@ -284,7 +291,7 @@ export function createRunner({
       addTurn(db, { session: id, role: 'user', text: prompt });
     }
 
-    const { cmd, args } = buildRunnerCommand(engine, { transport: 'acp', env, autoInstall: true });
+    const { cmd, args } = buildRunnerCommand(engine, { transport: 'acp', env, autoInstall: false });
     const mcpServers = readMcpServers(mcpConfig);
     let acpSessionId = cliId || null;
     let streamTextBuf = '';
@@ -421,16 +428,32 @@ export function createRunner({
       if (acpSessionId) {
         try {
           sessionRes = await acp.loadSession({ sessionId: acpSessionId, cwd, mcpServers });
+          // Clear any history chunks replayed during session/load so resumed replies do not duplicate prior turns.
+          streamTextBuf = '';
+          clearActivity(workspace, id);
         } catch {
           acpSessionId = null;
+          streamTextBuf = '';
         }
       }
       if (!sessionRes) {
-        sessionRes = await acp.newSession({ cwd, mcpServers });
+        sessionRes = await acp.newSession({ cwd, mcpServers, dirs, chrome });
         acpSessionId = sessionRes?.sessionId ?? acpSessionId;
       }
       if (acpSessionId) {
         setCliId(db, id, acpSessionId);
+      }
+      if (typeof permissionMode === 'string' && permissionMode.length > 0 && acpSessionId && engine !== 'deepseek') {
+        const acpModeValue = engine === 'agy' ? mapAgyMode(permissionMode) : permissionMode;
+        const availableOptions = Array.isArray(sessionRes?.configOptions) ? sessionRes.configOptions : [];
+        const modeOpt = availableOptions.find((o) => o?.id === 'mode' || o?.category === 'mode');
+        if (modeOpt || opts.strictPermissionMode) {
+          try {
+            await acp.setConfigOption({ sessionId: acpSessionId, configId: modeOpt?.id || 'mode', value: acpModeValue });
+          } catch (modeErr) {
+            throw new Error(`ACP adapter refused permissionMode "${permissionMode}": ${modeErr?.message ?? modeErr}`);
+          }
+        }
       }
       if (typeof model === 'string' && model.length > 0 && acpSessionId) {
         await acp.setConfigOption({ sessionId: acpSessionId, configId: 'model', value: model });
@@ -497,6 +520,9 @@ export function createRunner({
         cwd,
         cliId,
         model,
+        dirs,
+        permissionMode,
+        chrome: Boolean(opts.chrome),
         mcpConfig,
         resolve,
         reject,

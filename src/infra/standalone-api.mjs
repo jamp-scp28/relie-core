@@ -513,7 +513,12 @@ export function createStandaloneApi({
     return p;
   };
 
-  const batchRunner = createBatchRunner({ db, runner: activeRunner, workspace });
+  const batchRunner = createBatchRunner({ db, runner: activeRunner, dispatchTurn, workspace });
+  try {
+    batchRunner.recoverBatches();
+  } catch {
+    // Ignore recovery errors on read-only or partial DBs.
+  }
 
   const readLinks = () => {
     try {
@@ -689,6 +694,7 @@ export function createStandaloneApi({
       postmortemsBlock,
       loop,
       loopTemplate,
+      includeNextSteps: true,
     });
     return { dirs, note };
   };

@@ -174,10 +174,14 @@ export function createAcpClient({
         clientInfo: { name: 'relie-core', version: '0.1.0' },
       });
     },
-    newSession({ cwd: sessionCwd = cwd, mcpServers = [] } = {}) {
+    newSession({ cwd: sessionCwd = cwd, mcpServers = [], dirs = [], chrome = false } = {}) {
+      const meta = {};
+      if (Array.isArray(dirs) && dirs.length > 0) meta.dirs = dirs;
+      if (chrome) meta.chrome = true;
       return request('session/new', {
         ...(sessionCwd ? { cwd: sessionCwd } : {}),
         mcpServers,
+        ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
       });
     },
     loadSession({ sessionId, cwd: sessionCwd = cwd, mcpServers = [] }) {

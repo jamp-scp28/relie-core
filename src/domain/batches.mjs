@@ -328,6 +328,57 @@ export function summarizeBatch(batch) {
   };
 }
 
+
+const TICKET_RE = /\b([A-Z]{2,10}-\d+)\b/;
+const TYPE_PREFIX_RE = /^(feature|feat|fix|bugfix|chore|refactor|docs|test|perf)\b/i;
+
+function slugifyBranchPart(text, maxLen = 40) {
+  const slug = String(text ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/-{2,}/g, '-');
+  return slug.slice(0, maxLen).replace(/-+$/g, '');
+}
+
+/**
+ * Proposes a conventional git branch name (`<type>/<ticket>-<slug>` or `<type>/<slug>`)
+ * rather than `relie/batch-N`.
+ */
+export function proposeBranchName({ branch = '', title = '', goalId = null, type = '' } = {}) {
+  const explicit = String(branch ?? '').trim().replace(/^refs\/heads\//, '');
+  if (explicit && !explicit.startsWith('relie/')) {
+    return explicit;
+  }
+  const rawTitle = String(title ?? '').trim();
+  const typeMatch = TYPE_PREFIX_RE.exec(type || rawTitle);
+  let branchType = typeMatch ? typeMatch[1].toLowerCase() : 'feature';
+  if (branchType === 'feat') branchType = 'feature';
+  if (branchType === 'bugfix') branchType = 'fix';
+
+  const ticketMatch = TICKET_RE.exec(rawTitle);
+  const ticket = ticketMatch ? ticketMatch[1] : '';
+  const withoutTicket = ticket ? rawTitle.replace(ticket, '') : rawTitle;
+  const cleaned = withoutTicket
+    .replace(/^goal\s*#\d+\s*:?/i, '')
+    .replace(TYPE_PREFIX_RE, '')
+    .replace(/^[:\-\s]+/, '');
+  const slug = slugifyBranchPart(cleaned) || (goalId != null ? `goal-${goalId}` : 'work');
+  return ticket ? `${branchType}/${ticket}-${slug}` : `${branchType}/${slug}`;
+}
+
+/** Formats a task commit message using repo conventions without `relie(batch):` prefix. */
+export function formatTaskCommitMessage({ title = '', integrationBranch = '' } = {}) {
+  const cleanTitle = String(title ?? '').trim() || 'apply batch task changes';
+  const ticketMatch = TICKET_RE.exec(`${integrationBranch} ${cleanTitle}`);
+  const ticket = ticketMatch ? ticketMatch[1] : '';
+  const prefix = integrationBranch.startsWith('fix/') ? 'fix' : integrationBranch.startsWith('chore/') ? 'chore' : 'feat';
+  if (ticket && !cleanTitle.includes(ticket)) {
+    return `${prefix}(${ticket}): ${cleanTitle}`;
+  }
+  return `${prefix}: ${cleanTitle}`;
+}
+
 const WAKE_MAX_FAILING = 5;
 const WAKE_ERROR_CHARS = 160;
 
@@ -374,7 +425,29 @@ export function buildBatchWakePrompt(batch) {
   }
 
   const branch = String(batch?.integrationBranch ?? batch?.integration_branch ?? '').trim();
+  const intWt = String(batch?.integrationWorktree ?? batch?.integration_worktree ?? '').trim();
+  const base = String(batch?.baseBranch ?? batch?.base_branch ?? '').trim();
   lines.push('', `Integration branch: ${branch || '(none)'}`);
+  if (intWt) lines.push(`Integration worktree: ${intWt}`);
+  if (base) lines.push(`Base branch: ${base}`);
+
+  if (status === 'completed') {
+    lines.push(
+      '',
+      'Audit and patch instructions:',
+      `1. Work inside the integration worktree (${intWt || 'assigned worktree'}), NOT the main checkout.`,
+      `2. Review the diff against ${base || 'base'} and check each task's expectedOutcome and ownedFiles.`,
+      '3. Run each task verification plus the repo build/tests.',
+      `4. Patch any failures and commit fixes on ${branch || 'the integration branch'}.`,
+      `5. Report results and stop — do NOT merge into ${base || 'base'} and do NOT push.`,
+    );
+  } else if (status === 'blocked') {
+    lines.push(
+      '',
+      'Blocked batch instructions: resolve failed or conflicted tasks in the integration worktree (cap automatic fix rounds at 2, then ask the user).',
+    );
+  }
+
   lines.push(
     '',
     `Summarize the outcome for the user and recommend ONE of \`relie batch merge ${id}\`, ` +
