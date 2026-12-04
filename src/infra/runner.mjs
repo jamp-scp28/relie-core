@@ -12,6 +12,8 @@ import { addTurn, getSession, setCliId, setStatus } from './db/sessions.mjs';
 import {
   DEFAULT_PERMISSION_MODE,
   isBypassPermissionMode,
+  readProviderSecrets,
+  readWorkspaceAcpMode,
   readWorkspacePermissionMode,
 } from './settings.mjs';
 
@@ -310,13 +312,19 @@ export function createRunner({
         ? onPermissionRequest
         : null;
 
+    const providerSecrets = readProviderSecrets(workspace);
+    const acpEnv =
+      providerSecrets.deepseekApiKey && !env?.DEEPSEEK_API_KEY
+        ? { ...env, DEEPSEEK_API_KEY: providerSecrets.deepseekApiKey }
+        : env;
+
     let acp;
     try {
       acp = createAcpClient({
         cmd,
         args,
         cwd,
-        env,
+        env: acpEnv,
         spawn,
         onStderr: (chunk) => {
           stderrBuf += chunk;
@@ -478,7 +486,7 @@ export function createRunner({
       dirs,
     });
     const effectivePrompt = typeof opts.note === 'string' && opts.note.length > 0 ? `${prompt}${opts.note}` : prompt;
-    const useAcp = engine === 'deepseek' || opts.transport === 'acp' || env?.RELIE_ACP === '1';
+    const useAcp = engine === 'deepseek' || opts.transport === 'acp' || env?.RELIE_ACP === '1' || readWorkspaceAcpMode(workspace) === 'on';
     if (useAcp) {
       runAcpTurn({
         id,

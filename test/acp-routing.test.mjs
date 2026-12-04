@@ -7,7 +7,9 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 
 import { extractWavePlan } from '../src/domain/batch-plan.mjs';
+import { renderConfigView } from '../src/app/views/config.mjs';
 import { buildComposerModels, buildModelsMap, listEngineIds, modelSettingKey } from '../src/domain/engines.mjs';
+import { buildSettingsItems, readProviderSecrets, writeProviderSecrets, writeWorkspaceSettings } from '../src/infra/settings.mjs';
 import { createBatchRunner } from '../src/infra/batch-runner.mjs';
 import { getBatch } from '../src/infra/db/batches.mjs';
 import { createSession, getSession, getTurns } from '../src/infra/db/sessions.mjs';
@@ -317,5 +319,44 @@ describe('domain/engines registry', () => {
     const composerModels = buildComposerModels(map);
     assert.equal(composerModels.deepseek[0].id, '');
     assert.equal(composerModels.groq[0].id, '');
+  });
+});
+
+describe('infra/settings + views/config ACP and DeepSeek secrets', () => {
+  it('stores deepseekApiKey in secrets/providers.json, masks it in Config, and enables ACP via settings.json', async () => {
+    const ws = mkdtempSync(join(tmpdir(), 'relie-cfg-acp-'));
+    try {
+      writeWorkspaceSettings(ws, { acpMode: 'on', deepseekModel: 'deepseek-reasoner' });
+      writeProviderSecrets(ws, { deepseekApiKey: 'sk-test-secret-9876' });
+
+      assert.equal(readProviderSecrets(ws).deepseekApiKey, 'sk-test-secret-9876');
+      const items = buildSettingsItems(ws);
+      const acpItem = items.find((i) => i.key === 'acpMode');
+      const keyItem = items.find((i) => i.key === 'deepseekApiKey');
+      assert.equal(acpItem.value, 'on');
+      assert.equal(keyItem.value, 'sk-t•••9876');
+
+      const rendered = renderConfigView({ section: 'settings', settings: items });
+      assert.ok(rendered.includes('ACP transport: on'));
+      assert.ok(rendered.includes('DeepSeek model: deepseek-reasoner'));
+      assert.ok(rendered.includes('DeepSeek API key: sk-t•••9876'));
+      assert.ok(!rendered.includes('sk-test-secret-9876'));
+
+      const db = createFixture();
+      createSession(db, { id: 's-ws-acp', title: 'Workspace ACP', engine: 'agy' });
+      const { spawn, calls } = makeFakeAcpSpawn((msg, send) => {
+        if (msg.method === 'initialize') send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+        else if (msg.method === 'session/new') send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-ws-1' } });
+        else if (msg.method === 'session/prompt') send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      });
+      const runner = createRunner({ db, workspace: ws, spawn, env: {} });
+      const res = await runner.send('s-ws-acp', 'Ping');
+      assert.equal(res.status, 'idle');
+      assert.equal(calls[0].cmd, 'agy');
+      assert.deepEqual(calls[0].args, ['acp']);
+      assert.equal(calls[0].opts.env.DEEPSEEK_API_KEY, 'sk-test-secret-9876');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
   });
 });

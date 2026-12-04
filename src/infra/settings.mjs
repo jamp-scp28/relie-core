@@ -22,6 +22,8 @@ export const AGY_PERMISSION_MODES = Object.freeze([
   'plan',
 ]);
 
+export const ACP_MODES = Object.freeze(['off', 'on']);
+
 export const WORKER_PERMISSION_MODES = Object.freeze([
   '',
   'auto',
@@ -107,6 +109,52 @@ export function writeWorkspaceSettings(workspace, patch = {}) {
  * Resolves the workspace-configured permission mode for an engine (`claude` or `agy`).
  * Returns null if no mode is configured in `<workspace>/settings.json`.
  */
+
+/** Reads `<workspace>/secrets/providers.json` (or `{}` if missing/invalid). */
+export function readProviderSecrets(workspace) {
+  if (!workspace) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(join(workspace, 'secrets', 'providers.json'), 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Merges `patch` into `<workspace>/secrets/providers.json` with 0600 permissions. */
+export function writeProviderSecrets(workspace, patch = {}) {
+  if (!workspace) {
+    throw new Error('Workspace path is required to save provider secrets');
+  }
+  const filePath = join(workspace, 'secrets', 'providers.json');
+  const existing = readProviderSecrets(workspace);
+  const next = { ...existing };
+  for (const [key, value] of Object.entries(patch || {})) {
+    if (value === undefined) continue;
+    if (value === '') {
+      delete next[key];
+    } else {
+      next[key] = value;
+    }
+  }
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, `${JSON.stringify(next, null, 2)}
+`, { encoding: 'utf8', mode: 0o600 });
+  return next;
+}
+
+export function maskSecret(value) {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  const v = value.trim();
+  if (v.length <= 8) return '••••';
+  return `${v.slice(0, 4)}•••${v.slice(-4)}`;
+}
+
+export function readWorkspaceAcpMode(workspace) {
+  const raw = readWorkspaceSettings(workspace);
+  return raw.acpMode === 'on' ? 'on' : 'off';
+}
+
 export function readWorkspacePermissionMode(workspace, engine = null) {
   const parsed = readWorkspaceSettings(workspace);
   if (engine === 'agy') {
@@ -165,8 +213,10 @@ export function getConfigurableSettings(workspace) {
     effectiveClaudePermissionMode: permissionMode,
     effectiveAgyPermissionMode: agyPermissionMode || permissionMode,
     effectiveWorkerPermissionMode,
+    acpMode: raw.acpMode === 'on' ? 'on' : 'off',
     claudeModel: typeof raw.claudeModel === 'string' ? raw.claudeModel : '',
     agyModel: typeof raw.agyModel === 'string' ? raw.agyModel : '',
+    deepseekModel: typeof raw.deepseekModel === 'string' ? raw.deepseekModel : '',
   };
 }
 
@@ -225,6 +275,28 @@ export function buildSettingsItems(workspace) {
       kind: 'string',
       value: s.agyModel,
       hint: 'default model for new agy sessions',
+    },
+    {
+      key: 'deepseekModel',
+      label: 'DeepSeek model',
+      kind: 'string',
+      value: s.deepseekModel,
+      hint: 'default model for new deepseek sessions',
+    },
+    {
+      key: 'acpMode',
+      label: 'ACP transport',
+      kind: 'enum',
+      value: s.acpMode,
+      options: ACP_MODES,
+      hint: 'route claude & agy through ACP stdio (node.exe / agy acp)',
+    },
+    {
+      key: 'deepseekApiKey',
+      label: 'DeepSeek API key',
+      kind: 'secret',
+      value: maskSecret(readProviderSecrets(workspace).deepseekApiKey),
+      hint: 'saved in secrets/providers.json (0600)',
     },
   ];
 }

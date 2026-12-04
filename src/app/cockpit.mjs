@@ -5,7 +5,7 @@ import { summarizeBatch } from '../domain/batches.mjs';
 import { getBatch, listBatches } from '../infra/db/batches.mjs';
 import { listProposals } from '../infra/db/board.mjs';
 import { getDataVersion } from '../infra/db/mod.mjs';
-import { buildSettingsItems, writeWorkspaceSettings } from '../infra/settings.mjs';
+import { buildSettingsItems, writeProviderSecrets, writeWorkspaceSettings } from '../infra/settings.mjs';
 import { connectApi } from '../infra/standalone-api.mjs';
 import {
   addNote,
@@ -2453,23 +2453,32 @@ export async function runCockpit({
         }
         if (intent.type === 'edit' && intent.item) {
           if (intent.section === 'settings') {
+            const isSecret = intent.item.kind === 'secret';
             prompt = {
-              label: `${intent.item.label} (blank for CLI default)`,
-              text: String(intent.item.value ?? ''),
+              label: isSecret
+                ? `${intent.item.label} (blank to clear)`
+                : `${intent.item.label} (blank for CLI default)`,
+              text: isSecret ? '' : String(intent.item.value ?? ''),
               onSubmit: async (text) => {
                 const nextVal = text.trim();
                 const patch = { [intent.item.key]: nextVal };
                 if (workspace) {
-                  writeWorkspaceSettings(workspace, patch);
+                  if (isSecret) {
+                    writeProviderSecrets(workspace, patch);
+                  } else {
+                    writeWorkspaceSettings(workspace, patch);
+                  }
                 }
-                if (typeof api?.patchSettings === 'function') {
+                if (!isSecret && typeof api?.patchSettings === 'function') {
                   try {
                     await api.patchSettings(patch);
                   } catch {
                     // Local settings.json already persisted; ignore remote sync errors.
                   }
                 }
-                statusMessage = `${intent.item.label}: ${nextVal || '(CLI default)'}`;
+                statusMessage = isSecret
+                  ? `${intent.item.label}: ${nextVal ? 'saved in secrets/providers.json' : 'cleared'}`
+                  : `${intent.item.label}: ${nextVal || '(CLI default)'}`;
                 refreshDb();
                 draw();
               },
