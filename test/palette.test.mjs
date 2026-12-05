@@ -99,6 +99,35 @@ describe('filterPaletteItems', () => {
       ['prefix', 'word', 'sub', 'subseq'],
     );
   });
+
+  it('matches #id, hint, and kind, ranking label matches first', () => {
+    const items = buildPaletteItems({
+      goals: [
+        { id: 'g1', title: 'Deploy production server', project: 'infra' },
+        { id: 'g2', title: 'Fix login race condition', project: 'auth' },
+      ],
+      sessions: [{ id: 's1', title: 'Review PR', project: 'relie-core' }],
+      actions: [{ id: 'action:goal-word', label: 'My goal helper', hint: 'x' }],
+    });
+
+    assert.deepEqual(
+      filterPaletteItems(items, '#g1').map((it) => it.id),
+      ['g1'],
+    );
+    assert.deepEqual(
+      filterPaletteItems(items, 'infra').map((it) => it.id),
+      ['g1'],
+    );
+    assert.deepEqual(
+      filterPaletteItems(items, 'session').map((it) => it.id),
+      ['s1'],
+    );
+
+    const goalMatches = filterPaletteItems(items, 'goal');
+    assert.equal(goalMatches[0].id, 'action:goal-word');
+    assert.ok(goalMatches.some((it) => it.id === 'g1'));
+    assert.ok(goalMatches.some((it) => it.id === 'g2'));
+  });
 });
 
 describe('paletteKey', () => {

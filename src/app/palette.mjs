@@ -94,12 +94,25 @@ export function filterPaletteItems(items = [], query = '') {
   for (let i = 0; i < list.length; i++) {
     const it = list[i];
     const label = String(it?.label ?? it?.title ?? it?.name ?? '');
-    const score = fuzzyScore(q, label);
-    if (score >= 0) {
-      scored.push({ item: it, score, idx: i });
+    const labelScore = fuzzyScore(q, label);
+    if (labelScore >= 0) {
+      scored.push({ item: it, labelMatch: 1, score: labelScore, idx: i });
+      continue;
+    }
+    const rawId = it?.id ?? it?.name;
+    const idTag = rawId != null && String(rawId) !== '' ? `#${rawId}` : '';
+    const hint = String(it?.hint ?? it?.subtitle ?? it?.shortcut ?? it?.project ?? it?.status ?? '');
+    const kind = String(it?.kind ?? '');
+    const bestOther = Math.max(
+      idTag ? fuzzyScore(q, idTag) : -1,
+      hint ? fuzzyScore(q, hint) : -1,
+      kind ? fuzzyScore(q, kind) : -1,
+    );
+    if (bestOther >= 0) {
+      scored.push({ item: it, labelMatch: 0, score: bestOther, idx: i });
     }
   }
-  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  scored.sort((a, b) => b.labelMatch - a.labelMatch || b.score - a.score || a.idx - b.idx);
   return scored.map((entry) => entry.item);
 }
 
