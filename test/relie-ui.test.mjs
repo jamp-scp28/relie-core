@@ -972,6 +972,42 @@ test('ui/index.mjs opens the ? help overlay with every key section and closes wi
   assert.match(plain, /Settings/, 'Esc should close help and restore normal tab navigation');
 });
 
+test('Ctrl+K opens the command palette, filters actions, runs one, and closes with Esc', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+
+  const db = createFixture();
+  addGoal(db, { title: 'Palette Goal', project: 'relie-core' });
+
+  const { stdout, stdin, getOutput } = makeInkStreams(120, 32);
+  const p = runInkCockpit({
+    db,
+    workspace: ROOT,
+    tab: 'goals',
+    mode: 'standalone',
+    api: { isStandalone: true },
+    stdout,
+    stdin,
+  });
+  // Ctrl+K -> type "config" -> Enter switches tab -> Ctrl+K -> Esc closes,
+  // leaving normal input active so 3 still switches to Files -> quit.
+  sendKeys(stdin, ['\x0B', 'c', 'o', 'n', 'f', 'i', 'g', '\r', '\x0B', '\x1B', '3', 'q'], 80);
+  await p;
+  db.close();
+
+  const plain = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  assert.match(plain, /Switch to config tab/, 'Ctrl+K renders context-aware commands');
+  assert.match(plain, /Settings/, 'picking a tab command switches the tab');
+  assert.match(plain, /Ctrl\+K/, 'footer advertises the palette');
+  assert.match(plain, /focus\s+list|focus\s+detail/, 'footer shows the focus indicator');
+  assert.match(plain, /\? help/, 'footer keeps the help hint');
+  assert.match(plain, /DIR:/, 'Esc closes the palette and normal keys still work');
+});
+
 test('closed goals are one filter press away and keep r:reopen visible while a session row is selected', async (t) => {
   if (!existsSync(INK_MARKER)) {
     t.skip('ui/node_modules/ink not installed');

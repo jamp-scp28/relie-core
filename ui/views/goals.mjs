@@ -1816,6 +1816,9 @@ export function GoalsView({
   activeSessionId = null,
   pinnedGoalIds = [],
   jumpGoalRequest = null,
+  commandRequest = null,
+  onCommandComplete = null,
+  onActiveGoalChange = null,
   isUnseen = null,
   onMarkSessionSeen = null,
   onTogglePin = null,
@@ -1944,6 +1947,11 @@ export function GoalsView({
     }
   }, [jumpGoalRequest?.seq]);
 
+  // Let the shell build a context-aware Ctrl+K palette for the active goal.
+  useEffect(() => {
+    onActiveGoalChange?.(currentGoal ?? null);
+  }, [currentGoal?.id, onActiveGoalChange]);
+
   const { rows: sessionRows, navOrder: sessionNavOrder } = useMemo(
     () => groupSessionsByProject(safeSessions),
     [safeSessions],
@@ -2007,6 +2015,68 @@ export function GoalsView({
     return () => onRightFocusChange?.(false);
   }, [isGoalDrillFocused, onRightFocusChange]);
 
+  // Execute a Ctrl+K palette command against the goal/session currently shown.
+  // The shell owns the palette; goal-scoped commands are applied here because
+  // only this view knows the active filter/selection and pane focus.
+  useEffect(() => {
+    const id = commandRequest?.id;
+    if (!id) return;
+    const done = () => onCommandComplete?.(commandRequest.seq);
+
+    if (id === 'focus:left') {
+      setFocusPane('left');
+      done();
+      return;
+    }
+    if (id === 'focus:right') {
+      setFocusPane('right');
+      if (collapsed) setCollapsed(false);
+      done();
+      return;
+    }
+
+    const goal = currentGoal;
+    if (!goal) {
+      onStatus?.('No goal selected.');
+      done();
+      return;
+    }
+
+    const action = id.replace(/^goal:/, '');
+    if (action === 'open') {
+      onClearActiveSession?.();
+      setSection('overview');
+      setFocusPane('right');
+    } else if (action === 'chat') {
+      onAction?.('open', goal);
+    } else if (action === 'launch') {
+      onClearActiveSession?.();
+      setNewComposeGoal(goal);
+      setNewComposeMode('goal-session');
+      setFocusPane('right');
+    } else if (action === 'attach-loop') {
+      onClearActiveSession?.();
+      setLoopPickerGoal(goal);
+      setFocusPane('right');
+    } else if (action === 'autopilot') {
+      onAction?.('toggle-autopilot', goal);
+    } else if (action === 'pause') {
+      onAction?.('pause', goal);
+    } else if (action === 'resume') {
+      onAction?.('resume', goal);
+    } else if (action === 'done') {
+      onAction?.('done', goal);
+    } else if (action === 'dismiss') {
+      if (rightSession) onAction?.('dismiss-session', rightSession);
+      else if (activeGoalDetails.pending?.id != null) {
+        onAction?.('dismiss-pending', { ...goal, pendingId: activeGoalDetails.pending.id });
+      } else {
+        onStatus?.('Nothing to dismiss.');
+      }
+    }
+    done();
+  }, [commandRequest?.seq]);
+
   const handleChatCapture = useMemo(
     () => (capturing) => {
       setChatCapturing(capturing);
@@ -2027,6 +2097,8 @@ export function GoalsView({
 
   useInput(
     (input, key) => {
+      // Global modifiers (Ctrl+K palette, Ctrl+C quit) belong to the shell.
+      if (key.ctrl || key.meta) return;
       if (input === 'm') {
         setListMode((prev) => (prev === 'goals' ? 'sessions' : 'goals'));
         onClearActiveSession?.();
