@@ -18,6 +18,7 @@ import { ConfigView } from './views/config.mjs';
 import { FilesView } from './views/files.mjs';
 import { ApprovalsView } from './views/approvals.mjs';
 import { BatchView } from './views/batch.mjs';
+import { PaletteView, buildCommandPaletteItems, buildPaletteActionItems } from './views/palette.mjs';
 import { BORDERS, SPACING, STATUS_GLYPHS, THEME, statusColor } from './theme.mjs';
 import { RESET_KEY_MODES } from '../src/app/input.mjs';
 
@@ -286,9 +287,19 @@ function Header({ workspace, tab, overlay, mode, counts, cols }) {
         },
         batchesLabel,
       ),
+      // One status line: the per-status glyphs stay coloured but are grouped
+      // into a single text run so the header never renders duplicate fragments.
       showStatus
-        ? statusItems.map((item, i) =>
-            h(Text, { key: item.key, color: statusColor(item.key), wrap: 'truncate-end' }, statusLabels[i]),
+        ? h(
+            Text,
+            { wrap: 'truncate-end' },
+            statusItems.map((item, i) =>
+              h(
+                Text,
+                { key: item.key, color: statusColor(item.key) },
+                `${i > 0 ? ' ' : ''}${statusLabels[i]}`,
+              ),
+            ),
           )
         : null,
       showWorkspace
@@ -345,6 +356,8 @@ function CockpitApp({
   const [seenTick, setSeenTick] = useState(0);
   const [pinsTick, setPinsTick] = useState(0);
   const [jumpGoalRequest, setJumpGoalRequest] = useState(null);
+  const [currentGoal, setCurrentGoal] = useState(null);
+  const [commandRequest, setCommandRequest] = useState(null);
   const [lastPinnedJumpIdx, setLastPinnedJumpIdx] = useState(-1);
   const [statusMessage, setStatusMessage] = useState('');
   const [models, setModels] = useState(null);
@@ -750,10 +763,72 @@ function CockpitApp({
     setOverlay('batch');
   }, []);
 
+  const paletteActions = useMemo(
+    () => buildPaletteActionItems({ tab, hasGoal: Boolean(currentGoal) }),
+    [tab, currentGoal],
+  );
+
+  const paletteItems = useMemo(
+    () => buildCommandPaletteItems({ goals: data.goals, sessions: data.sessions, actions: paletteActions }),
+    [data.goals, data.sessions, paletteActions],
+  );
+
+  const handleCommandComplete = useCallback((seq) => {
+    setCommandRequest((prev) => (prev && prev.seq === seq ? null : prev));
+  }, []);
+
+  const handlePalettePick = useCallback(
+    (item) => {
+      setOverlay(null);
+      if (!item) return;
+      const id = String(item.id ?? '');
+      if (item.kind === 'goal') {
+        setTab('goals');
+        setActiveSessionId(null);
+        setJumpGoalRequest({ goalId: item.id, seq: Date.now() + Math.random() });
+        // Jump selects the goal; focus its detail pane so Enter lands there.
+        setCommandRequest({ id: 'focus:right', seq: Date.now() + Math.random() });
+        setStatusMessage(`Goal #${item.id}`);
+        return;
+      }
+      if (item.kind === 'session') {
+        markSeen(item.item ?? item);
+        setTab('goals');
+        setActiveSessionId(item.id);
+        setStatusMessage(`Opened session ${item.label ?? item.id}.`);
+        return;
+      }
+      if (id.startsWith('tab:')) {
+        const next = id.slice(4);
+        if (TABS.includes(next)) setTab(next);
+        setStatusMessage('');
+        return;
+      }
+      if (id === 'action:help') {
+        setOverlay('help');
+        return;
+      }
+      if (id.startsWith('action:')) {
+        const action = id.slice('action:'.length);
+        setTab('goals');
+        setCommandRequest({
+          id: action === 'focus-left' || action === 'focus-right' ? `focus:${action.slice(6)}` : `goal:${action}`,
+          seq: Date.now() + Math.random(),
+        });
+      }
+    },
+    [markSeen],
+  );
+
   useInput(
     (input, key) => {
       if (input === 'q' || (key.ctrl && input === 'c')) {
         exit();
+        return;
+      }
+      if (key.ctrl && input === 'k') {
+        setOverlay('palette');
+        setStatusMessage('');
         return;
       }
       if (/^[1-3]$/.test(input) && !(tab === 'goals' && goalRightFocused)) {
@@ -802,7 +877,15 @@ function CockpitApp({
   const bodyHeight = Math.max(1, renderHeight - 3);
 
   let body;
-  if (overlay === 'help') {
+  if (overlay === 'palette') {
+    body = h(PaletteView, {
+      items: paletteItems,
+      onPick: handlePalettePick,
+      onClose: () => setOverlay(null),
+      width: cols,
+      height: bodyHeight,
+    });
+  } else if (overlay === 'help') {
     body = h(HelpView, {
       onClose: () => setOverlay(null),
       onQuit: exit,
@@ -844,6 +927,9 @@ function CockpitApp({
       activeSessionId,
       pinnedGoalIds,
       jumpGoalRequest,
+      commandRequest,
+      onCommandComplete: handleCommandComplete,
+      onActiveGoalChange: setCurrentGoal,
       isUnseen,
       onMarkSessionSeen: markSeen,
       onTogglePin: handleTogglePin,
@@ -894,66 +980,22 @@ function CockpitApp({
     return { working, waiting, open, blocked };
   }, [data.goals]);
 
-  // Inside a goal the number keys pick the goal's sections, not the top tabs.
-  const focusBinds =
-    tab === 'goals' && goalRightFocused ? [['1-5', 'sections'], ['Tab', 'tabs']] : [['1-3/Tab', 'tabs']];
-  const pinBinds = pinnedGoalIds.length > 0 ? [['0', 'main']] : [];
-  // Fallback sets, richest first: the first that fits the available width wins.
-  const keybindCandidates = [
-    [...focusBinds, ...pinBinds, ['A', 'approvals'], ['B', 'batches'], ...(cols >= 90 ? [['r', 'refresh']] : []), ['?', 'help'], ['q', 'quit']],
-    [...focusBinds, ...pinBinds, ['A', 'appr'], ['B', 'batch'], ...(cols >= 90 ? [['r', 'refresh']] : []), ['?', 'help'], ['q', 'quit']],
-    [
-      tab === 'goals' && goalRightFocused ? ['1-5', 'sect'] : ['1-3', 'tabs'],
-      ...pinBinds,
-      ['A', 'appr'],
-      ['B', 'batch'],
-      ['?', 'help'],
-      ['q', 'quit'],
-    ],
-    [tab === 'goals' && goalRightFocused ? ['1-5', 'sect'] : ['1-3', 'tabs'], ['?', 'help'], ['q', 'quit']],
-    [['?', 'help'], ['q', 'quit']],
+  // Slim footer: focus indicator plus the three global entry points. The
+  // detailed key map lives in the `?` help overlay, not in a keybind dump.
+  const focusLabel = tab === 'goals' && goalRightFocused ? 'detail' : 'list';
+  const keybinds = [
+    ['focus', focusLabel],
+    ['Ctrl+K', 'palette'],
+    ['?', 'help'],
+    ['q', 'quit'],
   ];
   const keybindWidth = (binds) =>
     binds.reduce((sum, [key, label], idx) => sum + key.length + 1 + label.length + (idx > 0 ? 3 : 0), 0);
   const footerWidth = Math.max(20, cols - SPACING.panelPaddingX * 2);
   const versionText = `${mode} · v${version}`;
   const plainStatus = statusMessage ? truncateText(statusMessage, 1000) : '';
-  const statusWidth = plainStatus ? plainStatus.length + SPACING.md : 0;
-  const fitsFooter = (binds, withVersion = true) =>
-    keybindWidth(binds) +
-      (withVersion ? versionText.length + SPACING.md : 0) +
-      statusWidth <=
-    footerWidth;
-  // Feedback outranks the version tag: drop the version before hiding a status
-  // message, and drop keybinds before either. Only hide feedback when even the
-  // minimal footer has no room for it.
-  let keybinds = keybindCandidates[keybindCandidates.length - 1];
-  let showVersion = false;
-  let footerFits = false;
-  for (const candidate of keybindCandidates) {
-    keybinds = candidate;
-    if (fitsFooter(candidate, true)) {
-      showVersion = true;
-      footerFits = true;
-      break;
-    }
-    if (fitsFooter(candidate, false)) {
-      footerFits = true;
-      break;
-    }
-  }
-  if (!footerFits) {
-    for (const candidate of keybindCandidates) {
-      keybinds = candidate;
-      if (fitsFooter(candidate, true)) {
-        showVersion = true;
-        break;
-      }
-      if (fitsFooter(candidate, false)) break;
-    }
-  }
-
   const keybindUsed = keybindWidth(keybinds);
+  const showVersion = keybindUsed + versionText.length + SPACING.md <= footerWidth;
   const statusBudget = footerWidth - keybindUsed - (showVersion ? versionText.length + SPACING.md : 0);
   // Hide feedback rather than clipping it with an ellipsis on narrow terminals.
   const visibleStatus = plainStatus && plainStatus.length <= statusBudget ? plainStatus : '';

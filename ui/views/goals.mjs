@@ -32,12 +32,112 @@ import { SessionChatPane, groupSessionsByProject, wrapComposerText } from './ses
 export const STATUS_FILTERS = Object.freeze(['all', 'active', 'closed', ...GOAL_STATUSES]);
 export const DRILLDOWN_SECTIONS = Object.freeze(['overview', 'batches', 'notes', 'gates', 'tasks']);
 
-export function StatusIndicator({ status, unseen = false, isSelected = false }) {
+/**
+ * Short, human labels for each status. Goal and session statuses share one
+ * vocabulary so a row never shows raw enum text like "working" or "active".
+ */
+const STATUS_LABELS = Object.freeze({
+  running: 'running',
+  working: 'running',
+  active: 'running',
+  done: 'done',
+  completed: 'done',
+  passed: 'done',
+  approved: 'done',
+  merged: 'done',
+  blocked: 'blocked',
+  idle: 'idle',
+  open: 'open',
+  reopened: 'reopened',
+  waiting: 'waiting',
+  paused: 'paused',
+  reviewing: 'reviewing',
+  pending: 'pending',
+  queued: 'queued',
+  closed: 'closed',
+  draft: 'draft',
+  failed: 'failed',
+  error: 'error',
+  rejected: 'rejected',
+  dropped: 'dropped',
+  cancelled: 'cancelled',
+  aborted: 'aborted',
+});
+
+const RUNNING_STATUSES = new Set(['running', 'working', 'active']);
+// These are steady states: the glyph is the whole story, no elapsed time needed.
+const TIMELESS_STATUSES = new Set(['idle', 'open', 'closed']);
+
+export function statusLabel(status) {
+  const key = String(status ?? '').trim().toLowerCase();
+  return STATUS_LABELS[key] ?? key;
+}
+
+/** Muted engine/model label when a session exposes one. */
+function engineTag(session) {
+  if (!session) return 'cli';
+  const engine = session.engine || 'cli';
+  return session.model ? `${engine} · ${session.model}` : engine;
+}
+
+function parseTimestamp(value) {
+  if (value == null) return null;
+  const time = typeof value === 'number' ? value : Date.parse(String(value));
+  return Number.isFinite(time) ? time : null;
+}
+
+/** Short relative age: `12s`, `2m`, `3h`, `2d`. Add `ago` for completion times. */
+export function elapsedLabel(value, { now = Date.now(), ago = false } = {}) {
+  const time = parseTimestamp(value);
+  if (time == null) return '';
+  const seconds = Math.max(0, Math.round((now - time) / 1000));
+  let text;
+  if (seconds < 60) text = `${seconds}s`;
+  else {
+    const minutes = Math.round(seconds / 60);
+    if (minutes < 60) text = `${minutes}m`;
+    else {
+      const hours = Math.round(minutes / 60);
+      text = hours < 48 ? `${hours}h` : `${Math.round(hours / 24)}d`;
+    }
+  }
+  return ago ? `${text} ago` : text;
+}
+
+/**
+ * Compact `glyph label elapsed` status used at the right edge of rows:
+ * `● running 12s`, `◆ done 2m ago`, `◦ idle`, `▲ blocked`.
+ */
+export function StatusIndicator({
+  status,
+  unseen = false,
+  isSelected = false,
+  timestamp = null,
+  now = Date.now(),
+  label = null,
+  showElapsed = true,
+}) {
+  const key = String(status ?? '').trim().toLowerCase();
   const showUnseen =
-    Boolean(unseen) && status !== 'error' && status !== 'failed' && status !== 'running' && status !== 'working' && status !== 'closed';
-  const symbol = showUnseen ? UNSEEN_INDICATOR.symbol : statusGlyph(status);
-  const color = isSelected ? THEME.activeText : (showUnseen ? UNSEEN_INDICATOR.color : statusColor(status));
-  return h(Text, { color, bold: true }, `${symbol} `);
+    Boolean(unseen) && key !== 'error' && key !== 'failed' && key !== 'running' && key !== 'working' && key !== 'closed';
+  const symbol = showUnseen ? UNSEEN_INDICATOR.symbol : statusGlyph(key);
+  const color = isSelected ? THEME.activeText : (showUnseen ? UNSEEN_INDICATOR.color : statusColor(key));
+  const text = label ?? (showUnseen ? 'done' : statusLabel(key));
+  // An unseen finished session reads as "done", so it keeps the completion age
+  // even though the underlying status is idle.
+  const stampKey = showUnseen ? 'done' : key;
+  const showStamp = showElapsed && !TIMELESS_STATUSES.has(stampKey);
+  const stamp = showStamp ? elapsedLabel(timestamp, { now, ago: !RUNNING_STATUSES.has(stampKey) }) : '';
+  return h(
+    Text,
+    {
+      color,
+      bold: true,
+      wrap: 'truncate-end',
+      backgroundColor: isSelected ? THEME.activeFill : undefined,
+    },
+    stamp ? `${symbol} ${text} ${stamp}` : `${symbol} ${text}`,
+  );
 }
 
 function StatusLegend() {
@@ -51,12 +151,22 @@ function StatusLegend() {
     h(Text, { color: UNSEEN_INDICATOR.color, bold: true, wrap: 'truncate-end' }, UNSEEN_INDICATOR.symbol, h(Text, { color: THEME.textDim, bold: false }, 'fin')),
   );
 }
+
+/** Word-safe truncation: prefer a clean word boundary over a mid-word slice. */
 function truncateText(str, max) {
-  if (!str) return '';
+  if (str == null) return '';
   const single = String(str).replace(/\s+/g, ' ').trim();
   if (max <= 0) return '';
-  if (single.length <= max) return single;
-  return max > 1 ? `${single.slice(0, max - 1)}…` : single.slice(0, max);
+  const chars = Array.from(single);
+  if (chars.length <= max) return single;
+  if (max === 1) return '…';
+  const hard = chars.slice(0, max - 1).join('');
+  const lastSpace = hard.lastIndexOf(' ');
+  let cut = hard;
+  // Only break on a space when it leaves a useful prefix; otherwise keep the
+  // hard cut so short labels are not reduced to a single dangling word.
+  if (lastSpace >= Math.min(4, Math.floor((max - 1) / 2))) cut = hard.slice(0, lastSpace);
+  return `${cut.trimEnd()}…`;
 }
 
 function formatTime(iso) {
@@ -441,6 +551,12 @@ function contextLine(label, value, maxLineWidth, emptyHint) {
   );
 }
 
+function goalStatusTimestamp(goal) {
+  if (!goal) return null;
+  if (isClosed(goal.status)) return goal.closedAt || goal.lastActiveAt || goal.createdAt;
+  return goal.lastActiveAt || goal.updatedAt || goal.createdAt;
+}
+
 function renderGoalRow(goal, { isSelected, isFocused, showProject, isPinned = false, loopName = null, width, key }) {
   const selectedBg = THEME.activeFill;
   const selectedFg = THEME.activeText;
@@ -456,23 +572,43 @@ function renderGoalRow(goal, { isSelected, isFocused, showProject, isPinned = fa
     Box,
     { key, flexDirection: 'column', height: 2, overflow: 'hidden' },
     h(
-      Text,
+      Box,
       {
-        bold: isSelected,
-        color: isSelected ? selectedFg : THEME.text,
+        height: 1,
+        overflow: 'hidden',
+        justifyContent: 'space-between',
         backgroundColor: isSelected ? selectedBg : undefined,
-        wrap: 'truncate-end',
       },
-      h(Text, { color: isSelected ? THEME.accent : THEME.textDim, bold: isSelected }, isSelected ? '▎ ' : '  '),
-      h(StatusIndicator, { status: goal.status, isSelected, isFocused }),
-      pinBadge ? h(Text, { bold: true, color: isSelected ? selectedFg : THEME.warning }, `${pinBadge} `) : null,
-      h(Text, { bold: true, color: isSelected ? THEME.accent : THEME.accent }, `#${goal.id}`),
-      live ? h(Text, { bold: true, color: isSelected ? selectedFg : THEME.success }, ` ${live}`) : null,
-      gateBadge ? h(Text, { bold: true, color: isSelected ? selectedFg : THEME.warning }, ` ${gateBadge}`) : null,
-      loopBadge ? h(Text, { bold: true, color: isSelected ? selectedFg : THEME.accent }, ` ${loopBadge}`) : null,
-      showProject && goal.project
-        ? h(Text, { color: isSelected ? selectedFg : THEME.textSecondary }, ` ${truncateText(`@${goal.project}`, Math.max(6, metaMax - 12))}`)
-        : null,
+      h(
+        Box,
+        { flexShrink: 1, overflow: 'hidden' },
+        h(
+          Text,
+          {
+            bold: isSelected,
+            color: isSelected ? selectedFg : THEME.text,
+            backgroundColor: isSelected ? selectedBg : undefined,
+            wrap: 'truncate-end',
+          },
+          h(Text, { color: isSelected ? THEME.accent : THEME.textDim, bold: isSelected }, isSelected ? '▎ ' : '  '),
+          // A quiet leading glyph keeps the list scannable; the full label lives at the right edge.
+          h(Text, { color: isSelected ? THEME.activeText : statusColor(goal.status), bold: true }, `${statusGlyph(goal.status)} `),
+          pinBadge ? h(Text, { bold: true, color: isSelected ? selectedFg : THEME.warning }, `${pinBadge} `) : null,
+          h(Text, { bold: true, color: isSelected ? THEME.accent : THEME.accent }, `#${goal.id}`),
+          live ? h(Text, { bold: true, color: isSelected ? selectedFg : THEME.success }, ` ${live}`) : null,
+          gateBadge ? h(Text, { bold: true, color: isSelected ? selectedFg : THEME.warning }, ` ${gateBadge}`) : null,
+          loopBadge ? h(Text, { bold: true, color: isSelected ? selectedFg : THEME.accent }, ` ${loopBadge}`) : null,
+          showProject && goal.project
+            ? h(Text, { color: isSelected ? selectedFg : THEME.textSecondary }, ` ${truncateText(`@${goal.project}`, Math.max(6, metaMax - 12))}`)
+            : null,
+        ),
+      ),
+      h(StatusIndicator, {
+        status: goal.status,
+        timestamp: goalStatusTimestamp(goal),
+        isSelected,
+        label: statusLabel(goal.status),
+      }),
     ),
     h(
       Text,
@@ -513,8 +649,8 @@ function GoalListPane({
         height,
         overflow: 'hidden',
         borderStyle: 'round',
-        borderColor: isFocused ? THEME.accent : THEME.border,
-        paddingX: SPACING.panelPaddingX,
+        borderColor: isFocused ? THEME.focusBorder : THEME.border,
+        paddingX: 2,
         justifyContent: 'space-between',
       },
       h(
@@ -565,8 +701,8 @@ function GoalListPane({
       height,
       overflow: 'hidden',
       borderStyle: 'round',
-      borderColor: isFocused ? THEME.accent : THEME.border,
-      paddingX: SPACING.panelPaddingX,
+      borderColor: isFocused ? THEME.focusBorder : THEME.border,
+      paddingX: 2,
       justifyContent: 'space-between',
     },
     h(
@@ -631,8 +767,8 @@ function SessionListPane({ groupedRows, selectedIndex, isFocused, isUnseen = nul
       height,
       overflow: 'hidden',
       borderStyle: 'round',
-      borderColor: isFocused ? THEME.accent : THEME.border,
-      paddingX: SPACING.panelPaddingX,
+      borderColor: isFocused ? THEME.focusBorder : THEME.border,
+      paddingX: 2,
       justifyContent: 'space-between',
     },
     h(
@@ -653,17 +789,36 @@ function SessionListPane({ groupedRows, selectedIndex, isFocused, isUnseen = nul
             const isSelected = row.index === selectedIndex;
             const label = s.shortTitle || s.title || s.id;
             return h(
-              Text,
+              Box,
               {
                 key: s.id ?? `sess-${row.index}`,
-                bold: isSelected,
-                color: isSelected ? selectedFg : THEME.text,
+                height: 1,
+                overflow: 'hidden',
+                justifyContent: 'space-between',
                 backgroundColor: isSelected ? selectedBg : undefined,
-                wrap: 'truncate-end',
               },
-              h(Text, { color: isSelected ? THEME.accent : THEME.textDim, bold: isSelected }, isSelected ? '▎ ' : '  '),
-              h(StatusIndicator, { status: s.status, unseen: Boolean(isUnseen?.(s)), isSelected, isFocused }),
-              truncateText(label, Math.max(10, width - 8)),
+              h(
+                Box,
+                { flexShrink: 1, overflow: 'hidden' },
+                h(
+                  Text,
+                  {
+                    bold: isSelected,
+                    color: isSelected ? selectedFg : THEME.text,
+                    backgroundColor: isSelected ? selectedBg : undefined,
+                    wrap: 'truncate-end',
+                  },
+                  h(Text, { color: isSelected ? THEME.accent : THEME.textDim, bold: isSelected }, isSelected ? '▎ ' : '  '),
+                  truncateText(label, Math.max(6, width - 18)),
+                  h(Text, { color: isSelected ? selectedFg : THEME.modelMuted }, ` ${engineTag(s)}`),
+                ),
+              ),
+              h(StatusIndicator, {
+                status: s.status,
+                unseen: Boolean(isUnseen?.(s)),
+                isSelected,
+                timestamp: s.updatedAt || s.createdAt,
+              }),
             );
           }),
     ),
@@ -677,17 +832,18 @@ function SectionTabs({ section, counts, compact = false }) {
     { gap: compact ? 0 : SPACING.gap, flexWrap: 'nowrap' },
     DRILLDOWN_SECTIONS.map((name, idx) => {
       const active = name === section;
-      const suffix =
+      const count =
         name === 'batches'
-          ? `(${counts.batches ?? 0})`
+          ? counts.batches ?? 0
           : name === 'notes'
-            ? `(${counts.notes})`
+            ? counts.notes ?? 0
             : name === 'gates'
-              ? `(${counts.gates})`
+              ? counts.gates ?? 0
               : name === 'tasks'
-                ? `(${counts.tasks})`
-                : '';
-      const shownSuffix = compact && suffix === '(0)' ? '' : suffix;
+                ? counts.tasks ?? 0
+                : 0;
+      // Counts are useful only when non-zero; zero noise makes the strip hard to scan.
+      const suffix = count > 0 ? `(${count})` : '';
       return h(
         Box,
         { key: name, flexShrink: 0 },
@@ -698,7 +854,7 @@ function SectionTabs({ section, counts, compact = false }) {
             color: active ? THEME.base : THEME.textDim,
             backgroundColor: active ? THEME.accent : undefined,
           },
-          ` ${idx + 1}:${name}${shownSuffix} `,
+          ` ${idx + 1}:${name}${suffix} `,
         ),
       );
     }),
@@ -814,18 +970,36 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
             const isSelected = isFocused && itemIdx === overviewIdx;
             const unseen = Boolean(isUnseen?.(s));
             return h(
-              Text,
+              Box,
               {
                 key: s.id,
-                bold: isSelected || unseen,
-                color: isSelected ? THEME.activeText : THEME.text,
+                height: 1,
+                overflow: 'hidden',
+                justifyContent: 'space-between',
                 backgroundColor: isSelected ? THEME.activeFill : undefined,
-                wrap: 'truncate-end',
               },
-              h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
-              h(StatusIndicator, { status: s.status, unseen, isSelected, isFocused: true }),
-              h(Text, { color: isSelected ? THEME.textSecondary : THEME.textDim }, `${s.engine || 'cli'} `),
-              truncateText(s.shortTitle || s.title || s.id, maxLineWidth - 14),
+              h(
+                Box,
+                { flexShrink: 1, overflow: 'hidden' },
+                h(
+                  Text,
+                  {
+                    bold: isSelected || unseen,
+                    color: isSelected ? THEME.activeText : THEME.text,
+                    backgroundColor: isSelected ? THEME.activeFill : undefined,
+                    wrap: 'truncate-end',
+                  },
+                  h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
+                  truncateText(s.shortTitle || s.title || s.id, maxLineWidth - 18),
+                  h(Text, { color: isSelected ? THEME.textSecondary : THEME.modelMuted }, ` ${engineTag(s)}`),
+                ),
+              ),
+              h(StatusIndicator, {
+                status: s.status,
+                unseen,
+                isSelected,
+                timestamp: s.updatedAt || s.createdAt,
+              }),
             );
           }),
     ),
@@ -924,18 +1098,35 @@ function renderSessionsSection(details, selectedSessionIdx, isFocused, maxRows, 
     sessions.slice(0, Math.max(2, maxRows - 2)).map((s, idx) => {
       const isSelected = isFocused && idx === selectedSessionIdx;
       return h(
-        Text,
+        Box,
         {
           key: s.id,
-          bold: isSelected,
-          color: isSelected ? THEME.activeText : THEME.text,
+          height: 1,
+          overflow: 'hidden',
+          justifyContent: 'space-between',
           backgroundColor: isSelected ? THEME.activeFill : undefined,
-          wrap: 'truncate-end',
         },
-        h(Text, { color: isSelected ? THEME.accent : THEME.textDim, bold: isSelected }, isSelected ? '▎ ' : '  '),
-        h(StatusIndicator, { status: s.status, isSelected, isFocused: true }),
-        h(Text, { color: isSelected ? THEME.textSecondary : THEME.textDim }, `${s.engine || 'cli'} `),
-        truncateText(s.shortTitle || s.title || s.id, maxLineWidth - 14),
+        h(
+          Box,
+          { flexShrink: 1, overflow: 'hidden' },
+          h(
+            Text,
+            {
+              bold: isSelected,
+              color: isSelected ? THEME.activeText : THEME.text,
+              backgroundColor: isSelected ? THEME.activeFill : undefined,
+              wrap: 'truncate-end',
+            },
+            h(Text, { color: isSelected ? THEME.accent : THEME.textDim, bold: isSelected }, isSelected ? '▎ ' : '  '),
+            truncateText(s.shortTitle || s.title || s.id, maxLineWidth - 18),
+            h(Text, { color: isSelected ? THEME.textSecondary : THEME.modelMuted }, ` ${engineTag(s)}`),
+          ),
+        ),
+        h(StatusIndicator, {
+          status: s.status,
+          isSelected,
+          timestamp: s.updatedAt || s.createdAt,
+        }),
       );
     }),
   );
@@ -1003,8 +1194,8 @@ function GoalDrillDown({
         height,
         overflow: 'hidden',
         borderStyle: 'round',
-        borderColor: isFocused ? THEME.accent : THEME.border,
-        paddingX: SPACING.panelPaddingX,
+        borderColor: isFocused ? THEME.focusBorder : THEME.border,
+        paddingX: 2,
       },
       h(Text, { color: THEME.textDim }, 'Select a goal to inspect. Press n to create a new goal or chat.'),
     );
@@ -1054,7 +1245,40 @@ function GoalDrillDown({
   else if (section === 'tasks') body = renderTasksSection(details, maxRows, maxLineWidth);
   else body = renderOverview(goal, details, clampedOverviewIdx, isFocused, maxLineWidth, maxRows, isUnseen, compact);
 
-  const divider = '─'.repeat(Math.max(12, maxLineWidth));
+  // One header + one status strip. Autopilot and loop state share a line so the
+  // drill-down does not stack near-identical status rows on top of each other.
+  const headerTitle = h(
+    Text,
+    { bold: true, color: THEME.text, wrap: 'truncate-end', flexShrink: 0 },
+    h(Text, { bold: true, color: THEME.accent }, `#${goal.id} `),
+    isPinned ? h(Text, { bold: true, color: THEME.base, backgroundColor: THEME.warning }, ' ★ MAIN ') : null,
+    h(Text, { bold: true, color: statusColor(goal.status) }, `[${goal.status}] `),
+    goal.kind === 'group' ? h(Text, { color: THEME.textDim }, '[group] ') : null,
+    truncateText(goal.title, Math.max(12, maxLineWidth - 20)),
+  );
+  const headerStatus = isBatches
+    ? null
+    : h(
+        Text,
+        { wrap: 'truncate-end' },
+        goal.project ? h(Text, { color: THEME.accent }, `@${goal.project}  `) : null,
+        h(Text, { color: goal.autopilot ? THEME.success : THEME.textDim }, `autopilot:${goal.autopilot ? 'on' : 'off'}`),
+        '  ',
+        details.loopTemplate
+          ? h(
+              Text,
+              { bold: true, color: THEME.accent },
+              `↻ loop:${details.loopTemplate.name} (step ${details.goalLoop?.currentStep ?? 0})`,
+            )
+          : h(Text, { color: THEME.textDim }, 'loop:none'),
+        loopLine
+          ? h(
+              Text,
+              { color: loopLine.state === 'stopped' ? THEME.warning : THEME.success },
+              `  ${loopLine.text.replace(/\s+/g, ' ')}`,
+            )
+          : null,
+      );
 
   return h(
     Box,
@@ -1064,74 +1288,31 @@ function GoalDrillDown({
       height,
       overflow: 'hidden',
       borderStyle: 'round',
-      borderColor: isFocused ? THEME.accent : THEME.border,
-      paddingX: SPACING.panelPaddingX,
+      borderColor: isFocused ? THEME.focusBorder : THEME.border,
+      paddingX: 2,
       justifyContent: 'space-between',
     },
     h(
       Box,
-      { flexDirection: 'column', overflow: 'hidden' },
-      isBatches
-        ? h(
-            Text,
-            { wrap: 'truncate-end', flexShrink: 0 },
-            h(Text, { bold: true, color: THEME.accent }, `#${goal.id} `),
-            h(Text, { bold: true, color: statusColor(goal.status) }, `[${goal.status}] `),
-            h(Text, { bold: true, color: THEME.text }, truncateText(goal.title, maxLineWidth - 20)),
-          )
-        : h(
-            Box,
-            { flexDirection: 'column', flexShrink: 0 },
-            h(
-              Box,
-              { gap: SPACING.gap },
-              h(Text, { bold: true, color: THEME.accent }, `#${goal.id}`),
-              isPinned ? h(Text, { bold: true, color: THEME.base, backgroundColor: THEME.warning }, ' ★ MAIN ') : null,
-              h(Text, { bold: true, color: statusColor(goal.status) }, `[${goal.status}]`),
-              goal.kind === 'group' ? h(Text, { color: THEME.textDim }, '[group]') : null,
-              goal.project ? h(Text, { color: THEME.accent }, `@${goal.project}`) : null,
-              h(Text, { color: goal.autopilot ? THEME.success : THEME.textDim }, `autopilot:${goal.autopilot ? 'on' : 'off'}`),
-              details.loopTemplate
-                ? h(
-                    Text,
-                    { bold: true, color: THEME.accent },
-                    `↻ loop:${details.loopTemplate.name} (step ${details.goalLoop?.currentStep ?? 0})`,
-                  )
-                : h(Text, { color: THEME.textDim }, 'loop:none'),
-            ),
-            h(
-              Text,
-              { bold: true, color: THEME.text, wrap: compact ? 'truncate-end' : 'wrap' },
-              truncateText(goal.title, compact ? maxLineWidth : maxLineWidth * 2),
-            ),
-          ),
-      h(
-        Box,
-        { flexDirection: 'column', flexShrink: 0 },
-        h(SectionTabs, {
-          section,
-          compact,
-          counts: {
-            batches: details.batchesCount,
-            notes: details.totalNotes,
-            gates: details.gates.length,
-            tasks: details.tasks.length,
-          },
-        }),
-        isBatches
-          ? null
-          : loopLine
-            ? h(
-                Text,
-                { color: loopLine.state === 'stopped' ? THEME.warning : THEME.success, wrap: 'truncate-end' },
-                loopLine.text.replace(/\s+/g, ' '),
-              )
-            : compact
-              ? null
-              : h(Text, { color: THEME.border, wrap: 'truncate-end' }, divider),
-      ),
-      h(Box, { flexDirection: 'column', flexShrink: 0 }, body),
+      { flexDirection: 'column', overflow: 'hidden', flexShrink: 0 },
+      headerTitle,
+      headerStatus,
     ),
+    h(
+      Box,
+      { flexDirection: 'column', flexShrink: 0 },
+      h(SectionTabs, {
+        section,
+        compact,
+        counts: {
+          batches: details.batchesCount,
+          notes: details.totalNotes,
+          gates: details.gates.length,
+          tasks: details.tasks.length,
+        },
+      }),
+    ),
+    h(Box, { flexDirection: 'column', flexShrink: 0 }, body),
     isBatches
       ? null
       : h(
@@ -1816,6 +1997,9 @@ export function GoalsView({
   activeSessionId = null,
   pinnedGoalIds = [],
   jumpGoalRequest = null,
+  commandRequest = null,
+  onCommandComplete = null,
+  onActiveGoalChange = null,
   isUnseen = null,
   onMarkSessionSeen = null,
   onTogglePin = null,
@@ -1944,6 +2128,11 @@ export function GoalsView({
     }
   }, [jumpGoalRequest?.seq]);
 
+  // Let the shell build a context-aware Ctrl+K palette for the active goal.
+  useEffect(() => {
+    onActiveGoalChange?.(currentGoal ?? null);
+  }, [currentGoal?.id, onActiveGoalChange]);
+
   const { rows: sessionRows, navOrder: sessionNavOrder } = useMemo(
     () => groupSessionsByProject(safeSessions),
     [safeSessions],
@@ -2007,6 +2196,68 @@ export function GoalsView({
     return () => onRightFocusChange?.(false);
   }, [isGoalDrillFocused, onRightFocusChange]);
 
+  // Execute a Ctrl+K palette command against the goal/session currently shown.
+  // The shell owns the palette; goal-scoped commands are applied here because
+  // only this view knows the active filter/selection and pane focus.
+  useEffect(() => {
+    const id = commandRequest?.id;
+    if (!id) return;
+    const done = () => onCommandComplete?.(commandRequest.seq);
+
+    if (id === 'focus:left') {
+      setFocusPane('left');
+      done();
+      return;
+    }
+    if (id === 'focus:right') {
+      setFocusPane('right');
+      if (collapsed) setCollapsed(false);
+      done();
+      return;
+    }
+
+    const goal = currentGoal;
+    if (!goal) {
+      onStatus?.('No goal selected.');
+      done();
+      return;
+    }
+
+    const action = id.replace(/^goal:/, '');
+    if (action === 'open') {
+      onClearActiveSession?.();
+      setSection('overview');
+      setFocusPane('right');
+    } else if (action === 'chat') {
+      onAction?.('open', goal);
+    } else if (action === 'launch') {
+      onClearActiveSession?.();
+      setNewComposeGoal(goal);
+      setNewComposeMode('goal-session');
+      setFocusPane('right');
+    } else if (action === 'attach-loop') {
+      onClearActiveSession?.();
+      setLoopPickerGoal(goal);
+      setFocusPane('right');
+    } else if (action === 'autopilot') {
+      onAction?.('toggle-autopilot', goal);
+    } else if (action === 'pause') {
+      onAction?.('pause', goal);
+    } else if (action === 'resume') {
+      onAction?.('resume', goal);
+    } else if (action === 'done') {
+      onAction?.('done', goal);
+    } else if (action === 'dismiss') {
+      if (rightSession) onAction?.('dismiss-session', rightSession);
+      else if (activeGoalDetails.pending?.id != null) {
+        onAction?.('dismiss-pending', { ...goal, pendingId: activeGoalDetails.pending.id });
+      } else {
+        onStatus?.('Nothing to dismiss.');
+      }
+    }
+    done();
+  }, [commandRequest?.seq]);
+
   const handleChatCapture = useMemo(
     () => (capturing) => {
       setChatCapturing(capturing);
@@ -2027,6 +2278,8 @@ export function GoalsView({
 
   useInput(
     (input, key) => {
+      // Global modifiers (Ctrl+K palette, Ctrl+C quit) belong to the shell.
+      if (key.ctrl || key.meta) return;
       if (input === 'm') {
         setListMode((prev) => (prev === 'goals' ? 'sessions' : 'goals'));
         onClearActiveSession?.();
