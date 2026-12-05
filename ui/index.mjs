@@ -917,24 +917,45 @@ function CockpitApp({
     binds.reduce((sum, [key, label], idx) => sum + key.length + 1 + label.length + (idx > 0 ? 3 : 0), 0);
   const footerWidth = Math.max(20, cols - SPACING.panelPaddingX * 2);
   const versionText = `${mode} · v${version}`;
-  const needStatusWidth = statusMessage ? 8 : 0;
-  const fitsFooter = (binds) =>
+  const plainStatus = statusMessage ? truncateText(statusMessage, 1000) : '';
+  const statusWidth = plainStatus ? plainStatus.length + SPACING.md : 0;
+  const fitsFooter = (binds, withVersion = true) =>
     keybindWidth(binds) +
-      versionText.length +
-      SPACING.md +
-      (needStatusWidth ? SPACING.md + needStatusWidth : 0) <=
+      (withVersion ? versionText.length + SPACING.md : 0) +
+      statusWidth <=
     footerWidth;
+  // Feedback outranks the version tag: drop the version before hiding a status
+  // message, and drop keybinds before either. Only hide feedback when even the
+  // minimal footer has no room for it.
   let keybinds = keybindCandidates[keybindCandidates.length - 1];
+  let showVersion = false;
+  let footerFits = false;
   for (const candidate of keybindCandidates) {
     keybinds = candidate;
-    if (fitsFooter(candidate)) break;
+    if (fitsFooter(candidate, true)) {
+      showVersion = true;
+      footerFits = true;
+      break;
+    }
+    if (fitsFooter(candidate, false)) {
+      footerFits = true;
+      break;
+    }
+  }
+  if (!footerFits) {
+    for (const candidate of keybindCandidates) {
+      keybinds = candidate;
+      if (fitsFooter(candidate, true)) {
+        showVersion = true;
+        break;
+      }
+      if (fitsFooter(candidate, false)) break;
+    }
   }
 
   const keybindUsed = keybindWidth(keybinds);
-  const showVersion = keybindUsed + versionText.length + SPACING.md <= footerWidth;
   const statusBudget = footerWidth - keybindUsed - (showVersion ? versionText.length + SPACING.md : 0);
   // Hide feedback rather than clipping it with an ellipsis on narrow terminals.
-  const plainStatus = statusMessage ? truncateText(statusMessage, 1000) : '';
   const visibleStatus = plainStatus && plainStatus.length <= statusBudget ? plainStatus : '';
   const rightParts = [visibleStatus, showVersion ? versionText : ''].filter(Boolean);
 

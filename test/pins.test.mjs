@@ -125,7 +125,7 @@ describe('GoalsView MAIN pinned goals group & one-key return', () => {
     }
   });
 
-  it('shows expected result and pending work, edits it with e, and keeps the selection on the pinned goal', async (t) => {
+  it('shows expected result and next work, edits it with e, and keeps the selection on the pinned goal', async (t) => {
     if (!existsSync(INK_MARKER)) {
       t.skip('ui/node_modules/ink not installed');
       return;
@@ -153,10 +153,15 @@ describe('GoalsView MAIN pinned goals group & one-key return', () => {
       assert.equal(doneWhen(10), 'Ship it');
       assert.ok(!doneWhen(11));
       const out = getOutput();
+      assert.match(out, /Next  Sessions:0\(0 open\)/);
+      assert.doesNotMatch(out, /PENDING/, 'the old PENDING block is folded into the Next strip');
       assert.match(out, /DONE WHEN/);
-      assert.match(out, /PENDING/);
       assert.match(out, /──────────/);
       assert.match(out, /Ship it/);
+      assert.ok(
+        out.indexOf('Next') < out.indexOf('DONE WHEN'),
+        'attention zone should render before collapsed context',
+      );
     } finally {
       db.close();
       rmSync(workspace, { recursive: true, force: true });
