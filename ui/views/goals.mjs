@@ -388,29 +388,6 @@ function sliceByLineBudget(items, selectedPos, lineHeightOf, maxLines) {
   return items.slice(start, end);
 }
 
-/** Why the goal is stopped and which keys get it moving again. */
-function renderBlocker(details, maxLineWidth) {
-  const { blockedReason, pending, gates = [] } = details;
-  if (!blockedReason) return null;
-  const actions = ['u:resume'];
-  if (pending && pending.kind !== 'done') actions.push('y:run pending');
-  if (pending) actions.push('X:dismiss pending');
-  if (gates.length > 0) actions.push('4:review gates');
-  return h(
-    Box,
-    { flexDirection: 'column', flexShrink: 0 },
-    h(
-      Box,
-      { height: 2, overflow: 'hidden' },
-      h(Text, { wrap: 'wrap' }, h(Text, { bold: true, color: THEME.warning }, '■ BLOCKED  '), truncateText(blockedReason.replace(/\s+/g, ' '), maxLineWidth * 2 - 16)),
-    ),
-    pending
-      ? h(Text, { wrap: 'truncate-end' }, h(Text, { color: THEME.textSecondary }, `  pending ${pending.kind}: `), pending.text.replace(/\s+/g, ' '))
-      : null,
-    h(Text, { bold: true, color: THEME.accent, wrap: 'truncate-end' }, `  ${actions.join(' · ')}`),
-  );
-}
-
 /** What is still outstanding on a goal, most urgent first. */
 function pendingSummary(details, isUnseen = null) {
   const { gates = [], tasks = [], sessions = [] } = details ?? {};
@@ -424,6 +401,45 @@ function pendingSummary(details, isUnseen = null) {
   if (unseen > 0) parts.push(`${unseen} finished, unread`);
   if (running > 0) parts.push(`${running} running`);
   return parts.join(' · ');
+}
+
+/**
+ * Single "Next" strip folding the old metrics bar, blocker and pending summary
+ * into one line: what needs attention and what can be done about it.
+ */
+function goalNextLine(details, isUnseen = null) {
+  const { gates = [], tasks = [], sessions = [], batchesCount = 0, totalNotes = 0, blockedReason, pending } = details ?? {};
+  const openTasks = tasks.filter((t) => !t.doneAt);
+  const activeSessions = sessions.filter((s) => s.status !== 'closed').length;
+  const parts = [];
+  if (blockedReason) parts.push(`■ BLOCKED ${truncateText(blockedReason, 60)}`);
+  const pendingText = pendingSummary(details, isUnseen);
+  if (pendingText) parts.push(pendingText);
+  parts.push(`Sessions:${sessions.length}(${activeSessions} open)`);
+  parts.push(`Gates:${gates.length}`);
+  parts.push(`Tasks:${openTasks.length}/${tasks.length}`);
+  parts.push(`Batches:${batchesCount ?? 0}`);
+  parts.push(`Notes:${totalNotes}`);
+  if (blockedReason) {
+    const actions = ['u:resume'];
+    if (pending && pending.kind !== 'done') actions.push('y:run pending');
+    if (pending) actions.push('X:dismiss pending');
+    if (gates.length > 0) actions.push('4:review gates');
+    parts.push(actions.join(' · '));
+  }
+  return parts.join(' · ');
+}
+
+/** One collapsed context line (DONE WHEN / RULES) with its edit key. */
+function contextLine(label, value, maxLineWidth, emptyHint) {
+  return h(
+    Text,
+    { wrap: 'truncate-end' },
+    h(Text, { bold: true, color: THEME.accent }, `${label}  `),
+    value
+      ? truncateText(value, Math.max(8, maxLineWidth - label.length - 2))
+      : h(Text, { color: THEME.textDim }, emptyHint || 'not set'),
+  );
 }
 
 function renderGoalRow(goal, { isSelected, isFocused, showProject, isPinned = false, loopName = null, width, key }) {
@@ -659,7 +675,7 @@ function SessionListPane({ groupedRows, selectedIndex, isFocused, isUnseen = nul
 function SectionTabs({ section, counts, compact = false }) {
   return h(
     Box,
-    { gap: compact ? 0 : SPACING.gap, flexWrap: 'wrap' },
+    { gap: compact ? 0 : SPACING.gap, flexWrap: 'nowrap' },
     DRILLDOWN_SECTIONS.map((name, idx) => {
       const active = name === section;
       const suffix =
@@ -701,36 +717,39 @@ function buildOverviewItems(details) {
   return items;
 }
 
-function GoalMetricsBar({ details }) {
-  const { totalNotes, gates, sessions, tasks, batchesCount } = details;
-  const openTasks = tasks.filter((t) => !t.doneAt);
-  const activeSessions = sessions.filter((s) => s.status !== 'closed');
-
-  return h(
-    Box,
-    { gap: SPACING.gap, flexWrap: 'wrap' },
-    h(Text, { color: THEME.accent }, `Sessions:${sessions.length}(${activeSessions.length} open)`),
-    h(Text, { color: THEME.textDim }, '·'),
-    h(Text, { color: gates.length > 0 ? THEME.warning : THEME.textDim }, `Gates:${gates.length}`),
-    h(Text, { color: THEME.textDim }, '·'),
-    h(Text, { color: openTasks.length > 0 ? THEME.accent : THEME.textDim }, `Tasks:${openTasks.length}/${tasks.length}`),
-    h(Text, { color: THEME.textDim }, '·'),
-    h(Text, { color: batchesCount > 0 ? THEME.accent : THEME.textDim }, `Batches:${batchesCount ?? 0}`),
-    h(Text, { color: THEME.textDim }, '·'),
-    h(Text, { color: THEME.textDim }, `Notes:${totalNotes}`),
-  );
-}
-
-function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, maxRows = 12, isUnseen = null, compactHeight = 0) {
-  const compact = compactHeight > 0;
+function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, maxRows = 12, isUnseen = null, compact = false) {
   const { notes, totalNotes, gates, sessions, tasks } = details;
   const openTasks = tasks.filter((t) => !t.doneAt);
   const unseenCount = isUnseen ? sessions.filter((s) => isUnseen(s)).length : 0;
   const shownGates = gates.slice(0, 3);
-  // Compact: border, key hints, id, title, tabs, PENDING and SESSIONS take 8 rows.
-  const sessionBudget = compact
-    ? Math.max(1, compactHeight - 8 - (details.blockedReason ? 4 : 0) - (shownGates.length > 0 ? shownGates.length + 1 : 0) - (goal.doneWhen ? 1 : 0))
-    : Math.max(details.blockedReason ? 1 : 3, maxRows - (details.blockedReason ? 5 : 0) - (shownGates.length > 0 ? shownGates.length + 2 : 0) - 2);
+  const closed = isClosed(goal.status);
+
+  // Split the vertical budget into reserved blocks so SESSIONS and TASKS always
+  // keep their header plus at least one row. Collapsed context and notes are the
+  // first to go, then gates; the Next strip still reports all of their counts.
+  const contextRows = 2; // DONE WHEN + RULES, one truncated line each
+  const tasksHeader = tasks.length > 0 ? 1 : 0;
+  const tasksMin = tasks.length > 0 ? 1 : 0;
+  const sessionsHeader = 1;
+  const sessionsMin = sessions.length > 0 ? 1 : 0;
+  const mustRows = 1 + sessionsHeader + sessionsMin + tasksHeader + tasksMin;
+  let remaining = Math.max(0, maxRows - mustRows);
+
+  const showContext = remaining >= contextRows;
+  if (showContext) remaining -= contextRows;
+  const showNotes = showContext && !compact && notes.length > 0 && remaining >= 1;
+  if (showNotes) remaining -= 1;
+
+  const gateHeader = shownGates.length > 0 && remaining >= 2 ? 1 : 0;
+  const gateRows = gateHeader ? Math.min(shownGates.length, remaining - 1) : 0;
+  remaining -= gateHeader + gateRows;
+
+  const sessionBudget = Math.min(sessions.length, sessionsMin + Math.max(0, remaining));
+  remaining -= Math.max(0, sessionBudget - sessionsMin);
+
+  const taskCap = tasks.length > 0 ? Math.min(tasks.length, compact ? 1 : 3) : 0;
+  const taskRows = Math.min(taskCap, tasksMin + Math.max(0, remaining));
+
   const selectedSessPos = overviewIdx - shownGates.length;
   const sessStart =
     sessions.length > sessionBudget && selectedSessPos >= 0
@@ -741,41 +760,19 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
   return h(
     Box,
     { flexDirection: 'column', gap: compact ? 0 : SPACING.gap, flexShrink: 0 },
-    renderBlocker(details, maxLineWidth),
-    compact ? null : h(GoalMetricsBar, { details }),
-    compact
-      ? goal.doneWhen
-        ? h(
-            Text,
-            { wrap: 'truncate-end' },
-            h(Text, { bold: true, color: THEME.accent }, 'DONE WHEN  '),
-            truncateText(goal.doneWhen, maxLineWidth - 11),
-          )
-        : null
-      : h(
-      Box,
-      { flexDirection: 'column' },
-      h(Text, { bold: true, color: THEME.accent }, 'DONE WHEN'),
-      goal.doneWhen
-        ? h(Text, { color: THEME.text, wrap: 'wrap' }, truncateText(goal.doneWhen, maxLineWidth * 2))
-        : h(Text, { color: THEME.textDim }, isClosed(goal.status) ? '  not set' : '  not set. Press e to write the expected result.'),
-      h(Text, { bold: true, color: THEME.accent }, 'RULES / CONTEXT'),
-      goal.rules
-        ? h(Text, { color: THEME.text, wrap: 'wrap' }, truncateText(goal.rules, maxLineWidth * 2))
-        : h(Text, { color: THEME.textDim }, isClosed(goal.status) ? '  not set' : '  not set. Press R (or L -> r) to add orchestrator rules/context.'),
-    ),
+    // Zone 1 — attention: one Next strip (metrics + blocker + pending) then open gates.
     h(
       Text,
       { wrap: 'truncate-end' },
-      h(Text, { bold: true, color: THEME.accent }, 'PENDING  '),
-      pendingSummary(details, isUnseen) || 'nothing open',
+      h(Text, { bold: true, color: details.blockedReason ? THEME.warning : THEME.accent }, 'Next  '),
+      goalNextLine(details, isUnseen),
     ),
-    shownGates.length > 0
+    gateHeader
       ? h(
           Box,
           { flexDirection: 'column' },
           h(Text, { bold: true, color: THEME.warning }, `⚑ OPEN GATES (${gates.length})`),
-          shownGates.map((gate, idx) => {
+          shownGates.slice(0, gateRows).map((gate, idx) => {
             const isSelected = isFocused && idx === overviewIdx;
             return h(
               Text,
@@ -792,19 +789,24 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
           }),
         )
       : null,
+    // Zone 2 — live sessions.
     h(
       Box,
       { flexDirection: 'column' },
       h(
         Box,
-        { justifyContent: 'space-between' },
+        { justifyContent: 'space-between', overflow: 'hidden' },
         h(
           Box,
-          { gap: SPACING.gap },
-          h(Text, { bold: true, color: THEME.accent }, `SESSIONS (${sessions.length})`),
-          unseenCount > 0 ? h(Text, { bold: true, color: UNSEEN_INDICATOR.color }, `${UNSEEN_INDICATOR.symbol} ${unseenCount} new`) : null,
+          { gap: SPACING.gap, flexShrink: 0 },
+          h(Text, { bold: true, color: THEME.accent, wrap: 'truncate-end' }, `SESSIONS (${sessions.length})`),
+          unseenCount > 0 ? h(Text, { bold: true, color: UNSEEN_INDICATOR.color, wrap: 'truncate-end' }, `${UNSEEN_INDICATOR.symbol} ${unseenCount} new`) : null,
         ),
-        compact ? null : h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, 'n/S:Launch · x:Dismiss · Enter/v:Chat'),
+        h(
+          Box,
+          { flexShrink: 1, overflow: 'hidden' },
+          h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, ' n/S:Launch · x:Dismiss · Enter/v:Chat'),
+        ),
       ),
       shownSessions.length === 0
         ? h(Text, { color: THEME.textDim }, '  No sessions yet. Press n or S to launch.')
@@ -833,7 +835,7 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
           Box,
           { flexDirection: 'column' },
           h(Text, { bold: true, color: THEME.textSecondary }, `TASKS (${openTasks.length}/${tasks.length})`),
-          [...openTasks, ...tasks.filter((t) => t.doneAt)].slice(0, 3).map((t) =>
+          [...openTasks, ...tasks.filter((t) => t.doneAt)].slice(0, taskRows).map((t) =>
             h(
               Text,
               { key: t.id, color: t.doneAt ? THEME.textDim : THEME.text, wrap: 'truncate-end' },
@@ -842,18 +844,15 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
           ),
         )
       : null,
-    notes.length > 0
+    // Zone 3 — collapsed context: DONE WHEN / RULES single lines (e / R) and one note line.
+    showContext ? contextLine('DONE WHEN', goal.doneWhen, maxLineWidth, closed ? 'not set' : 'not set · e') : null,
+    showContext ? contextLine('RULES', goal.rules, maxLineWidth, closed ? 'not set' : 'not set · R') : null,
+    showNotes
       ? h(
-          Box,
-          { flexDirection: 'column' },
-          h(Text, { bold: true, color: THEME.textSecondary }, `RECENT NOTES (${totalNotes})`),
-          notes.slice(0, 2).map((n) =>
-            h(
-              Text,
-              { key: n.id, color: THEME.textDim, wrap: 'truncate-end' },
-              `• ${formatTime(n.at)} ${truncateText(n.text, maxLineWidth - 20)}`,
-            ),
-          ),
+          Text,
+          { color: THEME.textDim, wrap: 'truncate-end' },
+          h(Text, { bold: true, color: THEME.textSecondary }, `NOTES (${totalNotes})  `),
+          `• ${formatTime(notes[0].at)} ${truncateText(notes[0].text, Math.max(8, maxLineWidth - 16))}`,
         )
       : null,
   );
@@ -986,8 +985,8 @@ function GoalDrillDown({
   );
   const overviewItems = useMemo(() => buildOverviewItems(details), [details]);
   const maxLineWidth = Math.max(24, width - 4);
-  const maxRows = Math.max(3, height - 10);
-  const compact = height < 17;
+  const maxRows = Math.max(4, height - 7);
+  const compact = height < 24 || width < 60;
   const [, setStatusTick] = useState(0);
   useEffect(() => {
     if (!workspace || !goal) return undefined;
@@ -1054,7 +1053,7 @@ function GoalDrillDown({
   } else if (section === 'notes') body = renderNotesSection(details, maxRows, maxLineWidth);
   else if (section === 'gates') body = renderGatesSection(details, maxRows, maxLineWidth);
   else if (section === 'tasks') body = renderTasksSection(details, maxRows, maxLineWidth);
-  else body = renderOverview(goal, details, clampedOverviewIdx, isFocused, maxLineWidth, maxRows, isUnseen, compact ? height : 0);
+  else body = renderOverview(goal, details, clampedOverviewIdx, isFocused, maxLineWidth, maxRows, isUnseen, compact);
 
   const divider = '─'.repeat(Math.max(12, maxLineWidth));
 
