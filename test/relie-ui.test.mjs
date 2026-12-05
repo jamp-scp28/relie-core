@@ -408,6 +408,7 @@ test('GoalsView renders status indicators without repetitive text, supports over
   const g1 = addGoal(db, { title: 'Working Goal', project: 'relie-core' });
   setGoalStatus(db, g1, 'working');
   createSession(db, { id: 'sess-ov-1', title: 'Overview Session', engine: 'claude', project: 'relie-core', goalId: g1 });
+  db.prepare("UPDATE sessions SET model = 'sonnet' WHERE id = 'sess-ov-1'").run();
   saveTurnProposals(db, {
     sessionId: 'sess-ov-1',
     goalId: g1,
@@ -481,6 +482,14 @@ test('GoalsView renders status indicators without repetitive text, supports over
   assert.equal(createdCalls.length, 1);
   assert.equal(createdCalls[0].prompt, 'goal: Build widget');
   assert.match(plain, /Right:chat/);
+
+  // Compact right-edge status uses the shared glyph + label + elapsed vocabulary:
+  // `working` is shown as `● running <age>`, waiting as `◐ waiting <age> ago`,
+  // and engine/model collapses to a muted tag instead of a bright status pill.
+  assert.match(plain, /● running \d+[smhd]/, 'working goal shows ● running with elapsed time');
+  assert.match(plain, /◐ waiting \d+[smhd] ago/, 'waiting goal shows ◐ waiting with a completion age');
+  assert.match(plain, /claude · sonnet/, 'engine/model renders as a single compact tag');
+  assert.doesNotMatch(plain, /\bActive\b/, 'rows no longer render the redundant Active pill');
 });
 
 test('Gate dismissal refreshes GoalDrillDown immediately, goals sort by last active, and chat wraps multi-line input', async (t) => {
@@ -613,6 +622,9 @@ test('Sessions in goals use compact status indicators, sort newest first, track 
     assert.ok(!plain.includes('[idle]'), 'goal overview sessions should not render verbose [idle] text');
     assert.ok(!plain.includes('[running]'), 'goal overview sessions should not render verbose [running] text');
     assert.match(plain, /◆ 1 new/, 'unseen finished session count should appear in overview');
+    assert.match(plain, /◆ done \d+[smhd]( ago)?/, 'unseen finished session shows ◆ done and its age');
+    assert.match(plain, /◦ idle/, 'a previously seen idle session shows ◦ idle');
+    assert.doesNotMatch(plain, /\bActive\b/, 'sessions no longer render the redundant Active pill');
     assert.ok(
       plain.indexOf('Newest Finished Session') < plain.indexOf('Older Idle Session'),
       'newest session should be sorted first in goal overview',
@@ -969,6 +981,16 @@ test('ui/index.mjs opens the ? help overlay with every key section and closes wi
   assert.match(plain, /overview · batches · notes · gates · tasks/);
   assert.match(plain, /\? \/ Esc: close/);
   assert.match(plain, /\? help/, 'footer advertises the help overlay');
+  // The footer is now the minimal focus indicator + three global entry points;
+  // the old width-adaptive keybind dump is gone (its detail lives in this overlay).
+  assert.match(plain, /focus list/, 'footer shows the focus indicator');
+  assert.match(plain, /Ctrl\+K\s+palette/, 'footer advertises the command palette');
+  assert.match(plain, /q quit/, 'footer advertises quit');
+  assert.doesNotMatch(
+    plain,
+    /A:appr\b|B:batch\b|r:refresh|1-3:tabs|1-5:sect/,
+    'footer no longer dumps the full keybind map',
+  );
   assert.match(plain, /Settings/, 'Esc should close help and restore normal tab navigation');
 });
 
@@ -1005,7 +1027,38 @@ test('Ctrl+K opens the command palette, filters actions, runs one, and closes wi
   assert.match(plain, /Ctrl\+K/, 'footer advertises the palette');
   assert.match(plain, /focus\s+list|focus\s+detail/, 'footer shows the focus indicator');
   assert.match(plain, /\? help/, 'footer keeps the help hint');
+  assert.match(plain, /q quit/, 'footer keeps the quit hint');
   assert.match(plain, /DIR:/, 'Esc closes the palette and normal keys still work');
+});
+
+test('status labels and elapsed timestamps share the compact ●/◆/▲/◦ vocabulary', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { statusLabel, elapsedLabel } = await import(
+    pathToFileURL(join(ROOT, 'ui', 'views', 'goals.mjs')).href
+  );
+  const { THEME } = await import(pathToFileURL(join(ROOT, 'ui', 'theme.mjs')).href);
+
+  // Raw enum text is never surfaced: every running-ish status collapses to `running`.
+  assert.equal(statusLabel('working'), 'running');
+  assert.equal(statusLabel('active'), 'running');
+  assert.equal(statusLabel('done'), 'done');
+  assert.equal(statusLabel('blocked'), 'blocked');
+  assert.equal(statusLabel('idle'), 'idle');
+
+  const now = Date.parse('2026-12-05T12:00:00Z');
+  assert.equal(elapsedLabel('2026-12-05T11:59:48Z', { now }), '12s');
+  assert.equal(elapsedLabel('2026-12-05T11:58:00Z', { now, ago: true }), '2m ago');
+  assert.equal(elapsedLabel('2026-12-05T11:00:00Z', { now }), '1h');
+  assert.equal(elapsedLabel(null, { now }), '', 'missing timestamps render no suffix');
+
+  // The muted model tag and the brighter focus border are first-class tokens.
+  assert.equal(THEME.modelMuted, '#64748B');
+  assert.equal(THEME.focusBorder, '#7DD3FC');
+  assert.notEqual(THEME.focusBorder, THEME.border, 'active pane border is distinct from the inactive border');
 });
 
 test('closed goals are one filter press away and keep r:reopen visible while a session row is selected', async (t) => {
