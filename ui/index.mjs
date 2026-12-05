@@ -785,9 +785,7 @@ function CockpitApp({
       if (item.kind === 'goal') {
         setTab('goals');
         setActiveSessionId(null);
-        setJumpGoalRequest({ goalId: item.id, seq: Date.now() + Math.random() });
-        // Jump selects the goal; focus its detail pane so Enter lands there.
-        setCommandRequest({ id: 'focus:right', seq: Date.now() + Math.random() });
+        setJumpGoalRequest({ goalId: item.id, focusRight: true, seq: Date.now() + Math.random() });
         setStatusMessage(`Goal #${item.id}`);
         return;
       }
@@ -802,6 +800,15 @@ function CockpitApp({
         const next = id.slice(4);
         if (TABS.includes(next)) setTab(next);
         setStatusMessage('');
+        return;
+      }
+      if (id === 'overlay:batches') {
+        setPlanSessionId(null);
+        setOverlay('batch');
+        return;
+      }
+      if (id === 'overlay:approvals') {
+        setOverlay('approvals');
         return;
       }
       if (id === 'action:help') {
@@ -826,7 +833,7 @@ function CockpitApp({
         exit();
         return;
       }
-      if (key.ctrl && input === 'k') {
+      if ((key.ctrl && input?.toLowerCase() === 'k') || input === '\x0b') {
         setOverlay('palette');
         setStatusMessage('');
         return;
