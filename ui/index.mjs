@@ -804,6 +804,15 @@ function CockpitApp({
         setStatusMessage('');
         return;
       }
+      if (id === 'overlay:approvals') {
+        setOverlay('approvals');
+        return;
+      }
+      if (id === 'overlay:batches') {
+        setPlanSessionId(null);
+        setOverlay('batch');
+        return;
+      }
       if (id === 'action:help') {
         setOverlay('help');
         return;

@@ -1031,6 +1031,77 @@ test('Ctrl+K opens the command palette, filters actions, runs one, and closes wi
   assert.match(plain, /DIR:/, 'Esc closes the palette and normal keys still work');
 });
 
+test('PaletteView syncs items without resetting query, closes on Ctrl+K, includes overlay actions, and avoids paddingX clipping', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { createRequire } = await import('node:module');
+  const uiReq = createRequire(join(ROOT, 'ui', 'package.json'));
+  const React = uiReq('react');
+  const { render } = await import(pathToFileURL(uiReq.resolve('ink')).href);
+  const { PaletteView, buildPaletteActionItems } = await import(
+    pathToFileURL(join(ROOT, 'ui', 'views', 'palette.mjs')).href
+  );
+
+  const actions = buildPaletteActionItems({ tab: 'goals', hasGoal: true });
+  assert.ok(actions.some((a) => a.id === 'overlay:batches'));
+  assert.ok(actions.some((a) => a.id === 'overlay:approvals'));
+
+  const { stdout, stdin, getOutput } = makeInkStreams(50, 12);
+  let closed = 0;
+  const initialItems = [
+    { kind: 'action', id: 'overlay:batches', label: 'Open batches', hint: 'B' },
+    { kind: 'goal', id: 'g1', label: 'Alpha goal', hint: 'infra' },
+  ];
+  const updatedItems = [
+    ...initialItems,
+    { kind: 'goal', id: 'g2', label: 'Alpha second goal', hint: 'infra' },
+  ];
+
+  const inst = render(
+    React.createElement(PaletteView, {
+      items: initialItems,
+      onClose: () => {
+        closed += 1;
+      },
+      width: 50,
+      height: 12,
+    }),
+    { stdout, stdin },
+  );
+
+  await new Promise((r) => setTimeout(r, 40));
+  stdin.write('A');
+  stdin.write('l');
+  stdin.write('p');
+  await new Promise((r) => setTimeout(r, 40));
+
+  inst.rerender(
+    React.createElement(PaletteView, {
+      items: updatedItems,
+      onClose: () => {
+        closed += 1;
+      },
+      width: 50,
+      height: 12,
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 40));
+
+  const midPlain = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  assert.match(midPlain, /› Alp█/, 'query is preserved across items updates');
+  assert.match(midPlain, /Alpha second goal/, 'new matching items appear after rerender');
+  assert.match(midPlain, /│ › \[goal\] Alpha goal\s+infra/, 'PaletteRow aligns at innerWidth without extra paddingX');
+
+  stdin.write('\x0b');
+  await new Promise((r) => setTimeout(r, 40));
+  inst.unmount();
+
+  assert.equal(closed, 1, 'Ctrl+K / \\x0b closes PaletteView');
+});
+
 test('status labels and elapsed timestamps share the compact ●/◆/▲/◦ vocabulary', async (t) => {
   if (!existsSync(INK_MARKER)) {
     t.skip('ui/node_modules/ink not installed');
