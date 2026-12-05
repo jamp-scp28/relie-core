@@ -288,12 +288,14 @@ describe('infra/acp-deps + deepseek-acp', () => {
     }
   });
 
-  it('spawns deepseek-acp.mjs on node.exe and completes initialize + session/new + set_config_option', async () => {
-    const spec = buildAcpCommand('deepseek');
+  it('routes deepseek through claude-agent-acp on node.exe', () => {
+    const spec = buildAcpCommand('deepseek', { env: { RELIE_CLAUDE_ACP_ENTRY: '/fake/claude-acp.mjs' } });
     assert.equal(spec.cmd, process.execPath);
-    assert.ok(spec.args[0].endsWith('deepseek-acp.mjs'));
+    assert.equal(spec.args[0], '/fake/claude-acp.mjs');
+  });
 
-    const acp = createAcpClient({ cmd: spec.cmd, args: spec.args });
+  it('spawns deepseek-acp.mjs directly on node.exe and completes initialize + session/new + set_config_option', async () => {
+    const acp = createAcpClient({ cmd: process.execPath, args: [join(process.cwd(), 'src/infra/deepseek-acp.mjs')] });
     try {
       const init = await acp.initialize();
       assert.equal(init.agentInfo.name, 'relie-deepseek-acp');

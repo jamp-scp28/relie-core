@@ -177,10 +177,8 @@ export function buildAcpCommand(engine, { env: targetEnv = process.env, autoInst
     const bin = targetEnv?.RELIE_AGY_BIN || 'agy';
     return { cmd: bin, args: ['acp'] };
   }
-  if (engine === 'deepseek') {
-    return { cmd: process.execPath, args: [DEEPSEEK_ACP_ENTRY] };
-  }
-  // Claude ACP runs purely on node.exe via @agentclientprotocol/claude-agent-acp (no extra .exe).
+  // Both claude and deepseek run via @agentclientprotocol/claude-agent-acp on node.exe.
+  // DeepSeek uses Claude Code's ACP with ANTHROPIC_BASE_URL pointed at DeepSeek's Anthropic-compatible API.
   let claudeAcpEntry = resolveClaudeAcpEntry({ env: targetEnv });
   if (!claudeAcpEntry && autoInstall) {
     claudeAcpEntry = ensureClaudeAcpInstalled({ env: targetEnv });
@@ -320,10 +318,19 @@ export function createRunner({
         : null;
 
     const providerSecrets = readProviderSecrets(workspace);
-    const acpEnv =
+    let acpEnv =
       providerSecrets.deepseekApiKey && !env?.DEEPSEEK_API_KEY
         ? { ...env, DEEPSEEK_API_KEY: providerSecrets.deepseekApiKey }
         : env;
+    if (engine === 'deepseek') {
+      const deepseekKey = acpEnv?.DEEPSEEK_API_KEY || providerSecrets.deepseekApiKey || '';
+      acpEnv = {
+        ...acpEnv,
+        ANTHROPIC_BASE_URL: acpEnv?.DEEPSEEK_ANTHROPIC_BASE_URL || 'https://api.deepseek.com/anthropic',
+        ...(deepseekKey ? { ANTHROPIC_API_KEY: deepseekKey, ANTHROPIC_AUTH_TOKEN: deepseekKey } : {}),
+        ...(model ? { ANTHROPIC_MODEL: model } : {}),
+      };
+    }
 
     let acp;
     try {
@@ -455,7 +462,7 @@ export function createRunner({
           }
         }
       }
-      if (typeof model === 'string' && model.length > 0 && acpSessionId) {
+      if (typeof model === 'string' && model.length > 0 && acpSessionId && engine !== 'deepseek') {
         await acp.setConfigOption({ sessionId: acpSessionId, configId: 'model', value: model });
       }
       if (typeof opts.effort === 'string' && opts.effort.length > 0 && acpSessionId) {
