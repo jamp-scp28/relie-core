@@ -13,30 +13,56 @@ import { readActivity } from '../../src/infra/activity.mjs';
 import { getTurns } from '../../src/infra/db/sessions.mjs';
 import { listBatchPlans } from '../../src/app/batch-draft.mjs';
 import { BUILTIN_COMMANDS, lastAssistantReply, parseChatCommand, reconcilePendingTurns } from '../../src/app/chat.mjs';
-import { SPINNER_FRAMES } from '../../src/app/views/sessions.mjs';
+import { SPINNER_FRAMES, age } from '../../src/app/views/sessions.mjs';
 import { SuggestionList, useCompletion, useCompletionSources } from '../completion.mjs';
 import { useTextField } from '../text-field.mjs';
 
 import { THEME, statusColor } from '../theme.mjs';
 
-const STATUS_SYMBOLS = {
+// The shared status vocabulary: active ●, finished ◆, blocked/waiting ▲, idle/open ◦.
+const STATUS_SYMBOLS = Object.freeze({
   working: '●',
   running: '●',
-  open: '○',
+  open: '◦',
   idle: '◦',
-  paused: '◐',
-  waiting: '◐',
-  done: '✓',
-  closed: '✓',
+  paused: '▲',
+  waiting: '▲',
+  done: '◆',
+  closed: '◆',
   dropped: '✕',
   failed: '✕',
   error: '✕',
-};
+});
+
+const STATUS_LABELS = Object.freeze({
+  working: 'working',
+  running: 'running',
+  open: 'open',
+  idle: 'idle',
+  paused: 'paused',
+  waiting: 'waiting',
+  done: 'done',
+  closed: 'closed',
+  dropped: 'dropped',
+  failed: 'failed',
+  error: 'error',
+});
 
 export { statusColor };
 
 function statusSymbol(status) {
-  return STATUS_SYMBOLS[status] ?? '•';
+  return STATUS_SYMBOLS[String(status ?? '').trim().toLowerCase()] ?? '◦';
+}
+
+function statusLabel(status) {
+  const key = String(status ?? '').trim().toLowerCase();
+  return STATUS_LABELS[key] ?? (key || 'unknown');
+}
+
+/** Compact, right-aligned age for a session row/header ("now", "5m", "3h", "2d"). */
+function sessionAge(session) {
+  if (!session) return '';
+  return age(session.updatedAt || session.createdAt);
 }
 
 function truncateText(str, max) {
@@ -613,6 +639,8 @@ export function SessionChatPane({
     { isActive: isInputActive && (isFocused || composing) },
   );
 
+  const sessionElapsed = sessionAge(session);
+
   return h(
     Box,
     {
@@ -621,7 +649,7 @@ export function SessionChatPane({
       height: paneHeight,
       overflow: 'hidden',
       borderStyle: 'round',
-      borderColor: isFocused || composing ? THEME.accent : THEME.border,
+      borderColor: isFocused || composing ? THEME.activeBorder : THEME.border,
       paddingX: 1,
       justifyContent: 'space-between',
     },
@@ -631,13 +659,33 @@ export function SessionChatPane({
           { flexDirection: 'column', overflow: 'hidden' },
           h(
             Box,
-            { gap: 1 },
-            h(Text, { color: statusColor(session.status), bold: true }, statusSymbol(session.status)),
-            h(Text, { color: THEME.warning }, session.engine || 'cli'),
-            session.project
-              ? h(Text, { color: THEME.accent }, `@${session.project}`)
-              : h(Text, { color: THEME.textDim }, 'General'),
-            session.goalId ? h(Text, { color: THEME.textSecondary }, `Goal #${session.goalId}`) : null,
+            { gap: 1, height: 1, overflow: 'hidden', justifyContent: 'space-between' },
+            h(
+              Box,
+              { gap: 1, flexShrink: 1, overflow: 'hidden' },
+              h(
+                Text,
+                { color: THEME.textMuted, wrap: 'truncate-end' },
+                session.model ? `${session.engine || 'cli'} · ${session.model}` : session.engine || 'cli',
+              ),
+              session.project
+                ? h(Text, { color: THEME.accent, wrap: 'truncate-end' }, `@${session.project}`)
+                : h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, 'General'),
+              session.goalId
+                ? h(Text, { color: THEME.textSecondary, wrap: 'truncate-end' }, `Goal #${session.goalId}`)
+                : null,
+            ),
+            h(
+              Box,
+              { flexShrink: 0 },
+              h(
+                Text,
+                { wrap: 'truncate-end' },
+                h(Text, { color: statusColor(session.status), bold: true }, statusSymbol(session.status)),
+                h(Text, { color: statusColor(session.status) }, ` ${statusLabel(session.status)}`),
+                sessionElapsed ? h(Text, { color: THEME.textDim }, ` · ${sessionElapsed}`) : null,
+              ),
+            ),
           ),
           h(Text, { bold: true, color: THEME.text, wrap: 'truncate-end' }, truncateText(session.title || session.id, width - 4)),
           h(
@@ -824,6 +872,8 @@ export function SessionsView({
         )
       : 0;
   const visibleLeftRows = groupedRows.slice(leftStart, leftStart + leftVisibleCount);
+  // Borders (2) + paddingX (2 each side) leave this much usable row width.
+  const leftInnerWidth = Math.max(8, leftWidth - 6);
 
   return h(
     Box,
@@ -835,8 +885,9 @@ export function SessionsView({
         width: leftWidth,
         height: paneHeight,
         borderStyle: 'round',
-        borderColor: focusPane === 'left' && !composingChild ? THEME.accent : THEME.border,
-        paddingX: 1,
+        borderColor: focusPane === 'left' && !composingChild ? THEME.activeBorder : THEME.border,
+        paddingX: 2,
+        overflow: 'hidden',
       },
       groupedRows.length === 0
         ? h(Text, { color: THEME.textDim }, 'No sessions. Press n for new.')
@@ -844,27 +895,63 @@ export function SessionsView({
             if (row.type === 'header') {
               return h(
                 Text,
-                { key: `hdr-${row.project}-${leftStart + idx}`, bold: true, color: THEME.accent, wrap: 'truncate-end' },
-                truncateText(`${row.project === 'General' ? 'General' : `@${row.project}`} (${row.count})`, leftWidth - 4),
+                {
+                  key: `hdr-${row.project}-${leftStart + idx}`,
+                  bold: true,
+                  color: THEME.accent,
+                  wrap: 'truncate-end',
+                },
+                truncateText(
+                  `${row.project === 'General' ? 'General' : `@${row.project}`} (${row.count})`,
+                  leftInnerWidth,
+                ),
               );
             }
             const s = row.session;
             const isSelected = row.index === clampedIndex;
-            const statusTag = `[${s.status}]`;
-            const titleMax = Math.max(4, leftWidth - 6 - statusTag.length - 1);
+            const statusText = `${statusSymbol(s.status)} ${sessionAge(s)}`.trim();
+            const modelText = truncateText(s.model || '', 12);
+            // Keep the title, marker and right-hand metadata on one line without wrapping.
+            const titleMax = Math.max(
+              4,
+              leftInnerWidth - 2 - (modelText ? modelText.length + 1 : 0) - statusText.length - 1,
+            );
             const titleText = truncateText(s.shortTitle || s.title || s.id, titleMax);
+            const rowBg = isSelected ? THEME.activeFill : undefined;
             return h(
-              Text,
+              Box,
               {
                 key: s.id ?? `sess-${row.index}`,
-                bold: isSelected,
-                color: isSelected ? THEME.activeText : THEME.text,
-                backgroundColor: isSelected ? THEME.activeFill : undefined,
-                wrap: 'truncate-end',
+                flexDirection: 'row',
+                justifyContent: 'space-between',
+                height: 1,
+                overflow: 'hidden',
               },
-              h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
-              h(Text, { color: statusColor(s.status), bold: isSelected }, statusTag),
-              ` ${titleText}`,
+              h(
+                Box,
+                { flexGrow: 1, flexShrink: 1, overflow: 'hidden' },
+                h(
+                  Text,
+                  {
+                    bold: isSelected,
+                    color: isSelected ? THEME.activeText : THEME.text,
+                    backgroundColor: rowBg,
+                    wrap: 'truncate-end',
+                  },
+                  h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
+                  titleText,
+                ),
+              ),
+              h(
+                Box,
+                { flexShrink: 0 },
+                h(
+                  Text,
+                  { backgroundColor: rowBg, wrap: 'truncate-end' },
+                  modelText ? h(Text, { color: THEME.textMuted }, `${modelText} `) : null,
+                  h(Text, { color: statusColor(s.status), bold: isSelected }, statusText),
+                ),
+              ),
             );
           }),
     ),
