@@ -612,7 +612,7 @@ test('Sessions in goals use compact status indicators, sort newest first, track 
     const plain = stripAnsi(getOutput());
     assert.ok(!plain.includes('[idle]'), 'goal overview sessions should not render verbose [idle] text');
     assert.ok(!plain.includes('[running]'), 'goal overview sessions should not render verbose [running] text');
-    assert.match(plain, /● 1 new/, 'unseen finished session count should appear in overview');
+    assert.match(plain, /◆ 1 new/, 'unseen finished session count should appear in overview');
     assert.ok(
       plain.indexOf('Newest Finished Session') < plain.indexOf('Older Idle Session'),
       'newest session should be sorted first in goal overview',

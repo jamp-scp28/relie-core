@@ -24,12 +24,11 @@ import {
 import { listBatchPlans } from '../../src/app/batch-draft.mjs';
 import { SuggestionList, useCompletion, useCompletionSources } from '../completion.mjs';
 import { useTextField } from '../text-field.mjs';
-import { SPACING, STATUS_GLYPHS, THEME, statusColor } from '../theme.mjs';
+import { SPACING, STATUS_GLYPHS, THEME, UNSEEN_INDICATOR, statusColor } from '../theme.mjs';
 import { BatchView } from './batch.mjs';
 import { loopStatus } from '../../src/app/loop-status.mjs';
 import { SessionChatPane, groupSessionsByProject, wrapComposerText } from './sessions.mjs';
 
-const UNSEEN_INDICATOR = { symbol: '●', color: THEME.accent };
 export const STATUS_FILTERS = Object.freeze(['all', 'active', 'closed', ...GOAL_STATUSES]);
 export const DRILLDOWN_SECTIONS = Object.freeze(['overview', 'batches', 'notes', 'gates', 'tasks']);
 
