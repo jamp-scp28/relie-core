@@ -1040,7 +1040,7 @@ test('status labels and elapsed timestamps share the compact ●/◆/▲/◦ voc
   const { statusLabel, elapsedLabel } = await import(
     pathToFileURL(join(ROOT, 'ui', 'views', 'goals.mjs')).href
   );
-  const { THEME } = await import(pathToFileURL(join(ROOT, 'ui', 'theme.mjs')).href);
+  const { STATUS_GLYPHS, THEME } = await import(pathToFileURL(join(ROOT, 'ui', 'theme.mjs')).href);
 
   // Raw enum text is never surfaced: every running-ish status collapses to `running`.
   assert.equal(statusLabel('working'), 'running');
@@ -1048,6 +1048,19 @@ test('status labels and elapsed timestamps share the compact ●/◆/▲/◦ voc
   assert.equal(statusLabel('done'), 'done');
   assert.equal(statusLabel('blocked'), 'blocked');
   assert.equal(statusLabel('idle'), 'idle');
+
+  // The shared glyph map backs the compact vocabulary: ● running, ◆ done,
+  // ▲ blocked, ◦ idle (distinct from the unseen-finished ◆ indicator).
+  assert.deepEqual(
+    {
+      running: STATUS_GLYPHS.running,
+      done: STATUS_GLYPHS.done,
+      blocked: STATUS_GLYPHS.blocked,
+      idle: STATUS_GLYPHS.idle,
+    },
+    { running: '●', done: '◆', blocked: '▲', idle: '◦' },
+  );
+  assert.equal(STATUS_GLYPHS.working, STATUS_GLYPHS.running, 'working and running share the ● glyph');
 
   const now = Date.parse('2026-12-05T12:00:00Z');
   assert.equal(elapsedLabel('2026-12-05T11:59:48Z', { now }), '12s');
