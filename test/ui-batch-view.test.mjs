@@ -162,3 +162,85 @@ test('BatchView handles empty state and missing db gracefully', async (t) => {
   assert.equal(closed, true);
   assert.match(getOutput(), /No batches found/);
 });
+
+test('BatchDetailPane shows preflight and multi-line review summaries, and BatchPlanPane (i) scrolls full context', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const req = createRequire(join(ROOT, 'ui', 'views', 'batch.mjs'));
+  const React = await import(pathToFileURL(req.resolve('react')).href);
+  const { render } = await import(pathToFileURL(req.resolve('ink')).href);
+  const { BatchView } = await import(pathToFileURL(join(ROOT, 'ui', 'views', 'batch.mjs')).href);
+
+  const db = createFixture();
+  const now = '2026-12-02T20:00:00Z';
+  const preflight = JSON.stringify({
+    changedFiles: ['ui/views/batch.mjs', 'src/app/views/batch.mjs'],
+    insertions: 42,
+    deletions: 7,
+    verifyPassed: true,
+    verifyCommand: 'node --test test/ui-batch-view.test.mjs',
+  });
+  const batchId = Number(
+    db
+      .prepare(
+        `INSERT INTO batches (goal_id, source_session_id, title, project, repo_root, base_branch, integration_branch, status, max_concurrency, created_at, updated_at, expected_result, preflight_json, risk_tier)
+         VALUES (7, 'sess-pf', 'Context Evaluation', 'relie-core', '/repo', 'main', 'relie/batch-pf', 'completed', 2, ?, ?, 'Full batch context is readable.', ?, 'low')`,
+      )
+      .run(now, now, preflight).lastInsertRowid,
+  );
+
+  db.prepare(
+    `INSERT INTO batch_tasks (batch_id, ord, wave, title, prompt, engine, model, status, owned_files, expected_outcome, error, created_at, updated_at)
+     VALUES (?, 0, 1, 'Render preflight', 'Render preflight stats and multi-line reviews in BatchDetailPane', 'claude', 'sonnet', 'failed', '["ui/views/batch.mjs"]', 'Preflight stats appear', 'Timed out running verify', ?, ?)`,
+  ).run(batchId, now, now);
+
+  db.prepare(
+    `INSERT INTO batch_reviews (batch_id, round, profile, status, verdict, summary, created_at, updated_at)
+     VALUES (?, 1, 'two-stage', 'completed', 'changes_requested', 'First review line.\nSecond review line with details.', ?, ?)`,
+  ).run(batchId, now, now);
+
+  const { stdout, stdin, getOutput } = createStreams(110, 22);
+  let instance;
+  instance = render(
+    React.createElement(BatchView, {
+      db,
+      goalId: 7,
+      onClose: () => instance?.unmount(),
+      width: 110,
+      height: 22,
+    }),
+    { stdout, stdin },
+  );
+
+  await new Promise((r) => setTimeout(r, 80));
+  const detailOut = getOutput();
+  assert.match(detailOut, /Preflight: 2 file\(s\) · \+42 -7 · verify ✓/);
+  assert.match(detailOut, /First review line\./);
+  assert.match(detailOut, /Second review line with details\./);
+
+  // Open BatchPlanPane with 'i'
+  stdin.write('i');
+  await new Promise((r) => setTimeout(r, 60));
+  const planOut = getOutput();
+  assert.match(planOut, /lines 1-\d+\/\d+/);
+  assert.match(planOut, /Full batch context is readable\./);
+  assert.match(planOut, /Verify command: node --test/);
+  assert.match(planOut, /Reviews \(1\)/);
+  assert.match(planOut, /Timed out running verify/);
+  assert.match(planOut, /Render preflight stats and multi-line reviews/);
+
+  // Scroll down with j and PgDn, then close with i and q
+  stdin.write('j');
+  await new Promise((r) => setTimeout(r, 40));
+  stdin.write('\x1b[6~');
+  await new Promise((r) => setTimeout(r, 40));
+  stdin.write('i');
+  await new Promise((r) => setTimeout(r, 40));
+  stdin.write('q');
+
+  await instance.waitUntilExit();
+  db.close();
+});

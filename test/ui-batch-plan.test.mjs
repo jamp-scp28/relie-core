@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createFixture } from './fixtures/schema.mjs';
 import { stripAnsi } from '../src/app/markdown.mjs';
 import { listBatchPlans } from '../src/app/batch-draft.mjs';
+import { batchDraftKey, renderBatchDraft } from '../src/app/views/batch.mjs';
 import { addGoal } from '../src/infra/db/goals.mjs';
 import { saveTurnProposals } from '../src/infra/db/board.mjs';
 import { addTurn, createSession, setStatus } from '../src/infra/db/sessions.mjs';
@@ -338,6 +339,98 @@ test('a finished batch can be reviewed, fixed and merged from the batches window
     assert.doesNotMatch(app.frame(), /M: merge/, 'a merged batch has nothing left to run');
   } finally {
     await app.press('\x1b');
+    await app.quit();
+    db.close();
+  }
+});
+
+test('batchDraftKey and renderBatchDraft support scrollable full-detail inspection', () => {
+  const draft = {
+    title: 'Long Draft',
+    concurrency: 2,
+    expectedResult: 'Line 1\nLine 2\nLine 3\nLine 4',
+    tasks: [
+      { title: 'Task A', wave: 1, prompt: 'Do task A thoroughly', ownedFiles: ['a.mjs'], expectedOutcome: 'A works' },
+      { title: 'Task B', wave: 2, prompt: 'Do task B thoroughly', ownedFiles: ['b.mjs'], expectedOutcome: 'B works' },
+    ],
+  };
+  let state = { draft, cursor: 0, expanded: false, scroll: 0, pageSize: 4, maxScroll: 10 };
+  state = batchDraftKey(state, 'i').state;
+  assert.equal(state.expanded, true);
+  assert.equal(state.scroll, 0);
+
+  state = batchDraftKey(state, 'j').state;
+  assert.equal(state.scroll, 1);
+  state = batchDraftKey(state, '\x1b[6~').state; // PgDn
+  assert.equal(state.scroll, 5);
+  state = batchDraftKey(state, '\x1b[5~').state; // PgUp
+  assert.equal(state.scroll, 1);
+  state = batchDraftKey(state, 'k').state;
+  assert.equal(state.scroll, 0);
+
+  const unclipped = stripAnsi(renderBatchDraft({ draft, cursor: 0, expanded: true, width: 80, height: null, chrome: false }));
+  assert.match(unclipped, /Line 4/);
+  assert.match(unclipped, /Do task A thoroughly/);
+  assert.match(unclipped, /Do task B thoroughly/);
+
+  // Esc exits inspection mode without cancelling the draft
+  const afterEsc = batchDraftKey(state, 'escape');
+  assert.equal(afterEsc.intent, null);
+  assert.equal(afterEsc.state.expanded, false);
+});
+
+test('BatchDraftPane supports scrollable full-detail inspection via i + j/k/PgUp/PgDn', { skip }, async () => {
+  const db = createFixture();
+  const goalId = addGoal(db, { title: 'Long plan goal', project: 'relie-core' });
+  createSession(db, { id: 'sess-long', title: 'Long plan', engine: 'claude', project: 'relie-core', goalId, status: 'idle' });
+  const longPlan = `### Expected Result
+- Point one of the expected result.
+- Point two of the expected result.
+- Point three of the expected result.
+
+| Wave | Task | Owned Files | Expected Outcome | Verification |
+| :--- | :--- | :--- | :--- | :--- |
+| Wave 1 | First long task | \`src/one.mjs\` | One works cleanly | \`node --test test/one.test.mjs\` |
+| Wave 2 | Second long task | \`src/two.mjs\` | Two works cleanly | \`node --test test/two.test.mjs\` |
+| Wave 3 | Third long task | \`src/three.mjs\` | Three works cleanly | \`node --test test/three.test.mjs\` |`;
+  addTurn(db, { session: 'sess-long', role: 'user', text: '/batch-plan long' });
+  addTurn(db, { session: 'sess-long', role: 'assistant', text: longPlan });
+  saveTurnProposals(db, {
+    sessionId: 'sess-long',
+    steps: [
+      '[Wave 1] First long task in src/one.mjs',
+      '[Wave 2] Second long task in src/two.mjs',
+      '[Wave 3] Third long task in src/three.mjs',
+    ],
+  });
+
+  const app = await startCockpit(db, {}, { columns: 120, rows: 16 });
+  try {
+    await app.press('B', '\r');
+    assert.match(app.frame(), /i: details/);
+
+    // Enter full-detail inspection
+    await app.press('i');
+    assert.match(app.frame(), /j\/k PgUp\/PgDn: scroll · i\/Esc: back · lines 1-/);
+    const topRange = app.frame().match(/lines (\d+)-(\d+)\/(\d+)/);
+    assert.ok(topRange, 'lines X-Y/Z indicator should be visible');
+
+    // Scroll down with PgDn and verify start line increased
+    await app.press('\x1b[6~');
+    const scrolledRange = app.frame().match(/lines (\d+)-(\d+)\/(\d+)/);
+    assert.ok(scrolledRange && Number(scrolledRange[1]) > 1, 'PgDn should advance scroll offset');
+    assert.match(app.frame(), /Three works cleanly/);
+
+    // Scroll back up with PgUp
+    await app.press('\x1b[5~');
+    const backRange = app.frame().match(/lines (\d+)-(\d+)\/(\d+)/);
+    assert.equal(Number(backRange?.[1]), 1);
+
+    // Exit inspection back to draft
+    await app.press('i');
+    assert.match(app.frame(), /Enter: launch · Esc: back/);
+  } finally {
+    await app.press('\x1b', '\x1b');
     await app.quit();
     db.close();
   }
