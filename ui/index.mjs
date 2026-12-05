@@ -23,6 +23,124 @@ import { RESET_KEY_MODES } from '../src/app/input.mjs';
 
 export const TABS = Object.freeze(['goals', 'config', 'files']);
 
+const HELP_SECTIONS = Object.freeze([
+  {
+    title: 'Global',
+    entries: [
+      ['1-3 / Tab', 'goals · config · files'],
+      ['A / B', 'approvals / batches'],
+      ['0 / r', 'MAIN goal · refresh'],
+      ['? / q', 'help · quit'],
+    ],
+  },
+  {
+    title: 'Goals list',
+    entries: [
+      ['j/k', 'move selection'],
+      ['Enter', 'open goal'],
+      ['l / →', 'focus goal pane'],
+      ['p / s', 'project / status'],
+      ['c', 'clear filters'],
+      ['g / m', 'group · sessions list'],
+      ['z', 'collapse pane'],
+      ['n / S', 'new goal / session'],
+      ['P', 'pin goal to MAIN'],
+    ],
+  },
+  {
+    title: 'Goal overview',
+    entries: [
+      ['1-5', 'overview · batches · notes · gates · tasks'],
+      ['j/k', 'hop gates / sessions'],
+      ['Enter / v', 'open chat'],
+      ['x', 'dismiss session / gate'],
+      ['n / S', 'launch session'],
+      ['a', 'approve gate / autopilot'],
+      ['u', 'pause / resume goal'],
+      ['y / X', 'run / dismiss pending'],
+      ['d / x', 'done / drop (y)'],
+      ['r', 'reopen closed goal'],
+      ['e / R', 'done when / rules'],
+      ['P / L', 'pin / attach loop'],
+      ['w', 'open batch plan'],
+      ['h / Esc', 'back to list'],
+    ],
+  },
+]);
+
+function HelpSection({ section, width }) {
+  return h(
+    Box,
+    { flexDirection: 'column', width, overflow: 'hidden' },
+    h(Text, { bold: true, color: THEME.accent, wrap: 'truncate-end' }, section.title),
+    section.entries.map(([key, label]) =>
+      h(
+        Text,
+        { key: `${key}:${label}`, wrap: 'wrap' },
+        h(Text, { color: THEME.accent, bold: true }, key.padEnd(10)),
+        h(Text, { color: THEME.textDim }, label),
+      ),
+    ),
+  );
+}
+
+function HelpView({ onClose, onQuit, width = 80, height = 20 }) {
+  // The overlay owns input while it is visible; the shell's key handler is paused.
+  useInput((input, key) => {
+    if (input === 'q' && !key.ctrl && !key.meta) {
+      onQuit?.();
+      return;
+    }
+    if (key.escape || input === '?') onClose?.();
+  });
+
+  const innerWidth = Math.max(20, width - 4);
+  const twoColumns = innerWidth >= 76;
+  const columnWidth = twoColumns ? Math.floor((innerWidth - SPACING.gap) / 2) : innerWidth;
+  // The section list is too wide for a 37-col column, so abbreviate it there.
+  const sections =
+    columnWidth < 50
+      ? HELP_SECTIONS.map((section) => ({
+          ...section,
+          entries: section.entries.map(([key, label]) =>
+            key === '1-5' ? [key, 'overview → tasks'] : [key, label],
+          ),
+        }))
+      : HELP_SECTIONS;
+  const leftSections = twoColumns ? sections.slice(0, 2) : sections;
+  const rightSections = twoColumns ? sections.slice(2) : [];
+
+  return h(
+    Box,
+    {
+      flexDirection: 'column',
+      width,
+      height,
+      overflow: 'hidden',
+      borderStyle: 'round',
+      borderColor: THEME.accent,
+      paddingX: SPACING.panelPaddingX,
+    },
+    h(
+      Box,
+      { flexDirection: 'row', gap: SPACING.gap, flexShrink: 0 },
+      h(
+        Box,
+        { flexDirection: 'column', width: columnWidth, overflow: 'hidden' },
+        leftSections.map((section) => h(HelpSection, { key: section.title, section, width: columnWidth })),
+      ),
+      twoColumns
+        ? h(
+            Box,
+            { flexDirection: 'column', width: columnWidth, overflow: 'hidden' },
+            rightSections.map((section) => h(HelpSection, { key: section.title, section, width: columnWidth })),
+          )
+        : null,
+    ),
+    h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, '? / Esc: close · q: quit'),
+  );
+}
+
 function truncateText(str, max) {
   if (!str) return '';
   const single = String(str).replace(/\s+/g, ' ').trim();
@@ -72,29 +190,54 @@ function loadSnapshot(db, workspace) {
 
 function Header({ workspace, tab, overlay, mode, counts, cols }) {
   const showWorkspace = cols >= 120 && workspace;
+  // Only non-zero counts are worth the space; zeros are dropped so the status fits at 80 cols.
   const statusItems = [
     { key: 'working', label: 'working', count: counts.working ?? 0 },
     { key: 'waiting', label: 'waiting', count: counts.waiting ?? 0 },
     { key: 'open', label: 'open', count: counts.open ?? 0 },
-  ];
-  if ((counts.blocked ?? 0) > 0) {
-    statusItems.push({ key: 'blocked', label: 'blocked', count: counts.blocked });
-  }
+    { key: 'blocked', label: 'blocked', count: counts.blocked ?? 0 },
+  ].filter((item) => item.count > 0);
 
+  // Four header densities: full labels + counts, labels only, bare keys, then numbers only.
+  const wide = cols >= 80;
+  const mid = cols >= 66;
+  const tiny = cols < 32;
   const tabLabels = TABS.map((t, i) => {
+    if (tiny) return `${i + 1}`;
+    if (!wide) return mid ? ` ${i + 1}:${t} ` : `${i + 1}:${t}`;
     const count = t === 'goals' ? counts.goals : null;
     return count != null ? ` ${i + 1}:${t} (${count}) ` : ` ${i + 1}:${t} `;
   });
-  const approvalsLabel = ` A:approvals (${counts.approvals}) `;
+  const approvalsLabel = wide
+    ? ` A:approvals (${counts.approvals}) `
+    : mid
+      ? ' A:approvals '
+      : 'A';
   const plans = counts.batchPlans ?? 0;
-  const batchesLabel = plans > 0 ? ` B:batches (${plans} to launch) ` : ' B:batches ';
+  const batchesLabel = wide
+    ? plans > 0
+      ? ` B:batches (${plans} to launch) `
+      : ' B:batches '
+    : mid
+      ? ' B:batches '
+      : 'B';
 
-  // Keep the tabs readable on narrow terminals: drop the status counts, then the brand, then the gaps.
+  // Keep the tabs readable on narrow terminals: drop the brand for status, then status, then the gaps.
   const nav = [...tabLabels, '│', approvalsLabel, batchesLabel];
   const widthOf = (parts) => parts.join(' ').length;
   const statusLabels = statusItems.map((item) => `${STATUS_GLYPHS[item.key] ?? '·'}${item.count}`);
-  const showStatus = widthOf(['relie-ui', ...nav, ...statusLabels]) <= cols;
-  const showBrand = widthOf(['relie-ui', ...nav]) <= cols;
+  const hasStatus = statusLabels.length > 0;
+  let showStatus = false;
+  let showBrand = false;
+  if (hasStatus && widthOf(['relie-ui', ...nav, ...statusLabels]) <= cols) {
+    showStatus = true;
+    showBrand = true;
+  } else if (hasStatus && widthOf([...nav, ...statusLabels]) <= cols) {
+    // Drop the brand before dropping useful counts.
+    showStatus = true;
+  } else {
+    showBrand = widthOf(['relie-ui', ...nav]) <= cols;
+  }
   const gap = widthOf(nav) <= cols ? SPACING.gap : 0;
 
   return h(
@@ -639,6 +782,10 @@ function CockpitApp({
         setOverlay('batch');
         return;
       }
+      if (input === '?') {
+        setOverlay('help');
+        return;
+      }
       if (input === 'r') {
         refresh();
         setStatusMessage('Refreshed.');
@@ -655,7 +802,14 @@ function CockpitApp({
   const bodyHeight = Math.max(1, renderHeight - 3);
 
   let body;
-  if (overlay === 'approvals') {
+  if (overlay === 'help') {
+    body = h(HelpView, {
+      onClose: () => setOverlay(null),
+      onQuit: exit,
+      width: cols,
+      height: bodyHeight,
+    });
+  } else if (overlay === 'approvals') {
     body = h(ApprovalsView, {
       workspace,
       proposals: data.proposals,
@@ -740,17 +894,70 @@ function CockpitApp({
     return { working, waiting, open, blocked };
   }, [data.goals]);
 
-  const keybinds = [
-    // Inside a goal the number keys pick the goal's sections, not the top tabs.
-    ...(tab === 'goals' && goalRightFocused
-      ? [['1-5', 'sections'], ['Tab', 'tabs']]
-      : [['1-3/Tab', 'tabs']]),
-    ...(pinnedGoalIds.length > 0 ? [['0', 'main']] : []),
-    ['A', 'approvals'],
-    ['B', 'batches'],
-    ...(cols >= 90 ? [['r', 'refresh']] : []),
-    ['q', 'quit'],
+  // Inside a goal the number keys pick the goal's sections, not the top tabs.
+  const focusBinds =
+    tab === 'goals' && goalRightFocused ? [['1-5', 'sections'], ['Tab', 'tabs']] : [['1-3/Tab', 'tabs']];
+  const pinBinds = pinnedGoalIds.length > 0 ? [['0', 'main']] : [];
+  // Fallback sets, richest first: the first that fits the available width wins.
+  const keybindCandidates = [
+    [...focusBinds, ...pinBinds, ['A', 'approvals'], ['B', 'batches'], ...(cols >= 90 ? [['r', 'refresh']] : []), ['?', 'help'], ['q', 'quit']],
+    [...focusBinds, ...pinBinds, ['A', 'appr'], ['B', 'batch'], ...(cols >= 90 ? [['r', 'refresh']] : []), ['?', 'help'], ['q', 'quit']],
+    [
+      tab === 'goals' && goalRightFocused ? ['1-5', 'sect'] : ['1-3', 'tabs'],
+      ...pinBinds,
+      ['A', 'appr'],
+      ['B', 'batch'],
+      ['?', 'help'],
+      ['q', 'quit'],
+    ],
+    [tab === 'goals' && goalRightFocused ? ['1-5', 'sect'] : ['1-3', 'tabs'], ['?', 'help'], ['q', 'quit']],
+    [['?', 'help'], ['q', 'quit']],
   ];
+  const keybindWidth = (binds) =>
+    binds.reduce((sum, [key, label], idx) => sum + key.length + 1 + label.length + (idx > 0 ? 3 : 0), 0);
+  const footerWidth = Math.max(20, cols - SPACING.panelPaddingX * 2);
+  const versionText = `${mode} · v${version}`;
+  const plainStatus = statusMessage ? truncateText(statusMessage, 1000) : '';
+  const statusWidth = plainStatus ? plainStatus.length + SPACING.md : 0;
+  const fitsFooter = (binds, withVersion = true) =>
+    keybindWidth(binds) +
+      (withVersion ? versionText.length + SPACING.md : 0) +
+      statusWidth <=
+    footerWidth;
+  // Feedback outranks the version tag: drop the version before hiding a status
+  // message, and drop keybinds before either. Only hide feedback when even the
+  // minimal footer has no room for it.
+  let keybinds = keybindCandidates[keybindCandidates.length - 1];
+  let showVersion = false;
+  let footerFits = false;
+  for (const candidate of keybindCandidates) {
+    keybinds = candidate;
+    if (fitsFooter(candidate, true)) {
+      showVersion = true;
+      footerFits = true;
+      break;
+    }
+    if (fitsFooter(candidate, false)) {
+      footerFits = true;
+      break;
+    }
+  }
+  if (!footerFits) {
+    for (const candidate of keybindCandidates) {
+      keybinds = candidate;
+      if (fitsFooter(candidate, true)) {
+        showVersion = true;
+        break;
+      }
+      if (fitsFooter(candidate, false)) break;
+    }
+  }
+
+  const keybindUsed = keybindWidth(keybinds);
+  const statusBudget = footerWidth - keybindUsed - (showVersion ? versionText.length + SPACING.md : 0);
+  // Hide feedback rather than clipping it with an ellipsis on narrow terminals.
+  const visibleStatus = plainStatus && plainStatus.length <= statusBudget ? plainStatus : '';
+  const rightParts = [visibleStatus, showVersion ? versionText : ''].filter(Boolean);
 
   return h(
     Box,
@@ -785,8 +992,17 @@ function CockpitApp({
       h(
         Box,
         { gap: SPACING.md },
-        statusMessage ? h(Text, { color: THEME.success, wrap: 'truncate-end' }, truncateText(statusMessage, 28)) : null,
-        h(Text, { color: THEME.textDim, wrap: 'truncate-end' }, `${mode} · v${version}`),
+        rightParts.map((part, idx) =>
+          h(
+            Text,
+            {
+              key: `right-${idx}`,
+              color: idx === 0 && part === visibleStatus ? THEME.success : THEME.textDim,
+              wrap: 'truncate-end',
+            },
+            part,
+          ),
+        ),
       ),
     ),
   );

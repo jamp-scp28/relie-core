@@ -19,6 +19,9 @@ export const THEME = Object.freeze({
   info: '#7DD3FC',
   muted: '#64748B',
 
+  attention: '#FBBF24',
+  subtle: '#64748B',
+
   activeText: '#F1F5F9',
   activeBorder: '#7DD3FC',
   focusBorder: '#7DD3FC',
@@ -71,6 +74,16 @@ export const STATUS_GLYPHS = Object.freeze({
   dropped: '–',
   cancelled: '–',
   aborted: '–',
+});
+
+/**
+ * Marker for finished sessions the user has not opened yet. Uses a distinct
+ * glyph from STATUS_GLYPHS.working ('●') so "unseen" is not mistaken for
+ * "working" without relying on color.
+ */
+export const UNSEEN_INDICATOR = Object.freeze({
+  symbol: '◆',
+  color: THEME.attention,
 });
 
 const STATUS_COLOR_MAP = Object.freeze({

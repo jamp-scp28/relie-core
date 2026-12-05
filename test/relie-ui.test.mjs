@@ -612,7 +612,7 @@ test('Sessions in goals use compact status indicators, sort newest first, track 
     const plain = stripAnsi(getOutput());
     assert.ok(!plain.includes('[idle]'), 'goal overview sessions should not render verbose [idle] text');
     assert.ok(!plain.includes('[running]'), 'goal overview sessions should not render verbose [running] text');
-    assert.match(plain, /● 1 new/, 'unseen finished session count should appear in overview');
+    assert.match(plain, /◆ 1 new/, 'unseen finished session count should appear in overview');
     assert.ok(
       plain.indexOf('Newest Finished Session') < plain.indexOf('Older Idle Session'),
       'newest session should be sorted first in goal overview',
@@ -806,6 +806,170 @@ test('ui/index.mjs keeps the tabs, chat and composer readable at 80x24', async (
   assert.match(output, /Transcript \(1 turns\) +PgUp/);
   assert.match(output, /\[e\] Engine:/);
   assert.match(output, /\[m\] Model:/);
+});
+
+test('GoalsView overview renders attention, live sessions, and collapsed context zones in order', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const { stripAnsi } = await import(pathToFileURL(join(ROOT, 'src', 'app', 'markdown.mjs')).href);
+
+  const db = createFixture();
+  const now = '2026-12-03T12:00:00.000Z';
+  const goalId = addGoal(db, {
+    title: 'Zone Order Goal',
+    project: 'relie-core',
+    doneWhen: 'Ships green',
+    rules: 'Stay focused',
+  });
+  createSession(db, { id: 'sess-zone-1', title: 'Zone Live Session', engine: 'claude', project: 'relie-core', goalId });
+  db.prepare(
+    `INSERT INTO proposals (session_id, text, created_at, goal_id, kind)
+     VALUES ('sess-zone-1', '[Gate] Approve the deploy', ?, ?, 'gate')`,
+  ).run(now, goalId);
+  db.prepare(
+    `INSERT INTO tasks (title, goal_id, priority, created_at)
+     VALUES ('Zone open task', ?, 2, ?)`,
+  ).run(goalId, now);
+
+  const { stdout, stdin, getOutput } = makeInkStreams(160, 32);
+  const p = runInkCockpit({
+    db,
+    workspace: ROOT,
+    tab: 'goals',
+    mode: 'standalone',
+    api: { isStandalone: true },
+    stdout,
+    stdin,
+  });
+  sendKeys(stdin, ['q']);
+  await p;
+  db.close();
+
+  const plain = stripAnsi(getOutput());
+  // Zone 1 (attention): one Next strip folding metrics + blocker + pending, then gates.
+  assert.match(plain, /Next  ⚑ 1 gate: \[Gate\] Approve the deploy/);
+  assert.match(plain, /OPEN GATES \(1\)/);
+  // Zone 2 (live sessions) and its tasks.
+  assert.match(plain, /SESSIONS \(1\)/);
+  assert.match(plain, /Zone Live Session/);
+  assert.match(plain, /TASKS \(1\/1\)/);
+  assert.match(plain, /Zone open task/);
+  // Zone 3 (collapsed context): single-line DONE WHEN / RULES.
+  assert.match(plain, /DONE WHEN  Ships green/);
+  assert.match(plain, /RULES  Stay focused/);
+
+  const zoneAnchors = [
+    'Next  ⚑',
+    'OPEN GATES (1)',
+    'SESSIONS (1)',
+    'TASKS (1/1)',
+    'DONE WHEN  Ships green',
+    'RULES  Stay focused',
+  ];
+  for (const anchor of zoneAnchors) assert.ok(plain.includes(anchor), `missing overview anchor: ${anchor}`);
+  for (let i = 1; i < zoneAnchors.length; i += 1) {
+    assert.ok(
+      plain.indexOf(zoneAnchors[i - 1]) < plain.indexOf(zoneAnchors[i]),
+      `${zoneAnchors[i - 1]} should render before ${zoneAnchors[i]}`,
+    );
+  }
+  assert.doesNotMatch(plain, /PENDING/, 'the old metrics/pending block is folded into the Next strip');
+});
+
+test('GoalsView overview stays compact and unclipped at 80x24', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const { stripAnsi } = await import(pathToFileURL(join(ROOT, 'src', 'app', 'markdown.mjs')).href);
+
+  const db = createFixture();
+  const now = '2026-12-03T12:00:00.000Z';
+  const goalId = addGoal(db, {
+    title: 'Compact Zone Goal',
+    project: 'relie-core',
+    doneWhen: 'No clipping',
+    rules: 'Keep it short',
+  });
+  createSession(db, { id: 'sess-compact-1', title: 'Compact Session', engine: 'claude', project: 'relie-core', goalId });
+  db.prepare(
+    `INSERT INTO tasks (title, goal_id, priority, created_at)
+     VALUES ('Compact task', ?, 2, ?)`,
+  ).run(goalId, now);
+
+  const { stdout, stdin, getOutput } = makeInkStreams(80, 24);
+  const p = runInkCockpit({
+    db,
+    workspace: ROOT,
+    tab: 'goals',
+    mode: 'standalone',
+    api: { isStandalone: true },
+    stdout,
+    stdin,
+  });
+  sendKeys(stdin, ['q']);
+  await p;
+  db.close();
+
+  const plain = stripAnsi(getOutput());
+  const lines = plain.split('\n');
+  for (const line of lines) {
+    assert.ok([...line].length <= 80, `rendered line exceeds 80 columns: ${JSON.stringify(line)}`);
+  }
+
+  // Compact keeps every zone visible: attention, live sessions, tasks, and
+  // the collapsed context lines, while dropping the separate notes block.
+  assert.match(plain, /Next/);
+  assert.match(plain, /SESSIONS \(1\)/);
+  assert.match(plain, /Compact Session/);
+  assert.match(plain, /TASKS \(1\/1\)/);
+  assert.match(plain, /DONE WHEN  No clipping/);
+  assert.match(plain, /RULES  Keep it short/);
+  assert.doesNotMatch(plain, /NOTES \(/);
+});
+
+test('ui/index.mjs opens the ? help overlay with every key section and closes with Esc', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const { stripAnsi } = await import(pathToFileURL(join(ROOT, 'src', 'app', 'markdown.mjs')).href);
+
+  const db = createFixture();
+  addGoal(db, { title: 'Help Goal', project: 'relie-core' });
+
+  const { stdout, stdin, getOutput } = makeInkStreams(120, 32);
+  const p = runInkCockpit({
+    db,
+    workspace: ROOT,
+    tab: 'goals',
+    mode: 'standalone',
+    api: { isStandalone: true },
+    stdout,
+    stdin,
+  });
+  // ?: open help -> Esc: close it -> 2: prove normal input resumed -> q: quit
+  sendKeys(stdin, ['?', '\x1B', '2', 'q'], 120);
+  await p;
+  db.close();
+
+  const plain = stripAnsi(getOutput());
+  assert.match(plain, /Global/);
+  assert.match(plain, /Goals list/);
+  assert.match(plain, /Goal overview/);
+  assert.match(plain, /goals · config · files/);
+  assert.match(plain, /overview · batches · notes · gates · tasks/);
+  assert.match(plain, /\? \/ Esc: close/);
+  assert.match(plain, /\? help/, 'footer advertises the help overlay');
+  assert.match(plain, /Settings/, 'Esc should close help and restore normal tab navigation');
 });
 
 test('closed goals are one filter press away and keep r:reopen visible while a session row is selected', async (t) => {
