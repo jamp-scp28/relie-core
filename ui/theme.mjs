@@ -24,7 +24,10 @@ export const THEME = Object.freeze({
 
   activeText: '#F1F5F9',
   activeBorder: '#7DD3FC',
+  // The active pane's border is a step brighter than a resting panel border.
   focusBorder: '#7DD3FC',
+  // Engine/model labels are context, not alerts: keep them quiet and readable.
+  modelMuted: '#64748B',
 });
 
 export const BORDERS = Object.freeze({
@@ -53,21 +56,21 @@ export const STATUS_GLYPHS = Object.freeze({
   running: '●',
   active: '●',
   open: '○',
-  idle: '○',
+  idle: '◦',
   waiting: '◐',
   paused: '◐',
   reviewing: '◐',
   pending: '◌',
   queued: '◌',
   reopened: '↻',
-  done: '✓',
-  completed: '✓',
-  passed: '✓',
-  approved: '✓',
-  merged: '✓',
+  done: '◆',
+  completed: '◆',
+  passed: '◆',
+  approved: '◆',
+  merged: '◆',
   closed: '·',
   draft: '·',
-  blocked: '✕',
+  blocked: '▲',
   failed: '✕',
   error: '✕',
   rejected: '✕',
