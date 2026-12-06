@@ -4,6 +4,7 @@ import React, { createElement as h, useEffect, useMemo, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { listDir, readPreview, searchText, walkFiles } from '../../src/infra/fs-browse.mjs';
 import { BORDERS, THEME } from '../theme.mjs';
+import { isPaletteToggleKey } from './palette.mjs';
 
 function resolveRoot(workspace) {
   if (typeof workspace !== 'string' || !workspace) return '';
@@ -260,6 +261,7 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
   }, [mode, previewTarget?.path, previewTarget?.line, previewBodyLines]);
 
   useInput((input, key) => {
+    if (isPaletteToggleKey(input, key)) return;
     if (mode === 'find' || mode === 'search') {
       if (key.escape) {
         setMode('browse');
@@ -305,12 +307,13 @@ export function FilesView({ workspace, onInputCapture, width = 100, height = 22 
         setSelectedIdx(0);
         return;
       }
-      if (input && !key.ctrl && !key.meta) {
+      if (input && !key.ctrl && !key.meta && input !== '\x0b') {
         setQuery((q) => q + input);
         setSelectedIdx(0);
       }
       return;
     }
+    if (key.ctrl || (key.meta && !key.escape)) return;
 
     // Browse mode: preview pane focused
     if (focus === 'preview') {

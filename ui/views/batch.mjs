@@ -4,6 +4,7 @@ import { getBatch, listBatches } from '../../src/infra/db/batches.mjs';
 import { summarizeBatch } from '../../src/domain/batches.mjs';
 import { listBatchPlans, openBatchDraft, readSourcePlan, withPlan } from '../../src/app/batch-draft.mjs';
 import {
+  allocateDetailBudget,
   batchDraftKey,
   batchLaunchRequest,
   capLines,
@@ -107,23 +108,48 @@ const heading = (text, color = THEME.accent) => ({ text, color, bold: true });
 /** Rows of text that each take exactly one line, so a pane can budget its height. */
 function renderLines(lines) {
   return lines.map((line, i) => {
-    const { text, color = THEME.text, bold = false } = typeof line === 'string' ? { text: line } : line;
-    return h(Text, { key: `line-${i}`, color, bold, wrap: 'truncate-end' }, text || ' ');
+    if (typeof line === 'string') {
+      return h(Text, { key: `line-${i}`, color: THEME.text, wrap: 'truncate-end' }, line || ' ');
+    }
+    const { label, labelColor = THEME.accent, labelBold = true, text, color = THEME.text, bold = false } = line;
+    return h(
+      Text,
+      { key: `line-${i}`, color, bold, wrap: 'truncate-end' },
+      label ? h(Text, { color: labelColor, bold: labelBold }, label) : null,
+      text || (label ? '' : ' '),
+    );
   });
 }
 
 function expectedLines(batch, width) {
-  const body = wrapText(batch?.expectedResult, width);
-  return body.length > 0 ? [heading('Expected result'), ...body] : [];
+  const raw = String(batch?.expectedResult ?? '').trim();
+  if (!raw) return [];
+  const label = 'Expected: ';
+  const body = wrapText(raw, Math.max(20, width - label.length), '');
+  if (body.length === 0) return [];
+  return [
+    { label, labelColor: THEME.accent, text: body[0] },
+    ...body.slice(1).map((line) => `  ${line}`),
+  ];
 }
 
 function reviewSummaryLines(review, width) {
   if (!review) return [];
   const verdict = review.verdict || review.status || 'pending';
   const profile = review.profile ? ` (${review.profile})` : '';
-  const head = { text: `Review r${review.round} [${verdict}]${profile}:`, color: statusColor(verdict), bold: true };
-  const body = wrapText(review.summary, width, '  ');
-  return body.length > 0 ? [head, ...body] : [head];
+  const prefix = `Review r${review.round} [${verdict}]${profile}: `;
+  if (!String(review.summary ?? '').trim()) {
+    return [{ label: prefix.trimEnd(), labelColor: statusColor(verdict), text: '' }];
+  }
+  if (prefix.length > Math.max(16, width - 20)) {
+    const wrapped = wrapText(review.summary, width, '  ');
+    return [{ label: prefix.trimEnd(), labelColor: statusColor(verdict), text: '' }, ...wrapped];
+  }
+  const body = wrapText(review.summary, Math.max(20, width - prefix.length), '');
+  return [
+    { label: prefix, labelColor: statusColor(verdict), text: body[0] },
+    ...body.slice(1).map((line) => `  ${line}`),
+  ];
 }
 
 function preflightLines(pf, width) {
@@ -194,9 +220,13 @@ function BatchListPane({ batches, selectedIndex, focused, width, height }) {
     },
     h(
       Box,
-      { justifyContent: 'space-between' },
-      h(Text, { bold: true, color: focused ? THEME.accent : THEME.text }, `Batches (${batches.length})`),
-      h(Text, { color: THEME.textDim }, focused ? '[active]' : ''),
+      { justifyContent: 'space-between', flexWrap: 'nowrap' },
+      h(
+        Text,
+        { bold: true, color: focused ? THEME.accent : THEME.text, wrap: 'truncate-end' },
+        truncateText(`Batches (${batches.length})`, Math.max(4, width - 4 - (focused ? 9 : 0))),
+      ),
+      h(Text, { color: THEME.textDim, flexShrink: 0 }, focused ? '[active]' : ''),
     ),
     batches.length === 0
       ? h(Text, { color: THEME.textDim }, 'No batches found. Run /batch-plan in a session to draft one.')
@@ -225,17 +255,41 @@ function BatchListPane({ batches, selectedIndex, focused, width, height }) {
 
 /** The selected task under the list: what it should deliver, and with `expanded` how it ran. */
 function taskLines(task, width, expanded) {
+  if (!task) return [];
+  const errText = String(task.error ?? task.errorMessage ?? task.lastError ?? '').trim();
+  const errorLines = errText
+    ? wrapText(errText, Math.max(20, width - 10), '').map((text, i) => ({
+        label: i === 0 ? '  Error:  ' : '          ',
+        labelColor: THEME.error,
+        labelBold: i === 0,
+        text,
+        color: THEME.error,
+      }))
+    : [];
   const planned = taskDetailBlock(task, width, { withPrompt: expanded });
-  if (!expanded) return planned.length > 0 ? [heading('Selected task'), ...planned] : [];
   const engine = task.engine ? ` · ${task.model ? `${task.engine}/${task.model}` : task.engine}` : '';
-  const error = wrapText(task.error, width).map((text) => ({ text, color: THEME.error }));
+  const tag = task.wave != null && task.ord != null ? `w${task.wave}.${task.ord}` : `#${task.id}`;
+  if (!expanded) {
+    const title = truncateText(task.title || `Task #${task.id}`, Math.max(12, width - tag.length - 18));
+    const head = heading(`Selected ${tag} [${task.status}]: ${title}`, THEME.accent);
+    const body = [...errorLines, ...planned];
+    return body.length > 0 ? [head, ...body] : [head];
+  }
   return [
     heading(`Task #${task.id} [${task.status}]${engine}`, THEME.warning),
-    ...(error.length > 0 ? [heading('  Error:', THEME.error), ...error] : []),
+    ...errorLines,
     ...(task.branchName ? [{ text: `  Branch: ${task.branchName}`, color: THEME.textSecondary }] : []),
     ...(task.sessionId ? [{ text: `  Session: ${task.sessionId}`, color: THEME.textSecondary }] : []),
     ...planned,
   ];
+}
+
+function formatItemSummary(counts) {
+  const parts = [`${counts.done}/${counts.total} done`];
+  if (counts.running > 0) parts.push(`${counts.running} running`);
+  if (counts.pending > 0) parts.push(`${counts.pending} pending`);
+  if (counts.failed > 0) parts.push(`${counts.failed} failed`);
+  return parts.join(' · ');
 }
 
 function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, height }) {
@@ -263,31 +317,27 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
   const actionKeys = batchActionKeys(batch);
   const pfLine = preflightLine(batch.preflight);
   const riskTier = batch.riskTier ?? batch.preflight?.riskTier ?? batch.preflight?.risk ?? null;
-  const rawReview = latestReview ? reviewSummaryLines(latestReview, width - 4) : [];
+  const innerWidth = Math.max(20, width - 4);
+  const rawExpected = expectedLines(batch, innerWidth);
+  const rawReview = latestReview ? reviewSummaryLines(latestReview, innerWidth) : [];
+  const rawDetail = selectedTask ? taskLines(selectedTask, innerWidth, expandedTask) : [];
 
-  // Rows that don't fit overlap the ones above, so every block gets a share of the height: a few tasks
-  // first, then the review summary, selected task while browsing tasks, then the expected result.
-  const spacer = height < 16 ? 0 : 1;
-  const fixed = 7 + spacer + (pfLine ? 1 : 0) + (actionKeys.length > 0 ? 1 : 0);
+  // Fixed rows: 2 borders + 3 header lines + Items header + optional preflight + optional actions.
+  const fixed = 6 + (pfLine ? 1 : 0) + (actionKeys.length > 0 ? 1 : 0);
   const baseRoom = Math.max(1, height - fixed);
-  let spare = baseRoom - Math.max(1, Math.min(3, tasks.length));
-  const fit = (lines, max, hint) => {
-    const shown = max < 2 ? [] : capLines(lines, max, hint);
-    spare -= shown.length;
-    return shown;
-  };
-  const reviewShown =
-    rawReview.length > 0
-      ? spare >= 2
-        ? fit(rawReview, Math.min(spare, 4), ' · i: read all')
-        : rawReview.slice(0, 1)
-      : [];
-  const detail =
-    focused && selectedTask
-      ? fit(taskLines(selectedTask, width - 4, expandedTask), expandedTask ? spare : Math.min(spare, 6), expandedTask ? '' : ' · e expands')
-      : [];
-  const expected = fit(expectedLines(batch, width - 4), spare, ' · i: read all');
-  const visibleTasks = Math.max(1, baseRoom - reviewShown.length - detail.length - expected.length);
+  const budget = allocateDetailBudget({
+    available: baseRoom,
+    taskCount: tasks.length,
+    expectedCount: rawExpected.length,
+    reviewCount: rawReview.length,
+    detailCount: rawDetail.length,
+    expandedTask,
+  });
+
+  const expected = capLines(rawExpected, budget.expected, ' · i: read all');
+  const reviewShown = capLines(rawReview, budget.review, ' · i: read all');
+  const detail = capLines(rawDetail, budget.detail, expandedTask ? '' : ' · e expands');
+  const visibleTasks = Math.max(1, budget.tasks);
   const start = Math.max(
     0,
     Math.min(taskIndex - Math.floor(visibleTasks / 2), Math.max(0, tasks.length - visibleTasks)),
@@ -325,12 +375,8 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
         maxLine,
       ),
     ),
-    h(
-      Text,
-      { color: THEME.textDim, wrap: 'truncate-end' },
-      `Tasks: ${counts.done}/${counts.total} done · ${counts.running} running · ${counts.pending} pending · ${counts.failed} failed`,
-    ),
     pfLine ? h(Text, { wrap: 'truncate-end' }, pfLine) : null,
+    renderLines(expected),
     renderLines(reviewShown),
     actionKeys.length > 0
       ? h(
@@ -339,8 +385,15 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
           actionKeys.map((k) => `${k}: ${BATCH_ACTIONS[k].label}`).join(' · '),
         )
       : null,
-    renderLines(expected),
-    h(Box, { marginTop: spacer }, h(Text, { bold: true, color: focused ? THEME.accent : THEME.text }, `Items (${tasks.length}):`)),
+    h(
+      Box,
+      { marginTop: budget.spacer },
+      h(
+        Text,
+        { bold: true, color: focused ? THEME.accent : THEME.text, wrap: 'truncate-end' },
+        `Items (${tasks.length}) · ${formatItemSummary(counts)}:`,
+      ),
+    ),
     tasks.length === 0
       ? h(Text, { color: THEME.textDim }, 'No tasks in this batch.')
       : taskSlice.map((task, idx) => {
@@ -604,6 +657,7 @@ export function BatchView({
 
   useInput(
     (input, key) => {
+      if (key.ctrl || (key.meta && !key.escape) || input === '\x0b') return;
       if (planDraft) {
         const draftWithModels = { ...planDraft.draft, models: models ?? {} };
         const draftFrameHeight = Math.max(6, safeHeight - 4);

@@ -149,8 +149,75 @@ export function wrapText(text, width, indent = '  ') {
 /** Keeps the first `max` lines of a block, replacing the rest with a dim "… N more" line. */
 export function capLines(lines, max, hint = '') {
   if (!Number.isFinite(max) || lines.length <= max) return lines;
-  const keep = Math.max(1, max - 1);
+  if (max <= 0) return [];
+  if (max === 1) return [lines[0]];
+  const keep = max - 1;
   return [...lines.slice(0, keep), `${ANSI.dim}    … ${lines.length - keep} more line(s)${hint}${ANSI.reset}`];
+}
+
+/**
+ * Distributes `available` rows among `tasks`, `expected`, `review`, and `detail` so every
+ * non-empty section gets a readable share by default without starving expected result or task details.
+ */
+export function allocateDetailBudget({
+  available,
+  taskCount = 0,
+  expectedCount = 0,
+  reviewCount = 0,
+  detailCount = 0,
+  expandedTask = false,
+}) {
+  const room = Math.max(1, Number(available) || 1);
+  const desired = {
+    tasks: Math.max(1, taskCount),
+    expected: Math.max(0, expectedCount),
+    review: Math.max(0, reviewCount),
+    detail: Math.max(0, detailCount),
+  };
+
+  const totalDesired = desired.tasks + desired.expected + desired.review + desired.detail;
+  if (totalDesired <= room) {
+    return { ...desired, spacer: totalDesired + 1 <= room ? 1 : 0 };
+  }
+
+  const alloc = { tasks: 0, expected: 0, review: 0, detail: 0 };
+  let left = room;
+  const give = (key, target) => {
+    const add = Math.max(0, Math.min(left, target - alloc[key], desired[key] - alloc[key]));
+    alloc[key] += add;
+    left -= add;
+  };
+
+  give('tasks', 1);
+  give('expected', 1);
+  give('review', 1);
+  give('detail', 1);
+
+  give('tasks', 2);
+  give('review', 2);
+  give('expected', 2);
+  give('detail', 2);
+
+  const order = expandedTask
+    ? ['detail', 'tasks', 'review', 'expected']
+    : ['detail', 'expected', 'review', 'tasks'];
+  if (expandedTask) {
+    give('detail', desired.detail);
+  }
+  while (left > 0) {
+    let progressed = false;
+    for (const key of order) {
+      if (left <= 0) break;
+      if (alloc[key] < desired[key]) {
+        alloc[key] += 1;
+        left -= 1;
+        progressed = true;
+      }
+    }
+    if (!progressed) break;
+  }
+
+  return { ...alloc, spacer: 0 };
 }
 
 function expectedResultOf(obj) {

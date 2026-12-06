@@ -1,5 +1,6 @@
 import React, { createElement as h, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput, useStdout } from 'ink';
+import { isPaletteToggleKey } from './palette.mjs';
 import { osc52Copy } from '../../src/app/links.mjs';
 import { renderMarkdownCached } from '../../src/app/markdown.mjs';
 import {
@@ -743,6 +744,7 @@ export function SessionChatPane({
 
   useInput(
     (input, key) => {
+      if (isPaletteToggleKey(input, key)) return;
       const pageStep = Math.max(1, Math.floor(transcriptHeight / 2));
 
       if (key.pageUp || (key.ctrl && input === 'u')) {
@@ -793,7 +795,7 @@ export function SessionChatPane({
           return;
         }
         if (field.handleKey(input, key)) return;
-        if (input && !key.ctrl && !key.meta) {
+        if (input && !key.ctrl && !key.meta && input !== '\x0b') {
           if (
             input.length > 1 &&
             (extractLocalImagePath(input) || shouldOffloadPaste(draft.length, input))
@@ -812,6 +814,7 @@ export function SessionChatPane({
         }
         return;
       }
+      if (key.ctrl || (key.meta && !key.escape)) return;
 
       if (input === 'i' || input === 'c') {
         setComposing(true);
@@ -1066,6 +1069,7 @@ export function SessionsView({
 
   useInput(
     (input, key) => {
+      if (key.ctrl || (key.meta && !key.escape) || input === '\x0b') return;
       if (input === 'n') {
         if (typeof onNewSession === 'function') {
           onNewSession();

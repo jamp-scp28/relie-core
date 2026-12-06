@@ -2,6 +2,7 @@ import React, { createElement as h, useCallback, useEffect, useMemo, useState } 
 import { Box, Text, useInput } from 'ink';
 import { listPendingApprovals, writeApprovalAnswer } from '../../src/infra/approvals-store.mjs';
 import { THEME } from '../theme.mjs';
+import { isPaletteToggleKey } from './palette.mjs';
 
 function oneLine(value, max = 80) {
   const collapsed = String(value ?? '').trim().split(/\s+/).filter(Boolean).join(' ');
@@ -220,7 +221,7 @@ function ToolApprovalDetail({ item, replyMode, replyText }) {
 /**
  * Interactive Ink view for listing and answering pending tool approvals and AskUserQuestion prompts.
  */
-export function ApprovalsView({ workspace, proposals, onClose, onRefresh, width = 96, height = 24 }) {
+export function ApprovalsView({ workspace, proposals, onClose, onRefresh, onInputCapture = null, width = 96, height = 24 }) {
   const readApprovals = useCallback(() => {
     if (workspace) return listPendingApprovals(workspace);
     return Array.isArray(proposals) ? proposals : [];
@@ -234,6 +235,10 @@ export function ApprovalsView({ workspace, proposals, onClose, onRefresh, width 
   const [answers, setAnswers] = useState({});
   const [replyMode, setReplyMode] = useState(false);
   const [replyText, setReplyText] = useState('');
+  useEffect(() => {
+    onInputCapture?.(replyMode);
+  }, [replyMode, onInputCapture]);
+  useEffect(() => () => onInputCapture?.(false), [onInputCapture]);
   const [statusMessage, setStatusMessage] = useState('');
 
   useEffect(() => {
@@ -316,6 +321,7 @@ export function ApprovalsView({ workspace, proposals, onClose, onRefresh, width 
   );
 
   useInput((input, key) => {
+    if (isPaletteToggleKey(input, key)) return;
     if (replyMode) {
       if (key.escape) {
         setReplyMode(false);
@@ -344,11 +350,12 @@ export function ApprovalsView({ workspace, proposals, onClose, onRefresh, width 
         }
         return;
       }
-      if (input && !key.ctrl && !key.meta) {
+      if (input && !key.ctrl && !key.meta && input !== '\x0b') {
         setReplyText((prev) => `${prev}${input}`);
       }
       return;
     }
+    if (key.ctrl || (key.meta && !key.escape)) return;
 
     if (key.escape || input === 'q') {
       onClose?.();

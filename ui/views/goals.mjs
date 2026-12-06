@@ -1,6 +1,7 @@
 import { listEngineIds } from '../../src/domain/engines.mjs';
 import React, { createElement as h, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
+import { isPaletteToggleKey } from './palette.mjs';
 import { GOAL_STATUSES, canReopen, isClosed } from '../../src/domain/goals.mjs';
 import { goalNotes, listGoalGates } from '../../src/infra/db/goals.mjs';
 import { getSession, listGoalSessions } from '../../src/infra/db/sessions.mjs';
@@ -73,11 +74,28 @@ export function statusLabel(status) {
   return STATUS_LABELS[key] ?? key;
 }
 
-/** Muted engine/model label when a session exposes one. */
+const ENGINE_SHORT = Object.freeze({
+  claude: 'claude',
+  deepseek: 'ds',
+  agy: 'agy',
+  codex: 'codex',
+});
+
+const MODEL_COL_WIDTH = 14;
+const STATUS_COL_WIDTH = 15;
+
+/** Shortened, scannable engine/model badge for fixed-column session rows. */
 function engineTag(session) {
   if (!session) return 'cli';
-  const engine = session.engine || 'cli';
-  return session.model ? `${engine} · ${session.model}` : engine;
+  const rawEngine = String(session.engine || 'cli').trim().toLowerCase();
+  const engine = ENGINE_SHORT[rawEngine] ?? rawEngine;
+  const rawModel = session.model ? String(session.model).trim() : '';
+  if (!rawModel) return engine;
+  const prefix = `${rawEngine}-`;
+  const shortModel = rawModel.toLowerCase().startsWith(prefix)
+    ? rawModel.slice(prefix.length)
+    : rawModel;
+  return `${engine}·${shortModel}`;
 }
 
 function parseTimestamp(value) {
@@ -760,20 +778,25 @@ function renderSessionRow(
   },
 ) {
   const tag = engineTag(s);
-  const titleBudget = Math.max(6, lineWidth - 19 - tag.length);
+  const showModelCol = lineWidth >= 42;
+  const prefixLen = Array.from(prefix).length;
+  const titleBudget = showModelCol
+    ? Math.max(6, lineWidth - prefixLen - MODEL_COL_WIDTH - STATUS_COL_WIDTH - 2)
+    : Math.max(6, lineWidth - prefixLen - 16);
   const label = s.shortTitle || s.title || s.id;
   return h(
     Box,
     {
       key,
       height: 1,
+      width: lineWidth,
       overflow: 'hidden',
       justifyContent: 'space-between',
       backgroundColor: isSelected ? THEME.activeFill : undefined,
     },
     h(
       Box,
-      { flexShrink: 1, overflow: 'hidden' },
+      { flexGrow: 1, flexShrink: 1, overflow: 'hidden', marginRight: 1 },
       h(
         Text,
         {
@@ -784,12 +807,30 @@ function renderSessionRow(
         },
         h(Text, { color: isSelected ? THEME.accent : THEME.textDim, bold: isSelected }, prefix),
         truncateText(label, titleBudget),
-        h(Text, { color: isSelected ? modelSelectedColor : THEME.modelMuted }, ` ${tag}`),
       ),
     ),
+    showModelCol
+      ? h(
+          Box,
+          { width: MODEL_COL_WIDTH, flexShrink: 0, marginRight: 1, overflow: 'hidden' },
+          h(
+            Text,
+            {
+              color: isSelected ? modelSelectedColor : THEME.modelMuted,
+              backgroundColor: isSelected ? THEME.activeFill : undefined,
+              wrap: 'truncate-end',
+            },
+            truncateText(tag, MODEL_COL_WIDTH),
+          ),
+        )
+      : null,
     h(
       Box,
-      { flexShrink: 0, marginLeft: 1 },
+      {
+        ...(showModelCol ? { width: STATUS_COL_WIDTH, justifyContent: 'flex-end' } : null),
+        flexShrink: 0,
+        overflow: 'hidden',
+      },
       h(StatusIndicator, {
         status: s.status,
         ...(showUnseen ? { unseen } : null),
@@ -857,7 +898,7 @@ function SessionListPane({ groupedRows, selectedIndex, isFocused, isUnseen = nul
 function SectionTabs({ section, counts, compact = false }) {
   return h(
     Box,
-    { gap: compact ? 0 : SPACING.gap, flexWrap: 'nowrap' },
+    { gap: compact ? 1 : SPACING.gap, flexWrap: 'nowrap' },
     DRILLDOWN_SECTIONS.map((name, idx) => {
       const active = name === section;
       const count =
@@ -872,6 +913,7 @@ function SectionTabs({ section, counts, compact = false }) {
                 : 0;
       // Counts are useful only when non-zero; zero noise makes the strip hard to scan.
       const suffix = count > 0 ? `(${count})` : '';
+      const label = compact ? `${idx + 1}:${name}${suffix}` : ` ${idx + 1}:${name}${suffix} `;
       return h(
         Box,
         { key: name, flexShrink: 0 },
@@ -882,7 +924,7 @@ function SectionTabs({ section, counts, compact = false }) {
             color: active ? THEME.base : THEME.textDim,
             backgroundColor: active ? THEME.accent : undefined,
           },
-          ` ${idx + 1}:${name}${suffix} `,
+          label,
         ),
       );
     }),
@@ -910,25 +952,31 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
   // Split the vertical budget into reserved blocks so SESSIONS and TASKS always
   // keep their header plus at least one row. Collapsed context and notes are the
   // first to go, then gates; the Next strip still reports all of their counts.
+  const zoneGap = compact ? 0 : SPACING.gap;
+  const rowGap = compact ? 0 : SPACING.gap;
   const contextRows = 2; // DONE WHEN + RULES, one truncated line each
   const tasksHeader = tasks.length > 0 ? 1 : 0;
   const tasksMin = tasks.length > 0 ? 1 : 0;
   const sessionsHeader = 1;
-  const sessionsMin = sessions.length > 0 ? 1 : 0;
-  const mustRows = 1 + sessionsHeader + sessionsMin + tasksHeader + tasksMin;
+  const sessionsMin = 1;
+  const mustRows =
+    1 +
+    zoneGap + sessionsHeader + sessionsMin +
+    (tasks.length > 0 ? zoneGap + tasksHeader + tasksMin : 0);
   let remaining = Math.max(0, maxRows - mustRows);
 
-  const showContext = remaining >= contextRows;
-  if (showContext) remaining -= contextRows;
+  const showContext = remaining >= zoneGap + contextRows;
+  if (showContext) remaining -= zoneGap + contextRows;
   const showNotes = showContext && !compact && notes.length > 0 && remaining >= 1;
   if (showNotes) remaining -= 1;
 
-  const gateHeader = shownGates.length > 0 && remaining >= 2 ? 1 : 0;
-  const gateRows = gateHeader ? Math.min(shownGates.length, remaining - 1) : 0;
-  remaining -= gateHeader + gateRows;
+  const gateHeader = shownGates.length > 0 && remaining >= zoneGap + 2 ? 1 : 0;
+  const gateRows = gateHeader ? Math.min(shownGates.length, remaining - zoneGap - 1) : 0;
+  if (gateHeader) remaining -= zoneGap + gateHeader + gateRows;
 
-  const sessionBudget = Math.min(sessions.length, sessionsMin + Math.max(0, remaining));
-  remaining -= Math.max(0, sessionBudget - sessionsMin);
+  const extraSessions = Math.floor(remaining / (1 + rowGap));
+  const sessionBudget = sessions.length > 0 ? Math.min(sessions.length, 1 + extraSessions) : 0;
+  remaining -= Math.max(0, sessionBudget - 1) * (1 + rowGap);
 
   const taskCap = tasks.length > 0 ? Math.min(tasks.length, compact ? 1 : 3) : 0;
   const taskRows = Math.min(taskCap, tasksMin + Math.max(0, remaining));
@@ -993,18 +1041,22 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
       ),
       shownSessions.length === 0
         ? h(Text, { color: THEME.textDim }, '  No sessions yet. Press n or S to launch.')
-        : shownSessions.map((s, idx) => {
-            const itemIdx = shownGates.length + sessStart + idx;
-            const isSelected = isFocused && itemIdx === overviewIdx;
-            const unseen = Boolean(isUnseen?.(s));
-            return renderSessionRow(s, {
-              key: s.id,
-              isSelected,
-              unseen,
-              showUnseen: true,
-              lineWidth: maxLineWidth,
-            });
-          }),
+        : h(
+            Box,
+            { flexDirection: 'column', gap: rowGap },
+            shownSessions.map((s, idx) => {
+              const itemIdx = shownGates.length + sessStart + idx;
+              const isSelected = isFocused && itemIdx === overviewIdx;
+              const unseen = Boolean(isUnseen?.(s));
+              return renderSessionRow(s, {
+                key: s.id,
+                isSelected,
+                unseen,
+                showUnseen: true,
+                lineWidth: maxLineWidth,
+              });
+            }),
+          ),
     ),
     tasks.length > 0
       ? h(
@@ -1047,7 +1099,7 @@ function renderNotesSection(details, maxRows, maxLineWidth) {
     Box,
     { flexDirection: 'column' },
     h(Text, { bold: true, color: THEME.textSecondary }, `Notes (${notes.length} of ${totalNotes}):`),
-    notes.slice(0, maxRows).map((n) =>
+    notes.slice(0, Math.max(1, maxRows - 1)).map((n) =>
       h(
         Text,
         { key: n.id, color: THEME.text, wrap: 'truncate-end' },
@@ -1065,7 +1117,7 @@ function renderGatesSection(details, maxRows, maxLineWidth) {
     Box,
     { flexDirection: 'column' },
     h(Text, { bold: true, color: THEME.warning }, `Open Gates (${gates.length}):`),
-    gates.slice(0, maxRows).map((gate) =>
+    gates.slice(0, Math.max(1, maxRows - 1)).map((gate) =>
       h(
         Text,
         { key: gate.id, color: THEME.text, wrap: 'truncate-end' },
@@ -1122,7 +1174,7 @@ function renderTasksSection(details, maxRows, maxLineWidth) {
     Box,
     { flexDirection: 'column' },
     h(Text, { bold: true, color: THEME.textSecondary }, `Tasks (${tasks.length}):`),
-    tasks.slice(0, maxRows).map((t) =>
+    tasks.slice(0, Math.max(1, maxRows - 1)).map((t) =>
       h(
         Text,
         { key: t.id, color: t.doneAt ? THEME.textDim : THEME.text, wrap: 'truncate-end' },
@@ -1158,8 +1210,8 @@ function GoalDrillDown({
   );
   const overviewItems = useMemo(() => buildOverviewItems(details), [details]);
   const maxLineWidth = Math.max(24, width - 4);
-  const maxRows = Math.max(4, height - 7);
-  const compact = height < 24 || width < 60;
+  const compact = height < 18 || width < 60;
+  const maxRows = Math.max(4, height - (compact ? 6 : 8));
   const [, setStatusTick] = useState(0);
   useEffect(() => {
     if (!workspace || !goal) return undefined;
@@ -1220,7 +1272,7 @@ function GoalDrillDown({
       onClose: onCloseSection,
       isActive: isFocused,
       embedded: true,
-      width: Math.max(40, width - 4),
+      width: Math.max(40, width - 6),
       height: Math.max(9, height - 5),
     });
   } else if (section === 'notes') body = renderNotesSection(details, maxRows, maxLineWidth);
@@ -1277,7 +1329,7 @@ function GoalDrillDown({
     },
     h(
       Box,
-      { flexDirection: 'column', flexGrow: 1, overflow: 'hidden' },
+      { flexDirection: 'column', flexGrow: 1, overflow: 'hidden', gap: compact ? 0 : SPACING.gap },
       h(
         Box,
         { flexDirection: 'column', overflow: 'hidden', flexShrink: 0 },
@@ -1319,10 +1371,11 @@ function DoneWhenPane({ goal, onSave, onCancel, width, height }) {
   }, [goal.id]);
 
   useInput((input, key) => {
+    if (isPaletteToggleKey(input, key)) return;
     if (key.escape) onCancel();
     else if (key.return) onSave(field.text.trim());
     else if (field.handleKey(input, key)) return;
-    else if (input && !key.ctrl && !key.meta && !key.tab) field.insert(input);
+    else if (input && !key.ctrl && !key.meta && !key.tab && input !== '\x0b') field.insert(input);
   });
 
   return h(
@@ -1349,10 +1402,11 @@ function RulesPane({ goal, onSave, onCancel, width, height }) {
   }, [goal.id]);
 
   useInput((input, key) => {
+    if (isPaletteToggleKey(input, key)) return;
     if (key.escape) onCancel();
     else if (key.return) onSave(field.text.trim());
     else if (field.handleKey(input, key)) return;
-    else if (input && !key.ctrl && !key.meta && !key.tab) field.insert(input);
+    else if (input && !key.ctrl && !key.meta && !key.tab && input !== '\x0b') field.insert(input);
   });
 
   return h(
@@ -1402,6 +1456,7 @@ function LoopPickerPane({ db, goal, currentLoop = null, onDone, onCancel, onEdit
   const selected = items[clamped] ?? null;
 
   useInput((input, key) => {
+    if (key.ctrl || (key.meta && !key.escape) || input === '\x0b') return;
     if (key.escape || input === 'h' || key.leftArrow) {
       onCancel?.();
       return;
@@ -1693,6 +1748,7 @@ function NewChatGoalPane({
   };
 
   useInput((input, key) => {
+    if (isPaletteToggleKey(input, key)) return;
     if (editingField === 'title' || editingField === 'message') {
       if (completion.handleKey(input, key)) return;
       if (key.escape) {
@@ -1732,9 +1788,10 @@ function NewChatGoalPane({
         }
         return;
       }
-      if (input && !key.ctrl && !key.meta) field.insert(input);
+      if (input && !key.ctrl && !key.meta && input !== '\x0b') field.insert(input);
       return;
     }
+    if (key.ctrl || (key.meta && !key.escape)) return;
 
     if (key.escape) {
       onCancel?.();
@@ -2273,7 +2330,7 @@ export function GoalsView({
   useInput(
     (input, key) => {
       // Global modifiers (Ctrl+K palette, Ctrl+C quit) belong to the shell.
-      if (key.ctrl || key.meta) return;
+      if (key.ctrl || (key.meta && !key.escape) || input === '\x0b') return;
       if (input === 'm') {
         setListMode((prev) => (prev === 'goals' ? 'sessions' : 'goals'));
         onClearActiveSession?.();

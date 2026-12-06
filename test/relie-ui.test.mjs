@@ -1317,7 +1317,7 @@ test('Goal overview keeps tight header/tab spacing and never truncates session S
 
   const sessLine = lines.find((l) => l.includes('test/relie-ui.test.mjs'));
   assert.ok(sessLine, 'expected long session row to render');
-  assert.match(sessLine, /deepseek · deepseek-v4-pro/, 'model badge must remain intact after truncated title');
+  assert.match(sessLine, /ds·v4-pro/, 'shortened model badge must remain intact after truncated title');
   assert.match(sessLine, /\s◆ done \d+[smhd] ago/, 'status indicator must remain intact with leading space');
 });
 
@@ -1369,14 +1369,15 @@ test('liveStatus displays activeStep immediately and SessionChatPane ticks elaps
   let instance;
   try {
     const goalId = addGoal(db, { title: 'Live Tick Goal', project: 'relie-core' });
-    const session = createSession(db, {
+    const session = {
       id: 'sess-live-tick',
       title: 'Live Tick Session',
       engine: 'claude',
       project: 'relie-core',
       goalId,
       status: 'running',
-    });
+    };
+    createSession(db, session);
     db.prepare("UPDATE sessions SET status = 'running' WHERE id = ?").run(session.id);
     addTurn(db, { session: session.id, role: 'user', text: 'Run checks' });
 
@@ -1414,12 +1415,165 @@ test('liveStatus displays activeStep immediately and SessionChatPane ticks elaps
   }
 });
 
-test('SessionChatPane surfaces live logs, stall diagnostics, sidecar fallback in connected mode, and L log expansion', async (t) => {
+test('Secondary trigger (:) opens palette from views and overlays, while Ctrl+K toggles from overlays without k-key conflicts', async (t) => {
   if (!existsSync(INK_MARKER)) {
     t.skip('ui/node_modules/ink not installed');
     return;
   }
 
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const db = createFixture();
+  try {
+    addGoal(db, { title: 'Overlay Goal', project: 'relie-core' });
+
+    const { stdout, stdin, getOutput } = makeInkStreams(120, 30);
+    const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', api: { isStandalone: true }, stdout, stdin });
+    // 1. ':' opens palette from goals tab -> Esc closes
+    // 2. '?' opens help overlay -> ':' opens palette from help -> Ctrl+K closes palette
+    // 3. 'A' opens approvals overlay -> Ctrl+K opens palette from approvals -> Esc closes
+    // 4. 'B' opens batches overlay -> ':' opens palette from batches -> Esc closes -> 'q' quits
+    sendKeys(
+      stdin,
+      [':', '\x1b', '?', ':', '\x0b', 'A', '\x0b', '\x1b', 'B', ':', '\x1b', 'q'],
+      55,
+    );
+    await p;
+
+    const plain = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+    assert.match(plain, /Ctrl\+K \/ :/, 'help overlay documents Ctrl+K / :');
+    assert.match(plain, /command palette/, 'help overlay documents command palette');
+    assert.match(plain, /Switch to config tab/, 'palette opened via : and Ctrl+K from overlays');
+  } finally {
+    db.close();
+  }
+});
+
+test('Ctrl+K (\\x0b) does not move cursor up or insert control chars in ApprovalsView, BatchView, FilesView, or SessionsView', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { createRequire } = await import('node:module');
+  const uiReq = createRequire(join(ROOT, 'ui', 'package.json'));
+  const React = uiReq('react');
+  const { render } = await import(pathToFileURL(uiReq.resolve('ink')).href);
+  const { ApprovalsView } = await import(pathToFileURL(join(ROOT, 'ui', 'views', 'approvals.mjs')).href);
+  const { FilesView } = await import(pathToFileURL(join(ROOT, 'ui', 'views', 'files.mjs')).href);
+  const { SessionsView } = await import(pathToFileURL(join(ROOT, 'ui', 'views', 'sessions.mjs')).href);
+  const { BatchView } = await import(pathToFileURL(join(ROOT, 'ui', 'views', 'batch.mjs')).href);
+
+  // ApprovalsView: move down to second item, press \x0b, verify selection stays on second item
+  {
+    const { stdout, stdin, getOutput } = makeInkStreams(100, 24);
+    const proposals = [
+      { id: 'ap-1', tool: 'Bash', command: 'echo first' },
+      { id: 'ap-2', tool: 'Edit', file_path: 'second.mjs' },
+    ];
+    let inst;
+    try {
+      inst = render(React.createElement(ApprovalsView, { proposals, width: 100, height: 24 }), { stdout, stdin });
+      await new Promise((r) => setTimeout(r, 30));
+      stdin.write('j');
+      await new Promise((r) => setTimeout(r, 30));
+      stdin.write('\x0b');
+      await new Promise((r) => setTimeout(r, 30));
+      const plain = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+      assert.match(plain, /\[APPROVE\] Edit/, 'ApprovalsView renders second item');
+      // Last frame should still show Edit (ap-2) selected, not moved back to Bash (ap-1)
+      const lastFrame = plain.split('Pending Approvals (2)').pop() ?? '';
+      assert.match(lastFrame, /▎ \[APPROVE\] Edit/, 'Ctrl+K must not move ApprovalsView cursor up');
+    } finally {
+      inst?.unmount();
+    }
+  }
+
+  // FilesView: in find mode, ':' types into query and '\x0b' is ignored (not inserted into query)
+  {
+    const { stdout, stdin, getOutput } = makeInkStreams(100, 24);
+    let inst;
+    try {
+      inst = render(React.createElement(FilesView, { workspace: ROOT, width: 100, height: 24 }), { stdout, stdin });
+      await new Promise((r) => setTimeout(r, 30));
+      stdin.write('/');
+      await new Promise((r) => setTimeout(r, 30));
+      stdin.write('a');
+      await new Promise((r) => setTimeout(r, 20));
+      stdin.write('\x0b');
+      await new Promise((r) => setTimeout(r, 20));
+      stdin.write(':');
+      await new Promise((r) => setTimeout(r, 30));
+      const plain = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+      assert.match(plain, /a:/, 'FilesView find mode accepts : and ignores \\x0b');
+      assert.doesNotMatch(plain, /\x0b/, 'FilesView find mode must not insert raw \\x0b');
+    } finally {
+      inst?.unmount();
+    }
+  }
+
+  // SessionsView: move down to second session, press \x0b, verify selection stays on second session
+  {
+    const { stdout, stdin, getOutput } = makeInkStreams(100, 24);
+    const sessions = [
+      { id: 's-1', title: 'First Session', status: 'done', engine: 'agy', updatedAt: '2026-01-02T00:00:00Z' },
+      { id: 's-2', title: 'Second Session', status: 'done', engine: 'agy', updatedAt: '2026-01-01T00:00:00Z' },
+    ];
+    let selectedId = null;
+    let inst;
+    try {
+      inst = render(
+        React.createElement(SessionsView, {
+          sessions,
+          selectedIndex: 0,
+          onSelect: (_idx, sess) => {
+            selectedId = sess?.id;
+          },
+          width: 100,
+          height: 24,
+        }),
+        { stdout, stdin },
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      stdin.write('j');
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(selectedId, 's-2');
+      stdin.write('\x0b');
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(selectedId, 's-2', 'Ctrl+K must not move SessionsView selection up');
+      void getOutput();
+    } finally {
+      inst?.unmount();
+    }
+  }
+
+  // BatchView: move down to second batch, press \x0b, verify it does not move back up
+  {
+    const { stdout, stdin, getOutput } = makeInkStreams(100, 24);
+    const db = createFixture();
+    let inst;
+    try {
+      db.prepare(`INSERT INTO batches (id, source_session_id, title, status, created_at, updated_at) VALUES (1, 'sess-1', 'Batch Alpha', 'done', '2026-01-02', '2026-01-02')`).run();
+      db.prepare(`INSERT INTO batches (id, source_session_id, title, status, created_at, updated_at) VALUES (2, 'sess-1', 'Batch Beta', 'done', '2026-01-01', '2026-01-01')`).run();
+      inst = render(React.createElement(BatchView, { db, width: 100, height: 24 }), { stdout, stdin });
+      await new Promise((r) => setTimeout(r, 40));
+      stdin.write('j');
+      await new Promise((r) => setTimeout(r, 30));
+      stdin.write('\x0b');
+      await new Promise((r) => setTimeout(r, 30));
+      const lastFrame = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').split('Batch View').pop() ?? '';
+      assert.match(lastFrame, /▎ #1 \[done\] Batch Alpha/, 'BatchView keeps second item selected after Ctrl+K');
+    } finally {
+      inst?.unmount();
+      db.close();
+    }
+  }
+});
+
+test('SessionChatPane surfaces live logs, stall diagnostics, sidecar fallback in connected mode, and L log expansion', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
   const { mkdtempSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
@@ -1536,5 +1690,33 @@ test('SessionChatPane surfaces live logs, stall diagnostics, sidecar fallback in
   } finally {
     db.close();
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('80x24 GoalDrillDown renders all 5 section tabs including 5:tasks and embedded BatchView without clipping', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const db = createFixture();
+  const now = '2026-12-05T19:30:00.000Z';
+  const goalId = addGoal(db, { title: 'Narrow 80x24 Goal', project: 'relie-core', doneWhen: 'No clipping' });
+  db.prepare(
+    `INSERT INTO batches (goal_id, source_session_id, title, base_branch, integration_branch, status, expected_result, created_at, updated_at)
+     VALUES (?1, 's1', 'Narrow Batch', 'main', 'feature/narrow', 'completed', 'Fits cleanly', ?2, ?2)`,
+  ).run(goalId, now);
+
+  const { stdout, stdin, getOutput } = makeInkStreams(80, 24);
+  try {
+    const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', mode: 'standalone', stdout, stdin });
+    sendKeys(stdin, ['v', 'q']);
+    await p;
+    const plain = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+    assert.match(plain, /1:overview 2:batches\(1\) 3:notes 4:gates 5:tasks/);
+    assert.match(plain, /╭──────────────────╮╭──────────────────────────╮/);
+  } finally {
+    db.close();
   }
 });
