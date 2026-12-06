@@ -1098,6 +1098,11 @@ export function createStandaloneApi({
           setStatus(db, id, 'idle');
         }
       }
+      activeRunner.shutdown?.();
+    },
+
+    shutdown: () => {
+      activeRunner.shutdown?.();
     },
 
     stopSession: async (id) => {

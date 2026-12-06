@@ -758,3 +758,192 @@ describe('runAcpTurn activity, replay suppression, and handshake timeouts', () =
     }
   });
 });
+
+describe('ACP client pooling, idle eviction, and clean shutdown', () => {
+  it('reuses warm ACP client across turns for the same session and closes it on shutdown()', async () => {
+    const db = createFixture();
+    const ws = mkdtempSync(join(tmpdir(), 'relie-acp-pool-warm-'));
+    try {
+      createSession(db, { id: 's-pool-warm', title: 'Pool Warm', engine: 'agy' });
+      const methods = [];
+      let closedCount = 0;
+
+      const { spawn, calls } = makeFakeAcpSpawn((msg, send, child) => {
+        if (!child._trackedClose) {
+          child._trackedClose = true;
+          child.on('close', () => {
+            closedCount += 1;
+          });
+        }
+        methods.push(msg.method);
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === 'session/new') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-warm-1', configOptions: [{ id: 'mode' }] } });
+        } else if (msg.method === 'session/set_config_option') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        } else if (msg.method === 'session/prompt') {
+          const text = msg.params?.prompt?.[0]?.text ?? '';
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 'acp-warm-1',
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `Reply:${text}` } },
+            },
+          });
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        }
+      });
+
+      const runner = createRunner({ db, workspace: ws, spawn, env: {}, acpIdleTtlMs: 60_000 });
+      try {
+        const res1 = await runner.send('s-pool-warm', 'First', { transport: 'acp', permissionMode: 'default' });
+        assert.equal(res1.status, 'idle');
+        assert.equal(calls.length, 1);
+        assert.equal(closedCount, 0);
+
+        const res2 = await runner.send('s-pool-warm', 'Second', { transport: 'acp', permissionMode: 'default' });
+        assert.equal(res2.status, 'idle');
+        assert.equal(calls.length, 1);
+        assert.equal(closedCount, 0);
+
+        assert.deepEqual(methods, [
+          'initialize',
+          'session/new',
+          'session/set_config_option',
+          'session/prompt',
+          'session/prompt',
+        ]);
+        const turns = getTurns(db, 's-pool-warm');
+        assert.equal(turns.at(-3).text, 'Reply:First');
+        assert.equal(turns.at(-1).text, 'Reply:Second');
+      } finally {
+        runner.shutdown();
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(closedCount, 1);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('evicts idle ACP clients after acpIdleTtlMs and cold-starts with session/load on next turn', async () => {
+    const db = createFixture();
+    const ws = mkdtempSync(join(tmpdir(), 'relie-acp-pool-ttl-'));
+    try {
+      createSession(db, { id: 's-pool-ttl', title: 'Pool TTL', engine: 'agy' });
+      const methodsBySpawn = [];
+      let closedCount = 0;
+
+      const { spawn, calls } = makeFakeAcpSpawn((msg, send, child) => {
+        if (!child._spawnIdx) {
+          child._spawnIdx = calls.length;
+          methodsBySpawn[child._spawnIdx - 1] = [];
+          child.on('close', () => {
+            closedCount += 1;
+          });
+        }
+        methodsBySpawn[child._spawnIdx - 1].push(msg.method);
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === 'session/new') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-ttl-1' } });
+        } else if (msg.method === 'session/load') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-ttl-1' } });
+        } else if (msg.method === 'session/prompt') {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 'acp-ttl-1',
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } },
+            },
+          });
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        }
+      });
+
+      const runner = createRunner({ db, workspace: ws, spawn, env: {}, acpIdleTtlMs: 35 });
+      try {
+        await runner.send('s-pool-ttl', 'Turn 1', { transport: 'acp' });
+        assert.equal(calls.length, 1);
+        assert.equal(closedCount, 0);
+
+        await new Promise((r) => setTimeout(r, 75));
+        assert.equal(closedCount, 1);
+
+        await runner.send('s-pool-ttl', 'Turn 2', { transport: 'acp' });
+        assert.equal(calls.length, 2);
+        assert.deepEqual(methodsBySpawn[0], ['initialize', 'session/new', 'session/prompt']);
+        assert.deepEqual(methodsBySpawn[1], ['initialize', 'session/load', 'session/prompt']);
+      } finally {
+        runner.shutdown();
+      }
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('evicts warm ACP client on stop(id) and respawns when spawn config changes', async () => {
+    const db = createFixture();
+    const ws = mkdtempSync(join(tmpdir(), 'relie-acp-pool-stop-'));
+    try {
+      createSession(db, { id: 's-pool-a', title: 'Pool A', engine: 'agy' });
+      createSession(db, { id: 's-pool-b', title: 'Pool B', engine: 'agy' });
+      let closedCount = 0;
+
+      const { spawn, calls } = makeFakeAcpSpawn((msg, send, child) => {
+        if (!child._trackedClose) {
+          child._trackedClose = true;
+          child.on('close', () => {
+            closedCount += 1;
+          });
+        }
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === 'session/new' || msg.method === 'session/load') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `acp-${calls.length}` } });
+        } else if (msg.method === 'session/prompt') {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: `acp-${calls.length}`,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } },
+            },
+          });
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        }
+      });
+
+      const runner = createRunner({ db, workspace: ws, spawn, env: {}, acpIdleTtlMs: 60_000 });
+      try {
+        await runner.send('s-pool-a', 'Hello A', { transport: 'acp', permissionMode: 'default' });
+        await runner.send('s-pool-b', 'Hello B', { transport: 'acp', permissionMode: 'default' });
+        assert.equal(calls.length, 2);
+        assert.equal(closedCount, 0);
+
+        // stop(id) on an idle session closes its pooled ACP client without affecting other sessions
+        assert.equal(runner.stop('s-pool-a'), false);
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(closedCount, 1);
+
+        // Changing permissionMode to bypassPermissions changes agy spawn args -> evicts B and respawns
+        await runner.send('s-pool-b', 'Bypass B', { transport: 'acp', permissionMode: 'bypassPermissions' });
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(calls.length, 3);
+        assert.equal(closedCount, 2);
+      } finally {
+        runner.shutdown();
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(closedCount, 3);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
