@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { buildBatchWakePrompt, formatTaskCommitMessage, parseReviewResult, proposeBranchName, REVIEW_RESULT_RULE } from '../domain/batches.mjs';
+import { BACKGROUND_PROCESS_TIMEOUT_RULE } from '../app/turn-note.mjs';
 import { RelieApiError } from './api.mjs';
 import {
   createBatchRecord,
@@ -346,7 +347,7 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
       ? `\n\nCommit policy: commit your finished changes on your task branch (do not merge into ${batch.baseBranch || 'base'} or push).`
       : '';
     const prompt = task.extraContext ? `${task.prompt}\n\n${task.extraContext}` : task.prompt;
-    const taskNote = `${handoffNote}${commitPolicy}`;
+    const taskNote = `${handoffNote}${commitPolicy}\n\n${BACKGROUND_PROCESS_TIMEOUT_RULE}`;
 
     const prepare =
       task.wave > 1 &&
