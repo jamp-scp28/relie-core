@@ -556,6 +556,10 @@ describe('createStandaloneApi', () => {
       assert.equal(pending1[0].summary, 'npm test');
       assert.deepEqual(pending1[0].suggestions, suggestions);
 
+      const waitingActivity = await api.getActivity('s-app-1');
+      assert.equal(waitingActivity?.activeStep, 'Waiting for approval: npm test');
+      assert.equal(waitingActivity?.waiting, 'Waiting for approval: npm test');
+
       await api.answerApproval('req-always', { allow: true, always: true });
       assert.deepEqual(await api.listApprovals(), []);
       const decision1 = await reqPromise1;
@@ -564,6 +568,32 @@ describe('createStandaloneApi', () => {
         updatedInput: { command: 'npm test' },
         updatedPermissions: suggestions,
       });
+      assert.equal(await api.getActivity('s-app-1'), null);
+
+      // 1b) Preserves prior activity bullets/files while waiting and restores prior activity on answer
+      writeActivity(ws, 's-app-1', {
+        activeStep: 'Running tests',
+        bullets: ['Reading src/a.mjs', 'Running tests'],
+        filesChanged: ['src/a.mjs'],
+      });
+      const reqPromisePrior = capturedOnPermissionRequest({
+        sessionId: 's-app-1',
+        requestId: 'req-prior',
+        toolName: 'Edit',
+        input: { file_path: 'src/a.mjs' },
+        request: { subtype: 'can_use_tool', tool_name: 'Edit', input: { file_path: 'src/a.mjs' } },
+      });
+      const waitingPrior = await api.getActivity('s-app-1');
+      assert.equal(waitingPrior?.activeStep, 'Waiting for approval: src/a.mjs');
+      assert.equal(waitingPrior?.waiting, 'Waiting for approval: src/a.mjs');
+      assert.deepEqual(waitingPrior?.bullets, ['Reading src/a.mjs', 'Running tests']);
+      assert.deepEqual(waitingPrior?.filesChanged, ['src/a.mjs']);
+      await api.answerApproval('req-prior', { allow: true });
+      await reqPromisePrior;
+      const restored = await api.getActivity('s-app-1');
+      assert.equal(restored?.activeStep, 'Running tests');
+      assert.equal(restored?.waiting, undefined);
+      clearActivity(ws, 's-app-1');
 
       // 2) Timeout -> denies after RELIE_APPROVAL_TIMEOUT_MS and clears pending
       const decision2 = await capturedOnPermissionRequest({

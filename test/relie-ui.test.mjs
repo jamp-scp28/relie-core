@@ -1345,6 +1345,76 @@ test('Ctrl+K (\\x0b) finds a closed goal by #id and focuses the detail pane on p
   assert.match(plain, /focus detail/, 'jumping to a goal from Ctrl+K must focus the detail pane');
 });
 
+test('liveStatus displays activeStep immediately and SessionChatPane ticks elapsed wait time while live', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { createElement: h } = await import(pathToFileURL(join(ROOT, 'ui', 'node_modules', 'react', 'index.js')).href);
+  const { render } = await import(pathToFileURL(join(ROOT, 'ui', 'node_modules', 'ink', 'build', 'index.js')).href);
+  const { SessionChatPane, liveStatus } = await import(pathToFileURL(join(ROOT, 'ui', 'views', 'sessions.mjs')).href);
+
+  const now = Date.now();
+  assert.equal(liveStatus({ activeStep: 'Running tests', updatedAt: new Date(now).toISOString() }, now), 'Working · Running tests');
+  assert.equal(
+    liveStatus({ activeStep: 'Running tests', updatedAt: new Date(now - 20_000).toISOString() }, now),
+    'Working · Running tests (20s)',
+  );
+  assert.equal(liveStatus({ activeStep: 'Thinking…', updatedAt: new Date(now).toISOString() }, now), 'Thinking…');
+  assert.equal(liveStatus({ updatedAt: new Date(now).toISOString() }, now), 'Working…');
+  assert.equal(liveStatus({ updatedAt: new Date(now - 16_000).toISOString() }, now), 'Working · waiting (16s)');
+
+  const db = createFixture();
+  let instance;
+  try {
+    const goalId = addGoal(db, { title: 'Live Tick Goal', project: 'relie-core' });
+    const session = {
+      id: 'sess-live-tick',
+      title: 'Live Tick Session',
+      engine: 'claude',
+      project: 'relie-core',
+      goalId,
+      status: 'running',
+    };
+    createSession(db, session);
+    db.prepare("UPDATE sessions SET status = 'running' WHERE id = ?").run(session.id);
+    addTurn(db, { session: session.id, role: 'user', text: 'Run checks' });
+
+    const fixedUpdatedAt = new Date(Date.now() - 15_200).toISOString();
+    const fakeApi = {
+      isStandalone: false,
+      getActivity: async () => ({
+        activeStep: 'Running tests',
+        updatedAt: fixedUpdatedAt,
+      }),
+    };
+
+    const { stdout, stdin, getOutput } = makeInkStreams(100, 24);
+    instance = render(
+      h(SessionChatPane, {
+        db,
+        api: fakeApi,
+        session: { ...session, status: 'running' },
+        width: 100,
+        height: 24,
+      }),
+      { stdout, stdin, exitOnCtrlC: false },
+    );
+
+    await new Promise((r) => setTimeout(r, 150));
+    const initialPlain = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+    assert.match(initialPlain, /Working · Running tests \(15s\)/, 'initial live status should include activeStep and 15s elapsed');
+
+    await new Promise((r) => setTimeout(r, 1150));
+    const tickedPlain = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+    assert.match(tickedPlain, /Working · Running tests \(16s\)/, 'SessionChatPane should tick elapsed wait time while live');
+  } finally {
+    instance?.unmount();
+    db.close();
+  }
+});
+
 test('Secondary trigger (:) opens palette from views and overlays, while Ctrl+K toggles from overlays without k-key conflicts', async (t) => {
   if (!existsSync(INK_MARKER)) {
     t.skip('ui/node_modules/ink not installed');
