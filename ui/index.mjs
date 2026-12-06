@@ -18,7 +18,13 @@ import { ConfigView } from './views/config.mjs';
 import { FilesView } from './views/files.mjs';
 import { ApprovalsView } from './views/approvals.mjs';
 import { BatchView } from './views/batch.mjs';
-import { PaletteView, buildCommandPaletteItems, buildPaletteActionItems } from './views/palette.mjs';
+import {
+  PaletteView,
+  buildCommandPaletteItems,
+  buildPaletteActionItems,
+  isPaletteSecondaryKey,
+  isPaletteToggleKey,
+} from './views/palette.mjs';
 import { BORDERS, SPACING, STATUS_GLYPHS, THEME, statusColor } from './theme.mjs';
 import { RESET_KEY_MODES } from '../src/app/input.mjs';
 
@@ -30,6 +36,7 @@ const HELP_SECTIONS = Object.freeze([
     entries: [
       ['1-3 / Tab', 'goals · config · files'],
       ['A / B', 'approvals / batches'],
+      ['Ctrl+K / :', 'command palette'],
       ['0 / r', 'MAIN goal · refresh'],
       ['? / q', 'help · quit'],
     ],
@@ -88,7 +95,8 @@ function HelpSection({ section, width }) {
 function HelpView({ onClose, onQuit, width = 80, height = 20 }) {
   // The overlay owns input while it is visible; the shell's key handler is paused.
   useInput((input, key) => {
-    if (input === 'q' && !key.ctrl && !key.meta) {
+    if (key.ctrl || (key.meta && !key.escape) || input === '\x0b') return;
+    if (input === 'q') {
       onQuit?.();
       return;
     }
@@ -829,13 +837,19 @@ function CockpitApp({
 
   useInput(
     (input, key) => {
-      if (input === 'q' || (key.ctrl && input === 'c')) {
-        exit();
-        return;
-      }
-      if ((key.ctrl && input?.toLowerCase() === 'k') || input === '\x0b') {
+      if (isPaletteToggleKey(input, key) || (!inputCaptured && isPaletteSecondaryKey(input, key))) {
+        setInputCaptured(false);
         setOverlay('palette');
         setStatusMessage('');
+      }
+    },
+    { isActive: overlay !== 'palette' },
+  );
+
+  useInput(
+    (input, key) => {
+      if (input === 'q' || (key.ctrl && input === 'c')) {
+        exit();
         return;
       }
       if (/^[1-3]$/.test(input) && !(tab === 'goals' && goalRightFocused)) {
@@ -905,6 +919,7 @@ function CockpitApp({
       proposals: data.proposals,
       onClose: () => setOverlay(null),
       onRefresh: refresh,
+      onInputCapture: setInputCaptured,
       width: cols,
       height: bodyHeight,
     });

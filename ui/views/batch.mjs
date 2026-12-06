@@ -653,6 +653,7 @@ export function BatchView({
 
   useInput(
     (input, key) => {
+      if (key.ctrl || (key.meta && !key.escape) || input === '\x0b') return;
       if (planDraft) {
         const draftWithModels = { ...planDraft.draft, models: models ?? {} };
         const draftFrameHeight = Math.max(6, safeHeight - 4);
