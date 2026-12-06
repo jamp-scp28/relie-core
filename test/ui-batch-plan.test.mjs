@@ -277,12 +277,12 @@ test("the goal's batches tab shows what a batch is expected to deliver", { skip 
   const app = await startCockpit(db, {});
   try {
     await app.press('l', '2');
-    assert.match(app.frame(), /Expected result/);
+    assert.match(app.frame(), /Expected:/);
     assert.match(app.frame(), /• The widget works end to end\./);
     await app.press('l');
     assert.match(app.frame(), /Outcome: +Store saves widgets/);
     await app.press('i');
-    assert.match(app.frame(), /Expected result[\s\S]*Build the widget store[\s\S]*Verify: +node --test/);
+    assert.match(app.frame(), /Expected:[\s\S]*Build the widget store[\s\S]*Verify: +node --test/);
     await app.press('i');
     assert.match(app.frame(), /Items \(1\)/);
   } finally {

@@ -244,7 +244,7 @@ test('new session redirects to home (goals) and buildTranscriptLines renders mar
   assert.match(joined, /│ Second paragraph/);
   assert.match(joined, /● .*Heading/);
   assert.match(joined, /Bold item with code/);
-  assert.match(joined, /Working…\n  Reading goals\.mjs\n  Editing index\.mjs$/, 'tool calls only show under the spinner');
+  assert.match(joined, /Working · Editing index\.mjs\n  Reading goals\.mjs\n  Editing index\.mjs$/, 'active step shows immediately and tool calls show under the spinner');
   assert.match(joined, /Working/);
   assert.match(joined, /● Streaming partial reply/);
 
@@ -1496,5 +1496,130 @@ test('Ctrl+K (\\x0b) does not move cursor up or insert control chars in Approval
       inst?.unmount();
       db.close();
     }
+  }
+});
+
+test('SessionChatPane surfaces live logs, stall diagnostics, sidecar fallback in connected mode, and L log expansion', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const { buildTranscriptLines, evaluateLiveHealth, liveStatus } = await import(
+    pathToFileURL(join(ROOT, 'ui', 'views', 'sessions.mjs')).href
+  );
+  const { writeActivity } = await import(pathToFileURL(join(ROOT, 'src', 'infra', 'activity.mjs')).href);
+  const { stripAnsi } = await import(pathToFileURL(join(ROOT, 'src', 'app', 'markdown.mjs')).href);
+
+  const nowMs = Date.parse('2026-12-06T00:05:00.000Z');
+
+  // 1) Immediate activeStep, quiet (25s), stalled (75s), and no-activity diagnostics
+  assert.equal(
+    liveStatus({ activeStep: 'Running npm test', updatedAt: '2026-12-06T00:04:56.000Z' }, nowMs),
+    'Working · Running npm test',
+  );
+  assert.equal(
+    liveStatus({ activeStep: 'Running npm test', updatedAt: '2026-12-06T00:04:35.000Z' }, nowMs),
+    'Working · Running npm test (25s)',
+  );
+  assert.equal(
+    liveStatus({ activeStep: 'Running npm test', updatedAt: '2026-12-06T00:03:45.000Z' }, nowMs),
+    '⚠ No updates for 1m 15s · last: Running npm test',
+  );
+  assert.equal(
+    liveStatus({ _noActivity: true, startedAt: '2026-12-06T00:03:40.000Z' }, nowMs),
+    '⚠ No live activity for 1m 20s — agent may be stuck or running externally',
+  );
+  assert.equal(
+    evaluateLiveHealth({ activeStep: 'Running npm test', lastEventAt: '2026-12-06T00:03:45.000Z' }, { nowMs }).state,
+    'stalled',
+  );
+
+  // 2) Timestamped logs compact vs expanded + thought preview
+  const manyLogs = Array.from({ length: 8 }, (_, i) => `00:04:0${i} ▸ Step ${i + 1}`);
+  const compactLines = buildTranscriptLines(
+    [{ id: 1, role: 'user', text: 'Fix bug' }],
+    80,
+    {
+      phase: 'thinking',
+      activeStep: 'Thinking…',
+      thoughtText: 'Checking why updates stall in chat',
+      logs: manyLogs,
+      updatedAt: '2026-12-06T00:04:58.000Z',
+    },
+    { nowMs, showAllLogs: false },
+  );
+  const compactPlain = compactLines.map((l) => stripAnsi(l.text)).join('\n');
+  assert.match(compactPlain, /💭 Checking why updates stall in chat/);
+  assert.match(compactPlain, /… 3 earlier log entries \(L: expand\)/);
+  assert.match(compactPlain, /Step 8/);
+  assert.doesNotMatch(compactPlain, /Step 1/);
+
+  const expandedLines = buildTranscriptLines(
+    [{ id: 1, role: 'user', text: 'Fix bug' }],
+    80,
+    {
+      phase: 'tool',
+      activeStep: 'Step 8',
+      logs: manyLogs,
+      updatedAt: '2026-12-06T00:04:58.000Z',
+    },
+    { nowMs, showAllLogs: true },
+  );
+  const expandedPlain = expandedLines.map((l) => stripAnsi(l.text)).join('\n');
+  assert.match(expandedPlain, /Step 1/);
+  assert.match(expandedPlain, /Step 8/);
+
+  // 3) Connected mode (isStandalone: false) falls back to sidecar activity file when api.getActivity returns null,
+  //    renders stalled header badge, and expands logs on 'L'.
+  const tmpDir = mkdtempSync(join(tmpdir(), 'relie-ui-live-logs-'));
+  const db = createFixture();
+  try {
+    const gId = addGoal(db, { title: 'Live Observability Goal', project: 'relie-core' });
+    createSession(db, { id: 'sess-obs-1', title: 'Worker Session', engine: 'agy', project: 'relie-core', goalId: gId });
+    db.prepare("UPDATE sessions SET status = 'running' WHERE id = 'sess-obs-1'").run();
+    addTurn(db, { session: 'sess-obs-1', role: 'user', text: 'Investigate' });
+
+    const staleTime = new Date(Date.now() - 95_000).toISOString();
+    writeActivity(tmpDir, 'sess-obs-1', {
+      phase: 'tool',
+      activeStep: 'Running integration suite',
+      bullets: ['Running integration suite'],
+      logs: [
+        '00:01:00 · Starting agy (ACP)…',
+        '00:01:02 ▸ Read ui/views/sessions.mjs',
+        '00:01:04 ✓ Read ui/views/sessions.mjs',
+        '00:01:05 ▸ Edit ui/views/sessions.mjs',
+        '00:01:07 ✓ Edit ui/views/sessions.mjs',
+        '00:01:08 ▸ Running integration suite',
+      ],
+      filesChanged: ['ui/views/sessions.mjs'],
+      startedAt: staleTime,
+      lastEventAt: staleTime,
+      updatedAt: staleTime,
+    });
+
+    const connectedApi = {
+      isStandalone: false,
+      available: () => true,
+      getActivity: async () => null, // Desktop doesn't own this worker session -> must fall back to sidecar!
+    };
+
+    const { stdout, stdin, getOutput } = makeInkStreams(120, 28);
+    const p = runInkCockpit({ db, workspace: tmpDir, tab: 'goals', api: connectedApi, stdout, stdin });
+    // l -> v opens chat; L expands all 6 logs; q quits
+    sendKeys(stdin, ['l', 'v', 'L', 'q']);
+    await p;
+
+    const plain = stripAnsi(getOutput());
+    assert.match(plain, /⚠ stalled/, 'header shows stalled warning when silent >= 60s');
+    assert.match(plain, /⚠ No updates for .*Running integration suite/, 'transcript warns about stall with last step');
+    assert.match(plain, /Starting agy \(ACP\)…/, 'pressing L expands earlier sidecar log entries');
+  } finally {
+    db.close();
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });

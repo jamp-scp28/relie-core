@@ -482,7 +482,11 @@ describe('createRunner', () => {
       const runner = createRunner({ db, workspace: ws, spawn, env: {} });
 
       const p = runner.send('s-act', 'Update cockpit');
-      assert.equal(readActivity(ws, 's-act'), null);
+      const initial = readActivity(ws, 's-act');
+      assert.ok(initial, 'writes initial starting activity immediately');
+      assert.equal(initial.phase, 'starting');
+      assert.equal(initial.activeStep, 'Starting claude…');
+      assert.ok(initial.startedAt);
 
       children[0].stdout.write(
         `${JSON.stringify({
