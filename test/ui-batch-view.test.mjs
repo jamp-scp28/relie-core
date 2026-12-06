@@ -256,3 +256,41 @@ test('BatchDetailPane shows preflight and multi-line review summaries, and Batch
     db.close();
   }
 });
+
+test('BatchView embedded at narrow 48x14 keeps header on one line without clipping', { skip: !existsSync(INK_MARKER) }, async () => {
+  const { default: React } = await import(pathToFileURL(join(ROOT, 'ui', 'node_modules', 'react', 'index.js')).href);
+  const { render } = await import(pathToFileURL(join(ROOT, 'ui', 'node_modules', 'ink', 'build', 'index.js')).href);
+  const { BatchView } = await import(pathToFileURL(join(ROOT, 'ui', 'views', 'batch.mjs')).href);
+
+  const db = createFixture();
+  const now = '2026-12-05T19:00:00.000Z';
+  db.prepare(
+    `INSERT INTO batches (goal_id, source_session_id, title, base_branch, integration_branch, status, expected_result, created_at, updated_at)
+     VALUES (1, 's1', 'Narrow Embed Batch', 'main', 'feature/narrow', 'completed', 'Fits cleanly', ?, ?)`,
+  ).run(now, now);
+
+  const { stdout, stdin, getOutput } = createStreams(48, 14);
+  const stripAnsi = (s) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  let instance;
+  try {
+    instance = render(
+      React.createElement(BatchView, {
+        db,
+        goalId: 1,
+        embedded: true,
+        isActive: true,
+        width: 48,
+        height: 14,
+      }),
+      { stdout, stdin },
+    );
+
+    await new Promise((r) => setTimeout(r, 80));
+    const plain = stripAnsi(getOutput());
+    assert.match(plain, /Batche… \[active\]/);
+    assert.doesNotMatch(plain, /\[active\s*\n\s*\]/);
+  } finally {
+    instance?.unmount();
+    db.close();
+  }
+});

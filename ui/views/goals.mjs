@@ -898,7 +898,7 @@ function SessionListPane({ groupedRows, selectedIndex, isFocused, isUnseen = nul
 function SectionTabs({ section, counts, compact = false }) {
   return h(
     Box,
-    { gap: compact ? 0 : SPACING.gap, flexWrap: 'nowrap' },
+    { gap: compact ? 1 : SPACING.gap, flexWrap: 'nowrap' },
     DRILLDOWN_SECTIONS.map((name, idx) => {
       const active = name === section;
       const count =
@@ -913,6 +913,7 @@ function SectionTabs({ section, counts, compact = false }) {
                 : 0;
       // Counts are useful only when non-zero; zero noise makes the strip hard to scan.
       const suffix = count > 0 ? `(${count})` : '';
+      const label = compact ? `${idx + 1}:${name}${suffix}` : ` ${idx + 1}:${name}${suffix} `;
       return h(
         Box,
         { key: name, flexShrink: 0 },
@@ -923,7 +924,7 @@ function SectionTabs({ section, counts, compact = false }) {
             color: active ? THEME.base : THEME.textDim,
             backgroundColor: active ? THEME.accent : undefined,
           },
-          ` ${idx + 1}:${name}${suffix} `,
+          label,
         ),
       );
     }),
@@ -1271,7 +1272,7 @@ function GoalDrillDown({
       onClose: onCloseSection,
       isActive: isFocused,
       embedded: true,
-      width: Math.max(40, width - 4),
+      width: Math.max(40, width - 6),
       height: Math.max(9, height - 5),
     });
   } else if (section === 'notes') body = renderNotesSection(details, maxRows, maxLineWidth);
