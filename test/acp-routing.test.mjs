@@ -136,6 +136,20 @@ describe('infra/acp-client + agy/claude ACP runner', () => {
         } else if (msg.method === 'session/prompt') {
           send({
             jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 'acp-sess-42',
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tc-1',
+                title: 'Edit README.md',
+                kind: 'edit',
+                locations: [{ path: 'README.md' }],
+              },
+            },
+          });
+          send({
+            jsonrpc: '2.0',
             id: 999,
             method: 'session/request_permission',
             params: {
@@ -149,21 +163,39 @@ describe('infra/acp-client + agy/claude ACP runner', () => {
             method: 'session/update',
             params: {
               sessionId: 'acp-sess-42',
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-1',
+                title: 'Edit README.md',
+                status: 'completed',
+              },
+            },
+          });
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 'acp-sess-42',
               update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Refactored via ACP.' } },
             },
           });
           setTimeout(() => {
             send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
-          }, 15);
+          }, 25);
         }
       });
 
+      const { readActivity } = await import('../src/infra/activity.mjs');
+      let sawWaitingActivity = null;
       const runner = createRunner({
         db,
         workspace: root,
         spawn,
         env: {},
-        onPermissionRequest: async () => ({ allow: true }),
+        onPermissionRequest: async () => {
+          sawWaitingActivity = readActivity(root, 's-acp-1');
+          return { allow: true };
+        },
       });
 
       const res = await runner.send('s-acp-1', 'Run refactor', {
@@ -173,6 +205,14 @@ describe('infra/acp-client + agy/claude ACP runner', () => {
         model: 'gemini-3-flash',
         effort: 'high',
       });
+
+      assert.ok(sawWaitingActivity, 'ACP writes live activity while awaiting permission');
+      assert.equal(sawWaitingActivity.waiting, 'Waiting for approval: Read file');
+      assert.deepEqual(sawWaitingActivity.bullets, ['Edit README.md']);
+      assert.deepEqual(sawWaitingActivity.filesChanged, ['README.md']);
+      assert.ok(sawWaitingActivity.logs.some((l) => l.includes('▸ Edit README.md')));
+      assert.ok(sawWaitingActivity.logs.some((l) => l.includes('⏳ Waiting for approval: Read file')));
+      assert.equal(readActivity(root, 's-acp-1'), null, 'ACP clears activity after turn completes');
 
       assert.equal(res.status, 'idle');
       assert.equal(res.cliId, 'acp-sess-42');

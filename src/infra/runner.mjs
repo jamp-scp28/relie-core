@@ -6,7 +6,14 @@ import { createAcpClient } from './acp-client.mjs';
 import { ensureClaudeAcpInstalled, resolveClaudeAcpEntry } from './acp-deps.mjs';
 import { readMcpServers, resolveMcpConfigPath } from './mcp-config.mjs';
 import { cleanChildEnv } from '../app/windows.mjs';
-import { clearActivity, parseActivityEvent, writeActivity } from './activity.mjs';
+import {
+  clearActivity,
+  createInitialActivity,
+  parseAcpActivityUpdate,
+  parseActivityEvent,
+  updateActivityState,
+  writeActivity,
+} from './activity.mjs';
 import { saveTurnProposals, splitNextSteps } from './db/board.mjs';
 import { addTurn, getSession, setCliId, setStatus } from './db/sessions.mjs';
 import {
@@ -360,9 +367,8 @@ export function createRunner({
     let settled = false;
     let suppressReplay = false;
     let lastPartialWriteAt = 0;
-    let lastThoughtWriteAt = 0;
     let lastStderrActivityAt = 0;
-    let currentActivity = null;
+    let currentActivity = workspace ? createInitialActivity({ engine, transport: 'acp' }) : null;
     const bullets = [];
     let bulletOffset = 0;
     const filesChanged = [];
@@ -378,31 +384,20 @@ export function createRunner({
         ? parsedHandshakeTimeout
         : ACP_HANDSHAKE_TIMEOUT_MS;
 
-    const emitActivity = ({ activeStep, partialText, waiting } = {}) => {
-      if (!workspace || settled) return;
-      const nextStep = activeStep !== undefined ? activeStep : (currentActivity?.activeStep || '');
-      const nextPartial = partialText !== undefined ? partialText : (currentActivity?.partialText || '');
-      currentActivity = {
-        activeStep: nextStep,
-        bullets: [...bullets],
-        filesChanged: [...filesChanged],
-        ...(nextPartial ? { partialText: nextPartial } : {}),
-        ...(waiting ? { waiting } : {}),
-        updatedAt: new Date().toISOString(),
-      };
+    const persistActivity = (next, { throttleMs = 0 } = {}) => {
+      if (!workspace || settled || !next) return;
+      currentActivity = next;
+      if (throttleMs > 0) {
+        const now = Date.now();
+        if (now - lastPartialWriteAt < throttleMs) return;
+        lastPartialWriteAt = now;
+      }
       writeActivity(workspace, id, currentActivity);
     };
 
-    const writePartialActivity = (text, force = false) => {
-      if (!workspace || settled) return;
-      const now = Date.now();
-      if (!force && now - lastPartialWriteAt < 120) return;
-      lastPartialWriteAt = now;
-      emitActivity({
-        activeStep: text ? 'Responding' : (currentActivity?.activeStep || ''),
-        partialText: text || '',
-      });
-    };
+    if (currentActivity) {
+      writeActivity(workspace, id, currentActivity);
+    }
 
     const recordAcpToolUpdate = (update) => {
       const toolCallId = typeof update.toolCallId === 'string' && update.toolCallId ? update.toolCallId : null;
@@ -464,7 +459,14 @@ export function createRunner({
         }
       }
 
-      emitActivity({ activeStep: title });
+      const parsed = parseAcpActivityUpdate(update, currentActivity, { partialText: streamTextBuf });
+      const next = {
+        ...(parsed || updateActivityState(currentActivity, { phase: 'tool' })),
+        activeStep: title,
+        bullets: [...bullets],
+        filesChanged: [...filesChanged],
+      };
+      persistActivity(next);
     };
 
     const permHandler = typeof opts.onPermissionRequest === 'function'
@@ -582,19 +584,52 @@ export function createRunner({
           if (lastLine && now - lastStderrActivityAt >= 500) {
             lastStderrActivityAt = now;
             const clipped = lastLine.length > 70 ? `${lastLine.slice(0, 67)}...` : lastLine;
-            emitActivity({ activeStep: clipped, waiting: clipped });
+            const looksLikeWait = /retry|429|503|502|rate.?limit|timeout|waiting|capacity|error/i.test(clipped);
+            persistActivity(
+              updateActivityState(currentActivity, {
+                phase: looksLikeWait ? 'waiting' : (currentActivity?.phase ?? 'starting'),
+                activeStep: clipped,
+                waiting: clipped,
+                logGlyph: '!',
+                logText: clipped,
+              }),
+            );
           }
         }
       },
       onPermissionRequest: async (params) => {
         if (!permHandler) return { allow: false };
-        return permHandler({
+        const toolTitle = params?.toolCall?.title ?? params?.toolName ?? 'tool';
+        const waitLabel = `Waiting for approval: ${toolTitle}`;
+        persistActivity(
+          updateActivityState(currentActivity, {
+            phase: 'waiting',
+            activeStep: waitLabel,
+            waiting: waitLabel,
+            logGlyph: '⏳',
+            logText: waitLabel,
+          }),
+        );
+        const decision = await permHandler({
           sessionId: id,
           requestId: params?.toolCall?.toolCallId ?? null,
-          toolName: params?.toolCall?.title ?? params?.toolName ?? 'tool',
+          toolName: toolTitle,
           input: params?.toolCall?.rawInput ?? {},
           request: params,
         });
+        const allowed =
+          decision === true ||
+          (decision && typeof decision === 'object' && (decision.behavior === 'allow' || decision.allow === true));
+        persistActivity(
+          updateActivityState(currentActivity, {
+            phase: 'tool',
+            activeStep: allowed ? toolTitle : `Denied: ${toolTitle}`,
+            waiting: null,
+            logGlyph: allowed ? '✓' : '✕',
+            logText: allowed ? `Approved: ${toolTitle}` : `Denied: ${toolTitle}`,
+          }),
+        );
+        return decision;
       },
       onUpdate: (params) => {
         if (suppressReplay || settled) return;
@@ -602,15 +637,16 @@ export function createRunner({
         if (!update) return;
         if (update.sessionUpdate === 'agent_message_chunk' && typeof update.content?.text === 'string') {
           streamTextBuf += update.content.text;
-          writePartialActivity(streamTextBuf);
+          const next = parseAcpActivityUpdate(update, currentActivity, { partialText: streamTextBuf });
+          persistActivity(next, { throttleMs: 120 });
         } else if (update.sessionUpdate === 'agent_thought_chunk') {
-          const now = Date.now();
-          if (currentActivity?.activeStep !== 'Thinking…' || now - lastThoughtWriteAt >= 120) {
-            lastThoughtWriteAt = now;
-            emitActivity({ activeStep: 'Thinking…' });
-          }
+          const next = parseAcpActivityUpdate(update, currentActivity, { partialText: streamTextBuf });
+          persistActivity(next, { throttleMs: 120 });
         } else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
           recordAcpToolUpdate(update);
+        } else {
+          const next = parseAcpActivityUpdate(update, currentActivity, { partialText: streamTextBuf });
+          persistActivity(next);
         }
       },
       onExit: ({ code, error }) => {
@@ -699,11 +735,25 @@ export function createRunner({
     (async () => {
       let configOptions = entry.configOptions;
       if (!isWarm) {
-        emitActivity({ activeStep: 'Initializing ACP…' });
+        persistActivity(
+          updateActivityState(currentActivity, {
+            phase: 'starting',
+            activeStep: 'Initializing ACP…',
+            logGlyph: '·',
+            logText: 'Initializing ACP…',
+          }),
+        );
         await withHandshakeTimeout(acp.initialize({ subagents: {} }), 'initialize');
         let sessionRes = null;
         if (acpSessionId) {
-          emitActivity({ activeStep: 'Resuming ACP session…' });
+          persistActivity(
+            updateActivityState(currentActivity, {
+              phase: 'starting',
+              activeStep: 'Resuming ACP session…',
+              logGlyph: '·',
+              logText: 'Resuming ACP session…',
+            }),
+          );
           suppressReplay = true;
           try {
             sessionRes = await withHandshakeTimeout(
@@ -721,7 +771,14 @@ export function createRunner({
           }
         }
         if (!sessionRes) {
-          emitActivity({ activeStep: 'Creating ACP session…' });
+          persistActivity(
+            updateActivityState(currentActivity, {
+              phase: 'starting',
+              activeStep: 'Creating ACP session…',
+              logGlyph: '·',
+              logText: 'Creating ACP session…',
+            }),
+          );
           sessionRes = await withHandshakeTimeout(
             acp.newSession({ cwd, mcpServers, dirs, chrome }),
             'session/new',
@@ -783,7 +840,14 @@ export function createRunner({
         );
         entry.appliedEffort = opts.effort;
       }
-      emitActivity({ activeStep: 'Sending prompt…' });
+      persistActivity(
+        updateActivityState(currentActivity, {
+          phase: 'thinking',
+          activeStep: 'Sending prompt…',
+          logGlyph: '·',
+          logText: 'Prompt sent — waiting for agent…',
+        }),
+      );
       await acp.prompt({ sessionId: acpSessionId, prompt: effectivePrompt });
       finalize({ status: 'idle', code: 0 });
     })().catch((err) => {
@@ -898,7 +962,7 @@ export function createRunner({
 
     let currentCliId = cliId || null;
     let lastTurnContextTokens = 0;
-    let currentActivity = null;
+    let currentActivity = workspace ? createInitialActivity({ engine, transport: 'cli' }) : null;
     let stdoutBuf = '';
     let stderrBuf = '';
     let resultError = '';
@@ -912,18 +976,25 @@ export function createRunner({
     let lastPartialWriteAt = 0;
     let lastStderrActivityAt = 0;
 
+    if (currentActivity) {
+      writeActivity(workspace, id, currentActivity);
+    }
+
     const writePartialActivity = (text, force = false) => {
-      if (!workspace) return;
+      if (!workspace || settled) return;
       const now = Date.now();
       if (!force && now - lastPartialWriteAt < 120) return;
       lastPartialWriteAt = now;
-      currentActivity = {
-        activeStep: currentActivity?.activeStep && !currentActivity?.waiting ? currentActivity.activeStep : (text ? 'Responding' : ''),
-        bullets: Array.isArray(currentActivity?.bullets) ? currentActivity.bullets : [],
-        filesChanged: Array.isArray(currentActivity?.filesChanged) ? currentActivity.filesChanged : [],
+      const keepStep =
+        currentActivity?.activeStep &&
+        !currentActivity?.waiting &&
+        currentActivity?.phase !== 'starting';
+      currentActivity = updateActivityState(currentActivity, {
+        phase: text ? 'responding' : (currentActivity?.phase ?? 'working'),
+        activeStep: keepStep ? currentActivity.activeStep : (text ? 'Responding…' : ''),
+        waiting: null,
         partialText: text || '',
-        updatedAt: new Date().toISOString(),
-      };
+      });
       writeActivity(workspace, id, currentActivity);
     };
 
@@ -961,6 +1032,18 @@ export function createRunner({
       let decision = null;
       let denyMessage = 'Permission denied';
       if (permHandler) {
+        const toolLabel = req.tool_name || 'tool';
+        const waitLabel = `Waiting for approval: ${toolLabel}`;
+        if (workspace && !settled) {
+          currentActivity = updateActivityState(currentActivity, {
+            phase: 'waiting',
+            activeStep: waitLabel,
+            waiting: waitLabel,
+            logGlyph: '⏳',
+            logText: waitLabel,
+          });
+          writeActivity(workspace, id, currentActivity);
+        }
         try {
           decision = await permHandler({
             sessionId: id,
@@ -978,6 +1061,18 @@ export function createRunner({
       const allowed =
         decision === true ||
         (decision && typeof decision === 'object' && (decision.behavior === 'allow' || decision.allow === true));
+
+      if (permHandler && workspace && !settled) {
+        const toolLabel = req.tool_name || 'tool';
+        currentActivity = updateActivityState(currentActivity, {
+          phase: 'tool',
+          activeStep: allowed ? `Running ${toolLabel}` : `Denied: ${toolLabel}`,
+          waiting: null,
+          logGlyph: allowed ? '✓' : '✕',
+          logText: allowed ? `Approved: ${toolLabel}` : `Denied: ${toolLabel}`,
+        });
+        writeActivity(workspace, id, currentActivity);
+      }
 
       const responsePayload = allowed
         ? {
@@ -1194,14 +1289,13 @@ export function createRunner({
         if (lastLine && now - lastStderrActivityAt >= 500) {
           lastStderrActivityAt = now;
           const clipped = lastLine.length > 70 ? `${lastLine.slice(0, 67)}...` : lastLine;
-          currentActivity = {
+          currentActivity = updateActivityState(currentActivity, {
+            phase: 'waiting',
             activeStep: clipped,
-            bullets: Array.isArray(currentActivity?.bullets) ? currentActivity.bullets : [],
-            filesChanged: Array.isArray(currentActivity?.filesChanged) ? currentActivity.filesChanged : [],
-            ...(currentActivity?.partialText ? { partialText: currentActivity.partialText } : {}),
             waiting: clipped,
-            updatedAt: new Date().toISOString(),
-          };
+            logGlyph: '!',
+            logText: clipped,
+          });
           writeActivity(workspace, id, currentActivity);
         }
       }
