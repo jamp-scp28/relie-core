@@ -7,6 +7,7 @@ import {
   batchDraftKey,
   batchLaunchRequest,
   capLines,
+  preflightLine,
   renderBatchDraft,
   taskDetailBlock,
   wrapText,
@@ -84,6 +85,8 @@ function draftKeyName(input, key) {
   if (key.return) return 'return';
   if (key.upArrow) return 'up';
   if (key.downArrow) return 'down';
+  if (key.pageUp) return 'pageup';
+  if (key.pageDown) return 'pagedown';
   if (key.ctrl || key.meta) return '';
   return input === ' ' ? 'space' : input;
 }
@@ -114,13 +117,59 @@ function expectedLines(batch, width) {
   return body.length > 0 ? [heading('Expected result'), ...body] : [];
 }
 
-/** Everything the plan promised: the expected result, then each task's outcome, files and checks. */
+function reviewSummaryLines(review, width) {
+  if (!review) return [];
+  const verdict = review.verdict || review.status || 'pending';
+  const profile = review.profile ? ` (${review.profile})` : '';
+  const head = { text: `Review r${review.round} [${verdict}]${profile}:`, color: statusColor(verdict), bold: true };
+  const body = wrapText(review.summary, width, '  ');
+  return body.length > 0 ? [head, ...body] : [head];
+}
+
+function preflightLines(pf, width) {
+  if (!pf || typeof pf !== 'object') return [];
+  const lines = [];
+  const summary = preflightLine(pf);
+  if (summary) lines.push(summary);
+  const cmd = String(pf.verifyCommand ?? pf.verify_command ?? '').trim();
+  if (cmd) lines.push(...wrapText(`Verify command: ${cmd}`, width, '  '));
+  const files = Array.isArray(pf.changedFiles ?? pf.changed_files) ? (pf.changedFiles ?? pf.changed_files).filter(Boolean) : [];
+  if (files.length > 0) {
+    lines.push(...wrapText(`Changed files (${files.length}): ${files.join(', ')}`, width, '  '));
+  }
+  if (pf.notes) lines.push(...wrapText(pf.notes, width, '  '));
+  return lines.length > 0 ? ['', heading('Preflight'), ...lines] : [];
+}
+
+/** Full-context reader: expected result, preflight, reviews, and every task's files/outcome/verify/error/prompt. */
 function planLines(batch, width) {
   const expected = expectedLines(batch, width);
   const lines = expected.length > 0 ? expected : [{ text: 'No expected result was recorded for this batch.', color: THEME.textDim }];
+  lines.push(...preflightLines(batch?.preflight, width));
+  const reviews = Array.isArray(batch?.reviews) ? batch.reviews : [];
+  if (reviews.length > 0) {
+    lines.push('', heading(`Reviews (${reviews.length})`));
+    for (const r of reviews) {
+      const verdict = r.verdict || r.status || 'pending';
+      const profile = r.profile ? ` · ${r.profile}` : '';
+      lines.push({ text: `Round ${r.round} [${verdict}]${profile}`, color: statusColor(verdict), bold: true });
+      const body = wrapText(r.summary, width, '  ');
+      if (body.length > 0) lines.push(...body);
+      else lines.push({ text: '  (no summary)', color: THEME.textDim });
+    }
+  }
   for (const task of batch?.tasks ?? []) {
-    lines.push('', heading(`w${task.wave}.${task.ord} [${task.status}] ${truncateText(task.title, width - 16)}`, statusColor(task.status)));
-    lines.push(...taskDetailBlock(task, width, { withPrompt: false }));
+    const engine = task.engine ? ` (${task.model ? `${task.engine}/${task.model}` : task.engine})` : '';
+    lines.push(
+      '',
+      heading(`w${task.wave}.${task.ord} [${task.status}] ${truncateText(task.title, width - 16)}${engine}`, statusColor(task.status)),
+    );
+    const err = String(task.error ?? task.errorMessage ?? task.lastError ?? '').trim();
+    if (err) {
+      lines.push({ text: '  Error:', color: THEME.error, bold: true });
+      lines.push(...wrapText(err, width, '    ').map((text) => ({ text, color: THEME.error })));
+    }
+    lines.push(...taskDetailBlock(task, width, { withPrompt: true }));
   }
   return lines;
 }
@@ -212,23 +261,33 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
   const selectedTask = tasks[taskIndex] ?? null;
 
   const actionKeys = batchActionKeys(batch);
+  const pfLine = preflightLine(batch.preflight);
+  const riskTier = batch.riskTier ?? batch.preflight?.riskTier ?? batch.preflight?.risk ?? null;
+  const rawReview = latestReview ? reviewSummaryLines(latestReview, width - 4) : [];
 
   // Rows that don't fit overlap the ones above, so every block gets a share of the height: a few tasks
-  // first, then the selected task while browsing tasks, then the expected result.
+  // first, then the review summary, selected task while browsing tasks, then the expected result.
   const spacer = height < 16 ? 0 : 1;
-  const room = Math.max(1, height - 7 - spacer - (latestReview ? 1 : 0) - (actionKeys.length > 0 ? 1 : 0));
-  let spare = room - Math.max(1, Math.min(3, tasks.length));
+  const fixed = 7 + spacer + (pfLine ? 1 : 0) + (actionKeys.length > 0 ? 1 : 0);
+  const baseRoom = Math.max(1, height - fixed);
+  let spare = baseRoom - Math.max(1, Math.min(3, tasks.length));
   const fit = (lines, max, hint) => {
     const shown = max < 2 ? [] : capLines(lines, max, hint);
     spare -= shown.length;
     return shown;
   };
+  const reviewShown =
+    rawReview.length > 0
+      ? spare >= 2
+        ? fit(rawReview, Math.min(spare, 4), ' · i: read all')
+        : rawReview.slice(0, 1)
+      : [];
   const detail =
     focused && selectedTask
       ? fit(taskLines(selectedTask, width - 4, expandedTask), expandedTask ? spare : Math.min(spare, 6), expandedTask ? '' : ' · e expands')
       : [];
   const expected = fit(expectedLines(batch, width - 4), spare, ' · i: read all');
-  const visibleTasks = Math.max(1, room - detail.length - expected.length);
+  const visibleTasks = Math.max(1, baseRoom - reviewShown.length - detail.length - expected.length);
   const start = Math.max(
     0,
     Math.min(taskIndex - Math.floor(visibleTasks / 2), Math.max(0, tasks.length - visibleTasks)),
@@ -253,7 +312,7 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
       h(Text, { color: statusColor(batch.status), bold: true }, ` [${batch.status}]`),
       batch.goalId != null ? h(Text, { color: THEME.textSecondary }, ` Goal #${batch.goalId}`) : null,
       batch.project ? h(Text, { color: THEME.accent }, ` @${batch.project}`) : null,
-      batch.riskTier ? h(Text, { color: THEME.warning }, ` risk:${batch.riskTier}`) : null,
+      riskTier ? h(Text, { color: THEME.warning }, ` risk:${riskTier}`) : null,
     ),
     h(Text, { bold: true, color: THEME.text, wrap: 'truncate-end' }, truncateText(batch.title || 'Untitled batch', maxLine)),
     h(
@@ -271,13 +330,8 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
       { color: THEME.textDim, wrap: 'truncate-end' },
       `Tasks: ${counts.done}/${counts.total} done · ${counts.running} running · ${counts.pending} pending · ${counts.failed} failed`,
     ),
-    latestReview
-      ? h(
-          Text,
-          { color: statusColor(latestReview.verdict || latestReview.status), wrap: 'truncate-end' },
-          `Review r${latestReview.round} [${latestReview.verdict || latestReview.status}]: ${truncateText(latestReview.summary, maxLine - 24)}`,
-        )
-      : null,
+    pfLine ? h(Text, { wrap: 'truncate-end' }, pfLine) : null,
+    renderLines(reviewShown),
     actionKeys.length > 0
       ? h(
           Text,
@@ -311,27 +365,42 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
   );
 }
 
-/** The whole plan of one batch, over the full width. */
+/** The whole context of one batch, over the full width. */
 function BatchPlanPane({ batch, lines, scroll, width, height }) {
+  const viewHeight = Math.max(1, height - 3);
+  const total = lines.length;
+  const visible = lines.slice(scroll, scroll + viewHeight);
+  const startLine = total === 0 ? 0 : scroll + 1;
+  const endLine = total === 0 ? 0 : Math.min(total, scroll + visible.length);
   return h(
     Box,
     { flexDirection: 'column', width, height, overflow: 'hidden', borderStyle: 'round', borderColor: THEME.accent, paddingX: 1 },
-    h(Text, { bold: true, color: THEME.text, wrap: 'truncate-end' }, truncateText(batch.title || 'Untitled batch', width - 4)),
-    renderLines(lines.slice(scroll, scroll + height - 3)),
+    h(
+      Box,
+      { justifyContent: 'space-between' },
+      h(Text, { bold: true, color: THEME.text, wrap: 'truncate-end' }, truncateText(batch.title || 'Untitled batch', Math.max(12, width - 22))),
+      h(Text, { color: THEME.textDim }, `lines ${startLine}-${endLine}/${total}`),
+    ),
+    renderLines(visible),
   );
 }
 
-function BatchDraftPane({ draft, cursor, expanded, statusMessage, width, height }) {
+function BatchDraftPane({ draft, cursor, expanded, scroll = 0, statusMessage, width, height }) {
   const frameHeight = Math.max(6, height - 4);
-  const lines = renderBatchDraft({
+  const allLines = renderBatchDraft({
     draft,
     cursor,
     expanded,
     statusMessage,
     width: width - 4,
-    height: frameHeight,
+    height: expanded ? null : frameHeight,
     chrome: false,
   }).split('\n');
+  const maxScroll = expanded ? Math.max(0, allLines.length - frameHeight) : 0;
+  const clampedScroll = expanded ? Math.max(0, Math.min(scroll, maxScroll)) : 0;
+  const visible = expanded ? allLines.slice(clampedScroll, clampedScroll + frameHeight) : allLines.slice(0, frameHeight);
+  const startLine = allLines.length === 0 ? 0 : clampedScroll + 1;
+  const endLine = allLines.length === 0 ? 0 : Math.min(allLines.length, clampedScroll + visible.length);
   return h(
     Box,
     {
@@ -347,12 +416,14 @@ function BatchDraftPane({ draft, cursor, expanded, statusMessage, width, height 
     h(
       Box,
       { flexDirection: 'column', height: frameHeight, overflow: 'hidden' },
-      lines.slice(0, frameHeight).map((line, i) => h(Text, { key: i, color: THEME.text, wrap: 'truncate-end' }, line || ' ')),
+      visible.map((line, i) => h(Text, { key: i, color: THEME.text, wrap: 'truncate-end' }, line || ' ')),
     ),
     h(
       Text,
       { color: THEME.textDim, wrap: 'wrap' },
-      'Enter: launch · Esc: back · e: agent · m/M: model · [ ]: parallel tasks · Space: skip task · +/-: wave · i: details',
+      expanded
+        ? `j/k PgUp/PgDn: scroll · i/Esc: back · lines ${startLine}-${endLine}/${allLines.length}`
+        : 'Enter: launch · Esc: back · e: agent · m/M: model · [ ]: parallel tasks · Space: skip task · +/-: wave · i: details',
     ),
   );
 }
@@ -534,7 +605,28 @@ export function BatchView({
   useInput(
     (input, key) => {
       if (planDraft) {
-        const current = { ...planDraft, draft: { ...planDraft.draft, models: models ?? {} } };
+        const draftWithModels = { ...planDraft.draft, models: models ?? {} };
+        const draftFrameHeight = Math.max(6, safeHeight - 4);
+        const maxScroll = planDraft.expanded
+          ? Math.max(
+              0,
+              renderBatchDraft({
+                draft: draftWithModels,
+                cursor: planDraft.cursor,
+                expanded: true,
+                statusMessage,
+                width: safeWidth - 4,
+                height: null,
+                chrome: false,
+              }).split('\n').length - draftFrameHeight,
+            )
+          : 0;
+        const current = {
+          ...planDraft,
+          draft: draftWithModels,
+          pageSize: Math.max(1, draftFrameHeight - 2),
+          maxScroll,
+        };
         const { state, intent } = batchDraftKey(current, draftKeyName(input, key));
         if (intent?.type === 'launchBatch') {
           void launchPlan(intent.draft);

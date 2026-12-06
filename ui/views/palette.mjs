@@ -6,7 +6,7 @@
  * file only adapts it to Ink and adds the context-aware action list.
  */
 
-import React, { createElement as h, useMemo, useState } from 'react';
+import React, { createElement as h, useEffect, useMemo, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import {
   PALETTE_FOOTER_HINT,
@@ -57,6 +57,8 @@ export function buildPaletteActionItems({ tab = 'goals', hasGoal = false } = {})
     actions.push({ id: 'action:dismiss', label: 'Dismiss session or pending step', hint: 'x' });
   }
 
+  actions.push({ id: 'overlay:approvals', label: 'Open approvals', hint: 'A' });
+  actions.push({ id: 'overlay:batches', label: 'Open batches', hint: 'B' });
   actions.push({ id: 'action:help', label: 'Help', hint: '?' });
   return actions;
 }
@@ -121,7 +123,6 @@ function PaletteRow({ entry, selected, width }) {
       height: 1,
       overflow: 'hidden',
       backgroundColor: selected ? THEME.activeFill : undefined,
-      paddingX: SPACING.xs,
     },
     h(
       Text,
@@ -153,9 +154,25 @@ export function PaletteView({
   height = 20,
 }) {
   const [state, setState] = useState(() => ({ ...paletteState(items), query: initialQuery ?? '' }));
+  useEffect(() => {
+    const nextItems = Array.isArray(items) ? items.filter(Boolean) : [];
+    setState((prev) => {
+      if (
+        prev.items.length === nextItems.length &&
+        prev.items.every((it, idx) => it === nextItems[idx])
+      ) {
+        return prev;
+      }
+      return { ...prev, items: nextItems };
+    });
+  }, [items]);
   const filtered = useMemo(() => filterPaletteItems(state.items, state.query), [state.items, state.query]);
 
   useInput((input, key) => {
+    if ((key.ctrl && (input === 'k' || input === 'K' || key.name === 'k')) || input === '\x0b') {
+      onClose?.();
+      return;
+    }
     const res = paletteKey(state, input, normalizePaletteKey(input, key));
     if (res.cancel) {
       onClose?.();

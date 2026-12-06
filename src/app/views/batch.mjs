@@ -83,6 +83,8 @@ const RAW_ARROWS = {
   '\x1bOB': 'down',
   '\x1bOC': 'right',
   '\x1bOD': 'left',
+  '\x1b[5~': 'pageup',
+  '\x1b[6~': 'pagedown',
 };
 
 function normalizeKey(key) {
@@ -223,6 +225,31 @@ function contextBlocks({ expected, task, width, height, fixed, expanded, taskHea
   return fitContext(e, d, room);
 }
 
+export function draftInspectLines({ draft, cursor = 0, width = null } = {}) {
+  if (!draft) return [];
+  const tasks = Array.isArray(draft.tasks) ? draft.tasks : [];
+  const lines = [...expectedBlock(draft, width)];
+  if (lines.length === 0) {
+    lines.push(`${ANSI.dim}No expected result recorded for this draft.${ANSI.reset}`);
+  }
+  const safeCursor = tasks.length === 0 ? -1 : Math.max(0, Math.min(tasks.length - 1, cursor));
+  for (let i = 0; i < tasks.length; i += 1) {
+    const t = tasks[i];
+    const skipped = isTaskSkipped(t);
+    const stateTag = skipped ? `${ANSI.dim}[skip]${ANSI.reset}` : `${ANSI.green}[run]${ANSI.reset}`;
+    const wave = Math.max(1, Number(t?.wave) || 1);
+    const marker = i === safeCursor ? '>' : ' ';
+    const repoTag = t?.repo ? ` ${ANSI.dim}(${t.repo})${ANSI.reset}` : '';
+    const maxTitle = width ? Math.max(20, width - 20) : 80;
+    const title = `${marker} ${stateTag} ${ANSI.cyan}W${wave}${ANSI.reset} ${ANSI.bold}${oneLine(taskTitle(t), maxTitle)}${ANSI.reset}${repoTag}`;
+    lines.push('', fitRow(title, width));
+    const detail = taskDetailBlock(t, width, { withPrompt: true });
+    if (detail.length > 0) lines.push(...detail);
+    else lines.push(`  ${ANSI.dim}(no additional task details)${ANSI.reset}`);
+  }
+  return lines;
+}
+
 /**
  * Pure renderer for the Batch Draft sub-view:
  * shows planned waves, task skip state, concurrency setting, and keybinding hints.
@@ -235,6 +262,7 @@ export function renderBatchDraft({
   width = null,
   statusMessage = '',
   expanded = false,
+  scroll = 0,
   chrome = true,
 } = {}) {
   if (!draft) return `${ANSI.dim}(no batch draft)${ANSI.reset}`;
@@ -258,16 +286,35 @@ export function renderBatchDraft({
     `  ${ANSI.cyan}agent:${ANSI.reset} ${draftEngine(draft)} ${ANSI.dim}·${ANSI.reset} ${ANSI.cyan}model:${ANSI.reset} ${draftModelLabel(draft)}`,
   );
 
-  const tasksHeader = ['', `${ANSI.bold}${ANSI.cyan}Planned tasks (${tasks.length})${ANSI.reset}`];
   const footerLines = statusMessage ? 3 : 2;
   const draftCursor = tasks.length === 0 ? -1 : Math.max(0, Math.min(tasks.length - 1, cursor));
+
+  if (expanded) {
+    const allInspect = draftInspectLines({ draft, cursor: draftCursor, width });
+    const maxBody = height ? Math.max(3, height - header.length - footerLines) : allInspect.length;
+    const maxScroll = Math.max(0, allInspect.length - maxBody);
+    const clampedScroll = Math.max(0, Math.min(Number(scroll) || 0, maxScroll));
+    const visible = height ? allInspect.slice(clampedScroll, clampedScroll + maxBody) : allInspect;
+    const startLine = allInspect.length === 0 ? 0 : clampedScroll + 1;
+    const endLine = allInspect.length === 0 ? 0 : Math.min(allInspect.length, clampedScroll + visible.length);
+    const lines = [...header, '', ...visible];
+    if (!chrome) return lines.join('\n');
+    lines.push('');
+    if (statusMessage) lines.push(`${ANSI.yellow}${statusMessage}${ANSI.reset}`);
+    lines.push(
+      `${ANSI.dim}j/k PgUp/PgDn: scroll · i/Esc: back · lines ${startLine}-${endLine}/${allInspect.length}${ANSI.reset}`,
+    );
+    return lines.join('\n');
+  }
+
+  const tasksHeader = ['', `${ANSI.bold}${ANSI.cyan}Planned tasks (${tasks.length})${ANSI.reset}`];
   const ctx = contextBlocks({
     expected: expectedBlock(draft, width),
     task: tasks[draftCursor] ?? null,
     width,
     height,
     fixed: header.length + tasksHeader.length + footerLines,
-    expanded: Boolean(expanded),
+    expanded: false,
   });
   header.push(...ctx.expected);
   const overhead = header.length + tasksHeader.length + footerLines + ctx.detail.length;
@@ -317,6 +364,9 @@ export function batchDraftKey(state = {}, key) {
   const name = raw.toLowerCase();
 
   if (name === 'escape') {
+    if (state?.expanded) {
+      return { state: { ...state, expanded: false, scroll: 0 }, intent: null };
+    }
     return { state, intent: { type: 'cancel' } };
   }
   if (name === 'return' || name === 'enter') {
@@ -325,6 +375,29 @@ export function batchDraftKey(state = {}, key) {
   }
   if (!draft) return { state, intent: null };
 
+  if (raw === 'i') {
+    return { state: { ...state, expanded: !state?.expanded, scroll: 0 }, intent: null };
+  }
+
+  if (state?.expanded) {
+    const curScroll = Math.max(0, Number(state?.scroll) || 0);
+    const page = Math.max(1, Number(state?.pageSize) || 10);
+    const maxScroll = Number.isFinite(state?.maxScroll) ? Math.max(0, state.maxScroll) : Infinity;
+    if (name === 'down' || name === 'j') {
+      return { state: { ...state, scroll: Math.min(maxScroll, curScroll + 1) }, intent: null };
+    }
+    if (name === 'up' || name === 'k') {
+      return { state: { ...state, scroll: Math.max(0, curScroll - 1) }, intent: null };
+    }
+    if (name === 'pagedown') {
+      return { state: { ...state, scroll: Math.min(maxScroll, curScroll + page) }, intent: null };
+    }
+    if (name === 'pageup') {
+      return { state: { ...state, scroll: Math.max(0, curScroll - page) }, intent: null };
+    }
+    return { state, intent: null };
+  }
+
   if (raw === '[' || raw === ']') {
     const curConc = Math.max(1, Number(draft.concurrency) || 1);
     const nextConc = raw === ']' ? curConc + 1 : Math.max(1, curConc - 1);
@@ -332,10 +405,6 @@ export function batchDraftKey(state = {}, key) {
       state: { ...state, draft: { ...draft, concurrency: nextConc } },
       intent: null,
     };
-  }
-
-  if (raw === 'i') {
-    return { state: { ...state, expanded: !state?.expanded }, intent: null };
   }
 
   if (raw === 'e') {
@@ -481,7 +550,7 @@ function branchLine(batch) {
 }
 
 /** One-line preflight summary: changed files, +/- lines, verify result. */
-function preflightLine(pf) {
+export function preflightLine(pf) {
   if (!pf || typeof pf !== 'object') return '';
   const files = Array.isArray(pf.changedFiles ?? pf.changed_files) ? (pf.changedFiles ?? pf.changed_files).length : null;
   const parts = [];

@@ -173,6 +173,11 @@ export const WAVE_PLAN_RULE =
   '[{"wave":1,"task":"Short title","repo":"repo-name","role":"search","engine":"agy","model":"gemini-4-hydrogen-medium","ownedFiles":["src/a.mjs"],"expectedOutcome":"What changes","verification":"node --test"}]\n' +
   '</wave-plan>';
 
+export const BACKGROUND_PROCESS_TIMEOUT_RULE =
+  'System rule (max 5-minute timeout): Never wait indefinitely on any command, test run, build, or background process. ' +
+  'Cap wait time at 5 minutes max (pass explicit timeouts where supported, e.g. `node --test --test-timeout=300000`, and set background notification timeouts <= 300s). ' +
+  'If a command or background process exceeds 5 minutes or stops producing output, cancel/kill it, inspect its logs to diagnose why it hung, and fix the root cause instead of waiting forever.';
+
 function clipText(s, max = 220) {
   const collapsed = String(s ?? '').trim().split(/\s+/).filter(Boolean).join(' ');
   const chars = Array.from(collapsed);
@@ -300,6 +305,7 @@ export function buildTurnNote({
 
   note += skillNote(workspace, prompt);
   if (includeNextSteps) {
+    note += `\n\n${BACKGROUND_PROCESS_TIMEOUT_RULE}`;
     note += `\n\nRelie CLI command (use full command when relie is not on PATH):\n${relieCliCommand()}`;
     note += `\n\n${NEXT_STEPS_RULE}\n\n${WAVE_PLAN_RULE}`;
   }

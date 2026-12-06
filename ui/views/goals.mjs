@@ -747,6 +747,59 @@ function GoalListPane({
   );
 }
 
+function renderSessionRow(
+  s,
+  {
+    key,
+    isSelected,
+    unseen = false,
+    lineWidth,
+    prefix = isSelected ? '▎ ' : '  ',
+    modelSelectedColor = THEME.textSecondary,
+    showUnseen = false,
+  },
+) {
+  const tag = engineTag(s);
+  const titleBudget = Math.max(6, lineWidth - 19 - tag.length);
+  const label = s.shortTitle || s.title || s.id;
+  return h(
+    Box,
+    {
+      key,
+      height: 1,
+      overflow: 'hidden',
+      justifyContent: 'space-between',
+      backgroundColor: isSelected ? THEME.activeFill : undefined,
+    },
+    h(
+      Box,
+      { flexShrink: 1, overflow: 'hidden' },
+      h(
+        Text,
+        {
+          bold: isSelected || unseen,
+          color: isSelected ? THEME.activeText : THEME.text,
+          backgroundColor: isSelected ? THEME.activeFill : undefined,
+          wrap: 'truncate-end',
+        },
+        h(Text, { color: isSelected ? THEME.accent : THEME.textDim, bold: isSelected }, prefix),
+        truncateText(label, titleBudget),
+        h(Text, { color: isSelected ? modelSelectedColor : THEME.modelMuted }, ` ${tag}`),
+      ),
+    ),
+    h(
+      Box,
+      { flexShrink: 0, marginLeft: 1 },
+      h(StatusIndicator, {
+        status: s.status,
+        ...(showUnseen ? { unseen } : null),
+        isSelected,
+        timestamp: s.updatedAt || s.createdAt,
+      }),
+    ),
+  );
+}
+
 function SessionListPane({ groupedRows, selectedIndex, isFocused, isUnseen = null, width, height }) {
   const showLegend = height >= 8;
   const visibleCount = Math.max(3, height - (showLegend ? 3 : 2));
@@ -787,39 +840,14 @@ function SessionListPane({ groupedRows, selectedIndex, isFocused, isUnseen = nul
             }
             const s = row.session;
             const isSelected = row.index === selectedIndex;
-            const label = s.shortTitle || s.title || s.id;
-            return h(
-              Box,
-              {
-                key: s.id ?? `sess-${row.index}`,
-                height: 1,
-                overflow: 'hidden',
-                justifyContent: 'space-between',
-                backgroundColor: isSelected ? selectedBg : undefined,
-              },
-              h(
-                Box,
-                { flexShrink: 1, overflow: 'hidden' },
-                h(
-                  Text,
-                  {
-                    bold: isSelected,
-                    color: isSelected ? selectedFg : THEME.text,
-                    backgroundColor: isSelected ? selectedBg : undefined,
-                    wrap: 'truncate-end',
-                  },
-                  h(Text, { color: isSelected ? THEME.accent : THEME.textDim, bold: isSelected }, isSelected ? '▎ ' : '  '),
-                  truncateText(label, Math.max(6, width - 18)),
-                  h(Text, { color: isSelected ? selectedFg : THEME.modelMuted }, ` ${engineTag(s)}`),
-                ),
-              ),
-              h(StatusIndicator, {
-                status: s.status,
-                unseen: Boolean(isUnseen?.(s)),
-                isSelected,
-                timestamp: s.updatedAt || s.createdAt,
-              }),
-            );
+            return renderSessionRow(s, {
+              key: s.id ?? `sess-${row.index}`,
+              isSelected,
+              unseen: Boolean(isUnseen?.(s)),
+              showUnseen: true,
+              lineWidth: width - 4,
+              modelSelectedColor: THEME.activeText,
+            });
           }),
     ),
     showLegend ? h(StatusLegend) : null,
@@ -969,38 +997,13 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
             const itemIdx = shownGates.length + sessStart + idx;
             const isSelected = isFocused && itemIdx === overviewIdx;
             const unseen = Boolean(isUnseen?.(s));
-            return h(
-              Box,
-              {
-                key: s.id,
-                height: 1,
-                overflow: 'hidden',
-                justifyContent: 'space-between',
-                backgroundColor: isSelected ? THEME.activeFill : undefined,
-              },
-              h(
-                Box,
-                { flexShrink: 1, overflow: 'hidden' },
-                h(
-                  Text,
-                  {
-                    bold: isSelected || unseen,
-                    color: isSelected ? THEME.activeText : THEME.text,
-                    backgroundColor: isSelected ? THEME.activeFill : undefined,
-                    wrap: 'truncate-end',
-                  },
-                  h(Text, { color: isSelected ? THEME.accent : THEME.textDim }, isSelected ? '▎ ' : '  '),
-                  truncateText(s.shortTitle || s.title || s.id, maxLineWidth - 18),
-                  h(Text, { color: isSelected ? THEME.textSecondary : THEME.modelMuted }, ` ${engineTag(s)}`),
-                ),
-              ),
-              h(StatusIndicator, {
-                status: s.status,
-                unseen,
-                isSelected,
-                timestamp: s.updatedAt || s.createdAt,
-              }),
-            );
+            return renderSessionRow(s, {
+              key: s.id,
+              isSelected,
+              unseen,
+              showUnseen: true,
+              lineWidth: maxLineWidth,
+            });
           }),
     ),
     tasks.length > 0
@@ -1018,14 +1021,20 @@ function renderOverview(goal, details, overviewIdx, isFocused, maxLineWidth, max
         )
       : null,
     // Zone 3 — collapsed context: DONE WHEN / RULES single lines (e / R) and one note line.
-    showContext ? contextLine('DONE WHEN', goal.doneWhen, maxLineWidth, closed ? 'not set' : 'not set · e') : null,
-    showContext ? contextLine('RULES', goal.rules, maxLineWidth, closed ? 'not set' : 'not set · R') : null,
-    showNotes
+    showContext
       ? h(
-          Text,
-          { color: THEME.textDim, wrap: 'truncate-end' },
-          h(Text, { bold: true, color: THEME.textSecondary }, `NOTES (${totalNotes})  `),
-          `• ${formatTime(notes[0].at)} ${truncateText(notes[0].text, Math.max(8, maxLineWidth - 16))}`,
+          Box,
+          { flexDirection: 'column' },
+          contextLine('DONE WHEN', goal.doneWhen, maxLineWidth, closed ? 'not set' : 'not set · e'),
+          contextLine('RULES', goal.rules, maxLineWidth, closed ? 'not set' : 'not set · R'),
+          showNotes
+            ? h(
+                Text,
+                { color: THEME.textDim, wrap: 'truncate-end' },
+                h(Text, { bold: true, color: THEME.textSecondary }, `NOTES (${totalNotes})  `),
+                `• ${formatTime(notes[0].at)} ${truncateText(notes[0].text, Math.max(8, maxLineWidth - 16))}`,
+              )
+            : null,
         )
       : null,
   );
@@ -1097,37 +1106,11 @@ function renderSessionsSection(details, selectedSessionIdx, isFocused, maxRows, 
     h(Text, { bold: true, color: THEME.textSecondary }, `Sessions (${sessions.length}):`),
     sessions.slice(0, Math.max(2, maxRows - 2)).map((s, idx) => {
       const isSelected = isFocused && idx === selectedSessionIdx;
-      return h(
-        Box,
-        {
-          key: s.id,
-          height: 1,
-          overflow: 'hidden',
-          justifyContent: 'space-between',
-          backgroundColor: isSelected ? THEME.activeFill : undefined,
-        },
-        h(
-          Box,
-          { flexShrink: 1, overflow: 'hidden' },
-          h(
-            Text,
-            {
-              bold: isSelected,
-              color: isSelected ? THEME.activeText : THEME.text,
-              backgroundColor: isSelected ? THEME.activeFill : undefined,
-              wrap: 'truncate-end',
-            },
-            h(Text, { color: isSelected ? THEME.accent : THEME.textDim, bold: isSelected }, isSelected ? '▎ ' : '  '),
-            truncateText(s.shortTitle || s.title || s.id, maxLineWidth - 18),
-            h(Text, { color: isSelected ? THEME.textSecondary : THEME.modelMuted }, ` ${engineTag(s)}`),
-          ),
-        ),
-        h(StatusIndicator, {
-          status: s.status,
-          isSelected,
-          timestamp: s.updatedAt || s.createdAt,
-        }),
-      );
+      return renderSessionRow(s, {
+        key: s.id,
+        isSelected,
+        lineWidth: maxLineWidth,
+      });
     }),
   );
 }
@@ -1294,25 +1277,29 @@ function GoalDrillDown({
     },
     h(
       Box,
-      { flexDirection: 'column', overflow: 'hidden', flexShrink: 0 },
-      headerTitle,
-      headerStatus,
+      { flexDirection: 'column', flexGrow: 1, overflow: 'hidden' },
+      h(
+        Box,
+        { flexDirection: 'column', overflow: 'hidden', flexShrink: 0 },
+        headerTitle,
+        headerStatus,
+      ),
+      h(
+        Box,
+        { flexDirection: 'column', flexShrink: 0 },
+        h(SectionTabs, {
+          section,
+          compact,
+          counts: {
+            batches: details.batchesCount,
+            notes: details.totalNotes,
+            gates: details.gates.length,
+            tasks: details.tasks.length,
+          },
+        }),
+      ),
+      h(Box, { flexDirection: 'column', flexShrink: 0 }, body),
     ),
-    h(
-      Box,
-      { flexDirection: 'column', flexShrink: 0 },
-      h(SectionTabs, {
-        section,
-        compact,
-        counts: {
-          batches: details.batchesCount,
-          notes: details.totalNotes,
-          gates: details.gates.length,
-          tasks: details.tasks.length,
-        },
-      }),
-    ),
-    h(Box, { flexDirection: 'column', flexShrink: 0 }, body),
     isBatches
       ? null
       : h(
@@ -2110,18 +2097,25 @@ export function GoalsView({
     setLoopPickerGoal(null);
     setDoneWhenGoal(null);
     setSection('overview');
-    setFocusPane('left');
+    setFocusPane(jumpGoalRequest.focusRight ? 'right' : 'left');
+    if (jumpGoalRequest.focusRight && collapsed) setCollapsed(false);
     let nextProject = activeProject;
     let nextStatus = statusFilter;
     let idx = displayGoals.findIndex((g) => Number(g.id) === targetId);
     if (idx < 0) {
       nextProject = 'all';
       nextStatus = 'active';
-      setProjectFilter('all');
-      setStatusFilter('active');
-      const nextFiltered = filterGoals(goals, { project: nextProject, status: nextStatus });
-      const nextList = groupByProject ? groupGoalsByProject(nextFiltered, pinnedGoalIds).navGoals : nextFiltered;
+      let nextFiltered = filterGoals(goals, { project: nextProject, status: nextStatus });
+      let nextList = groupByProject ? groupGoalsByProject(nextFiltered, pinnedGoalIds).navGoals : nextFiltered;
       idx = nextList.findIndex((g) => Number(g.id) === targetId);
+      if (idx < 0) {
+        nextStatus = 'all';
+        nextFiltered = filterGoals(goals, { project: nextProject, status: nextStatus });
+        nextList = groupByProject ? groupGoalsByProject(nextFiltered, pinnedGoalIds).navGoals : nextFiltered;
+        idx = nextList.findIndex((g) => Number(g.id) === targetId);
+      }
+      setProjectFilter(nextProject);
+      setStatusFilter(nextStatus);
       if (idx >= 0) selectGoal(idx, nextList[idx]);
     } else {
       selectGoal(idx, displayGoals[idx]);

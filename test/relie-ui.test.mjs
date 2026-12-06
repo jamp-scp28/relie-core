@@ -1031,6 +1031,77 @@ test('Ctrl+K opens the command palette, filters actions, runs one, and closes wi
   assert.match(plain, /DIR:/, 'Esc closes the palette and normal keys still work');
 });
 
+test('PaletteView syncs items without resetting query, closes on Ctrl+K, includes overlay actions, and avoids paddingX clipping', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { createRequire } = await import('node:module');
+  const uiReq = createRequire(join(ROOT, 'ui', 'package.json'));
+  const React = uiReq('react');
+  const { render } = await import(pathToFileURL(uiReq.resolve('ink')).href);
+  const { PaletteView, buildPaletteActionItems } = await import(
+    pathToFileURL(join(ROOT, 'ui', 'views', 'palette.mjs')).href
+  );
+
+  const actions = buildPaletteActionItems({ tab: 'goals', hasGoal: true });
+  assert.ok(actions.some((a) => a.id === 'overlay:batches'));
+  assert.ok(actions.some((a) => a.id === 'overlay:approvals'));
+
+  const { stdout, stdin, getOutput } = makeInkStreams(50, 12);
+  let closed = 0;
+  const initialItems = [
+    { kind: 'action', id: 'overlay:batches', label: 'Open batches', hint: 'B' },
+    { kind: 'goal', id: 'g1', label: 'Alpha goal', hint: 'infra' },
+  ];
+  const updatedItems = [
+    ...initialItems,
+    { kind: 'goal', id: 'g2', label: 'Alpha second goal', hint: 'infra' },
+  ];
+
+  const inst = render(
+    React.createElement(PaletteView, {
+      items: initialItems,
+      onClose: () => {
+        closed += 1;
+      },
+      width: 50,
+      height: 12,
+    }),
+    { stdout, stdin },
+  );
+
+  await new Promise((r) => setTimeout(r, 40));
+  stdin.write('A');
+  stdin.write('l');
+  stdin.write('p');
+  await new Promise((r) => setTimeout(r, 40));
+
+  inst.rerender(
+    React.createElement(PaletteView, {
+      items: updatedItems,
+      onClose: () => {
+        closed += 1;
+      },
+      width: 50,
+      height: 12,
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 40));
+
+  const midPlain = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  assert.match(midPlain, /› Alp█/, 'query is preserved across items updates');
+  assert.match(midPlain, /Alpha second goal/, 'new matching items appear after rerender');
+  assert.match(midPlain, /│ › \[goal\] Alpha goal\s+infra/, 'PaletteRow aligns at innerWidth without extra paddingX');
+
+  stdin.write('\x0b');
+  await new Promise((r) => setTimeout(r, 40));
+  inst.unmount();
+
+  assert.equal(closed, 1, 'Ctrl+K / \\x0b closes PaletteView');
+});
+
 test('status labels and elapsed timestamps share the compact ●/◆/▲/◦ vocabulary', async (t) => {
   if (!existsSync(INK_MARKER)) {
     t.skip('ui/node_modules/ink not installed');
@@ -1210,4 +1281,66 @@ test('SessionChatPane copies the last assistant reply with Ctrl+Y through OSC 52
   db.close();
 
   assert.ok(getOutput().includes(`\x1b]52;c;${Buffer.from(reply, 'utf8').toString('base64')}\x07`));
+});
+
+test('Goal overview keeps tight header/tab spacing and never truncates session StatusIndicator', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const db = createFixture();
+  const goalId = addGoal(db, { title: 'Relie-Core Imp', project: 'Engineering' });
+  createSession(db, {
+    id: 'sess-long-1',
+    title: '`test/relie-ui.test.mjs` — update footer/status/glyph assertions (minimal footer and layout checks)',
+    engine: 'deepseek',
+    model: 'deepseek-v4-pro',
+    project: 'Engineering',
+    goalId,
+  });
+  db.prepare(`UPDATE sessions SET status = 'done', model = 'deepseek-v4-pro' WHERE id = ?`).run('sess-long-1');
+
+  const { stdout, stdin, getOutput } = makeInkStreams(120, 30);
+  const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', api: { isStandalone: true }, stdout, stdin });
+  sendKeys(stdin, ['q']);
+  await p;
+  db.close();
+
+  const plain = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  const lines = plain.split('\n');
+  const tabIdx = lines.findIndex((l) => l.includes('1:overview') && l.includes('2:batches'));
+  const nextIdx = lines.findIndex((l, i) => i > tabIdx && l.includes('Next'));
+  assert.ok(tabIdx >= 0 && nextIdx > tabIdx, 'expected 1:overview tabs and Next strip');
+  assert.ok(nextIdx - tabIdx <= 2, `expected tight gap between tabs and Next strip, got ${nextIdx - tabIdx} lines`);
+
+  const sessLine = lines.find((l) => l.includes('test/relie-ui.test.mjs'));
+  assert.ok(sessLine, 'expected long session row to render');
+  assert.match(sessLine, /deepseek · deepseek-v4-pro/, 'model badge must remain intact after truncated title');
+  assert.match(sessLine, /\s◆ done \d+[smhd] ago/, 'status indicator must remain intact with leading space');
+});
+
+test('Ctrl+K (\\x0b) finds a closed goal by #id and focuses the detail pane on pick', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const db = createFixture();
+  addGoal(db, { title: 'Active Goal', project: 'Engineering' });
+  const closedId = addGoal(db, { title: 'Archived Target', project: 'Engineering' });
+  setGoalStatus(db, closedId, 'done');
+
+  const { stdout, stdin, getOutput } = makeInkStreams(120, 28);
+  const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', api: { isStandalone: true }, stdout, stdin });
+  // Open palette via raw Ctrl+K (\x0b), search by #<closedId>, pick it, then quit.
+  sendKeys(stdin, ['\x0b', `#${closedId}`, '\r', 'q'], 55);
+  await p;
+  db.close();
+
+  const plain = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  assert.match(plain, /Archived Target/, 'picked closed goal must appear after jumping from Ctrl+K');
+  assert.match(plain, /focus detail/, 'jumping to a goal from Ctrl+K must focus the detail pane');
 });

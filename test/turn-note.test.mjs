@@ -116,4 +116,10 @@ describe('buildTurnNote', () => {
       rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  it('includes the max 5-minute background/test timeout rule when includeNextSteps is enabled', () => {
+    const note = buildTurnNote({ prompt: 'Run tests', includeNextSteps: true });
+    assert.match(note, /System rule \(max 5-minute timeout\)/);
+    assert.match(note, /cancel\/kill it, inspect its logs/);
+  });
 });
