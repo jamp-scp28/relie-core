@@ -7,7 +7,7 @@ import { buildTurnNote } from '../app/turn-note.mjs';
 import { resolveGrants } from '../domain/grants.mjs';
 import { isDisallowedByEffects } from '../domain/command-policy.mjs';
 import { isClosed, isOpen } from '../domain/goals.mjs';
-import { clearActivity, readActivity } from './activity.mjs';
+import { clearActivity, readActivity, writeActivity } from './activity.mjs';
 import { buildModelsMap } from '../domain/engines.mjs';
 import { createApi, modelSettingKey, RelieApiError } from './api.mjs';
 import {
@@ -128,6 +128,13 @@ function summarizeApprovalRequest(toolName, input) {
     if (typeof input.description === 'string' && input.description.trim()) return input.description.trim();
   }
   return typeof toolName === 'string' ? toolName : '';
+}
+
+function formatWaitingForApproval(summary) {
+  const clean = String(summary ?? '').replace(/\s+/g, ' ').trim();
+  if (!clean) return 'Waiting for approval…';
+  const clipped = clean.length > 60 ? `${clean.slice(0, 57)}...` : clean;
+  return `Waiting for approval: ${clipped}`;
 }
 
 function buildPermissionDecision(answer, input, request) {
@@ -438,14 +445,26 @@ export function createStandaloneApi({
       }
     }
 
+    const summary = summarizeApprovalRequest(resolvedTool, resolvedInput);
     writePendingApproval(workspace, {
       id,
       sessionId: sid,
       tool: resolvedTool,
       input: resolvedInput,
-      summary: summarizeApprovalRequest(resolvedTool, resolvedInput),
+      summary,
       ...(Array.isArray(resolvedInput?.questions) ? { questions: resolvedInput.questions } : {}),
       ...(request?.permission_suggestions !== undefined ? { suggestions: request.permission_suggestions } : {}),
+    });
+
+    const prevActivity = readActivity(workspace, sid);
+    const waitingLabel = formatWaitingForApproval(summary);
+    writeActivity(workspace, sid, {
+      activeStep: waitingLabel,
+      bullets: Array.isArray(prevActivity?.bullets) ? prevActivity.bullets : [],
+      filesChanged: Array.isArray(prevActivity?.filesChanged) ? prevActivity.filesChanged : [],
+      ...(prevActivity?.partialText ? { partialText: prevActivity.partialText } : {}),
+      waiting: waitingLabel,
+      updatedAt: new Date().toISOString(),
     });
 
     return new Promise((resolve) => {
@@ -458,6 +477,17 @@ export function createStandaloneApi({
         settled = true;
         if (timer !== null) clearTimeout(timer);
         unregister?.();
+        const current = readActivity(workspace, sid);
+        if (current?.waiting === waitingLabel) {
+          if (prevActivity) {
+            writeActivity(workspace, sid, {
+              ...prevActivity,
+              updatedAt: new Date().toISOString(),
+            });
+          } else {
+            clearActivity(workspace, sid);
+          }
+        }
         resolve(decision);
       };
 

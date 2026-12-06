@@ -195,6 +195,52 @@ describe('infra/acp-client + agy/claude ACP runner', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('aligns ACP permissionMode for deepseek and agy (including agy bypassPermissions)', async () => {
+    const db = createFixture();
+    createSession(db, { id: 's-ds-mode', title: 'DeepSeek Mode', engine: 'deepseek' });
+    createSession(db, { id: 's-agy-edit', title: 'Agy AcceptEdits', engine: 'agy' });
+    createSession(db, { id: 's-agy-bypass', title: 'Agy Bypass', engine: 'agy' });
+
+    const setModes = [];
+    const { spawn, calls } = makeFakeAcpSpawn((msg, send) => {
+      if (msg.method === 'initialize') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+      } else if (msg.method === 'session/new') {
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            sessionId: `sess-${calls.length}`,
+            configOptions: [{ id: 'mode', category: 'mode', type: 'select' }],
+          },
+        });
+      } else if (msg.method === 'session/set_config_option') {
+        setModes.push({ callIndex: calls.length - 1, configId: msg.params?.configId, value: msg.params?.value });
+        send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [] } });
+      } else if (msg.method === 'session/prompt') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      }
+    });
+
+    const runner = createRunner({
+      db,
+      spawn,
+      env: { RELIE_CLAUDE_ACP_ENTRY: '/fake/claude-acp.mjs' },
+      allowBypass: true,
+    });
+
+    await runner.send('s-ds-mode', 'Hello', { permissionMode: 'acceptEdits' });
+    await runner.send('s-agy-edit', 'Edit', { transport: 'acp', permissionMode: 'acceptEdits' });
+    await runner.send('s-agy-bypass', 'Bypass', { transport: 'acp', permissionMode: 'bypassPermissions' });
+
+    assert.deepEqual(setModes, [
+      { callIndex: 0, configId: 'mode', value: 'acceptEdits' },
+      { callIndex: 1, configId: 'mode', value: 'accept-edits' },
+    ]);
+    assert.deepEqual(calls[1].args, ['acp']);
+    assert.deepEqual(calls[2].args, ['acp', '--dangerously-skip-permissions']);
+  });
 });
 
 describe('infra/quota-router', () => {

@@ -176,10 +176,11 @@ export function buildAgyArgs({ prompt, cliId = null, model = null, dirs = [], pe
 
 const DEEPSEEK_ACP_ENTRY = join(dirname(fileURLToPath(import.meta.url)), 'deepseek-acp.mjs');
 
-export function buildAcpCommand(engine, { env: targetEnv = process.env, autoInstall = false } = {}) {
+export function buildAcpCommand(engine, { env: targetEnv = process.env, autoInstall = false, permissionMode = null } = {}) {
   if (engine === 'agy') {
     const bin = targetEnv?.RELIE_AGY_BIN || 'agy';
-    return { cmd: bin, args: ['acp'] };
+    const args = isBypassPermissionMode(permissionMode) ? ['acp', '--dangerously-skip-permissions'] : ['acp'];
+    return { cmd: bin, args };
   }
   // Both claude and deepseek run via @agentclientprotocol/claude-agent-acp on node.exe.
   // DeepSeek uses Claude Code's ACP with ANTHROPIC_BASE_URL pointed at DeepSeek's Anthropic-compatible API.
@@ -293,7 +294,7 @@ export function createRunner({
       addTurn(db, { session: id, role: 'user', text: prompt });
     }
 
-    const { cmd, args } = buildRunnerCommand(engine, { transport: 'acp', env, autoInstall: false });
+    const { cmd, args } = buildRunnerCommand(engine, { transport: 'acp', env, autoInstall: false, permissionMode });
     const mcpServers = readMcpServers(mcpConfig);
     let acpSessionId = cliId || null;
     let streamTextBuf = '';
@@ -589,7 +590,8 @@ export function createRunner({
       if (acpSessionId) {
         setCliId(db, id, acpSessionId);
       }
-      if (typeof permissionMode === 'string' && permissionMode.length > 0 && acpSessionId && engine !== 'deepseek') {
+      const skipAgyBypassMode = engine === 'agy' && isBypassPermissionMode(permissionMode);
+      if (typeof permissionMode === 'string' && permissionMode.length > 0 && acpSessionId && !skipAgyBypassMode) {
         const acpModeValue = engine === 'agy' ? mapAgyMode(permissionMode) : permissionMode;
         const availableOptions = Array.isArray(sessionRes?.configOptions) ? sessionRes.configOptions : [];
         const modeOpt = availableOptions.find((o) => o?.id === 'mode' || o?.category === 'mode');
