@@ -220,9 +220,13 @@ function BatchListPane({ batches, selectedIndex, focused, width, height }) {
     },
     h(
       Box,
-      { justifyContent: 'space-between' },
-      h(Text, { bold: true, color: focused ? THEME.accent : THEME.text }, `Batches (${batches.length})`),
-      h(Text, { color: THEME.textDim }, focused ? '[active]' : ''),
+      { justifyContent: 'space-between', flexWrap: 'nowrap' },
+      h(
+        Text,
+        { bold: true, color: focused ? THEME.accent : THEME.text, wrap: 'truncate-end' },
+        truncateText(`Batches (${batches.length})`, Math.max(4, width - 4 - (focused ? 9 : 0))),
+      ),
+      h(Text, { color: THEME.textDim, flexShrink: 0 }, focused ? '[active]' : ''),
     ),
     batches.length === 0
       ? h(Text, { color: THEME.textDim }, 'No batches found. Run /batch-plan in a session to draft one.')

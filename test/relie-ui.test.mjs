@@ -1504,7 +1504,6 @@ test('SessionChatPane surfaces live logs, stall diagnostics, sidecar fallback in
     t.skip('ui/node_modules/ink not installed');
     return;
   }
-
   const { mkdtempSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
@@ -1621,5 +1620,33 @@ test('SessionChatPane surfaces live logs, stall diagnostics, sidecar fallback in
   } finally {
     db.close();
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('80x24 GoalDrillDown renders all 5 section tabs including 5:tasks and embedded BatchView without clipping', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const db = createFixture();
+  const now = '2026-12-05T19:30:00.000Z';
+  const goalId = addGoal(db, { title: 'Narrow 80x24 Goal', project: 'relie-core', doneWhen: 'No clipping' });
+  db.prepare(
+    `INSERT INTO batches (goal_id, source_session_id, title, base_branch, integration_branch, status, expected_result, created_at, updated_at)
+     VALUES (?1, 's1', 'Narrow Batch', 'main', 'feature/narrow', 'completed', 'Fits cleanly', ?2, ?2)`,
+  ).run(goalId, now);
+
+  const { stdout, stdin, getOutput } = makeInkStreams(80, 24);
+  try {
+    const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', mode: 'standalone', stdout, stdin });
+    sendKeys(stdin, ['v', 'q']);
+    await p;
+    const plain = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+    assert.match(plain, /1:overview 2:batches\(1\) 3:notes 4:gates 5:tasks/);
+    assert.match(plain, /╭──────────────────╮╭──────────────────────────╮/);
+  } finally {
+    db.close();
   }
 });
