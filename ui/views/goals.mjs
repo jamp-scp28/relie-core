@@ -1,6 +1,7 @@
 import { listEngineIds } from '../../src/domain/engines.mjs';
 import React, { createElement as h, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
+import { isPaletteToggleKey } from './palette.mjs';
 import { GOAL_STATUSES, canReopen, isClosed } from '../../src/domain/goals.mjs';
 import { goalNotes, listGoalGates } from '../../src/infra/db/goals.mjs';
 import { getSession, listGoalSessions } from '../../src/infra/db/sessions.mjs';
@@ -1319,10 +1320,11 @@ function DoneWhenPane({ goal, onSave, onCancel, width, height }) {
   }, [goal.id]);
 
   useInput((input, key) => {
+    if (isPaletteToggleKey(input, key)) return;
     if (key.escape) onCancel();
     else if (key.return) onSave(field.text.trim());
     else if (field.handleKey(input, key)) return;
-    else if (input && !key.ctrl && !key.meta && !key.tab) field.insert(input);
+    else if (input && !key.ctrl && !key.meta && !key.tab && input !== '\x0b') field.insert(input);
   });
 
   return h(
@@ -1349,10 +1351,11 @@ function RulesPane({ goal, onSave, onCancel, width, height }) {
   }, [goal.id]);
 
   useInput((input, key) => {
+    if (isPaletteToggleKey(input, key)) return;
     if (key.escape) onCancel();
     else if (key.return) onSave(field.text.trim());
     else if (field.handleKey(input, key)) return;
-    else if (input && !key.ctrl && !key.meta && !key.tab) field.insert(input);
+    else if (input && !key.ctrl && !key.meta && !key.tab && input !== '\x0b') field.insert(input);
   });
 
   return h(
@@ -1402,6 +1405,7 @@ function LoopPickerPane({ db, goal, currentLoop = null, onDone, onCancel, onEdit
   const selected = items[clamped] ?? null;
 
   useInput((input, key) => {
+    if (key.ctrl || (key.meta && !key.escape) || input === '\x0b') return;
     if (key.escape || input === 'h' || key.leftArrow) {
       onCancel?.();
       return;
@@ -1693,6 +1697,7 @@ function NewChatGoalPane({
   };
 
   useInput((input, key) => {
+    if (isPaletteToggleKey(input, key)) return;
     if (editingField === 'title' || editingField === 'message') {
       if (completion.handleKey(input, key)) return;
       if (key.escape) {
@@ -1732,9 +1737,10 @@ function NewChatGoalPane({
         }
         return;
       }
-      if (input && !key.ctrl && !key.meta) field.insert(input);
+      if (input && !key.ctrl && !key.meta && input !== '\x0b') field.insert(input);
       return;
     }
+    if (key.ctrl || (key.meta && !key.escape)) return;
 
     if (key.escape) {
       onCancel?.();
@@ -2273,7 +2279,7 @@ export function GoalsView({
   useInput(
     (input, key) => {
       // Global modifiers (Ctrl+K palette, Ctrl+C quit) belong to the shell.
-      if (key.ctrl || key.meta) return;
+      if (key.ctrl || (key.meta && !key.escape) || input === '\x0b') return;
       if (input === 'm') {
         setListMode((prev) => (prev === 'goals' ? 'sessions' : 'goals'));
         onClearActiveSession?.();

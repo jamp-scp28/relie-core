@@ -77,6 +77,16 @@ export function buildCommandPaletteItems({ goals = [], sessions = [], actions = 
   ];
 }
 
+/** True when the keypress is the primary Ctrl+K palette toggle (including raw VT \x0b). */
+export function isPaletteToggleKey(input, key = {}) {
+  return Boolean((key?.ctrl && (input === 'k' || input === 'K' || key?.name === 'k')) || input === '\x0b');
+}
+
+/** True when the keypress is the conflict-free secondary palette trigger (`:`). */
+export function isPaletteSecondaryKey(input, key = {}) {
+  return input === ':' && !key?.ctrl && !key?.meta;
+}
+
 /** Translate Ink's key flags into the `{ name }` shape paletteKey expects. */
 export function normalizePaletteKey(input, key = {}) {
   let name = key.name;
@@ -169,7 +179,7 @@ export function PaletteView({
   const filtered = useMemo(() => filterPaletteItems(state.items, state.query), [state.items, state.query]);
 
   useInput((input, key) => {
-    if ((key.ctrl && (input === 'k' || input === 'K' || key.name === 'k')) || input === '\x0b') {
+    if (isPaletteToggleKey(input, key)) {
       onClose?.();
       return;
     }
