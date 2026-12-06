@@ -174,7 +174,7 @@ function formatWaitElapsed(updatedAt, nowMs = Date.now()) {
   return rem > 0 ? `${min}m ${rem}s` : `${min}m`;
 }
 
-function liveStatus(activity, nowMs = Date.now()) {
+export function liveStatus(activity, nowMs = Date.now()) {
   const elapsed = formatWaitElapsed(activity.updatedAt, nowMs);
   const suffix = elapsed ? ` (${elapsed})` : '';
   if (typeof activity.waiting === 'string' && activity.waiting.trim()) {
@@ -184,12 +184,16 @@ function liveStatus(activity, nowMs = Date.now()) {
   if (waiting) return `${waiting}${suffix}`;
   const files = (activity.filesChanged ?? []).map((f) => String(f).split(/[\\/]/).pop());
   if (files.length === 0) {
-    if (activity.activeStep === 'Thinking…') {
+    const rawStep = activity.activeStep ?? activity.step;
+    const step = typeof rawStep === 'string' ? rawStep.trim() : '';
+    if (step === 'Thinking…') {
       return `Thinking…${suffix}`;
     }
+    if (step) {
+      return `Working · ${step}${suffix}`;
+    }
     if (elapsed) {
-      const step = typeof activity.activeStep === 'string' && activity.activeStep.trim() ? activity.activeStep.trim() : 'waiting';
-      return `Working · ${step} (${elapsed})`;
+      return `Working · waiting (${elapsed})`;
     }
     return 'Working…';
   }
@@ -207,7 +211,7 @@ function Spinner() {
 }
 
 /** Transcript rows. `activity` is set while the agent works: `notes` are its remarks and `steps` its last tool calls. */
-export function buildTranscriptLines(turns, contentWidth, activity = null) {
+export function buildTranscriptLines(turns, contentWidth, activity = null, nowMs = Date.now()) {
   const lines = [];
   const textWidth = Math.max(12, contentWidth - 2);
   const mdOpts = { ansi: true, hyperlinks: false };
@@ -254,7 +258,7 @@ export function buildTranscriptLines(turns, contentWidth, activity = null) {
     if (lines.length > 0) add('sep', ' ');
     notes.forEach((note, i) => addMarkdown(`note-${i}`, note, { dim: Boolean(partialText) || i < notes.length - 1 }));
     if (partialText) addMarkdown('partial', partialText);
-    add('status', truncateText(liveStatus(activity), textWidth), { roleColor: THEME.accent, spinner: true, dim: true });
+    add('status', truncateText(liveStatus(activity, nowMs), textWidth), { roleColor: THEME.accent, spinner: true, dim: true });
     const steps = isSidecar(activity) ? (activity.bullets ?? []).slice(-MAX_STEPS) : (activity.steps ?? []).map((s) => s.text);
     steps.forEach((step, i) => add(`step-${i}`, truncateText(step, textWidth), { dim: true }));
   }
@@ -336,6 +340,13 @@ export function SessionChatPane({
 
   // Relie keeps the last turn's activity after it ends, so only the status says whether the agent is working.
   const isLive = session?.status === 'running' || session?.status === 'working';
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isLive) return undefined;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [isLive]);
   useEffect(() => {
     setNotes([]);
     setSteps([]);
@@ -515,8 +526,8 @@ export function SessionChatPane({
   };
 
   const transcriptLines = useMemo(
-    () => buildTranscriptLines(turns, transcriptContentWidth, isLive ? { ...activity, notes, steps } : null),
-    [turns, transcriptContentWidth, activity, notes, steps, isLive],
+    () => buildTranscriptLines(turns, transcriptContentWidth, isLive ? { ...activity, notes, steps } : null, nowMs),
+    [turns, transcriptContentWidth, activity, notes, steps, isLive, nowMs],
   );
 
   const maxScroll = Math.max(0, transcriptLines.length - transcriptHeight);
