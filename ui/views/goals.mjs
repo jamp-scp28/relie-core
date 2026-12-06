@@ -2041,6 +2041,7 @@ export function GoalsView({
   activeSessionId = null,
   pinnedGoalIds = [],
   jumpGoalRequest = null,
+  onJumpGoalComplete = null,
   commandRequest = null,
   onCommandComplete = null,
   onActiveGoalChange = null,
@@ -2177,6 +2178,7 @@ export function GoalsView({
     } else {
       selectGoal(idx, displayGoals[idx]);
     }
+    onJumpGoalComplete?.(jumpGoalRequest.seq);
   }, [jumpGoalRequest?.seq]);
 
   // Let the shell build a context-aware Ctrl+K palette for the active goal.
@@ -2230,6 +2232,7 @@ export function GoalsView({
 
   useEffect(() => {
     onInputCapture?.(Boolean(newComposeMode) || Boolean(loopPickerGoal) || Boolean(doneWhenGoal) || Boolean(rulesGoal) || Boolean(confirmClose) || chatCapturing);
+    return () => onInputCapture?.(false);
   }, [newComposeMode, loopPickerGoal, doneWhenGoal, rulesGoal, confirmClose, chatCapturing, onInputCapture]);
 
   const rightSession =
@@ -2475,8 +2478,6 @@ export function GoalsView({
             onClearActiveSession?.();
             setRulesGoal(currentGoal);
             setFocusPane('right');
-          } else if (input === 'p' && currentGoal && !isClosed(currentGoal.status)) {
-            onAction?.('pause', currentGoal);
           } else if (input === 'L' && currentGoal) {
             onClearActiveSession?.();
             setLoopPickerGoal(currentGoal);

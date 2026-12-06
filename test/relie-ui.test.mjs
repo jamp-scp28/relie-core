@@ -1720,3 +1720,34 @@ test('80x24 GoalDrillDown renders all 5 section tabs including 5:tasks and embed
     db.close();
   }
 });
+
+test('jumpGoalRequest clears after palette pick so closing overlays does not re-hijack focus or block j/k/p/s hotkeys', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const { stripAnsi } = await import(pathToFileURL(join(ROOT, 'src', 'app', 'markdown.mjs')).href);
+  const db = createFixture();
+  try {
+    addGoal(db, { title: 'Alpha Goal', project: 'alpha' });
+    addGoal(db, { title: 'Beta Goal', project: 'beta' });
+
+    const { stdout, stdin, getOutput } = makeInkStreams(120, 28);
+    const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', api: { isStandalone: true }, stdout, stdin });
+    // 1. Open palette via ':', filter for 'Alpha', pick it (focuses detail pane)
+    // 2. Press 'h' back to list
+    // 3. Open Approvals overlay ('A') and close with Esc -> GoalsView remounts
+    // 4. Focus must stay on 'list' (not re-hijacked to 'detail') so 'p' filters by project
+    sendKeys(stdin, [':', 'A', 'l', 'p', 'h', 'a', '\r', 'h', 'A', '\x1b', 'p', 'q'], 60);
+    await p;
+
+    const plain = stripAnsi(getOutput());
+    assert.match(plain, /Project\(p\):alpha/, 'p must still filter by project after closing overlay post-palette-jump');
+    const lastFrame = plain.split('relie-ui').pop() ?? '';
+    assert.match(lastFrame, /focus list/, 'closing an overlay after a palette jump must not re-hijack focus to detail');
+  } finally {
+    db.close();
+  }
+});

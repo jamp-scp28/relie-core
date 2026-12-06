@@ -785,6 +785,10 @@ function CockpitApp({
     setCommandRequest((prev) => (prev && prev.seq === seq ? null : prev));
   }, []);
 
+  const handleJumpGoalComplete = useCallback((seq) => {
+    setJumpGoalRequest((prev) => (prev && prev.seq === seq ? null : prev));
+  }, []);
+
   const handlePalettePick = useCallback(
     (item) => {
       setOverlay(null);
@@ -949,6 +953,7 @@ function CockpitApp({
       activeSessionId,
       pinnedGoalIds,
       jumpGoalRequest,
+      onJumpGoalComplete: handleJumpGoalComplete,
       commandRequest,
       onCommandComplete: handleCommandComplete,
       onActiveGoalChange: setCurrentGoal,
