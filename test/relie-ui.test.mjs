@@ -1317,7 +1317,7 @@ test('Goal overview keeps tight header/tab spacing and never truncates session S
 
   const sessLine = lines.find((l) => l.includes('test/relie-ui.test.mjs'));
   assert.ok(sessLine, 'expected long session row to render');
-  assert.match(sessLine, /deepseek · deepseek-v4-pro/, 'model badge must remain intact after truncated title');
+  assert.match(sessLine, /ds·v4-pro/, 'shortened model badge must remain intact after truncated title');
   assert.match(sessLine, /\s◆ done \d+[smhd] ago/, 'status indicator must remain intact with leading space');
 });
 
