@@ -38,6 +38,10 @@ export const CLAUDE_AUTOCOMPACT_TOKENS = 100_000;
 export const CLAUDE_RESUME_MAX_CONTEXT_TOKENS = 140_000;
 export const CLAUDE_RESUME_CACHE_TTL_MS = 5 * 60 * 1000;
 export const CLAUDE_RESUME_STALE_CACHE_MIN_TOKENS = 80_000;
+export const ACP_HANDSHAKE_TIMEOUT_MS = 30_000;
+const ACP_MAX_BULLETS = 20;
+const ACP_MUTATING_KINDS = new Set(['edit', 'delete', 'move', 'write', 'create']);
+const ACP_FILE_INPUT_KEYS = ['file_path', 'path', 'notebook_path', 'target_file', 'TargetFile', 'AbsolutePath', 'destination', 'new_path'];
 
 /**
  * Builds the `--settings` JSON for a Claude turn. Remote MCP servers and claude.ai connectors
@@ -295,20 +299,113 @@ export function createRunner({
     let streamTextBuf = '';
     let stderrBuf = '';
     let settled = false;
+    let suppressReplay = false;
     let lastPartialWriteAt = 0;
+    let lastThoughtWriteAt = 0;
+    let lastStderrActivityAt = 0;
+    let currentActivity = null;
+    const bullets = [];
+    let bulletOffset = 0;
+    const filesChanged = [];
+    const toolCalls = new Map();
+
+    const rawHandshakeTimeout = opts.handshakeTimeoutMs ?? env?.RELIE_ACP_HANDSHAKE_TIMEOUT_MS;
+    const parsedHandshakeTimeout =
+      rawHandshakeTimeout !== undefined && rawHandshakeTimeout !== null && rawHandshakeTimeout !== ''
+        ? Number(rawHandshakeTimeout)
+        : ACP_HANDSHAKE_TIMEOUT_MS;
+    const handshakeTimeoutMs =
+      Number.isFinite(parsedHandshakeTimeout) && parsedHandshakeTimeout > 0
+        ? parsedHandshakeTimeout
+        : ACP_HANDSHAKE_TIMEOUT_MS;
+
+    const emitActivity = ({ activeStep, partialText, waiting } = {}) => {
+      if (!workspace || settled) return;
+      const nextStep = activeStep !== undefined ? activeStep : (currentActivity?.activeStep || '');
+      const nextPartial = partialText !== undefined ? partialText : (currentActivity?.partialText || '');
+      currentActivity = {
+        activeStep: nextStep,
+        bullets: [...bullets],
+        filesChanged: [...filesChanged],
+        ...(nextPartial ? { partialText: nextPartial } : {}),
+        ...(waiting ? { waiting } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      writeActivity(workspace, id, currentActivity);
+    };
 
     const writePartialActivity = (text, force = false) => {
-      if (!workspace) return;
+      if (!workspace || settled) return;
       const now = Date.now();
       if (!force && now - lastPartialWriteAt < 120) return;
       lastPartialWriteAt = now;
-      writeActivity(workspace, id, {
-        activeStep: text ? 'Responding' : '',
-        bullets: [],
-        filesChanged: [],
+      emitActivity({
+        activeStep: text ? 'Responding' : (currentActivity?.activeStep || ''),
         partialText: text || '',
-        updatedAt: new Date().toISOString(),
       });
+    };
+
+    const recordAcpToolUpdate = (update) => {
+      const toolCallId = typeof update.toolCallId === 'string' && update.toolCallId ? update.toolCallId : null;
+      const prev = toolCallId ? toolCalls.get(toolCallId) : null;
+      const kind = typeof update.kind === 'string' && update.kind ? update.kind : (prev?.kind || '');
+      const rawTitle = typeof update.title === 'string' && update.title.trim() ? update.title.trim() : '';
+      const title = rawTitle || prev?.title || 'Running tool';
+
+      let bulletIndex = prev?.bulletIndex;
+      if (typeof bulletIndex === 'number') {
+        const arrIdx = bulletIndex - bulletOffset;
+        if (arrIdx >= 0 && arrIdx < bullets.length) {
+          if (rawTitle && rawTitle !== prev.title) {
+            bullets[arrIdx] = rawTitle;
+          }
+        } else {
+          bulletIndex = undefined;
+        }
+      }
+      if (bulletIndex === undefined) {
+        if (bullets[bullets.length - 1] !== title) {
+          bullets.push(title);
+          if (bullets.length > ACP_MAX_BULLETS) {
+            bullets.shift();
+            bulletOffset += 1;
+          }
+        }
+        bulletIndex = bulletOffset + bullets.length - 1;
+      }
+
+      if (toolCallId) {
+        toolCalls.set(toolCallId, { title, kind, bulletIndex });
+      }
+
+      const isMutating = kind
+        ? ACP_MUTATING_KINDS.has(kind.toLowerCase())
+        : /^(edit|editing|write|writing|create|creating|delete|deleting|move|moving|replace|replacing|patch|patching)\b/i.test(title);
+      if (isMutating) {
+        const candidates = [];
+        if (Array.isArray(update.locations)) {
+          for (const loc of update.locations) {
+            if (typeof loc?.path === 'string' && loc.path.trim()) {
+              candidates.push(loc.path.trim());
+            }
+          }
+        }
+        if (update.rawInput && typeof update.rawInput === 'object') {
+          for (const key of ACP_FILE_INPUT_KEYS) {
+            const val = update.rawInput[key];
+            if (typeof val === 'string' && val.trim()) {
+              candidates.push(val.trim());
+            }
+          }
+        }
+        for (const file of candidates) {
+          if (!filesChanged.includes(file)) {
+            filesChanged.push(file);
+          }
+        }
+      }
+
+      emitActivity({ activeStep: title });
     };
 
     const permHandler = typeof opts.onPermissionRequest === 'function'
@@ -341,8 +438,22 @@ export function createRunner({
         env: acpEnv,
         spawn,
         onStderr: (chunk) => {
-          stderrBuf += chunk;
+          const text = typeof chunk === 'string' ? chunk : String(chunk ?? '');
+          stderrBuf += text;
           if (stderrBuf.length > 4000) stderrBuf = stderrBuf.slice(-4000);
+          if (workspace && !settled) {
+            const lastLine = text
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean)
+              .pop();
+            const now = Date.now();
+            if (lastLine && now - lastStderrActivityAt >= 500) {
+              lastStderrActivityAt = now;
+              const clipped = lastLine.length > 70 ? `${lastLine.slice(0, 67)}...` : lastLine;
+              emitActivity({ activeStep: clipped, waiting: clipped });
+            }
+          }
         },
         onPermissionRequest: async (params) => {
           if (!permHandler) return { allow: false };
@@ -355,19 +466,20 @@ export function createRunner({
           });
         },
         onUpdate: (params) => {
+          if (suppressReplay || settled) return;
           const update = params?.update;
           if (!update) return;
           if (update.sessionUpdate === 'agent_message_chunk' && typeof update.content?.text === 'string') {
             streamTextBuf += update.content.text;
             writePartialActivity(streamTextBuf);
-          } else if (update.sessionUpdate === 'tool_call' && workspace) {
-            writeActivity(workspace, id, {
-              activeStep: update.title || 'Running tool',
-              bullets: [],
-              filesChanged: [],
-              partialText: streamTextBuf,
-              updatedAt: new Date().toISOString(),
-            });
+          } else if (update.sessionUpdate === 'agent_thought_chunk') {
+            const now = Date.now();
+            if (currentActivity?.activeStep !== 'Thinking…' || now - lastThoughtWriteAt >= 120) {
+              lastThoughtWriteAt = now;
+              emitActivity({ activeStep: 'Thinking…' });
+            }
+          } else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+            recordAcpToolUpdate(update);
           }
         },
       });
@@ -429,22 +541,49 @@ export function createRunner({
       drainNext(id);
     };
 
+    const withHandshakeTimeout = (promise, stage) => {
+      if (!(handshakeTimeoutMs > 0)) return promise;
+      let timer = null;
+      const timeoutPromise = new Promise((_, rejectTimeout) => {
+        timer = setTimeout(() => {
+          const err = new Error(`ACP handshake timed out during ${stage} after ${handshakeTimeoutMs}ms`);
+          err.isHandshakeTimeout = true;
+          rejectTimeout(err);
+        }, handshakeTimeoutMs);
+      });
+      return Promise.race([promise, timeoutPromise]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+    };
+
     (async () => {
-      await acp.initialize({ subagents: {} });
+      emitActivity({ activeStep: 'Initializing ACP…' });
+      await withHandshakeTimeout(acp.initialize({ subagents: {} }), 'initialize');
       let sessionRes = null;
       if (acpSessionId) {
+        emitActivity({ activeStep: 'Resuming ACP session…' });
+        suppressReplay = true;
         try {
-          sessionRes = await acp.loadSession({ sessionId: acpSessionId, cwd, mcpServers });
+          sessionRes = await withHandshakeTimeout(
+            acp.loadSession({ sessionId: acpSessionId, cwd, mcpServers }),
+            'session/load',
+          );
           // Clear any history chunks replayed during session/load so resumed replies do not duplicate prior turns.
           streamTextBuf = '';
-          clearActivity(workspace, id);
-        } catch {
+        } catch (loadErr) {
+          if (loadErr?.isHandshakeTimeout) throw loadErr;
           acpSessionId = null;
           streamTextBuf = '';
+        } finally {
+          suppressReplay = false;
         }
       }
       if (!sessionRes) {
-        sessionRes = await acp.newSession({ cwd, mcpServers, dirs, chrome });
+        emitActivity({ activeStep: 'Creating ACP session…' });
+        sessionRes = await withHandshakeTimeout(
+          acp.newSession({ cwd, mcpServers, dirs, chrome }),
+          'session/new',
+        );
         acpSessionId = sessionRes?.sessionId ?? acpSessionId;
       }
       if (acpSessionId) {
@@ -456,18 +595,29 @@ export function createRunner({
         const modeOpt = availableOptions.find((o) => o?.id === 'mode' || o?.category === 'mode');
         if (modeOpt || opts.strictPermissionMode) {
           try {
-            await acp.setConfigOption({ sessionId: acpSessionId, configId: modeOpt?.id || 'mode', value: acpModeValue });
+            await withHandshakeTimeout(
+              acp.setConfigOption({ sessionId: acpSessionId, configId: modeOpt?.id || 'mode', value: acpModeValue }),
+              'session/set_config_option(mode)',
+            );
           } catch (modeErr) {
+            if (modeErr?.isHandshakeTimeout) throw modeErr;
             throw new Error(`ACP adapter refused permissionMode "${permissionMode}": ${modeErr?.message ?? modeErr}`);
           }
         }
       }
       if (typeof model === 'string' && model.length > 0 && acpSessionId && engine !== 'deepseek') {
-        await acp.setConfigOption({ sessionId: acpSessionId, configId: 'model', value: model });
+        await withHandshakeTimeout(
+          acp.setConfigOption({ sessionId: acpSessionId, configId: 'model', value: model }),
+          'session/set_config_option(model)',
+        );
       }
       if (typeof opts.effort === 'string' && opts.effort.length > 0 && acpSessionId) {
-        await acp.setConfigOption({ sessionId: acpSessionId, configId: 'effort', value: opts.effort });
+        await withHandshakeTimeout(
+          acp.setConfigOption({ sessionId: acpSessionId, configId: 'effort', value: opts.effort }),
+          'session/set_config_option(effort)',
+        );
       }
+      emitActivity({ activeStep: 'Sending prompt…' });
       await acp.prompt({ sessionId: acpSessionId, prompt: effectivePrompt });
       finalize({ status: 'idle', code: 0 });
     })().catch((err) => {
