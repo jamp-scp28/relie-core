@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  allocateDetailBudget,
+  capLines,
   renderBatchDraft,
   batchDraftKey,
   renderBatchView,
@@ -351,5 +353,53 @@ describe('batch context (expected result + selected task)', () => {
     assert.deepEqual(req.tasks[0].ownedFiles, ['a.mjs']);
     assert.equal(req.tasks[0].expectedOutcome, 'Done');
     assert.equal(batchLaunchRequest(BASE_DRAFT).expectedResult, undefined);
+  });
+});
+
+describe('allocateDetailBudget & capLines', () => {
+  it('fits all sections without truncation when room is sufficient', () => {
+    const budget = allocateDetailBudget({
+      available: 14,
+      taskCount: 3,
+      expectedCount: 2,
+      reviewCount: 3,
+      detailCount: 4,
+    });
+    assert.deepEqual(budget, { tasks: 3, expected: 2, review: 3, detail: 4, spacer: 1 });
+  });
+
+  it('guarantees readable rows for tasks, expected, review, and detail under tight height', () => {
+    const budget = allocateDetailBudget({
+      available: 10,
+      taskCount: 6,
+      expectedCount: 4,
+      reviewCount: 4,
+      detailCount: 5,
+    });
+    assert.equal(budget.tasks + budget.expected + budget.review + budget.detail + budget.spacer, 10);
+    assert.ok(budget.tasks >= 2);
+    assert.ok(budget.expected >= 2);
+    assert.ok(budget.review >= 2);
+    assert.ok(budget.detail >= 2);
+    assert.equal(budget.spacer, 0);
+  });
+
+  it('prioritizes detail when expandedTask is true', () => {
+    const budget = allocateDetailBudget({
+      available: 10,
+      taskCount: 5,
+      expectedCount: 4,
+      reviewCount: 4,
+      detailCount: 8,
+      expandedTask: true,
+    });
+    assert.equal(budget.tasks + budget.expected + budget.review + budget.detail, 10);
+    assert.equal(budget.detail, 4);
+  });
+
+  it('capLines never exceeds max even when max <= 1', () => {
+    assert.deepEqual(capLines(['a', 'b', 'c'], 0), []);
+    assert.deepEqual(capLines(['a', 'b', 'c'], 1), ['a']);
+    assert.equal(capLines(['a', 'b', 'c'], 2).length, 2);
   });
 });

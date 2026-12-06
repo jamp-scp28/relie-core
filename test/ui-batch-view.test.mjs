@@ -220,8 +220,12 @@ test('BatchDetailPane shows preflight and multi-line review summaries, and Batch
     await new Promise((r) => setTimeout(r, 80));
     const detailOut = stripAnsi(getOutput());
     assert.match(detailOut, /Preflight: 2 file\(s\) · \+42 -7 · verify ✓/);
+    assert.match(detailOut, /Expected:\s+Full batch context is readable\./);
     assert.match(detailOut, /First review line\./);
     assert.match(detailOut, /Second review line with details\./);
+    assert.match(detailOut, /Selected w1\.0 \[failed\]: Render preflight/);
+    assert.match(detailOut, /Error:\s+Timed out running verify/);
+    assert.match(detailOut, /Outcome:\s+Preflight stats appear/);
 
     // Open BatchPlanPane with 'i'
     stdin.write('i');
