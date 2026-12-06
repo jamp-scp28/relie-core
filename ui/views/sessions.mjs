@@ -1,4 +1,4 @@
-import React, { createElement as h, useEffect, useMemo, useState } from 'react';
+import React, { createElement as h, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput, useStdout } from 'ink';
 import { osc52Copy } from '../../src/app/links.mjs';
 import { renderMarkdownCached } from '../../src/app/markdown.mjs';
@@ -10,7 +10,7 @@ import {
   shouldOffloadPaste,
 } from '../../src/app/paste.mjs';
 import { readActivity } from '../../src/infra/activity.mjs';
-import { getTurns } from '../../src/infra/db/sessions.mjs';
+import { getSession, getTurns } from '../../src/infra/db/sessions.mjs';
 import { listBatchPlans } from '../../src/app/batch-draft.mjs';
 import { BUILTIN_COMMANDS, lastAssistantReply, parseChatCommand, reconcilePendingTurns } from '../../src/app/chat.mjs';
 import { SPINNER_FRAMES, age } from '../../src/app/views/sessions.mjs';
@@ -134,12 +134,23 @@ const TOOL_BULLET = /^(Now: |Searched: |Inspecting \d|Changes \(\d|Checks: |Chec
 const WAITING_BULLET = /^Waiting for approval: /;
 
 const MAX_STEPS = 2;
+const COMPACT_LOG_LINES = 5;
+const EXPANDED_LOG_LINES = 15;
+const QUIET_THRESHOLD_SEC = 15;
+const STALLED_THRESHOLD_SEC = 60;
 // Relie's log lines for tool calls start with one of these icons. Plan steps, warnings and approvals don't.
 const TOOL_LOG = /^(?:📄|✎|🗑|📁|🔎|⚡|🌐|🤖|⚙)\s*/u;
 
-// Sidecar activity (the only kind with these fields) lists nothing but tool calls: there the agent's
-// words arrive as turns and `partialText`.
-const isSidecar = (activity) => Boolean(activity) && ('updatedAt' in activity || 'partialText' in activity);
+// Sidecar activity (the only kind with these fields) lists tool calls and structured logs:
+// there the agent's words arrive as turns and `partialText`.
+const isSidecar = (activity) =>
+  Boolean(activity) &&
+  ('updatedAt' in activity ||
+    'partialText' in activity ||
+    'startedAt' in activity ||
+    'lastEventAt' in activity ||
+    'phase' in activity ||
+    '_noActivity' in activity);
 
 /** What the agent itself said in a live activity snapshot, without the tool log. */
 export function agentNotes(activity) {
@@ -162,39 +173,115 @@ export function nextToolSteps(prev, activity) {
   return [...(sameCall ? prev.slice(0, -1) : prev), { log, text }].slice(-MAX_STEPS);
 }
 
-function formatWaitElapsed(updatedAt, nowMs = Date.now()) {
-  if (!updatedAt) return '';
-  const ts = Date.parse(updatedAt);
-  if (!Number.isFinite(ts)) return '';
-  const sec = Math.floor((nowMs - ts) / 1000);
-  if (sec < 15) return '';
+function formatDurationSeconds(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return '';
   if (sec < 60) return `${sec}s`;
   const min = Math.floor(sec / 60);
   const rem = sec % 60;
   return rem > 0 ? `${min}m ${rem}s` : `${min}m`;
 }
 
-function liveStatus(activity, nowMs = Date.now()) {
-  const elapsed = formatWaitElapsed(activity.updatedAt, nowMs);
+function secondsSince(isoOrMs, nowMs = Date.now()) {
+  if (!isoOrMs) return null;
+  const ts = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs);
+  if (!Number.isFinite(ts)) return null;
+  return Math.max(0, Math.floor((nowMs - ts) / 1000));
+}
+
+function formatWaitElapsed(updatedAt, nowMs = Date.now()) {
+  const sec = secondsSince(updatedAt, nowMs);
+  if (sec == null || sec < QUIET_THRESHOLD_SEC) return '';
+  return formatDurationSeconds(sec);
+}
+
+/**
+ * Computes live health diagnostics for a running session so the user can tell at a glance
+ * whether the agent is actively streaming events, waiting, quiet, or potentially stuck.
+ */
+export function evaluateLiveHealth(activity, { nowMs = Date.now(), fallbackStartedAt = null } = {}) {
+  const startedSec = secondsSince(activity?.startedAt ?? fallbackStartedAt, nowMs);
+  const lastSignal = activity?.lastEventAt ?? activity?.updatedAt ?? null;
+  const silentSec = secondsSince(lastSignal, nowMs);
+  const hasWaiting = Boolean(
+    (typeof activity?.waiting === 'string' && activity.waiting.trim()) ||
+      activity?.bullets?.some?.((b) => WAITING_BULLET.test(b)),
+  );
+  const noActivity = Boolean(activity?._noActivity);
+  const effectiveSilentSec = noActivity ? startedSec : silentSec;
+  const state = hasWaiting
+    ? 'waiting'
+    : effectiveSilentSec != null && effectiveSilentSec >= STALLED_THRESHOLD_SEC
+      ? 'stalled'
+      : effectiveSilentSec != null && effectiveSilentSec >= QUIET_THRESHOLD_SEC
+        ? 'quiet'
+        : 'active';
+
+  return {
+    state,
+    startedSec,
+    silentSec: effectiveSilentSec,
+    elapsedLabel: startedSec != null ? formatDurationSeconds(startedSec) : '',
+    silentLabel: effectiveSilentSec != null && effectiveSilentSec >= QUIET_THRESHOLD_SEC ? formatDurationSeconds(effectiveSilentSec) : '',
+  };
+}
+
+export function liveStatus(activity, nowMs = Date.now()) {
+  if (!activity) return 'Working…';
+  const lastSignal = activity.lastEventAt ?? activity.updatedAt;
+  const elapsed = formatWaitElapsed(lastSignal, nowMs);
   const suffix = elapsed ? ` (${elapsed})` : '';
+
   if (typeof activity.waiting === 'string' && activity.waiting.trim()) {
     return `${activity.waiting.trim()}${suffix}`;
   }
   const waiting = activity.bullets?.find?.((b) => WAITING_BULLET.test(b));
   if (waiting) return `${waiting}${suffix}`;
+
+  if (activity._noActivity) {
+    const waitSec = secondsSince(activity.startedAt, nowMs);
+    if (waitSec != null && waitSec >= STALLED_THRESHOLD_SEC) {
+      return `⚠ No live activity for ${formatDurationSeconds(waitSec)} — agent may be stuck or running externally`;
+    }
+    if (waitSec != null && waitSec >= QUIET_THRESHOLD_SEC) {
+      return `Waiting for agent output… (${formatDurationSeconds(waitSec)})`;
+    }
+    return 'Starting…';
+  }
+
+  const step = typeof activity.activeStep === 'string' && activity.activeStep.trim()
+    ? activity.activeStep.trim()
+    : typeof activity.step === 'string' && activity.step.trim()
+      ? activity.step.trim()
+      : '';
+  const silentSec = secondsSince(lastSignal, nowMs);
+  if (silentSec != null && silentSec >= STALLED_THRESHOLD_SEC) {
+    const lastPart = step ? ` · last: ${step}` : '';
+    return `⚠ No updates for ${formatDurationSeconds(silentSec)}${lastPart}`;
+  }
+
   const files = (activity.filesChanged ?? []).map((f) => String(f).split(/[\\/]/).pop());
   if (files.length === 0) {
-    if (activity.activeStep === 'Thinking…') {
+    if (step === 'Thinking…') {
       return `Thinking…${suffix}`;
     }
+    if (step) {
+      return `Working · ${step}${suffix}`;
+    }
     if (elapsed) {
-      const step = typeof activity.activeStep === 'string' && activity.activeStep.trim() ? activity.activeStep.trim() : 'waiting';
-      return `Working · ${step} (${elapsed})`;
+      return `Working · waiting (${elapsed})`;
     }
     return 'Working…';
   }
   const more = files.length > 3 ? ` +${files.length - 3} more` : '';
   return `Working · changed ${files.slice(-3).join(', ')}${more}${suffix}`;
+}
+
+function classifyLogLineColor(line) {
+  const body = String(line ?? '').replace(/^\d{2}:\d{2}:\d{2}\s+/, '');
+  if (body.startsWith('✕ ') || body.startsWith('! ') || body.startsWith('⏳ ')) return THEME.warning;
+  if (body.startsWith('✓ ')) return THEME.success;
+  if (body.startsWith('▸ ')) return THEME.accent;
+  return undefined;
 }
 
 function Spinner() {
@@ -207,7 +294,7 @@ function Spinner() {
 }
 
 /** Transcript rows. `activity` is set while the agent works: `notes` are its remarks and `steps` its last tool calls. */
-export function buildTranscriptLines(turns, contentWidth, activity = null) {
+export function buildTranscriptLines(turns, contentWidth, activity = null, { nowMs = Date.now(), showAllLogs = false } = {}) {
   const lines = [];
   const textWidth = Math.max(12, contentWidth - 2);
   const mdOpts = { ansi: true, hyperlinks: false };
@@ -244,6 +331,8 @@ export function buildTranscriptLines(turns, contentWidth, activity = null) {
   if (activity) {
     const notes = activity.notes ?? agentNotes(activity);
     const partialText = typeof activity.partialText === 'string' ? activity.partialText.trim() : '';
+    const health = evaluateLiveHealth(activity, { nowMs });
+    const isWarnStatus = health.state === 'waiting' || health.state === 'stalled';
     const add = (key, text, extra = {}) =>
       lines.push({ key: `live-${key}`, roleLabel: '  ', roleColor: THEME.success, text, isHeader: false, ...extra });
     const addMarkdown = (key, text, extra) =>
@@ -254,9 +343,43 @@ export function buildTranscriptLines(turns, contentWidth, activity = null) {
     if (lines.length > 0) add('sep', ' ');
     notes.forEach((note, i) => addMarkdown(`note-${i}`, note, { dim: Boolean(partialText) || i < notes.length - 1 }));
     if (partialText) addMarkdown('partial', partialText);
-    add('status', truncateText(liveStatus(activity), textWidth), { roleColor: THEME.accent, spinner: true, dim: true });
-    const steps = isSidecar(activity) ? (activity.bullets ?? []).slice(-MAX_STEPS) : (activity.steps ?? []).map((s) => s.text);
-    steps.forEach((step, i) => add(`step-${i}`, truncateText(step, textWidth), { dim: true }));
+
+    add('status', truncateText(liveStatus(activity, nowMs), textWidth), {
+      roleColor: isWarnStatus ? THEME.warning : THEME.accent,
+      textColor: isWarnStatus ? THEME.warning : undefined,
+      spinner: true,
+      dim: !isWarnStatus,
+    });
+
+    if (isSidecar(activity)) {
+      const thought = typeof activity.thoughtText === 'string' ? activity.thoughtText.replace(/\s+/g, ' ').trim() : '';
+      if (thought && !partialText && activity.phase === 'thinking') {
+        const tail = thought.length > textWidth - 4 ? `…${thought.slice(-(textWidth - 5))}` : thought;
+        add('thought', `💭 ${tail}`, { dim: true });
+      }
+      const logLimit = showAllLogs ? EXPANDED_LOG_LINES : COMPACT_LOG_LINES;
+      const rawLogs = Array.isArray(activity.logs) && activity.logs.length > 0 ? activity.logs : null;
+      if (rawLogs) {
+        const visibleLogs = rawLogs.slice(-logLimit);
+        const hiddenCount = rawLogs.length - visibleLogs.length;
+        if (hiddenCount > 0) {
+          add('logs-more', `… ${hiddenCount} earlier log ${hiddenCount === 1 ? 'entry' : 'entries'} (L: expand)`, { dim: true });
+        }
+        visibleLogs.forEach((entry, i) => {
+          const color = classifyLogLineColor(entry);
+          add(`log-${i}`, truncateText(entry, textWidth), {
+            dim: color !== THEME.warning,
+            ...(color ? { textColor: color } : {}),
+          });
+        });
+      } else {
+        const steps = (activity.bullets ?? []).slice(-logLimit);
+        steps.forEach((step, i) => add(`step-${i}`, truncateText(step, textWidth), { dim: true }));
+      }
+    } else {
+      const steps = (activity.steps ?? []).map((s) => s.text);
+      steps.forEach((step, i) => add(`step-${i}`, truncateText(step, textWidth), { dim: true }));
+    }
   }
 
   return lines;
@@ -282,8 +405,23 @@ function computeActivitySignature(act) {
     : Array.isArray(act.files)
       ? act.files.length
       : 0;
-  const lastLog = Array.isArray(act.logs) ? (act.logs[act.logs.length - 1] ?? '') : '';
-  return `${act.updatedAt ?? ''}:${step}:${act.waiting ?? ''}:${String(act.partialText ?? '').length}:${bullets}:${files}:${lastLog}`;
+  const logsLen = Array.isArray(act.logs) ? act.logs.length : 0;
+  const lastLog = logsLen > 0 ? (act.logs[logsLen - 1] ?? '') : '';
+  return [
+    act.updatedAt ?? '',
+    act.lastEventAt ?? '',
+    act.startedAt ?? '',
+    act.phase ?? '',
+    act.eventCount ?? 0,
+    step,
+    act.waiting ?? '',
+    String(act.partialText ?? '').length,
+    String(act.thoughtText ?? '').length,
+    bullets,
+    files,
+    logsLen,
+    lastLog,
+  ].join(':');
 }
 
 export function SessionChatPane({
@@ -309,78 +447,141 @@ export function SessionChatPane({
   const draft = field.text;
   const [scrollOffset, setScrollOffset] = useState(0);
   const [liveTick, setLiveTick] = useState(0);
-  const [turnsSig, setTurnsSig] = useState(() => computeTurnsSignature(db, session?.id));
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [showAllLogs, setShowAllLogs] = useState(false);
+  const [optimisticLive, setOptimisticLive] = useState(null);
+  const [polledStatus, setPolledStatus] = useState(() => session?.status ?? null);
   const [activity, setActivity] = useState(() => (workspace && session?.id ? readActivity(workspace, session.id) : null));
   const [notes, setNotes] = useState([]);
   const [steps, setSteps] = useState([]);
   const [pendingTurns, setPendingTurns] = useState([]);
   const [queue, setQueue] = useState([]);
-  const [actSig, setActSig] = useState(() =>
-    computeActivitySignature(workspace && session?.id ? readActivity(workspace, session.id) : null),
-  );
+
+  const prevSessionIdRef = useRef(session?.id ?? null);
+  const turnsSigRef = useRef(computeTurnsSignature(db, session?.id));
+  const actSigRef = useRef(computeActivitySignature(workspace && session?.id ? readActivity(workspace, session.id) : null));
+  const queueLenRef = useRef(0);
+  const statusRef = useRef(session?.status ?? null);
+  queueLenRef.current = queue.length;
 
   useEffect(() => {
+    const nextId = session?.id ?? null;
+    if (prevSessionIdRef.current === nextId) return;
+    prevSessionIdRef.current = nextId;
     setScrollOffset(0);
     setPendingTurns([]);
     setQueue([]);
-    setTurnsSig(computeTurnsSignature(db, session?.id));
-    const initialAct = workspace && session?.id ? readActivity(workspace, session.id) : null;
+    setOptimisticLive(null);
+    setPolledStatus(session?.status ?? null);
+    setShowAllLogs(false);
+    turnsSigRef.current = computeTurnsSignature(db, nextId);
+    statusRef.current = session?.status ?? null;
+    const initialAct = workspace && nextId ? readActivity(workspace, nextId) : null;
     setActivity(initialAct);
-    setActSig(computeActivitySignature(initialAct));
-  }, [db, workspace, session?.id]);
+    actSigRef.current = computeActivitySignature(initialAct);
+  }, [db, workspace, session?.id, session?.status]);
+
+  useEffect(() => {
+    if (session?.status && session.status !== statusRef.current) {
+      statusRef.current = session.status;
+      setPolledStatus(session.status);
+    }
+  }, [session?.status]);
 
   useEffect(() => {
     onInputCapture?.(composing);
     return () => onInputCapture?.(false);
   }, [composing, onInputCapture]);
 
-  // Relie keeps the last turn's activity after it ends, so only the status says whether the agent is working.
-  const isLive = session?.status === 'running' || session?.status === 'working';
+  const effectiveStatus = polledStatus ?? session?.status ?? null;
+  // Relie keeps the last turn's activity after it ends, so only the status (or immediate post-send optimistic state) says whether the agent is working.
+  const isDbLive = effectiveStatus === 'running' || effectiveStatus === 'working';
+  const isLive = isDbLive || Boolean(optimisticLive);
+
+  useEffect(() => {
+    if (isDbLive && optimisticLive) {
+      setOptimisticLive(null);
+    }
+  }, [isDbLive, optimisticLive]);
+
   useEffect(() => {
     setNotes([]);
     setSteps([]);
   }, [session?.id, isLive]);
+
+  useEffect(() => {
+    if (!isLive) return undefined;
+    const clock = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(clock);
+  }, [isLive, session?.id]);
+
   useEffect(() => {
     if (!session?.id || (!db && !workspace && typeof api?.getActivity !== 'function')) return undefined;
     let cancelled = false;
+    let polling = false;
     const poll = async () => {
-      const nextTurnsSig = computeTurnsSignature(db, session.id);
-      if (!cancelled && nextTurnsSig !== turnsSig) {
-        setTurnsSig(nextTurnsSig);
-        setLiveTick((t) => t + 1);
-      }
-
-      let nextAct = null;
-      if (typeof api?.getActivity === 'function') {
-        try {
-          nextAct = await api.getActivity(session.id);
-        } catch {
-          nextAct = null;
-        }
-      }
-      if (!nextAct && workspace && (api?.isStandalone !== false || typeof api?.getActivity !== 'function')) {
-        nextAct = readActivity(workspace, session.id);
-      }
-      if (cancelled) return;
-      const nextActSig = computeActivitySignature(nextAct);
-      if (nextActSig !== actSig) {
-        setActSig(nextActSig);
-        setActivity(nextAct);
-        setSteps((prev) => nextToolSteps(prev, nextAct));
-        const said = agentNotes(nextAct);
-        // A note is only reported between tool calls, so the last few are kept on screen.
-        if (said.length > 0) setNotes((prev) => [...prev.filter((n) => !said.includes(n)), ...said].slice(-4));
-      }
-
-      if (typeof api?.getQueue === 'function' && (isLive || queue.length > 0)) {
-        try {
-          const nextQueue = await api.getQueue(session.id);
-          if (!cancelled && Array.isArray(nextQueue)) {
-            setQueue((prev) => (JSON.stringify(prev) === JSON.stringify(nextQueue) ? prev : nextQueue));
+      if (polling || cancelled) return;
+      polling = true;
+      try {
+        if (db) {
+          try {
+            const fresh = getSession(db, session.id);
+            const nextStatus = fresh?.status ?? null;
+            if (!cancelled && nextStatus && nextStatus !== statusRef.current) {
+              statusRef.current = nextStatus;
+              setPolledStatus(nextStatus);
+              if (nextStatus !== 'running' && nextStatus !== 'working') {
+                setOptimisticLive(null);
+              }
+              setLiveTick((t) => t + 1);
+            }
+          } catch {
+            // Ignore transient DB read errors.
           }
-        } catch {
-          // Ignore transient queue polling errors
         }
+
+        const nextTurnsSig = computeTurnsSignature(db, session.id);
+        if (!cancelled && nextTurnsSig !== turnsSigRef.current) {
+          turnsSigRef.current = nextTurnsSig;
+          setLiveTick((t) => t + 1);
+        }
+
+        let nextAct = null;
+        if (typeof api?.getActivity === 'function') {
+          try {
+            nextAct = await api.getActivity(session.id);
+          } catch {
+            nextAct = null;
+          }
+        }
+        // Always fall back to sidecar activity if API returned null, so relie-core worker
+        // sessions remain live even when Relie Desktop is also running in the workspace.
+        if (!nextAct && workspace) {
+          nextAct = readActivity(workspace, session.id);
+        }
+        if (cancelled) return;
+        const nextActSig = computeActivitySignature(nextAct);
+        if (nextActSig !== actSigRef.current) {
+          actSigRef.current = nextActSig;
+          setActivity(nextAct);
+          setSteps((prev) => nextToolSteps(prev, nextAct));
+          const said = agentNotes(nextAct);
+          // A note is only reported between tool calls, so the last few are kept on screen.
+          if (said.length > 0) setNotes((prev) => [...prev.filter((n) => !said.includes(n)), ...said].slice(-4));
+        }
+
+        if (typeof api?.getQueue === 'function' && (isLive || queueLenRef.current > 0)) {
+          try {
+            const nextQueue = await api.getQueue(session.id);
+            if (!cancelled && Array.isArray(nextQueue)) {
+              setQueue((prev) => (JSON.stringify(prev) === JSON.stringify(nextQueue) ? prev : nextQueue));
+            }
+          } catch {
+            // Ignore transient queue polling errors
+          }
+        }
+      } finally {
+        polling = false;
       }
     };
 
@@ -393,7 +594,7 @@ export function SessionChatPane({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [db, workspace, api, session?.id, isLive, turnsSig, actSig, queue.length]);
+  }, [db, workspace, api, session?.id, isLive]);
 
   const dbTurns = useMemo(() => {
     if (!db || !session?.id) return [];
@@ -483,6 +684,7 @@ export function SessionChatPane({
       : null;
     if (optimisticTurn) {
       setPendingTurns((prev) => [...prev, optimisticTurn]);
+      setOptimisticLive({ startedAt: new Date().toISOString() });
     }
     field.setText('');
     setScrollOffset(0);
@@ -494,6 +696,7 @@ export function SessionChatPane({
           setQueue(res.queue);
         }
         if (res?.ok === false) {
+          setOptimisticLive(null);
           if (optimisticTurn) {
             setPendingTurns((prev) => prev.filter((p) => p !== optimisticTurn));
           }
@@ -501,11 +704,13 @@ export function SessionChatPane({
             field.setText(trimmed);
           }
         } else if (res?.queued && optimisticTurn) {
+          setOptimisticLive(null);
           setPendingTurns((prev) => prev.filter((p) => p !== optimisticTurn));
         }
         setLiveTick((t) => t + 1);
       })
       .catch((err) => {
+        setOptimisticLive(null);
         if (optimisticTurn) {
           setPendingTurns((prev) => prev.filter((p) => p !== optimisticTurn));
         }
@@ -514,9 +719,20 @@ export function SessionChatPane({
       });
   };
 
+  const liveStartedAt = optimisticLive?.startedAt ?? activity?.startedAt ?? session?.updatedAt ?? session?.createdAt ?? null;
+  const effectiveActivity = isLive
+    ? activity
+      ? { ...activity, notes, steps }
+      : { _noActivity: true, startedAt: liveStartedAt, notes, steps }
+    : null;
+  const liveHealth = isLive ? evaluateLiveHealth(effectiveActivity, { nowMs, fallbackStartedAt: liveStartedAt }) : null;
+  const hasExpandableLogs = Boolean(
+    isLive && isSidecar(effectiveActivity) && Array.isArray(effectiveActivity?.logs) && effectiveActivity.logs.length > COMPACT_LOG_LINES,
+  );
+
   const transcriptLines = useMemo(
-    () => buildTranscriptLines(turns, transcriptContentWidth, isLive ? { ...activity, notes, steps } : null),
-    [turns, transcriptContentWidth, activity, notes, steps, isLive],
+    () => buildTranscriptLines(turns, transcriptContentWidth, effectiveActivity, { nowMs, showAllLogs }),
+    [turns, transcriptContentWidth, effectiveActivity, nowMs, showAllLogs],
   );
 
   const maxScroll = Math.max(0, transcriptLines.length - transcriptHeight);
@@ -610,6 +826,10 @@ export function SessionChatPane({
         onOpenBatchPlan(session.id);
         return;
       }
+      if (input === 'L' && isLive) {
+        setShowAllLogs((prev) => !prev);
+        return;
+      }
 
       if (key.return) {
         const trimmed = draft.trim();
@@ -639,7 +859,8 @@ export function SessionChatPane({
     { isActive: isInputActive && (isFocused || composing) },
   );
 
-  const sessionElapsed = sessionAge(session);
+  const displayStatus = isLive ? 'running' : effectiveStatus;
+  const sessionElapsed = isLive ? (liveHealth?.elapsedLabel || sessionAge(session)) : sessionAge(session);
 
   return h(
     Box,
@@ -681,9 +902,14 @@ export function SessionChatPane({
               h(
                 Text,
                 { wrap: 'truncate-end' },
-                h(Text, { color: statusColor(session.status), bold: true }, statusSymbol(session.status)),
-                h(Text, { color: statusColor(session.status) }, ` ${statusLabel(session.status)}`),
+                h(Text, { color: statusColor(displayStatus), bold: true }, statusSymbol(displayStatus)),
+                h(Text, { color: statusColor(displayStatus) }, ` ${statusLabel(displayStatus)}`),
                 sessionElapsed ? h(Text, { color: THEME.textDim }, ` · ${sessionElapsed}`) : null,
+                isLive && liveHealth?.state === 'stalled' && liveHealth.silentLabel
+                  ? h(Text, { color: THEME.warning, bold: true }, ` · ⚠ stalled ${liveHealth.silentLabel}`)
+                  : isLive && liveHealth?.state === 'quiet' && liveHealth.silentLabel
+                    ? h(Text, { color: THEME.textDim }, ` · quiet ${liveHealth.silentLabel}`)
+                    : null,
               ),
             ),
           ),
@@ -705,7 +931,9 @@ export function SessionChatPane({
                   : '←/→ ↑/↓ Home/End: move cursor'
                 : effectiveScroll > 0
                   ? `+${effectiveScroll} lines · PgUp/PgDn`
-                  : 'PgUp/PgDn · ^Y copy · h back',
+                  : hasExpandableLogs || showAllLogs
+                    ? `L:${showAllLogs ? 'compact' : 'logs'} · PgUp/PgDn · ^Y copy · h back`
+                    : 'PgUp/PgDn · ^Y copy · h back',
             ),
           ),
           batchPlan
