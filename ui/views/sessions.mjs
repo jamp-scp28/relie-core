@@ -294,7 +294,8 @@ function Spinner() {
 }
 
 /** Transcript rows. `activity` is set while the agent works: `notes` are its remarks and `steps` its last tool calls. */
-export function buildTranscriptLines(turns, contentWidth, activity = null, { nowMs = Date.now(), showAllLogs = false } = {}) {
+export function buildTranscriptLines(turns, contentWidth, activity = null, opts = {}) {
+  const { nowMs = Date.now(), showAllLogs = false } = typeof opts === 'number' ? { nowMs: opts } : (opts ?? {});
   const lines = [];
   const textWidth = Math.max(12, contentWidth - 2);
   const mdOpts = { ansi: true, hyperlinks: false };
@@ -503,7 +504,6 @@ export function SessionChatPane({
       setOptimisticLive(null);
     }
   }, [isDbLive, optimisticLive]);
-
   useEffect(() => {
     setNotes([]);
     setSteps([]);
