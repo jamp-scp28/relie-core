@@ -2097,7 +2097,8 @@ export function GoalsView({
     setLoopPickerGoal(null);
     setDoneWhenGoal(null);
     setSection('overview');
-    setFocusPane('left');
+    setFocusPane(jumpGoalRequest.focusRight ? 'right' : 'left');
+    if (jumpGoalRequest.focusRight && collapsed) setCollapsed(false);
     let nextProject = activeProject;
     let nextStatus = statusFilter;
     let idx = displayGoals.findIndex((g) => Number(g.id) === targetId);

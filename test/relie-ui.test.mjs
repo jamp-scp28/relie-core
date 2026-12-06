@@ -1282,3 +1282,65 @@ test('SessionChatPane copies the last assistant reply with Ctrl+Y through OSC 52
 
   assert.ok(getOutput().includes(`\x1b]52;c;${Buffer.from(reply, 'utf8').toString('base64')}\x07`));
 });
+
+test('Goal overview keeps tight header/tab spacing and never truncates session StatusIndicator', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const db = createFixture();
+  const goalId = addGoal(db, { title: 'Relie-Core Imp', project: 'Engineering' });
+  createSession(db, {
+    id: 'sess-long-1',
+    title: '`test/relie-ui.test.mjs` — update footer/status/glyph assertions (minimal footer and layout checks)',
+    engine: 'deepseek',
+    model: 'deepseek-v4-pro',
+    project: 'Engineering',
+    goalId,
+  });
+  db.prepare(`UPDATE sessions SET status = 'done', model = 'deepseek-v4-pro' WHERE id = ?`).run('sess-long-1');
+
+  const { stdout, stdin, getOutput } = makeInkStreams(120, 30);
+  const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', api: { isStandalone: true }, stdout, stdin });
+  sendKeys(stdin, ['q']);
+  await p;
+  db.close();
+
+  const plain = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  const lines = plain.split('\n');
+  const tabIdx = lines.findIndex((l) => l.includes('1:overview') && l.includes('2:batches'));
+  const nextIdx = lines.findIndex((l, i) => i > tabIdx && l.includes('Next'));
+  assert.ok(tabIdx >= 0 && nextIdx > tabIdx, 'expected 1:overview tabs and Next strip');
+  assert.ok(nextIdx - tabIdx <= 2, `expected tight gap between tabs and Next strip, got ${nextIdx - tabIdx} lines`);
+
+  const sessLine = lines.find((l) => l.includes('test/relie-ui.test.mjs'));
+  assert.ok(sessLine, 'expected long session row to render');
+  assert.match(sessLine, /deepseek · deepseek-v4-pro/, 'model badge must remain intact after truncated title');
+  assert.match(sessLine, /\s◆ done \d+[smhd] ago/, 'status indicator must remain intact with leading space');
+});
+
+test('Ctrl+K (\\x0b) finds a closed goal by #id and focuses the detail pane on pick', async (t) => {
+  if (!existsSync(INK_MARKER)) {
+    t.skip('ui/node_modules/ink not installed');
+    return;
+  }
+
+  const { runInkCockpit } = await import(pathToFileURL(join(ROOT, 'ui', 'index.mjs')).href);
+  const db = createFixture();
+  addGoal(db, { title: 'Active Goal', project: 'Engineering' });
+  const closedId = addGoal(db, { title: 'Archived Target', project: 'Engineering' });
+  setGoalStatus(db, closedId, 'done');
+
+  const { stdout, stdin, getOutput } = makeInkStreams(120, 28);
+  const p = runInkCockpit({ db, workspace: ROOT, tab: 'goals', api: { isStandalone: true }, stdout, stdin });
+  // Open palette via raw Ctrl+K (\x0b), search by #<closedId>, pick it, then quit.
+  sendKeys(stdin, ['\x0b', `#${closedId}`, '\r', 'q'], 55);
+  await p;
+  db.close();
+
+  const plain = getOutput().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  assert.match(plain, /Archived Target/, 'picked closed goal must appear after jumping from Ctrl+K');
+  assert.match(plain, /focus detail/, 'jumping to a goal from Ctrl+K must focus the detail pane');
+});

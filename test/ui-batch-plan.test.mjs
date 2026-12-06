@@ -415,14 +415,15 @@ test('BatchDraftPane supports scrollable full-detail inspection via i + j/k/PgUp
     const topRange = app.frame().match(/lines (\d+)-(\d+)\/(\d+)/);
     assert.ok(topRange, 'lines X-Y/Z indicator should be visible');
 
-    // Scroll down with PgDn and verify start line increased
+    // Scroll down with PgDn and verify start line increased and reaches the bottom task
     await app.press('\x1b[6~');
     const scrolledRange = app.frame().match(/lines (\d+)-(\d+)\/(\d+)/);
     assert.ok(scrolledRange && Number(scrolledRange[1]) > 1, 'PgDn should advance scroll offset');
+    await app.press('\x1b[6~', '\x1b[6~');
     assert.match(app.frame(), /Three works cleanly/);
 
-    // Scroll back up with PgUp
-    await app.press('\x1b[5~');
+    // Scroll back up to top with PgUp
+    await app.press('\x1b[5~', '\x1b[5~', '\x1b[5~');
     const backRange = app.frame().match(/lines (\d+)-(\d+)\/(\d+)/);
     assert.equal(Number(backRange?.[1]), 1);
 

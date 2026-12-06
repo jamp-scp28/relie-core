@@ -203,44 +203,52 @@ test('BatchDetailPane shows preflight and multi-line review summaries, and Batch
   ).run(batchId, now, now);
 
   const { stdout, stdin, getOutput } = createStreams(110, 22);
+  const stripAnsi = (s) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
   let instance;
-  instance = render(
-    React.createElement(BatchView, {
-      db,
-      goalId: 7,
-      onClose: () => instance?.unmount(),
-      width: 110,
-      height: 22,
-    }),
-    { stdout, stdin },
-  );
+  try {
+    instance = render(
+      React.createElement(BatchView, {
+        db,
+        goalId: 7,
+        onClose: () => instance?.unmount(),
+        width: 110,
+        height: 22,
+      }),
+      { stdout, stdin },
+    );
 
-  await new Promise((r) => setTimeout(r, 80));
-  const detailOut = getOutput();
-  assert.match(detailOut, /Preflight: 2 file\(s\) · \+42 -7 · verify ✓/);
-  assert.match(detailOut, /First review line\./);
-  assert.match(detailOut, /Second review line with details\./);
+    await new Promise((r) => setTimeout(r, 80));
+    const detailOut = stripAnsi(getOutput());
+    assert.match(detailOut, /Preflight: 2 file\(s\) · \+42 -7 · verify ✓/);
+    assert.match(detailOut, /First review line\./);
+    assert.match(detailOut, /Second review line with details\./);
 
-  // Open BatchPlanPane with 'i'
-  stdin.write('i');
-  await new Promise((r) => setTimeout(r, 60));
-  const planOut = getOutput();
-  assert.match(planOut, /lines 1-\d+\/\d+/);
-  assert.match(planOut, /Full batch context is readable\./);
-  assert.match(planOut, /Verify command: node --test/);
-  assert.match(planOut, /Reviews \(1\)/);
-  assert.match(planOut, /Timed out running verify/);
-  assert.match(planOut, /Render preflight stats and multi-line reviews/);
+    // Open BatchPlanPane with 'i'
+    stdin.write('i');
+    await new Promise((r) => setTimeout(r, 60));
+    const planOut = stripAnsi(getOutput());
+    assert.match(planOut, /lines 1-\d+\/\d+/);
+    assert.match(planOut, /Full batch context is readable\./);
+    assert.match(planOut, /Verify command: node --test/);
+    assert.match(planOut, /Reviews \(1\)/);
 
-  // Scroll down with j and PgDn, then close with i and q
-  stdin.write('j');
-  await new Promise((r) => setTimeout(r, 40));
-  stdin.write('\x1b[6~');
-  await new Promise((r) => setTimeout(r, 40));
-  stdin.write('i');
-  await new Promise((r) => setTimeout(r, 40));
-  stdin.write('q');
+    // Scroll down with j and PgDn to reveal task error and prompt below the fold
+    stdin.write('j');
+    await new Promise((r) => setTimeout(r, 40));
+    stdin.write('\x1b[6~');
+    await new Promise((r) => setTimeout(r, 60));
+    const scrolledOut = stripAnsi(getOutput());
+    assert.match(scrolledOut, /Timed out running verify/);
+    assert.match(scrolledOut, /Render preflight stats and multi-line reviews/);
 
-  await instance.waitUntilExit();
-  db.close();
+    // Close BatchPlanPane with i, then close BatchView with q
+    stdin.write('i');
+    await new Promise((r) => setTimeout(r, 40));
+    stdin.write('q');
+
+    await instance.waitUntilExit();
+  } finally {
+    instance?.unmount();
+    db.close();
+  }
 });
