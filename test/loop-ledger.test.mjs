@@ -16,11 +16,22 @@ describe('domain/loop-ledger', () => {
     assert.deepEqual(LEDGER_STATUSES, [
       'pending',
       'in_progress',
+      'interrupted',
       'done',
       'failed',
       'blocked',
       'skipped',
     ]);
+  });
+
+  it('nextLedgerItem resumes an interrupted step before new pending work', () => {
+    const items = [
+      { key: 'a', status: 'pending', retired: false },
+      { key: 'b', status: 'interrupted', retired: false },
+    ];
+    assert.equal(nextLedgerItem(items).key, 'b');
+    assert.equal(nextLedgerItem([{ key: 'c', status: 'in_progress' }, ...items]).key, 'c');
+    assert.equal(normalizeLedgerStatus('Interrupted'), 'interrupted');
   });
 
   describe('normalizeTemplateSteps', () => {

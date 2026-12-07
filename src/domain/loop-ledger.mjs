@@ -7,6 +7,7 @@
 export const LEDGER_STATUSES = Object.freeze([
   'pending',
   'in_progress',
+  'interrupted',
   'done',
   'failed',
   'blocked',
@@ -28,6 +29,7 @@ const STATUS_ALIASES = new Map([
   ['running', 'in_progress'],
   ['active', 'in_progress'],
   ['started', 'in_progress'],
+  ['interrupted', 'interrupted'],
   ['working', 'in_progress'],
   ['done', 'done'],
   ['completed', 'done'],
@@ -51,6 +53,7 @@ const LINE_STATUS_SET = new Set([
   'pending',
   'in_progress',
   'running',
+  'interrupted',
   'done',
   'completed',
   'failed',
@@ -344,6 +347,9 @@ export function nextLedgerItem(items) {
   const active = items.filter((item) => item && typeof item === 'object' && !item.retired);
   const inProgress = active.find((item) => normalizeLedgerStatus(item.status) === 'in_progress');
   if (inProgress) return inProgress;
+  // A step cut off mid-run (its session died, e.g. before a resume) is picked up again before new work.
+  const interrupted = active.find((item) => normalizeLedgerStatus(item.status) === 'interrupted');
+  if (interrupted) return interrupted;
 
   const actionable = active.find((item) => {
     const status = normalizeLedgerStatus(item.status) ?? 'pending';
