@@ -324,6 +324,40 @@ describe('coordinator runtime wiring', () => {
     }
   });
 
+  it('a coordinator "done" verdict leaves the goal waiting for you to confirm, not blocked', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      const { goalId } = seedLoopGoal(db);
+      const runner = makeFakeRunner({
+        onSend: async ({ id }) => {
+          addTurn(db, {
+            session: id,
+            role: 'assistant',
+            text: '<loop-decision>{"action":"done","step":2,"effects":["read"],"reason":"Every ticket is covered"}</loop-decision>',
+          });
+          return { status: 'idle', code: 0 };
+        },
+      });
+      await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        whenIdleOpts: { pollMs: 5, settleMs: 10 },
+        stdout: { write: () => {} },
+      });
+      const loop = getGoalLoop(db, goalId);
+      assert.equal(loop.state.paused, true);
+      assert.equal(loop.state.lastDecision, 'done');
+      assert.equal(getGoal(db, goalId).status, 'waiting');
+      assert.equal(planGoals(db)[0].type, 'pause');
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
   it('worker pauses goal after consecutiveFailures >= 2', async () => {
     const db = createFixture();
     const ws = makeTempWorkspace();

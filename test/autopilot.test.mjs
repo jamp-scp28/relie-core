@@ -5,7 +5,7 @@ import { addGoal, setGoalStatus, updateGoal } from '../src/infra/db/goals.mjs';
 import { addTurn, createSession, setStatus } from '../src/infra/db/sessions.mjs';
 import { saveTurnProposals } from '../src/infra/db/board.mjs';
 import { planGoal, planGoals } from '../src/app/autopilot.mjs';
-import { attachGoalLoop, createLoopTemplate, ensureLoopsSchema } from '../src/infra/db/loops.mjs';
+import { attachGoalLoop, createLoopTemplate, ensureLoopsSchema, updateLoopTemplate } from '../src/infra/db/loops.mjs';
 
 function seedGoalWithSteps(db, steps, { engine = 'claude', autopilot = true, sessionId = 's1', now = '2026-01-01T00:00:00Z' } = {}) {
   const goalId = addGoal(db, { project: 'relie', title: 'Ship autopilot', doneWhen: 'tests pass', now });
@@ -135,6 +135,10 @@ describe('app/autopilot', () => {
     const tpl = createLoopTemplate(db, { name: 'ship', steps: ['plan:/batch-plan --auto the feature'] });
     attachGoalLoop(db, { goalId: g, templateId: tpl.id });
     assert.deepEqual(planGoal(db, g, 'open'), { goalId: g, type: 'batch', proposalId: null, reason: null, planSessionId: 's1' });
+
+    // A read-only / review-first loop leaves the plan as a draft and keeps running its coordinator.
+    updateLoopTemplate(db, tpl.id, { hardStops: ['merge', 'launch-batch'] });
+    assert.deepEqual(planGoal(db, g, 'open'), { goalId: g, type: 'run', proposalId: null, reason: null });
   });
 
   it('pauses while the newest batch waits on you (completed or blocked), not once it is merged', () => {

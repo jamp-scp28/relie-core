@@ -37,6 +37,16 @@ function hasBatchRunning(db, goalId) {
   }
 }
 
+/**
+ * True when a loop template lists the `launch-batch` hard stop: its plans stay drafts for you to
+ * launch while the loop carries on; autopilot never launches them (read-only and review-first loops). A bare "batch" would also
+ * match `/batch-plan` in the coordinator's step text and pause the planning step itself.
+ */
+function templateStopsBatches(template) {
+  const stops = Array.isArray(template?.hardStops) ? template.hardStops : [];
+  return stops.some((s) => /^\s*launch-batch\s*$/i.test(typeof s === 'string' ? s : String(s?.id ?? s?.label ?? '')));
+}
+
 /** The goal's newest batch when it is waiting on a person (completed or blocked, not yet merged). */
 function batchAwaitingYou(db, goalId) {
   try {
@@ -205,11 +215,13 @@ export function planGoal(db, goalId, status, { live = () => false, waiting = () 
     } catch {
       plan = null;
     }
-    if (plan && loop) {
+    // A `launch-batch` loop leaves its plans as drafts in the Batches tab and keeps going (e.g. on to
+    // the next ticket); any other loop launches the plan as its next step.
+    if (plan && loop && !templateStopsBatches(template)) {
       // A loop asked for this plan (its step ran /batch-plan): launch it as the loop's next step.
       return { goalId, type: 'batch', proposalId: null, reason: null, planSessionId: plan.sessionId };
     }
-    if (plan) {
+    if (plan && !loop) {
       return {
         goalId,
         type: 'pause',

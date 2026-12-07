@@ -181,8 +181,11 @@ function pauseGoalLoop(db, goal, loop, reason, { consecutiveFailures, currentSte
   if (consecutiveFailures !== undefined) patch.consecutiveFailures = consecutiveFailures;
   if (currentStep !== undefined) patch.currentStep = currentStep;
   updateGoalLoopState(db, goal.id, patch);
-  if (!isClosed(goal.status) && goal.status !== 'blocked') {
-    setGoalStatus(db, goal.id, 'blocked', { reason });
+  // A coordinator that says the goal is met waits for you to confirm (closing a goal is a hard stop);
+  // every other pause is a block.
+  const to = lastDecision === 'done' ? 'waiting' : 'blocked';
+  if (!isClosed(goal.status) && goal.status !== to) {
+    setGoalStatus(db, goal.id, to, { reason });
   }
 }
 
@@ -698,6 +701,8 @@ export async function runWorker({
     if (once) {
       await runTick();
       await api.whenIdle(whenIdleOpts);
+      // Warm pooled ACP clients (agy) are child processes: close them, or `worker --once` never exits.
+      api.shutdown?.();
       return { acquired: true, stepsByGoal, jobsRun };
     }
 
