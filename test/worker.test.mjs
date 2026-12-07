@@ -382,7 +382,7 @@ describe('app/worker', () => {
           if (prompt.includes('Goal step 1')) {
             saveTurnProposals(db, { sessionId: id, steps: ['[Next] Goal step 2'] });
           }
-          // Run 4 ticks: Goal step 1 -> Job 1 -> Goal step 2 -> Job 2
+          // Run 3 ticks: Goal step 1 -> all due jobs (Job 1, Job 2) -> Goal step 2
           if (turns >= 4) {
             ctrl.abort();
           }
@@ -407,8 +407,8 @@ describe('app/worker', () => {
       assert.equal(runner.sent.length, 4);
       assert.match(runner.sent[0].prompt, /Goal step 1/);
       assert.equal(runner.sent[1].prompt, 'Job prompt 1');
-      assert.match(runner.sent[2].prompt, /Goal step 2/);
-      assert.equal(runner.sent[3].prompt, 'Job prompt 2');
+      assert.equal(runner.sent[2].prompt, 'Job prompt 2');
+      assert.match(runner.sent[3].prompt, /Goal step 2/);
       // Tool job must remain untouched
       assert.equal(getJob(db, toolId).lastStatus, null);
     } finally {
@@ -506,6 +506,99 @@ describe('app/worker', () => {
     }
   });
 
+  it('runs all due jobs in a single tick without overlapping and continues when one job fails', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      const emptyPromptId = addJob(db, {
+        name: 'job-1-empty',
+        kind: 'agent',
+        prompt: '   ',
+        everyMin: 10,
+        nextRunAt: 100,
+      });
+      const throwId = addJob(db, {
+        name: 'job-2-throw',
+        kind: 'agent',
+        prompt: 'Explode on start',
+        everyMin: 10,
+        nextRunAt: 200,
+      });
+      const errorSessionId = addJob(db, {
+        name: 'job-3-session-error',
+        kind: 'agent',
+        prompt: 'Session errors',
+        everyMin: 10,
+        nextRunAt: 300,
+      });
+      const okId = addJob(db, {
+        name: 'job-4-ok',
+        kind: 'agent',
+        prompt: 'Finish cleanly',
+        everyMin: 10,
+        nextRunAt: 400,
+      });
+      for (const id of [emptyPromptId, throwId, errorSessionId, okId]) {
+        updateJob(db, id, { approved: true });
+      }
+
+      const runner = makeFakeRunner({
+        delayMs: 5,
+        onSend: async ({ id, prompt }) => {
+          if (prompt === 'Session errors') {
+            addTurn(db, { session: id, role: 'assistant', text: 'partial failure' });
+            setStatus(db, id, 'error');
+            return;
+          }
+          addTurn(db, { session: id, role: 'assistant', text: 'all good' });
+          setStatus(db, id, 'idle');
+        },
+      });
+
+      const baseStandalone = (await import('../src/infra/standalone-api.mjs')).createStandaloneApi;
+      const res = await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        now: () => 2000 * 1000,
+        whenIdleOpts: { pollMs: 2, settleMs: 10 },
+        stdout: { write: () => {} },
+        createStandaloneApiImpl: (opts) => {
+          const inner = baseStandalone(opts);
+          return {
+            ...inner,
+            createSession: async (args) => {
+              if (args.prompt === 'Explode on start') {
+                throw new Error('boom on createSession');
+              }
+              return inner.createSession(args);
+            },
+          };
+        },
+      });
+
+      assert.equal(res.acquired, true);
+      assert.equal(res.jobsRun, 4);
+      assert.equal(runner.maxConcurrent, 1);
+      assert.deepEqual(
+        runner.sent.map((s) => s.prompt),
+        ['Session errors', 'Finish cleanly'],
+      );
+
+      assert.equal(getJob(db, emptyPromptId).lastStatus, 'error');
+      assert.equal(getJob(db, emptyPromptId).lastOutput, 'Job prompt is empty');
+      assert.equal(getJob(db, throwId).lastStatus, 'error');
+      assert.equal(getJob(db, throwId).lastOutput, 'boom on createSession');
+      assert.equal(getJob(db, errorSessionId).lastStatus, 'error');
+      assert.equal(getJob(db, okId).lastStatus, 'ok');
+      assert.equal(getJob(db, okId).lastOutput, 'all good');
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
   it('does not overlap a long job run that exceeds its interval and runs it again on the next tick', async () => {
     const db = createFixture();
     const ws = makeTempWorkspace();
@@ -574,6 +667,62 @@ describe('app/worker', () => {
       assert.equal(finalJob.lastStatus, 'ok');
       assert.equal(finalJob.lastOutput, 'run 2 ok');
       assert.equal(finalJob.nextRunAt, 1090 + 60);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('skips tick when runner is busy and recovers interrupted running jobs on startup', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      const stuckId = addJob(db, {
+        name: 'stuck-job',
+        kind: 'agent',
+        prompt: 'Recovered job',
+        everyMin: 5,
+        nextRunAt: 100,
+      });
+      updateJob(db, stuckId, { approved: true });
+      db.prepare("UPDATE jobs SET last_status = 'running' WHERE id = ?1").run(stuckId);
+
+      // Busy runner -> skips tick without running or recovering
+      let busyChecks = 0;
+      const busyRunner = { ...makeFakeRunner(), busy: () => ++busyChecks === 1 };
+      const skipped = await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner: busyRunner,
+        now: () => 2000 * 1000,
+        whenIdleOpts: { pollMs: 2, settleMs: 5 },
+        stdout: { write: () => {} },
+      });
+      assert.equal(skipped.jobsRun, 0);
+      assert.equal(busyRunner.sent.length, 0);
+      assert.equal(getJob(db, stuckId).lastStatus, 'running');
+
+      // Idle runner -> recovers interrupted running job on startup and runs it since it is due
+      const idleRunner = makeFakeRunner({
+        delayMs: 5,
+        onSend: async ({ id }) => {
+          addTurn(db, { session: id, role: 'assistant', text: 'recovered ok' });
+          setStatus(db, id, 'idle');
+        },
+      });
+      const recovered = await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner: idleRunner,
+        now: () => 2000 * 1000,
+        whenIdleOpts: { pollMs: 2, settleMs: 10 },
+        stdout: { write: () => {} },
+      });
+      assert.equal(recovered.jobsRun, 1);
+      assert.equal(getJob(db, stuckId).lastStatus, 'ok');
+      assert.equal(getJob(db, stuckId).lastOutput, 'recovered ok');
     } finally {
       db.close();
       rmSync(ws, { recursive: true, force: true });

@@ -206,6 +206,7 @@ export function dueAgentJobs(db, nowSec) {
       `SELECT ${JOB_COLS} FROM jobs
        WHERE kind = 'agent' AND enabled = 1 AND approved = 1
          AND (next_run_at IS NULL OR next_run_at <= ?1)
+         AND (last_status IS NULL OR last_status != 'running')
        ORDER BY next_run_at ASC, id ASC`,
     )
     .all(nowSec)
@@ -233,7 +234,8 @@ export function claimJob(
     .prepare(
       `UPDATE jobs
        SET next_run_at = ?2, last_run_at = ?3, last_status = 'running'
-       WHERE id = ?1 AND next_run_at IS ?4`,
+       WHERE id = ?1 AND next_run_at IS ?4
+         AND (last_status IS NULL OR last_status != 'running')`,
     )
     .run(id, nextRunAt, now, expectedNextRunAt ?? null);
   return info.changes === 1;
