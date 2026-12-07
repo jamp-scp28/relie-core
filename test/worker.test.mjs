@@ -416,4 +416,167 @@ describe('app/worker', () => {
       rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  it('continues running due jobs while active goals are capped or waiting', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    const ctrl = new AbortController();
+    try {
+      const cappedGoalId = seedAutopilotGoal(db, ['[Next] Capped goal step 1'], {
+        title: 'Capped Goal',
+        sessionId: 's-capped',
+      });
+      const waitingGoalId = seedAutopilotGoal(db, ['[Next] Waiting goal step'], {
+        title: 'Waiting Goal',
+        sessionId: 's-waiting',
+      });
+      // Simulate waitingGoalId having a pending approval on its session
+      mkdirSync(join(ws, '.relie-core', 'approvals', 's-waiting'), { recursive: true });
+      writeFileSync(
+        join(ws, '.relie-core', 'approvals', 's-waiting', 'req-wait.json'),
+        JSON.stringify({ id: 'req-wait', sessionId: 's-waiting', toolName: 'Bash', input: { command: 'echo hi' } }),
+      );
+
+      const j1 = addJob(db, {
+        name: 'job-while-active-1',
+        kind: 'agent',
+        prompt: 'Due job 1',
+        everyMin: 15,
+        nextRunAt: 100,
+      });
+      const j2 = addJob(db, {
+        name: 'job-while-active-2',
+        kind: 'agent',
+        prompt: 'Due job 2',
+        everyMin: 15,
+        nextRunAt: 100,
+      });
+      updateJob(db, j1, { approved: true });
+      updateJob(db, j2, { approved: true });
+
+      let turns = 0;
+      const runner = makeFakeRunner({
+        delayMs: 5,
+        onSend: async ({ id, prompt }) => {
+          turns += 1;
+          addTurn(db, { session: id, role: 'assistant', text: `done ${turns}` });
+          setStatus(db, id, 'idle');
+          if (prompt.includes('Capped goal step 1')) {
+            // Feed another step that will not run because maxStepsPerGoal is 1
+            saveTurnProposals(db, { sessionId: id, steps: ['[Next] Capped goal step 2'] });
+          }
+        },
+      });
+
+      const res = await runWorker({
+        db,
+        workspace: ws,
+        once: false,
+        signal: ctrl.signal,
+        runner,
+        maxStepsPerGoal: 1,
+        tickMs: 5,
+        now: () => 2000 * 1000,
+        createApiImpl: () => ({
+          reachable: async () => {
+            if (turns >= 3) {
+              ctrl.abort();
+              return true;
+            }
+            return false;
+          },
+        }),
+        whenIdleOpts: { pollMs: 2, settleMs: 5 },
+        stdout: { write: () => {} },
+      });
+
+      assert.equal(res.acquired, true);
+      assert.equal(res.stepsByGoal.get(cappedGoalId), 1);
+      assert.equal(res.stepsByGoal.get(waitingGoalId), undefined);
+      assert.equal(res.jobsRun, 2);
+      assert.equal(runner.sent.length, 3);
+      assert.match(runner.sent[0].prompt, /Capped goal step 1/);
+      assert.equal(runner.sent[1].prompt, 'Due job 1');
+      assert.equal(runner.sent[2].prompt, 'Due job 2');
+      assert.equal(getJob(db, j1).lastStatus, 'ok');
+      assert.equal(getJob(db, j2).lastStatus, 'ok');
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('does not overlap a long job run that exceeds its interval and runs it again on the next tick', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    const ctrl = new AbortController();
+    try {
+      let nowMs = 1000 * 1000;
+      const jobId = addJob(db, {
+        name: 'long-interval-job',
+        kind: 'agent',
+        prompt: 'Long job',
+        everyMin: 1,
+        nextRunAt: 1000,
+      });
+      updateJob(db, jobId, { approved: true });
+
+      let runs = 0;
+      let statusDuringFirstRun = null;
+      let nextRunAtDuringFirstRun = null;
+
+      const runner = makeFakeRunner({
+        delayMs: 35,
+        onSend: async ({ id }) => {
+          runs += 1;
+          if (runs === 1) {
+            const during = getJob(db, jobId);
+            statusDuringFirstRun = during.lastStatus;
+            nextRunAtDuringFirstRun = during.nextRunAt;
+            // Simulate the run taking 90s (> 60s everyMin interval)
+            nowMs += 90 * 1000;
+          } else {
+            nowMs += 10 * 1000;
+          }
+          addTurn(db, { session: id, role: 'assistant', text: `run ${runs} ok` });
+          setStatus(db, id, 'idle');
+        },
+      });
+
+      const res = await runWorker({
+        db,
+        workspace: ws,
+        once: false,
+        signal: ctrl.signal,
+        runner,
+        tickMs: 5,
+        now: () => nowMs,
+        createApiImpl: () => ({
+          reachable: async () => {
+            if (runs >= 2) {
+              ctrl.abort();
+              return true;
+            }
+            return false;
+          },
+        }),
+        whenIdleOpts: { pollMs: 2, settleMs: 5 },
+        stdout: { write: () => {} },
+      });
+
+      assert.equal(res.acquired, true);
+      assert.equal(runner.maxConcurrent, 1);
+      assert.equal(res.jobsRun, 2);
+      assert.equal(statusDuringFirstRun, 'running');
+      assert.equal(nextRunAtDuringFirstRun, 1060);
+
+      const finalJob = getJob(db, jobId);
+      assert.equal(finalJob.lastStatus, 'ok');
+      assert.equal(finalJob.lastOutput, 'run 2 ok');
+      assert.equal(finalJob.nextRunAt, 1090 + 60);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });
