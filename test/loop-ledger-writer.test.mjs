@@ -1,0 +1,341 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  applyProgressUpdates,
+  getLoopLedger,
+  reconcileLoopLedger,
+  recordBatchLaunched,
+  recordStepFinished,
+  recordStepStarted,
+} from '../src/app/loop-ledger.mjs';
+import { buildCoordinatorPrompt } from '../src/domain/coordinator.mjs';
+import { createBatchRecord, insertBatchTask, updateBatchStatus, updateTaskStatus, setBatchPrUrl } from '../src/infra/db/batches.mjs';
+import { addGoal } from '../src/infra/db/goals.mjs';
+import { ensureLoopProgressSchema, listLoopProgress } from '../src/infra/db/loop-progress.mjs';
+import { attachGoalLoop, createLoopTemplate, ensureLoopsSchema, updateLoopTemplate } from '../src/infra/db/loops.mjs';
+import { createFixture } from './fixtures/schema.mjs';
+
+const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
+
+function collectJsFiles(dirPath) {
+  const stat = statSync(dirPath, { throwIfNoEntry: false });
+  if (!stat) return [];
+  if (stat.isFile()) return [dirPath];
+  const out = [];
+  for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+    const full = join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectJsFiles(full));
+    } else if (entry.isFile() && /\.(?:mjs|js|cjs)$/.test(entry.name)) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+describe('app/loop-ledger (single writer)', () => {
+  it('guard: only src/app/loop-ledger.mjs imports upsertLoopProgress across src/ and bin/', () => {
+    const candidates = [
+      ...collectJsFiles(join(ROOT, 'src')),
+      ...collectJsFiles(join(ROOT, 'bin')),
+    ];
+    const importers = [];
+    const importRe = /\bupsertLoopProgress\b/;
+
+    for (const file of candidates) {
+      const rel = relative(ROOT, file).replace(/\\/g, '/');
+      if (rel === 'src/infra/db/loop-progress.mjs') continue;
+      const content = readFileSync(file, 'utf8');
+      if (importRe.test(content)) {
+        importers.push(rel);
+      }
+    }
+
+    assert.deepEqual(importers, ['src/app/loop-ledger.mjs']);
+  });
+
+  it('getLoopLedger handles missing loop_progress/goal_loops tables safely and merges live template + DB rows', () => {
+    const db = createFixture();
+    try {
+      const goalId = Number(addGoal(db, { title: 'Ship feature', project: 'Relie' }));
+      // Works before loop_progress or goal_loops schemas are created
+      assert.deepEqual(getLoopLedger(db, goalId), []);
+
+      ensureLoopsSchema(db);
+      const tpl = createLoopTemplate(db, {
+        name: 'delivery',
+        steps: [
+          { id: 'plan', title: 'Plan changes', prompt: 'Inspect repo' },
+          'implement: Write code',
+          'Run tests',
+        ],
+      });
+      attachGoalLoop(db, { goalId, templateId: tpl.id });
+
+      recordStepStarted(db, goalId, 'plan', {
+        sessionId: 'sess-1',
+        now: '2026-12-07T10:00:00Z',
+      });
+      recordStepFinished(db, goalId, 'plan', {
+        summary: 'Scoped 2 files',
+        now: '2026-12-07T10:01:00Z',
+      });
+
+      // Dynamically added orchestrator step
+      applyProgressUpdates(
+        db,
+        goalId,
+        [{ step: 'audit', status: 'in-progress', title: 'Audit deps', summary: 'Checking', add: true }],
+        { now: '2026-12-07T10:02:00Z' },
+      );
+
+      // Update template to retire 'plan' and rename 'implement'
+      updateLoopTemplate(db, tpl.id, {
+        steps: [
+          { id: 'implement', title: 'Implement v2', prompt: 'Write updated code' },
+          'Run tests',
+        ],
+      });
+
+      const ledger = getLoopLedger(db, goalId);
+      assert.deepEqual(
+        ledger.map((item) => ({
+          key: item.key,
+          title: item.title,
+          status: item.status,
+          attempts: item.attempts,
+          source: item.source,
+          retired: item.retired,
+          refs: item.refs,
+        })),
+        [
+          {
+            key: 'implement',
+            title: 'Implement v2',
+            status: 'pending',
+            attempts: 0,
+            source: 'template',
+            retired: false,
+            refs: { sessions: [], batches: [], prUrl: null },
+          },
+          {
+            key: 'step-1',
+            title: 'Run tests',
+            status: 'pending',
+            attempts: 0,
+            source: 'template',
+            retired: false,
+            refs: { sessions: [], batches: [], prUrl: null },
+          },
+          {
+            key: 'plan',
+            title: 'Plan changes',
+            status: 'done',
+            attempts: 1,
+            source: 'template',
+            retired: true,
+            refs: { sessions: ['sess-1'], batches: [], prUrl: null },
+          },
+          {
+            key: 'audit',
+            title: 'Audit deps',
+            status: 'in_progress',
+            attempts: 0,
+            source: 'orchestrator',
+            retired: false,
+            refs: { sessions: [], batches: [], prUrl: null },
+          },
+        ],
+      );
+
+      // Integrates with buildCoordinatorPrompt without losing orchestrator or active steps
+      const prompt = buildCoordinatorPrompt({ goal: { id: goalId, title: 'Ship feature' }, ledger });
+      assert.match(prompt, /## Progress Ledger/);
+      assert.match(prompt, /implement: Implement v2/);
+      assert.match(prompt, /audit: Audit deps/);
+      assert.doesNotMatch(prompt, /Plan changes/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('getLoopLedger reads items whose batch ref is merged or pr_open as done (and surfaces prUrl)', () => {
+    const db = createFixture();
+    try {
+      ensureLoopsSchema(db);
+      const goalId = Number(addGoal(db, { title: 'Batch steps', project: 'Relie' }));
+      const tpl = createLoopTemplate(db, {
+        name: 'batch-loop',
+        steps: [
+          { id: 'build', title: 'Build wave', prompt: 'Build' },
+          { id: 'ship', title: 'Open PR', prompt: 'Ship' },
+          { id: 'running-step', title: 'Active batch', prompt: 'Run' },
+        ],
+      });
+      attachGoalLoop(db, { goalId, templateId: tpl.id });
+
+      const bMerged = createBatchRecord(db, { goalId, title: 'Merged batch' });
+      updateBatchStatus(db, bMerged, 'merged');
+      const bPr = createBatchRecord(db, { goalId, title: 'PR batch', finish: 'pr' });
+      updateBatchStatus(db, bPr, 'pr_open');
+      setBatchPrUrl(db, bPr, 'https://github.com/org/repo/pull/55');
+      const bRunning = createBatchRecord(db, { goalId, title: 'Running batch' });
+
+      recordBatchLaunched(db, goalId, 'build', { batchId: bMerged, now: '2026-12-07T10:00:00Z' });
+      recordBatchLaunched(db, goalId, 'ship', { batchId: bPr, now: '2026-12-07T10:01:00Z' });
+      recordBatchLaunched(db, goalId, 'running-step', { batchId: bRunning, now: '2026-12-07T10:02:00Z' });
+
+      const ledger = getLoopLedger(db, goalId);
+      const byKey = new Map(ledger.map((i) => [i.key, i]));
+
+      assert.equal(byKey.get('build').status, 'done');
+      assert.equal(byKey.get('ship').status, 'done');
+      assert.equal(byKey.get('ship').refs.prUrl, 'https://github.com/org/repo/pull/55');
+      assert.equal(byKey.get('running-step').status, 'in_progress');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('reconcileLoopLedger marks dead running items interrupted and landed batches done', () => {
+    const db = createFixture();
+    try {
+      ensureLoopsSchema(db);
+      ensureLoopProgressSchema(db);
+      const goalId = Number(addGoal(db, { title: 'Reconcile test', project: 'Relie' }));
+      const tpl = createLoopTemplate(db, {
+        name: 'reconcile-tpl',
+        steps: [
+          { id: 'alive', title: 'Live step', prompt: 'Live' },
+          { id: 'dead', title: 'Dead step', prompt: 'Dead' },
+          { id: 'orphan', title: 'No-session running', prompt: 'Orphan' },
+          { id: 'batch-done', title: 'Landed batch step', prompt: 'Batch done' },
+          { id: 'batch-dead', title: 'Dead batch step', prompt: 'Batch dead' },
+          { id: 'already-failed', title: 'Failed step', prompt: 'Failed' },
+        ],
+      });
+      attachGoalLoop(db, { goalId, templateId: tpl.id });
+
+      recordStepStarted(db, goalId, 'alive', { sessionId: 'sess-live', now: '2026-12-07T10:00:00Z' });
+      recordStepStarted(db, goalId, 'dead', { sessionId: 'sess-dead', now: '2026-12-07T10:01:00Z' });
+      recordStepStarted(db, goalId, 'orphan', { now: '2026-12-07T10:02:00Z' });
+
+      const bDone = createBatchRecord(db, { goalId, title: 'PR batch', finish: 'pr' });
+      updateBatchStatus(db, bDone, 'pr_open');
+      setBatchPrUrl(db, bDone, 'https://github.com/org/repo/pull/88');
+      recordBatchLaunched(db, goalId, 'batch-done', { batchId: bDone, now: '2026-12-07T10:03:00Z' });
+
+      const bDead = createBatchRecord(db, { goalId, title: 'Dead task batch' });
+      insertBatchTask(db, { batchId: bDead, title: 'Task 1', prompt: 'Work' });
+      const taskRow = db.prepare('SELECT id FROM batch_tasks WHERE batch_id = ?1').get(bDead);
+      updateTaskStatus(db, taskRow.id, 'running', { sessionId: 'sess-task-dead' });
+      recordBatchLaunched(db, goalId, 'batch-dead', { batchId: bDead, now: '2026-12-07T10:04:00Z' });
+
+      recordStepStarted(db, goalId, 'already-failed', { sessionId: 'sess-old', now: '2026-12-07T10:05:00Z' });
+      recordStepFinished(db, goalId, 'already-failed', { ok: false, summary: 'Tests failed', now: '2026-12-07T10:06:00Z' });
+
+      const reconciled = reconcileLoopLedger(db, goalId, {
+        liveSessionIds: ['sess-live'],
+        now: '2026-12-07T10:10:00Z',
+      });
+
+      const byKey = new Map(reconciled.map((i) => [i.key, i]));
+      assert.equal(byKey.get('alive').status, 'in_progress');
+      assert.equal(byKey.get('dead').status, 'interrupted');
+      assert.equal(byKey.get('orphan').status, 'interrupted');
+      assert.equal(byKey.get('batch-done').status, 'done');
+      assert.equal(byKey.get('batch-done').refs.prUrl, 'https://github.com/org/repo/pull/88');
+      assert.equal(byKey.get('batch-dead').status, 'interrupted');
+      assert.equal(byKey.get('already-failed').status, 'failed');
+
+      // Verify persisted DB rows directly
+      const persisted = new Map(listLoopProgress(db, goalId).map((r) => [r.stepKey, r]));
+      assert.equal(persisted.get('dead').status, 'interrupted');
+      assert.equal(persisted.get('batch-done').status, 'done');
+      assert.equal(persisted.get('batch-done').refs.prUrl, 'https://github.com/org/repo/pull/88');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('recordStepStarted, recordStepFinished, recordBatchLaunched, and applyProgressUpdates manage attempts, refs, and formats', () => {
+    const db = createFixture();
+    try {
+      ensureLoopsSchema(db);
+      const goalId = Number(addGoal(db, { title: 'Writers test', project: 'Relie' }));
+      const tpl = createLoopTemplate(db, {
+        name: 'writers-tpl',
+        steps: [
+          { id: 'plan', title: 'Plan', prompt: 'Plan work' },
+          { id: 'implement', title: 'Implement', prompt: 'Implement work' },
+        ],
+      });
+      attachGoalLoop(db, { goalId, templateId: tpl.id });
+
+      // Start + fail + retry plan
+      const s1 = recordStepStarted(db, goalId, 'plan', {
+        sessionId: 's-1',
+        now: '2026-12-07T11:00:00Z',
+      });
+      assert.equal(s1.status, 'in_progress');
+      assert.equal(s1.attempts, 1);
+      assert.equal(s1.source, 'template');
+
+      const f1 = recordStepFinished(db, goalId, 'plan', {
+        status: 'failed',
+        summary: 'Missing details',
+        now: '2026-12-07T11:01:00Z',
+      });
+      assert.equal(f1.status, 'failed');
+      assert.equal(f1.attempts, 1);
+      assert.equal(f1.summary, 'Missing details');
+
+      // Launching a batch on an already running step should not double-bump attempts
+      recordStepStarted(db, goalId, 'implement', {
+        sessionId: 's-2',
+        now: '2026-12-07T11:02:00Z',
+      });
+      const launched = recordBatchLaunched(db, goalId, 'implement', {
+        batchId: 12,
+        summary: 'Running 2 tasks',
+        now: '2026-12-07T11:03:00Z',
+      });
+      assert.equal(launched.attempts, 1);
+      assert.deepEqual(launched.refs, { sessions: ['s-2'], batches: [12], prUrl: null });
+
+      // applyProgressUpdates preserves existing summary when omitted, supports <loop-progress> and add:true
+      const applied1 = applyProgressUpdates(
+        db,
+        goalId,
+        [
+          { step: 'plan', status: 'completed' },
+          { step: 'verify', title: 'Verify suite', add: true, batchId: 12 },
+        ],
+        { now: '2026-12-07T11:04:00Z' },
+      );
+      assert.equal(applied1.length, 2);
+      assert.equal(applied1[0].status, 'done');
+      assert.equal(applied1[0].summary, 'Missing details');
+      assert.equal(applied1[1].source, 'orchestrator');
+      assert.equal(applied1[1].status, 'pending');
+      assert.deepEqual(applied1[1].refs.batches, [12]);
+
+      const applied2 = applyProgressUpdates(
+        db,
+        goalId,
+        '<loop-progress>{"updates":[{"key":"verify","status":"passed","summary":"All green"}]}</loop-progress>',
+        { now: '2026-12-07T11:05:00Z' },
+      );
+      assert.equal(applied2.length, 1);
+      assert.equal(applied2[0].status, 'done');
+      assert.equal(applied2[0].summary, 'All green');
+      assert.equal(applied2[0].source, 'orchestrator');
+    } finally {
+      db.close();
+    }
+  });
+});

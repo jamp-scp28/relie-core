@@ -131,6 +131,111 @@ describe('domain/coordinator', () => {
       assert.match(prompt, /## Goal/);
       assert.match(prompt, /## Hard Stops/);
       assert.match(prompt, /<loop-decision>/);
+      assert.match(prompt, /## Decision Format[\s\S]*"stepKey"/);
+      assert.match(prompt, /## Decision Format[\s\S]*"progress"/);
+      assert.match(prompt, /## Decision Format[\s\S]*\[\{step,\s*status,\s*summary,\s*title\?,\s*add\?\}\]/);
+    });
+
+    it('renders Progress Ledger instead of raw steps when ledger items are provided', () => {
+      const prompt = buildCoordinatorPrompt({
+        goal: { id: 9, title: 'Implement ledger' },
+        loop: { currentStep: 1, consecutiveFailures: 0 },
+        template: {
+          name: 'delivery',
+          steps: [
+            { id: 'plan', prompt: 'Raw plan step' },
+            { id: 'implement', prompt: 'Raw implement step' },
+          ],
+        },
+        ledger: [
+          {
+            key: 'legacy',
+            title: 'Retired step',
+            status: 'pending',
+            attempts: 1,
+            summary: 'Should be skipped',
+            refs: { sessions: ['s0'], batches: [1], prUrl: null },
+            retired: true,
+          },
+          {
+            key: 'plan',
+            title: 'Plan changes',
+            status: 'done',
+            attempts: 1,
+            summary: 'Scoped target files',
+            refs: { sessions: ['s1'], batches: [], prUrl: null },
+            retired: false,
+          },
+          {
+            key: 'skip-me',
+            title: 'Optional check',
+            status: 'skipped',
+            attempts: 0,
+            summary: '',
+            refs: { sessions: [], batches: [], prUrl: null },
+            retired: false,
+          },
+          {
+            key: 'implement',
+            title: 'Implement feature',
+            status: 'in_progress',
+            attempts: 2,
+            summary: 'Opened PR for review',
+            refs: {
+              sessions: ['s2'],
+              batches: [42],
+              prUrl: 'https://github.com/org/repo/pull/99',
+            },
+            retired: false,
+          },
+          {
+            key: 'verify',
+            title: 'Verify tests',
+            status: 'pending',
+            attempts: 0,
+            summary: '',
+            refs: { sessions: [], batches: [], prUrl: null },
+            retired: false,
+          },
+        ],
+      });
+
+      assert.doesNotMatch(prompt, /- steps:/);
+      assert.doesNotMatch(prompt, /Raw plan step/);
+      assert.doesNotMatch(prompt, /Retired step/);
+      assert.match(prompt, /## Progress Ledger/);
+      assert.match(prompt, /\[done\] plan: Plan changes \(attempts: 1, sessions s1\) — Scoped target files/);
+      assert.match(prompt, /\[skipped\] skip-me: Optional check \(attempts: 0\)/);
+      assert.match(
+        prompt,
+        /-> \[in_progress, next\] implement: Implement feature \(attempts: 2, batch #42, PR https:\/\/github\.com\/org\/repo\/pull\/99, sessions s2\) — Opened PR for review/,
+      );
+      assert.match(prompt, /-  \[pending\] verify: Verify tests \(attempts: 0\)/);
+      // Only the first unfinished item is marked next
+      assert.equal((prompt.match(/next\]/g) ?? []).length, 1);
+    });
+
+    it('falls back to raw steps when all ledger items are retired or empty', () => {
+      const prompt = buildCoordinatorPrompt({
+        template: {
+          name: 'delivery',
+          steps: [{ id: 'plan', prompt: 'Raw plan step' }],
+        },
+        ledger: [
+          {
+            key: 'old',
+            title: 'Old step',
+            status: 'pending',
+            attempts: 1,
+            summary: '',
+            retired: true,
+          },
+        ],
+      });
+
+      assert.doesNotMatch(prompt, /## Progress Ledger/);
+      assert.match(prompt, /- steps:/);
+      assert.match(prompt, /Raw plan step/);
     });
   });
 
@@ -147,10 +252,65 @@ describe('domain/coordinator', () => {
       assert.equal(decision.ok, true);
       assert.equal(decision.action, 'continue');
       assert.equal(decision.step, 2);
+      assert.equal(decision.stepKey, null);
       assert.equal(decision.nextPrompt, 'Run full suite');
       assert.equal(decision.reason, 'Step 1 passed');
       assert.equal(decision.requiresApproval, false);
+      assert.deepEqual(decision.progress, []);
       assert.equal(decision.error, null);
+    });
+
+    it('parses stepKey and progress updates, filtering malformed entries', () => {
+      const reply = `<loop-decision>${JSON.stringify({
+        action: 'continue',
+        step: 1,
+        stepKey: '  implement  ',
+        nextPrompt: 'Run tests',
+        reason: 'Advancing ledger',
+        progress: [
+          { step: 'plan', status: 'DONE', summary: 'Scoped changes' },
+          {
+            step: 'verify',
+            status: 'in-progress',
+            summary: 'Added verify step',
+            title: 'Verify suite',
+            add: true,
+          },
+          { step: 'added-default-status', summary: 'Added without explicit status', add: true },
+          null,
+          { step: '', status: 'done', summary: 'Missing key' },
+          { step: 'missing-status', summary: 'No status and not add' },
+        ],
+      })}</loop-decision>`;
+
+      const decision = parseLoopDecision(reply);
+      assert.equal(decision.ok, true);
+      assert.equal(decision.stepKey, 'implement');
+      assert.deepEqual(decision.progress, [
+        { step: 'plan', status: 'done', summary: 'Scoped changes' },
+        {
+          step: 'verify',
+          status: 'in_progress',
+          summary: 'Added verify step',
+          title: 'Verify suite',
+          add: true,
+        },
+        {
+          step: 'added-default-status',
+          status: 'pending',
+          summary: 'Added without explicit status',
+          add: true,
+        },
+      ]);
+    });
+
+    it('defaults progress to [] when non-array is provided', () => {
+      const decision = parseLoopDecision(
+        '<loop-decision>{"action":"continue","stepKey":"  ","progress":"bad"}</loop-decision>',
+      );
+      assert.equal(decision.ok, true);
+      assert.equal(decision.stepKey, null);
+      assert.deepEqual(decision.progress, []);
     });
 
     it('strips markdown code fences and uses the last <loop-decision> block', () => {
@@ -200,6 +360,8 @@ describe('domain/coordinator', () => {
         const decision = parseLoopDecision(input);
         assert.equal(decision.ok, false);
         assert.equal(decision.action, 'pause');
+        assert.equal(decision.stepKey, null);
+        assert.deepEqual(decision.progress, []);
         assert.equal(decision.requiresApproval, true);
         assert.ok(typeof decision.error === 'string' && decision.error.length > 0);
       }

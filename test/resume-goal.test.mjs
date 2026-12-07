@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { addGoal, closeGoal, getGoal, setGoalStatus, updateGoal } from '../src/infra/db/goals.mjs';
 import { createLoopTemplate, attachGoalLoop, ensureLoopsSchema, getGoalLoop } from '../src/infra/db/loops.mjs';
+import { getLoopLedger, recordBatchLaunched, recordStepStarted } from '../src/app/loop-ledger.mjs';
 import { createSession, getSession, setStatus } from '../src/infra/db/sessions.mjs';
 import { createStandaloneApi } from '../src/infra/standalone-api.mjs';
 import { planGoals } from '../src/app/autopilot.mjs';
@@ -169,4 +170,43 @@ test('resumeGoal on a blocked batch without a live runner says how to unblock it
   assert.equal(res.batch.error, true);
   assert.match(res.batch.message, new RegExp(`relie batch resolve ${batchId}`));
   assert.equal(getBatch(db, batchId).status, 'blocked');
+});
+
+test('resumeGoal reconciles loop ledger (dead running -> interrupted, landed batch -> done)', async () => {
+  const { createBatchRecord, getBatch } = await import('../src/infra/db/batches.mjs');
+  const db = createFixture();
+  try {
+    ensureLoopsSchema(db);
+    const tpl = createLoopTemplate(db, {
+      name: 'ledger-resume',
+      steps: [
+        { id: 'plan', title: 'Plan', prompt: 'Plan' },
+        { id: 'implement', title: 'Implement', prompt: 'Implement' },
+        { id: 'verify', title: 'Verify', prompt: 'Verify' },
+      ],
+    });
+    const goalId = Number(addGoal(db, { title: 'Resume ledger', project: 'Relie' }));
+    attachGoalLoop(db, { goalId, templateId: tpl.id });
+
+    recordStepStarted(db, goalId, 'plan', { sessionId: 's-dead' });
+    recordStepStarted(db, goalId, 'verify', { sessionId: 's-live' });
+
+    const batchId = createBatchRecord(db, { goalId, title: 'Impl batch', sourceSessionId: 'standalone' });
+    db.prepare("UPDATE batches SET status = 'completed' WHERE id = ?1").run(batchId);
+    recordBatchLaunched(db, goalId, 'implement', { batchId });
+
+    const api = createStandaloneApi({
+      db,
+      runner: { sessionIds: () => ['s-live'] },
+    });
+    await api.resumeGoal(goalId);
+    assert.equal(getBatch(db, batchId).status, 'merged');
+
+    const byKey = new Map(getLoopLedger(db, goalId).map((i) => [i.key, i]));
+    assert.equal(byKey.get('plan').status, 'interrupted');
+    assert.equal(byKey.get('implement').status, 'done');
+    assert.equal(byKey.get('verify').status, 'in_progress');
+  } finally {
+    db.close();
+  }
 });

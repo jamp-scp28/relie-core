@@ -399,6 +399,93 @@ export function matchesHardStop(action, customStops = []) {
   return false;
 }
 
+const FINISHED_LEDGER_STATUSES = new Set([
+  'done',
+  'completed',
+  'skipped',
+  'cancelled',
+  'canceled',
+]);
+
+function normalizeLedgerStatus(raw) {
+  if (typeof raw !== 'string') return 'pending';
+  const norm = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  return norm || 'pending';
+}
+
+function normalizeLedgerItems(ledger) {
+  if (!Array.isArray(ledger)) return [];
+  const items = [];
+  for (const raw of ledger) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    if (raw.retired) continue;
+    const key = typeof raw.key === 'string' ? raw.key.trim() : '';
+    const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+    if (!key && !title) continue;
+    const status = normalizeLedgerStatus(raw.status);
+    const attempts =
+      typeof raw.attempts === 'number' && Number.isFinite(raw.attempts) && raw.attempts >= 0
+        ? raw.attempts
+        : 0;
+    const summary = typeof raw.summary === 'string' ? raw.summary.trim() : '';
+    const rawRefs = raw.refs && typeof raw.refs === 'object' ? raw.refs : {};
+    const batches = Array.isArray(rawRefs.batches)
+      ? rawRefs.batches.filter((b) => b != null && String(b).trim() !== '')
+      : [];
+    const sessions = Array.isArray(rawRefs.sessions)
+      ? rawRefs.sessions.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean)
+      : [];
+    const prUrl = typeof rawRefs.prUrl === 'string' ? rawRefs.prUrl.trim() : '';
+    items.push({
+      key,
+      title,
+      status,
+      attempts,
+      summary,
+      refs: { sessions, batches, prUrl },
+    });
+  }
+  return items;
+}
+
+function formatLedgerItem(item, isNext) {
+  const marker = isNext ? '-> ' : '-  ';
+  const statusTag = isNext ? `[${item.status}, next]` : `[${item.status}]`;
+  let label;
+  if (item.key && item.title && item.title !== item.key) {
+    label = `${item.key}: ${item.title}`;
+  } else {
+    label = item.key || item.title;
+  }
+
+  const meta = [`attempts: ${item.attempts}`];
+  if (item.refs.batches.length > 0) {
+    const formattedBatches = item.refs.batches.map((b) => {
+      const s = String(b).trim();
+      return s.startsWith('#') ? s : `#${s}`;
+    });
+    meta.push(`batch ${formattedBatches.join(', ')}`);
+  }
+  if (item.refs.prUrl) {
+    meta.push(`PR ${item.refs.prUrl}`);
+  }
+  if (item.refs.sessions.length > 0) {
+    meta.push(`sessions ${item.refs.sessions.join(', ')}`);
+  }
+
+  const base = `${marker}${statusTag} ${label} (${meta.join(', ')})`;
+  return item.summary ? `${base} — ${item.summary}` : base;
+}
+
+function formatProgressLedgerSection(items) {
+  const nextIdx = items.findIndex((item) => !FINISHED_LEDGER_STATUSES.has(item.status));
+  const lines = ['## Progress Ledger'];
+  items.forEach((item, idx) => {
+    lines.push(formatLedgerItem(item, idx === nextIdx));
+  });
+  return lines.join('\n');
+}
+
 function formatStep(step, index, currentStep) {
   const marker = index === currentStep ? '-> ' : '   ';
   if (typeof step === 'string') {
@@ -454,6 +541,9 @@ function formatTrigger(trigger) {
  *   trigger?: string | Record<string, unknown> | null,
  *   memories?: Array<string | Record<string, unknown>>,
  *   postmortems?: Array<string | Record<string, unknown>>,
+ *   notes?: Array<string | Record<string, unknown>>,
+ *   recentSessions?: Array<Record<string, unknown>>,
+ *   ledger?: Array<Record<string, unknown>> | null,
  * }} [input]
  * @returns {string}
  */
@@ -466,6 +556,7 @@ export function buildCoordinatorPrompt({
   postmortems = [],
   notes = [],
   recentSessions = [],
+  ledger = null,
 } = {}) {
   const sections = [];
 
@@ -539,14 +630,21 @@ export function buildCoordinatorPrompt({
     loopLines.push(`- state: ${JSON.stringify(loop.state)}`);
   }
 
-  const steps = Array.isArray(template?.steps) ? template.steps : [];
-  if (steps.length > 0) {
-    loopLines.push('- steps:');
-    steps.forEach((step, idx) => {
-      loopLines.push(formatStep(step, idx, currentStep));
-    });
+  const activeLedger = normalizeLedgerItems(ledger);
+  if (activeLedger.length === 0) {
+    const steps = Array.isArray(template?.steps) ? template.steps : [];
+    if (steps.length > 0) {
+      loopLines.push('- steps:');
+      steps.forEach((step, idx) => {
+        loopLines.push(formatStep(step, idx, currentStep));
+      });
+    }
   }
   sections.push(loopLines.join('\n'));
+
+  if (activeLedger.length > 0) {
+    sections.push(formatProgressLedgerSection(activeLedger));
+  }
 
   // Trigger section
   sections.push(`## Trigger\n- ${formatTrigger(trigger)}`);
@@ -587,14 +685,18 @@ export function buildCoordinatorPrompt({
       'Respond with a single `<loop-decision>` block containing valid JSON.',
       `Declare "effects" using only: ${EFFECT_VOCABULARY.join(', ')}.`,
       'Condition stops (e.g. ticket_mismatch, blocking_finding, plan_deviation) are reported by step sessions as `<loop-outcome>` after running, not as step effects.',
+      'Optional "stepKey" identifies the ledger step key being run or targeted.',
+      'Optional "progress" updates ledger entries: `[{step, status, summary, title?, add?}]` (set `add: true` with `title` to append a new step).',
       '<loop-decision>',
       '{',
       '  "action": "continue" | "pause" | "stop" | "done" | "retry" | "escalate",',
       '  "step": 0,',
+      '  "stepKey": "optional ledger step key",',
       '  "effects": ["read"],',
       '  "nextPrompt": "instruction for the next step (optional)",',
       '  "reason": "brief explanation",',
-      '  "requiresApproval": false',
+      '  "requiresApproval": false,',
+      '  "progress": [{ "step": "key", "status": "done", "summary": "brief outcome", "title": "optional title", "add": false }]',
       '}',
       '</loop-decision>',
     ].join('\n'),
@@ -609,14 +711,50 @@ function stripCodeFences(raw) {
   return fenceMatch ? fenceMatch[1].trim() : trimmed;
 }
 
+function normalizeProgressEntries(raw) {
+  if (!Array.isArray(raw)) return [];
+  const entries = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const stepRaw = item.step ?? item.stepKey ?? item.key;
+    const step = typeof stepRaw === 'string' && stepRaw.trim() ? stepRaw.trim() : '';
+    if (!step) continue;
+
+    const statusRaw =
+      typeof item.status === 'string' && item.status.trim()
+        ? item.status.trim().toLowerCase().replace(/[\s-]+/g, '_')
+        : item.add === true
+          ? 'pending'
+          : null;
+    if (!statusRaw) continue;
+
+    const summary = typeof item.summary === 'string' ? item.summary.trim() : '';
+    const entry = {
+      step,
+      status: statusRaw,
+      summary,
+    };
+    if (typeof item.title === 'string' && item.title.trim()) {
+      entry.title = item.title.trim();
+    }
+    if (typeof item.add === 'boolean') {
+      entry.add = item.add;
+    }
+    entries.push(entry);
+  }
+  return entries;
+}
+
 function failSafeDecision(reason, { error = reason, raw = null } = {}) {
   return {
     ok: false,
     action: 'pause',
     step: null,
+    stepKey: null,
     nextPrompt: null,
     reason,
     requiresApproval: true,
+    progress: [],
     error,
     raw,
     data: null,
@@ -631,9 +769,12 @@ function failSafeDecision(reason, { error = reason, raw = null } = {}) {
  *   ok: boolean,
  *   action: 'continue' | 'pause' | 'stop' | 'done' | 'retry' | 'escalate',
  *   step: number | null,
+ *   stepKey: string | null,
+ *   effects?: string[] | null,
  *   nextPrompt: string | null,
  *   reason: string,
  *   requiresApproval: boolean,
+ *   progress: Array<{ step: string, status: string, summary: string, title?: string, add?: boolean }>,
  *   error: string | null,
  *   raw: string | null,
  *   data: Record<string, unknown> | null,
@@ -682,6 +823,10 @@ export function parseLoopDecision(text) {
   const stepRaw = parsed.step ?? parsed.nextStep ?? parsed.currentStep;
   const step = typeof stepRaw === 'number' && Number.isFinite(stepRaw) ? stepRaw : null;
 
+  const stepKeyRaw = parsed.stepKey ?? parsed.step_key;
+  const stepKey =
+    typeof stepKeyRaw === 'string' && stepKeyRaw.trim() ? stepKeyRaw.trim() : null;
+
   const promptRaw = parsed.nextPrompt ?? parsed.prompt;
   const nextPrompt = typeof promptRaw === 'string' && promptRaw.trim() ? promptRaw.trim() : null;
 
@@ -695,15 +840,18 @@ export function parseLoopDecision(text) {
     actionRaw === 'escalate';
 
   const effects = parsed.effects !== undefined ? normalizeEffectsList(parsed.effects) : null;
+  const progress = normalizeProgressEntries(parsed.progress);
 
   return {
     ok: true,
     action: actionRaw,
     step,
+    stepKey,
     effects,
     nextPrompt,
     reason,
     requiresApproval,
+    progress,
     error: null,
     raw: rawInner,
     data: parsed,
