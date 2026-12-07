@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { buildBrief } from '../app/brief.mjs';
+import { reconcileLoopLedger } from '../app/loop-ledger.mjs';
 import { buildTurnNote } from '../app/turn-note.mjs';
 import { resolveGrants } from '../domain/grants.mjs';
 import { isDisallowedByEffects } from '../domain/command-policy.mjs';
@@ -1337,6 +1338,7 @@ export function createStandaloneApi({
         setGoalStatus(db, goal.id, 'working', { reason: 'resumed by user' });
       }
       const batch = await landWaitingBatch(goal.id);
+      reconcileLoopLedger(db, goal.id, { liveSessionIds: liveIds });
       return { ok: true, goal: getGoal(db, goal.id), ...(batch ? { batch } : {}) };
     },
 
