@@ -341,4 +341,79 @@ describe('app/worker', () => {
       rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  it('reserves a slot for due jobs after a goal step and alternates so neither starves the other', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    const ctrl = new AbortController();
+    try {
+      const goalId = seedAutopilotGoal(db, ['[Next] Goal step 1'], { title: 'Continuous Goal', sessionId: 's-goal' });
+      const j1 = addJob(db, {
+        name: 'due-job-1',
+        kind: 'agent',
+        prompt: 'Job prompt 1',
+        everyMin: 15,
+        nextRunAt: 100,
+      });
+      const j2 = addJob(db, {
+        name: 'due-job-2',
+        kind: 'agent',
+        prompt: 'Job prompt 2',
+        everyMin: 15,
+        nextRunAt: 100,
+      });
+      const toolId = addJob(db, {
+        name: 'desktop-tool-job',
+        kind: 'tool',
+        tool: 'jira.ps1',
+        everyMin: 5,
+        nextRunAt: 100,
+      });
+      updateJob(db, j1, { approved: true });
+      updateJob(db, j2, { approved: true });
+      updateJob(db, toolId, { approved: true });
+
+      let turns = 0;
+      const runner = makeFakeRunner({
+        delayMs: 5,
+        onSend: async ({ id, prompt }) => {
+          turns += 1;
+          setStatus(db, id, 'idle');
+          if (prompt.includes('Goal step 1')) {
+            saveTurnProposals(db, { sessionId: id, steps: ['[Next] Goal step 2'] });
+          }
+          // Run 4 ticks: Goal step 1 -> Job 1 -> Goal step 2 -> Job 2
+          if (turns >= 4) {
+            ctrl.abort();
+          }
+        },
+      });
+
+      const res = await runWorker({
+        db,
+        workspace: ws,
+        once: false,
+        signal: ctrl.signal,
+        runner,
+        tickMs: 5,
+        now: () => 2000 * 1000,
+        whenIdleOpts: { pollMs: 2, settleMs: 5 },
+        stdout: { write: () => {} },
+      });
+
+      assert.equal(res.acquired, true);
+      assert.equal(res.jobsRun, 2);
+      assert.equal(res.stepsByGoal.get(goalId), 2);
+      assert.equal(runner.sent.length, 4);
+      assert.match(runner.sent[0].prompt, /Goal step 1/);
+      assert.equal(runner.sent[1].prompt, 'Job prompt 1');
+      assert.match(runner.sent[2].prompt, /Goal step 2/);
+      assert.equal(runner.sent[3].prompt, 'Job prompt 2');
+      // Tool job must remain untouched
+      assert.equal(getJob(db, toolId).lastStatus, null);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });

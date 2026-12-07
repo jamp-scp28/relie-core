@@ -404,7 +404,8 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
 /**
  * Runs the unattended background worker loop (or a single tick when `once: true`).
  * Processes one session at a time across `planGoals` and `dueAgentJobs`,
- * skipping ticks whenever Relie Desktop is `reachable()`.
+ * reserving a slot for due jobs after each goal step so neither goals nor jobs
+ * can starve the other, and skipping ticks whenever Relie Desktop is `reachable()`.
  */
 export async function runWorker({
   db,
@@ -450,6 +451,7 @@ export async function runWorker({
   const stepsByGoal = new Map();
   const cappedGoals = new Set();
   let jobsRun = 0;
+  let lastTurnKind = null;
   let recoveredInterrupted = false;
   const resumeSeen = new Map();
   const errors = {};
@@ -498,25 +500,14 @@ export async function runWorker({
   const stopAgents = () => api.stopAll?.();
   signal?.addEventListener?.('abort', stopAgents, { once: true });
 
-  const runTick = async () => {
-    lock.refresh();
-
-    const desktop = await desktopApi.reachable();
-    publish({ desktop, current: null });
-    if (desktop) {
-      writeLog(stdout, 'worker: Desktop is reachable; skipping tick');
-      return;
-    }
-
-    recoverInterruptedSessions();
-
+  const runNextGoalStep = async () => {
     const waitingSessions = new Set(
       workspace ? listPendingApprovals(workspace).map((a) => a.sessionId) : [],
     );
     const plans = planGoals(db, { waiting: (sid) => waitingSessions.has(sid), allowAgy });
 
     for (const plan of plans) {
-      if (signal?.aborted) return;
+      if (signal?.aborted) return false;
       if (plan.type !== 'run') continue;
       noteResume(plan.goalId);
       const count = stepsByGoal.get(plan.goalId) ?? 0;
@@ -544,7 +535,7 @@ export async function runWorker({
           writeLog(stdout, `worker: proposal #${plan.proposalId} failed: ${failReason}`);
         }
         await api.whenIdle(whenIdleOpts);
-        if (signal?.aborted) return;
+        if (signal?.aborted) return true;
         const { loop } = loadLoopForGoal(db, plan.goalId);
         if (loop) {
           const latest = listGoalSessions(db, plan.goalId, { includeClosed: false })[0];
@@ -557,7 +548,7 @@ export async function runWorker({
             updateGoalLoopState(db, plan.goalId, { consecutiveFailures: 0 });
           }
         }
-        return;
+        return true;
       }
 
       writeLog(stdout, `worker: running coordinator for goal #${plan.goalId} (step ${count + 1}/${maxStepsPerGoal})`);
@@ -566,13 +557,17 @@ export async function runWorker({
         whenIdleOpts, stdout, signal,
         onError: (msg) => { errors[plan.goalId] = msg; },
       });
-      return;
+      return true;
     }
 
+    return false;
+  };
+
+  const runNextDueJob = async () => {
     const nowSec = Math.floor(now() / 1000);
     const dueJobs = dueAgentJobs(db, nowSec);
     for (const job of dueJobs) {
-      if (signal?.aborted) return;
+      if (signal?.aborted) return false;
       const nextRunAt = nowSec + Math.max(1, Number(job.everyMin) || 1) * 60;
       const claimed = claimJob(db, job.id, job.nextRunAt, nextRunAt, new Date(now()).toISOString());
       if (!claimed) continue;
@@ -581,7 +576,7 @@ export async function runWorker({
       writeLog(stdout, `worker: running agent job #${job.id} (${job.name})`);
       if (typeof job.prompt !== 'string' || job.prompt.trim() === '') {
         finishJob(db, job.id, 'error', 'Job prompt is empty', null);
-        return;
+        return true;
       }
 
       let sessionId = null;
@@ -596,7 +591,42 @@ export async function runWorker({
         await api.whenIdle(whenIdleOpts);
         finishJob(db, job.id, 'error', err?.message ?? String(err), sessionId);
       }
+      return true;
+    }
+
+    return false;
+  };
+
+  const runTick = async () => {
+    lock.refresh();
+
+    const desktop = await desktopApi.reachable();
+    publish({ desktop, current: null });
+    if (desktop) {
+      writeLog(stdout, 'worker: Desktop is reachable; skipping tick');
       return;
+    }
+
+    recoverInterruptedSessions();
+
+    // Reserve a slot for due jobs after a goal step so neither goals nor jobs can starve the other.
+    if (lastTurnKind === 'goal') {
+      if (await runNextDueJob()) {
+        lastTurnKind = 'job';
+        return;
+      }
+      if (await runNextGoalStep()) {
+        lastTurnKind = 'goal';
+      }
+      return;
+    }
+
+    if (await runNextGoalStep()) {
+      lastTurnKind = 'goal';
+      return;
+    }
+    if (await runNextDueJob()) {
+      lastTurnKind = 'job';
     }
   };
 

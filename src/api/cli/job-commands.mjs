@@ -69,7 +69,8 @@ function formatJobs(jobs) {
     const proj = j.project ? ` (${j.project})` : '';
     const last = j.lastStatus ? ` last:${j.lastStatus}` : '';
     const preview = clip(j.prompt || j.tool || '', 60);
-    return `#${j.id} ${j.name} [${approval}, ${state}] (${j.kind}, every ${j.everyMin}m)${proj}${last}${preview ? `  ${preview}` : ''}`;
+    const kindLabel = j.kind === 'tool' ? 'tool, desktop-only' : j.kind;
+    return `#${j.id} ${j.name} [${approval}, ${state}] (${kindLabel}, every ${j.everyMin}m)${proj}${last}${preview ? `  ${preview}` : ''}`;
   });
   return `${lines.join('\n')}\n`;
 }
@@ -98,6 +99,14 @@ export async function handleJob(db, positionals, values = {}, json = false, ctx 
   }
 
   if (sub === 'add') {
+    const requestedKind = values.kind != null ? String(values.kind).trim().toLowerCase() : 'agent';
+    if (requestedKind !== 'agent') {
+      throw new CliError(
+        requestedKind === 'tool'
+          ? 'Tool jobs are only supported in Relie Desktop; relie-core only supports agent jobs.'
+          : `Unsupported job kind "${values.kind}". relie-core only supports "agent" jobs.`,
+      );
+    }
     const name = String(positionals[2] ?? '').trim();
     const prompt = String(values.prompt ?? '').trim();
     if (!name || values.every == null || !prompt) {
