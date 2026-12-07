@@ -453,6 +453,7 @@ export async function runWorker({
   let jobsRun = 0;
   let lastTurnKind = null;
   let recoveredInterrupted = false;
+  let tickRunning = false;
   const resumeSeen = new Map();
   const errors = {};
   const status = { pid, desktop: false, current: null };
@@ -486,12 +487,20 @@ export async function runWorker({
     if (recoveredInterrupted) return;
     recoveredInterrupted = true;
     const running = db.prepare("SELECT id FROM sessions WHERE status = 'running'").all();
-    if (running.length === 0) return;
-    for (const s of running) {
-      setSessionStatus(db, s.id, 'idle');
-      if (workspace) clearActivity(workspace, s.id);
+    if (running.length > 0) {
+      for (const s of running) {
+        setSessionStatus(db, s.id, 'idle');
+        if (workspace) clearActivity(workspace, s.id);
+      }
+      writeLog(stdout, `worker: recovered ${running.length} interrupted session(s) to idle`);
     }
-    writeLog(stdout, `worker: recovered ${running.length} interrupted session(s) to idle`);
+    const runningJobs = db.prepare("SELECT id FROM jobs WHERE last_status = 'running'").all();
+    if (runningJobs.length > 0) {
+      for (const j of runningJobs) {
+        finishJob(db, j.id, 'error', 'Interrupted by worker restart', null);
+      }
+      writeLog(stdout, `worker: recovered ${runningJobs.length} interrupted job(s) to error`);
+    }
   };
 
   const heartbeatMs = Math.max(50, Math.min(tickMs, Math.floor(staleLockMs / 3)));
@@ -563,20 +572,24 @@ export async function runWorker({
     return false;
   };
 
-  const runNextDueJob = async () => {
-    const nowSec = Math.floor(now() / 1000);
-    const dueJobs = dueAgentJobs(db, nowSec);
+  const runDueJobs = async () => {
+    const dueJobs = dueAgentJobs(db, Math.floor(now() / 1000));
+    let ran = 0;
+
     for (const job of dueJobs) {
-      if (signal?.aborted) return false;
-      const nextRunAt = nowSec + Math.max(1, Number(job.everyMin) || 1) * 60;
-      const claimed = claimJob(db, job.id, job.nextRunAt, nextRunAt, new Date(now()).toISOString());
+      if (signal?.aborted) break;
+      const jobNowMs = now();
+      const jobNowSec = Math.floor(jobNowMs / 1000);
+      const nextRunAt = jobNowSec + Math.max(1, Number(job.everyMin) || 1) * 60;
+      const claimed = claimJob(db, job.id, job.nextRunAt, nextRunAt, new Date(jobNowMs).toISOString());
       if (!claimed) continue;
 
+      ran += 1;
       jobsRun += 1;
       writeLog(stdout, `worker: running agent job #${job.id} (${job.name})`);
       if (typeof job.prompt !== 'string' || job.prompt.trim() === '') {
         finishJob(db, job.id, 'error', 'Job prompt is empty', null);
-        return true;
+        continue;
       }
 
       let sessionId = null;
@@ -585,48 +598,67 @@ export async function runWorker({
         sessionId = created?.id ?? null;
         await api.whenIdle(whenIdleOpts);
         const session = sessionId ? getSession(db, sessionId) : null;
-        const status = session?.status === 'error' || signal?.aborted ? 'error' : 'ok';
-        finishJob(db, job.id, status, session?.last ?? '', sessionId);
+        const jobStatus = session?.status === 'error' || signal?.aborted ? 'error' : 'ok';
+        finishJob(db, job.id, jobStatus, session?.last ?? '', sessionId);
       } catch (err) {
-        await api.whenIdle(whenIdleOpts);
-        finishJob(db, job.id, 'error', err?.message ?? String(err), sessionId);
+        const msg = err?.message ?? String(err);
+        writeLog(stdout, `worker: agent job #${job.id} (${job.name}) failed: ${msg}`);
+        try {
+          await api.whenIdle(whenIdleOpts);
+        } catch {
+          // Ensure one failed job never aborts the rest of the tick.
+        }
+        finishJob(db, job.id, 'error', msg, sessionId);
       }
-      return true;
     }
 
-    return false;
+    return ran > 0;
   };
 
   const runTick = async () => {
-    lock.refresh();
-
-    const desktop = await desktopApi.reachable();
-    publish({ desktop, current: null });
-    if (desktop) {
-      writeLog(stdout, 'worker: Desktop is reachable; skipping tick');
+    if (tickRunning) {
+      writeLog(stdout, 'worker: previous tick still running; skipping tick');
       return;
     }
+    tickRunning = true;
+    try {
+      lock.refresh();
 
-    recoverInterruptedSessions();
-
-    // Reserve a slot for due jobs after a goal step so neither goals nor jobs can starve the other.
-    if (lastTurnKind === 'goal') {
-      if (await runNextDueJob()) {
-        lastTurnKind = 'job';
+      const desktop = await desktopApi.reachable();
+      publish({ desktop, current: null });
+      if (desktop) {
+        writeLog(stdout, 'worker: Desktop is reachable; skipping tick');
         return;
       }
+
+      if (runner?.busy?.()) {
+        writeLog(stdout, 'worker: runner is busy; skipping tick');
+        return;
+      }
+
+      recoverInterruptedSessions();
+
+      // Reserve a slot for due jobs after a goal step so neither goals nor jobs can starve the other.
+      if (lastTurnKind === 'goal') {
+        if (await runDueJobs()) {
+          lastTurnKind = 'job';
+          return;
+        }
+        if (await runNextGoalStep()) {
+          lastTurnKind = 'goal';
+        }
+        return;
+      }
+
       if (await runNextGoalStep()) {
         lastTurnKind = 'goal';
+        return;
       }
-      return;
-    }
-
-    if (await runNextGoalStep()) {
-      lastTurnKind = 'goal';
-      return;
-    }
-    if (await runNextDueJob()) {
-      lastTurnKind = 'job';
+      if (await runDueJobs()) {
+        lastTurnKind = 'job';
+      }
+    } finally {
+      tickRunning = false;
     }
   };
 

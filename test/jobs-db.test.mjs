@@ -175,6 +175,9 @@ describe('infra/db/jobs', () => {
       assert.equal(claimJob(db, id, 1000, 1300, '2026-12-01T00:05:00Z'), true);
       // Second concurrent claim with stale expected nextRunAt fails
       assert.equal(claimJob(db, id, 1000, 1300, '2026-12-01T00:05:01Z'), false);
+      // Claiming an already-running job even with matching nextRunAt fails (no overlapping runs)
+      assert.equal(claimJob(db, id, 1300, 1600, '2026-12-01T00:05:02Z'), false);
+      assert.equal(dueAgentJobs(db, 2000).some((j) => j.id === id), false);
 
       const running = getJob(db, id);
       assert.equal(running.nextRunAt, 1300);
