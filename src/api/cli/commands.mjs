@@ -352,7 +352,7 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
   const sub = positionals[1];
   if (!sub) {
     throw new CliError(
-      'Usage: relie batch list [--goal <id>]|show <id>|start --goal <id> [--concurrency 3]|merge|cancel|resolve <id>|review <id> [--profile <name>]|fix <id> [--review <id>]',
+      'Usage: relie batch list [--goal <id>]|show <id>|start --goal <id> [--concurrency 3] [--auto]|auto <id> on|off|merge|cancel|resolve <id>|review <id> [--profile <name>]|fix <id> [--review <id>]',
     );
   }
 
@@ -372,7 +372,7 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
 
   if (sub === 'start') {
     if (values.goal == null) {
-      throw new CliError('Usage: relie batch start --goal <id> [--concurrency 3] [--engine claude|agy] [--model <id>]');
+      throw new CliError('Usage: relie batch start --goal <id> [--concurrency 3] [--engine claude|agy] [--model <id>] [--auto]');
     }
     const goalId = parsePositiveInt(values.goal, 'goal id');
     const maxConcurrency =
@@ -430,6 +430,7 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
     const draft = {
       ...base,
       maxConcurrency,
+      autonomy: values.auto ? 'auto' : 'manual',
       ...(branch ? { branch } : {}),
       tasks: applyRunOptions(base.tasks, { engine, model }),
     };
@@ -439,8 +440,24 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
     const label = batch?.id != null ? `batch #${batch.id}` : 'batch';
     const out = json
       ? JSON.stringify(batch, null, 2) + '\n'
-      : `Started ${label} for goal #${goalId} (${draft.tasks.length} task(s), concurrency ${maxConcurrency})\n`;
+      : `Started ${label} for goal #${goalId} (${draft.tasks.length} task(s), concurrency ${maxConcurrency}, ${draft.autonomy})\n`;
     return finishLocalWork(api, ctx, json, out);
+  }
+
+  if (sub === 'auto') {
+    const mode = String(positionals[3] ?? '').trim().toLowerCase();
+    if (!positionals[2] || !['on', 'off'].includes(mode)) throw new CliError('Usage: relie batch auto <id> on|off');
+    const id = parsePositiveInt(positionals[2], 'batch id');
+    const autonomy = mode === 'on' ? 'auto' : 'manual';
+    const api = await resolveApi(db, ctx);
+    const res = await api.setBatchAutonomy(id, autonomy);
+    const out = json
+      ? JSON.stringify(res ?? { id, autonomy, ok: true }, null, 2) + '\n'
+      : autonomy === 'auto'
+        ? `Batch #${id} is now auto: it resolves conflicts and merges on its own\n`
+        : `Batch #${id} is now manual: it stops for you before merge\n`;
+    // Turning auto on for a finished or blocked batch starts its resolver or merge right away.
+    return autonomy === 'auto' ? finishLocalWork(api, ctx, json, out) : out;
   }
 
   if (BATCH_ACTIONS[sub]) {

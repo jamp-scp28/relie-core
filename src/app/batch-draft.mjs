@@ -19,6 +19,25 @@ export function readSourcePlan(db, sessionId) {
   }
 }
 
+const AUTO_PLAN_RE = /(^|\s)\/batch-plan\s+(?:--)?auto\b/i;
+
+/**
+ * How a session's plan should finish once launched: `auto` when the request that produced it was
+ * `/batch-plan --auto …` (or `/batch-plan auto …`), else `manual`. Loop templates use this to ask for
+ * a batch that resolves conflicts and merges on its own.
+ */
+export function planAutonomy(db, sessionId) {
+  const id = String(sessionId ?? '').trim();
+  if (!db || !id || id === 'standalone') return 'manual';
+  try {
+    const asks = getTurns(db, id).filter((t) => t?.role === 'user' && /\/batch-plan\b/i.test(String(t.text ?? '')));
+    const last = asks[asks.length - 1];
+    return last && AUTO_PLAN_RE.test(String(last.text)) ? 'auto' : 'manual';
+  } catch {
+    return 'manual';
+  }
+}
+
 /** Fills a batch's (or draft's) missing Expected result and per-task plan fields from `plan`. */
 export function withPlan(target, plan) {
   if (!target || !plan) return target;
@@ -37,10 +56,19 @@ export function openBatchDraft(db, goal, steps) {
   return {
     ...draft,
     concurrency: draft.maxConcurrency ?? 3,
+    autonomy: planAutonomy(db, built.sourceSessionId),
     engine: draftEngine(draft),
     model: '',
     models: {},
   };
+}
+
+/**
+ * True when the session wrote an actual batch plan (a Wave | Task table or a `<wave-plan>` block, as
+ * /batch-plan does). Wave-tagged steps alone aren't enough: they're too easy to emit by habit.
+ */
+function hasExplicitPlan(db, sessionId) {
+  return (readSourcePlan(db, sessionId)?.rows?.length ?? 0) > 0;
 }
 
 /**
@@ -57,7 +85,7 @@ export function listBatchPlans(db, { goalId = null, sessionId = null } = {}) {
     if (!bySession.has(step.session)) bySession.set(step.session, []);
     bySession.get(step.session).push(step);
   }
-  return [...bySession.values()].filter((steps) => steps.some(isWaveStep)).map((steps) => {
+  return [...bySession.values()].filter((steps) => steps.some(isWaveStep) && hasExplicitPlan(db, steps[0].session)).map((steps) => {
     const [first] = steps;
     const goal = first.goal != null ? { id: first.goal, title: first.goalTitle } : { title: first.title };
     const { title, tasks } = buildBatchDraft(goal, steps);
@@ -65,6 +93,7 @@ export function listBatchPlans(db, { goalId = null, sessionId = null } = {}) {
       id: `plan:${first.session}`,
       sessionId: first.session,
       status: 'draft',
+      autonomy: planAutonomy(db, first.session),
       title,
       goalId: first.goal,
       project: first.project,

@@ -2,9 +2,10 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFixture } from './fixtures/schema.mjs';
 import { addGoal, setGoalStatus, updateGoal } from '../src/infra/db/goals.mjs';
-import { createSession, setStatus } from '../src/infra/db/sessions.mjs';
+import { addTurn, createSession, setStatus } from '../src/infra/db/sessions.mjs';
 import { saveTurnProposals } from '../src/infra/db/board.mjs';
 import { planGoal, planGoals } from '../src/app/autopilot.mjs';
+import { attachGoalLoop, createLoopTemplate, ensureLoopsSchema } from '../src/infra/db/loops.mjs';
 
 function seedGoalWithSteps(db, steps, { engine = 'claude', autopilot = true, sessionId = 's1', now = '2026-01-01T00:00:00Z' } = {}) {
   const goalId = addGoal(db, { project: 'relie', title: 'Ship autopilot', doneWhen: 'tests pass', now });
@@ -12,9 +13,20 @@ function seedGoalWithSteps(db, steps, { engine = 'claude', autopilot = true, ses
     updateGoal(db, goalId, { autopilot: true });
   }
   createSession(db, { id: sessionId, title: 'Worker', engine, project: 'relie', goalId, now });
-  saveTurnProposals(db, { sessionId, steps, now });
+  // Plain steps are no longer saved from replies; rows that exist (older replies) still drive autopilot.
+  for (const text of steps) insertProposal(db, { sessionId, goalId, text, now });
   return goalId;
 }
+
+const PLAN_REPLY = [
+  '**What You Are Approving (Expected Result):**',
+  '- Both tasks land',
+  '',
+  '| Wave | Task | Owned Files | Expected Outcome | Verification |',
+  '|---|---|---|---|---|',
+  '| 1 | Task A | `a.mjs` | A works | node --test |',
+  '| 2 | Task B | `b.mjs` | B works | node --test |',
+].join('\n');
 
 function insertProposal(db, { sessionId, goalId, kind = 'step', text, now = '2026-01-01T00:00:00Z' }) {
   const info = db
@@ -104,18 +116,42 @@ describe('app/autopilot', () => {
     assert.match(planGoal(db, g2, 'open').reason, /^gate waiting for you/);
   });
 
-  it('pauses on wave-tagged steps and resumes on normal follow-up steps', () => {
+  it('ignores wave-tagged steps that come without a written plan', () => {
     const db = createFixture();
     const g = seedGoalWithSteps(db, ['[Wave 1] Task A', '[W2] Task B']);
+    assert.deepEqual(planGoal(db, g, 'open'), { goalId: g, type: 'idle', proposalId: null, reason: null });
+  });
 
-    const wavePlan = planGoals(db)[0];
-    assert.equal(wavePlan.type, 'pause');
-    assert.match(wavePlan.reason, /Run All in Parallel/);
+  it('pauses on a written batch plan, or launches it as a batch on a loop goal', () => {
+    const db = createFixture();
+    const g = seedGoalWithSteps(db, ['[Wave 1] Task A', '[W2] Task B']);
+    addTurn(db, { session: 's1', role: 'assistant', text: PLAN_REPLY });
 
-    saveTurnProposals(db, { sessionId: 's1', steps: ['[Next] Verify merged batch'] });
-    const nextPlan = planGoals(db)[0];
-    assert.equal(nextPlan.type, 'run');
-    assert.equal(typeof nextPlan.proposalId, 'number');
+    const paused = planGoal(db, g, 'open');
+    assert.equal(paused.type, 'pause');
+    assert.match(paused.reason, /Batches tab/);
+
+    ensureLoopsSchema(db);
+    const tpl = createLoopTemplate(db, { name: 'ship', steps: ['plan:/batch-plan --auto the feature'] });
+    attachGoalLoop(db, { goalId: g, templateId: tpl.id });
+    assert.deepEqual(planGoal(db, g, 'open'), { goalId: g, type: 'batch', proposalId: null, reason: null, planSessionId: 's1' });
+  });
+
+  it('pauses while the newest batch waits on you (completed or blocked), not once it is merged', () => {
+    const db = createFixture();
+    const g = seedGoalWithSteps(db, ['[Next] Run step']);
+    const addBatch = (status) =>
+      db.prepare(
+        `INSERT INTO batches (goal_id, source_session_id, title, project, repo_root, base_branch, integration_branch, status, max_concurrency, created_at, updated_at)
+         VALUES (?1, 's1', 'B', 'relie', '', 'main', 'feature/b', ?2, 3, 'now', 'now')`,
+      ).run(g, status).lastInsertRowid;
+
+    const done = addBatch('completed');
+    assert.match(planGoal(db, g, 'open').reason, new RegExp(`batch #${done} is ready to merge`));
+    db.prepare("UPDATE batches SET status = 'blocked' WHERE id = ?1").run(done);
+    assert.match(planGoal(db, g, 'open').reason, /is blocked/);
+    db.prepare("UPDATE batches SET status = 'merged' WHERE id = ?1").run(done);
+    assert.equal(planGoal(db, g, 'open').type, 'run');
   });
 
   it('pauses on non-claude engines', () => {
@@ -149,7 +185,7 @@ describe('app/autopilot', () => {
       goalId: g,
       now: '2026-01-01T00:02:00Z',
     });
-    saveTurnProposals(db, { sessionId: 's2', steps: ['[Next] Continue'], now: '2026-01-01T00:02:00Z' });
+    insertProposal(db, { sessionId: 's2', goalId: g, text: '[Next] Continue', now: '2026-01-01T00:02:00Z' });
     const recovered = planGoals(db)[0];
     assert.equal(recovered.type, 'run');
   });

@@ -236,6 +236,9 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     cancelBatch: (id) => batchAction(id, 'cancel'),
     /** Launches a resolver agent session for a batch's failed/conflicted tasks. */
     resolveBatch: (id) => batchAction(id, 'resolve'),
+    /** Sets a batch's autonomy: `manual` (stops for you) or `auto` (resolves conflicts and merges itself). */
+    setBatchAutonomy: (id, autonomy) =>
+      call('POST', `/batches/${encodeURIComponent(id)}/autonomy`, { autonomy }),
     /** Lists reviews and preflight metadata for a batch. */
     listReviews: (id) => call('GET', `/batches/${encodeURIComponent(id)}/reviews`),
     /** Starts a review on a batch. */

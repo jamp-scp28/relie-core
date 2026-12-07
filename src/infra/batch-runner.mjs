@@ -14,8 +14,10 @@ import { RelieApiError } from './api.mjs';
 import {
   createBatchRecord,
   getBatch,
+  normalizeAutonomy,
   insertBatchTask,
   reconcileOrphanedBatches,
+  setBatchAutonomy,
   updateBatchStatus,
   updateBatchWorktree,
   updateTaskStatus,
@@ -34,6 +36,11 @@ const RESOLVER_PREFIX = '[Resolve & Unblock]';
  */
 const MERGE_PREFIX = '[Merge into base]';
 const FAILED_STATUSES = new Set(['failed', 'blocked', 'conflict']);
+/**
+ * Resolver rounds an `auto` batch may launch on its own before it stops and hands back to you
+ * (each failure or merge conflict that needs a resolver uses one round).
+ */
+export const MAX_AUTO_RESOLVE_ROUNDS = 3;
 
 function taskKind(task) {
   if (task?.taskKind) return task.taskKind;
@@ -246,6 +253,8 @@ function parseBatchId(id) {
  */
 export function createBatchRunner({ db, runner, dispatchTurn = null, workspace = null, nowFn = () => new Date().toISOString() }) {
   const activeBatches = new Set();
+  /** `auto` batches with a resolve/merge step in flight (so one settle never starts two). */
+  const autoInFlight = new Map();
   /** Per-batch promise chain: parallel tasks that finish together must merge into the integration worktree one at a time. */
   const integrationLocks = new Map();
 
@@ -471,6 +480,74 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     }
   }
 
+  function goalNote(batch, text) {
+    if (batch?.goalId == null) return;
+    try {
+      addEvent(db, { goal: batch.goalId, kind: 'note', data: text, now: nowFn() });
+    } catch {
+      // goal_events is optional in older DBs.
+    }
+  }
+
+  /**
+   * A batch just became `completed` or `blocked`. A `manual` batch wakes its source session (you
+   * decide what's next); an `auto` batch moves itself on: it launches a resolver for failures and
+   * merge conflicts (up to MAX_AUTO_RESOLVE_ROUNDS) and merges into base once clean. Whenever it
+   * can't go on alone it records why on the goal and wakes the source session like a manual batch.
+   */
+  function settle(batch, status) {
+    if (normalizeAutonomy(batch?.autonomy) !== 'auto') {
+      wakeOrigin(batch.id);
+      return;
+    }
+    if (autoInFlight.has(batch.id)) return;
+    const run = Promise.resolve()
+      .then(() => autoAdvance(batch.id, status))
+      .catch((err) => {
+        goalNote(batch, `auto batch #${batch.id} stopped: ${String(err?.message ?? err).slice(0, 300)}`);
+        wakeOrigin(batch.id);
+      })
+      .finally(() => {
+        if (autoInFlight.get(batch.id) === run) autoInFlight.delete(batch.id);
+      });
+    autoInFlight.set(batch.id, run);
+  }
+
+  /** Hands an `auto` batch back to you: a goal note saying why, plus the usual wake. */
+  function handBack(batch, reason) {
+    goalNote(batch, `auto batch #${batch.id} needs you: ${reason}`);
+    wakeOrigin(batch.id);
+  }
+
+  async function autoAdvance(batchId, status) {
+    const batch = getBatch(db, batchId);
+    if (!batch || batch.status !== status) return;
+    if (status === 'blocked') {
+      const rounds = (batch.tasks ?? []).filter(isResolverTask).length;
+      if (rounds >= MAX_AUTO_RESOLVE_ROUNDS) {
+        handBack(batch, `still blocked after ${rounds} resolver round(s)`);
+        return;
+      }
+      goalNote(batch, `auto batch #${batch.id}: resolver round ${rounds + 1}/${MAX_AUTO_RESOLVE_ROUNDS}`);
+      await resolveBatch(batch.id);
+      return;
+    }
+    if (status !== 'completed') return;
+    try {
+      await mergeBatch(batch.id);
+      goalNote(batch, `auto batch #${batch.id} merged into ${batch.baseBranch || 'base'}`);
+    } catch (err) {
+      const after = getBatch(db, batch.id);
+      // A merge conflict re-blocks the batch with a `[Merge into base]` task: resolve it, then merge again.
+      if (after?.status === 'blocked' && (after.tasks ?? []).some((t) => isMergeTask(t) && t.status === 'conflict')) {
+        await autoAdvance(batch.id, 'blocked');
+        return;
+      }
+      // Anything else (checkout dirty, not on base, merge already in progress) needs a person.
+      handBack(batch, `merge refused: ${String(err?.message ?? err).slice(0, 300)}`);
+    }
+  }
+
   function scheduleNext(batchId) {
     if (activeBatches.has(batchId)) return;
     activeBatches.add(batchId);
@@ -493,12 +570,12 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
 
       if (queued.length === 0 && running.length === 0) {
         const nextStatus = failed.length > 0 ? 'blocked' : 'completed';
-        if (updateBatchStatus(db, batchId, nextStatus, nowFn())) wakeOrigin(batchId);
+        if (updateBatchStatus(db, batchId, nextStatus, nowFn())) settle(batch, nextStatus);
         return;
       }
 
       if (failed.length > 0 && running.length === 0) {
-        if (updateBatchStatus(db, batchId, 'blocked', nowFn())) wakeOrigin(batchId);
+        if (updateBatchStatus(db, batchId, 'blocked', nowFn())) settle(batch, 'blocked');
         return;
       }
 
@@ -530,6 +607,7 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     const goalId = body.goalId ?? null;
     const sourceSessionId = body.sourceSessionId ?? 'standalone';
     const maxConcurrency = Math.max(1, Number(body.maxConcurrency) || 3);
+    const autonomy = normalizeAutonomy(body.autonomy);
 
     let project = body.project ?? null;
     if (!project && goalId != null) {
@@ -556,6 +634,7 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
       baseBranch,
       maxConcurrency,
       expectedResult,
+      autonomy,
       now,
     });
     const wtBase = worktreeRootFor(repoRoot, workspace);
@@ -997,8 +1076,31 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
   }
 
   /** True while this process is scheduling a batch or merging a task into its integration branch. */
+  /**
+   * Switches a batch between `manual` and `auto`. Turning `auto` on for a batch that is already
+   * waiting on you (completed or blocked) starts its resolve/merge right away.
+   */
+  async function setAutonomy(id, autonomy) {
+    const batch = requireBatch(id);
+    const mode = normalizeAutonomy(autonomy);
+    if (String(autonomy ?? '').trim().toLowerCase() !== mode) {
+      throw new RelieApiError(`Unknown autonomy "${autonomy}" (use manual or auto)`, 400);
+    }
+    if (batch.status === 'merged' || batch.status === 'cancelled') {
+      throw new RelieApiError(`Batch #${batch.id} is ${batch.status}`, 409);
+    }
+    if (mode !== batch.autonomy && !setBatchAutonomy(db, batch.id, mode, nowFn())) {
+      throw new RelieApiError('This database cannot store batch autonomy', 500);
+    }
+    const updated = getBatch(db, batch.id);
+    if (mode === 'auto' && (updated.status === 'completed' || updated.status === 'blocked')) {
+      settle(updated, updated.status);
+    }
+    return { ok: true, batch: updated };
+  }
+
   function busy() {
-    return activeBatches.size > 0 || integrationLocks.size > 0;
+    return activeBatches.size > 0 || integrationLocks.size > 0 || autoInFlight.size > 0;
   }
 
   function recoverBatches() {
@@ -1017,6 +1119,7 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     cancelBatch,
     resolveBatch,
     mergeBatch,
+    setAutonomy,
     startReview,
     fixWave,
   };

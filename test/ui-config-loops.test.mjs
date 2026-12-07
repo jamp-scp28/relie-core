@@ -76,6 +76,10 @@ function seedWavePlan(db, { sessionId = 'sess-plan-1', goalId = 1, title = 'Ship
     `INSERT INTO proposals (session_id, text, created_at, goal_id, kind)
      VALUES (?1, '[Wave 2] Wire UI', ?2, ?3, 'step')`,
   ).run(sessionId, now, goalId);
+  // The /batch-plan reply's table is what makes the wave steps a batch plan.
+  db.prepare(
+    `INSERT INTO turns (session_id, role, text, created_at) VALUES (?1, 'assistant', ?2, ?3)`,
+  ).run(sessionId, '| Wave | Task |\n|---|---|\n| 1 | Build schema |\n| 2 | Wire UI |', now);
 }
 
 describe('ui/config-actions (loops, postmortems, memories, plans)', () => {

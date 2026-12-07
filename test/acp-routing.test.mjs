@@ -468,11 +468,16 @@ describe('infra/settings + views/config ACP and DeepSeek secrets', () => {
 });
 
 describe('Goal #151 handoff: turn-note rules, branch naming, ACP load clear, routing pairs, and delegate depth', () => {
-  it('appends NEXT_STEPS_RULE, WAVE_PLAN_RULE, and full node bin/relie.mjs path when includeNextSteps is true', () => {
-    const note = buildTurnNote({ prompt: 'Plan refactor', includeNextSteps: true });
+  it('appends NEXT_STEPS_RULE and WAVE_PLAN_RULE only on /batch-plan turns, and always the full node bin/relie.mjs path', () => {
+    const note = buildTurnNote({ prompt: '/batch-plan --auto Plan refactor', includeNextSteps: true });
     assert.ok(note.includes(NEXT_STEPS_RULE));
     assert.ok(note.includes(WAVE_PLAN_RULE));
     assert.ok(note.includes(relieCliCommand()));
+    // Ordinary turns aren't nudged into next-steps or wave plans.
+    const plain = buildTurnNote({ prompt: 'Plan refactor', includeNextSteps: true });
+    assert.ok(!plain.includes(NEXT_STEPS_RULE));
+    assert.ok(!plain.includes(WAVE_PLAN_RULE));
+    assert.ok(plain.includes(relieCliCommand()));
   });
 
   it('proposes conventional branch names and commit messages without relie/ prefix', () => {

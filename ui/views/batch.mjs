@@ -55,19 +55,27 @@ const BATCH_ACTIONS = {
   R: { label: 'resolve failed tasks', run: (api, id) => api.resolveBatch(id), done: 'Resolver started' },
   M: { label: 'merge', run: (api, id) => api.mergeBatch(id), done: 'Merged', confirm: true },
   x: { label: 'cancel', run: (api, id) => api.cancelBatch(id), done: 'Cancelled', confirm: true },
+  A: {
+    label: 'toggle auto/manual',
+    run: (api, id, batch) => api.setBatchAutonomy(id, batch?.autonomy === 'auto' ? 'manual' : 'auto'),
+    done: 'Autonomy switched',
+  },
 };
 
-/** Keys of the actions that apply to a launched batch right now. */
+/** Keys of the actions that apply to a launched batch right now (`A` flips auto/manual on any live batch). */
 export function batchActionKeys(batch) {
   const status = String(batch?.status ?? '').toLowerCase();
   if (!batch || isPlan(batch) || status === 'merged' || status === 'cancelled') return [];
   const { canCancel, canResolve } = summarizeBatch(batch);
-  if (canCancel) return ['x'];
+  if (canCancel) return ['x', 'A'];
   const reviews = batch.reviews ?? [];
-  if (status === 'reviewing' || reviews.some((r) => r.status === 'running')) return [];
-  if (canResolve) return ['R'];
-  return reviews.some((r) => r.status === 'completed') ? ['r', 'F', 'M'] : ['r', 'M'];
+  if (status === 'reviewing' || reviews.some((r) => r.status === 'running')) return ['A'];
+  if (canResolve) return ['R', 'A'];
+  return reviews.some((r) => r.status === 'completed') ? ['r', 'F', 'M', 'A'] : ['r', 'M', 'A'];
 }
+
+/** ` [auto]` for a batch that resolves and merges itself, '' otherwise. */
+const autoTag = (batch) => (batch?.autonomy === 'auto' ? ' [auto]' : '');
 
 /** Plans waiting to be launched, then the batches already started. */
 function safeListBatches(db, goalId) {
@@ -236,7 +244,7 @@ function BatchListPane({ batches, selectedIndex, focused, width, height }) {
           const counts = summarizeTasks(batch.tasks);
           const label = isPlan(batch)
             ? `[plan] ${batch.title} (${counts.total} tasks)`
-            : `#${batch.id} [${batch.status}] ${batch.title || 'Untitled'} (${counts.done}/${counts.total})`;
+            : `#${batch.id} [${batch.status}]${autoTag(batch)} ${batch.title || 'Untitled'} (${counts.done}/${counts.total})`;
           return h(
             Text,
             {
@@ -363,6 +371,7 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
       batch.goalId != null ? h(Text, { color: THEME.textSecondary }, ` Goal #${batch.goalId}`) : null,
       batch.project ? h(Text, { color: THEME.accent }, ` @${batch.project}`) : null,
       riskTier ? h(Text, { color: THEME.warning }, ` risk:${riskTier}`) : null,
+      !isPlan(batch) ? h(Text, { color: batch.autonomy === 'auto' ? THEME.success : THEME.textDim }, ` ${batch.autonomy === 'auto' ? 'auto' : 'manual'}`) : null,
     ),
     h(Text, { bold: true, color: THEME.text, wrap: 'truncate-end' }, truncateText(batch.title || 'Untitled batch', maxLine)),
     h(
@@ -370,7 +379,7 @@ function BatchDetailPane({ batch, taskIndex, focused, expandedTask, width, heigh
       { color: THEME.textSecondary, wrap: 'truncate-end' },
       truncateText(
         isPlan(batch)
-          ? 'Not launched yet · Enter: review, configure & launch'
+          ? 'Not launched yet · Enter: review, configure & launch · D: discard'
           : `${batch.baseBranch || '?'} → ${batch.integrationBranch || '?'} · maxConcurrency:${batch.maxConcurrency ?? 1}`,
         maxLine,
       ),
@@ -627,6 +636,35 @@ export function BatchView({
     refreshFromDb(safeListBatches(db, goalId)[0]?.id ?? null);
   };
 
+  /** Drops a plan without launching it (press D twice): its wave steps are dismissed, so it leaves the list. */
+  const discardPlan = async (plan) => {
+    if (acting.current) return;
+    if (!api) {
+      setStatusMessage('Relie is not connected.');
+      return;
+    }
+    const confirmId = `D:${plan.id}`;
+    if (confirming !== confirmId) {
+      setConfirming(confirmId);
+      setStatusMessage('Press D again to discard this batch plan.');
+      return;
+    }
+    setConfirming('');
+    acting.current = true;
+    let error = null;
+    for (const step of plan.steps ?? []) {
+      try {
+        await api.dismissProposal(step.id);
+      } catch (err) {
+        error = err?.message || 'Could not discard the plan.';
+      }
+    }
+    acting.current = false;
+    setStatusMessage(error ?? 'Batch plan discarded.');
+    setBatchIdx(0);
+    refreshFromDb(null);
+  };
+
   const runBatchAction = async (actionKey, batch) => {
     const action = BATCH_ACTIONS[actionKey];
     if (acting.current) return;
@@ -645,7 +683,7 @@ export function BatchView({
     acting.current = true;
     setStatusMessage(`Batch #${batch.id}: ${action.label}…`);
     try {
-      await action.run(api, batch.id);
+      await action.run(api, batch.id, batch);
       setStatusMessage(`${action.done} (batch #${batch.id}).`);
     } catch (err) {
       setStatusMessage(err?.message || `Could not ${action.label}.`);
@@ -737,6 +775,10 @@ export function BatchView({
         input === 'L' || input === 's' || (focus === 'batches' && (key.return || key.rightArrow || input === 'l'));
       if (opensPlan && isPlan(activeSummaryBatch)) {
         openPlan(activeSummaryBatch);
+        return;
+      }
+      if (input === 'D' && isPlan(activeSummaryBatch)) {
+        void discardPlan(activeSummaryBatch);
         return;
       }
       if (input === 'n' || input === 'd') {

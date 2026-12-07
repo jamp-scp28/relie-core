@@ -209,6 +209,7 @@ describe('infra/db/batches', () => {
         maxConcurrency: 1,
         expectedResult: 'All tests pass',
         riskTier: 'medium',
+        autonomy: 'manual',
         preflight: { riskTier: 'medium', filesChanged: 4 },
         reviews: [
           {

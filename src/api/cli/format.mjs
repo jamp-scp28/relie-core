@@ -120,7 +120,8 @@ export function formatBatches(batches) {
     const s = summarizeBatch(b);
     const goal = b.goalId != null ? ` goal:#${b.goalId}` : '';
     const proj = b.project ? ` (${b.project})` : '';
-    return `#${b.id} [${b.status}]${goal}${proj}  ${s.completed}/${s.total} (${s.percent}%)  ${clip(b.title, 70)}`;
+    const auto = b.autonomy === 'auto' ? ' [auto]' : '';
+    return `#${b.id} [${b.status}]${auto}${goal}${proj}  ${s.completed}/${s.total} (${s.percent}%)  ${clip(b.title, 70)}`;
   });
   return `${lines.join('\n')}\n`;
 }
@@ -130,6 +131,7 @@ export function formatBatch(batch) {
   const lines = [
     `id: #${batch.id}`,
     `status: ${batch.status}`,
+    `autonomy: ${batch.autonomy ?? 'manual'}`,
     `title: ${batch.title}`,
     `project: ${batch.project ?? '(none)'}`,
   ];

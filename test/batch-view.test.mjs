@@ -57,7 +57,7 @@ describe('renderBatchDraft', () => {
     assert.match(plain, /> \[run\]\s+W1 Create batch view \(relie-core\)/);
     assert.match(plain, /  \[skip\] W2 Wire cockpit handlers \(relie-core\)/);
     assert.match(plain, /Adjusted wave/);
-    assert.match(plain, /Space skip · \+\/- wave · \[\/\] concurrency · e agent · m\/M model · i details · Enter launch · Esc cancel/);
+    assert.match(plain, /Space skip · \+\/- wave · \[\/\] concurrency · e agent · m\/M model · a auto\/manual · i details · Enter launch · Esc cancel/);
   });
 
   it('renders empty tasks placeholder and truncates when height is constrained', () => {

@@ -3,6 +3,7 @@
  * Ported from `plan_goal` in relie/server/src/app/autopilot.rs.
  */
 import { isWaveStep } from '../domain/batches.mjs';
+import { listBatchPlans } from './batch-draft.mjs';
 import { matchesHardStop } from '../domain/coordinator.mjs';
 import { getGoalLoop, getLoopTemplate } from '../infra/db/loops.mjs';
 import { getSession } from '../infra/db/sessions.mjs';
@@ -36,13 +37,26 @@ function hasBatchRunning(db, goalId) {
   }
 }
 
+/** The goal's newest batch when it is waiting on a person (completed or blocked, not yet merged). */
+function batchAwaitingYou(db, goalId) {
+  try {
+    const row = db
+      .prepare('SELECT id, status FROM batches WHERE goal_id = ?1 ORDER BY id DESC LIMIT 1')
+      .get(goalId);
+    return row && (row.status === 'completed' || row.status === 'blocked') ? row : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Decides the next autopilot action for one goal.
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} goalId
  * @param {string} status
  * @param {{ live?: (sid: string) => boolean, waiting?: (sid: string) => boolean }} [opts]
- * @returns {{ goalId: number, type: 'run' | 'pause' | 'idle', proposalId: number | null, reason: string | null }}
+ * @returns {{ goalId: number, type: 'run' | 'pause' | 'idle' | 'batch', proposalId: number | null, reason: string | null, planSessionId?: string }}
+ *   `batch` (loop goals only): launch the batch plan written by `planSessionId`.
  */
 export function planGoal(db, goalId, status, { live = () => false, waiting = () => false, allowAgy = false } = {}) {
   if (status === 'blocked') {
@@ -96,6 +110,21 @@ export function planGoal(db, goalId, status, { live = () => false, waiting = () 
 
   if (hasBatchRunning(db, goalId)) {
     return { goalId, type: 'idle', proposalId: null, reason: null };
+  }
+
+  // An auto batch moves itself on (its resolver/merge shows as running); one left completed or
+  // blocked is waiting for you, and running more steps would stack work on an unmerged branch.
+  const waitingBatch = batchAwaitingYou(db, goalId);
+  if (waitingBatch) {
+    return {
+      goalId,
+      type: 'pause',
+      proposalId: null,
+      reason:
+        waitingBatch.status === 'completed'
+          ? `batch #${waitingBatch.id} is ready to merge (or switch it to auto)`
+          : `batch #${waitingBatch.id} is blocked; resolve it (or switch it to auto)`,
+    };
   }
 
   if (loop && loop.consecutiveFailures >= 2) {
@@ -170,15 +199,28 @@ export function planGoal(db, goalId, status, { live = () => false, waiting = () 
   }
 
   if (proposals.some((p) => p.kind === 'step' && isWaveStep(p.text))) {
-    return {
-      goalId,
-      type: 'pause',
-      proposalId: null,
-      reason: 'wave plan ready — review and click Run All in Parallel',
-    };
+    let plan = null;
+    try {
+      [plan] = listBatchPlans(db, { goalId });
+    } catch {
+      plan = null;
+    }
+    if (plan && loop) {
+      // A loop asked for this plan (its step ran /batch-plan): launch it as the loop's next step.
+      return { goalId, type: 'batch', proposalId: null, reason: null, planSessionId: plan.sessionId };
+    }
+    if (plan) {
+      return {
+        goalId,
+        type: 'pause',
+        proposalId: null,
+        reason: 'batch plan ready — launch it from the Batches tab',
+      };
+    }
   }
 
-  const nextStep = proposals.find((p) => p.kind === 'step');
+  // Wave-tagged steps without a written plan aren't a batch, and aren't single steps either.
+  const nextStep = proposals.find((p) => p.kind === 'step' && !isWaveStep(p.text));
   if (!nextStep) {
     if (loop) {
       return { goalId, type: 'run', proposalId: null, reason: null };

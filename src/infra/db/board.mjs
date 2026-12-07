@@ -41,6 +41,9 @@ const STOP_WORDS = new Set([
   'then',
 ]);
 
+/** A next-steps line autopilot treats as a stop: a gate, a "goal is met", or a step-budget review. */
+const STOP_MARKER_RE = /\[(gate|done|review)\]/i;
+
 function normalizeStep(s) {
   let t = s.trim();
   t = t.replace(/^[-*\u2022\s]+/, '');
@@ -333,8 +336,9 @@ export function splitNextSteps(reply) {
 }
 
 /**
- * Replaces `sessionId`'s open `'step'` proposals with `steps` (e.g. from `<next-steps>`).
- * Skips batch workers and review sessions. Returns the saved step texts.
+ * Replaces `sessionId`'s open `'step'` proposals with the wave-plan lines (`[W#]` / `[Wave N]`) and
+ * `[Gate]` / `[Done]` / `[Review]` markers in `steps`; plain next-step suggestions are ignored. Skips
+ * batch workers and review sessions. Returns the saved step texts.
  */
 export function saveTurnProposals(db, { sessionId, steps, now = new Date().toISOString() } = {}) {
   if (!sessionId || !Array.isArray(steps) || steps.length === 0) return [];
@@ -350,6 +354,11 @@ export function saveTurnProposals(db, { sessionId, steps, now = new Date().toISO
 
   const goalId = session.goal_id ?? null;
   const project = session.project ?? null;
+  // Plain follow-up suggestions aren't run by anything, so only two kinds of line are kept: a wave plan
+  // (a /batch-plan reply) and the [Gate] / [Done] / [Review] markers autopilot stops on. A reply with
+  // neither leaves the session's current proposals in place.
+  steps = steps.filter((s) => parseWaveTag(s).wave != null || STOP_MARKER_RE.test(String(s)));
+  if (steps.length === 0) return [];
   const hasWave = steps.some((s) => parseWaveTag(s).wave != null);
 
   let baseCap = 3;

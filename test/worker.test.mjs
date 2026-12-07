@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { createFixture } from './fixtures/schema.mjs';
 import { addGoal, updateGoal } from '../src/infra/db/goals.mjs';
 import { addJob, getJob, updateJob } from '../src/infra/db/jobs.mjs';
-import { saveTurnProposals } from '../src/infra/db/board.mjs';
 import { addTurn, createSession, setStatus } from '../src/infra/db/sessions.mjs';
 import { runWorker } from '../src/app/worker.mjs';
 
@@ -47,11 +46,20 @@ function makeFakeRunner({ delayMs = 15, onSend = null } = {}) {
   };
 }
 
+/** Inserts open step proposals for a session's goal (as older replies or the desktop would have left them). */
+function seedSteps(db, { sessionId, steps }) {
+  const row = db.prepare('SELECT goal_id FROM sessions WHERE id = ?1').get(sessionId);
+  db.prepare("DELETE FROM proposals WHERE session_id = ?1 AND kind = 'step'").run(sessionId);
+  const add = db.prepare("INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES (?1, ?2, ?3, ?4, 'step')");
+  for (const text of steps) add.run(sessionId, text, new Date().toISOString(), row?.goal_id ?? null);
+  return steps;
+}
+
 function seedAutopilotGoal(db, steps, { title = 'Ship feature', sessionId = 's-seed' } = {}) {
   const goalId = addGoal(db, { project: 'relie', title, doneWhen: 'tests pass' });
   updateGoal(db, goalId, { autopilot: true });
   createSession(db, { id: sessionId, title: 'Seed', engine: 'claude', project: 'relie', goalId });
-  saveTurnProposals(db, { sessionId, steps });
+  seedSteps(db, { sessionId, steps });
   return goalId;
 }
 
@@ -127,7 +135,7 @@ describe('app/worker', () => {
           setStatus(db, id, 'idle');
           // Keep feeding new steps for Goal 1 so it would loop forever without the 10-step cap
           if (totalTurns <= 11) {
-            saveTurnProposals(db, { sessionId: id, steps: [`[Next] Followup ${totalTurns + 1}`] });
+            seedSteps(db, { sessionId: id, steps: [`[Next] Followup ${totalTurns + 1}`] });
           }
           if (totalTurns >= 11) {
             ctrl.abort();
@@ -380,7 +388,7 @@ describe('app/worker', () => {
           turns += 1;
           setStatus(db, id, 'idle');
           if (prompt.includes('Goal step 1')) {
-            saveTurnProposals(db, { sessionId: id, steps: ['[Next] Goal step 2'] });
+            seedSteps(db, { sessionId: id, steps: ['[Next] Goal step 2'] });
           }
           // Run 3 ticks: Goal step 1 -> all due jobs (Job 1, Job 2) -> Goal step 2
           if (turns >= 4) {
@@ -463,7 +471,7 @@ describe('app/worker', () => {
           setStatus(db, id, 'idle');
           if (prompt.includes('Capped goal step 1')) {
             // Feed another step that will not run because maxStepsPerGoal is 1
-            saveTurnProposals(db, { sessionId: id, steps: ['[Next] Capped goal step 2'] });
+            seedSteps(db, { sessionId: id, steps: ['[Next] Capped goal step 2'] });
           }
         },
       });
@@ -723,6 +731,55 @@ describe('app/worker', () => {
       assert.equal(recovered.jobsRun, 1);
       assert.equal(getJob(db, stuckId).lastStatus, 'ok');
       assert.equal(getJob(db, stuckId).lastOutput, 'recovered ok');
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('app/worker loop batches', () => {
+  it('launches a loop goal\'s written batch plan as a batch, auto when asked with /batch-plan --auto', async () => {
+    const { attachGoalLoop, createLoopTemplate, ensureLoopsSchema } = await import('../src/infra/db/loops.mjs');
+    const { getBatch, listBatches } = await import('../src/infra/db/batches.mjs');
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      const goalId = addGoal(db, { project: 'relie', title: 'Ship loop batch', doneWhen: 'merged' });
+      updateGoal(db, goalId, { autopilot: true });
+      ensureLoopsSchema(db);
+      const tpl = createLoopTemplate(db, { name: 'ship', steps: ['plan:/batch-plan --auto the feature'] });
+      attachGoalLoop(db, { goalId, templateId: tpl.id });
+      createSession(db, { id: 's-plan', title: 'Planner', engine: 'claude', project: 'relie', goalId });
+      addTurn(db, { session: 's-plan', role: 'user', text: '/batch-plan --auto the feature' });
+      addTurn(db, {
+        session: 's-plan',
+        role: 'assistant',
+        text: '| Wave | Task | Owned Files | Expected Outcome | Verification |\n|---|---|---|---|---|\n| 1 | Build a.mjs | `a.mjs` | a | node --test |',
+      });
+      seedSteps(db, { sessionId: 's-plan', steps: ['[W1] Build a.mjs'] });
+
+      const logs = [];
+      await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner: makeFakeRunner({ delayMs: 5 }),
+        whenIdleOpts: { pollMs: 5, settleMs: 15 },
+        stdout: { write: (s) => logs.push(s) },
+      });
+
+      const [batch] = listBatches(db, goalId);
+      assert.ok(batch, 'a batch was launched');
+      assert.equal(batch.autonomy, 'auto');
+      assert.equal(batch.sourceSessionId, 's-plan');
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM proposals WHERE session_id = 's-plan'").get().n, 0);
+      assert.ok(logs.some((l) => l.includes(`launched batch #${batch.id}`) && l.includes('auto')));
+      // With no git repo the auto batch finishes by marking itself merged.
+      for (let i = 0; i < 200 && getBatch(db, batch.id).status !== 'merged'; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(getBatch(db, batch.id).status, 'merged');
     } finally {
       db.close();
       rmSync(ws, { recursive: true, force: true });

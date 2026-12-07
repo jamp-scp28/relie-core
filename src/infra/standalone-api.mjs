@@ -1353,6 +1353,8 @@ export function createStandaloneApi({
 
     resolveBatch: (id) => batchRunner.resolveBatch(id),
 
+    setBatchAutonomy: (id, autonomy) => batchRunner.setAutonomy(id, autonomy),
+
     listReviews: async (id) => {
       const batch = getBatchDb(db, id);
       if (!batch) {

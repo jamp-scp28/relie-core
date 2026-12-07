@@ -29,6 +29,11 @@ describe('loopStatus', () => {
 
       db.prepare("INSERT INTO sessions (id, title, engine, status, created_at, updated_at, goal_id) VALUES ('s1','t','claude','idle','n','n',?1)").run(id);
       db.prepare("INSERT INTO proposals (session_id, text, kind, goal_id, created_at) VALUES ('s1','[Wave 1] do it','step',?1,'n')").run(id);
+      // Wave steps alone aren't a batch plan: the session must also have written the plan table.
+      assert.doesNotMatch(check().text, /batch plan/);
+      db.prepare("INSERT INTO turns (session_id, role, text, created_at) VALUES ('s1','assistant',?1,'n')").run(
+        '| Wave | Task | Owned Files | Expected Outcome | Verification |\n|---|---|---|---|---|\n| 1 | do it | `a.mjs` | done | node --test |',
+      );
       assert.match(check().text, /press w to review the batch plan \(1 tasks\)/);
     } finally {
       db.close();

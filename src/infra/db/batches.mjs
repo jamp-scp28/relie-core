@@ -8,6 +8,44 @@ const BATCH_COLS = `id, goal_id, source_session_id, title, project, repo_root,
   base_branch, integration_branch, integration_worktree, status,
   max_concurrency, expected_result, preflight_json, risk_tier`;
 
+/** How a batch finishes: `manual` stops for you at merge/conflicts; `auto` resolves and merges itself. */
+export const BATCH_AUTONOMY = Object.freeze(['manual', 'auto']);
+
+/** `value` as a valid autonomy mode (anything unknown is `manual`, the safe default). */
+export function normalizeAutonomy(value) {
+  const v = String(value ?? '').trim().toLowerCase();
+  return v === 'auto' ? 'auto' : 'manual';
+}
+
+const autonomyColumn = new WeakMap();
+
+/**
+ * Ensures `batches.autonomy` exists (older/shared databases lack it) without touching `user_version`.
+ * Returns whether the column is available; a read-only connection that can't add it reads every
+ * batch as `manual`.
+ */
+export function ensureBatchAutonomyColumn(db) {
+  if (!db) return false;
+  if (autonomyColumn.has(db)) return autonomyColumn.get(db);
+  let ok = false;
+  try {
+    const cols = db.prepare('PRAGMA table_info(batches)').all();
+    ok = cols.some((c) => c.name === 'autonomy');
+    if (!ok && cols.length > 0) {
+      db.exec("ALTER TABLE batches ADD COLUMN autonomy TEXT NOT NULL DEFAULT 'manual'");
+      ok = true;
+    }
+  } catch {
+    ok = false;
+  }
+  autonomyColumn.set(db, ok);
+  return ok;
+}
+
+function batchCols(db) {
+  return `${BATCH_COLS}, ${ensureBatchAutonomyColumn(db) ? 'autonomy' : "'manual' AS autonomy"}`;
+}
+
 const TASK_COLS = `id, batch_id, ord, wave, title, prompt, extra_context,
   engine, model, status, session_id, worktree_path, branch_name,
   error, owned_files, expected_outcome`;
@@ -112,6 +150,7 @@ function batchToJson(db, row) {
     maxConcurrency: Math.max(1, Number(row.max_concurrency ?? 1)),
     expectedResult: row.expected_result ?? null,
     riskTier: row.risk_tier ?? null,
+    autonomy: normalizeAutonomy(row.autonomy),
     preflight: parseJsonOrNull(row.preflight_json),
     reviews,
     tasks,
@@ -123,14 +162,15 @@ function batchToJson(db, row) {
  * each hydrated with its ordered `tasks` and `reviews`.
  */
 export function listBatches(db, goalId = null) {
+  const cols = batchCols(db);
   const rows =
     goalId == null
       ? db
-          .prepare(`SELECT ${BATCH_COLS} FROM batches ORDER BY id DESC LIMIT 30`)
+          .prepare(`SELECT ${cols} FROM batches ORDER BY id DESC LIMIT 30`)
           .all()
       : db
           .prepare(
-            `SELECT ${BATCH_COLS} FROM batches WHERE goal_id = ? ORDER BY id DESC LIMIT 30`,
+            `SELECT ${cols} FROM batches WHERE goal_id = ? ORDER BY id DESC LIMIT 30`,
           )
           .all(goalId);
   return rows.map((row) => batchToJson(db, row));
@@ -142,7 +182,7 @@ export function listBatches(db, goalId = null) {
  */
 export function getBatch(db, id) {
   const row = db
-    .prepare(`SELECT ${BATCH_COLS} FROM batches WHERE id = ?`)
+    .prepare(`SELECT ${batchCols(db)} FROM batches WHERE id = ?`)
     .get(id);
   return row ? batchToJson(db, row) : null;
 }
@@ -150,8 +190,12 @@ export function getBatch(db, id) {
 /** Inserts a new batch row and returns its numeric id. */
 export function createBatchRecord(
   db,
-  { goalId = null, sourceSessionId = 'standalone', title, project = null, repoRoot = '', baseBranch = '', maxConcurrency = 3, expectedResult = null, now = new Date().toISOString() },
+  { goalId = null, sourceSessionId = 'standalone', title, project = null, repoRoot = '', baseBranch = '', maxConcurrency = 3, expectedResult = null, autonomy = 'manual', now = new Date().toISOString() },
 ) {
+  const mode = normalizeAutonomy(autonomy);
+  if (mode !== 'manual' && !ensureBatchAutonomyColumn(db)) {
+    throw new Error('This database cannot store batch autonomy (batches.autonomy column is missing)');
+  }
   const res = db
     .prepare(
       `INSERT INTO batches (
@@ -160,7 +204,18 @@ export function createBatchRecord(
        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', '', 'running', ?7, ?9, ?8, ?8)`,
     )
     .run(goalId, sourceSessionId, title, project, repoRoot, baseBranch, maxConcurrency, now, expectedResult);
-  return Number(res.lastInsertRowid);
+  const id = Number(res.lastInsertRowid);
+  if (mode !== 'manual') setBatchAutonomy(db, id, mode, now);
+  return id;
+}
+
+/** Switches a batch between `manual` and `auto`. Returns true when the row changed. */
+export function setBatchAutonomy(db, batchId, autonomy, now = new Date().toISOString()) {
+  if (!ensureBatchAutonomyColumn(db)) return false;
+  const res = db
+    .prepare('UPDATE batches SET autonomy = ?1, updated_at = ?2 WHERE id = ?3 AND autonomy != ?1')
+    .run(normalizeAutonomy(autonomy), now, batchId);
+  return res.changes === 1;
 }
 
 /** Updates a batch's integration branch and worktree path. */

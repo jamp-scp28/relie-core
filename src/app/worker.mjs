@@ -22,6 +22,8 @@ import { getSession, listGoalSessions, setStatus as setSessionStatus } from '../
 import { readWorkspaceSettings } from '../infra/settings.mjs';
 import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import { planGoals } from './autopilot.mjs';
+import { listBatchPlans, openBatchDraft } from './batch-draft.mjs';
+import { batchLaunchRequest } from './views/batch.mjs';
 
 const DEFAULT_TICK_MS = 30_000;
 const DEFAULT_STALE_LOCK_MS = 90_000;
@@ -232,6 +234,23 @@ function loadCoordinatorContext(db, goal) {
   }
 
   return { memories, postmortems };
+}
+
+/**
+ * Launches the batch plan a loop step wrote (`/batch-plan`, or `/batch-plan --auto` for a batch that
+ * resolves and merges itself). The batch runs on its own; autopilot waits while it is running.
+ */
+async function launchLoopBatch({ db, api, goalId, planSessionId, stdout }) {
+  const plan = listBatchPlans(db, { goalId }).find((p) => p.sessionId === planSessionId);
+  if (!plan) throw new Error(`batch plan from ${planSessionId} is gone`);
+  const goal = getGoal(db, goalId);
+  const draft = openBatchDraft(db, { id: goalId, title: goal?.title ?? '' }, plan.steps);
+  const request = batchLaunchRequest(draft);
+  if (request.tasks.length === 0) throw new Error('batch plan has no tasks');
+  const res = await api.startBatch(request);
+  const batchId = res?.batch?.id ?? res?.id ?? '?';
+  writeLog(stdout, `worker: goal #${goalId} launched batch #${batchId} (${request.tasks.length} tasks, ${request.autonomy})`);
+  return res;
 }
 
 async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdleOpts, stdout, signal, onError = () => {} }) {
@@ -517,7 +536,7 @@ export async function runWorker({
 
     for (const plan of plans) {
       if (signal?.aborted) return false;
-      if (plan.type !== 'run') continue;
+      if (plan.type !== 'run' && plan.type !== 'batch') continue;
       noteResume(plan.goalId);
       const count = stepsByGoal.get(plan.goalId) ?? 0;
       if (count >= maxStepsPerGoal) {
@@ -532,6 +551,19 @@ export async function runWorker({
       stepsByGoal.set(plan.goalId, count + 1);
       delete errors[plan.goalId];
       publish({ current: plan.goalId });
+      if (plan.type === 'batch') {
+        try {
+          await launchLoopBatch({ db, api, goalId: plan.goalId, planSessionId: plan.planSessionId, stdout });
+        } catch (err) {
+          const msg = err?.message ?? String(err);
+          writeLog(stdout, `worker: goal #${plan.goalId} batch launch failed: ${msg}`);
+          errors[plan.goalId] = msg;
+          const goal = getGoal(db, plan.goalId);
+          const { loop } = loadLoopForGoal(db, plan.goalId);
+          if (goal && loop) recordLoopFailure(db, goal, loop, `batch launch failed: ${msg}`, stdout);
+        }
+        return true;
+      }
       if (plan.proposalId != null) {
         writeLog(stdout, `worker: running goal #${plan.goalId} proposal #${plan.proposalId} (step ${count + 1}/${maxStepsPerGoal})`);
         let failed = false;

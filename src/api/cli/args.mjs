@@ -34,14 +34,15 @@ Commands:
   decide <id> accept|decline|park        Act on a proposal
   batch list [--goal <id>]               List parallel batches
   batch show <id>                        Show batch details, tasks, and reviews
-  batch start --goal <id> [--plan <file>] [--branch <name>] [--concurrency <n>] [--engine <claude|agy|deepseek>] [--model <id>]
-  delegate [--role <search|plan|execute>] [--goal <id>] "<question>"
-  acp install
-                                         Start a batch from a goal's step proposals
+  batch start --goal <id> [--plan <file>] [--branch <name>] [--concurrency <n>] [--engine <claude|agy|deepseek>] [--model <id>] [--auto]
+                                         Start a batch from a goal's batch plan (--auto: resolve conflicts and merge without stopping)
+  batch auto <id> on|off                 Switch a batch between auto (resolves and merges itself) and manual
   batch merge|cancel|resolve <id>        Merge, cancel, or resolve a batch
   batch review <id> [--profile <name>]   Start a review on a batch
   batch fix <id> [--review <id>]         Spawn a fix wave for a batch
   step approve|dismiss <id>              Approve or dismiss a step proposal
+  delegate [--role <search|plan|execute>] [--goal <id>] "<question>"
+  acp install
   job list|add|approve|pause|resume|rm   Manage scheduled background jobs
   loop list|show|add|edit|rm|attach <goalId> <loop>
                                          Manage loop templates and goal loops
@@ -107,6 +108,7 @@ const CLI_OPTIONS = {
   plan: { type: 'string' },
   branch: { type: 'string' },
   role: { type: 'string' },
+  auto: { type: 'boolean', default: false },
 };
 
 /** Formats help text globally or for a specific config command. */

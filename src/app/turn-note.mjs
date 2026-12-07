@@ -162,10 +162,19 @@ export function relieCliCommand() {
   return `node "${RELIE_BIN_PATH}"`;
 }
 
+/**
+ * Batch plan output rule. Only `/batch-plan` turns get it: wave-tagged `<next-steps>` are what the
+ * Batches tab turns into a launchable draft, so ordinary turns must not be nudged into emitting them.
+ */
 export const NEXT_STEPS_RULE =
-  'When proposing follow-up steps or a multi-step plan, append a `<next-steps>` block with one step per line ' +
-  '(prefix parallelizable waves as `[W1]`, `[W2]`, ...):\n' +
-  '<next-steps>\n- [W1] Concrete step description\n- [W2] Dependent step description\n</next-steps>';
+  'End this batch plan with a `<next-steps>` block, one self-contained task per line, ' +
+  'each prefixed with its wave (`[W1]`, `[W2]`, ...):\n' +
+  '<next-steps>\n- [W1] Concrete task description\n- [W2] Dependent task description\n</next-steps>';
+
+/** True when `prompt` invokes `/batch-plan` (the only kind of turn that should produce a batch plan). */
+export function isBatchPlanPrompt(prompt) {
+  return /(^|\s)\/batch-plan\b/i.test(String(prompt ?? ''));
+}
 
 export const WAVE_PLAN_RULE =
   'For parallel batch plans, you may also emit a `<wave-plan>` JSON block so Relie can launch tasks directly with per-task models:\n' +
@@ -307,7 +316,7 @@ export function buildTurnNote({
   if (includeNextSteps) {
     note += `\n\n${BACKGROUND_PROCESS_TIMEOUT_RULE}`;
     note += `\n\nRelie CLI command (use full command when relie is not on PATH):\n${relieCliCommand()}`;
-    note += `\n\n${NEXT_STEPS_RULE}\n\n${WAVE_PLAN_RULE}`;
+    if (isBatchPlanPrompt(prompt)) note += `\n\n${NEXT_STEPS_RULE}\n\n${WAVE_PLAN_RULE}`;
   }
   return note;
 }

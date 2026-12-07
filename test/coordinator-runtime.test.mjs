@@ -28,7 +28,6 @@ import {
   ensurePostmortemsSchema,
   listPostmortems,
 } from '../src/infra/db/postmortems.mjs';
-import { saveTurnProposals } from '../src/infra/db/board.mjs';
 import { addTurn, createSession, getSession } from '../src/infra/db/sessions.mjs';
 import { createStandaloneApi } from '../src/infra/standalone-api.mjs';
 
@@ -187,7 +186,8 @@ describe('coordinator runtime wiring', () => {
 
       // Hard stop on step proposal -> pause
       createSession(db, { id: 's-step', title: 'Step', engine: 'claude', project: 'relie', goalId });
-      saveTurnProposals(db, { sessionId: 's-step', steps: ['[Next] git push --force origin main'] });
+      db.prepare("INSERT INTO proposals (session_id, text, created_at, goal_id, kind) VALUES ('s-step', ?1, 'now', ?2, 'step')")
+        .run('[Next] git push --force origin main', goalId);
       plan = planGoal(db, goalId, 'open');
       assert.equal(plan.type, 'pause');
       assert.match(plan.reason, /hard stop matched/);

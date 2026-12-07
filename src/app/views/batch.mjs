@@ -24,6 +24,13 @@ export function draftEngine(draft) {
   return fromTask ?? ENGINES[0];
 }
 
+/** What happens when the batch finishes, in words. */
+export function autonomyLabel(autonomy) {
+  return autonomy === 'auto'
+    ? 'auto: resolve conflicts and merge without stopping'
+    : 'manual: stop for review before merge';
+}
+
 function draftModelLabel(draft) {
   const id = draft?.model ?? '';
   if (!id) return DEFAULT_MODEL.label;
@@ -42,6 +49,7 @@ export function batchLaunchRequest(draft) {
     sourceSessionId: draft?.sourceSessionId ?? null,
     title: draft?.title ?? '',
     maxConcurrency: Math.max(1, Number(draft?.concurrency ?? draft?.maxConcurrency) || 3),
+    autonomy: draft?.autonomy === 'auto' ? 'auto' : 'manual',
     ...(String(draft?.expectedResult ?? '').trim() ? { expectedResult: String(draft.expectedResult).trim() } : {}),
     ...(proposalIdsToConsume.length > 0 ? { proposalIdsToConsume } : {}),
     tasks: tasks.map((t) => ({
@@ -351,6 +359,7 @@ export function renderBatchDraft({
   header.push(
     `  ${ANSI.cyan}concurrency:${ANSI.reset} ${concurrency} ${ANSI.dim}· ${activeCount} active · ${skippedCount} skipped · ${maxWave} wave(s)${ANSI.reset}`,
     `  ${ANSI.cyan}agent:${ANSI.reset} ${draftEngine(draft)} ${ANSI.dim}·${ANSI.reset} ${ANSI.cyan}model:${ANSI.reset} ${draftModelLabel(draft)}`,
+    `  ${ANSI.cyan}finish:${ANSI.reset} ${autonomyLabel(draft?.autonomy)}`,
   );
 
   const footerLines = statusMessage ? 3 : 2;
@@ -414,7 +423,7 @@ export function renderBatchDraft({
   }
   if (!chrome) return lines.join('\n');
   lines.push(
-    `${ANSI.dim}↑/↓ move · Space skip · +/- wave · [/] concurrency · e agent · m/M model · i details · Enter launch · Esc cancel${ANSI.reset}`,
+    `${ANSI.dim}↑/↓ move · Space skip · +/- wave · [/] concurrency · e agent · m/M model · a auto/manual · i details · Enter launch · Esc cancel${ANSI.reset}`,
   );
   return lines.join('\n');
 }
@@ -472,6 +481,11 @@ export function batchDraftKey(state = {}, key) {
       state: { ...state, draft: { ...draft, concurrency: nextConc } },
       intent: null,
     };
+  }
+
+  if (raw === 'a') {
+    const autonomy = draft.autonomy === 'auto' ? 'manual' : 'auto';
+    return { state: { ...state, draft: { ...draft, autonomy } }, intent: null };
   }
 
   if (raw === 'e') {
@@ -613,6 +627,7 @@ function branchLine(batch) {
   if (integ || base) parts.push(`${integ || '(no worktree)'} → ${base || 'main'}`);
   const conc = Number(batch?.maxConcurrency ?? batch?.max_concurrency);
   if (conc > 0) parts.push(`${conc} at a time`);
+  if (batch?.autonomy === 'auto') parts.push('auto: resolves & merges itself');
   return parts.join(' · ');
 }
 
