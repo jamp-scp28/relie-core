@@ -136,3 +136,37 @@ test('relie goal pause, resume, and rules open DB read-write via CLI', async () 
     rmSync(ws, { recursive: true, force: true });
   }
 });
+
+test('resumeGoal lands a batch left "ready to merge" so autopilot stops re-pausing on it', async () => {
+  const { createBatchRecord, getBatch } = await import('../src/infra/db/batches.mjs');
+  const db = createFixture();
+  const api = createStandaloneApi({ db, runner: {} });
+  const added = addGoal(db, { title: 'loop goal', project: 'Relie' });
+  const id = Number(added?.id ?? added);
+  updateGoal(db, id, { autopilot: true });
+  // A finished manual batch with no git repo (nothing to merge on disk): it only waits on you.
+  const batchId = createBatchRecord(db, { goalId: id, title: 'B', sourceSessionId: 'standalone' });
+  db.prepare("UPDATE batches SET status = 'completed' WHERE id = ?1").run(batchId);
+  assert.match(planGoals(db).find((p) => p.goalId === id).reason ?? '', /ready to merge/);
+
+  const res = await api.resumeGoal(id);
+  assert.equal(getBatch(db, batchId).status, 'merged');
+  assert.equal(res.batch.id, batchId);
+  assert.match(res.batch.message, /merged/);
+  assert.doesNotMatch(planGoals(db).find((p) => p.goalId === id).reason ?? '', /ready to merge/);
+});
+
+test('resumeGoal on a blocked batch without a live runner says how to unblock it', async () => {
+  const { createBatchRecord, getBatch } = await import('../src/infra/db/batches.mjs');
+  const db = createFixture();
+  const api = createStandaloneApi({ db, runner: {} });
+  const added = addGoal(db, { title: 'loop goal', project: 'Relie' });
+  const id = Number(added?.id ?? added);
+  const batchId = createBatchRecord(db, { goalId: id, title: 'B', sourceSessionId: 'standalone' });
+  db.prepare("UPDATE batches SET status = 'blocked' WHERE id = ?1").run(batchId);
+
+  const res = await api.resumeGoal(id);
+  assert.equal(res.batch.error, true);
+  assert.match(res.batch.message, new RegExp(`relie batch resolve ${batchId}`));
+  assert.equal(getBatch(db, batchId).status, 'blocked');
+});

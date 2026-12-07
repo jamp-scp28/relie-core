@@ -511,7 +511,7 @@ describe('Goal #151 handoff: turn-note rules, branch naming, ACP load clear, rou
     });
     assert.match(prompt, /Integration worktree: \/wt\/batch-7-int/);
     assert.match(prompt, /Audit and patch instructions:/);
-    assert.match(prompt, /do NOT merge into main and do NOT push/);
+    assert.match(prompt, /do NOT merge into main, do NOT push and do NOT open a PR/);
   });
 
   it('clears replayed session/load chunks before prompt so resumed ACP replies do not duplicate history', async () => {

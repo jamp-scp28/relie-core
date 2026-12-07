@@ -25,10 +25,11 @@ export function draftEngine(draft) {
 }
 
 /** What happens when the batch finishes, in words. */
-export function autonomyLabel(autonomy) {
+export function autonomyLabel(autonomy, finish = 'merge') {
+  const land = finish === 'pr' ? 'push + open a PR' : 'merge';
   return autonomy === 'auto'
-    ? 'auto: resolve conflicts and merge without stopping'
-    : 'manual: stop for review before merge';
+    ? `auto: resolve conflicts and ${land} without stopping`
+    : `manual: stop for review before ${land}`;
 }
 
 function draftModelLabel(draft) {
@@ -50,6 +51,7 @@ export function batchLaunchRequest(draft) {
     title: draft?.title ?? '',
     maxConcurrency: Math.max(1, Number(draft?.concurrency ?? draft?.maxConcurrency) || 3),
     autonomy: draft?.autonomy === 'auto' ? 'auto' : 'manual',
+    ...(draft?.finish === 'pr' ? { finish: 'pr' } : {}),
     ...(String(draft?.expectedResult ?? '').trim() ? { expectedResult: String(draft.expectedResult).trim() } : {}),
     ...(proposalIdsToConsume.length > 0 ? { proposalIdsToConsume } : {}),
     tasks: tasks.map((t) => ({
@@ -359,7 +361,7 @@ export function renderBatchDraft({
   header.push(
     `  ${ANSI.cyan}concurrency:${ANSI.reset} ${concurrency} ${ANSI.dim}· ${activeCount} active · ${skippedCount} skipped · ${maxWave} wave(s)${ANSI.reset}`,
     `  ${ANSI.cyan}agent:${ANSI.reset} ${draftEngine(draft)} ${ANSI.dim}·${ANSI.reset} ${ANSI.cyan}model:${ANSI.reset} ${draftModelLabel(draft)}`,
-    `  ${ANSI.cyan}finish:${ANSI.reset} ${autonomyLabel(draft?.autonomy)}`,
+    `  ${ANSI.cyan}finish:${ANSI.reset} ${autonomyLabel(draft?.autonomy, draft?.finish)}`,
   );
 
   const footerLines = statusMessage ? 3 : 2;
@@ -423,7 +425,7 @@ export function renderBatchDraft({
   }
   if (!chrome) return lines.join('\n');
   lines.push(
-    `${ANSI.dim}↑/↓ move · Space skip · +/- wave · [/] concurrency · e agent · m/M model · a auto/manual · i details · Enter launch · Esc cancel${ANSI.reset}`,
+    `${ANSI.dim}↑/↓ move · Space skip · +/- wave · [/] concurrency · e agent · m/M model · a auto/manual · p merge/PR · i details · Enter launch · Esc cancel${ANSI.reset}`,
   );
   return lines.join('\n');
 }
@@ -488,6 +490,11 @@ export function batchDraftKey(state = {}, key) {
     return { state: { ...state, draft: { ...draft, autonomy } }, intent: null };
   }
 
+  if (raw === 'p') {
+    const finish = draft.finish === 'pr' ? 'merge' : 'pr';
+    return { state: { ...state, draft: { ...draft, finish } }, intent: null };
+  }
+
   if (raw === 'e') {
     const engines = listEngineIds(draft?.models);
     const engine = engines[(engines.indexOf(draftEngine(draft)) + 1) % engines.length];
@@ -542,7 +549,7 @@ export function batchDraftKey(state = {}, key) {
 function statusStyle(status) {
   const s = String(status ?? '').toLowerCase();
   if (s === 'running' || s === 'working') return ANSI.green;
-  if (s === 'done' || s === 'completed' || s === 'merged') return ANSI.green;
+  if (s === 'done' || s === 'completed' || s === 'merged' || s === 'pr_open') return ANSI.green;
   if (s === 'failed' || s === 'error' || s === 'conflict') return ANSI.red;
   if (s === 'blocked' || s === 'paused' || s === 'waiting') return ANSI.yellow;
   return ANSI.dim;
@@ -627,7 +634,9 @@ function branchLine(batch) {
   if (integ || base) parts.push(`${integ || '(no worktree)'} → ${base || 'main'}`);
   const conc = Number(batch?.maxConcurrency ?? batch?.max_concurrency);
   if (conc > 0) parts.push(`${conc} at a time`);
-  if (batch?.autonomy === 'auto') parts.push('auto: resolves & merges itself');
+  const pr = batch?.finish === 'pr';
+  if (pr) parts.push(batch?.prUrl ? `PR: ${batch.prUrl}` : 'lands as a PR');
+  if (batch?.autonomy === 'auto') parts.push(pr ? 'auto: resolves & opens the PR itself' : 'auto: resolves & merges itself');
   return parts.join(' · ');
 }
 
@@ -650,7 +659,7 @@ export function preflightLine(pf) {
 function taskBullet(status, frame) {
   const s = String(status ?? '').toLowerCase();
   if (s === 'running' || s === 'working') return `${ANSI.green}${spinnerChar(frame)}${ANSI.reset}`;
-  if (s === 'done' || s === 'completed' || s === 'merged') return `${ANSI.green}✓${ANSI.reset}`;
+  if (s === 'done' || s === 'completed' || s === 'merged' || s === 'pr_open') return `${ANSI.green}✓${ANSI.reset}`;
   if (s === 'failed' || s === 'error') return `${ANSI.red}✗${ANSI.reset}`;
   if (s === 'cancelled' || s === 'skipped') return `${ANSI.dim}–${ANSI.reset}`;
   return `${ANSI.dim}○${ANSI.reset}`;
@@ -758,7 +767,7 @@ export function renderBatchView({
     lines.push(`${ANSI.yellow}${statusMessage}${ANSI.reset}`);
   }
   lines.push(
-    `${ANSI.dim}↑/↓ move · M merge · x cancel · R resolve · r review · F fix · v transcript · i details · Esc back${ANSI.reset}`,
+    `${ANSI.dim}↑/↓ move · M merge · P push + PR · x cancel · R resolve · r review · F fix · v transcript · i details · Esc back${ANSI.reset}`,
   );
   return lines.join('\n');
 }
@@ -788,6 +797,7 @@ export function batchViewKey(state = {}, key) {
 
   if (batch) {
     if (raw === 'M') return { state, intent: { type: 'mergeBatch', batch } };
+    if (raw === 'P') return { state, intent: { type: 'prBatch', batch } };
     if (raw === 'x') return { state, intent: { type: 'cancelBatch', batch } };
     if (raw === 'R') return { state, intent: { type: 'resolveBatch', batch } };
     if (raw === 'r') return { state, intent: { type: 'reviewBatch', batch } };

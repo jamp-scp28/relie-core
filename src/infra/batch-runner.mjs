@@ -15,9 +15,12 @@ import {
   createBatchRecord,
   getBatch,
   normalizeAutonomy,
+  normalizeFinish,
   insertBatchTask,
   reconcileOrphanedBatches,
   setBatchAutonomy,
+  setBatchFinish,
+  setBatchPrUrl,
   updateBatchStatus,
   updateBatchWorktree,
   updateTaskStatus,
@@ -36,6 +39,31 @@ const RESOLVER_PREFIX = '[Resolve & Unblock]';
  */
 const MERGE_PREFIX = '[Merge into base]';
 const FAILED_STATUSES = new Set(['failed', 'blocked', 'conflict']);
+/** Batch status once a `pr` batch has pushed its branch and opened a pull request (its finished state). */
+export const PR_OPEN_STATUS = 'pr_open';
+/** Batch statuses after which nothing more runs or lands. */
+const FINAL_BATCH_STATUSES = new Set(['merged', 'cancelled', PR_OPEN_STATUS]);
+
+/** Runs the GitHub CLI directly (no shell), the same way git is run. */
+async function defaultGh(cwd, args) {
+  const { stdout, stderr } = await execFileAsync('gh', args, {
+    cwd,
+    windowsHide: false,
+    maxBuffer: 10 * 1024 * 1024,
+    timeout: 120_000,
+  });
+  return { stdout: String(stdout).trim(), stderr: String(stderr).trim() };
+}
+
+function oneLine(text) {
+  return String(text ?? '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? '';
+}
+
+/** First `https://…` URL in `text` (gh prints the new PR's URL as its last line). */
+function firstUrl(text) {
+  const m = /https?:\/\/\S+/.exec(String(text ?? ''));
+  return m ? m[0] : '';
+}
 /**
  * Resolver rounds an `auto` batch may launch on its own before it stops and hands back to you
  * (each failure or merge conflict that needs a resolver uses one round).
@@ -251,7 +279,7 @@ function parseBatchId(id) {
 /**
  * Creates a standalone batch orchestrator backed by `db` and `runner`.
  */
-export function createBatchRunner({ db, runner, dispatchTurn = null, workspace = null, nowFn = () => new Date().toISOString() }) {
+export function createBatchRunner({ db, runner, dispatchTurn = null, workspace = null, nowFn = () => new Date().toISOString(), gh = defaultGh }) {
   const activeBatches = new Set();
   /** `auto` batches with a resolve/merge step in flight (so one settle never starts two). */
   const autoInFlight = new Map();
@@ -533,6 +561,16 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
       return;
     }
     if (status !== 'completed') return;
+    if (normalizeFinish(batch.finish) === 'pr') {
+      try {
+        const res = await openPullRequest(batch.id);
+        goalNote(batch, `auto batch #${batch.id} opened PR ${res.prUrl || ''}`.trim());
+      } catch (err) {
+        // Push or gh failures (no remote, gh missing or signed out) need a person.
+        handBack(batch, `PR refused: ${String(err?.message ?? err).slice(0, 300)}`);
+      }
+      return;
+    }
     try {
       await mergeBatch(batch.id);
       goalNote(batch, `auto batch #${batch.id} merged into ${batch.baseBranch || 'base'}`);
@@ -553,7 +591,7 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     activeBatches.add(batchId);
     try {
       const batch = getBatch(db, batchId);
-      if (!batch || batch.status === 'cancelled' || batch.status === 'merged') return;
+      if (!batch || FINAL_BATCH_STATUSES.has(batch.status)) return;
 
       const tasks = batch.tasks ?? [];
       const running = tasks.filter((t) => t.status === 'running');
@@ -608,6 +646,7 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     const sourceSessionId = body.sourceSessionId ?? 'standalone';
     const maxConcurrency = Math.max(1, Number(body.maxConcurrency) || 3);
     const autonomy = normalizeAutonomy(body.autonomy);
+    const finish = normalizeFinish(body.finish);
 
     let project = body.project ?? null;
     if (!project && goalId != null) {
@@ -635,6 +674,7 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
       maxConcurrency,
       expectedResult,
       autonomy,
+      finish,
       now,
     });
     const wtBase = worktreeRootFor(repoRoot, workspace);
@@ -910,22 +950,33 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
    * the batch is unfinished or the checkout isn't safe to merge into; on a conflict the merge is
    * aborted (checkout untouched) and a `[Merge into base]` conflict task is recorded for `R`.
    */
-  async function mergeBatch(id) {
-    const batch = requireBatch(id);
+  /** Throws unless `batch` is finished, clean and not already landed (shared by merge and PR). */
+  function assertReadyToLand(batch, verb) {
     const tasks = batch.tasks ?? [];
     if (batch.status === 'merged') {
       throw new RelieApiError(`Batch #${batch.id} is already merged`, 409);
     }
+    if (batch.status === PR_OPEN_STATUS) {
+      throw new RelieApiError(`Batch #${batch.id} already has a pull request open${batch.prUrl ? `: ${batch.prUrl}` : ''}`, 409);
+    }
+    if (batch.status === 'cancelled') {
+      throw new RelieApiError(`Batch #${batch.id} is cancelled`, 409);
+    }
     if (tasks.some((t) => t.status === 'running' || t.status === 'queued')) {
-      throw new RelieApiError(`Batch #${batch.id} still has running or queued tasks — wait for it to finish before merging`, 409);
+      throw new RelieApiError(`Batch #${batch.id} still has running or queued tasks — wait for it to finish before ${verb}`, 409);
     }
     const open = tasks.filter((t) => FAILED_STATUSES.has(t.status) && !isMergeTask(t));
     if (open.length > 0) {
       throw new RelieApiError(
-        `Batch #${batch.id} has ${open.length} failed/conflicted task(s) — press R to resolve them before merging`,
+        `Batch #${batch.id} has ${open.length} failed/conflicted task(s) — press R to resolve them before ${verb}`,
         409,
       );
     }
+  }
+
+  async function mergeBatch(id) {
+    const batch = requireBatch(id);
+    assertReadyToLand(batch, 'merging');
 
     const repo = batch.repoRoot;
     const base = batch.baseBranch;
@@ -974,6 +1025,163 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
       }
     }
     const updated = getBatch(db, batch.id);
+    return { ok: true, batch: updated };
+  }
+
+  /** The remote to push to: `origin` when present, else the only remote, else ''. */
+  async function pushRemote(repo) {
+    const remotes = ((await gitTry(repo, ['remote']))?.stdout ?? '').split(/\r?\n/).map((r) => r.trim()).filter(Boolean);
+    if (remotes.includes('origin')) return 'origin';
+    return remotes.length === 1 ? remotes[0] : '';
+  }
+
+  /** Short text for a failed `gh` call, with a hint when gh itself is missing. */
+  function ghErrorText(err) {
+    if (err?.code === 'ENOENT') return 'GitHub CLI (gh) was not found on PATH — install it and run `gh auth login`';
+    return gitErrorText(err);
+  }
+
+  function pullRequestBody(batch) {
+    const lines = [`Batch #${batch.id}: ${batch.title}`];
+    if (batch.expectedResult) lines.push('', `Expected result: ${batch.expectedResult}`);
+    const work = (batch.tasks ?? []).filter((t) => taskKind(t) === 'work' && t.status === 'done');
+    if (work.length > 0) {
+      lines.push('', 'Tasks:', ...work.map((t) => `- [W${t.wave}] ${t.title}`));
+    }
+    return lines.join('\n');
+  }
+
+  /**
+   * After a PR is opened: removes the task worktrees and the integration worktree (non-forcing, so
+   * uncommitted files keep theirs), deletes task branches whose commits are already on the integration
+   * branch, and keeps the integration branch itself — it is the PR's head.
+   */
+  async function cleanupAfterPullRequest(batch) {
+    const repo = batch.repoRoot;
+    const paths = new Set((batch.tasks ?? []).map((t) => t.worktreePath).filter(Boolean));
+    if (batch.integrationWorktree) paths.add(batch.integrationWorktree);
+    for (const p of paths) {
+      if (existsSync(p)) await gitTry(repo, ['worktree', 'remove', p]);
+    }
+    await gitTry(repo, ['worktree', 'prune']);
+    for (const t of batch.tasks ?? []) {
+      if (!t.branchName || t.branchName === batch.integrationBranch) continue;
+      if (await gitTry(repo, ['merge-base', '--is-ancestor', t.branchName, batch.integrationBranch])) {
+        await gitTry(repo, ['branch', '-D', t.branchName]);
+      }
+    }
+    if (!batch.integrationWorktree || !existsSync(batch.integrationWorktree)) {
+      db.prepare("UPDATE batches SET integration_worktree = '' WHERE id = ?1").run(batch.id);
+    }
+  }
+
+  /**
+   * The other way to land a batch: pushes the integration branch to the remote and opens a GitHub
+   * pull request into the base branch with `gh` (reusing an already-open PR for that branch). The
+   * batch then ends as `pr_open` with its `prUrl` recorded; your main checkout is never touched.
+   */
+  async function openPullRequest(id) {
+    const batch = requireBatch(id);
+    assertReadyToLand(batch, 'opening a PR');
+    const repo = batch.repoRoot;
+    const base = batch.baseBranch;
+    const intBranch = batch.integrationBranch;
+    if (!repo || !intBranch || !base || !existsSync(repo)) {
+      throw new RelieApiError(`Batch #${batch.id} has no git integration branch, so there is nothing to push`, 409);
+    }
+    const ahead = Number((await gitTry(repo, ['rev-list', '--count', `${base}..${intBranch}`]))?.stdout ?? 0);
+    if (!(ahead > 0)) {
+      throw new RelieApiError(`${intBranch} has no commits ahead of ${base} — nothing to open a PR for`, 409);
+    }
+    const remote = await pushRemote(repo);
+    if (!remote) {
+      throw new RelieApiError(`${repo} has no git remote to push ${intBranch} to — add one (git remote add origin …)`, 409);
+    }
+
+    try {
+      await execFileAsync('git', ['push', '-u', remote, `${intBranch}:${intBranch}`], {
+        cwd: repo,
+        windowsHide: false,
+        maxBuffer: 10 * 1024 * 1024,
+        timeout: 180_000,
+        // Fail fast instead of hanging on a credential prompt nobody can answer.
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      });
+    } catch (err) {
+      throw new RelieApiError(`Pushing ${intBranch} to ${remote} failed: ${gitErrorText(err)}`, 409);
+    }
+
+    let prUrl = '';
+    try {
+      const view = await gh(repo, ['pr', 'view', intBranch, '--json', 'url,state']);
+      const info = JSON.parse(view.stdout || '{}');
+      if (String(info?.state ?? '').toUpperCase() === 'OPEN') prUrl = String(info.url ?? '');
+    } catch {
+      // No PR for this branch yet (gh exits non-zero) — create one below.
+    }
+    if (!prUrl) {
+      try {
+        const created = await gh(repo, [
+          'pr', 'create',
+          '--base', base,
+          '--head', intBranch,
+          '--title', oneLine(batch.title) || `Batch #${batch.id}`,
+          '--body', pullRequestBody(batch),
+        ]);
+        prUrl = firstUrl(created.stdout) || firstUrl(created.stderr);
+      } catch (err) {
+        throw new RelieApiError(`Pushed ${intBranch}, but creating the PR failed: ${ghErrorText(err)}`, 409);
+      }
+    }
+
+    await cleanupAfterPullRequest(batch);
+    const now = nowFn();
+    setBatchPrUrl(db, batch.id, prUrl, now);
+    db.prepare(
+      "UPDATE batch_tasks SET status = 'done', error = NULL, updated_at = ?1 WHERE batch_id = ?2 AND status = 'conflict' AND title LIKE ?3",
+    ).run(now, batch.id, `${MERGE_PREFIX}%`);
+    db.prepare('UPDATE batches SET status = ?1, updated_at = ?2 WHERE id = ?3').run(PR_OPEN_STATUS, now, batch.id);
+    goalNote(batch, `opened PR for batch #${batch.id} (${intBranch} → ${base})${prUrl ? `: ${prUrl}` : ''}`);
+    const updated = getBatch(db, batch.id);
+    return { ok: true, batch: updated, prUrl };
+  }
+
+  /**
+   * Lands a completed batch the way it is set to finish: merges it (`merge`) or opens its PR (`pr`).
+   * A `pr` batch whose branch is already in base (you merged it by hand) is just recorded as merged.
+   */
+  async function landBatch(id) {
+    const batch = requireBatch(id);
+    if (normalizeFinish(batch.finish) !== 'pr') return mergeBatch(batch.id);
+    const { repoRoot: repo, baseBranch: base, integrationBranch: intBranch } = batch;
+    if (repo && base && intBranch && existsSync(repo)) {
+      const ahead = await gitTry(repo, ['rev-list', '--count', `${base}..${intBranch}`]);
+      if (ahead && Number(ahead.stdout) === 0) {
+        assertReadyToLand(batch, 'landing');
+        const now = nowFn();
+        db.prepare("UPDATE batches SET status = 'merged', updated_at = ?1 WHERE id = ?2").run(now, batch.id);
+        goalNote(batch, `batch #${batch.id} is already in ${base}; recorded as merged`);
+        return { ok: true, batch: getBatch(db, batch.id) };
+      }
+    }
+    return openPullRequest(batch.id);
+  }
+
+  /** Switches how a batch lands: `merge` (into base locally) or `pr` (push and open a pull request). */
+  async function setFinish(id, finish) {
+    const batch = requireBatch(id);
+    const mode = normalizeFinish(finish);
+    if (String(finish ?? '').trim().toLowerCase() !== mode) {
+      throw new RelieApiError(`Unknown finish "${finish}" (use merge or pr)`, 400);
+    }
+    if (FINAL_BATCH_STATUSES.has(batch.status)) {
+      throw new RelieApiError(`Batch #${batch.id} is ${batch.status}`, 409);
+    }
+    if (mode !== batch.finish && !setBatchFinish(db, batch.id, mode, nowFn())) {
+      throw new RelieApiError('This database cannot store a batch finish mode', 500);
+    }
+    const updated = getBatch(db, batch.id);
+    if (updated.autonomy === 'auto' && updated.status === 'completed') settle(updated, 'completed');
     return { ok: true, batch: updated };
   }
 
@@ -1086,7 +1294,7 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     if (String(autonomy ?? '').trim().toLowerCase() !== mode) {
       throw new RelieApiError(`Unknown autonomy "${autonomy}" (use manual or auto)`, 400);
     }
-    if (batch.status === 'merged' || batch.status === 'cancelled') {
+    if (FINAL_BATCH_STATUSES.has(batch.status)) {
       throw new RelieApiError(`Batch #${batch.id} is ${batch.status}`, 409);
     }
     if (mode !== batch.autonomy && !setBatchAutonomy(db, batch.id, mode, nowFn())) {
@@ -1119,7 +1327,10 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     cancelBatch,
     resolveBatch,
     mergeBatch,
+    openPullRequest,
+    landBatch,
     setAutonomy,
+    setFinish,
     startReview,
     fixWave,
   };

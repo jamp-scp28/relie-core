@@ -57,7 +57,7 @@ describe('renderBatchDraft', () => {
     assert.match(plain, /> \[run\]\s+W1 Create batch view \(relie-core\)/);
     assert.match(plain, /  \[skip\] W2 Wire cockpit handlers \(relie-core\)/);
     assert.match(plain, /Adjusted wave/);
-    assert.match(plain, /Space skip · \+\/- wave · \[\/\] concurrency · e agent · m\/M model · a auto\/manual · i details · Enter launch · Esc cancel/);
+    assert.match(plain, /Space skip · \+\/- wave · \[\/\] concurrency · e agent · m\/M model · a auto\/manual · p merge\/PR · i details · Enter launch · Esc cancel/);
   });
 
   it('renders empty tasks placeholder and truncates when height is constrained', () => {
@@ -152,7 +152,7 @@ describe('renderBatchView', () => {
     assert.match(plain, /  ✗ W1 #238 Add batch API \(failed\)/);
     assert.match(plain, /  ✓ W2 #239 Wire cockpit \(done\)/);
     assert.match(plain, /Review complete/);
-    assert.match(plain, /M merge · x cancel · R resolve · r review · F fix · v transcript · i details · Esc back/);
+    assert.match(plain, /M merge · P push \+ PR · x cancel · R resolve · r review · F fix · v transcript · i details · Esc back/);
   });
 
   it('truncates long task lists when height is constrained', () => {

@@ -153,8 +153,9 @@ Usage: relie <command> [options]
 | `step approve\|dismiss <id>` | Approve or dismiss a step proposal |
 | `batch list [--goal <id>]` | List parallel batches |
 | `batch show <id>` | Show batch details, tasks, and reviews |
-| `batch start --goal <id> [--concurrency <n>] [--engine <claude\|agy>] [--model <id>]` | Start a batch from a goal's step proposals |
-| `batch merge\|cancel\|resolve <id>` | Merge, cancel, or resolve a batch |
+| `batch start --goal <id> [--concurrency <n>] [--engine <claude\|agy>] [--model <id>] [--auto] [--pr]` | Start a batch from a goal's step proposals (`--pr`: land as a GitHub PR instead of merging) |
+| `batch finish <id> merge\|pr` | Choose how a batch lands: merge into base, or push its branch and open a PR with `gh` |
+| `batch merge\|pr\|cancel\|resolve <id>` | Merge, open a PR for, cancel, or resolve a batch |
 | `batch review <id> [--profile <name>]` | Start a review on a batch |
 | `batch fix <id> [--review <id>]` | Spawn a fix wave for a batch |
 | `job list\|add\|approve\|pause\|resume\|rm` | Manage scheduled background jobs (`add` uses `--every <min> --prompt <text>`, `approve` requires TTY) |

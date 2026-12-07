@@ -502,7 +502,8 @@ function CockpitApp({
         await runApiAction(async (a) => {
           const res = await a.resumeGoal(goal.id);
           const status = loopStatus({ db, workspace, goal: res?.goal ?? goal });
-          note = `Goal #${goal.id} resumed. ${status?.text ?? ''}`;
+          // The batch outcome explains why the loop goes on (or still can't).
+          note = `Goal #${goal.id} resumed. ${res?.batch?.message ? `${res.batch.message}. ` : ''}${status?.text ?? ''}`;
         });
         if (note) setStatusMessage(note);
       } else if (action === 'pause') {

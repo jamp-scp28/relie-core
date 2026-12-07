@@ -232,6 +232,11 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     startBatch: (req) => call('POST', '/batches', req),
     /** Merges a completed batch into its base branch. */
     mergeBatch: (id) => batchAction(id, 'merge'),
+    /** Pushes a completed batch's integration branch and opens a GitHub pull request into its base branch. */
+    openBatchPr: (id) => batchAction(id, 'pr'),
+    /** Sets how a batch lands: `merge` (into base locally) or `pr` (push and open a pull request). */
+    setBatchFinish: (id, finish) =>
+      call('POST', `/batches/${encodeURIComponent(id)}/finish`, { finish }),
     /** Cancels a running or waiting batch. */
     cancelBatch: (id) => batchAction(id, 'cancel'),
     /** Launches a resolver agent session for a batch's failed/conflicted tasks. */

@@ -1990,6 +1990,9 @@ export async function runCockpit({
           if (intent.type === 'mergeBatch') {
             await api.mergeBatch(bid);
             statusMessage = `Merged batch #${bid}`;
+          } else if (intent.type === 'prBatch') {
+            const res = await api.openBatchPr(bid);
+            statusMessage = `Opened a pull request for batch #${bid}${res?.prUrl ? `: ${res.prUrl}` : ''}`;
           } else if (intent.type === 'cancelBatch') {
             await api.cancelBatch(bid);
             statusMessage = `Cancelled batch #${bid}`;
@@ -2213,8 +2216,10 @@ export async function runCockpit({
             }
             statusMessage = `Paused Goal #${intent.goal.id}`;
           } else if (intent.type === 'resumeGoal') {
+            let batchNote = '';
             if (apiReady() && typeof api.resumeGoal === 'function') {
-              await api.resumeGoal(intent.goal.id);
+              const res = await api.resumeGoal(intent.goal.id);
+              batchNote = res?.batch?.message ? ` — ${res.batch.message}` : '';
             } else {
               const loop = safe(() => getGoalLoop(db, intent.goal.id), null);
               if (loop) {
@@ -2225,7 +2230,7 @@ export async function runCockpit({
               }
               updateGoal(db, intent.goal.id, { autopilot: true });
             }
-            statusMessage = `Resumed Goal #${intent.goal.id}`;
+            statusMessage = `Resumed Goal #${intent.goal.id}${batchNote}`;
           } else if (intent.type === 'gateAction') {
             const gate = intent.gate ?? intent.gates?.[0] ?? null;
             if (!gate) {

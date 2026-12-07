@@ -121,7 +121,8 @@ export function formatBatches(batches) {
     const goal = b.goalId != null ? ` goal:#${b.goalId}` : '';
     const proj = b.project ? ` (${b.project})` : '';
     const auto = b.autonomy === 'auto' ? ' [auto]' : '';
-    return `#${b.id} [${b.status}]${auto}${goal}${proj}  ${s.completed}/${s.total} (${s.percent}%)  ${clip(b.title, 70)}`;
+    const pr = b.finish === 'pr' ? ' [pr]' : '';
+    return `#${b.id} [${b.status}]${auto}${pr}${goal}${proj}  ${s.completed}/${s.total} (${s.percent}%)  ${clip(b.title, 70)}`;
   });
   return `${lines.join('\n')}\n`;
 }
@@ -132,9 +133,11 @@ export function formatBatch(batch) {
     `id: #${batch.id}`,
     `status: ${batch.status}`,
     `autonomy: ${batch.autonomy ?? 'manual'}`,
+    `finish: ${batch.finish === 'pr' ? 'pr (push + open a pull request)' : 'merge (into base)'}`,
     `title: ${batch.title}`,
     `project: ${batch.project ?? '(none)'}`,
   ];
+  if (batch.prUrl) lines.push(`pr: ${batch.prUrl}`);
   if (batch.goalId != null) lines.push(`goal: #${batch.goalId}`);
   if (batch.baseBranch) lines.push(`baseBranch: ${batch.baseBranch}`);
   if (batch.integrationBranch) lines.push(`integrationBranch: ${batch.integrationBranch}`);

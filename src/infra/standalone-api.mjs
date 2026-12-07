@@ -550,6 +550,45 @@ export function createStandaloneApi({
     // Ignore recovery errors on read-only or partial DBs.
   }
 
+  /**
+   * Resuming a goal means "carry on", but autopilot keeps pausing while the goal's newest batch is
+   * completed or blocked. So resume moves that batch on: a completed batch lands now (merge or PR, per
+   * its finish mode); a blocked one switches to auto, which runs a resolver and then lands it.
+   * Returns what happened (`message` always set), or null when no batch is waiting.
+   */
+  async function landWaitingBatch(goalId) {
+    let row;
+    try {
+      row = db.prepare('SELECT id, status FROM batches WHERE goal_id = ?1 ORDER BY id DESC LIMIT 1').get(goalId);
+    } catch {
+      return null;
+    }
+    if (!row || (row.status !== 'completed' && row.status !== 'blocked')) return null;
+    const id = row.id;
+    try {
+      if (row.status === 'completed') {
+        const res = await batchRunner.landBatch(id);
+        const landed = res?.batch ?? getBatchDb(db, id);
+        const message = landed?.status === 'pr_open'
+          ? `batch #${id} pushed; PR opened${landed.prUrl ? `: ${landed.prUrl}` : ''}`
+          : `batch #${id} merged into ${landed?.baseBranch || 'base'}`;
+        return { id, status: landed?.status ?? null, prUrl: landed?.prUrl || null, message };
+      }
+      if (typeof activeRunner?.send !== 'function') {
+        return { id, status: 'blocked', error: true, message: `batch #${id} is blocked: run \`relie batch resolve ${id}\` (or \`relie batch auto ${id} on\`) to unblock the loop` };
+      }
+      await batchRunner.setAutonomy(id, 'auto');
+      return { id, status: 'blocked', message: `batch #${id} was blocked: switched it to auto, so a resolver fixes it and then it lands` };
+    } catch (err) {
+      return {
+        id,
+        status: row.status,
+        error: true,
+        message: `batch #${id} could not land, so the loop stays paused: ${String(err?.message ?? err).slice(0, 300)}`,
+      };
+    }
+  }
+
   const readLinks = () => {
     try {
       return db
@@ -1294,10 +1333,11 @@ export function createStandaloneApi({
       if (!goal.autopilot) {
         updateGoalDb(db, goal.id, { autopilot: true });
       }
-      if (goal.status === 'blocked') {
+      if (goal.status === 'blocked' || goal.status === 'waiting') {
         setGoalStatus(db, goal.id, 'working', { reason: 'resumed by user' });
       }
-      return { ok: true, goal: getGoal(db, goal.id) };
+      const batch = await landWaitingBatch(goal.id);
+      return { ok: true, goal: getGoal(db, goal.id), ...(batch ? { batch } : {}) };
     },
 
     approveProposal: async (id, { details = null, engine = null } = {}) => {
@@ -1348,6 +1388,10 @@ export function createStandaloneApi({
     },
 
     mergeBatch: (id) => batchRunner.mergeBatch(id),
+
+    openBatchPr: (id) => batchRunner.openPullRequest(id),
+
+    setBatchFinish: (id, finish) => batchRunner.setFinish(id, finish),
 
     cancelBatch: (id) => batchRunner.cancelBatch(id),
 

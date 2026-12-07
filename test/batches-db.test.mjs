@@ -210,6 +210,8 @@ describe('infra/db/batches', () => {
         expectedResult: 'All tests pass',
         riskTier: 'medium',
         autonomy: 'manual',
+        finish: 'merge',
+        prUrl: '',
         preflight: { riskTier: 'medium', filesChanged: 4 },
         reviews: [
           {

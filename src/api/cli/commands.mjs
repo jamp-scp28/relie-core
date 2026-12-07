@@ -176,7 +176,7 @@ async function handleGoal(db, positionals, values, json, ctx = {}) {
     const res = await api.resumeGoal(id);
     return json
       ? JSON.stringify(res, null, 2) + '\n'
-      : `Resumed goal #${id}\n`;
+      : `Resumed goal #${id}${res?.batch?.message ? ` — ${res.batch.message}` : ''}\n`;
   }
 
   if (sub === 'rules') {
@@ -344,6 +344,7 @@ async function finishLocalWork(api, ctx, json, out) {
 
 const BATCH_ACTIONS = {
   merge: { fn: 'mergeBatch', past: 'Merged' },
+  pr: { fn: 'openBatchPr', past: 'Opened a pull request for' },
   cancel: { fn: 'cancelBatch', past: 'Cancelled' },
   resolve: { fn: 'resolveBatch', past: 'Launched resolver for' },
 };
@@ -352,7 +353,7 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
   const sub = positionals[1];
   if (!sub) {
     throw new CliError(
-      'Usage: relie batch list [--goal <id>]|show <id>|start --goal <id> [--concurrency 3] [--auto]|auto <id> on|off|merge|cancel|resolve <id>|review <id> [--profile <name>]|fix <id> [--review <id>]',
+      'Usage: relie batch list [--goal <id>]|show <id>|start --goal <id> [--concurrency 3] [--auto] [--pr]|auto <id> on|off|finish <id> merge|pr|merge|pr|cancel|resolve <id>|review <id> [--profile <name>]|fix <id> [--review <id>]',
     );
   }
 
@@ -372,7 +373,7 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
 
   if (sub === 'start') {
     if (values.goal == null) {
-      throw new CliError('Usage: relie batch start --goal <id> [--concurrency 3] [--engine claude|agy] [--model <id>] [--auto]');
+      throw new CliError('Usage: relie batch start --goal <id> [--concurrency 3] [--engine claude|agy] [--model <id>] [--auto] [--pr]');
     }
     const goalId = parsePositiveInt(values.goal, 'goal id');
     const maxConcurrency =
@@ -431,6 +432,7 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
       ...base,
       maxConcurrency,
       autonomy: values.auto ? 'auto' : 'manual',
+      finish: values.pr ? 'pr' : 'merge',
       ...(branch ? { branch } : {}),
       tasks: applyRunOptions(base.tasks, { engine, model }),
     };
@@ -440,7 +442,7 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
     const label = batch?.id != null ? `batch #${batch.id}` : 'batch';
     const out = json
       ? JSON.stringify(batch, null, 2) + '\n'
-      : `Started ${label} for goal #${goalId} (${draft.tasks.length} task(s), concurrency ${maxConcurrency}, ${draft.autonomy})\n`;
+      : `Started ${label} for goal #${goalId} (${draft.tasks.length} task(s), concurrency ${maxConcurrency}, ${draft.autonomy}, finish: ${draft.finish})\n`;
     return finishLocalWork(api, ctx, json, out);
   }
 
@@ -460,6 +462,21 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
     return autonomy === 'auto' ? finishLocalWork(api, ctx, json, out) : out;
   }
 
+  if (sub === 'finish') {
+    const mode = String(positionals[3] ?? '').trim().toLowerCase();
+    if (!positionals[2] || !['merge', 'pr'].includes(mode)) throw new CliError('Usage: relie batch finish <id> merge|pr');
+    const id = parsePositiveInt(positionals[2], 'batch id');
+    const api = await resolveApi(db, ctx);
+    const res = await api.setBatchFinish(id, mode);
+    const out = json
+      ? JSON.stringify(res ?? { id, finish: mode, ok: true }, null, 2) + '\n'
+      : mode === 'pr'
+        ? `Batch #${id} now finishes by pushing its branch and opening a pull request\n`
+        : `Batch #${id} now finishes by merging into its base branch\n`;
+    // An auto batch that is already complete lands right away.
+    return finishLocalWork(api, ctx, json, out);
+  }
+
   if (BATCH_ACTIONS[sub]) {
     if (!positionals[2]) throw new CliError(`Usage: relie batch ${sub} <id>`);
     const id = parsePositiveInt(positionals[2], 'batch id');
@@ -467,7 +484,7 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
     const res = await api[BATCH_ACTIONS[sub].fn](id);
     const out = json
       ? JSON.stringify(res ?? { id, action: sub, ok: true }, null, 2) + '\n'
-      : `${BATCH_ACTIONS[sub].past} batch #${id}\n`;
+      : `${BATCH_ACTIONS[sub].past} batch #${id}${res?.prUrl ? `: ${res.prUrl}` : ''}\n`;
     // Resolve launches an agent; merge and cancel are done when they return.
     return sub === 'resolve' ? finishLocalWork(api, ctx, json, out) : out;
   }

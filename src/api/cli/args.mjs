@@ -34,10 +34,12 @@ Commands:
   decide <id> accept|decline|park        Act on a proposal
   batch list [--goal <id>]               List parallel batches
   batch show <id>                        Show batch details, tasks, and reviews
-  batch start --goal <id> [--plan <file>] [--branch <name>] [--concurrency <n>] [--engine <claude|agy|deepseek>] [--model <id>] [--auto]
-                                         Start a batch from a goal's batch plan (--auto: resolve conflicts and merge without stopping)
-  batch auto <id> on|off                 Switch a batch between auto (resolves and merges itself) and manual
-  batch merge|cancel|resolve <id>        Merge, cancel, or resolve a batch
+  batch start --goal <id> [--plan <file>] [--branch <name>] [--concurrency <n>] [--engine <claude|agy|deepseek>] [--model <id>] [--auto] [--pr]
+                                         Start a batch from a goal's batch plan (--auto: resolve conflicts and land without stopping;
+                                         --pr: land by pushing the branch and opening a GitHub PR instead of merging into base)
+  batch auto <id> on|off                 Switch a batch between auto (resolves and lands itself) and manual
+  batch finish <id> merge|pr             Choose how a batch lands: merge into base, or push + open a PR (gh)
+  batch merge|pr|cancel|resolve <id>     Merge, open a PR for, cancel, or resolve a batch
   batch review <id> [--profile <name>]   Start a review on a batch
   batch fix <id> [--review <id>]         Spawn a fix wave for a batch
   step approve|dismiss <id>              Approve or dismiss a step proposal
@@ -109,6 +111,7 @@ const CLI_OPTIONS = {
   branch: { type: 'string' },
   role: { type: 'string' },
   auto: { type: 'boolean', default: false },
+  pr: { type: 'boolean', default: false },
 };
 
 /** Formats help text globally or for a specific config command. */

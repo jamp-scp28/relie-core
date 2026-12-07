@@ -42,8 +42,47 @@ export function ensureBatchAutonomyColumn(db) {
   return ok;
 }
 
+/**
+ * How a finished batch lands: `merge` merges the integration branch into the base branch locally;
+ * `pr` pushes the integration branch and opens a GitHub pull request with `gh` instead.
+ */
+export const BATCH_FINISH = Object.freeze(['merge', 'pr']);
+
+/** `value` as a valid finish mode (anything unknown is `merge`, the original behaviour). */
+export function normalizeFinish(value) {
+  const v = String(value ?? '').trim().toLowerCase();
+  return v === 'pr' ? 'pr' : 'merge';
+}
+
+const finishColumns = new WeakMap();
+
+/**
+ * Ensures `batches.finish_mode` and `batches.pr_url` exist (older/shared databases lack them) without
+ * touching `user_version`. A read-only connection that can't add them reads every batch as `merge`.
+ */
+export function ensureBatchFinishColumns(db) {
+  if (!db) return false;
+  if (finishColumns.has(db)) return finishColumns.get(db);
+  let ok = false;
+  try {
+    const cols = db.prepare('PRAGMA table_info(batches)').all();
+    if (cols.length > 0) {
+      const names = new Set(cols.map((c) => c.name));
+      if (!names.has('finish_mode')) db.exec("ALTER TABLE batches ADD COLUMN finish_mode TEXT NOT NULL DEFAULT 'merge'");
+      if (!names.has('pr_url')) db.exec("ALTER TABLE batches ADD COLUMN pr_url TEXT NOT NULL DEFAULT ''");
+      ok = true;
+    }
+  } catch {
+    ok = false;
+  }
+  finishColumns.set(db, ok);
+  return ok;
+}
+
 function batchCols(db) {
-  return `${BATCH_COLS}, ${ensureBatchAutonomyColumn(db) ? 'autonomy' : "'manual' AS autonomy"}`;
+  const autonomy = ensureBatchAutonomyColumn(db) ? 'autonomy' : "'manual' AS autonomy";
+  const finish = ensureBatchFinishColumns(db) ? 'finish_mode, pr_url' : "'merge' AS finish_mode, '' AS pr_url";
+  return `${BATCH_COLS}, ${autonomy}, ${finish}`;
 }
 
 const TASK_COLS = `id, batch_id, ord, wave, title, prompt, extra_context,
@@ -151,6 +190,8 @@ function batchToJson(db, row) {
     expectedResult: row.expected_result ?? null,
     riskTier: row.risk_tier ?? null,
     autonomy: normalizeAutonomy(row.autonomy),
+    finish: normalizeFinish(row.finish_mode),
+    prUrl: row.pr_url ?? '',
     preflight: parseJsonOrNull(row.preflight_json),
     reviews,
     tasks,
@@ -190,11 +231,15 @@ export function getBatch(db, id) {
 /** Inserts a new batch row and returns its numeric id. */
 export function createBatchRecord(
   db,
-  { goalId = null, sourceSessionId = 'standalone', title, project = null, repoRoot = '', baseBranch = '', maxConcurrency = 3, expectedResult = null, autonomy = 'manual', now = new Date().toISOString() },
+  { goalId = null, sourceSessionId = 'standalone', title, project = null, repoRoot = '', baseBranch = '', maxConcurrency = 3, expectedResult = null, autonomy = 'manual', finish = 'merge', now = new Date().toISOString() },
 ) {
   const mode = normalizeAutonomy(autonomy);
   if (mode !== 'manual' && !ensureBatchAutonomyColumn(db)) {
     throw new Error('This database cannot store batch autonomy (batches.autonomy column is missing)');
+  }
+  const finishMode = normalizeFinish(finish);
+  if (finishMode !== 'merge' && !ensureBatchFinishColumns(db)) {
+    throw new Error('This database cannot store a batch finish mode (batches.finish_mode column is missing)');
   }
   const res = db
     .prepare(
@@ -206,7 +251,24 @@ export function createBatchRecord(
     .run(goalId, sourceSessionId, title, project, repoRoot, baseBranch, maxConcurrency, now, expectedResult);
   const id = Number(res.lastInsertRowid);
   if (mode !== 'manual') setBatchAutonomy(db, id, mode, now);
+  if (finishMode !== 'merge') setBatchFinish(db, id, finishMode, now);
   return id;
+}
+
+/** Switches how a batch lands (`merge` or `pr`). Returns true when the row changed. */
+export function setBatchFinish(db, batchId, finish, now = new Date().toISOString()) {
+  if (!ensureBatchFinishColumns(db)) return false;
+  const res = db
+    .prepare('UPDATE batches SET finish_mode = ?1, updated_at = ?2 WHERE id = ?3 AND finish_mode != ?1')
+    .run(normalizeFinish(finish), now, batchId);
+  return res.changes === 1;
+}
+
+/** Records the pull request a `pr` batch opened. */
+export function setBatchPrUrl(db, batchId, url, now = new Date().toISOString()) {
+  if (!ensureBatchFinishColumns(db)) return false;
+  db.prepare('UPDATE batches SET pr_url = ?1, updated_at = ?2 WHERE id = ?3').run(String(url ?? ''), now, batchId);
+  return true;
 }
 
 /** Switches a batch between `manual` and `auto`. Returns true when the row changed. */

@@ -239,6 +239,7 @@ export function applyRunOptions(tasks, { engine = '', model = '' } = {}) {
  *   skipped: number,
  *   percent: number,
  *   canMerge: boolean,
+ *   canOpenPr: boolean,
  *   canCancel: boolean,
  *   canResolve: boolean,
  *   hasIssues: boolean,
@@ -286,7 +287,7 @@ export function summarizeBatch(batch) {
   const batchStatus = String(batch?.status ?? '').trim().toLowerCase();
   const percent =
     total === 0
-      ? batchStatus === 'completed' || batchStatus === 'merged'
+      ? batchStatus === 'completed' || batchStatus === 'merged' || batchStatus === 'pr_open'
         ? 100
         : 0
       : Math.min(100, Math.floor((completed * 100) / total));
@@ -296,12 +297,15 @@ export function summarizeBatch(batch) {
   ).trim();
 
   const canMerge = batchStatus === 'completed' && integrationBranch.length > 0;
+  /** A finished batch can land either way: merged locally, or pushed with a pull request opened. */
+  const canOpenPr = canMerge;
   const canCancel = batchStatus === 'running';
   const canResolve =
     failed > 0 &&
     running === 0 &&
     batchStatus !== 'running' &&
     batchStatus !== 'merged' &&
+    batchStatus !== 'pr_open' &&
     batchStatus !== 'cancelled';
 
   const waves = Array.from(waveMap.entries())
@@ -321,6 +325,7 @@ export function summarizeBatch(batch) {
     skipped,
     percent,
     canMerge,
+    canOpenPr,
     canCancel,
     canResolve,
     hasIssues: failed > 0,
@@ -439,7 +444,7 @@ export function buildBatchWakePrompt(batch) {
       `2. Review the diff against ${base || 'base'} and check each task's expectedOutcome and ownedFiles.`,
       '3. Run each task verification plus the repo build/tests.',
       `4. Patch any failures and commit fixes on ${branch || 'the integration branch'}.`,
-      `5. Report results and stop — do NOT merge into ${base || 'base'} and do NOT push.`,
+      `5. Report results and stop — do NOT merge into ${base || 'base'}, do NOT push and do NOT open a PR (Relie does that).`,
     );
   } else if (status === 'blocked') {
     lines.push(
@@ -448,9 +453,11 @@ export function buildBatchWakePrompt(batch) {
     );
   }
 
+  // A `pr` batch lands by pushing its branch and opening a pull request instead of merging locally.
+  const landCommand = batch?.finish === 'pr' ? `relie batch pr ${id}` : `relie batch merge ${id}`;
   lines.push(
     '',
-    `Summarize the outcome for the user and recommend ONE of \`relie batch merge ${id}\`, ` +
+    `Summarize the outcome for the user and recommend ONE of \`${landCommand}\`, ` +
       `\`relie batch review ${id}\`, \`relie batch resolve ${id}\`, or \`relie batch fix ${id}\`. ` +
       'Do not run the command yourself.',
   );

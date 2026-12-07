@@ -221,6 +221,20 @@ describe('domain/batches: buildBatchWakePrompt', () => {
     assert.match(text, /Do not run/);
   });
 
+  it('recommends opening a PR instead of merging for a pr-finish batch', () => {
+    const text = buildBatchWakePrompt({ id: 51, title: 'PR batch', status: 'completed', finish: 'pr', tasks: [] });
+    assert.match(text, /relie batch pr 51/);
+    assert.ok(!text.includes('relie batch merge 51'));
+  });
+
+  it('pr_open is a finished state: full progress, nothing to resolve or merge', () => {
+    const s = summarizeBatch({ status: 'pr_open', integrationBranch: 'feature/x', tasks: [{ wave: 1, status: 'failed' }] });
+    assert.equal(s.canResolve, false);
+    assert.equal(s.canMerge, false);
+    assert.equal(s.canOpenPr, false);
+    assert.equal(summarizeBatch({ status: 'completed', integrationBranch: 'feature/x', tasks: [] }).canOpenPr, true);
+  });
+
   it('lists at most 5 failing tasks and tolerates an empty batch', () => {
     const tasks = Array.from({ length: 7 }, (_, i) => ({
       id: i + 1,

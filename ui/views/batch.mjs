@@ -54,28 +54,39 @@ const BATCH_ACTIONS = {
   F: { label: 'fix findings', run: (api, id) => api.fixWave(id), done: 'Fix wave started' },
   R: { label: 'resolve failed tasks', run: (api, id) => api.resolveBatch(id), done: 'Resolver started' },
   M: { label: 'merge', run: (api, id) => api.mergeBatch(id), done: 'Merged', confirm: true },
+  P: { label: 'push + open PR', run: (api, id) => api.openBatchPr(id), done: 'Pull request opened', confirm: true },
   x: { label: 'cancel', run: (api, id) => api.cancelBatch(id), done: 'Cancelled', confirm: true },
   A: {
     label: 'toggle auto/manual',
     run: (api, id, batch) => api.setBatchAutonomy(id, batch?.autonomy === 'auto' ? 'manual' : 'auto'),
     done: 'Autonomy switched',
   },
+  G: {
+    label: 'toggle land: merge/PR',
+    run: (api, id, batch) => api.setBatchFinish(id, batch?.finish === 'pr' ? 'merge' : 'pr'),
+    done: 'Landing switched',
+  },
 };
 
-/** Keys of the actions that apply to a launched batch right now (`A` flips auto/manual on any live batch). */
+/**
+ * Keys of the actions that apply to a launched batch right now (`A` flips auto/manual and `G` flips
+ * merge/PR landing on any live batch).
+ */
 export function batchActionKeys(batch) {
   const status = String(batch?.status ?? '').toLowerCase();
-  if (!batch || isPlan(batch) || status === 'merged' || status === 'cancelled') return [];
+  if (!batch || isPlan(batch) || ['merged', 'cancelled', 'pr_open'].includes(status)) return [];
   const { canCancel, canResolve } = summarizeBatch(batch);
-  if (canCancel) return ['x', 'A'];
+  if (canCancel) return ['x', 'A', 'G'];
   const reviews = batch.reviews ?? [];
-  if (status === 'reviewing' || reviews.some((r) => r.status === 'running')) return ['A'];
-  if (canResolve) return ['R', 'A'];
-  return reviews.some((r) => r.status === 'completed') ? ['r', 'F', 'M', 'A'] : ['r', 'M', 'A'];
+  if (status === 'reviewing' || reviews.some((r) => r.status === 'running')) return ['A', 'G'];
+  if (canResolve) return ['R', 'A', 'G'];
+  // The batch's chosen landing comes first; the other one stays available.
+  const land = batch.finish === 'pr' ? ['P', 'M'] : ['M', 'P'];
+  return reviews.some((r) => r.status === 'completed') ? ['r', 'F', ...land, 'A', 'G'] : ['r', ...land, 'A', 'G'];
 }
 
-/** ` [auto]` for a batch that resolves and merges itself, '' otherwise. */
-const autoTag = (batch) => (batch?.autonomy === 'auto' ? ' [auto]' : '');
+/** ` [auto]` / ` [pr]` tags for a batch that lands itself and/or lands as a pull request. */
+const autoTag = (batch) => `${batch?.autonomy === 'auto' ? ' [auto]' : ''}${batch?.finish === 'pr' ? ' [pr]' : ''}`;
 
 /** Plans waiting to be launched, then the batches already started. */
 function safeListBatches(db, goalId) {
