@@ -4,7 +4,7 @@ import { describe, it } from 'node:test';
 import { isReadOnlyCommand } from '../src/api/cli/commands.mjs';
 import { runCli } from '../src/api/cli/index.mjs';
 import { handleJob } from '../src/api/cli/job-commands.mjs';
-import { getJob } from '../src/infra/db/jobs.mjs';
+import { addJob, getJob } from '../src/infra/db/jobs.mjs';
 import { createFixture } from './fixtures/schema.mjs';
 
 function makeStream() {
@@ -223,6 +223,19 @@ describe('CLI job commands', () => {
       assert.equal(isReadOnlyCommand(['job', 'pause']), false);
       assert.equal(isReadOnlyCommand(['job', 'resume']), false);
       assert.equal(isReadOnlyCommand(['job', 'rm']), false);
+
+      // Tool jobs are Desktop-only: rejected on add, labeled on list
+      await assert.rejects(
+        () => handleJob(db, ['job', 'add', 't'], { every: '5', prompt: 'p', kind: 'tool' }, false),
+        /Relie Desktop/i,
+      );
+      await assert.rejects(
+        () => handleJob(db, ['job', 'add', 't'], { every: '5', prompt: 'p', kind: 'bogus' }, false),
+        /Unsupported job kind/i,
+      );
+      addJob(db, { name: 'desktop-sync', kind: 'tool', tool: 'jira.ps1', everyMin: 10 });
+      const listed = await handleJob(db, ['job', 'list'], {}, false);
+      assert.match(listed, /desktop-sync \[unapproved, enabled\] \(tool, desktop-only, every 10m\)/);
     } finally {
       db.close();
     }
