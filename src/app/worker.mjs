@@ -10,6 +10,7 @@ import {
   parseLoopOutcomes,
 } from '../domain/coordinator.mjs';
 import { isClosed } from '../domain/goals.mjs';
+import { normalizeTemplateSteps } from '../domain/loop-ledger.mjs';
 import { clearActivity } from '../infra/activity.mjs';
 import { createApi } from '../infra/api.mjs';
 import { listPendingApprovals } from '../infra/approvals-store.mjs';
@@ -23,6 +24,13 @@ import { readWorkspaceSettings } from '../infra/settings.mjs';
 import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import { planGoals } from './autopilot.mjs';
 import { listBatchPlans, openBatchDraft } from './batch-draft.mjs';
+import {
+  applyProgressUpdates,
+  getLoopLedger,
+  reconcileLoopLedger,
+  recordStepFinished,
+  recordStepStarted,
+} from './loop-ledger.mjs';
 import { batchLaunchRequest } from './views/batch.mjs';
 
 const DEFAULT_TICK_MS = 30_000;
@@ -207,6 +215,16 @@ function recordLoopFailure(db, goal, loop, reason, stdout, { currentStep, forceP
   return nextFailures;
 }
 
+// The ledger is bookkeeping: a failed read or write must never change how a turn pauses or fails.
+function tryLedger(stdout, goalId, fn, fallback = null) {
+  try {
+    return fn();
+  } catch (err) {
+    writeLog(stdout, `worker: goal #${goalId} ledger update failed: ${err?.message ?? err}`);
+    return fallback;
+  }
+}
+
 function loadCoordinatorContext(db, goal) {
   let memories = [];
   try {
@@ -261,6 +279,14 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   const { loop, template } = loadLoopForGoal(db, goalId);
   if (!goal || !loop) return;
 
+  tryLedger(stdout, goal.id, () => {
+    const liveSessionIds = db
+      .prepare("SELECT id FROM sessions WHERE status = 'running'")
+      .all()
+      .map((s) => s.id);
+    reconcileLoopLedger(db, goal.id, { liveSessionIds });
+  });
+
   if (loop.consecutiveFailures >= 2) {
     pauseGoalLoop(
       db,
@@ -289,6 +315,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
     postmortems,
     notes,
     recentSessions,
+    ledger: tryLedger(stdout, goal.id, () => getLoopLedger(db, goal.id)),
   });
 
   let coordSessionId = loop.coordinatorSessionId;
@@ -334,6 +361,8 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
     });
     return;
   }
+
+  tryLedger(stdout, goal.id, () => applyProgressUpdates(db, goal.id, decision.progress));
 
   const nextFailures = decision.action === 'retry' ? (loop.consecutiveFailures ?? 0) + 1 : 0;
   const nextStep = decision.step ?? loop.currentStep;
@@ -385,16 +414,33 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   });
 
   if (decision.nextPrompt) {
+    const stepKey = decision.stepKey ?? normalizeTemplateSteps(template?.steps)[nextStep]?.key;
+    // Set while a started step still needs its finish recorded.
+    let openStepKey = null;
+    const finishStep = (ok) => {
+      if (!openStepKey) return;
+      const key = openStepKey;
+      openStepKey = null;
+      tryLedger(stdout, goal.id, () => recordStepFinished(db, goal.id, key, { ok }));
+    };
     try {
       const started = await api.startForGoal(goal.id, {
         prompt: decision.nextPrompt,
         engine,
         ...(Array.isArray(decision.effects) ? { stepEffects: decision.effects } : {}),
       });
+      if (stepKey && started?.id) {
+        openStepKey = stepKey;
+        tryLedger(stdout, goal.id, () =>
+          recordStepStarted(db, goal.id, stepKey, { sessionId: started.id }),
+        );
+      }
       await api.whenIdle(whenIdleOpts);
+      // An aborted step stays open; the next reconcile marks it interrupted.
       if (signal?.aborted) return;
       const stepSession = started?.id ? getSession(db, started.id) : null;
       if (stepSession?.status === 'error') {
+        finishStep(false);
         const latestLoop = loadLoopForGoal(db, goal.id).loop ?? loop;
         recordLoopFailure(db, goal, latestLoop, 'step session errored', stdout, {
           currentStep: nextStep,
@@ -402,6 +448,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
       } else {
         const outcomes = parseLoopOutcomes(stepSession?.last);
         const matchedOutcome = matchesOutcomeStop(outcomes, template?.hardStops ?? []);
+        finishStep(Boolean(stepSession) && !matchedOutcome);
         if (matchedOutcome) {
           const latestLoop = loadLoopForGoal(db, goal.id).loop ?? loop;
           const pauseReason = `step reported outcome: ${matchedOutcome}`;
@@ -414,6 +461,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
       }
     } catch (err) {
       await api.whenIdle(whenIdleOpts);
+      finishStep(false);
       const latestLoop = loadLoopForGoal(db, goal.id).loop ?? loop;
       const msg = err?.message ?? String(err);
       writeLog(stdout, `worker: goal #${goal.id} step failed: ${msg}`);
