@@ -204,6 +204,34 @@ describe('web/public/components/loop-panel', () => {
     assert.equal(byClass(busy, 'loop-panel-attach')[0].disabled, true);
   });
 
+  it('shows a Manage loops button when onManageLoops is provided (unattached and attached, but not closed)', () => {
+    const calls = [];
+    const onManageLoops = () => calls.push('manage');
+
+    const emptyEl = renderLoopPanel(h, { loop: null, loops: [] }, { onManageLoops });
+    const emptyBtn = button(emptyEl, 'Manage loops');
+    assert.ok(emptyBtn, 'Manage loops shown when no templates exist');
+    emptyBtn.listeners.click();
+
+    const attachEl = renderLoopPanel(h, { loop: null, loops: [{ id: 1, name: 'Ship', steps: 2 }] }, { onManageLoops });
+    const attachBtn = button(attachEl, 'Manage loops');
+    assert.ok(attachBtn, 'Manage loops shown alongside attach buttons');
+    attachBtn.listeners.click();
+
+    const activeEl = renderLoopPanel(h, { loop: LOOP }, { onManageLoops });
+    const activeBtn = button(activeEl, 'Manage loops');
+    assert.ok(activeBtn, 'Manage loops shown when loop is attached');
+    activeBtn.listeners.click();
+
+    assert.deepEqual(calls, ['manage', 'manage', 'manage']);
+
+    const withoutHandler = renderLoopPanel(h, { loop: null, loops: [] }, {});
+    assert.equal(button(withoutHandler, 'Manage loops'), undefined);
+
+    const closedEl = renderLoopPanel(h, { loop: LOOP, closed: true }, { onManageLoops });
+    assert.equal(button(closedEl, 'Manage loops'), undefined);
+  });
+
   it('never fetches and ships its styles', () => {
     const source = readFileSync(new URL('../web/public/components/loop-panel.mjs', import.meta.url), 'utf8');
     assert.doesNotMatch(source, /fetch/);

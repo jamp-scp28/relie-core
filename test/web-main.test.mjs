@@ -411,7 +411,7 @@ const flush = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
 describe('web/public/index.html Aether assets', () => {
   it('links all Aether CSS sheets cleanly without duplicates and loads React Flow UMD + main.mjs', () => {
     const html = readFileSync(join(process.cwd(), 'web/public/index.html'), 'utf8');
-    const sheets = ['./app.css', './layout.css', './vendor/style.css', './flow.css', './modal.css', './batch-modal.css'];
+    const sheets = ['./app.css', './layout.css', './vendor/style.css', './flow.css', './modal.css', './batch-modal.css', './config-modal.css'];
     for (const s of sheets) {
       const count = html.split(s).length - 1;
       assert.equal(count, 1, `expected ${s} once in index.html, saw ${count}`);
@@ -569,9 +569,15 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
         return respond({ session: { id: 'sess-side-1', title: 'Side Q', status: 'running' }, turns: [], approvals: [] });
       }
       if (url === '/api/goals/75/plans/sess-main/launch' && method === 'POST') return respond({ id: 12 });
+      if (url === '/api/batches' && method === 'POST') return respond({ id: 12 });
       if (url === '/api/approvals/app-1' && method === 'POST') return respond({ ok: true });
       if (url === '/api/sessions/sess-main/seen') return respond({ ok: true });
-      if (url === '/api/models') return respond({ claude: ['sonnet'] });
+      if (url === '/api/models') {
+        return respond({
+          claude: [{ id: 'sonnet', label: 'Sonnet' }, { id: 'opus', label: 'Opus' }],
+          deepseek: [{ id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' }],
+        });
+      }
       if (url === '/api/loops') return respond({ loops: [] });
       return respond({ ok: true });
     };
@@ -654,11 +660,49 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       shim.doc.body.querySelector('.modal-close')?.click();
       await flush(15);
 
-      // 6. Toolbar 'Launch Plan' calls POST /api/goals/75/plans/sess-main/launch
+      // 6. Plan clicks (toolbar 'Launch Plan', quick bar, and flow node 'Approve & Launch') open openBatchModal for engine/model review
       const launchBtn = root.querySelectorAll('.flow-toolbar-actions button').find((b) => b.textContent.includes('Launch Plan'));
       launchBtn.click();
-      await flush(25);
-      assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/goals/75/plans/sess-main/launch'));
+      await flush(30);
+      assert.equal(requests.some((r) => r.url === '/api/goals/75/plans/sess-main/launch'), false, 'should not bypass batch modal');
+      assert.ok(shim.doc.body.querySelector('.batch-modal-root'), 'toolbar Launch Plan opens batch modal');
+      assert.ok(shim.doc.body.querySelector('.batch-plan-controls'), 'engine/model launch controls rendered');
+      shim.doc.body.querySelector('.modal-close').click();
+      await flush(15);
+
+      const quickPlanBtn = root.querySelectorAll('.flow-quick-bar button').find((b) => b.textContent.includes('Review & Launch'));
+      assert.ok(quickPlanBtn, 'quick bar Review & Launch button rendered');
+      quickPlanBtn.click();
+      await flush(30);
+      assert.ok(shim.doc.body.querySelector('.batch-plan-controls'), 'quick bar opens batch modal');
+      shim.doc.body.querySelector('.modal-close').click();
+      await flush(15);
+
+      const approveNodeBtn = root.querySelector('[data-node-id="plan-sess-main"] [data-action-id="approve_batch"]');
+      assert.ok(approveNodeBtn, 'plan node Approve & Launch button rendered');
+      approveNodeBtn.click();
+      await flush(30);
+      assert.ok(shim.doc.body.querySelector('.batch-plan-controls'), 'flow node Approve & Launch opens batch modal');
+      const engineSelect = shim.doc.body.querySelector('.batch-default-engine-select');
+      assert.ok(engineSelect, 'default engine select rendered');
+      engineSelect.value = 'deepseek';
+      engineSelect.dispatchEvent(new shim.DomEvent('change'));
+      await flush(15);
+      const modelSelect = shim.doc.body.querySelector('.batch-default-model-select');
+      modelSelect.value = 'deepseek-v4-pro';
+      modelSelect.dispatchEvent(new shim.DomEvent('change'));
+      await flush(15);
+      const confirmLaunchBtn = shim.doc.body.querySelectorAll('.modal-actions button').find((b) => b.textContent.includes('Launch Plan'));
+      assert.ok(confirmLaunchBtn, 'modal Launch Plan button rendered');
+      confirmLaunchBtn.click();
+      await flush(30);
+      const batchPost = requests.find((r) => r.method === 'POST' && r.url === '/api/batches');
+      assert.ok(batchPost, 'submits POST /api/batches after engine/model review');
+      assert.equal(batchPost.body.goalId, 75);
+      assert.equal(batchPost.body.tasks[0].engine, 'deepseek');
+      assert.equal(batchPost.body.tasks[0].model, 'deepseek-v4-pro');
+      shim.doc.body.querySelector('.modal-close')?.click();
+      await flush(15);
 
       // 7. Quick approval 'Allow' in flow quick bar calls POST /api/approvals/app-1
       const allowBtn = root.querySelectorAll('.flow-quick-bar button').find((b) => b.textContent === 'Allow');
@@ -1043,6 +1087,228 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       await flush(40);
       assert.equal(sent('DELETE', '/api/goals/40/notes/105').length, 1);
       assert.equal(specCard().querySelectorAll('.side-out-note').length, 4);
+    } finally {
+      destroy();
+      root.remove();
+    }
+  });
+
+  it('opens Config modal via header button and Ctrl+, hotkey, and refreshes snapshot/loops/completions/goal on mutation', async () => {
+    const requests = [];
+    const goal = { id: 50, title: 'Config Wiring', project: 'relie', status: 'working', kind: 'goal' };
+    let links = [{ name: 'core', path: '/repos/core', project: 'relie', mapped: true }];
+    let loops = [{ id: 1, name: 'Ship', steps: [{ id: 'plan', prompt: 'Make a plan' }] }];
+
+    const fetchImpl = async (url, init = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url, body });
+      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+
+      if (url === '/api/snapshot') {
+        return respond({ goals: [goal], sessions: [], approvals: [], pins: [], unseen: [] });
+      }
+      if (url === '/api/goals/50/detail') {
+        return respond({ goal, sessions: [], batches: [], plans: [], gates: [], tasks: [], notes: [] });
+      }
+      if (url === '/api/loops') {
+        return respond({ loops: loops.map((l) => ({ id: l.id, name: l.name, steps: l.steps.length })) });
+      }
+      if (url === '/api/skills') return respond({ skills: [{ name: 'test', description: 'Run tests' }] });
+      if (url === '/api/links') return respond({ links });
+      if (url === '/api/plugins') return respond({ plugins: [] });
+      if (url === '/api/projects') return respond({ projects: [{ name: 'relie' }] });
+      if (url === '/api/config' && method === 'GET') {
+        return respond({
+          links,
+          projects: [{ name: 'relie', description: 'Relie core' }],
+          loops,
+          settings: [],
+          notes: [],
+          reminders: [],
+          postmortems: [],
+          memories: [],
+          plans: [],
+        });
+      }
+      if (url === '/api/config/links' && method === 'POST') {
+        const created = { name: body.name, path: body.path, project: body.project ?? null, mapped: Boolean(body.project) };
+        links = [...links, created];
+        return respond({ item: created });
+      }
+      return respond({ ok: true });
+    };
+
+    class MockES {
+      close() {}
+    }
+
+    const root = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root);
+    const store = createStore({ fetchImpl, EventSourceImpl: MockES });
+    const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
+
+    try {
+      await flush(40);
+
+      // 1. Header Config button opens openConfigModal
+      const configBtn = root.querySelector('.app-header-controls [data-action="open-config"]');
+      assert.ok(configBtn, 'header Config button rendered');
+      assert.ok(configBtn.textContent.includes('Config'));
+      assert.ok(configBtn.textContent.includes('Ctrl+,'));
+      configBtn.click();
+      await flush(40);
+
+      assert.ok(shim.doc.body.querySelector('.config-modal'), 'config modal opened from header button');
+      assert.equal(shim.doc.body.querySelector('.config-main')?.getAttribute('data-section'), 'links');
+      assert.ok(requests.some((r) => r.method === 'GET' && r.url === '/api/config'));
+
+      shim.doc.body.querySelector('.modal-close').click();
+      await flush(15);
+      assert.equal(shim.doc.body.querySelector('.config-modal'), null, 'config modal closed');
+
+      // 2. Ctrl+, hotkey closes omnibar and opens Config modal
+      shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'k', ctrlKey: true }));
+      assert.equal(store.getState().omniOpen, true);
+      const commaEv = new shim.DomEvent('keydown', { key: ',', ctrlKey: true });
+      shim.win.dispatchEvent(commaEv);
+      await flush(40);
+
+      assert.equal(commaEv.defaultPrevented, true, 'Ctrl+, prevents default');
+      assert.equal(store.getState().omniOpen, false, 'Ctrl+, closes omnibar');
+      assert.ok(shim.doc.body.querySelector('.config-modal'), 'Ctrl+, opens config modal');
+
+      // 3. Mutating an item triggers onMutate -> refreshes snapshot, loops, completions, and goal detail
+      const beforeCount = requests.length;
+      shim.doc.body.querySelector('.config-pane-actions [data-action="add"]').click();
+      await flush(15);
+
+      const nameInput = shim.doc.body.querySelector('.config-form [name="name"]');
+      const pathInput = shim.doc.body.querySelector('.config-form [name="path"]');
+      assert.ok(nameInput && pathInput, 'link add form inputs rendered');
+      nameInput.value = 'web';
+      pathInput.value = '/repos/web';
+      shim.doc.body.querySelector('.config-form [data-action="submit"]').click();
+      await flush(50);
+
+      const after = requests.slice(beforeCount);
+      assert.ok(after.some((r) => r.method === 'POST' && r.url === '/api/config/links' && r.body.name === 'web'));
+      assert.ok(after.some((r) => r.method === 'GET' && r.url === '/api/snapshot'), 'onMutate refreshed snapshot');
+      assert.ok(after.some((r) => r.method === 'GET' && r.url === '/api/loops'), 'onMutate refreshed loops');
+      assert.ok(after.some((r) => r.method === 'GET' && r.url === '/api/skills'), 'onMutate refreshed completion skills');
+      assert.ok(after.some((r) => r.method === 'GET' && r.url === '/api/links'), 'onMutate refreshed completion links');
+      assert.ok(after.some((r) => r.method === 'GET' && r.url === '/api/plugins'), 'onMutate refreshed completion plugins');
+      assert.ok(after.some((r) => r.method === 'GET' && r.url === '/api/projects'), 'onMutate refreshed completion projects');
+      assert.ok(after.some((r) => r.method === 'GET' && r.url === '/api/goals/50/detail'), 'onMutate refreshed selected goal');
+      assert.ok(
+        store.getState().completionSources?.at?.some((item) => item.name === 'web'),
+        'completionSources updated with newly created link',
+      );
+    } finally {
+      destroy();
+      root.remove();
+    }
+  });
+
+  it('opens Config modal on loops section from Loop panel Manage loops button and refreshes attachable loops', async () => {
+    const requests = [];
+    const goal = { id: 60, title: 'Manage Loops Goal', project: 'relie', status: 'working', kind: 'goal' };
+    let loops = [];
+    let attachedLoop = null;
+
+    const fetchImpl = async (url, init = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url, body });
+      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+
+      if (url === '/api/snapshot') {
+        return respond({ goals: [goal], sessions: [], approvals: [], pins: [], unseen: [] });
+      }
+      if (url === '/api/goals/60/detail') {
+        return respond({ goal, loop: attachedLoop, sessions: [], batches: [], plans: [], gates: [], tasks: [], notes: [] });
+      }
+      if (url === '/api/loops') {
+        return respond({ loops: loops.map((l) => ({ id: l.id, name: l.name, steps: l.steps.length })) });
+      }
+      if (url === '/api/config' && method === 'GET') {
+        return respond({
+          links: [],
+          projects: [],
+          loops,
+          settings: [],
+          notes: [],
+          reminders: [],
+          postmortems: [],
+          memories: [],
+          plans: [],
+        });
+      }
+      if (url === '/api/config/loops' && method === 'POST') {
+        const created = { id: 7, name: body.name, description: body.description ?? '', steps: body.steps ?? [] };
+        loops = [...loops, created];
+        return respond({ item: created });
+      }
+      if (url === '/api/goals/60/loop' && method === 'POST') {
+        const tmpl = loops.find((l) => l.id === body.templateId);
+        attachedLoop = { templateId: tmpl.id, name: tmpl.name, currentStep: 0, stepsCount: tmpl.steps.length, state: {}, ledger: [] };
+        return respond({ loop: attachedLoop });
+      }
+      return respond({ ok: true });
+    };
+
+    class MockES {
+      close() {}
+    }
+
+    const root = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root);
+    const store = createStore({ fetchImpl, EventSourceImpl: MockES });
+    const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
+
+    try {
+      await flush(40);
+
+      // 1. Unattached loop panel offers Manage loops button that opens Config -> loops
+      const manageBtn = root.querySelector('.loop-panel [data-action="manage-loops"]');
+      assert.ok(manageBtn, 'Manage loops button rendered when no loop templates exist');
+      manageBtn.click();
+      await flush(40);
+
+      assert.ok(shim.doc.body.querySelector('.config-modal'), 'config modal opened');
+      assert.equal(shim.doc.body.querySelector('.config-main')?.getAttribute('data-section'), 'loops');
+
+      // 2. Create a loop template inside Config modal -> Loop panel refreshes with Attach button
+      shim.doc.body.querySelector('.config-pane-actions [data-action="add"]').click();
+      await flush(15);
+      const nameInput = shim.doc.body.querySelector('.config-form [name="name"]');
+      assert.ok(nameInput, 'loop name input rendered');
+      nameInput.value = 'Deploy';
+      shim.doc.body.querySelector('.config-form [data-step-action="add"]').click();
+      await flush(10);
+      const promptInput = shim.doc.body.querySelector('.config-form [data-step-field="prompt"]');
+      assert.ok(promptInput, 'loop step prompt rendered');
+      promptInput.value = 'Run deployment checks';
+      shim.doc.body.querySelector('.config-form [data-action="submit"]').click();
+      await flush(50);
+
+      assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/config/loops' && r.body.name === 'Deploy'));
+      shim.doc.body.querySelector('.modal-close').click();
+      await flush(15);
+
+      const attachBtn = root.querySelector('.loop-panel-attach');
+      assert.ok(attachBtn, 'new loop template appears in Loop panel after mutation');
+      assert.ok(attachBtn.textContent.includes('Attach Deploy (1 steps)'), attachBtn.textContent);
+
+      // 3. Attach the loop and verify Manage loops button remains available on attached loop panel
+      attachBtn.click();
+      await flush(40);
+      assert.equal(root.querySelector('.loop-panel-name')?.textContent, 'Deploy');
+      const attachedManageBtn = root.querySelector('.loop-panel [data-action="manage-loops"]');
+      assert.ok(attachedManageBtn, 'Manage loops button rendered on attached loop panel');
+      attachedManageBtn.click();
+      await flush(40);
+      assert.equal(shim.doc.body.querySelector('.config-main')?.getAttribute('data-section'), 'loops');
     } finally {
       destroy();
       root.remove();
