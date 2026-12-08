@@ -3,12 +3,25 @@ import { isEditableTarget } from './lib/keys.mjs';
 import { renderMarkdown } from './lib/markdown.mjs';
 import { createStore } from './lib/store.mjs';
 import { flattenBranches, renderCanvas } from './components/canvas.mjs';
+import {
+  GOAL_STATUS_FILTERS,
+  elapsedLabel,
+  filterGoals,
+  goalRows,
+  isClosed,
+  isRunning,
+  projectOptions,
+  sessionRows,
+  statusLabel,
+  statusText,
+  statusTone,
+} from './lib/goals.mjs';
 
 const POLL_MS = 1500;
-const LIVE = new Set(['running', 'working', 'starting']);
+const GOAL_SECTIONS = ['overview', 'sessions', 'batches', 'notes', 'tasks'];
 
 const sessionTitle = (s) => s?.shortTitle || s?.title || s?.id || '';
-const isLive = (s) => LIVE.has(String(s?.status ?? '').toLowerCase());
+const goalTitle = (g) => g?.shortTitle || g?.title || `Goal #${g?.id}`;
 
 function fuzzyScore(query, text) {
   const q = query.toLowerCase();
@@ -25,35 +38,92 @@ function fuzzyScore(query, text) {
   return 1;
 }
 
-/** Palette items: sessions and goals, ranked by fuzzy match, live/needing-you first on empty query. */
+/** Ctrl+K items: open goals and sessions, fuzzy-ranked; pinned and live work first on an empty query. */
 export function paletteItems(state, query) {
+  const pins = new Set((state.pins ?? []).map(Number));
   const items = [
-    ...(state.sessions ?? []).map((s) => ({ kind: 'session', id: s.id, label: sessionTitle(s), hint: s.status, live: isLive(s) })),
     ...(state.goals ?? [])
-      .filter((g) => !['done', 'dropped', 'closed'].includes(String(g.status)))
-      .map((g) => ({ kind: 'goal', id: g.id, label: `#${g.id} ${g.title ?? ''}`, hint: g.status, live: false })),
+      .filter((g) => g.kind !== 'group' && !isClosed(g.status))
+      .map((g) => ({ kind: 'goal', id: g.id, label: `#${g.id} ${goalTitle(g)}`, hint: g.project ? `@${g.project}` : statusLabel(g.status), boost: pins.has(Number(g.id)) ? 1 : 0 })),
+    ...(state.sessions ?? []).map((s) => ({ kind: 'session', id: s.id, label: sessionTitle(s), hint: statusLabel(s.status), boost: isRunning(s.status) ? 0.5 : 0 })),
   ];
   return items
-    .map((it) => ({ ...it, score: fuzzyScore(query, it.label) + (it.live ? 0.5 : 0) }))
+    .map((it) => ({ ...it, score: fuzzyScore(query, it.label) + it.boost }))
     .filter((it) => it.score > 0)
     .sort((a, b) => b.score - a.score)
     .slice(0, 40);
 }
 
+const loadPrefs = (win) => {
+  try {
+    return JSON.parse(win?.localStorage?.getItem('relie-web-prefs') ?? '{}') ?? {};
+  } catch {
+    return {};
+  }
+};
+
 export function createApp({ root, store = createStore(), doc = globalThis.document, win = globalThis.window } = {}) {
+  const prefs = loadPrefs(win);
   store.setState({
+    view: 'goal',
+    leftMode: prefs.leftMode ?? 'goals',
+    leftOpen: true,
+    focus: 'left',
+    filters: { project: 'all', status: 'active', grouped: true, query: '', ...(prefs.filters ?? {}) },
+    pins: [],
+    unseen: [],
+    goalDetail: null,
+    goalSection: 'overview',
     detail: null,
     tree: null,
     selectedBranchId: null,
-    railOpen: true,
+    compose: null,
+    models: null,
     paletteQuery: '',
     paletteIndex: 0,
     sending: false,
-    theme: win?.localStorage?.getItem('relie-theme') || 'navy',
+    theme: prefs.theme ?? 'navy',
+    toast: null,
   });
+  const savePrefs = () => {
+    const st = store.getState();
+    win?.localStorage?.setItem('relie-web-prefs', JSON.stringify({ leftMode: st.leftMode, filters: { ...st.filters, query: '' }, theme: st.theme }));
+  };
+  const toast = (text) => {
+    store.setState({ toast: text });
+    setTimeout(() => { if (store.getState().toast === text) store.setState({ toast: null }); }, 3500);
+  };
+  const call = async (path, body, method = 'POST') => {
+    try {
+      return await store.fetchJson(path, { method, body: JSON.stringify(body ?? {}) });
+    } catch (err) {
+      store.setState({ error: err.message });
+      throw err;
+    }
+  };
 
   // ---------- data ----------
-  const loadSelected = async () => {
+  const loadSnapshot = async () => {
+    try {
+      const snap = await store.fetchJson('/api/snapshot');
+      store.setState({ sessions: snap.sessions ?? [], goals: snap.goals ?? [], approvals: snap.approvals ?? [], pins: snap.pins ?? [], unseen: snap.unseen ?? [], error: null });
+    } catch (err) {
+      store.setState({ error: err.message });
+    }
+  };
+
+  const loadGoal = async () => {
+    const id = store.getState().selectedGoalId;
+    if (id == null) return;
+    try {
+      const detail = await store.fetchJson(`/api/goals/${id}/detail`);
+      if (store.getState().selectedGoalId === id) store.setState({ goalDetail: detail });
+    } catch (err) {
+      store.setState({ error: err.message });
+    }
+  };
+
+  const loadSession = async () => {
     const id = store.getState().selectedSessionId;
     if (!id) return;
     try {
@@ -61,79 +131,154 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         store.fetchJson(`/api/sessions/${encodeURIComponent(id)}`),
         store.fetchJson(`/api/tree/${encodeURIComponent(id)}`).catch(() => null),
       ]);
-      if (store.getState().selectedSessionId === id) store.setState({ detail, tree, error: null });
+      if (store.getState().selectedSessionId === id) store.setState({ detail, tree });
     } catch (err) {
       store.setState({ error: err.message });
     }
   };
 
-  const selectSession = (id) => {
-    store.setState({ selectedSessionId: id, detail: null, tree: null, selectedBranchId: null, paletteOpen: false });
-    win?.history?.replaceState?.(null, '', `#s=${encodeURIComponent(id)}`);
-    void loadSelected();
+  // ---------- navigation ----------
+  const setHash = (hash) => win?.history?.replaceState?.(null, '', hash);
+  const selectGoal = (goalId, { focus } = {}) => {
+    const same = store.getState().selectedGoalId === goalId && store.getState().view === 'goal';
+    store.setState({ selectedGoalId: goalId, view: 'goal', paletteOpen: false, ...(same ? {} : { goalDetail: null, goalSection: 'overview' }), ...(focus ? { focus } : {}) });
+    setHash(`#g=${goalId}`);
+    void loadGoal();
+  };
+  const openSession = (id) => {
+    const s = (store.getState().sessions ?? []).find((x) => x.id === id) ?? store.getState().goalDetail?.sessions?.find((x) => x.id === id);
+    store.setState({
+      selectedSessionId: id,
+      view: 'session',
+      detail: null,
+      tree: null,
+      selectedBranchId: null,
+      paletteOpen: false,
+      focus: 'right',
+      ...(s?.goalId != null ? { selectedGoalId: s.goalId } : {}),
+    });
+    setHash(`#s=${encodeURIComponent(id)}`);
+    void loadSession();
+    void call(`/api/sessions/${encodeURIComponent(id)}/seen`).catch(() => {});
     focusComposer();
   };
-
-  const selectGoal = (goalId) => {
-    const sessions = (store.getState().sessions ?? []).filter((s) => s.goalId === goalId);
-    store.setState({ selectedGoalId: goalId, paletteOpen: false });
-    if (sessions[0]) selectSession(sessions[0].id);
+  const back = () => {
+    const st = store.getState();
+    if (st.paletteOpen) return store.setState({ paletteOpen: false });
+    if (st.view === 'session' && st.selectedBranchId) return store.setState({ selectedBranchId: null });
+    if (st.view !== 'goal') {
+      if (st.selectedGoalId != null) return selectGoal(st.selectedGoalId, { focus: 'right' });
+      return store.setState({ view: 'goal', focus: 'left' });
+    }
+    if (st.focus === 'right') return store.setState({ focus: 'left' });
+  };
+  const openCompose = (goalId = null) => {
+    store.setState({ view: 'compose', compose: { goalId, engine: null, model: null, project: null }, focus: 'right', paletteOpen: false });
+    if (!store.getState().models) {
+      store.fetchJson('/api/models').then((m) => store.setState({ models: m ?? {} })).catch(() => store.setState({ models: {} }));
+    }
+    setTimeout(() => composeInput.focus?.(), 0);
   };
 
+  // ---------- goal actions (same API calls as the Ink cockpit) ----------
+  const currentGoal = () => {
+    const st = store.getState();
+    return st.goalDetail?.goal?.id === st.selectedGoalId ? { ...st.goalDetail.goal, ...(st.goals ?? []).find((g) => g.id === st.selectedGoalId) } : (st.goals ?? []).find((g) => g.id === st.selectedGoalId);
+  };
+  const goalAction = async (action, goal = currentGoal()) => {
+    if (!goal) return;
+    try {
+      if (action === 'pin') {
+        const res = await call(`/api/pins/${goal.id}`);
+        store.setState({ pins: res.pins ?? [] });
+        toast(res.action === 'pinned' ? `#${goal.id} pinned to MAIN` : `#${goal.id} unpinned`);
+        return;
+      }
+      if (action === 'autopilot') {
+        await call(`/api/goals/${goal.id}`, { autopilot: !goal.autopilot }, 'PATCH');
+        toast(`#${goal.id} autopilot ${goal.autopilot ? 'off' : 'on'}`);
+      } else if (action === 'pause') {
+        await call(`/api/goals/${goal.id}/pause`, { reason: 'paused from relie-web' });
+        toast(`#${goal.id} paused`);
+      } else if (action === 'resume') {
+        await call(`/api/goals/${goal.id}/resume`);
+        toast(`#${goal.id} resumed`);
+      } else if (action === 'done' || action === 'drop') {
+        const status = action === 'done' ? 'done' : 'dropped';
+        if (!win?.confirm?.(`Mark goal #${goal.id} "${goalTitle(goal)}" as ${status}?`)) return;
+        await call(`/api/goals/${goal.id}`, { status }, 'PATCH');
+        toast(`#${goal.id} ${status}`);
+      } else if (action === 'reopen') {
+        await call(`/api/goals/${goal.id}/reopen`, { reason: 'Reopened from relie-web' });
+        toast(`#${goal.id} reopened`);
+      }
+      await loadSnapshot();
+      await loadGoal();
+    } catch {
+      // error already shown
+    }
+  };
+
+  // ---------- session actions ----------
   const send = async ({ queue = false } = {}) => {
     const text = composer.value.trim();
-    if (!text || store.getState().sending) return;
     const id = store.getState().selectedSessionId;
+    if (!text || !id || store.getState().sending) return;
     store.setState({ sending: true });
     try {
-      if (id) {
-        await store.fetchJson(`/api/sessions/${encodeURIComponent(id)}/messages`, {
-          method: 'POST',
-          body: JSON.stringify(queue ? { prompt: text, queue: true } : { prompt: text }),
-        });
-      } else {
-        const res = await store.fetchJson('/api/sessions', { method: 'POST', body: JSON.stringify({ prompt: text }) });
-        if (res?.id) selectSession(res.id);
-      }
+      await call(`/api/sessions/${encodeURIComponent(id)}/messages`, queue ? { prompt: text, queue: true } : { prompt: text });
       composer.value = '';
-      store.appendOutput({ kind: queue ? 'queued' : 'sent', text: text.slice(0, 120) });
-      await store.refresh();
-      await loadSelected();
-    } catch (err) {
-      store.setState({ error: err.message });
+      await loadSession();
+    } catch {
+      // shown
     } finally {
       store.setState({ sending: false });
     }
   };
-
+  const startCompose = async () => {
+    const st = store.getState();
+    const prompt = composeInput.value.trim();
+    if (!prompt || st.sending) return;
+    const c = st.compose ?? {};
+    store.setState({ sending: true });
+    try {
+      const opts = { prompt, ...(c.engine ? { engine: c.engine } : {}), ...(c.model ? { model: c.model } : {}) };
+      const res = c.goalId != null
+        ? await call(`/api/goals/${c.goalId}/start`, opts)
+        : await call('/api/sessions', { ...opts, ...(c.project ? { project: c.project } : {}) });
+      composeInput.value = '';
+      await loadSnapshot();
+      const id = res?.id ?? res?.session?.id ?? res?.sessionId;
+      if (id) openSession(id);
+      else if (c.goalId != null) selectGoal(c.goalId, { focus: 'right' });
+    } catch {
+      // shown
+    } finally {
+      store.setState({ sending: false });
+    }
+  };
   const stop = async () => {
     const id = store.getState().selectedSessionId;
     if (!id) return;
-    try {
-      await store.fetchJson(`/api/sessions/${encodeURIComponent(id)}/stop`, { method: 'POST', body: '{}' });
-      await loadSelected();
-    } catch (err) {
-      store.setState({ error: err.message });
-    }
+    await call(`/api/sessions/${encodeURIComponent(id)}/stop`).catch(() => {});
+    await loadSession();
   };
-
   const answer = async (approval, allow, always = false) => {
-    try {
-      await store.fetchJson(`/api/approvals/${encodeURIComponent(approval.id)}`, {
-        method: 'POST',
-        body: JSON.stringify({ allow, always }),
-      });
-      await store.refresh();
-    } catch (err) {
-      store.setState({ error: err.message });
-    }
+    await call(`/api/approvals/${encodeURIComponent(approval.id)}`, { allow, always }).catch(() => {});
+    await loadSnapshot();
+  };
+  const addGoalNote = async (text) => {
+    const id = store.getState().selectedGoalId;
+    if (!text.trim() || id == null) return;
+    await call(`/api/goals/${id}/notes`, { text }).catch(() => {});
+    await loadGoal();
   };
 
-  // ---------- persistent DOM (so typing and scroll survive re-renders) ----------
+  // ---------- persistent inputs (typing survives re-renders) ----------
   const composer = h('textarea', {
     class: 'composer-input',
     rows: 3,
-    placeholder: 'Talk to the trunk…  Enter send · Shift+Enter newline · Ctrl+Enter queue',
+    placeholder: 'Message this session…  Enter send · Shift+Enter newline · Ctrl+Enter queue',
     onKeydown: (e) => {
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
@@ -141,37 +286,50 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       }
     },
   });
+  const composeInput = h('textarea', {
+    class: 'composer-input compose-big',
+    rows: 8,
+    placeholder: 'What should this session do?  Ctrl+Enter to start',
+    onKeydown: (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        void startCompose();
+      }
+    },
+  });
+  const searchInput = h('input', {
+    class: 'search-input',
+    placeholder: 'Filter…  ( / )',
+    onInput: (e) => store.setState((p) => ({ filters: { ...p.filters, query: e.target.value } })),
+    onKeydown: (e) => {
+      if (e.key === 'Escape' || e.key === 'Enter') { e.preventDefault(); searchInput.blur?.(); store.setState({ focus: 'left' }); }
+    },
+  });
   const focusComposer = () => setTimeout(() => composer.focus?.(), 0);
 
+  // ---------- layout ----------
   const regions = {
     header: h('header', { class: 'pane-header' }),
-    rail: h('nav', { class: 'pane-rail' }),
-    trunkHead: h('div', { class: 'pane-title' }),
+    leftHead: h('div', { class: 'left-head' }),
+    leftList: h('div', { class: 'left-list' }),
+    leftFoot: h('div', { class: 'left-foot' }),
+    goal: h('section', { class: 'pane-goal' }),
+    compose: h('section', { class: 'pane-compose' }),
+    chatHead: h('div', { class: 'pane-title' }),
     transcript: h('div', { class: 'transcript' }),
     approvals: h('div', { class: 'approvals' }),
     composerBar: h('div', { class: 'composer-bar' }),
-    canvas: h('main', { class: 'pane-canvas relie-dots-bg', 'aria-label': 'Branches' }),
+    canvas: h('section', { class: 'pane-canvas relie-dots-bg', 'aria-label': 'Branches' }),
     output: h('section', { class: 'pane-output', 'aria-label': 'Output' }),
     palette: h('div', { class: 'palette-host' }),
+    toast: h('div', { class: 'toast-host' }),
   };
-  const shell = h(
-    'div',
-    { class: 'shell-grid' },
-    regions.header,
-    regions.rail,
-    h(
-      'aside',
-      { class: 'pane-trunk', 'aria-label': 'Trunk' },
-      regions.trunkHead,
-      regions.transcript,
-      regions.approvals,
-      h('div', { class: 'composer' }, composer, regions.composerBar),
-    ),
-    regions.canvas,
-    regions.output,
-  );
+  const leftPane = h('nav', { class: 'pane-left' }, regions.leftHead, searchInput, regions.leftList, regions.leftFoot);
+  const chatPane = h('section', { class: 'pane-chat' }, regions.chatHead, regions.transcript, regions.approvals, h('div', { class: 'composer' }, composer, regions.composerBar));
+  const shell = h('div', { class: 'shell-grid' }, regions.header, leftPane, regions.goal, regions.compose, chatPane, regions.canvas, regions.output);
   mount(root, shell);
   root.appendChild(regions.palette);
+  root.appendChild(regions.toast);
 
   // ---------- renderers ----------
   const renderHeader = (st) =>
@@ -186,78 +344,364 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
           h('span', { class: 'brand-mark' }, '◉'),
           h('span', null, 'Relie'),
           h('span', { class: st.connected ? 'badge badge-ok' : 'badge' }, st.connected ? 'Live' : 'Offline'),
-          st.error ? h('span', { class: 'badge badge-apricot', title: st.error }, `⚠ ${st.error.slice(0, 80)}`) : null,
+          (st.approvals ?? []).length ? h('span', { class: 'badge badge-apricot' }, `${st.approvals.length} need you`) : null,
+          st.error ? h('span', { class: 'badge badge-apricot', title: st.error, onClick: () => store.setState({ error: null }) }, `⚠ ${String(st.error).slice(0, 80)}  ✕`) : null,
         ),
         h(
           'div',
           { class: 'header-actions' },
-          h('button', { type: 'button', class: 'btn', onClick: () => openPalette() }, 'Jump  Ctrl+K'),
-          h('button', { type: 'button', class: 'btn', onClick: () => store.setState({ railOpen: !st.railOpen }) }, 'Rail  Ctrl+B'),
-          h('button', { type: 'button', class: 'btn', onClick: () => newTrunk() }, 'New trunk  Ctrl+N'),
-          h(
-            'button',
-            {
-              type: 'button',
-              class: 'btn',
-              onClick: () => {
-                const theme = st.theme === 'navy' ? 'beige' : 'navy';
-                win?.localStorage?.setItem('relie-theme', theme);
-                store.setState({ theme });
-              },
-            },
-            st.theme === 'navy' ? '☀' : '☾',
-          ),
+          h('button', { type: 'button', class: 'btn', onClick: () => openPalette() }, 'Jump', h('kbd', null, 'Ctrl+K')),
+          h('button', { type: 'button', class: 'btn', onClick: () => openCompose(null) }, 'New session', h('kbd', null, 'Ctrl+N')),
+          h('button', { type: 'button', class: 'btn', onClick: () => store.setState({ leftOpen: !st.leftOpen }) }, 'List', h('kbd', null, 'Ctrl+B')),
+          h('button', { type: 'button', class: 'btn', title: 'Theme', onClick: () => { store.setState({ theme: st.theme === 'navy' ? 'beige' : 'navy' }); savePrefs(); } }, st.theme === 'navy' ? '☀' : '☾'),
         ),
       ),
     );
 
-  const renderRail = (st) => {
-    shell.classList?.toggle('rail-closed', !st.railOpen);
-    const sessions = [...(st.sessions ?? [])].sort((a, b) => Number(isLive(b)) - Number(isLive(a)));
-    const approvalsBySession = new Set((st.approvals ?? []).map((a) => a.sessionId));
-    const goals = (st.goals ?? []).filter((g) => !['done', 'dropped', 'closed'].includes(String(g.status)));
+  const goalVisible = (st) => filterGoals(st.goals, st.filters);
+  const leftOrder = (st) =>
+    st.leftMode === 'goals'
+      ? goalRows(goalVisible(st), st.pins, { grouped: st.filters.grouped && st.filters.project === 'all' }).order
+      : sessionRows(st.sessions, { query: st.filters.query }).order;
+
+  const statusChip = (status, ts, opts) => h('span', { class: `status status-${statusTone(opts?.unseen ? 'done' : status)}` }, statusText(status, ts, opts));
+
+  const renderLeft = (st) => {
+    shell.classList?.toggle('left-closed', !st.leftOpen);
+    leftPane.classList?.toggle('is-focused', st.focus === 'left');
+    const projects = projectOptions((st.goals ?? []).filter((g) => g.kind !== 'group'));
+    const visibleGoals = goalVisible(st);
+    const setFilter = (patch) => { store.setState((p) => ({ filters: { ...p.filters, ...patch } })); savePrefs(); };
     mount(
-      regions.rail,
+      regions.leftHead,
       h(
         'div',
-        { class: 'rail-body' },
-        h('div', { class: 'pane-title' }, h('span', null, 'Sessions'), h('span', null, String(sessions.length))),
-        ...sessions.map((s) =>
+        null,
+        h(
+          'div',
+          { class: 'left-tabs' },
+          h('button', { type: 'button', class: ['tab', st.leftMode === 'goals' ? 'is-active' : ''], onClick: () => { store.setState({ leftMode: 'goals' }); savePrefs(); } }, 'Goals', h('span', { class: 'tab-count' }, String(visibleGoals.length))),
+          h('button', { type: 'button', class: ['tab', st.leftMode === 'sessions' ? 'is-active' : ''], onClick: () => { store.setState({ leftMode: 'sessions' }); savePrefs(); } }, 'Sessions', h('span', { class: 'tab-count' }, String((st.sessions ?? []).length))),
+          h('span', { class: 'tab-hint' }, 'm'),
+        ),
+        st.leftMode === 'goals'
+          ? h(
+              'div',
+              { class: 'filter-row' },
+              h(
+                'select',
+                { class: 'select', title: 'Project (p)', onChange: (e) => setFilter({ project: e.target.value }) },
+                ...projects.map((p) => h('option', { value: p, ...(p === st.filters.project ? { selected: true } : {}) }, p === 'all' ? 'All projects' : p)),
+              ),
+              h(
+                'select',
+                { class: 'select', title: 'Status (s)', onChange: (e) => setFilter({ status: e.target.value }) },
+                ...GOAL_STATUS_FILTERS.map((s) => h('option', { value: s, ...(s === st.filters.status ? { selected: true } : {}) }, s)),
+              ),
+              h('button', { type: 'button', class: ['btn', 'btn-small', st.filters.grouped ? 'is-on' : ''], title: 'Group by project (g)', onClick: () => setFilter({ grouped: !st.filters.grouped }) }, st.filters.grouped ? '▤ grouped' : '≡ flat'),
+            )
+          : null,
+      ),
+    );
+
+    const pins = new Set((st.pins ?? []).map(Number));
+    const unseen = new Set(st.unseen ?? []);
+    const needsYou = new Set((st.approvals ?? []).map((a) => a.sessionId));
+    const cursorId = st.leftMode === 'goals' ? st.selectedGoalId : st.selectedSessionId;
+    let rows;
+    if (st.leftMode === 'goals') {
+      const unseenByGoal = new Map();
+      for (const s of st.sessions ?? []) if (s.goalId != null && unseen.has(s.id)) unseenByGoal.set(s.goalId, (unseenByGoal.get(s.goalId) ?? 0) + 1);
+      rows = goalRows(visibleGoals, st.pins, { grouped: st.filters.grouped && st.filters.project === 'all' }).rows.map((row) => {
+        if (row.type === 'header') return h('div', { class: ['group-header', row.isMain ? 'is-main' : ''] }, h('span', null, row.label), h('span', { class: 'tab-count' }, String(row.count)));
+        const g = row.goal;
+        const pinned = pins.has(Number(g.id));
+        const finished = unseenByGoal.get(g.id) ?? 0;
+        return h(
+          'div',
+          {
+            class: ['goal-row', g.id === cursorId ? 'is-active' : '', isClosed(g.status) ? 'is-closed' : ''],
+            dataset: { id: g.id },
+            onClick: () => selectGoal(g.id),
+            onDblclick: () => selectGoal(g.id, { focus: 'right' }),
+          },
+          h('button', { type: 'button', class: ['pin', pinned ? 'is-pinned' : ''], title: pinned ? 'Unpin from MAIN (P)' : 'Pin to MAIN (P)', onClick: (e) => { e.stopPropagation(); void goalAction('pin', g); } }, pinned ? '★' : '☆'),
           h(
-            'button',
-            { type: 'button', class: ['list-item', s.id === st.selectedSessionId ? 'is-active' : ''], onClick: () => selectSession(s.id), title: s.title },
-            h('span', { class: 'li-title' }, `${isLive(s) ? '● ' : ''}${sessionTitle(s)}`),
-            approvalsBySession.has(s.id) ? h('span', { class: 'badge badge-apricot' }, 'needs you') : h('span', { class: 'badge' }, s.status ?? ''),
+            'div',
+            { class: 'goal-main' },
+            h('div', { class: 'goal-title' }, h('span', { class: 'goal-id' }, `#${g.id}`), ' ', goalTitle(g)),
+            h(
+              'div',
+              { class: 'goal-meta' },
+              statusChip(g.status, g.lastActiveAt),
+              (pinned || !st.filters.grouped || st.filters.project !== 'all') && g.project ? h('span', { class: 'chip' }, `@${g.project}`) : null,
+              g.liveSessions > 0 ? h('span', { class: 'chip chip-run' }, `${g.liveSessions} live`) : null,
+              finished > 0 ? h('span', { class: 'chip chip-done' }, `✦ ${finished} finished`) : null,
+              g.gates > 0 ? h('span', { class: 'chip chip-wait' }, `${g.gates} gate${g.gates === 1 ? '' : 's'}`) : null,
+              g.autopilot ? h('span', { class: 'chip', title: 'Autopilot on' }, 'auto') : null,
+            ),
+          ),
+        );
+      });
+    } else {
+      rows = sessionRows(st.sessions, { query: st.filters.query }).rows.map((row) => {
+        if (row.type === 'header') return h('div', { class: 'group-header' }, h('span', null, row.label), h('span', { class: 'tab-count' }, String(row.count)));
+        const s = row.session;
+        return h(
+          'div',
+          { class: ['goal-row', s.id === cursorId ? 'is-active' : ''], dataset: { id: s.id }, onClick: () => openSession(s.id) },
+          h('span', { class: 'pin' }, isRunning(s.status) ? '●' : '○'),
+          h(
+            'div',
+            { class: 'goal-main' },
+            h('div', { class: 'goal-title' }, sessionTitle(s)),
+            h(
+              'div',
+              { class: 'goal-meta' },
+              statusChip(s.status, s.updatedAt, { unseen: unseen.has(s.id) }),
+              needsYou.has(s.id) ? h('span', { class: 'chip chip-wait' }, 'needs you') : null,
+              s.model || s.engine ? h('span', { class: 'chip' }, s.model || s.engine) : null,
+              s.goalId != null ? h('span', { class: 'chip' }, `#${s.goalId}`) : null,
+            ),
+          ),
+        );
+      });
+    }
+    mount(regions.leftList, h('div', null, ...(rows.length ? rows : [h('div', { class: 'empty' }, 'Nothing matches the current filter.')])));
+    const active = regions.leftList.querySelector?.('.goal-row.is-active');
+    active?.scrollIntoView?.({ block: 'nearest' });
+    mount(
+      regions.leftFoot,
+      h('div', null, st.leftMode === 'goals' ? 'j/k move · Enter open · P pin · n new session · a auto · m sessions' : 'j/k move · Enter open · m goals'),
+    );
+  };
+
+  const renderGoal = (st) => {
+    if (st.view !== 'goal') return;
+    const g = currentGoal();
+    if (!g) {
+      mount(
+        regions.goal,
+        h(
+          'div',
+          { class: 'empty big-empty' },
+          h('h2', null, 'Pick a goal'),
+          h('p', null, 'Choose a goal on the left, or press Ctrl+K to jump. Pin your core goals with ★ so they stay on top as MAIN.'),
+          h('button', { type: 'button', class: 'btn btn-primary', onClick: () => openCompose(null) }, 'New session'),
+        ),
+      );
+      return;
+    }
+    const d = st.goalDetail?.goal?.id === g.id ? st.goalDetail : null;
+    const pinned = (st.pins ?? []).map(Number).includes(Number(g.id));
+    const closed = isClosed(g.status);
+    const paused = Boolean(d?.loop?.state?.paused) || g.status === 'blocked';
+    const section = st.goalSection;
+    const act = (label, key, action, cls = '') => h('button', { type: 'button', class: `btn ${cls}`, onClick: () => void goalAction(action, g) }, label, h('kbd', null, key));
+
+    const sessionItem = (s) =>
+      h(
+        'div',
+        { class: 'goal-row', onClick: () => openSession(s.id) },
+        h('span', { class: 'pin' }, isRunning(s.status) ? '●' : '○'),
+        h(
+          'div',
+          { class: 'goal-main' },
+          h('div', { class: 'goal-title' }, sessionTitle(s)),
+          h('div', { class: 'goal-meta' }, statusChip(s.status, s.updatedAt, { unseen: (st.unseen ?? []).includes(s.id) }), s.model || s.engine ? h('span', { class: 'chip' }, s.model || s.engine) : null),
+        ),
+      );
+
+    let body;
+    if (!d) body = h('div', { class: 'empty' }, 'Loading…');
+    else if (section === 'overview') {
+      body = h(
+        'div',
+        { class: 'overview' },
+        d.blockedReason
+          ? h(
+              'div',
+              { class: 'banner banner-wait' },
+              h('strong', null, '◐ Paused: '),
+              d.blockedReason,
+              d.pending ? h('div', { class: 'banner-sub' }, `Pending ${d.pending.kind}: ${String(d.pending.text ?? '').slice(0, 200)}`) : null,
+              h('div', null, act('Resume', 'u', 'resume', 'btn-primary')),
+            )
+          : null,
+        h('div', { class: 'card' }, h('div', { class: 'card-title' }, 'Done when'), h('div', { class: 'md', html: renderMarkdown(g.doneWhen || '_Not set._') })),
+        g.rules ? h('div', { class: 'card' }, h('div', { class: 'card-title' }, 'Rules'), h('div', { class: 'md', html: renderMarkdown(g.rules) })) : null,
+        g.nonGoals ? h('div', { class: 'card' }, h('div', { class: 'card-title' }, 'Non-goals'), h('div', { class: 'md', html: renderMarkdown(g.nonGoals) })) : null,
+        d.gates.length
+          ? h('div', { class: 'card' }, h('div', { class: 'card-title' }, `Gates (${d.gates.length})`), ...d.gates.map((x) => h('div', { class: 'list-line' }, `▲ ${x.text}`)))
+          : null,
+        h(
+          'div',
+          { class: 'card' },
+          h('div', { class: 'card-title' }, `Recent sessions (${d.sessions.length})`),
+          ...d.sessions.slice(0, 6).map(sessionItem),
+          d.sessions.length === 0 ? h('div', { class: 'empty' }, 'No sessions yet. Press n to start one.') : null,
+        ),
+        d.notes.length
+          ? h('div', { class: 'card' }, h('div', { class: 'card-title' }, 'Latest notes'), ...d.notes.slice(0, 4).map((n) => h('div', { class: 'list-line' }, h('span', { class: 'faint' }, `${elapsedLabel(n.at, { ago: true })} · `), String(n.text ?? '').slice(0, 220))))
+          : null,
+      );
+    } else if (section === 'sessions') {
+      body = h('div', null, ...(d.sessions.length ? d.sessions.map(sessionItem) : [h('div', { class: 'empty' }, 'No sessions yet.')]));
+    } else if (section === 'batches') {
+      body = h(
+        'div',
+        null,
+        d.batchPlans ? h('div', { class: 'banner banner-wait' }, `${d.batchPlans} batch plan${d.batchPlans === 1 ? '' : 's'} waiting for approval.`) : null,
+        ...(d.batches.length
+          ? d.batches.map((b) => {
+              const tasks = b.tasks ?? [];
+              const done = tasks.filter((t) => ['done', 'merged', 'completed'].includes(t.status)).length;
+              return h(
+                'div',
+                { class: 'goal-row', onClick: () => b.sourceSessionId && b.sourceSessionId !== 'standalone' ? openSession(b.sourceSessionId) : null },
+                h('span', { class: 'pin' }, '⎇'),
+                h(
+                  'div',
+                  { class: 'goal-main' },
+                  h('div', { class: 'goal-title' }, `#${b.id} ${b.title ?? ''}`),
+                  h('div', { class: 'goal-meta' }, statusChip(b.status, b.updatedAt ?? b.createdAt), tasks.length ? h('span', { class: 'chip' }, `${done}/${tasks.length} tasks`) : null, b.integrationBranch ? h('span', { class: 'chip' }, b.integrationBranch) : null),
+                ),
+              );
+            })
+          : [h('div', { class: 'empty' }, 'No batches for this goal.')]),
+      );
+    } else if (section === 'notes') {
+      const noteInput = h('textarea', { class: 'composer-input', rows: 2, placeholder: 'Add a note to this goal…  Ctrl+Enter to save' });
+      noteInput.addEventListener?.('keydown', (e) => {
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void addGoalNote(noteInput.value); }
+      });
+      body = h(
+        'div',
+        null,
+        h('div', { class: 'note-add' }, noteInput, h('button', { type: 'button', class: 'btn btn-primary', onClick: () => addGoalNote(noteInput.value) }, 'Add note')),
+        ...d.notes.map((n) => h('div', { class: 'card' }, h('div', { class: 'faint' }, `${String(n.at ?? '').slice(0, 16).replace('T', ' ')}${n.session ? ` · ${n.session}` : ''}`), h('div', { class: 'md', html: renderMarkdown(n.text ?? '') }))),
+        d.totalNotes > d.notes.length ? h('div', { class: 'faint' }, `…and ${d.totalNotes - d.notes.length} older`) : null,
+      );
+    } else {
+      const open = d.tasks.filter((t) => !t.doneAt);
+      body = h(
+        'div',
+        null,
+        ...(d.tasks.length
+          ? [...open, ...d.tasks.filter((t) => t.doneAt)].map((t) => h('div', { class: ['list-line', t.doneAt ? 'is-closed' : ''] }, `${t.doneAt ? '☑' : '☐'} ${t.title ?? t.text ?? ''}`))
+          : [h('div', { class: 'empty' }, 'No tasks for this goal.')]),
+      );
+    }
+
+    mount(
+      regions.goal,
+      h(
+        'div',
+        { class: 'goal-view' },
+        h(
+          'div',
+          { class: 'goal-head' },
+          h(
+            'div',
+            { class: 'goal-head-title' },
+            pinned ? h('span', { class: 'main-badge' }, '★ MAIN') : null,
+            h('span', { class: 'goal-id' }, `#${g.id}`),
+            h('span', null, g.title ?? ''),
+          ),
+          h(
+            'div',
+            { class: 'goal-meta' },
+            statusChip(g.status, g.lastActiveAt),
+            g.project ? h('span', { class: 'chip' }, `@${g.project}`) : null,
+            h('span', { class: ['chip', g.autopilot ? 'chip-run' : ''] }, `autopilot ${g.autopilot ? 'on' : 'off'}`),
+            d?.loop?.name ? h('span', { class: 'chip' }, `loop: ${d.loop.name}`) : null,
+            h('span', { class: 'chip' }, `${g.sessions ?? d?.sessions?.length ?? 0} sessions`),
+          ),
+          h(
+            'div',
+            { class: 'goal-actions' },
+            h('button', { type: 'button', class: 'btn btn-primary', onClick: () => openCompose(g.id) }, 'New session', h('kbd', null, 'n')),
+            act(pinned ? 'Unpin' : 'Pin', 'P', 'pin'),
+            !closed ? act(g.autopilot ? 'Autopilot off' : 'Autopilot on', 'a', 'autopilot') : null,
+            !closed ? act(paused ? 'Resume' : 'Pause', 'u', paused ? 'resume' : 'pause') : null,
+            !closed ? act('Done', 'd', 'done') : null,
+            !closed ? act('Drop', 'x', 'drop', 'btn-danger') : null,
+            closed ? act('Reopen', 'r', 'reopen') : null,
           ),
         ),
-        h('div', { class: 'pane-title' }, h('span', null, 'Goals'), h('span', null, String(goals.length))),
-        ...goals.map((g) =>
-          h(
-            'button',
-            { type: 'button', class: ['list-item', g.id === st.selectedGoalId ? 'is-active' : ''], onClick: () => selectGoal(g.id), title: g.doneWhen ?? '' },
-            h('span', { class: 'li-title' }, `#${g.id} ${g.title ?? ''}`),
-            h('span', { class: 'badge' }, g.status ?? ''),
+        h(
+          'div',
+          { class: 'section-tabs' },
+          ...GOAL_SECTIONS.map((s, i) =>
+            h('button', { type: 'button', class: ['tab', s === section ? 'is-active' : ''], onClick: () => store.setState({ goalSection: s }) }, `${i + 1} ${s[0].toUpperCase()}${s.slice(1)}`,
+              s === 'sessions' && d ? h('span', { class: 'tab-count' }, String(d.sessions.length)) : null,
+              s === 'batches' && d ? h('span', { class: 'tab-count' }, String(d.batches.length)) : null,
+              s === 'notes' && d ? h('span', { class: 'tab-count' }, String(d.totalNotes)) : null,
+              s === 'tasks' && d ? h('span', { class: 'tab-count' }, String(d.tasks.filter((t) => !t.doneAt).length)) : null),
           ),
+        ),
+        h('div', { class: 'goal-body' }, body),
+      ),
+    );
+  };
+
+  const renderCompose = (st) => {
+    if (st.view !== 'compose') return;
+    const c = st.compose ?? {};
+    const goal = c.goalId != null ? (st.goals ?? []).find((g) => g.id === c.goalId) : null;
+    const models = st.models ?? {};
+    const engines = Object.keys(models).filter((k) => Array.isArray(models[k]));
+    const engine = c.engine ?? engines[0] ?? '';
+    const modelList = Array.isArray(models[engine]) ? models[engine] : [];
+    const projects = projectOptions(st.goals ?? []).filter((p) => p !== 'all' && p !== '(none)');
+    const setC = (patch) => store.setState((p) => ({ compose: { ...p.compose, ...patch } }));
+    mount(
+      regions.compose,
+      h(
+        'div',
+        { class: 'compose-view' },
+        h('div', { class: 'goal-head' }, h('div', { class: 'goal-head-title' }, goal ? `New session for #${goal.id} ${goalTitle(goal)}` : 'New session')),
+        h(
+          'div',
+          { class: 'filter-row compose-opts' },
+          engines.length
+            ? h('label', null, 'Engine ', h('select', { class: 'select', onChange: (e) => setC({ engine: e.target.value, model: null }) }, ...engines.map((e) => h('option', { value: e, ...(e === engine ? { selected: true } : {}) }, e))))
+            : null,
+          modelList.length
+            ? h('label', null, 'Model ', h('select', { class: 'select', onChange: (e) => setC({ model: e.target.value || null }) }, h('option', { value: '' }, 'default'), ...modelList.map((m) => h('option', { value: m.id ?? m, ...((m.id ?? m) === c.model ? { selected: true } : {}) }, m.label ?? m.id ?? m))))
+            : null,
+          !goal
+            ? h('label', null, 'Project ', h('select', { class: 'select', onChange: (e) => setC({ project: e.target.value || null }) }, h('option', { value: '' }, 'none'), ...projects.map((p) => h('option', { value: p, ...(p === c.project ? { selected: true } : {}) }, p))))
+            : null,
+        ),
+        composeInput,
+        h(
+          'div',
+          { class: 'composer-actions' },
+          h('button', { type: 'button', class: 'btn btn-primary', disabled: st.sending, onClick: () => startCompose() }, st.sending ? 'Starting…' : 'Start session', h('kbd', null, 'Ctrl+Enter')),
+          h('button', { type: 'button', class: 'btn', onClick: () => back() }, 'Cancel', h('kbd', null, 'Esc')),
         ),
       ),
     );
   };
 
   let lastTranscriptSession;
-  const renderTrunk = (st) => {
+  const renderChat = (st) => {
+    if (st.view !== 'session') return;
     const session = st.detail?.session ?? (st.sessions ?? []).find((s) => s.id === st.selectedSessionId);
+    const goal = session?.goalId != null ? (st.goals ?? []).find((g) => g.id === session.goalId) : null;
     mount(
-      regions.trunkHead,
+      regions.chatHead,
       h(
         'div',
-        { class: 'trunk-head' },
-        h('span', { class: 'li-title' }, session ? sessionTitle(session) : 'New trunk'),
-        session ? h('span', { class: isLive(session) ? 'badge badge-ok' : 'badge' }, session.status) : null,
-        session?.model ? h('span', { class: 'badge' }, session.model) : null,
+        { class: 'chat-head' },
+        goal ? h('button', { type: 'button', class: 'crumb', title: 'Back to goal (Esc / Ctrl+G)', onClick: () => selectGoal(goal.id, { focus: 'right' }) }, `← #${goal.id} ${goalTitle(goal)}`) : null,
+        h('span', { class: 'li-title chat-title' }, session ? sessionTitle(session) : 'Session'),
+        session ? statusChip(session.status, session.updatedAt) : null,
+        session?.model ? h('span', { class: 'chip' }, session.model) : null,
       ),
     );
 
-    // Transcript: keep the user's scroll position unless they were at the bottom.
     const el = regions.transcript;
     const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
     const turns = st.detail?.turns ?? [];
@@ -267,29 +711,19 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       h(
         'div',
         null,
-        !session ? h('div', { class: 'empty' }, h('p', null, 'Start a new trunk: type below and press Enter.'), h('p', null, 'Or pick a session on the left (Ctrl+K to jump).')) : null,
+        !st.detail ? h('div', { class: 'empty' }, 'Loading…') : null,
         ...turns.map((t) =>
-          h(
-            'div',
-            { class: `turn turn-${t.role === 'user' ? 'user' : 'agent'}` },
-            h('div', { class: 'turn-role' }, t.role === 'user' ? 'you' : 'trunk'),
-            h('div', { class: 'md', html: renderMarkdown(t.text ?? '') }),
-          ),
+          h('div', { class: `turn turn-${t.role === 'user' ? 'user' : 'agent'}` }, h('div', { class: 'turn-role' }, t.role === 'user' ? 'you' : (session?.engine ?? 'agent')), h('div', { class: 'md', html: renderMarkdown(t.text ?? '') })),
         ),
-        session && isLive(session) && activity
-          ? h(
-              'div',
-              { class: 'activity' },
-              h('div', { class: 'activity-step' }, `◌ ${activity.activeStep ?? 'working…'}`),
-              ...(activity.logs ?? []).slice(-8).map((l) => h('div', { class: 'output-line' }, l)),
-            )
+        session && isRunning(session.status) && activity
+          ? h('div', { class: 'activity' }, h('div', { class: 'activity-step' }, `◌ ${activity.activeStep ?? 'working…'}`), ...(activity.logs ?? []).slice(-8).map((l) => h('div', { class: 'output-line' }, l)))
           : null,
       ),
     );
     if (atBottom || lastTranscriptSession !== st.selectedSessionId) el.scrollTop = el.scrollHeight;
     lastTranscriptSession = st.selectedSessionId;
 
-    const pending = (st.approvals ?? []).filter((a) => !st.selectedSessionId || a.sessionId === st.selectedSessionId);
+    const pending = (st.approvals ?? []).filter((a) => a.sessionId === st.selectedSessionId);
     mount(
       regions.approvals,
       h(
@@ -312,15 +746,15 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         ),
       ),
     );
-
+    const live = session && isRunning(session.status);
     mount(
       regions.composerBar,
       h(
         'div',
         { class: 'composer-actions' },
-        h('button', { type: 'button', class: 'btn btn-primary', disabled: st.sending, onClick: () => send() }, st.sending ? 'Sending…' : session ? 'Send' : 'Start trunk'),
-        session && isLive(session) ? h('button', { type: 'button', class: 'btn', onClick: () => send({ queue: true }) }, 'Queue') : null,
-        session && isLive(session) ? h('button', { type: 'button', class: 'btn btn-danger', onClick: () => stop() }, 'Stop') : null,
+        h('button', { type: 'button', class: 'btn btn-primary', disabled: st.sending, onClick: () => send() }, st.sending ? 'Sending…' : 'Send', h('kbd', null, 'Enter')),
+        live ? h('button', { type: 'button', class: 'btn', onClick: () => send({ queue: true }) }, 'Queue', h('kbd', null, 'Ctrl+Enter')) : null,
+        live ? h('button', { type: 'button', class: 'btn btn-danger', onClick: () => stop() }, 'Stop') : null,
       ),
     );
   };
@@ -328,6 +762,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   const selectedBranch = (st) => flattenBranches(st.tree?.branches ?? []).find((r) => r.branch.id === st.selectedBranchId)?.branch ?? null;
 
   const renderCanvasPane = (st) => {
+    if (st.view !== 'session') return;
     const rows = flattenBranches(st.tree?.branches ?? []);
     const running = rows.filter((r) => r.branch.status === 'running').length;
     mount(
@@ -335,32 +770,19 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       h(
         'div',
         { class: 'canvas-wrap' },
-        h(
-          'div',
-          { class: 'pane-title canvas-title' },
-          h('span', null, 'Branches'),
-          h('span', null, st.tree ? `${rows.length} total · ${running} running · ↑↓ select · Enter pick up` : ''),
-        ),
+        h('div', { class: 'pane-title canvas-title' }, h('span', null, 'Branches'), h('span', null, st.tree ? `${rows.length} total · ${running} running · j/k select · Enter open` : '')),
         st.tree
           ? renderCanvas({ tree: st.tree, selectedId: st.selectedBranchId, onSelect: (b) => store.setState({ selectedBranchId: b.id }) })
-          : h('div', { class: 'empty' }, st.selectedSessionId ? 'Loading tree…' : 'Pick or start a trunk to see its branches.'),
+          : h('div', { class: 'empty' }, 'Loading…'),
       ),
     );
   };
 
   const renderOutput = (st) => {
+    if (st.view !== 'session') return;
     const b = selectedBranch(st);
     if (!b) {
-      const lines = st.output ?? [];
-      mount(
-        regions.output,
-        h(
-          'div',
-          { class: 'output-wrap' },
-          h('div', { class: 'pane-title' }, h('span', null, 'Output'), h('span', null, 'select a branch to see what it brought back')),
-          h('div', { class: 'pane-body' }, lines.length === 0 ? h('div', { class: 'output-line' }, 'Waiting for events…') : null, ...lines.slice(-50).map((e) => h('div', { class: 'output-line' }, `[${e.kind}] ${e.text}`))),
-        ),
-      );
+      mount(regions.output, h('div', { class: 'output-wrap' }, h('div', { class: 'pane-title' }, h('span', null, 'Output'), h('span', null, 'select a branch to see what it brought back'))));
       return;
     }
     const r = b.returned ?? {};
@@ -376,8 +798,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
           h(
             'span',
             { class: 'header-actions' },
-            b.sessionId ? h('button', { type: 'button', class: 'btn btn-primary', onClick: () => selectSession(b.sessionId) }, 'Pick up  ⏎') : null,
-            h('button', { type: 'button', class: 'btn', onClick: () => store.setState({ selectedBranchId: null }) }, 'Close  Esc'),
+            b.sessionId ? h('button', { type: 'button', class: 'btn btn-primary', onClick: () => openSession(b.sessionId) }, 'Open', h('kbd', null, 'Enter')) : null,
+            h('button', { type: 'button', class: 'btn', onClick: () => store.setState({ selectedBranchId: null }) }, 'Close', h('kbd', null, 'Esc')),
           ),
         ),
         h(
@@ -386,12 +808,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
           h(
             'div',
             { class: 'meta-row' },
-            h('span', { class: `badge status-badge-${b.status}` }, b.status),
-            r.engine ? h('span', { class: 'badge' }, r.engine) : null,
-            r.model ? h('span', { class: 'badge' }, r.model) : null,
-            r.branch ? h('span', { class: 'badge' }, `⎇ ${r.branch}`) : null,
-            b.startedAt ? h('span', { class: 'badge' }, `started ${String(b.startedAt).slice(0, 16).replace('T', ' ')}`) : null,
-            b.endedAt ? h('span', { class: 'badge' }, `ended ${String(b.endedAt).slice(0, 16).replace('T', ' ')}`) : null,
+            h('span', { class: `status status-${statusTone(b.status)}` }, b.status),
+            r.engine ? h('span', { class: 'chip' }, r.engine) : null,
+            r.model ? h('span', { class: 'chip' }, r.model) : null,
+            r.branch ? h('span', { class: 'chip' }, `⎇ ${r.branch}`) : null,
+            b.startedAt ? h('span', { class: 'chip' }, `started ${elapsedLabel(b.startedAt, { ago: true })}`) : null,
+            b.endedAt ? h('span', { class: 'chip' }, `ended ${elapsedLabel(b.endedAt, { ago: true })}`) : null,
           ),
           h('div', { class: 'md', html: renderMarkdown(r.summary || '_No report yet._') }),
         ),
@@ -399,16 +821,9 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     );
   };
 
-  const openPalette = () => {
-    store.setState({ paletteOpen: true, paletteQuery: '', paletteIndex: 0 });
-  };
-  const newTrunk = () => {
-    store.setState({ selectedSessionId: null, detail: null, tree: null, selectedBranchId: null });
-    win?.history?.replaceState?.(null, '', '#');
-    focusComposer();
-  };
-
+  const openPalette = () => store.setState({ paletteOpen: true, paletteQuery: '', paletteIndex: 0 });
   let paletteInput = null;
+  const choose = (it) => (it.kind === 'session' ? openSession(it.id) : selectGoal(it.id, { focus: 'right' }));
   const renderPalette = (st) => {
     if (!st.paletteOpen) {
       mount(regions.palette, h('div', null));
@@ -416,11 +831,10 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       return;
     }
     const items = paletteItems(st, st.paletteQuery);
-    const choose = (it) => (it.kind === 'session' ? selectSession(it.id) : selectGoal(it.id));
     if (!paletteInput) {
       paletteInput = h('input', {
         class: 'palette-input',
-        placeholder: 'Jump to a session or goal…',
+        placeholder: 'Jump to a goal or session…',
         onInput: (e) => store.setState({ paletteQuery: e.target.value, paletteIndex: 0 }),
         onKeydown: (e) => {
           const cur = store.getState();
@@ -446,12 +860,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
             { class: 'palette-list' },
             items.length === 0 ? h('div', { class: 'empty' }, 'No matches') : null,
             ...items.map((it, i) =>
-              h(
-                'button',
-                { type: 'button', class: ['list-item', i === st.paletteIndex ? 'is-active' : ''], onClick: () => choose(it) },
-                h('span', { class: 'li-title' }, `${it.kind === 'goal' ? '◎' : it.live ? '●' : '○'} ${it.label}`),
-                h('span', { class: 'badge' }, `${it.kind} · ${it.hint ?? ''}`),
-              ),
+              h('button', { type: 'button', class: ['list-item', i === st.paletteIndex ? 'is-active' : ''], onClick: () => choose(it) }, h('span', { class: 'li-title' }, `${it.kind === 'goal' ? '◎' : '○'} ${it.label}`), h('span', { class: 'badge' }, `${it.kind} · ${it.hint ?? ''}`)),
             ),
           ),
         ),
@@ -460,7 +869,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     setTimeout(() => paletteInput?.focus?.(), 0);
   };
 
-  // ---------- render loop (only re-render regions whose inputs changed) ----------
+  // ---------- render loop: re-render only regions whose inputs changed ----------
   const memo = {};
   const changed = (key, ...deps) => {
     const sig = JSON.stringify(deps);
@@ -471,57 +880,139 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   const render = () => {
     const st = store.getState();
     doc?.documentElement?.setAttribute?.('data-theme', st.theme);
-    if (changed('header', st.connected, st.error, st.railOpen, st.theme)) renderHeader(st);
-    if (changed('rail', st.sessions, st.goals, st.approvals, st.selectedSessionId, st.selectedGoalId, st.railOpen)) renderRail(st);
-    if (changed('trunk', st.detail, st.approvals, st.selectedSessionId, st.sending, st.sessions?.find((s) => s.id === st.selectedSessionId)?.status)) renderTrunk(st);
-    if (changed('canvas', st.tree, st.selectedBranchId, st.selectedSessionId)) renderCanvasPane(st);
-    if (changed('output', st.tree, st.selectedBranchId, st.output)) renderOutput(st);
-    if (changed('palette', st.paletteOpen, st.paletteQuery, st.paletteIndex, st.paletteOpen ? st.sessions : null)) renderPalette(st);
+    shell.dataset.view = st.view;
+    if (changed('header', st.connected, st.error, st.leftOpen, st.theme, st.approvals?.length)) renderHeader(st);
+    if (changed('left', st.goals, st.sessions, st.pins, st.unseen, st.approvals, st.filters, st.leftMode, st.selectedGoalId, st.selectedSessionId, st.leftOpen, st.focus)) renderLeft(st);
+    if (changed('goal', st.view, st.goalDetail, st.goalSection, st.pins, st.unseen, st.view === 'goal' ? (st.goals ?? []).find((g) => g.id === st.selectedGoalId) : null, st.selectedGoalId)) renderGoal(st);
+    if (changed('compose', st.view, st.compose, st.models, st.sending)) renderCompose(st);
+    if (changed('chat', st.view, st.detail, st.approvals, st.selectedSessionId, st.sending, st.goals?.length)) renderChat(st);
+    if (changed('canvas', st.view, st.tree, st.selectedBranchId)) renderCanvasPane(st);
+    if (changed('output', st.view, st.tree, st.selectedBranchId)) renderOutput(st);
+    if (changed('palette', st.paletteOpen, st.paletteQuery, st.paletteIndex)) renderPalette(st);
+    if (changed('toast', st.toast)) mount(regions.toast, st.toast ? h('div', { class: 'toast' }, st.toast) : h('div', null));
   };
   const unsubscribe = store.subscribe(render);
 
-  // ---------- keys ----------
+  // ---------- keyboard ----------
+  const moveLeft = (delta) => {
+    const st = store.getState();
+    const order = leftOrder(st);
+    if (!order.length) return;
+    const curId = st.leftMode === 'goals' ? st.selectedGoalId : st.selectedSessionId;
+    const idx = order.findIndex((x) => x.id === curId);
+    const next = order[Math.max(0, Math.min(order.length - 1, (idx < 0 ? -1 : idx) + delta))];
+    if (st.leftMode === 'goals') selectGoal(next.id);
+    else store.setState({ selectedSessionId: next.id });
+  };
   const onKeyDown = (e) => {
     const st = store.getState();
     const ctrl = e.ctrlKey || e.metaKey;
-    const key = String(e.key ?? '').toLowerCase();
-    if (ctrl && key === 'k') { e.preventDefault(); st.paletteOpen ? store.setState({ paletteOpen: false }) : openPalette(); return; }
-    if (ctrl && key === 'b') { e.preventDefault(); store.setState({ railOpen: !st.railOpen }); return; }
-    if (ctrl && key === 'n') { e.preventDefault(); newTrunk(); return; }
-    if (ctrl && key === 'r') { e.preventDefault(); void store.refresh(); void loadSelected(); return; }
+    const key = String(e.key ?? '');
+    const lower = key.toLowerCase();
+    if (ctrl && lower === 'k') { e.preventDefault(); st.paletteOpen ? store.setState({ paletteOpen: false }) : openPalette(); return; }
+    if (ctrl && lower === 'b') { e.preventDefault(); store.setState({ leftOpen: !st.leftOpen }); return; }
+    if (ctrl && lower === 'n') { e.preventDefault(); openCompose(st.view === 'goal' && st.focus === 'right' ? st.selectedGoalId : null); return; }
+    if (ctrl && lower === 'r') { e.preventDefault(); void loadSnapshot(); void loadGoal(); void loadSession(); return; }
+    if (ctrl && lower === 'g') { e.preventDefault(); if (st.selectedGoalId != null) selectGoal(st.selectedGoalId, { focus: 'right' }); return; }
     if (st.paletteOpen) return;
-    if (key === 'escape') {
-      if (st.selectedBranchId) store.setState({ selectedBranchId: null });
-      else if (doc?.activeElement === composer) composer.blur?.();
+    if (key === 'Escape') {
+      if (isEditableTarget(e.target)) { e.target.blur?.(); if (st.view === 'compose') back(); return; }
+      back();
       return;
     }
-    if (isEditableTarget(e.target)) return;
-    const rows = flattenBranches(st.tree?.branches ?? []);
-    const idx = rows.findIndex((r) => r.branch.id === st.selectedBranchId);
-    if (key === 'arrowdown' || key === 'j') { e.preventDefault(); const r = rows[Math.min(idx + 1, rows.length - 1)]; if (r) store.setState({ selectedBranchId: r.branch.id }); }
-    else if (key === 'arrowup' || key === 'k') { e.preventDefault(); const r = rows[Math.max(idx - 1, 0)]; if (r) store.setState({ selectedBranchId: r.branch.id }); }
-    else if (key === 'enter' && idx >= 0 && rows[idx].branch.sessionId) { e.preventDefault(); selectSession(rows[idx].branch.sessionId); }
-    else if (key === '/' || key === 'i') { e.preventDefault(); focusComposer(); }
+    if (isEditableTarget(e.target) || ctrl || e.altKey) return;
+
+    if (key === '/') { e.preventDefault(); store.setState({ focus: 'left', leftOpen: true }); searchInput.focus?.(); return; }
+    if (key === 'm') { store.setState({ leftMode: st.leftMode === 'goals' ? 'sessions' : 'goals' }); savePrefs(); return; }
+    if (key === 'h' || key === 'ArrowLeft') { store.setState({ focus: 'left' }); return; }
+    if (key === 'l' || key === 'ArrowRight') { store.setState({ focus: 'right' }); return; }
+
+    // Session view, right side: branches and the composer.
+    if (st.view === 'session' && st.focus === 'right') {
+      const rows = flattenBranches(st.tree?.branches ?? []);
+      const idx = rows.findIndex((r) => r.branch.id === st.selectedBranchId);
+      if (key === 'j' || key === 'ArrowDown') { e.preventDefault(); const r = rows[Math.min(idx + 1, rows.length - 1)]; if (r) store.setState({ selectedBranchId: r.branch.id }); return; }
+      if (key === 'k' || key === 'ArrowUp') { e.preventDefault(); const r = rows[Math.max(idx - 1, 0)]; if (r) store.setState({ selectedBranchId: r.branch.id }); return; }
+      if (key === 'Enter' && idx >= 0 && rows[idx].branch.sessionId) { e.preventDefault(); openSession(rows[idx].branch.sessionId); return; }
+      if (key === 'i') { e.preventDefault(); focusComposer(); return; }
+      return;
+    }
+
+    // Goal view, right side: sections.
+    if (st.view === 'goal' && st.focus === 'right' && /^[1-5]$/.test(key)) { store.setState({ goalSection: GOAL_SECTIONS[Number(key) - 1] }); return; }
+
+    // Left list navigation (also works while the goal view is focused).
+    if (key === 'j' || key === 'ArrowDown') { e.preventDefault(); moveLeft(1); return; }
+    if (key === 'k' || key === 'ArrowUp') { e.preventDefault(); moveLeft(-1); return; }
+    if (key === 'Enter') {
+      e.preventDefault();
+      if (st.leftMode === 'sessions' && st.selectedSessionId) openSession(st.selectedSessionId);
+      else if (st.selectedGoalId != null) selectGoal(st.selectedGoalId, { focus: 'right' });
+      return;
+    }
+    if (st.leftMode === 'goals' && st.view === 'goal' && st.selectedGoalId != null) {
+      const g = currentGoal();
+      const closed = isClosed(g?.status);
+      if (key === 'P') return void goalAction('pin');
+      if (key === 'n') return openCompose(st.selectedGoalId);
+      if (key === 'a' && !closed) return void goalAction('autopilot');
+      if (key === 'u' && !closed) return void goalAction(st.goalDetail?.blockedReason || g?.status === 'blocked' ? 'resume' : 'pause');
+      if (key === 'd' && !closed) return void goalAction('done');
+      if (key === 'x' && !closed) return void goalAction('drop');
+      if (key === 'r' && closed) return void goalAction('reopen');
+      if (key === 'g') { store.setState((p) => ({ filters: { ...p.filters, grouped: !p.filters.grouped } })); savePrefs(); return; }
+      if (key === 'p') {
+        const opts = projectOptions((st.goals ?? []).filter((x) => x.kind !== 'group'));
+        const next = opts[(opts.indexOf(st.filters.project) + 1) % opts.length];
+        store.setState((p) => ({ filters: { ...p.filters, project: next } }));
+        savePrefs();
+        toast(`Project: ${next}`);
+        return;
+      }
+      if (key === 's') {
+        const next = GOAL_STATUS_FILTERS[(GOAL_STATUS_FILTERS.indexOf(st.filters.status) + 1) % GOAL_STATUS_FILTERS.length];
+        store.setState((p) => ({ filters: { ...p.filters, status: next } }));
+        savePrefs();
+        toast(`Status: ${next}`);
+      }
+    }
   };
   win?.addEventListener?.('keydown', onKeyDown);
 
   // ---------- live data ----------
   store.connect('/api/events');
   let lastUpdated = null;
+  let lastGoalActive = null;
   const poll = setInterval(() => {
     const st = store.getState();
-    const s = (st.sessions ?? []).find((x) => x.id === st.selectedSessionId);
-    // Running sessions change activity without touching the DB, so poll them; otherwise follow updatedAt.
-    if (s && (isLive(s) || s.updatedAt !== lastUpdated)) {
-      lastUpdated = s.updatedAt;
-      void loadSelected();
+    if (st.view === 'session') {
+      const s = (st.sessions ?? []).find((x) => x.id === st.selectedSessionId);
+      if (s && (isRunning(s.status) || s.updatedAt !== lastUpdated)) {
+        lastUpdated = s.updatedAt;
+        void loadSession();
+      }
+    } else if (st.view === 'goal' && st.selectedGoalId != null) {
+      const g = (st.goals ?? []).find((x) => x.id === st.selectedGoalId);
+      const sig = `${g?.lastActiveAt}|${g?.status}|${g?.autopilot}`;
+      if (g && sig !== lastGoalActive) {
+        lastGoalActive = sig;
+        void loadGoal();
+      }
     }
   }, POLL_MS);
 
   render();
-  void store.refresh().then(() => {
-    const m = /#s=([^&]+)/.exec(win?.location?.hash ?? '');
-    if (m) selectSession(decodeURIComponent(m[1]));
+  void loadSnapshot().then(() => {
+    const hash = win?.location?.hash ?? '';
+    const s = /#s=([^&]+)/.exec(hash);
+    const g = /#g=(\d+)/.exec(hash);
+    if (s) openSession(decodeURIComponent(s[1]));
+    else if (g) selectGoal(Number(g[1]));
+    else {
+      const st = store.getState();
+      const first = goalRows(filterGoals(st.goals, st.filters), st.pins, { grouped: st.filters.grouped }).order[0];
+      if (first) selectGoal(first.id);
+    }
   });
 
   return () => {

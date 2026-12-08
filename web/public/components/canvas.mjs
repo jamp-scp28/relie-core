@@ -1,5 +1,5 @@
 /**
- * Branch canvas: the trunk session on the left, one outbound arc per branch labeled with its job,
+ * Branch canvas: the open session on the left, one outbound arc per branch labeled with its job,
  * and a return arc once the branch finished, carrying its status and metadata back to the parent.
  * Pure SVG built with createElementNS; no dependencies.
  */
@@ -7,7 +7,7 @@
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ROW_H = 64;
 const TOP = 44;
-const TRUNK_X = 56;
+const ROOT_X = 56;
 const DEPTH_X = 240;
 const LABEL_MAX = 54;
 
@@ -59,11 +59,11 @@ export function renderCanvas({ tree, selectedId = null, onSelect = () => {} }) {
   const rows = flattenBranches(tree?.branches ?? []);
   const maxDepth = rows.reduce((m, r) => Math.max(m, r.depth), 1);
   const height = Math.max(160, TOP + Math.max(rows.length, 1) * ROW_H + 24);
-  const width = TRUNK_X + maxDepth * DEPTH_X + 560;
-  const trunkY = TOP + ((Math.max(rows.length, 1) - 1) * ROW_H) / 2;
+  const width = ROOT_X + maxDepth * DEPTH_X + 560;
+  const rootY = TOP + ((Math.max(rows.length, 1) - 1) * ROW_H) / 2;
 
-  const pos = (row) => ({ x: TRUNK_X + rows[row].depth * DEPTH_X, y: TOP + row * ROW_H });
-  const parentPos = (row) => (rows[row].parentRow < 0 ? { x: TRUNK_X, y: trunkY } : pos(rows[row].parentRow));
+  const pos = (row) => ({ x: ROOT_X + rows[row].depth * DEPTH_X, y: TOP + row * ROW_H });
+  const parentPos = (row) => (rows[row].parentRow < 0 ? { x: ROOT_X, y: rootY } : pos(rows[row].parentRow));
 
   const defs = s(
     'defs',
@@ -120,13 +120,13 @@ export function renderCanvas({ tree, selectedId = null, onSelect = () => {} }) {
 
   const trunk = s(
     'g',
-    { class: 'trunk-node' },
-    s('circle', { cx: TRUNK_X, cy: trunkY, r: 14, class: 'trunk-dot' }),
-    s('text', { x: TRUNK_X, y: trunkY + 34, class: 'trunk-label', 'text-anchor': 'middle' }, 'trunk'),
+    { class: 'root-node' },
+    s('circle', { cx: ROOT_X, cy: rootY, r: 14, class: 'root-dot' }),
+    s('text', { x: ROOT_X, y: rootY + 34, class: 'root-label', 'text-anchor': 'middle' }, 'session'),
   );
 
   const empty = rows.length === 0
-    ? s('text', { x: TRUNK_X + 40, y: trunkY + 5, class: 'branch-meta' }, 'No branches yet. Ask the trunk to launch a batch or spawn a sub-session.')
+    ? s('text', { x: ROOT_X + 40, y: rootY + 5, class: 'branch-meta' }, 'No branches yet. Ask this session to launch a batch or spawn a sub-session.')
     : null;
 
   return s('svg', { class: 'tree-svg', width, height, viewBox: `0 0 ${width} ${height}` }, defs, ...arcs, trunk, ...nodes, empty);

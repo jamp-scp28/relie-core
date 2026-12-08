@@ -149,6 +149,8 @@ export function createStore({
     if (Array.isArray(payload.goals)) patch.goals = payload.goals;
     if (Array.isArray(payload.sessions)) patch.sessions = payload.sessions;
     if (Array.isArray(payload.approvals)) patch.approvals = payload.approvals;
+    if (Array.isArray(payload.pins)) patch.pins = payload.pins;
+    if (Array.isArray(payload.unseen)) patch.unseen = payload.unseen;
     if (Object.keys(patch).length > 0) setState(patch);
 
     if (payload.text || payload.message || payload.type) {

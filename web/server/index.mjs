@@ -1,7 +1,10 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createPinsStore, defaultPinsPath } from '../../src/app/pins.mjs';
+import { defaultSeenPath } from '../../src/app/seen.mjs';
 import { listGoals } from '../../src/infra/db/goals.mjs';
 import { listSessions } from '../../src/infra/db/sessions.mjs';
+import { createGoalRoutes, unseenSessionIds } from './goal-routes.mjs';
 import { startWebServer } from './http.mjs';
 import { createRoutes } from './routes.mjs';
 import { loadTree } from './tree.mjs';
@@ -11,14 +14,45 @@ export const PUBLIC_DIR = resolve(HERE, '..', 'public');
 const TREE_RE = /^\/api\/tree\/([^/]+)$/;
 
 /**
- * Boots relie-web: the local HTTP/SSE server, the `/api` routes, the tree route, and a
- * broadcaster that pushes `{sessions, goals, approvals}` snapshots over SSE when they change.
- * @returns {Promise<{url: string, port: number, token: string, close: () => Promise<void>}>}
+ * Boots relie-web: the local HTTP/SSE server, the `/api` routes, goal/pin/tree routes, and a
+ * broadcaster that pushes `{sessions, goals, approvals, pins, unseen}` snapshots over SSE on change.
+ * @returns {Promise<{url: string, port: number, token: string, loginUrl: string, close: () => Promise<void>}>}
  */
-export async function runWeb({ db, workspace, api, port = 0, host = '127.0.0.1', token, pollMs = 1500 } = {}) {
+export async function runWeb({
+  db,
+  workspace,
+  api,
+  port = 0,
+  host = '127.0.0.1',
+  token,
+  pollMs = 1500,
+  pinsFile = defaultPinsPath(),
+  seenFile = defaultSeenPath(),
+} = {}) {
   const routes = createRoutes({ api, db, workspace });
+  const goalRoutes = createGoalRoutes({ db, pinsFile, seenFile });
 
-  const handle = async ({ req, res, url, pathname, method, body, rawBody }) => {
+  const snapshot = async () => {
+    let approvals = [];
+    try {
+      const res = await api?.listApprovals?.();
+      approvals = Array.isArray(res) ? res : (res?.approvals ?? []);
+    } catch {
+      approvals = [];
+    }
+    const sessions = listSessions(db, { open: true, limit: 150 });
+    return {
+      sessions,
+      goals: listGoals(db),
+      approvals,
+      pins: createPinsStore({ file: pinsFile }).ids(),
+      unseen: unseenSessionIds(sessions, seenFile),
+    };
+  };
+
+  const handle = async (ctx) => {
+    const { req, res, url, pathname, method, body, rawBody } = ctx;
+    if (method === 'GET' && pathname === '/api/snapshot') return snapshot();
     const tree = method === 'GET' ? TREE_RE.exec(pathname) : null;
     if (tree) {
       const result = loadTree(db, decodeURIComponent(tree[1]));
@@ -29,6 +63,8 @@ export async function runWeb({ db, workspace, api, port = 0, host = '127.0.0.1',
       }
       return result;
     }
+    const extra = await goalRoutes(ctx);
+    if (extra !== false) return extra;
     // Attachments are raw bytes, not JSON.
     const payload = pathname === '/api/attachments' ? rawBody : body;
     return routes(req, res, url, payload);
@@ -42,22 +78,11 @@ export async function runWeb({ db, workspace, api, port = 0, host = '127.0.0.1',
     if (busy) return;
     busy = true;
     try {
-      let approvals = [];
-      try {
-        const res = await api?.listApprovals?.();
-        approvals = Array.isArray(res) ? res : (res?.approvals ?? []);
-      } catch {
-        approvals = [];
-      }
-      const snapshot = {
-        sessions: listSessions(db, { open: true, limit: 100 }),
-        goals: listGoals(db),
-        approvals,
-      };
-      const json = JSON.stringify(snapshot);
+      const snap = await snapshot();
+      const json = JSON.stringify(snap);
       if (json !== last) {
         last = json;
-        server.broadcast(null, snapshot);
+        server.broadcast(null, snap);
       }
     } catch {
       // A transient DB lock must not kill the broadcaster.

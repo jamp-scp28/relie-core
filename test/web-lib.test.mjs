@@ -16,6 +16,7 @@ import { escapeHtml, renderInline, renderMarkdown } from '../web/public/lib/mark
 import { createStore } from '../web/public/lib/store.mjs';
 import { paletteItems } from '../web/public/main.mjs';
 import { flattenBranches } from '../web/public/components/canvas.mjs';
+import { filterGoals, goalRows, projectOptions, sessionRows, statusText } from '../web/public/lib/goals.mjs';
 
 function createMockDocument() {
   class MockNode {
@@ -311,16 +312,19 @@ describe('web/public/lib/store.mjs', () => {
 });
 
 describe('web/public shell files', () => {
-  it('defines tokens in app.css, loads main.mjs in index.html, and lays out rail/trunk/canvas/output', () => {
+  it('defines tokens in app.css, loads main.mjs + layout.css, and lays out goals/main/side', () => {
     const html = readFileSync(join(process.cwd(), 'web/public/index.html'), 'utf8');
     const css = readFileSync(join(process.cwd(), 'web/public/app.css'), 'utf8');
+    const layout = readFileSync(join(process.cwd(), 'web/public/layout.css'), 'utf8');
 
     assert.ok(html.includes('./app.css'));
+    assert.ok(html.includes('./layout.css'));
     assert.ok(html.includes('./main.mjs'));
     assert.ok(css.includes('--color-paper: #e8dcc4'));
     assert.ok(css.includes('[data-theme="navy"]'));
-    assert.ok(css.includes('"rail trunk canvas"'));
-    assert.ok(css.includes('"rail trunk output"'));
+    assert.ok(layout.includes('"left main side"'));
+    assert.ok(layout.includes('[data-view="goal"]'));
+    assert.ok(!/trunk/i.test(html + layout));
   });
 
   it('flattens nested branches depth-first with parent rows', () => {
@@ -331,22 +335,68 @@ describe('web/public shell files', () => {
     assert.deepEqual(rows.map((r) => [r.branch.id, r.depth, r.parentRow]), [['a', 1, -1], ['a1', 2, 0], ['b', 1, -1]]);
   });
 
-  it('ranks palette items: matches first, live sessions ahead on an empty query, closed goals hidden', () => {
+  it('ranks palette items: pinned goals first on an empty query, matches first, closed goals hidden', () => {
     const state = {
+      pins: [7],
       sessions: [
         { id: 's1', title: 'idle chat', status: 'idle' },
-        { id: 's2', title: 'web ui trunk', status: 'running' },
+        { id: 's2', title: 'web ui', status: 'running' },
       ],
       goals: [
-        { id: 7, title: 'Relie-Core Imp', status: 'working' },
-        { id: 8, title: 'old thing', status: 'done' },
+        { id: 7, title: 'Relie-Core Imp', status: 'working', kind: 'goal' },
+        { id: 8, title: 'old thing', status: 'done', kind: 'goal' },
       ],
     };
     const empty = paletteItems(state, '');
-    assert.equal(empty[0].id, 's2');
+    assert.equal(empty[0].id, 7);
+    assert.equal(empty[1].id, 's2');
     assert.ok(!empty.some((it) => it.kind === 'goal' && it.id === 8));
-    const q = paletteItems(state, 'relie');
-    assert.equal(q[0].kind, 'goal');
-    assert.equal(q[0].id, 7);
+    const q = paletteItems(state, 'web');
+    assert.equal(q[0].id, 's2');
+  });
+});
+
+describe('web/public/lib/goals.mjs', () => {
+  const goals = [
+    { id: 1, title: 'A', project: 'alpha', status: 'working', kind: 'goal', lastActiveAt: '2026-12-01' },
+    { id: 2, title: 'B', project: 'beta', status: 'open', kind: 'goal', lastActiveAt: '2026-12-05' },
+    { id: 3, title: 'C', project: null, status: 'blocked', kind: 'goal', lastActiveAt: '2026-12-06' },
+    { id: 4, title: 'D', project: 'alpha', status: 'done', kind: 'goal', lastActiveAt: '2026-12-07' },
+    { id: 5, title: 'bucket', project: 'alpha', status: 'open', kind: 'group', lastActiveAt: '2026-12-07' },
+  ];
+
+  it('filters by project, status and query, sorted by last activity, groups excluded', () => {
+    assert.deepEqual(filterGoals(goals, { status: 'active' }).map((g) => g.id), [3, 2, 1]);
+    assert.deepEqual(filterGoals(goals, { project: 'alpha', status: 'all' }).map((g) => g.id), [1, 4]);
+    assert.deepEqual(filterGoals(goals, { project: '(none)' }).map((g) => g.id), [3]);
+    assert.deepEqual(filterGoals(goals, { status: 'closed' }).map((g) => g.id), [4]);
+    assert.deepEqual(filterGoals(goals, { status: 'all', query: 'beta' }).map((g) => g.id), [2]);
+    assert.deepEqual(projectOptions(goals), ['all', 'alpha', 'beta', '(none)']);
+  });
+
+  it('puts pinned goals under ★ MAIN in pin order, then groups by project with (no project) last', () => {
+    const active = filterGoals(goals, { status: 'active' });
+    const { rows, order } = goalRows(active, [1, 3]);
+    assert.deepEqual(rows.map((r) => (r.type === 'header' ? `[${r.label}]` : r.goal.id)), ['[★ MAIN]', 1, 3, '[@beta]', 2]);
+    assert.deepEqual(order.map((g) => g.id), [1, 3, 2]);
+    const flat = goalRows(active, [], { grouped: false });
+    assert.deepEqual(flat.rows.map((r) => r.goal?.id), [3, 2, 1]);
+  });
+
+  it('formats status text with glyphs and ages', () => {
+    const now = Date.parse('2026-12-08T12:00:00Z');
+    assert.equal(statusText('working', '2026-12-08T11:59:48Z', { now }), '● running 12s');
+    assert.equal(statusText('done', '2026-12-08T11:58:00Z', { now }), '◆ done 2m ago');
+    assert.equal(statusText('idle', '2026-12-08T11:00:00Z', { now }), '◦ idle');
+    assert.equal(statusText('idle', '2026-12-08T11:00:00Z', { now, unseen: true }), '✦ done 1h ago');
+  });
+
+  it('groups sessions by project, live first', () => {
+    const { order } = sessionRows([
+      { id: 'a', project: 'alpha', status: 'idle', updatedAt: '2026-12-08' },
+      { id: 'b', project: 'alpha', status: 'running', updatedAt: '2026-12-01' },
+      { id: 'c', project: null, status: 'idle', updatedAt: '2026-12-09' },
+    ]);
+    assert.deepEqual(order.map((s) => s.id), ['b', 'a', 'c']);
   });
 });
