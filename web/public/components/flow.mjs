@@ -14,13 +14,13 @@ export const KIND_STYLES = {
     badgeText: '#10B981',
   },
   batch_approved: {
-    border: '#10B981',
-    glow: 'none',
-    iconBg: 'rgba(16,185,129,0.14)',
-    iconColor: '#10B981',
+    border: '#06B6D4',
+    glow: '0 0 0 1px rgba(6,182,212,0.32), 0 0 16px -4px rgba(6,182,212,0.28)',
+    iconBg: 'rgba(6,182,212,0.16)',
+    iconColor: '#22D3EE',
     icon: 'layers',
-    badgeBg: 'rgba(16,185,129,0.14)',
-    badgeText: '#10B981',
+    badgeBg: 'rgba(6,182,212,0.16)',
+    badgeText: '#22D3EE',
   },
   batch_approval: {
     border: '#F59E0B',
@@ -77,13 +77,23 @@ export const KIND_STYLES = {
     badgeBg: 'rgba(139,92,246,0.16)',
     badgeText: '#D0BCFF',
   },
+  group: {
+    border: '#64748B',
+    dashed: true,
+    glow: 'none',
+    iconBg: 'rgba(100,116,139,0.16)',
+    iconColor: '#94A3B8',
+    icon: 'layers',
+    badgeBg: 'rgba(100,116,139,0.18)',
+    badgeText: '#CBD5E1',
+  },
 };
 
 export const EDGE_STYLES = {
-  batch_approved: { stroke: '#10B981', strokeWidth: 1.5, animated: false },
+  batch_approved: { stroke: '#06B6D4', strokeWidth: 1.5, animated: false },
   approved: { stroke: '#10B981', strokeWidth: 1.5, animated: false },
   done: { stroke: '#10B981', strokeWidth: 1.5, animated: false },
-  batch: { stroke: '#10B981', strokeWidth: 1.5, animated: false },
+  batch: { stroke: '#06B6D4', strokeWidth: 1.5, animated: false },
   batch_approval: { stroke: '#F59E0B', strokeWidth: 1.5, animated: true },
   needs_approval: { stroke: '#F59E0B', strokeWidth: 1.5, animated: true },
   approval: { stroke: '#F59E0B', strokeWidth: 1.5, animated: true },
@@ -234,8 +244,8 @@ export function OrchestratorNode({ id, data = {} }) {
         border: `1px ${st.dashed ? 'dashed' : 'solid'} ${st.border}`,
         borderRadius: '10px',
         boxShadow: st.glow,
-        minWidth: '188px',
-        maxWidth: '210px',
+        width: '220px',
+        boxSizing: 'border-box',
         padding: '8px 10px',
         cursor: 'pointer',
         position: 'relative',
@@ -329,13 +339,9 @@ export function OrchestratorNode({ id, data = {} }) {
                 },
                 data.badge,
               ),
-              data?.hint === false
-                ? null
-                : e(
-                    'span',
-                    { key: 'hint', className: 'flow-node-hint' },
-                    data?.hint ?? 'Open',
-                  ),
+              data?.hint
+                ? e('span', { key: 'hint', className: 'flow-node-hint' }, data.hint)
+                : null,
             ],
           )
         : null,

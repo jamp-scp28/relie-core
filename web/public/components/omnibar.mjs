@@ -8,6 +8,8 @@
  * so the title and message inputs are never detached and keep focus and caret while you type.
  */
 import { h, mount } from '../lib/h.mjs';
+import { applyCompletion, getSuggestions } from '../lib/completions.mjs';
+import { handleImagePasteEvent } from '../lib/paste-image.mjs';
 
 export const DRAFT_KEY = 'relie-web-omnibar';
 export const TYPE_LABELS = { goal: 'Goal + chat', chat: 'Chat only', session: 'Session for goal' };
@@ -99,6 +101,9 @@ export function resolveOmnibarKey(event) {
 export function createOmnibar(host, handlers) {
   let ctx = null;
   let wasOpen = false;
+  let sources = { slash: [], at: [] };
+  let completionSel = 0;
+  let completionDismissedStart = -1;
 
   const title = h('input', {
     class: 'omni-title',
@@ -108,15 +113,42 @@ export function createOmnibar(host, handlers) {
   const message = h('textarea', {
     class: 'omni-message',
     rows: 4,
-    placeholder: 'What should it do?   Enter to create · Shift+Enter newline · Esc keeps the draft',
-    onInput: (e) => handlers.onDraft({ message: e.target.value }),
+    placeholder: 'What should it do?   Enter to create · Shift+Enter newline · / skills · @ mentions',
+    onInput: (e) => {
+      handlers.onDraft({ message: e.target.value });
+      completionSel = 0;
+      const tok = currentCompletion().token;
+      if (!tok || tok.start !== completionDismissedStart) completionDismissedStart = -1;
+      renderCompletions();
+    },
+    onKeyup: (ev) => {
+      if (ev?.key === 'ArrowLeft' || ev?.key === 'ArrowRight' || ev?.key === 'Home' || ev?.key === 'End') renderCompletions();
+    },
+    onClick: () => renderCompletions(),
+    onPaste: (ev) => {
+      handleImagePasteEvent(ev, {
+        input: message,
+        onStart: () => {
+          completionSel = 0;
+          completionDismissedStart = -1;
+          renderCompletions();
+        },
+        onUploaded: () => {
+          handlers.onDraft({ message: String(message.value ?? '') });
+          completionSel = 0;
+          renderCompletions();
+        },
+        onError: (err) => handlers.onPasteError?.(err?.message ?? String(err)),
+      });
+    },
   });
   const headEl = h('div', { class: 'omni-head' });
   const chipsEl = h('div', { class: 'omni-chips' });
+  const completionsEl = h('div', { class: 'omni-completions', role: 'listbox' });
   const errorEl = h('div', { class: 'omni-error' });
   const footEl = h('div', { class: 'omni-foot' });
   const matchesEl = h('div', { class: 'omni-matches' });
-  const dialog = h('div', { class: 'omnibar', role: 'dialog', 'aria-label': 'New goal or chat' }, headEl, chipsEl, title, message, errorEl, footEl, matchesEl);
+  const dialog = h('div', { class: 'omnibar', role: 'dialog', 'aria-label': 'New goal or chat' }, headEl, chipsEl, title, message, completionsEl, errorEl, footEl, matchesEl);
   const overlay = h('div', { class: 'palette-overlay', style: { display: 'none' } }, dialog);
   overlay.addEventListener?.('mousedown', (e) => {
     if (e.target === overlay) handlers.onClose();
@@ -130,8 +162,112 @@ export function createOmnibar(host, handlers) {
     if (doc?.activeElement !== title && doc?.activeElement !== message) message.focus?.();
   };
 
+  const getCaret = () =>
+    typeof message.selectionStart === 'number' ? message.selectionStart : String(message.value ?? '').length;
+  const currentCompletion = () =>
+    getSuggestions(String(message.value ?? ''), getCaret(), sources, { dismissedStart: completionDismissedStart });
+
+  const renderCompletions = () => {
+    if (!ctx || !ctx.open) return;
+    const { token, items } = currentCompletion();
+    if (!token || items.length === 0) {
+      completionsEl.replaceChildren?.();
+      return;
+    }
+    if (completionSel >= items.length) completionSel = 0;
+    if (completionSel < 0) completionSel = items.length - 1;
+    const label = token.trigger === '/' ? 'Skills' : 'Mentions (plugins, repos, projects)';
+    mount(
+      completionsEl,
+      h(
+        'div',
+        { class: 'omni-completions-panel' },
+        h(
+          'div',
+          { class: 'omni-completions-head' },
+          h('span', { class: 'omni-completions-title' }, label),
+          h('span', { class: 'omni-completions-hint' }, '↑/↓ pick · Tab/Enter insert · Esc close'),
+        ),
+        h(
+          'div',
+          { class: 'omni-completions-list' },
+          ...items.map((item, idx) =>
+            h(
+              'button',
+              {
+                type: 'button',
+                role: 'option',
+                'aria-selected': idx === completionSel ? 'true' : 'false',
+                class: ['omni-completion-item', idx === completionSel ? 'is-selected' : ''],
+                onMousedown: (ev) => ev?.preventDefault?.(),
+                onClick: () => acceptCompletion(idx),
+              },
+              h('span', { class: 'omni-completion-name' }, `${token.trigger}${item.name}`),
+              item.hint ? h('span', { class: 'omni-completion-desc' }, item.hint) : null,
+            ),
+          ),
+        ),
+      ),
+    );
+  };
+
+  const acceptCompletion = (index = completionSel) => {
+    const { token, items } = currentCompletion();
+    if (!token || items.length === 0) return false;
+    const picked = items[Math.max(0, Math.min(items.length - 1, index))];
+    if (!picked) return false;
+    const { text, caret } = applyCompletion(String(message.value ?? ''), token, picked);
+    message.value = text;
+    message.setAttribute?.('value', text);
+    if (typeof message.setSelectionRange === 'function') {
+      try {
+        message.setSelectionRange(caret, caret);
+      } catch {
+        // Ignore on non-selectable mocks.
+      }
+    } else {
+      message.selectionStart = caret;
+      message.selectionEnd = caret;
+    }
+    completionSel = 0;
+    completionDismissedStart = -1;
+    renderCompletions();
+    handlers.onDraft({ message: text });
+    message.focus?.();
+    return true;
+  };
+
   const onKey = (e) => {
     if (!ctx?.open) return;
+    const { token, items } = currentCompletion();
+    const popupOpen = Boolean(token && items.length > 0);
+    if (popupOpen) {
+      if (e.key === 'ArrowDown' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        completionSel = (completionSel + 1) % items.length;
+        renderCompletions();
+        return;
+      }
+      if (e.key === 'ArrowUp' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        completionSel = (completionSel - 1 + items.length) % items.length;
+        renderCompletions();
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey)) {
+        e.preventDefault();
+        e.stopPropagation?.();
+        acceptCompletion(completionSel);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation?.();
+        completionDismissedStart = token.start;
+        renderCompletions();
+        return;
+      }
+    }
     const act = resolveOmnibarKey(e);
     if (act) {
       e.preventDefault();
@@ -224,9 +360,15 @@ export function createOmnibar(host, handlers) {
 
   function render(next) {
     ctx = next;
+    if (next.completionSources) {
+      sources = { slash: next.completionSources.slash ?? [], at: next.completionSources.at ?? [] };
+    }
     overlay.style.display = ctx.open ? '' : 'none';
     if (!ctx.open) {
       wasOpen = false;
+      completionSel = 0;
+      completionDismissedStart = -1;
+      completionsEl.replaceChildren?.();
       return;
     }
     const d = ctx.draft;
@@ -287,11 +429,12 @@ export function createOmnibar(host, handlers) {
       wasOpen = true;
       setTimeout(() => focusTarget().focus?.(), 0);
     }
+    renderCompletions();
   }
 
   return {
     render,
     focus: () => setTimeout(() => focusTarget().focus?.(), 0),
-    elements: { title, message, overlay },
+    elements: { title, message, overlay, completions: completionsEl },
   };
 }

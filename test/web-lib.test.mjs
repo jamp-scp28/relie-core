@@ -503,4 +503,83 @@ describe('web/public/components/omnibar.mjs', () => {
       assert.equal(message.value, 'half typed more');
     });
   });
+
+  it('supports / and \\ skill completions and @ plugin/repo/project completions from the omnibar message', () => {
+    withMockDocument(() => {
+      const host = document.createElement('div');
+      const drafts = [];
+      const submitted = [];
+      const bar = createOmnibar(host, {
+        onDraft: (p) => drafts.push(p),
+        onSubmit: () => submitted.push(true),
+        onClose: () => {},
+        onOpenMatch: () => {},
+        onMatchIndex: () => {},
+        onPasteError: () => {},
+      });
+      const completionSources = {
+        slash: [{ name: 'flowmap', hint: 'Map code execution flows.' }],
+        at: [
+          { name: 'github', hint: 'plugin · github' },
+          { name: 'relie-core', hint: 'repo · C:/repos/relie-core' },
+          { name: 'relie', hint: 'project' },
+        ],
+      };
+      const findAll = (root, pred, out = []) => {
+        if (!root) return out;
+        if (pred(root)) out.push(root);
+        for (const c of root.childNodes ?? []) findAll(c, pred, out);
+        return out;
+      };
+      const render = (draft) => {
+        bar.render({ open: true, draft: { ...emptyDraft(), type: 'chat', ...draft }, models: {}, goals: [], projects: [], loops: [], completionSources });
+        const m = bar.elements.message;
+        m.selectionStart = m.value.length;
+        m.selectionEnd = m.value.length;
+      };
+
+      // Backslash triggers skill completion and Enter accepts it (inserting the normalized `/name `).
+      render({ message: '\\fl' });
+      const messageEl = bar.elements.message;
+      messageEl.listeners.input.forEach((fn) => fn({ target: messageEl }));
+      const skillItems = findAll(bar.elements.completions, (n) => n.className === 'omni-completion-item' || String(n.className ?? '').split(/\s+/).includes('omni-completion-item'));
+      assert.equal(skillItems.length, 1);
+
+      const acceptKey = { preventDefault() { acceptKey.prevented = true; }, stopPropagation() { acceptKey.stopped = true; }, target: messageEl, key: 'Enter' };
+      messageEl.listeners.keydown.forEach((fn) => fn(acceptKey));
+      assert.equal(acceptKey.prevented, true);
+      assert.equal(messageEl.value, '/flowmap ');
+      assert.ok(drafts.some((p) => p.message === '/flowmap '));
+
+      // Typing @ suggests plugins, repos, and projects; clicking inserts the mention.
+      render({ message: '/flowmap check @' });
+      messageEl.listeners.input.forEach((fn) => fn({ target: messageEl }));
+      const mentionItems = findAll(bar.elements.completions, (n) => String(n.className ?? '').split(/\s+/).includes('omni-completion-item'));
+      assert.equal(mentionItems.length, 3);
+
+      // Escape dismisses only the popup (omnibar stays open via onClose not called).
+      let closed = 0;
+      const closeTracked = createOmnibar(host, {
+        onDraft: () => {},
+        onSubmit: () => {},
+        onClose: () => { closed++; },
+        onOpenMatch: () => {},
+        onMatchIndex: () => {},
+        onPasteError: () => {},
+      });
+      closeTracked.render({ open: true, draft: { ...emptyDraft(), type: 'chat', message: '/flowmap check @' }, models: {}, goals: [], projects: [], loops: [], completionSources });
+      const cm = closeTracked.elements.message;
+      cm.selectionStart = cm.value.length;
+      cm.selectionEnd = cm.value.length;
+      cm.listeners.input.forEach((fn) => fn({ target: cm }));
+      assert.ok(findAll(closeTracked.elements.completions, (n) => String(n.className ?? '').split(/\s+/).includes('omni-completion-item')).length > 0);
+      const esc = { preventDefault() { esc.prevented = true; }, stopPropagation() { esc.stopped = true; }, target: cm, key: 'Escape' };
+      cm.listeners.keydown.forEach((fn) => fn(esc));
+      assert.equal(esc.prevented, true);
+      assert.equal(closed, 0, 'Escape should dismiss the popup, not close the omnibar');
+      assert.equal(findAll(closeTracked.elements.completions, (n) => String(n.className ?? '').split(/\s+/).includes('omni-completion-item')).length, 0);
+
+      assert.equal(submitted.length, 0, 'accepting a completion must not submit the omnibar');
+    });
+  });
 });

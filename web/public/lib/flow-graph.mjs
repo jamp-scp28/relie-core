@@ -8,9 +8,18 @@
 import { isRunning, statusLabel } from './goals.mjs';
 
 const TIER_Y = [10, 115, 230, 335];
-const TIER_STEP_X = [240, 240, 205, 205];
 const CENTER_X = 250;
-const MIN_GAP_X = 205;
+
+/** Card width rendered by components/flow.mjs; layout slots must stay wider than this. */
+export const NODE_W = 220;
+const SLOT_W = 248;
+const ROW_H = 200;
+const GRID_COLS = 4;
+const LINE_MAX_W = 6 * SLOT_W;
+/** Independent sessions beyond this collapse into one expandable group node. */
+export const GROUP_LIMIT = 5;
+export const SESSION_GROUP_ID = 'group-sessions';
+const FINISHED_BATCH_STATUSES = new Set(['merged', 'done', 'completed', 'pr_open', 'cancelled', 'canceled']);
 
 const DONE_STATUSES = new Set(['done', 'completed', 'finished', 'idle', 'closed', 'merged', 'pr_open', 'approved', 'passed']);
 const PENDING_STATUSES = new Set(['pending', 'queued', 'waiting', 'paused', 'blocked', 'review', 'reviewing', 'planned', 'draft', 'failed', 'error', 'conflict', 'cancelled', 'canceled', 'dropped']);
@@ -18,6 +27,7 @@ const DRAFT_BATCH_STATUSES = new Set(['draft', 'pending', 'awaiting_approval', '
 
 const COLORS = {
   emerald: '#10B981',
+  cyan: '#06B6D4',
   amber: '#F59E0B',
   blue: '#3B82F6',
   slate: '#64748B',
@@ -103,8 +113,18 @@ function makeEdge({ id, source, target, label = undefined, animated = false, col
   return edge;
 }
 
+/** Expand/collapse button; its ref carries the current state so the host can flip it. */
+function toggleAction(nodeId, open, count, noun = 'sessions') {
+  return {
+    id: 'toggle',
+    label: open ? `Hide ${noun}` : `Show ${count} ${noun}`,
+    tone: 'neutral',
+    ref: { type: 'toggle', id: nodeId, expanded: open },
+  };
+}
+
 function sessionActions(s, pendingApprovals) {
-  const actions = [{ id: 'open', label: 'Open', tone: 'neutral' }];
+  const actions = [];
   if (pendingApprovals.length > 0) {
     actions.unshift(
       { id: 'approve', label: 'Allow', tone: 'primary' },
@@ -119,7 +139,7 @@ function sessionActions(s, pendingApprovals) {
 
 function batchActions(b) {
   const s = String(b?.status ?? '').trim().toLowerCase();
-  const actions = [{ id: 'open', label: 'Open', tone: 'neutral' }];
+  const actions = [];
   if (s === 'blocked' || s === 'conflict') {
     actions.push({ id: 'resolve', label: 'Resolve', tone: 'warn' });
   } else if (s === 'done' || s === 'completed' || s === 'reviewing') {
@@ -180,7 +200,8 @@ function resolveBatchPlans(detail) {
  * @param {{ goal?: object | null, detail?: object | null, approvals?: Array<object> }} [input]
  * @returns {{ nodes: Array<object>, edges: Array<object> }}
  */
-export function buildFlowGraph({ goal = null, detail = null, approvals = [] } = {}) {
+export function buildFlowGraph({ goal = null, detail = null, approvals = [], expanded = {} } = {}) {
+  const isOpen = (id, fallback) => (typeof expanded?.[id] === 'boolean' ? expanded[id] : fallback);
   const resolvedGoal = goal ?? detail?.goal ?? null;
   if (!resolvedGoal && !detail) {
     return { nodes: [], edges: [] };
@@ -297,9 +318,30 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [] } = 
   );
   if (mainSession) nodeIdBySessionId.set(mainSession.id, mainNode.id);
 
-  // --- Tier 1+: Independent root sessions ---
+  // --- Tier 1+: Independent root sessions (grouped past GROUP_LIMIT) ---
   const independentSessions = rootSessions.filter((s) => s.id !== mainSession?.id);
-  for (const s of independentSessions) {
+  const hostIds = new Set([
+    ...batches.map((b) => b?.sourceSessionId),
+    ...plans.map((p) => p?.sessionId),
+    ...gates.map((g) => g?.session),
+    ...sessions.map((s) => s?.parentId),
+  ].filter(Boolean));
+  const mustShow = (s) => hostIds.has(s.id) || isRunning(s.status) || approvalsBySession.has(String(s.id));
+  const groupOpen = isOpen(SESSION_GROUP_ID, false);
+  let shownIndependent = independentSessions;
+  let hiddenIndependent = [];
+  if (independentSessions.length > GROUP_LIMIT && !groupOpen) {
+    shownIndependent = [];
+    let spare = GROUP_LIMIT - 1;
+    for (const s of independentSessions) {
+      if (mustShow(s)) shownIndependent.push(s);
+      else if (spare > 0) {
+        shownIndependent.push(s);
+        spare -= 1;
+      } else hiddenIndependent.push(s);
+    }
+  }
+  for (const s of shownIndependent) {
     const sApprovals = approvalsBySession.get(String(s.id)) ?? [];
     const kind = sessionKind(s.status);
     const id = `session-${s.id}`;
@@ -335,6 +377,30 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [] } = 
     );
   }
 
+  if (independentSessions.length > GROUP_LIMIT) {
+    const hiddenCount = hiddenIndependent.length;
+    const groupNode = registerNode(
+      {
+        id: SESSION_GROUP_ID,
+        type: 'relie',
+        position: { x: 0, y: TIER_Y[1] },
+        data: {
+          kind: 'group',
+          title: groupOpen ? `All ${independentSessions.length} sessions shown` : `${hiddenCount} more sessions`,
+          subtitle: groupOpen ? 'Collapse the idle ones' : 'Idle, collapsed',
+          badge: groupOpen ? 'Expanded' : `+${hiddenCount}`,
+          category: 'Session Group',
+          progress: null,
+          ref: { type: 'toggle', id: SESSION_GROUP_ID, expanded: groupOpen },
+          actions: [toggleAction(SESSION_GROUP_ID, groupOpen, hiddenCount)],
+        },
+      },
+      1,
+    );
+    for (const s of hiddenIndependent) nodeIdBySessionId.set(s.id, groupNode.id);
+    edges.push(makeEdge({ id: `e-main-${groupNode.id}`, source: mainNode.id, target: groupNode.id, color: COLORS.slate, dashed: '4 4' }));
+  }
+
   // --- Launched Batches (batch_approved) & Batch Plans (batch_approval) ---
   const pendingChildWork = []; // { parentNode, parentTier, edge, node, sessionId? }
 
@@ -347,8 +413,14 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [] } = 
     const sourceTier = nodeById.get(sourceNodeId)?.tier ?? 0;
     const tier = sourceTier + 1;
     const batchId = `batch-${b?.id ?? idx + 1}`;
+    const batchFinished = FINISHED_BATCH_STATUSES.has(String(b?.status ?? '').trim().toLowerCase());
+    const batchOpen = tasks.length > 0 && isOpen(batchId, !batchFinished);
+    const baseBatchActions = isDraftBatch
+      ? [{ id: 'approve_batch', label: 'Approve & Launch', tone: 'primary' }]
+      : batchActions(b);
+    if (tasks.length > 0) baseBatchActions.push(toggleAction(batchId, batchOpen, tasks.length));
 
-    const batchNode = registerNode(
+    registerNode(
       {
         id: batchId,
         type: 'relie',
@@ -365,9 +437,7 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [] } = 
           category: isDraftBatch ? 'Human Approval Gate' : 'Approved Work Batch',
           progress: isDraftBatch ? null : tasks.length > 0 ? Math.round((doneTasks / tasks.length) * 100) : null,
           ref: { type: 'batch', id: b?.id ?? idx + 1 },
-          actions: isDraftBatch
-            ? [{ id: 'approve_batch', label: 'Approve & Launch', tone: 'primary' }]
-            : batchActions(b),
+          actions: baseBatchActions,
         },
       },
       tier,
@@ -383,9 +453,15 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [] } = 
         target: batchId,
         label,
         animated: isDraftBatch,
-        color: isDraftBatch ? COLORS.amber : COLORS.emerald,
+        color: isDraftBatch ? COLORS.amber : COLORS.cyan,
       }),
     );
+
+    if (!batchOpen) {
+      // Collapsed: side sessions of hidden task sessions attach to the batch card instead.
+      for (const t of tasks) if (t?.sessionId) nodeIdBySessionId.set(t.sessionId, batchId);
+      return;
+    }
 
     tasks.forEach((t, tIdx) => {
       const linked = t?.sessionId ? sessionById.get(t.sessionId) ?? null : null;
@@ -409,9 +485,7 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [] } = 
           category: `Batch ${String(b?.id ?? idx + 1).padStart(2, '0')} Session`,
           progress: tKind === 'session_done' ? 100 : tKind === 'session_pending' ? 0 : clampProgress(t?.progress ?? linked?.progress),
           ref: t?.sessionId ? { type: 'session', id: t.sessionId } : { type: 'task', id: t?.id ?? tIdx + 1 },
-          actions: t?.sessionId
-            ? sessionActions(linked ?? { status: effectiveStatus }, tApprovals)
-            : [{ id: 'open', label: 'Open', tone: 'neutral' }],
+          actions: t?.sessionId ? sessionActions(linked ?? { status: effectiveStatus }, tApprovals) : [],
         },
       };
 
@@ -446,6 +520,12 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [] } = 
     const sourceTier = nodeById.get(sourceNodeId)?.tier ?? 0;
     const tier = sourceTier + 1;
     const tasks = Array.isArray(p?.tasks) ? p.tasks : [];
+    const planOpen = tasks.length > 0 && isOpen(planNodeId, tasks.length <= GROUP_LIMIT);
+    const planActions = [
+      { id: 'approve_batch', label: 'Approve & Launch', tone: 'primary' },
+      { id: 'open', label: 'Review Plan', tone: 'neutral' },
+    ];
+    if (tasks.length > 0) planActions.push(toggleAction(planNodeId, planOpen, tasks.length, 'tasks'));
 
     const planNode = registerNode(
       {
@@ -460,10 +540,7 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [] } = 
           category: 'Human Approval Gate',
           progress: null,
           ref: { type: 'plan', id: p?._synthetic ? p._ord : planIdRaw },
-          actions: [
-            { id: 'approve_batch', label: 'Approve & Launch', tone: 'primary' },
-            { id: 'open', label: 'Review Plan', tone: 'neutral' },
-          ],
+          actions: planActions,
         },
       },
       tier,
@@ -480,6 +557,7 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [] } = 
       }),
     );
 
+    if (!planOpen) return;
     tasks.forEach((t, tIdx) => {
       const taskNodeId = `${planNode.id}-task-${t?.id ?? tIdx + 1}`;
       const childTier = tier + 1;
@@ -495,7 +573,7 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [] } = 
           category: 'Planned Batch Session',
           progress: 0,
           ref: { type: 'task', id: t?.id ?? tIdx + 1 },
-          actions: [{ id: 'open', label: 'Open', tone: 'neutral' }],
+          actions: [],
         },
       };
       const edge = makeEdge({
@@ -663,45 +741,88 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [] } = 
     );
   }
 
-  // --- Tier Layout Pass (left-to-right centered, collision-free) ---
-  const maxTier = Math.max(0, ...tierNodes.keys());
-  for (let t = 0; t <= maxTier; t += 1) {
-    const list = tierNodes.get(t);
-    if (!list || list.length === 0) continue;
-    const y = tierY(t);
-
-    if (t === 0) {
-      for (const n of list) {
-        n.position = { x: CENTER_X, y };
-      }
-      continue;
-    }
-
-    if (t <= 2) {
-      const step = TIER_STEP_X[t] ?? MIN_GAP_X;
-      const startX = CENTER_X - ((list.length - 1) * step) / 2;
-      list.forEach((n, i) => {
-        n.position = { x: Math.round(startX + i * step), y };
-      });
-      continue;
-    }
-
-    // Tier 3+: align each node beneath its parent's computed x, then de-overlap left-to-right
-    const withParentX = list.map((n, idx) => {
-      const pref = nodeById.get(n.id)?.preferredX;
-      const parentX = typeof pref === 'string' ? nodeById.get(pref)?.node.position.x : null;
-      return { n, idx, targetX: typeof parentX === 'number' ? parentX : CENTER_X };
-    });
-    withParentX.sort((a, b) => a.targetX - b.targetX || a.idx - b.idx);
-
-    let prevX = -Infinity;
-    for (const item of withParentX) {
-      let x = Math.round(item.targetX);
-      if (x < prevX + MIN_GAP_X) x = prevX + MIN_GAP_X;
-      item.n.position = { x, y };
-      prevX = x;
-    }
-  }
-
+  layoutTree(nodes, edges, mainNode.id);
   return { nodes, edges };
+}
+
+/**
+ * Tidy tree layout: every subtree gets its own horizontal band, so cards never overlap.
+ * A parent whose children are all leaves and number more than GRID_COLS lays them out in a
+ * grid of GRID_COLS columns instead of one very wide row. Mutates `node.position`.
+ */
+export function layoutTree(nodes, edges, rootId) {
+  const order = new Map(nodes.map((n, i) => [n.id, i]));
+  if (!order.has(rootId)) return;
+  const parent = new Map();
+  for (const e of edges) {
+    if (e.target === rootId || parent.has(e.target)) continue;
+    if (order.has(e.source) && order.has(e.target) && e.source !== e.target) parent.set(e.target, e.source);
+  }
+  const kids = new Map();
+  for (const n of nodes) {
+    if (n.id === rootId) continue;
+    const p = parent.get(n.id) ?? rootId;
+    if (!kids.has(p)) kids.set(p, []);
+    kids.get(p).push(n.id);
+  }
+  for (const list of kids.values()) list.sort((a, b) => order.get(a) - order.get(b));
+
+  // Children are packed into horizontal bands: at most GRID_COLS leaves, or LINE_MAX_W of
+  // subtrees, per band. Bands stack downwards so wide goals stay compact instead of very long rows.
+  const box = new Map();
+  const measured = new Set();
+  const measure = (id) => {
+    if (measured.has(id)) return box.get(id) ?? { w: SLOT_W, rows: 1, lines: [] };
+    measured.add(id);
+    const ch = (kids.get(id) ?? []).filter((c) => !measured.has(c));
+    const sub = ch.map((c) => ({ id: c, ...measure(c) }));
+    const allLeaves = ch.every((c) => (kids.get(c) ?? []).length === 0);
+    const maxW = allLeaves ? GRID_COLS * SLOT_W : LINE_MAX_W;
+    const lines = [];
+    let cur = null;
+    for (const s of sub) {
+      if (!cur || (cur.items.length > 0 && cur.w + s.w > maxW)) {
+        cur = { items: [], w: 0, rows: 0 };
+        lines.push(cur);
+      }
+      cur.items.push(s);
+      cur.w += s.w;
+      cur.rows = Math.max(cur.rows, s.rows);
+    }
+    const b = {
+      w: Math.max(SLOT_W, ...lines.map((l) => l.w)),
+      rows: 1 + lines.reduce((a, l) => a + l.rows, 0),
+      lines,
+    };
+    box.set(id, b);
+    return b;
+  };
+  measure(rootId);
+
+  const pos = new Map();
+  const place = (id, left, row) => {
+    const b = box.get(id);
+    if (!b || pos.has(id)) return;
+    pos.set(id, { x: Math.round(left + b.w / 2 - NODE_W / 2), y: row * ROW_H });
+    let lineRow = row + 1;
+    for (const line of b.lines) {
+      // Leaf grids stay left-aligned so columns line up; subtree bands are centred.
+      const leafGrid = line.items.every((s) => s.lines.length === 0) && b.lines.length > 1;
+      let cursor = leafGrid ? left + (b.w - b.lines[0].w) / 2 : left + (b.w - line.w) / 2;
+      for (const s of line.items) {
+        place(s.id, cursor, lineRow);
+        cursor += s.w;
+      }
+      lineRow += line.rows;
+    }
+  };
+  place(rootId, 0, 0);
+
+  // Anything unreachable (should not happen) goes on its own row below the tree.
+  const bottom = (box.get(rootId)?.rows ?? 1) + 1;
+  let stray = 0;
+  for (const n of nodes) {
+    const p = pos.get(n.id);
+    n.position = p ? { ...p } : { x: (stray++) * SLOT_W, y: bottom * ROW_H };
+  }
 }

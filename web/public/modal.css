@@ -17,9 +17,9 @@
 }
 
 .modal-dialog {
-  width: 100%;
-  max-width: 672px;
-  max-height: 88vh;
+  width: min(1080px, 94vw);
+  max-width: 1080px;
+  max-height: 90vh;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -36,6 +36,7 @@
 }
 
 .modal-dialog--sm {
+  width: min(448px, 94vw);
   max-width: 448px;
   gap: 12px;
 }
@@ -151,7 +152,8 @@
   flex-direction: column;
   gap: 8px;
   overflow-y: auto;
-  max-height: 50vh;
+  flex: 1 1 auto;
+  min-height: 0;
   padding-right: 2px;
 }
 
@@ -212,20 +214,218 @@
   margin-bottom: 0;
 }
 
+.chat-bubble--streaming {
+  border-style: dashed;
+  border-color: var(--color-azure-line);
+}
+
+.chat-bubble--streaming.is-dim {
+  opacity: 0.72;
+}
+
 .chat-modal-activity {
+  flex: 0 0 auto;
   padding: 8px 12px;
   border-radius: 6px;
-  border: 1px dashed var(--color-azure-line);
+  border: 1px solid var(--color-azure-line);
   background: var(--color-card);
   font-size: 12px;
-  color: var(--color-azure);
+  color: var(--color-ink);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+}
+
+.chat-modal-activity.is-waiting,
+.chat-modal-activity.is-stalled {
+  border-color: var(--color-apricot-line);
+  background: var(--color-apricot-soft);
 }
 
 .chat-modal-activity:empty {
   display: none;
+}
+
+.chat-modal-activity-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.chat-modal-activity-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 20px;
+}
+
+.chat-modal-activity-step {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--color-azure);
+}
+
+.chat-modal-activity.is-waiting .chat-modal-activity-step,
+.chat-modal-activity.is-stalled .chat-modal-activity-step {
+  color: var(--color-apricot);
+}
+
+.chat-modal-activity-spinner {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  width: 12px;
+  text-align: center;
+}
+
+.chat-modal-activity-status {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-modal-activity-meta {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chat-modal-activity-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-faint);
+}
+
+.chat-modal-activity-badge:empty {
+  display: none;
+}
+
+.chat-modal-activity-badge.is-waiting,
+.chat-modal-activity-badge.is-stalled {
+  color: var(--color-apricot);
+  font-weight: 600;
+}
+
+.chat-modal-activity-badge.is-quiet {
+  color: var(--color-muted);
+}
+
+.chat-modal-activity-thought {
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--color-faint);
+  font-style: italic;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-modal-activity-thought:empty {
+  display: none;
+}
+
+.chat-modal-activity-toggle {
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--color-line);
+  background: var(--color-paper);
+  color: var(--color-muted);
+  font-size: 11px;
+  line-height: 16px;
+  cursor: pointer;
+}
+
+.chat-modal-activity-toggle:hover,
+.chat-modal-activity-toggle:focus-visible {
+  color: var(--color-ink);
+  border-color: var(--color-azure-line);
+  background: var(--color-azure-soft);
+  outline: none;
+}
+
+.chat-modal-activity-logs {
+  height: 54px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 18px;
+  color: var(--color-muted);
+  padding-right: 4px;
+}
+
+.chat-modal-activity-logs.is-expanded {
+  height: 220px;
+  max-height: 36vh;
+}
+
+.chat-modal-activity-logs .output-line {
+  white-space: pre-wrap;
+  word-break: break-word;
+  min-height: 18px;
+}
+
+.chat-modal-activity-logs .output-line.log-tone-warning {
+  color: var(--color-apricot);
+  font-weight: 500;
+}
+
+.chat-modal-activity-logs .output-line.log-tone-success {
+  color: var(--color-emerald, #10b981);
+}
+
+.chat-modal-activity-logs .output-line.log-tone-accent {
+  color: var(--color-azure);
+}
+
+.chat-modal-activity-logs .output-line.log-tone-dim {
+  color: var(--color-muted);
+  opacity: 0.85;
+}
+
+.chat-modal-activity-logs .output-line--empty {
+  color: var(--color-faint);
+  font-style: italic;
+}
+
+.chat-modal-queue {
+  flex: 0 0 auto;
+}
+
+.chat-modal-queue:empty {
+  display: none;
+}
+
+.chat-modal-queue-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--color-line);
+  background: var(--color-card);
+  font-size: 12px;
+  color: var(--color-muted);
+}
+
+.chat-modal-queue-badge {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-azure);
+}
+
+.chat-modal-queue-preview {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .chat-modal-approvals {
@@ -268,6 +468,101 @@
   justify-content: flex-end;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.chat-modal-composer {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.chat-modal-completions {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  margin-bottom: 6px;
+  z-index: 10;
+}
+
+.chat-modal-completions:empty {
+  display: none;
+}
+
+.chat-modal-completions-panel {
+  background: var(--color-sheet);
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  box-shadow: 0 12px 32px -12px var(--color-shadow);
+  overflow: hidden;
+}
+
+.chat-modal-completions-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-card);
+  font-size: 11px;
+}
+
+.chat-modal-completions-title {
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: var(--color-muted);
+}
+
+.chat-modal-completions-hint {
+  color: var(--color-faint);
+}
+
+.chat-modal-completions-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.chat-modal-completion-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-ink);
+  text-align: left;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.chat-modal-completion-item:hover,
+.chat-modal-completion-item.is-selected {
+  background: var(--color-azure-soft);
+  color: var(--color-ink);
+}
+
+.chat-modal-completion-name {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--color-azure);
+}
+
+.chat-modal-completion-desc {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--color-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .chat-modal-reply {
@@ -361,4 +656,101 @@
 .spawn-modal-input:focus {
   outline: none;
   border-color: var(--color-azure);
+}
+
+/* ---------- Confirm modal ---------- */
+
+.modal-dialog--danger {
+  border-color: rgba(209, 69, 59, 0.45);
+}
+
+.modal-dialog--danger .modal-category {
+  color: #e05d53;
+}
+
+.confirm-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.confirm-modal-message {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--color-muted);
+}
+
+.confirm-modal-warning {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--color-apricot-soft);
+  border: 1px solid var(--color-apricot-line);
+  color: var(--color-apricot);
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 500;
+}
+
+.confirm-modal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.confirm-modal-label {
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+.confirm-modal-input {
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 6px;
+  background: var(--color-paper);
+  border: 1px solid var(--color-line);
+  color: var(--color-ink);
+  font-family: inherit;
+  font-size: 12.5px;
+}
+
+.confirm-modal-input::placeholder {
+  color: var(--color-faint);
+}
+
+.confirm-modal-input:focus {
+  outline: none;
+  border-color: var(--color-azure);
+}
+
+.modal-actions .btn-danger:not(:disabled) {
+  background: #d1453b;
+  border-color: #d1453b;
+  color: #ffffff;
+}
+
+.modal-actions .btn-danger:hover:not(:disabled) {
+  filter: brightness(1.08);
+  background: #d1453b;
+  border-color: #d1453b;
+  color: #ffffff;
+}
+
+/* Chat modal fills a tall dialog: transcript grows, reply row stays pinned at the bottom. */
+.modal-dialog:has(.chat-modal-root) {
+  height: 90vh;
+}
+.modal-body:has(> .chat-modal-root) {
+  overflow: hidden;
+}
+.chat-modal-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
 }

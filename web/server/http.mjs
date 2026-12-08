@@ -4,6 +4,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
 const MAX_JSON_BYTES = 1024 * 1024; // 1 MiB
+const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024; // 15 MiB for pasted images/files
 const DEFAULT_HEARTBEAT_MS = 15_000;
 const COOKIE_NAME = 'relie_token';
 
@@ -396,8 +397,11 @@ export async function startWebServer({
       let body;
       const hasBody = method !== 'GET' && method !== 'HEAD';
       if (hasBody) {
+        const maxBodyBytes = method === 'POST' && pathname === '/api/attachments'
+          ? MAX_ATTACHMENT_BYTES
+          : MAX_JSON_BYTES;
         try {
-          rawBody = await readBody(req, MAX_JSON_BYTES);
+          rawBody = await readBody(req, maxBodyBytes);
         } catch (err) {
           if (err instanceof PayloadTooLargeError) {
             req.resume();

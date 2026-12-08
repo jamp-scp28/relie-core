@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { buildFlowGraph } from '../web/public/lib/flow-graph.mjs';
+import { GROUP_LIMIT, NODE_W, SESSION_GROUP_ID, buildFlowGraph } from '../web/public/lib/flow-graph.mjs';
 
 const VALID_KINDS = new Set([
   'orchestrator',
@@ -10,6 +10,7 @@ const VALID_KINDS = new Set([
   'session_pending',
   'side_session',
   'batch_approved',
+  'group',
   'batch_approval',
   'gate',
 ]);
@@ -64,7 +65,7 @@ describe('web/public/lib/flow-graph buildFlowGraph', () => {
     assert.equal(edges.length, 0);
     assertValidNodeShape(nodes[0]);
     assert.equal(nodes[0].data.kind, 'orchestrator');
-    assert.equal(nodes[0].position.y, 10);
+    assert.equal(nodes[0].position.y, 0);
     assert.deepEqual(nodes[0].data.ref, { type: 'goal', id: 12 });
     assert.ok(nodes[0].data.actions.some((a) => a.id === 'new_session'));
   });
@@ -125,23 +126,23 @@ describe('web/public/lib/flow-graph buildFlowGraph', () => {
     const sessionRefs = nodes.filter((n) => n.data.ref.type === 'session').map((n) => n.data.ref.id);
     assert.deepEqual(sessionRefs.sort(), ['s-indep', 's-main', 's-side', 's-t1', 's-t2']);
 
-    // Tier Y positions match reference layout (10 -> 115 -> 230 -> 335)
+    // Tree rows: each depth is one 200px row (0 -> 200 -> 400 -> 600)
     const byId = new Map(nodes.map((n) => [n.id, n]));
-    assert.equal(byId.get('main').position.y, 10);
-    assert.equal(byId.get('batch-1').position.y, 115);
-    assert.equal(byId.get('plan-s-main').position.y, 115);
-    assert.equal(byId.get('gate-9').position.y, 115);
-    assert.equal(byId.get('session-s-indep').position.y, 115);
-    assert.equal(byId.get('task-1-101').position.y, 230);
-    assert.equal(byId.get('task-1-102').position.y, 230);
-    assert.equal(byId.get('plan-s-main-task-p1').position.y, 230);
-    assert.equal(byId.get('plan-s-main-task-p2').position.y, 230);
-    assert.equal(byId.get('session-s-side').position.y, 335);
+    assert.equal(byId.get('main').position.y, 0);
+    assert.equal(byId.get('batch-1').position.y, 200);
+    assert.equal(byId.get('plan-s-main').position.y, 200);
+    assert.equal(byId.get('gate-9').position.y, 200);
+    assert.equal(byId.get('session-s-indep').position.y, 200);
+    assert.equal(byId.get('task-1-101').position.y, 400);
+    assert.equal(byId.get('task-1-102').position.y, 400);
+    assert.equal(byId.get('plan-s-main-task-p1').position.y, 400);
+    assert.equal(byId.get('plan-s-main-task-p2').position.y, 400);
+    assert.equal(byId.get('session-s-side').position.y, 600);
 
     // Edge labels and styles match reference
     const edgeTo = (targetId) => edges.find((e) => e.target === targetId);
     assert.equal(edgeTo('batch-1').label, 'batch 01');
-    assert.equal(edgeTo('batch-1').style.stroke, '#10B981');
+    assert.equal(edgeTo('batch-1').style.stroke, '#06B6D4');
 
     assert.equal(edgeTo('plan-s-main').label, 'needs approval');
     assert.equal(edgeTo('plan-s-main').animated, true);
@@ -177,8 +178,8 @@ describe('web/public/lib/flow-graph buildFlowGraph', () => {
     });
     const planNodes = nodes.filter((n) => n.data.kind === 'batch_approval');
     assert.equal(planNodes.length, 2);
-    assert.equal(planNodes[0].position.y, 115);
-    assert.equal(planNodes[1].position.y, 115);
+    assert.equal(planNodes[0].position.y, 200);
+    assert.equal(planNodes[1].position.y, 200);
     assert.notEqual(planNodes[0].position.x, planNodes[1].position.x);
     assert.ok(edges.every((e) => e.label === 'needs approval' && e.animated === true));
   });
@@ -203,7 +204,7 @@ describe('web/public/lib/flow-graph buildFlowGraph', () => {
     assert.equal(side.data.badge, 'Needs You');
     assert.deepEqual(
       side.data.actions.map((a) => a.id),
-      ['approve', 'deny', 'open', 'stop'],
+      ['approve', 'deny', 'stop'],
     );
     const main = nodes.find((n) => n.id === 'main');
     assert.ok(!main.data.actions.some((a) => a.id === 'approve'));
@@ -230,18 +231,98 @@ describe('web/public/lib/flow-graph buildFlowGraph', () => {
     for (const n of nodes) assertValidNodeShape(n);
     for (const e of edges) assertValidEdgeShape(e, nodeIds);
 
-    // Side A and Side B at Tier 2 (y=230) must not overlap
+    // Side A and Side B on row 2 (y=400) must not overlap
     const byRefId = new Map(nodes.map((n) => [n.data.ref.id, n]));
-    assert.equal(byRefId.get('s-c1').position.y, 230);
-    assert.equal(byRefId.get('s-c2').position.y, 230);
-    assert.ok(Math.abs(byRefId.get('s-c1').position.x - byRefId.get('s-c2').position.x) >= 205);
+    assert.equal(byRefId.get('s-c1').position.y, 400);
+    assert.equal(byRefId.get('s-c2').position.y, 400);
+    assert.ok(Math.abs(byRefId.get('s-c1').position.x - byRefId.get('s-c2').position.x) >= 220);
 
-    // Grandchild at Tier 3 (y=335)
-    assert.equal(byRefId.get('s-gc').position.y, 335);
+    // Grandchild on row 3 (y=600)
+    assert.equal(byRefId.get('s-gc').position.y, 600);
     assert.ok(edges.some((e) => e.source === byRefId.get('s-c1').id && e.target === byRefId.get('s-gc').id));
 
     // Cyclic sessions still placed and connected without infinite loops
     assert.ok(byRefId.has('s-cyc1'));
     assert.ok(byRefId.has('s-cyc2'));
+  });
+});
+
+describe('flow-graph collapsing and layout', () => {
+  const overlaps = (nodes) => {
+    const H = 160;
+    for (let i = 0; i < nodes.length; i += 1) {
+      for (let j = i + 1; j < nodes.length; j += 1) {
+        const a = nodes[i].position;
+        const b = nodes[j].position;
+        if (Math.abs(a.x - b.x) < NODE_W && Math.abs(a.y - b.y) < H) return [nodes[i].id, nodes[j].id];
+      }
+    }
+    return null;
+  };
+
+  const bigGoal = () => {
+    const sessions = [{ id: 's-main', title: 'Main', status: 'running' }];
+    for (let i = 0; i < 9; i += 1) sessions.push({ id: `s-i${i}`, title: `Idle ${i}`, status: 'idle' });
+    sessions.push({ id: 's-src', title: 'Batch source', status: 'idle' });
+    const mk = (id, n, status, src) => ({
+      id,
+      status,
+      title: `Batch ${id}`,
+      sourceSessionId: src,
+      tasks: Array.from({ length: n }, (_, k) => {
+        const sid = `s-b${id}-${k}`;
+        sessions.push({ id: sid, title: `Task ${k}`, status: 'idle' });
+        return { id: id * 100 + k, title: `Task ${k}`, status: 'done', sessionId: sid };
+      }),
+    });
+    return {
+      goal: { id: 1, title: 'Big', status: 'working' },
+      detail: { sessions, batches: [mk(75, 10, 'merged', 's-main'), mk(76, 7, 'running', 's-src')], gates: [], plans: [] },
+    };
+  };
+
+  it('collapses finished batches by default and expands running ones', () => {
+    const { nodes } = buildFlowGraph(bigGoal());
+    const ids = new Set(nodes.map((n) => n.id));
+    assert.ok(!ids.has('task-75-7500'), 'merged batch tasks hidden');
+    assert.ok(ids.has('task-76-7600'), 'running batch tasks shown');
+    const toggle = nodes.find((n) => n.id === 'batch-75').data.actions.find((a) => a.id === 'toggle');
+    assert.deepEqual(toggle.ref, { type: 'toggle', id: 'batch-75', expanded: false });
+    assert.equal(toggle.label, 'Show 10 sessions');
+  });
+
+  it('honours explicit expanded overrides', () => {
+    const { nodes } = buildFlowGraph({ ...bigGoal(), expanded: { 'batch-75': true, 'batch-76': false } });
+    const ids = new Set(nodes.map((n) => n.id));
+    assert.ok(ids.has('task-75-7500'));
+    assert.ok(!ids.has('task-76-7600'));
+  });
+
+  it(`groups idle independent sessions beyond ${GROUP_LIMIT} into one expandable node`, () => {
+    const { nodes, edges } = buildFlowGraph(bigGoal());
+    const group = nodes.find((n) => n.id === SESSION_GROUP_ID);
+    assert.ok(group, 'group node present');
+    assert.equal(group.data.kind, 'group');
+    const independents = nodes.filter((n) => n.data.category === 'Independent Session');
+    assert.ok(independents.some((n) => n.data.ref.id === 's-src'), 'batch source session always shown');
+    assert.equal(independents.length, GROUP_LIMIT);
+    assert.equal(group.data.badge, `+${10 - GROUP_LIMIT}`);
+    assert.ok(edges.some((e) => e.target === SESSION_GROUP_ID));
+
+    const open = buildFlowGraph({ ...bigGoal(), expanded: { [SESSION_GROUP_ID]: true } });
+    assert.equal(open.nodes.filter((n) => n.data.category === 'Independent Session').length, 10);
+    assert.equal(open.nodes.find((n) => n.id === SESSION_GROUP_ID).data.ref.expanded, true);
+  });
+
+  it('never overlaps cards, collapsed or fully expanded', () => {
+    for (const expanded of [{}, { [SESSION_GROUP_ID]: true, 'batch-75': true }]) {
+      const { nodes } = buildFlowGraph({ ...bigGoal(), expanded });
+      assert.equal(overlaps(nodes), null);
+    }
+  });
+
+  it('puts no "Open" action on any card', () => {
+    const { nodes } = buildFlowGraph({ ...bigGoal(), expanded: { [SESSION_GROUP_ID]: true, 'batch-75': true } });
+    for (const n of nodes) assert.ok(!n.data.actions.some((a) => a.label === 'Open'), n.id);
   });
 });

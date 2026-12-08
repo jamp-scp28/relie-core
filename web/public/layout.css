@@ -287,7 +287,7 @@ kbd {
   flex-direction: column;
   gap: var(--space-md);
 }
-.left-list { flex: none; max-height: 36vh; min-height: 96px; overflow: auto; padding: 0 8px 6px; }
+.left-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0 8px 8px; }
 .left-goal-panel {
   padding: var(--space-md) 12px var(--space-md);
   border-top: 1px solid var(--color-line);
@@ -656,6 +656,8 @@ button.pin:hover { color: var(--color-sun); }
   line-height: var(--lh-body-sm);
 }
 .flow-legend-item.is-emerald { color: var(--color-emerald); }
+.flow-legend-item.is-cyan { color: #06B6D4; }
+.flow-legend-item.is-cyan .status-dot { background: #06B6D4; box-shadow: 0 0 0 2px rgba(6, 182, 212, 0.2); }
 .flow-legend-item.is-amber { color: var(--color-sun); }
 .flow-legend-item.is-azure { color: var(--color-azure-text); }
 .flow-legend-item.is-violet { color: var(--color-violet-text); }
@@ -1131,6 +1133,75 @@ button.pin:hover { color: var(--color-sun); }
 .omni-foot { display: flex; gap: 6px; flex-wrap: wrap; }
 .omni-matches { border-top: 1px solid var(--color-line); padding-top: 8px; }
 
+/* ---------- omnibar completions ( / \ @ ) ---------- */
+.omni-completions:empty { display: none; }
+.omni-completions-panel {
+  background: var(--color-sheet);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  box-shadow: var(--glow-panel), 0 12px 32px -12px var(--color-shadow);
+  overflow: hidden;
+}
+.omni-completions-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-card);
+  font-size: 11px;
+}
+.omni-completions-title {
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: var(--color-muted);
+}
+.omni-completions-hint { color: var(--color-faint); }
+.omni-completions-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 4px;
+}
+.omni-completion-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-ink);
+  text-align: left;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.omni-completion-item:hover,
+.omni-completion-item.is-selected {
+  background: var(--color-azure-soft);
+  color: var(--color-ink);
+}
+.omni-completion-name {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--color-azure);
+}
+.omni-completion-desc {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--color-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* ---------- palette + toast ---------- */
 .palette-input {
   width: 100%;
@@ -1216,4 +1287,52 @@ button.pin:hover { color: var(--color-sun); }
   .pane-goal, .pane-compose { grid-column: 2 / -1; grid-row: 2 / -1; }
   .shell-grid.left-closed .pane-goal,
   .shell-grid.left-closed .pane-compose { grid-column: 1 / -1; }
+}
+
+/* ---------- Collapsible right outputs panel ---------- */
+.shell-grid.right-closed {
+  grid-template-columns: var(--left-w, 290px) minmax(0, 1fr);
+  grid-template-areas:
+    "header header"
+    "left main";
+}
+.shell-grid.right-closed.left-closed {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas:
+    "header"
+    "main";
+}
+.shell-grid.right-closed .side-out { display: none; }
+.side-out-head-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-sm);
+}
+.side-out-collapse {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--color-line);
+  background: var(--color-card);
+  color: var(--color-muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.side-out-collapse:hover { color: var(--color-ink); border-color: var(--color-azure); }
+.app-header-controls .btn.is-active { border-color: var(--color-azure); color: var(--color-azure); }
+@media (max-width: 1100px) {
+  .shell-grid.right-closed {
+    grid-template-rows: 64px auto;
+    grid-template-areas:
+      "header header"
+      "left main";
+  }
+  .shell-grid.right-closed.left-closed {
+    grid-template-areas:
+      "header"
+      "main";
+  }
 }

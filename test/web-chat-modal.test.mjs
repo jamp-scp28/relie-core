@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { openModal } from '../web/public/components/modal.mjs';
+import { openModal, openConfirmModal } from '../web/public/components/modal.mjs';
 import { openChatModal, openSpawnModal } from '../web/public/components/chat-modal.mjs';
 
 function createMockDocument() {
@@ -132,6 +132,11 @@ function createMockDocument() {
       for (const fn of [...(this.listeners.keydown ?? [])]) fn(e);
       return e;
     }
+    dispatchInput(props = {}) {
+      const e = { target: this, ...props };
+      for (const fn of [...(this.listeners.input ?? [])]) fn(e);
+      return e;
+    }
   }
 
   doc.body = new MockNode(1, 'BODY');
@@ -250,6 +255,57 @@ describe('web/public/components/modal.mjs', () => {
       }
     });
   });
+
+  it('openConfirmModal renders warning, optional reason, danger tone, Enter confirm, Cancel, and error recovery', async () => {
+    await withMockDocument(async (doc) => {
+      const confirmed = [];
+      let cancelled = 0;
+
+      const m1 = openConfirmModal({
+        category: 'DROP GOAL',
+        title: 'Drop goal #159?',
+        subtitle: 'Relie-Core Web',
+        message: 'Marks this goal as dropped.',
+        warning: '2 sessions are still running under this goal.',
+        confirmLabel: 'Drop Goal',
+        variant: 'danger',
+        showReason: true,
+        doc,
+        onConfirm: async ({ reason }) => { confirmed.push(reason); },
+        onCancel: () => { cancelled++; },
+      });
+      try {
+        assert.equal(hasClass(m1.dialog, 'modal-dialog--danger'), true);
+        assert.ok(textOf(m1.elements.body).includes('2 sessions are still running'));
+        assert.ok(m1.elements.reasonInput);
+        m1.elements.reasonInput.value = 'Superseded';
+        m1.elements.reasonInput.keydown({ key: 'Enter' });
+        await new Promise((r) => setTimeout(r, 10));
+        assert.deepEqual(confirmed, ['Superseded']);
+        assert.equal(m1.isClosed(), true);
+        assert.equal(cancelled, 0);
+      } finally {
+        m1.close();
+      }
+
+      const m2 = openConfirmModal({
+        title: 'Mark complete?',
+        doc,
+        onConfirm: async () => { throw new Error('network error'); },
+        onCancel: () => { cancelled++; },
+      });
+      try {
+        await m2.confirm();
+        assert.equal(m2.isClosed(), false);
+        assert.equal(textOf(m2.elements.error), 'network error');
+        m2.elements.cancelBtn.click();
+        assert.equal(m2.isClosed(), true);
+        assert.equal(cancelled, 1);
+      } finally {
+        m2.close();
+      }
+    });
+  });
 });
 
 describe('web/public/components/chat-modal.mjs — openChatModal', () => {
@@ -327,19 +383,30 @@ describe('web/public/components/chat-modal.mjs — openChatModal', () => {
         await new Promise((r) => setTimeout(r, 10));
         assert.deepEqual(stopped, ['sess/1']);
 
-        // Ctrl+Enter sends message, clears input, and keeps the same textarea instance attached
+        // Shift+Enter keeps newline; Enter, Ctrl+Enter, and Send button send message, clear input, and keep textarea attached
         const inputEl = modal.elements.input;
         inputEl.value = 'Follow up prompt';
-        const enterOnly = inputEl.keydown({ key: 'Enter', ctrlKey: false });
-        assert.notEqual(enterOnly.prevented, true);
+        const shiftEnter = inputEl.keydown({ key: 'Enter', shiftKey: true });
+        assert.notEqual(shiftEnter.prevented, true);
         assert.deepEqual(sent, []);
 
-        const ctrlEnter = inputEl.keydown({ key: 'Enter', ctrlKey: true });
-        assert.equal(ctrlEnter.prevented, true);
+        const plainEnter = inputEl.keydown({ key: 'Enter', shiftKey: false, ctrlKey: false });
+        assert.equal(plainEnter.prevented, true);
         await new Promise((r) => setTimeout(r, 15));
         assert.deepEqual(sent, ['Follow up prompt']);
         assert.equal(inputEl.value, '');
         assert.equal(modal.dialog.contains(inputEl), true);
+
+        inputEl.value = 'Second prompt';
+        const ctrlEnter = inputEl.keydown({ key: 'Enter', ctrlKey: true });
+        assert.equal(ctrlEnter.prevented, true);
+        await new Promise((r) => setTimeout(r, 15));
+        assert.deepEqual(sent, ['Follow up prompt', 'Second prompt']);
+
+        inputEl.value = 'Third via button';
+        modal.elements.sendBtn.click();
+        await new Promise((r) => setTimeout(r, 15));
+        assert.deepEqual(sent, ['Follow up prompt', 'Second prompt', 'Third via button']);
 
         // Wait for at least one interval poll to fire
         const beforePoll = pollCount;
@@ -393,6 +460,240 @@ describe('web/public/components/chat-modal.mjs — openChatModal', () => {
         assert.ok(requests.some((r) => r.url === '/api/approvals/a1' && r.body.allow === true));
       } finally {
         modal?.close();
+      }
+    });
+  });
+
+  it('keeps all live activity logs in a fixed-height expandable viewport and shows queued prompts', async () => {
+    await withMockDocument(async () => {
+      const logs = Array.from({ length: 10 }, (_, i) => `log line ${i + 1}`);
+      const fetchJson = async (url) => {
+        if (url === '/api/sessions/s3') {
+          return {
+            session: { id: 's3', title: 'S3', status: 'running' },
+            turns: [],
+            activity: { activeStep: 'Running build', logs },
+            queue: [{ prompt: 'Next instruction' }],
+            approvals: [],
+          };
+        }
+        return {};
+      };
+
+      let modal;
+      try {
+        modal = openChatModal({ sessionId: 's3', fetchJson, pollMs: 0 });
+        await modal.ready;
+
+        // All 10 log lines are preserved (not stripped) and collapsed by default
+        const logNodes = findAll(modal.elements.activityLogs, (n) => hasClass(n, 'output-line'));
+        assert.equal(logNodes.length, 10);
+        assert.equal(textOf(logNodes[0]), 'log line 1');
+        assert.equal(textOf(logNodes[9]), 'log line 10');
+        assert.equal(hasClass(modal.elements.activityLogs, 'is-expanded'), false);
+        assert.equal(textOf(modal.elements.activityToggleBtn), 'Expand (+7)');
+        assert.equal(modal.elements.activityToggleBtn.getAttribute('aria-expanded'), 'false');
+
+        // Clicking Expand toggles expanded state without losing logs
+        modal.elements.activityToggleBtn.click();
+        assert.equal(hasClass(modal.elements.activityLogs, 'is-expanded'), true);
+        assert.equal(textOf(modal.elements.activityToggleBtn), 'Collapse');
+        assert.equal(modal.elements.activityToggleBtn.getAttribute('aria-expanded'), 'true');
+        assert.equal(findAll(modal.elements.activityLogs, (n) => hasClass(n, 'output-line')).length, 10);
+
+        // Clicking Collapse returns to collapsed 3-line height
+        modal.elements.activityToggleBtn.click();
+        assert.equal(hasClass(modal.elements.activityLogs, 'is-expanded'), false);
+        assert.equal(textOf(modal.elements.activityToggleBtn), 'Expand (+7)');
+
+        // Queued follow-up banner is rendered
+        assert.ok(textOf(modal.elements.queue).includes('Queued (1)'));
+        assert.ok(textOf(modal.elements.queue).includes('Next instruction'));
+      } finally {
+        modal?.close();
+      }
+    });
+  });
+
+  it('mirrors Ink UI live activity: partialText streaming, thoughtText, stalled warning, and log tones', async () => {
+    await withMockDocument(async (doc) => {
+      const staleIso = new Date(Date.now() - 75_000).toISOString();
+      const fetchJson = async (url) => {
+        if (url === '/api/sessions/s-ink') {
+          return {
+            session: { id: 's-ink', title: 'Ink Parity', status: 'running' },
+            turns: [],
+            activity: {
+              startedAt: staleIso,
+              lastEventAt: staleIso,
+              updatedAt: staleIso,
+              phase: 'thinking',
+              activeStep: 'Running tests',
+              partialText: 'Streaming **reply**',
+              logs: [
+                '10:00:01 ▸ Bash npm test',
+                '10:00:02 ✓ 12 passed',
+                '10:00:03 ✕ 1 failed',
+              ],
+            },
+            approvals: [],
+          };
+        }
+        return {};
+      };
+
+      let modal;
+      try {
+        modal = openChatModal({ sessionId: 's-ink', fetchJson, pollMs: 0, doc });
+        await modal.ready;
+
+        // Streaming partialText rendered as live agent bubble in transcript
+        const streamingBubbles = findAll(modal.elements.transcript, (n) => hasClass(n, 'chat-bubble--streaming'));
+        assert.equal(streamingBubbles.length, 1);
+        assert.ok(textOf(streamingBubbles[0]).includes('<strong>reply</strong>'));
+
+        // Stalled health state highlighted on activity container
+        assert.equal(hasClass(modal.elements.activity, 'is-stalled'), true);
+        assert.ok(textOf(modal.elements.activity).includes('No updates for'));
+
+        // Log lines carry Ink UI semantic tones (accent, success, warning)
+        const logNodes = findAll(modal.elements.activityLogs, (n) => hasClass(n, 'output-line'));
+        assert.equal(logNodes.length, 3);
+        assert.equal(hasClass(logNodes[0], 'log-tone-accent'), true);
+        assert.equal(hasClass(logNodes[1], 'log-tone-success'), true);
+        assert.equal(hasClass(logNodes[2], 'log-tone-warning'), true);
+      } finally {
+        modal?.close();
+      }
+    });
+  });
+
+  it('supports / and \\ skill completions and @ plugin/repo/project completions without closing modal on Esc', async () => {
+    await withMockDocument(async () => {
+      const sent = [];
+      const fetchJson = async (url) => {
+        if (url === '/api/sessions/s4') {
+          return { session: { id: 's4', title: 'S4', status: 'idle' }, turns: [], approvals: [] };
+        }
+        if (url === '/api/skills') {
+          return {
+            skills: [
+              { name: 'flowmap', description: 'Map code execution flows.' },
+              { name: 'review', description: 'Review a diff carefully.' },
+            ],
+          };
+        }
+        if (url === '/api/plugins') {
+          return { plugins: [{ name: 'github', mention: '@github', enabled: true }] };
+        }
+        if (url === '/api/links') {
+          return { links: [{ name: 'relie-core', path: 'C:/repos/relie-core' }] };
+        }
+        if (url === '/api/projects') {
+          return { projects: ['relie'] };
+        }
+        return {};
+      };
+
+      let modal;
+      try {
+        modal = openChatModal({
+          sessionId: 's4',
+          fetchJson,
+          pollMs: 0,
+          onSend: async (text) => { sent.push(text); },
+        });
+        await modal.ready;
+        await new Promise((r) => setTimeout(r, 10));
+
+        const inputEl = modal.elements.input;
+
+        // Backslash triggers skill completion and inserts normalized `/name `
+        inputEl.value = '\\fl';
+        inputEl.selectionStart = inputEl.value.length;
+        inputEl.dispatchInput();
+        const skillItems = findAll(modal.elements.completions, (n) => hasClass(n, 'chat-modal-completion-item'));
+        assert.equal(skillItems.length, 1);
+        assert.ok(textOf(skillItems[0]).includes('/flowmap'));
+
+        // Pressing Enter accepts the completion instead of sending the message
+        const acceptKey = inputEl.keydown({ key: 'Enter' });
+        assert.equal(acceptKey.prevented, true);
+        assert.equal(inputEl.value, '/flowmap ');
+        assert.deepEqual(sent, []);
+
+        // Typing @ suggests plugins, repos, and projects
+        inputEl.value = '/flowmap check @';
+        inputEl.selectionStart = inputEl.value.length;
+        inputEl.dispatchInput();
+        const mentionItems = findAll(modal.elements.completions, (n) => hasClass(n, 'chat-modal-completion-item'));
+        assert.equal(mentionItems.length, 3);
+
+        // ArrowDown moves selection, Escape dismisses only the completion popup (modal stays open)
+        inputEl.keydown({ key: 'ArrowDown' });
+        const esc = inputEl.keydown({ key: 'Escape' });
+        assert.equal(esc.prevented, true);
+        assert.equal(esc.stopped, true);
+        assert.equal(modal.isClosed(), false);
+        assert.equal(findAll(modal.elements.completions, (n) => hasClass(n, 'chat-modal-completion-item')).length, 0);
+
+        // Typing a new @ token re-opens completions and clicking inserts it
+        inputEl.value = '/flowmap check @git';
+        inputEl.selectionStart = inputEl.value.length;
+        inputEl.dispatchInput();
+        const filtered = findAll(modal.elements.completions, (n) => hasClass(n, 'chat-modal-completion-item'));
+        assert.equal(filtered.length, 1);
+        assert.ok(textOf(filtered[0]).includes('@github'));
+        filtered[0].click();
+        assert.equal(inputEl.value, '/flowmap check @github ');
+
+        // Windows paths like C:\Users do not trigger skill completions
+        inputEl.value = 'Look at C:\\Users\\foo';
+        inputEl.selectionStart = inputEl.value.length;
+        inputEl.dispatchInput();
+        assert.equal(findAll(modal.elements.completions, (n) => hasClass(n, 'chat-modal-completion-item')).length, 0);
+      } finally {
+        modal?.close();
+      }
+    });
+  });
+
+  it('pastes an image from the clipboard by uploading it and inserting a [image: path] ref', async () => {
+    await withMockDocument(async () => {
+      const prevFetch = globalThis.fetch;
+      globalThis.fetch = async (url, init) => {
+        assert.ok(String(url).startsWith('/api/attachments?name=pasted-'));
+        assert.equal(init.method, 'POST');
+        return { ok: true, status: 200, text: async () => JSON.stringify({ path: 'downloads/attachments/pasted-1.png' }) };
+      };
+      let modal;
+      try {
+        modal = openChatModal({
+          sessionId: 's-paste',
+          fetchJson: async () => ({ session: { id: 's-paste', title: 'Paste', status: 'idle' }, turns: [], approvals: [] }),
+          completionSources: { slash: [], at: [] },
+          pollMs: 0,
+        });
+        await modal.ready;
+
+        const inputEl = modal.elements.input;
+        inputEl.value = 'what is this';
+        inputEl.selectionStart = inputEl.value.length;
+
+        const evt = {
+          clipboardData: {
+            items: [{ kind: 'file', type: 'image/png', getAsFile: () => ({ type: 'image/png', name: 'shot.png' }) }],
+          },
+          preventDefault() { evt.prevented = true; },
+        };
+        inputEl.listeners.paste.forEach((fn) => fn(evt));
+        assert.equal(evt.prevented, true);
+        await new Promise((r) => setTimeout(r, 15));
+
+        assert.ok(inputEl.value.includes('[image: downloads/attachments/pasted-1.png]'));
+      } finally {
+        modal?.close();
+        globalThis.fetch = prevFetch;
       }
     });
   });
@@ -483,6 +784,10 @@ describe('web/public/modal.css & index.html', () => {
     assert.ok(css.includes('.modal-dialog'));
     assert.ok(css.includes('.chat-bubble--user'));
     assert.ok(css.includes('.chat-bubble--agent'));
+    assert.ok(css.includes('.chat-modal-activity-logs'));
+    assert.ok(css.includes('.chat-modal-completions'));
+    assert.ok(css.includes('.confirm-modal-warning'));
+    assert.ok(css.includes('.modal-dialog--danger'));
     assert.ok(css.includes('.spawn-modal-select'));
   });
 });

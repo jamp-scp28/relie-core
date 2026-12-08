@@ -296,3 +296,174 @@ export function openModal({
     };
   });
 }
+
+/**
+ * Opens a styled confirmation dialog (replacing native `window.confirm`) with optional warning
+ * callout and optional reason input. Supports async `onConfirm({ reason })` with busy/error state.
+ *
+ * @param {object} [opts]
+ * @param {string} [opts.category='CONFIRM']
+ * @param {string} [opts.title='Are you sure?']
+ * @param {string} [opts.subtitle='']
+ * @param {string} [opts.message='']
+ * @param {string} [opts.warning='']
+ * @param {string} [opts.confirmLabel='Confirm']
+ * @param {string} [opts.confirmingLabel='Working…']
+ * @param {string} [opts.cancelLabel='Cancel']
+ * @param {'primary'|'danger'} [opts.variant='primary']
+ * @param {boolean} [opts.showReason=false]
+ * @param {string} [opts.reasonLabel='Reason (optional)']
+ * @param {string} [opts.reasonPlaceholder='Add an optional note or reason…']
+ * @param {(ctx: { reason: string }) => any} [opts.onConfirm]
+ * @param {() => void} [opts.onCancel]
+ * @param {() => void} [opts.onClose]
+ * @param {Node} [opts.container]
+ * @param {Document} [opts.doc]
+ */
+export function openConfirmModal({
+  category = 'CONFIRM',
+  title = 'Are you sure?',
+  subtitle = '',
+  message = '',
+  warning = '',
+  confirmLabel = 'Confirm',
+  confirmingLabel = 'Working…',
+  cancelLabel = 'Cancel',
+  variant = 'primary',
+  showReason = false,
+  reasonLabel = 'Reason (optional)',
+  reasonPlaceholder = 'Add an optional note or reason…',
+  onConfirm = null,
+  onCancel = null,
+  onClose = null,
+  container = null,
+  doc = globalThis.document,
+} = {}) {
+  if (!doc) throw new Error('openConfirmModal requires a document');
+
+  return withDoc(doc, () => {
+    let busy = false;
+    let confirmed = false;
+
+    const reasonInput = showReason
+      ? h('input', {
+          type: 'text',
+          class: 'confirm-modal-input',
+          name: 'reason',
+          autofocus: true,
+          placeholder: reasonPlaceholder,
+          onKeydown: (ev) => {
+            if (ev.key === 'Enter' && !ev.isComposing) {
+              ev.preventDefault?.();
+              void confirm();
+            }
+          },
+        })
+      : null;
+
+    const errorEl = h('div', { class: 'modal-error' });
+
+    const bodyContent = h(
+      'div',
+      { class: ['confirm-modal-body', variant === 'danger' ? 'confirm-modal-body--danger' : ''] },
+      message ? h('p', { class: 'confirm-modal-message' }, message) : null,
+      warning ? h('div', { class: 'confirm-modal-warning' }, `⚠ ${warning}`) : null,
+      reasonInput
+        ? h(
+            'label',
+            { class: 'confirm-modal-field' },
+            h('span', { class: 'confirm-modal-label' }, reasonLabel),
+            reasonInput,
+          )
+        : null,
+      errorEl,
+    );
+
+    const cancelBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn',
+        onClick: () => {
+          if (!busy) modal.close();
+        },
+      },
+      cancelLabel,
+    );
+
+    const confirmBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: ['btn', variant === 'danger' ? 'btn-danger' : 'btn-primary', 'confirm-modal-confirm'],
+        ...(!showReason ? { autofocus: true } : {}),
+        onClick: () => void confirm(),
+      },
+      confirmLabel,
+    );
+
+    const modal = openModal({
+      category,
+      title,
+      subtitle,
+      size: 'sm',
+      body: bodyContent,
+      actions: [cancelBtn, confirmBtn],
+      container,
+      doc,
+      onClose: () => {
+        if (!confirmed) onCancel?.();
+        onClose?.();
+      },
+    });
+
+    if (variant === 'danger') {
+      modal.dialog.className = `${modal.dialog.className} modal-dialog--danger`.trim();
+    }
+
+    const setBusy = (next) => {
+      busy = next;
+      confirmBtn.disabled = next;
+      cancelBtn.disabled = next;
+      if (next) {
+        confirmBtn.setAttribute?.('disabled', '');
+        cancelBtn.setAttribute?.('disabled', '');
+      } else {
+        confirmBtn.removeAttribute?.('disabled');
+        cancelBtn.removeAttribute?.('disabled');
+      }
+      confirmBtn.replaceChildren?.(doc.createTextNode(next ? confirmingLabel : confirmLabel));
+    };
+
+    const setError = (msg) => {
+      errorEl.replaceChildren?.(...(msg ? [doc.createTextNode(String(msg))] : []));
+    };
+
+    const confirm = async () => {
+      if (busy || modal.isClosed()) return;
+      const reason = reasonInput ? String(reasonInput.value ?? '').trim() : '';
+      setBusy(true);
+      setError('');
+      try {
+        await onConfirm?.({ reason });
+        confirmed = true;
+        modal.close();
+      } catch (err) {
+        setBusy(false);
+        setError(err?.message ?? String(err));
+      }
+    };
+
+    return {
+      ...modal,
+      confirm,
+      elements: {
+        body: bodyContent,
+        reasonInput,
+        error: errorEl,
+        cancelBtn,
+        confirmBtn,
+      },
+    };
+  });
+}

@@ -59,7 +59,8 @@ const ROUTES = [
       if (!session) throw httpError(404, `Session ${id} not found`);
       const turns = getTurns(db, id);
       const activity = await api.getActivity(id);
-      return { session, turns, activity };
+      const queue = typeof api.getQueue === 'function' ? await api.getQueue(id).catch(() => []) : [];
+      return { session, turns, activity, queue };
     },
   ],
   [

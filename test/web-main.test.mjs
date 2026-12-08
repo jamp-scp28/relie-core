@@ -554,13 +554,12 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
     try {
       await flush(40);
 
-      // 3-column Aether regions rendered
+      // 3-column Aether regions rendered (simplified left panel shows goals list without bottom summary)
       assert.ok(root.querySelector('.app-header'));
       assert.ok(root.querySelector('.app-header-search input'));
       assert.ok(root.querySelector('.app-header-status'));
-      assert.ok(root.querySelector('.pane-left .goal-card'));
-      assert.ok(root.querySelector('.pane-left .goal-progress'));
-      assert.ok(root.querySelectorAll('.pane-left .milestone-item').length >= 3);
+      assert.ok(root.querySelector('.pane-left .left-list'));
+      assert.equal(root.querySelector('.pane-left .left-goal-panel'), null);
       assert.ok(root.querySelector('.flow-pane .flow-toolbar'));
       assert.ok(root.querySelector('.flow-pane .flow-legend'));
       assert.ok(root.querySelector('.side-out .activity'));

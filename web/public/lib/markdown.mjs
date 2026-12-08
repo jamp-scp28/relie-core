@@ -93,13 +93,82 @@ function isTableSeparator(line) {
   return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
 }
 
+const HIDDEN_TAG_NAMES = '(?:wave-plan|next-steps|loop-decision|loop-outcome|batch-plan)';
+const HIDDEN_PAIRED_RE = new RegExp(`<(${HIDDEN_TAG_NAMES})(?:\\s[^>]*)?>[\\s\\S]*?<\\/\\1\\s*>`, 'gi');
+const HIDDEN_UNCLOSED_RE = new RegExp(`<(${HIDDEN_TAG_NAMES})(?:\\s[^>]*)?>[\\s\\S]*$`, 'gi');
+const HIDDEN_STRAY_RE = new RegExp(`<\\/?(${HIDDEN_TAG_NAMES})(?:\\s[^>]*)?>`, 'gi');
+
+function stripTagsOutsideInlineCode(chunk) {
+  const inlineSpans = [];
+  const protectedChunk = chunk.replace(/`([^`\n]+)`/g, (match) => {
+    const idx = inlineSpans.length;
+    inlineSpans.push(match);
+    return `\x00ICODE${idx}\x00`;
+  });
+  const stripped = protectedChunk
+    .replace(HIDDEN_PAIRED_RE, '')
+    .replace(HIDDEN_UNCLOSED_RE, '')
+    .replace(HIDDEN_STRAY_RE, '');
+  return stripped.replace(/\x00ICODE(\d+)\x00/g, (_, idx) => inlineSpans[Number(idx)] ?? '');
+}
+
 /**
- * Render a Markdown document into safe HTML wrapped in `<div class="md">...</div>` or raw blocks.
+ * Hides internal Relie protocol tags (`<wave-plan>`, `<next-steps>`, `<loop-decision>`,
+ * `<loop-outcome>`, `<batch-plan>`, including unclosed streaming blocks or stray closing tags)
+ * for display only — never mutating stored transcripts. Preserves tags inside fenced code blocks
+ * and inline code spans.
  * @param {string} markdown
  * @returns {string}
  */
-export function renderMarkdown(markdown) {
-  const lines = String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n');
+export function stripHiddenTags(markdown) {
+  const normalized = String(markdown ?? '').replace(/\r\n?/g, '\n');
+  if (!normalized) return '';
+  const lines = normalized.split('\n');
+  const segments = [];
+  let textBuf = [];
+  let i = 0;
+
+  const flushText = () => {
+    if (textBuf.length === 0) return;
+    segments.push({ code: false, text: textBuf.join('\n') });
+    textBuf = [];
+  };
+
+  while (i < lines.length) {
+    if (/^```[^\s`]*\s*$/.test(lines[i])) {
+      flushText();
+      const fenceLines = [lines[i]];
+      i += 1;
+      while (i < lines.length) {
+        fenceLines.push(lines[i]);
+        const isEnd = /^```\s*$/.test(lines[i]);
+        i += 1;
+        if (isEnd) break;
+      }
+      segments.push({ code: true, text: fenceLines.join('\n') });
+      continue;
+    }
+    textBuf.push(lines[i]);
+    i += 1;
+  }
+  flushText();
+
+  return segments
+    .map((seg) => (seg.code ? seg.text : stripTagsOutsideInlineCode(seg.text)))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Render a Markdown document into safe HTML wrapped in `<div class="md">...</div>` or raw blocks.
+ * @param {string} markdown
+ * @param {{ hideProtocolTags?: boolean }} [opts]
+ * @returns {string}
+ */
+export function renderMarkdown(markdown, { hideProtocolTags = true } = {}) {
+  const source = hideProtocolTags ? stripHiddenTags(markdown) : String(markdown ?? '').replace(/\r\n?/g, '\n');
+  const lines = source.split('\n');
   const blocks = [];
   let i = 0;
 

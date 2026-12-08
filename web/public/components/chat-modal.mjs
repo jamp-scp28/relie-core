@@ -4,6 +4,13 @@
 import { h, mount } from '../lib/h.mjs';
 import { isRunning, statusLabel } from '../lib/goals.mjs';
 import { renderMarkdown } from '../lib/markdown.mjs';
+import { applyCompletion, buildCompletionSources, getSuggestions } from '../lib/completions.mjs';
+import { handleImagePasteEvent } from '../lib/paste-image.mjs';
+import {
+  SPINNER_FRAMES,
+  buildLiveActivityModel,
+  nextToolSteps,
+} from '../lib/live-activity.mjs';
 import { openModal } from './modal.mjs';
 
 function withDoc(doc, fn) {
@@ -71,13 +78,31 @@ function filterApprovals(list, sessionId) {
   });
 }
 
+function getCaretPosition(input) {
+  if (typeof input?.selectionStart === 'number') return input.selectionStart;
+  return String(input?.value ?? '').length;
+}
+
+function isAtScrollBottom(el, threshold = 32) {
+  if (
+    typeof el?.scrollHeight !== 'number' ||
+    typeof el?.scrollTop !== 'number' ||
+    typeof el?.clientHeight !== 'number'
+  ) {
+    return true;
+  }
+  return el.scrollHeight - el.scrollTop - el.clientHeight < threshold;
+}
+
 /**
  * Opens a session chat modal that polls `/api/sessions/:id`, renders markdown transcripts,
- * displays pending approval gates, and supports Ctrl+Enter reply + Stop.
+ * displays pending approval gates, supports `/`/`\` skill and `@` mention completions,
+ * fixed-height expandable live activity logs, Enter / Ctrl+Enter reply, and Stop.
  *
  * @param {object} opts
  * @param {string} opts.sessionId
  * @param {(path: string, init?: object) => Promise<any>} [opts.fetchJson]
+ * @param {{ slash?: Array<{name: string, hint?: string}>, at?: Array<{name: string, hint?: string}> } | null} [opts.completionSources]
  * @param {(text: string, ctx: { sessionId: string }) => any} [opts.onSend]
  * @param {(sessionId: string) => any} [opts.onStop]
  * @param {(approval: any, allow: boolean, always?: boolean) => any} [opts.onAnswer]
@@ -89,6 +114,7 @@ function filterApprovals(list, sessionId) {
 export function openChatModal({
   sessionId,
   fetchJson = defaultFetchJson,
+  completionSources = null,
   onSend = null,
   onStop = null,
   onAnswer = null,
@@ -105,27 +131,214 @@ export function openChatModal({
       session: null,
       turns: [],
       activity: null,
+      queue: [],
       approvals: [],
       loading: true,
       sending: false,
       error: null,
+      activityExpanded: false,
     };
+    let sources = completionSources
+      ? { slash: completionSources.slash ?? [], at: completionSources.at ?? [] }
+      : { slash: [], at: [] };
+    let completionSel = 0;
+    let completionDismissedStart = -1;
+    let toolSteps = [];
+    let spinnerFrame = 0;
     let pollTimer = null;
+    let liveTimer = null;
     let refreshing = false;
+    let refreshQueued = false;
     let initialLoad = true;
+    let activityInitialScroll = true;
 
     const transcriptEl = h('div', { class: 'chat-modal-transcript' }, h('div', { class: 'empty' }, 'Loading…'));
+    const activitySpinnerEl = h('span', { class: 'chat-modal-activity-spinner', 'aria-hidden': 'true' }, SPINNER_FRAMES[0]);
+    const activityStatusEl = h('span', { class: 'chat-modal-activity-status' });
+    const activityStepEl = h('div', { class: 'chat-modal-activity-step' }, activitySpinnerEl, activityStatusEl);
+    const activityBadgeEl = h('span', { class: 'chat-modal-activity-badge' });
+    const activityToggleBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'chat-modal-activity-toggle',
+        'aria-expanded': 'false',
+        onClick: () => {
+          state = { ...state, activityExpanded: !state.activityExpanded };
+          renderActivity();
+        },
+      },
+      'Expand',
+    );
+    const activityHeadEl = h(
+      'div',
+      { class: 'chat-modal-activity-head' },
+      activityStepEl,
+      h('div', { class: 'chat-modal-activity-meta' }, activityBadgeEl, activityToggleBtn),
+    );
+    const activityThoughtEl = h('div', { class: 'chat-modal-activity-thought' });
+    const activityLogsEl = h('div', { class: 'chat-modal-activity-logs' });
+    const activityBoxEl = h('div', { class: 'chat-modal-activity-box' }, activityHeadEl, activityThoughtEl, activityLogsEl);
     const activityEl = h('div', { class: 'chat-modal-activity' });
+
+    const queueEl = h('div', { class: 'chat-modal-queue' });
     const approvalsEl = h('div', { class: 'chat-modal-approvals' });
     const errorEl = h('div', { class: 'modal-error' });
+    const completionsEl = h('div', { class: 'chat-modal-completions', role: 'listbox' });
+
+    const currentCompletion = () =>
+      getSuggestions(input.value, getCaretPosition(input), sources, {
+        dismissedStart: completionDismissedStart,
+      });
+
+    const acceptCompletion = (index = completionSel) => {
+      const { token, items } = currentCompletion();
+      if (!token || items.length === 0) return false;
+      const picked = items[Math.max(0, Math.min(items.length - 1, index))];
+      if (!picked) return false;
+      const { text, caret } = applyCompletion(input.value, token, picked);
+      input.value = text;
+      input.setAttribute?.('value', text);
+      if (typeof input.setSelectionRange === 'function') {
+        try {
+          input.setSelectionRange(caret, caret);
+        } catch {
+          // Ignore on non-selectable mocks.
+        }
+      } else {
+        input.selectionStart = caret;
+        input.selectionEnd = caret;
+      }
+      completionSel = 0;
+      completionDismissedStart = -1;
+      renderCompletions();
+      input.focus?.();
+      return true;
+    };
+
+    const renderCompletions = () => {
+      if (modal.isClosed()) return;
+      withDoc(doc, () => {
+        const { token, items } = currentCompletion();
+        if (!token || items.length === 0) {
+          completionsEl.replaceChildren?.();
+          return;
+        }
+        if (completionSel >= items.length) completionSel = 0;
+        if (completionSel < 0) completionSel = items.length - 1;
+        const label = token.trigger === '/' ? 'Skills' : 'Mentions (plugins, repos, projects)';
+        mount(
+          completionsEl,
+          h(
+            'div',
+            { class: 'chat-modal-completions-panel' },
+            h(
+              'div',
+              { class: 'chat-modal-completions-head' },
+              h('span', { class: 'chat-modal-completions-title' }, label),
+              h('span', { class: 'chat-modal-completions-hint' }, '↑/↓ pick · Tab/Enter insert · Esc close'),
+            ),
+            h(
+              'div',
+              { class: 'chat-modal-completions-list' },
+              ...items.map((item, idx) =>
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    role: 'option',
+                    'aria-selected': idx === completionSel ? 'true' : 'false',
+                    class: ['chat-modal-completion-item', idx === completionSel ? 'is-selected' : ''],
+                    onMousedown: (ev) => ev?.preventDefault?.(),
+                    onClick: () => {
+                      acceptCompletion(idx);
+                    },
+                  },
+                  h('span', { class: 'chat-modal-completion-name' }, `${token.trigger}${item.name}`),
+                  item.hint ? h('span', { class: 'chat-modal-completion-desc' }, item.hint) : null,
+                ),
+              ),
+            ),
+          ),
+        );
+      });
+    };
 
     const input = h('textarea', {
       class: 'chat-modal-input',
       rows: 2,
       autofocus: true,
-      placeholder: 'Ask a follow-up or send an instruction… (Ctrl+Enter to send)',
+      placeholder: 'Ask a follow-up… (Enter to send · Shift+Enter newline · / skills · @ mentions)',
+      onInput: () => {
+        completionSel = 0;
+        const tok = currentCompletion().token;
+        if (!tok || tok.start !== completionDismissedStart) {
+          completionDismissedStart = -1;
+        }
+        renderCompletions();
+      },
+      onKeyup: (ev) => {
+        if (ev?.key === 'ArrowLeft' || ev?.key === 'ArrowRight' || ev?.key === 'Home' || ev?.key === 'End') {
+          renderCompletions();
+        }
+      },
+      onClick: () => {
+        renderCompletions();
+      },
+      onPaste: (ev) => {
+        handleImagePasteEvent(ev, {
+          input,
+          onStart: () => {
+            if (modal.isClosed()) return;
+            state = { ...state, error: null };
+            renderView();
+          },
+          onUploaded: () => {
+            completionSel = 0;
+            completionDismissedStart = -1;
+            renderCompletions();
+          },
+          onError: (err) => {
+            if (modal.isClosed()) return;
+            state = { ...state, error: err?.message ?? String(err) };
+            renderView();
+          },
+        });
+      },
       onKeydown: (ev) => {
-        if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+        if (!ev) return;
+        const { token, items } = currentCompletion();
+        const popupOpen = Boolean(token && items.length > 0);
+
+        if (popupOpen) {
+          if (ev.key === 'ArrowDown') {
+            ev.preventDefault?.();
+            completionSel = (completionSel + 1) % items.length;
+            renderCompletions();
+            return;
+          }
+          if (ev.key === 'ArrowUp') {
+            ev.preventDefault?.();
+            completionSel = (completionSel - 1 + items.length) % items.length;
+            renderCompletions();
+            return;
+          }
+          if (ev.key === 'Tab' || (ev.key === 'Enter' && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey)) {
+            ev.preventDefault?.();
+            ev.stopPropagation?.();
+            acceptCompletion(completionSel);
+            return;
+          }
+          if (ev.key === 'Escape') {
+            ev.preventDefault?.();
+            ev.stopPropagation?.();
+            completionDismissedStart = token.start;
+            renderCompletions();
+            return;
+          }
+        }
+
+        if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
           ev.preventDefault?.();
           void send();
         }
@@ -151,8 +364,9 @@ export function openChatModal({
     );
     const stopSlot = h('span', { class: 'chat-modal-stop-slot' });
     const replyRow = h('div', { class: 'chat-modal-reply' }, input, stopSlot, sendBtn);
+    const composerEl = h('div', { class: 'chat-modal-composer' }, completionsEl, replyRow);
 
-    const bodyNode = h('div', { class: 'chat-modal-root' }, transcriptEl, activityEl, approvalsEl, errorEl, replyRow);
+    const bodyNode = h('div', { class: 'chat-modal-root' }, transcriptEl, activityEl, queueEl, approvalsEl, errorEl, composerEl);
 
     const modal = openModal({
       category: 'SESSION',
@@ -166,14 +380,108 @@ export function openChatModal({
           clearInterval(pollTimer);
           pollTimer = null;
         }
+        if (liveTimer !== null) {
+          clearInterval(liveTimer);
+          liveTimer = null;
+        }
         onClose?.();
       },
     });
 
+    const syncLiveTimer = (running) => {
+      if (running && Number(pollMs) > 0 && liveTimer === null && !modal.isClosed()) {
+        liveTimer = setInterval(() => {
+          if (modal.isClosed()) return;
+          spinnerFrame = (spinnerFrame + 1) % SPINNER_FRAMES.length;
+          renderActivity();
+        }, 200);
+        liveTimer.unref?.();
+      } else if ((!running || modal.isClosed()) && liveTimer !== null) {
+        clearInterval(liveTimer);
+        liveTimer = null;
+      }
+    };
+
+    const currentLiveModel = () => {
+      const { session, activity } = state;
+      if (!session || !isRunning(session.status)) return null;
+      return buildLiveActivityModel(activity, {
+        fallbackStartedAt: session.updatedAt ?? session.createdAt ?? null,
+        steps: toolSteps,
+      });
+    };
+
+    const renderActivity = (precomputedModel = null) => {
+      if (modal.isClosed()) return;
+      withDoc(doc, () => {
+        const model = precomputedModel ?? currentLiveModel();
+        if (!model) {
+          syncLiveTimer(false);
+          activityInitialScroll = true;
+          activityEl.className = 'chat-modal-activity';
+          activityEl.replaceChildren?.();
+          return;
+        }
+        syncLiveTimer(true);
+        const { activityExpanded } = state;
+        const { health, statusText, thoughtText, logs, hiddenCount } = model;
+        const wasAtBottom = activityInitialScroll || isAtScrollBottom(activityLogsEl);
+
+        activityEl.className = `chat-modal-activity is-${health.state}`;
+        activitySpinnerEl.replaceChildren?.(doc.createTextNode(SPINNER_FRAMES[spinnerFrame]));
+        activityStatusEl.replaceChildren?.(doc.createTextNode(statusText));
+
+        let badgeText = '';
+        if (health.state === 'stalled') badgeText = health.silentLabel ? `stalled ${health.silentLabel}` : 'stalled';
+        else if (health.state === 'waiting') badgeText = 'waiting';
+        else if (health.state === 'quiet') badgeText = health.silentLabel ? `quiet ${health.silentLabel}` : 'quiet';
+        else if (health.elapsedLabel) badgeText = health.elapsedLabel;
+        activityBadgeEl.className = `chat-modal-activity-badge is-${health.state}`;
+        activityBadgeEl.replaceChildren?.(...(badgeText ? [doc.createTextNode(badgeText)] : []));
+
+        const toggleLabel = activityExpanded
+          ? 'Collapse'
+          : hiddenCount > 0
+            ? `Expand (+${hiddenCount})`
+            : 'Expand';
+        activityToggleBtn.replaceChildren?.(doc.createTextNode(toggleLabel));
+        activityToggleBtn.setAttribute?.('aria-expanded', activityExpanded ? 'true' : 'false');
+
+        activityThoughtEl.replaceChildren?.(
+          ...(thoughtText ? [doc.createTextNode(`💭 ${thoughtText}`)] : []),
+        );
+
+        activityLogsEl.className = activityExpanded
+          ? 'chat-modal-activity-logs is-expanded'
+          : 'chat-modal-activity-logs';
+
+        if (logs.length > 0) {
+          activityLogsEl.replaceChildren?.(
+            ...logs.map((entry) =>
+              h('div', { class: ['output-line', `log-tone-${entry.tone}`] }, entry.text),
+            ),
+          );
+        } else {
+          activityLogsEl.replaceChildren?.(
+            h('div', { class: 'output-line output-line--empty' }, 'Waiting for output…'),
+          );
+        }
+
+        if (activityEl.childNodes?.[0] !== activityBoxEl) {
+          mount(activityEl, activityBoxEl);
+        }
+
+        if (wasAtBottom && typeof activityLogsEl.scrollHeight === 'number') {
+          activityLogsEl.scrollTop = activityLogsEl.scrollHeight;
+        }
+        activityInitialScroll = false;
+      });
+    };
+
     const renderView = () => {
       if (modal.isClosed()) return;
       withDoc(doc, () => {
-        const { session, turns, activity, approvals, loading, sending, error } = state;
+        const { session, turns, queue, approvals, loading, sending, error } = state;
         const category = session?.category ?? (session?.engine ? String(session.engine).toUpperCase() : 'SESSION');
         const title = session?.shortTitle || session?.title || String(sessionId);
         const subtitle = loading && !session ? 'loading…' : formatSubtitle(session, sessionId);
@@ -182,18 +490,39 @@ export function openChatModal({
         modal.setTitle(title);
         modal.setSubtitle(subtitle);
 
-        const atBottom =
-          typeof transcriptEl.scrollHeight === 'number' &&
-          typeof transcriptEl.scrollTop === 'number' &&
-          typeof transcriptEl.clientHeight === 'number'
-            ? transcriptEl.scrollHeight - transcriptEl.scrollTop - transcriptEl.clientHeight < 40
-            : true;
+        const atBottom = isAtScrollBottom(transcriptEl, 40);
+        const liveModel = currentLiveModel();
+        const hasStreamingContent = Boolean(
+          liveModel && (liveModel.notes.length > 0 || liveModel.partialText),
+        );
 
-        if (loading && turns.length === 0) {
+        if (loading && turns.length === 0 && !hasStreamingContent) {
           mount(transcriptEl, h('div', { class: 'empty' }, 'Loading…'));
-        } else if (turns.length === 0) {
+        } else if (turns.length === 0 && !hasStreamingContent) {
           mount(transcriptEl, h('div', { class: 'empty' }, 'No messages yet.'));
         } else {
+          const liveBubbles = [];
+          if (liveModel) {
+            liveModel.notes.forEach((note, idx) => {
+              const isDim = Boolean(liveModel.partialText) || idx < liveModel.notes.length - 1;
+              liveBubbles.push(
+                h(
+                  'div',
+                  { class: ['chat-bubble', 'chat-bubble--agent', 'chat-bubble--streaming', isDim ? 'is-dim' : ''] },
+                  h('div', { class: 'chat-bubble-body md', html: renderMarkdown(note) }),
+                ),
+              );
+            });
+            if (liveModel.partialText) {
+              liveBubbles.push(
+                h(
+                  'div',
+                  { class: ['chat-bubble', 'chat-bubble--agent', 'chat-bubble--streaming'] },
+                  h('div', { class: 'chat-bubble-body md', html: renderMarkdown(liveModel.partialText) }),
+                ),
+              );
+            }
+          }
           mount(
             transcriptEl,
             h(
@@ -201,20 +530,15 @@ export function openChatModal({
               { class: 'chat-modal-turns' },
               ...turns.map((t) => {
                 const isUser = t?.role === 'user';
-                const roleLabel = isUser ? 'user' : (t?.role || session?.engine || 'assistant');
                 const timeText = formatTurnTime(t);
                 return h(
                   'div',
                   { class: ['chat-bubble', isUser ? 'chat-bubble--user' : 'chat-bubble--agent'] },
-                  h(
-                    'div',
-                    { class: 'chat-bubble-meta' },
-                    h('span', { class: 'chat-bubble-role' }, roleLabel),
-                    timeText ? h('span', { class: 'chat-bubble-time' }, timeText) : null,
-                  ),
+                  timeText ? h('div', { class: 'chat-bubble-meta' }, h('span', { class: 'chat-bubble-time' }, timeText)) : null,
                   h('div', { class: 'chat-bubble-body md', html: renderMarkdown(t?.text ?? '') }),
                 );
               }),
+              ...liveBubbles,
             ),
           );
         }
@@ -224,18 +548,21 @@ export function openChatModal({
         }
         initialLoad = false;
 
-        if (session && isRunning(session.status) && activity) {
+        renderActivity(liveModel);
+
+        if (Array.isArray(queue) && queue.length > 0) {
+          const preview = String(queue[0]?.prompt ?? queue[0] ?? '').trim();
           mount(
-            activityEl,
+            queueEl,
             h(
               'div',
-              null,
-              h('div', null, `◌ ${activity.activeStep ?? 'working…'}`),
-              ...(activity.logs ?? []).slice(-6).map((line) => h('div', { class: 'output-line' }, line)),
+              { class: 'chat-modal-queue-bar' },
+              h('span', { class: 'chat-modal-queue-badge' }, `Queued (${queue.length})`),
+              preview ? h('span', { class: 'chat-modal-queue-preview' }, preview) : null,
             ),
           );
         } else {
-          activityEl.replaceChildren?.();
+          queueEl.replaceChildren?.();
         }
 
         const pending = filterApprovals(approvals, sessionId);
@@ -275,13 +602,40 @@ export function openChatModal({
         const running = Boolean(session && isRunning(session.status));
         stopSlot.replaceChildren?.(...(running ? [stopBtn] : []));
         sendBtn.disabled = Boolean(sending);
+        sendBtn.replaceChildren?.(doc.createTextNode(sending ? 'Sending…' : 'Send'));
         if (sending) sendBtn.setAttribute?.('disabled', '');
         else sendBtn.removeAttribute?.('disabled');
       });
     };
 
-    const refresh = async () => {
-      if (modal.isClosed() || refreshing) return;
+    const loadCompletions = async () => {
+      if (completionSources || modal.isClosed()) return;
+      try {
+        const [skillsRes, linksRes, pluginsRes, projectsRes] = await Promise.all([
+          fetchJson('/api/skills').catch(() => null),
+          fetchJson('/api/links').catch(() => null),
+          fetchJson('/api/plugins').catch(() => null),
+          fetchJson('/api/projects').catch(() => null),
+        ]);
+        if (modal.isClosed()) return;
+        sources = buildCompletionSources({
+          skills: skillsRes?.skills ?? (Array.isArray(skillsRes) ? skillsRes : []),
+          links: linksRes?.links ?? (Array.isArray(linksRes) ? linksRes : []),
+          plugins: pluginsRes?.plugins ?? (Array.isArray(pluginsRes) ? pluginsRes : []),
+          projects: projectsRes?.projects ?? (Array.isArray(projectsRes) ? projectsRes : []),
+        });
+        renderCompletions();
+      } catch {
+        // Completions are best-effort.
+      }
+    };
+
+    const refresh = async ({ force = false } = {}) => {
+      if (modal.isClosed()) return;
+      if (refreshing) {
+        if (force) refreshQueued = true;
+        return;
+      }
       refreshing = true;
       try {
         const detail = await fetchJson(`/api/sessions/${encodeURIComponent(sessionId)}`);
@@ -292,11 +646,19 @@ export function openChatModal({
           if (modal.isClosed()) return;
           approvals = Array.isArray(fetched) ? fetched : (fetched?.approvals ?? []);
         }
+        const nextSession = detail?.session ?? (detail?.id ? detail : state.session);
+        const nextActivity = detail?.activity ?? null;
+        if (nextSession && isRunning(nextSession.status)) {
+          toolSteps = nextToolSteps(toolSteps, nextActivity);
+        } else {
+          toolSteps = [];
+        }
         state = {
           ...state,
-          session: detail?.session ?? (detail?.id ? detail : state.session),
+          session: nextSession,
           turns: detail?.turns ?? detail?.messages ?? state.turns,
-          activity: detail?.activity ?? null,
+          activity: nextActivity,
+          queue: Array.isArray(detail?.queue) ? detail.queue : state.queue,
           approvals: approvals ?? [],
           loading: false,
           error: null,
@@ -309,12 +671,19 @@ export function openChatModal({
         }
       } finally {
         refreshing = false;
+        if (refreshQueued && !modal.isClosed()) {
+          refreshQueued = false;
+          void refresh();
+        }
       }
     };
 
     const send = async () => {
       const text = String(input.value ?? '').trim();
       if (!text || state.sending || modal.isClosed()) return;
+      completionSel = 0;
+      completionDismissedStart = -1;
+      completionsEl.replaceChildren?.();
       state = { ...state, sending: true, error: null };
       renderView();
       try {
@@ -330,7 +699,8 @@ export function openChatModal({
         input.setAttribute?.('value', '');
         state = { ...state, sending: false };
         renderView();
-        await refresh();
+        input.focus?.();
+        await refresh({ force: true });
       } catch (err) {
         state = { ...state, sending: false, error: err?.message ?? String(err) };
         renderView();
@@ -348,7 +718,7 @@ export function openChatModal({
             body: '{}',
           });
         }
-        await refresh();
+        await refresh({ force: true });
       } catch (err) {
         state = { ...state, error: err?.message ?? String(err) };
         renderView();
@@ -366,7 +736,7 @@ export function openChatModal({
             body: JSON.stringify({ allow: Boolean(allow), ...(always ? { always: true } : {}) }),
           });
         }
-        await refresh();
+        await refresh({ force: true });
       } catch (err) {
         state = { ...state, error: err?.message ?? String(err) };
         renderView();
@@ -381,6 +751,7 @@ export function openChatModal({
     }
 
     const ready = refresh();
+    void loadCompletions();
 
     return {
       ...modal,
@@ -392,8 +763,12 @@ export function openChatModal({
       elements: {
         transcript: transcriptEl,
         activity: activityEl,
+        activityLogs: activityLogsEl,
+        activityToggleBtn,
+        queue: queueEl,
         approvals: approvalsEl,
         error: errorEl,
+        completions: completionsEl,
         input,
         sendBtn,
         stopBtn,

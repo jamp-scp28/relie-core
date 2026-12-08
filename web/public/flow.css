@@ -101,8 +101,7 @@
 .flow-node {
   background: var(--color-sheet, #111A2B);
   border-radius: 10px;
-  min-width: 188px;
-  max-width: 210px;
+  width: 220px;
   padding: 8px 10px;
   cursor: pointer;
   position: relative;
@@ -256,6 +255,11 @@
   transition: width 120ms ease-out;
 }
 
+/* Distinct cyan tint on batch cards so they stand out from session cards */
+[data-node-kind="batch_approved"] {
+  background: linear-gradient(180deg, rgba(6, 182, 212, 0.12), rgba(6, 182, 212, 0.04)), var(--color-card, #111827);
+}
+
 /* Light (beige) theme overrides for flow node semantic icons & badges */
 :root:not([data-theme="navy"]) [data-node-kind="orchestrator"] {
   --flow-icon-bg: rgba(107, 56, 212, 0.12);
@@ -263,7 +267,13 @@
   --flow-badge-bg: rgba(0, 105, 71, 0.12);
   --flow-badge-text: #006947;
 }
-:root:not([data-theme="navy"]) [data-node-kind="batch_approved"],
+:root:not([data-theme="navy"]) [data-node-kind="batch_approved"] {
+  background: linear-gradient(180deg, rgba(8, 145, 178, 0.10), rgba(8, 145, 178, 0.03)), var(--color-card, #ffffff);
+  --flow-icon-bg: rgba(8, 145, 178, 0.14);
+  --flow-icon-color: #0E7490;
+  --flow-badge-bg: rgba(8, 145, 178, 0.14);
+  --flow-badge-text: #0E7490;
+}
 :root:not([data-theme="navy"]) [data-node-kind="session_done"] {
   --flow-icon-bg: rgba(0, 105, 71, 0.12);
   --flow-icon-color: #006947;

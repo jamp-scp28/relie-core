@@ -466,6 +466,7 @@ describe('web/public/components/flow.mjs', () => {
       'session_pending',
       'independent',
       'side_session',
+      'group',
     ]);
     assert.equal(KIND_STYLES.orchestrator.border, '#8B5CF6');
     assert.equal(KIND_STYLES.side_session.dashed, true);
@@ -525,7 +526,7 @@ describe('web/public/components/flow.mjs', () => {
       assert.equal(mainEl.querySelector('.flow-node-title').textContent, 'Title orchestrator');
       assert.equal(mainEl.querySelector('.flow-node-subtitle').textContent, 'Sub orchestrator');
       assert.equal(mainEl.querySelector('.flow-node-badge').textContent, 'Badge orchestrator');
-      assert.equal(mainEl.querySelector('.flow-node-hint').textContent, 'Open');
+      assert.equal(mainEl.querySelector('.flow-node-hint'), null, 'cards carry no "Open" hint');
       assert.equal(mainEl.querySelector('.flow-node-progress-bar').style.width, '74%');
       assert.equal(mainEl.querySelector('.flow-node-icon').getAttribute('data-icon'), 'memory');
       // 4 handles (2 target + 2 source)
