@@ -11,12 +11,23 @@ function oneLine(s) {
 
 const ensuredRulesDbs = new WeakSet();
 
-/** Ensures `goals.rules` exists on older databases without touching `user_version`. */
+/** Longest goal note kept (notes keep their line breaks). */
+export const MAX_GOAL_NOTE_CHARS = 2000;
+/** Longest goal context ("References & Release") kept. */
+export const MAX_GOAL_CONTEXT_CHARS = 8000;
+
+/**
+ * Ensures `goals.rules` and `goals.context` exist on older databases without touching
+ * `user_version`. (Named for the first column it added; it now covers both.)
+ */
 export function ensureGoalRulesColumn(db) {
   if (!db || ensuredRulesDbs.has(db)) return;
   const cols = db.prepare('PRAGMA table_info(goals)').all();
   if (!cols.some((c) => c.name === 'rules')) {
     db.exec("ALTER TABLE goals ADD COLUMN rules TEXT NOT NULL DEFAULT ''");
+  }
+  if (!cols.some((c) => c.name === 'context')) {
+    db.exec("ALTER TABLE goals ADD COLUMN context TEXT NOT NULL DEFAULT ''");
   }
   ensuredRulesDbs.add(db);
 }
@@ -38,6 +49,7 @@ function mapGoalRow(row) {
     doneWhen: row.done_when,
     nonGoals: row.non_goals,
     rules: row.rules ?? '',
+    context: row.context ?? '',
     status: row.status,
     maxOpen: row.max_open,
     maxDepth: row.max_depth,
@@ -77,7 +89,7 @@ export function getGoal(db, id) {
   ensureGoalRulesColumn(db);
   const row = db
     .prepare(
-      `SELECT id, project, kind, title, done_when, non_goals, rules, status, max_open, max_depth,
+      `SELECT id, project, kind, title, done_when, non_goals, rules, context, status, max_open, max_depth,
               reopen_count, created_at, closed_at, autopilot
        FROM goals WHERE id = ?`,
     )
@@ -92,7 +104,7 @@ export function listGoals(db) {
   ensureGoalRulesColumn(db);
   const rows = db
     .prepare(
-      `SELECT g.id, g.project, g.title, g.done_when, g.non_goals, g.rules, g.status, g.max_open, g.max_depth,
+      `SELECT g.id, g.project, g.title, g.done_when, g.non_goals, g.rules, g.context, g.status, g.max_open, g.max_depth,
               g.created_at, g.closed_at,
               (SELECT COUNT(*) FROM sessions s WHERE s.goal_id = g.id) AS sessions,
               (SELECT COALESCE(MAX(s.depth), 0) FROM sessions s WHERE s.goal_id = g.id) AS depth,
@@ -127,6 +139,7 @@ export function listGoals(db) {
     doneWhen: r.done_when,
     nonGoals: r.non_goals,
     rules: r.rules ?? '',
+    context: r.context ?? '',
     status: r.status,
     maxOpen: r.max_open,
     maxDepth: r.max_depth,
@@ -156,6 +169,7 @@ export function updateGoal(db, id, fields = {}) {
     doneWhen = null,
     nonGoals = null,
     rules = null,
+    context = null,
     maxOpen = null,
     autopilot = null,
   } = fields;
@@ -166,6 +180,7 @@ export function updateGoal(db, id, fields = {}) {
            done_when = COALESCE(?, done_when),
            non_goals = COALESCE(?, non_goals),
            rules = COALESCE(?, rules),
+           context = COALESCE(?, context),
            max_open = COALESCE(?, max_open),
            autopilot = COALESCE(?, autopilot)
        WHERE id = ?`,
@@ -175,6 +190,7 @@ export function updateGoal(db, id, fields = {}) {
       doneWhen ?? null,
       nonGoals ?? null,
       rules ?? null,
+      context == null ? null : String(context).trim().slice(0, MAX_GOAL_CONTEXT_CHARS),
       maxOpen ?? null,
       autopilot == null ? null : (autopilot ? 1 : 0),
       id,
@@ -192,9 +208,53 @@ export function addEvent(
   ).run(goal, now, kind, session ?? null, oneLine(data));
 }
 
-/** Appends a `note` event to a goal's log. */
+function cleanNoteText(text) {
+  return String(text ?? '')
+    .replace(/\r\n?/g, '\n')
+    .trim()
+    .slice(0, MAX_GOAL_NOTE_CHARS);
+}
+
+/**
+ * Appends a `note` event to a goal's log. Unlike other events a note keeps its line breaks and
+ * up to `MAX_GOAL_NOTE_CHARS` characters (release notes, link lists). Returns the event id.
+ */
 export function addNote(db, goal, text, now = new Date().toISOString()) {
-  addEvent(db, { goal, kind: 'note', session: null, data: text, now });
+  const info = db
+    .prepare(`INSERT INTO goal_events (goal_id, at, kind, session_id, data) VALUES (?, ?, 'note', NULL, ?)`)
+    .run(goal, now, cleanNoteText(text));
+  return Number(info.lastInsertRowid);
+}
+
+/** Rewrites one of a goal's notes. Returns false when the goal has no such note. */
+export function updateGoalNote(db, goal, noteId, text) {
+  const clean = cleanNoteText(text);
+  if (!clean) return false;
+  const info = db
+    .prepare(`UPDATE goal_events SET data = ? WHERE id = ? AND goal_id = ? AND kind = 'note'`)
+    .run(clean, Number(noteId), Number(goal));
+  return info.changes === 1;
+}
+
+/** Deletes one of a goal's notes. Returns false when the goal has no such note. */
+export function deleteGoalNote(db, goal, noteId) {
+  const info = db
+    .prepare(`DELETE FROM goal_events WHERE id = ? AND goal_id = ? AND kind = 'note'`)
+    .run(Number(noteId), Number(goal));
+  return info.changes === 1;
+}
+
+/**
+ * The goal's newest user notes (newest first), skipping autopilot log lines.
+ * Reads notes directly, so busy goals with many status/session events never crowd them out.
+ */
+export function recentUserNotes(db, goal, limit = 10) {
+  return db
+    .prepare(`SELECT id, at, data FROM goal_events WHERE goal_id = ? AND kind = 'note' ORDER BY id DESC LIMIT ?`)
+    .all(goal, Math.max(1, limit) * 2)
+    .map((r) => ({ id: r.id, at: r.at, kind: 'note', data: r.data }))
+    .filter((e) => filterUserGoalNotes([e]).length === 1)
+    .slice(0, limit);
 }
 
 /** A goal's `note` events, newest first, at most `limit`, plus how many there are in all. */

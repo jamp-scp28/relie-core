@@ -193,6 +193,24 @@ function clipText(s, max = 220) {
   return chars.length > max ? `${chars.slice(0, max).join('')}\u2026` : collapsed;
 }
 
+/** Prompt budget for the goal's "References & Release" field. */
+export const GOAL_CONTEXT_BUDGET = 2000;
+/** Prompt budget per goal note. */
+export const GOAL_NOTE_BUDGET = 600;
+
+/** Like `clipText` but keeps line breaks (collapsing runs of blank lines and trailing spaces). */
+function clipBlock(s, max) {
+  const text = String(s ?? '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/\s+$/, ''))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  const chars = Array.from(text);
+  return chars.length > max ? `${chars.slice(0, max).join('')}…` : text;
+}
+
 /**
  * Builds the turn note appended to the prompt passed to the headless CLI.
  * Returns `''` when nothing applies.
@@ -242,12 +260,18 @@ export function buildTurnNote({
     note += `\n\nGoal context:\n${lines.join('\n')}`;
   }
 
+  if (goal && goal.id != null && goal.context && String(goal.context).trim() !== '') {
+    note += `\n\nGoal references & release info (kept by the user — use these links, versions and notes as the source of truth):\n${clipBlock(goal.context, GOAL_CONTEXT_BUDGET)}`;
+  }
+
   const userNotes = (Array.isArray(goalNotes) ? goalNotes : [])
     .map((n) => (typeof n === 'string' ? n.trim() : String(n?.data ?? '').trim()))
     .filter(Boolean)
     .slice(0, 10);
   if (userNotes.length > 0) {
-    note += `\n\nTask notes & context:\n${userNotes.map((t) => `- ${clipText(t, 240)}`).join('\n')}`;
+    // Notes keep their line breaks (link lists, short release notes), indented under the bullet.
+    const bullets = userNotes.map((t) => `- ${clipBlock(t, GOAL_NOTE_BUDGET).replace(/\n/g, '\n  ')}`);
+    note += `\n\nTask notes & context:\n${bullets.join('\n')}`;
   }
 
   if (Array.isArray(priorSessions) && priorSessions.length > 0) {

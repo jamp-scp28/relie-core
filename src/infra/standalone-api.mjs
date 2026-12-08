@@ -35,9 +35,8 @@ import {
   addNote as addGoalNote,
   autoStatus,
   closeGoal,
-  filterUserGoalNotes,
   getGoal,
-  goalEvents,
+  recentUserNotes,
   reopenGoal as reopenGoalDb,
   setGoalStatus,
   updateGoal as updateGoalDb,
@@ -746,7 +745,7 @@ export function createStandaloneApi({
     let goalNotes = [];
     if (includeGoalContext && goal?.id != null) {
       try {
-        goalNotes = filterUserGoalNotes(goalEvents(db, goal.id, { limit: 15 }));
+        goalNotes = recentUserNotes(db, goal.id, 10);
       } catch {
         goalNotes = [];
       }
@@ -1226,7 +1225,7 @@ export function createStandaloneApi({
 
     updateGoal: async (id, patch = {}) => {
       const goal = requireGoal(db, id);
-      const hasFields = ['title', 'doneWhen', 'nonGoals', 'rules', 'maxOpen', 'autopilot'].some(
+      const hasFields = ['title', 'doneWhen', 'nonGoals', 'rules', 'context', 'maxOpen', 'autopilot'].some(
         (k) => patch[k] !== undefined,
       );
       if (hasFields) {

@@ -903,4 +903,135 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       root.remove();
     }
   });
+
+  it('edits References & Release, edits Goal Spec, and renders/toggles/edits/deletes goal notes', async () => {
+    const requests = [];
+    let goal = {
+      id: 40,
+      title: 'QA Promotion',
+      project: 'relie',
+      status: 'working',
+      kind: 'goal',
+      doneWhen: 'Old done criteria',
+      rules: 'Old rule',
+      context: '',
+    };
+    let notes = [
+      { id: 105, at: '2026-12-08T10:05:00Z', text: '**QA v5** ready at https://qa.example/5' },
+      { id: 104, at: '2026-12-08T10:04:00Z', text: 'Note 4' },
+      { id: 103, at: '2026-12-08T10:03:00Z', text: 'Note 3' },
+      { id: 102, at: '2026-12-08T10:02:00Z', text: 'Note 2' },
+      { id: 101, at: '2026-12-08T10:01:00Z', text: 'Oldest note 1' },
+    ];
+    const fetchImpl = async (url, init = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url, body });
+      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+      if (url === '/api/snapshot') {
+        return respond({ goals: [goal], sessions: [], approvals: [], pins: [], unseen: [] });
+      }
+      if (url === '/api/goals/40/detail') {
+        return respond({ goal, sessions: [], batches: [], plans: [], gates: [], tasks: [], notes, totalNotes: notes.length });
+      }
+      if (url === '/api/goals/40' && method === 'PATCH') {
+        goal = { ...goal, ...body };
+        return respond({ ok: true });
+      }
+      if (url === '/api/goals/40/notes/105' && method === 'PATCH') {
+        notes = notes.map((n) => (n.id === 105 ? { ...n, text: body.text } : n));
+        return respond({ ok: true });
+      }
+      if (url === '/api/goals/40/notes/105' && method === 'DELETE') {
+        notes = notes.filter((n) => n.id !== 105);
+        return respond({ ok: true });
+      }
+      return respond({ ok: true });
+    };
+
+    class MockES {
+      constructor() {}
+      close() {}
+    }
+
+    const root = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root);
+    const store = createStore({ fetchImpl, EventSourceImpl: MockES });
+    const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
+    const sent = (method, url) => requests.filter((r) => r.method === method && r.url === url);
+
+    try {
+      await flush(40);
+
+      // 1. References & Release card: Add -> Save -> rendered markdown link
+      const refsCard = () => root.querySelector('.side-out-refs');
+      assert.ok(refsCard(), 'References & Release card rendered');
+      assert.ok(refsCard().textContent.includes('No references or release links yet'), refsCard().textContent);
+      const addRefsBtn = [...refsCard().querySelectorAll('button')].find((b) => b.textContent === 'Add');
+      addRefsBtn.click();
+      await flush(10);
+      const refsTextarea = refsCard().querySelector('textarea');
+      assert.ok(refsTextarea, 'refs editor textarea shown');
+      refsTextarea.value = 'QA Build: https://qa.example/v2\n- Smoke pass';
+      const saveRefsBtn = [...refsCard().querySelectorAll('button')].find((b) => b.textContent === 'Save');
+      saveRefsBtn.click();
+      await flush(40);
+      assert.deepEqual(sent('PATCH', '/api/goals/40').map((r) => r.body), [{ context: 'QA Build: https://qa.example/v2\n- Smoke pass' }]);
+      assert.ok(refsCard().querySelector('.side-out-refs-body').innerHTML.includes('href="https://qa.example/v2"'));
+
+      // 2. Goal Spec: Edit spec -> Save doneWhen & rules
+      const specCard = () => root.querySelector('.side-out-spec');
+      assert.ok(specCard(), 'Goal Spec & Notes card rendered');
+      const editSpecBtn = [...specCard().querySelectorAll('button')].find((b) => b.textContent === 'Edit spec');
+      editSpecBtn.click();
+      await flush(10);
+      const specTextareas = specCard().querySelectorAll('.side-out-editor textarea');
+      assert.equal(specTextareas.length, 2);
+      specTextareas[0].value = 'New done criteria';
+      specTextareas[1].value = 'New strict rule';
+      const saveSpecBtn = [...specCard().querySelectorAll('.side-out-editor button')].find((b) => b.textContent === 'Save');
+      saveSpecBtn.click();
+      await flush(40);
+      assert.deepEqual(sent('PATCH', '/api/goals/40').at(-1).body, { doneWhen: 'New done criteria', rules: 'New strict rule' });
+      assert.ok(specCard().querySelector('.side-out-spec-body').textContent.includes('New done criteria'));
+
+      // 3. Notes: markdown rendering + Show all toggle + Edit + Delete
+      assert.equal(specCard().querySelectorAll('.side-out-note').length, 4);
+      const firstNoteBody = specCard().querySelector('.side-out-note-body');
+      assert.ok(firstNoteBody.innerHTML.includes('<strong>QA v5</strong>'));
+      assert.ok(firstNoteBody.innerHTML.includes('href="https://qa.example/5"'));
+
+      const toggleBtn = specCard().querySelector('.side-out-note-toggle');
+      assert.ok(toggleBtn.textContent.includes('Show all 5 notes'), toggleBtn.textContent);
+      toggleBtn.click();
+      await flush(10);
+      assert.equal(specCard().querySelectorAll('.side-out-note').length, 5);
+      assert.ok(specCard().textContent.includes('Oldest note 1'));
+
+      // Edit first note
+      const editNoteBtn = [...specCard().querySelector('.side-out-note').querySelectorAll('button')].find((b) => b.textContent === 'Edit');
+      editNoteBtn.click();
+      await flush(10);
+      const editNoteTextarea = specCard().querySelector('.side-out-note .side-out-editor textarea');
+      editNoteTextarea.value = 'QA v5 updated';
+      const saveNoteBtn = [...specCard().querySelectorAll('.side-out-note .side-out-editor button')].find((b) => b.textContent === 'Save');
+      saveNoteBtn.click();
+      await flush(40);
+      assert.deepEqual(sent('PATCH', '/api/goals/40/notes/105').map((r) => r.body), [{ text: 'QA v5 updated' }]);
+      assert.ok(specCard().querySelector('.side-out-note-body').innerHTML.includes('QA v5 updated'));
+
+      // Delete first note (confirms via modal)
+      const deleteNoteBtn = [...specCard().querySelector('.side-out-note').querySelectorAll('button')].find((b) => b.textContent === 'Delete');
+      deleteNoteBtn.click();
+      await flush(10);
+      assert.equal(sent('DELETE', '/api/goals/40/notes/105').length, 0, 'delete asks first');
+      shim.doc.querySelector('.confirm-modal-confirm').click();
+      await flush(40);
+      assert.equal(sent('DELETE', '/api/goals/40/notes/105').length, 1);
+      assert.equal(specCard().querySelectorAll('.side-out-note').length, 4);
+    } finally {
+      destroy();
+      root.remove();
+    }
+  });
 });

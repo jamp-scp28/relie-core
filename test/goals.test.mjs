@@ -15,6 +15,7 @@ import {
   addNote,
   autoStatus,
   closeGoal,
+  deleteGoalNote,
   getGoal,
   goalEvents,
   goalNotes,
@@ -23,9 +24,12 @@ import {
   listGoalClaims,
   listGoalGates,
   listGoals,
+  MAX_GOAL_CONTEXT_CHARS,
+  recentUserNotes,
   reopenGoal,
   setGoalStatus,
   updateGoal,
+  updateGoalNote,
 } from '../src/infra/db/goals.mjs';
 
 describe('domain/goals', () => {
@@ -144,7 +148,7 @@ describe('infra/db/goals', () => {
     assert.deepEqual(
       recent.map((e) => [e.kind, e.data]),
       [
-        ['note', 'checked multi line note'],
+        ['note', 'checked   multi\nline  note'],
         ['status', 'from: blocked to: working'],
       ],
     );
@@ -337,5 +341,35 @@ describe('goalNotes', () => {
     const two = goalNotes(db, id, 2);
     assert.equal(two.total, 7);
     assert.deepEqual(two.notes.map((n) => n.text), ['note 7', 'note 6']);
+  });
+
+  it('supports editing/deleting notes, goal context references, and recentUserNotes', () => {
+    const db = createFixture();
+    const id = addGoal(db, { project: 'relie', title: 'Release', now: '2026-12-01T10:00:00Z' });
+
+    const n1 = addNote(db, id, 'QA build: https://qa.example/1\nLine 2', '2026-12-01T10:01:00Z');
+    const n2 = addNote(db, id, 'autopilot started: auto', '2026-12-01T10:02:00Z');
+    const n3 = addNote(db, id, 'Smoke passed', '2026-12-01T10:03:00Z');
+    assert.ok(n1 > 0 && n2 > n1 && n3 > n2);
+
+    // Crowding the event log with 20 status events must not push out user notes.
+    for (let i = 0; i < 20; i += 1) {
+      addEvent(db, { goal: id, kind: 'status', data: `tick ${i}`, now: '2026-12-01T10:04:00Z' });
+    }
+    const userNotes = recentUserNotes(db, id, 10);
+    assert.deepEqual(userNotes.map((n) => n.data), ['Smoke passed', 'QA build: https://qa.example/1\nLine 2']);
+
+    assert.equal(updateGoalNote(db, id, n1, 'QA build: https://qa.example/2\r\nUpdated'), true);
+    assert.equal(updateGoalNote(db, id, 999999, 'missing'), false);
+    assert.equal(updateGoalNote(db, id, n1, '   '), false);
+    assert.equal(deleteGoalNote(db, id, n3), true);
+    assert.equal(deleteGoalNote(db, id, n3), false);
+
+    assert.deepEqual(recentUserNotes(db, id, 10).map((n) => n.data), ['QA build: https://qa.example/2\nUpdated']);
+
+    updateGoal(db, id, { context: `  ${'x'.repeat(MAX_GOAL_CONTEXT_CHARS + 50)}  ` });
+    const updated = getGoal(db, id);
+    assert.equal(updated.context.length, MAX_GOAL_CONTEXT_CHARS);
+    assert.equal(listGoals(db)[0].context.length, MAX_GOAL_CONTEXT_CHARS);
   });
 });

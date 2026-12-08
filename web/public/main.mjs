@@ -327,6 +327,11 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     pins: [],
     unseen: [],
     goalDetail: null,
+    editingContextGoalId: null,
+    editingSpecGoalId: null,
+    editingNoteId: null,
+    showAllNotes: false,
+    savingGoalField: false,
     draft: loadDraft(win?.localStorage),
     omniOpen: false,
     omniSending: false,
@@ -527,7 +532,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     store.setState({
       selectedGoalId: goalId,
       paletteOpen: false,
-      ...(same ? {} : { goalDetail: null }),
+      ...(same ? {} : { goalDetail: null, editingContextGoalId: null, editingSpecGoalId: null, editingNoteId: null, showAllNotes: false }),
       ...(focus ? { focus } : {}),
     });
     setHash(`#g=${goalId}`);
@@ -769,10 +774,88 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
 
   const addGoalNote = async (text) => {
     const id = store.getState().selectedGoalId;
-    if (!String(text ?? '').trim() || id == null) return;
-    await call(`/api/goals/${id}/notes`, { text }).catch(() => {});
-    noteInput.value = '';
-    await loadGoal();
+    const trimmed = String(text ?? '').trim();
+    if (!trimmed || id == null) return;
+    try {
+      await call(`/api/goals/${id}/notes`, { text: trimmed });
+      noteInput.value = '';
+      await loadGoal();
+    } catch {
+      // error already shown
+    }
+  };
+
+  const saveGoalContext = async (goal) => {
+    if (!goal || store.getState().savingGoalField) return;
+    store.setState({ savingGoalField: true });
+    try {
+      await call(`/api/goals/${goal.id}`, { context: contextInput.value }, 'PATCH');
+      store.setState({ editingContextGoalId: null });
+      await Promise.all([loadSnapshot(), loadGoal()]);
+      toast('References & Release saved');
+    } catch {
+      // error already shown
+    } finally {
+      store.setState({ savingGoalField: false });
+    }
+  };
+
+  const saveGoalSpec = async (goal) => {
+    if (!goal || store.getState().savingGoalField) return;
+    store.setState({ savingGoalField: true });
+    try {
+      await call(`/api/goals/${goal.id}`, { doneWhen: specDoneInput.value, rules: specRulesInput.value }, 'PATCH');
+      store.setState({ editingSpecGoalId: null });
+      await Promise.all([loadSnapshot(), loadGoal()]);
+      toast('Goal spec saved');
+    } catch {
+      // error already shown
+    } finally {
+      store.setState({ savingGoalField: false });
+    }
+  };
+
+  const saveEditedNote = async (goal, noteId) => {
+    if (!goal || noteId == null || store.getState().savingGoalField) return;
+    const trimmed = String(noteEditInput.value ?? '').trim();
+    if (!trimmed) return;
+    store.setState({ savingGoalField: true });
+    try {
+      await call(`/api/goals/${goal.id}/notes/${noteId}`, { text: trimmed }, 'PATCH');
+      store.setState({ editingNoteId: null });
+      await loadGoal();
+      toast('Note updated');
+    } catch {
+      // error already shown
+    } finally {
+      store.setState({ savingGoalField: false });
+    }
+  };
+
+  const confirmDeleteNote = (goal, note) => {
+    if (!goal || note?.id == null) return;
+    closeActiveModal();
+    const preview = String(note.text ?? '').trim();
+    const modal = openConfirmModal({
+      category: 'DELETE NOTE',
+      title: `Delete note from goal #${goal.id}?`,
+      subtitle: goalTitle(goal),
+      message: preview.length > 200 ? `${preview.slice(0, 200)}…` : preview,
+      confirmLabel: 'Delete Note',
+      confirmingLabel: 'Deleting…',
+      variant: 'danger',
+      doc,
+      onConfirm: async () => {
+        await call(`/api/goals/${goal.id}/notes/${note.id}`, null, 'DELETE');
+        if (store.getState().editingNoteId === note.id) store.setState({ editingNoteId: null });
+        await loadGoal();
+        toast('Note deleted');
+      },
+      onClose: () => {
+        if (activeModal === modal) activeModal = null;
+      },
+    });
+    activeModal = modal;
   };
 
   const launchPlan = async (goalId, plan) => {
@@ -816,6 +899,68 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       }
     },
   });
+
+  const contextInput = h('textarea', {
+    class: 'composer-input side-out-editor-input',
+    rows: 5,
+    placeholder: 'QA build URL, release links, release notes (Markdown supported)…  Ctrl+Enter to save',
+    onKeydown: (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        void saveGoalContext(currentGoal());
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        store.setState({ editingContextGoalId: null });
+      }
+    },
+  });
+
+  const specDoneInput = h('textarea', {
+    class: 'composer-input side-out-editor-input',
+    rows: 3,
+    placeholder: 'What does done look like?',
+    onKeydown: (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        void saveGoalSpec(currentGoal());
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        store.setState({ editingSpecGoalId: null });
+      }
+    },
+  });
+
+  const specRulesInput = h('textarea', {
+    class: 'composer-input side-out-editor-input',
+    rows: 2,
+    placeholder: 'Rules agents must enforce…  Ctrl+Enter to save',
+    onKeydown: (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        void saveGoalSpec(currentGoal());
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        store.setState({ editingSpecGoalId: null });
+      }
+    },
+  });
+
+  const noteEditInput = h('textarea', {
+    class: 'composer-input side-out-editor-input',
+    rows: 3,
+    placeholder: 'Edit note…  Ctrl+Enter to save',
+    onKeydown: (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        void saveEditedNote(currentGoal(), store.getState().editingNoteId);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        store.setState({ editingNoteId: null });
+      }
+    },
+  });
+
+  const rightPersistentInputs = [noteInput, contextInput, specDoneInput, specRulesInput, noteEditInput];
 
   // ---------- 3-column Aether layout ----------
   const regions = {
@@ -1568,11 +1713,21 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const batches = d?.batches ?? [];
     const sessions = d?.sessions ?? [];
     const notes = d?.notes ?? [];
+    const totalNotes = d?.totalNotes ?? notes.length;
+    const specGoal = d?.goal?.id === g.id ? { ...g, ...d.goal } : g;
+    const editingContext = st.editingContextGoalId === g.id;
+    const editingSpec = st.editingSpecGoalId === g.id;
+    const visibleNotes = st.showAllNotes ? notes : notes.slice(0, 4);
     const activityItems = buildActivityStream({ detail: d, approvals: st.approvals, output: st.output });
     const goalSessionIds = new Set(sessions.map((s) => s.id));
     const goalApprovals = (st.approvals ?? []).filter((a) => !a.sessionId || goalSessionIds.has(a.sessionId));
     const approvalSessions = new Set(goalApprovals.map((a) => a.sessionId ?? a.session));
     const { percent: progress, basis: progressBasis } = describeGoalProgress(g, d);
+
+    const activeEl = doc?.activeElement;
+    const savedFocus = rightPersistentInputs.includes(activeEl)
+      ? { el: activeEl, start: activeEl.selectionStart, end: activeEl.selectionEnd }
+      : null;
 
     mount(
       regions.rightOutputs,
@@ -1712,27 +1867,175 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         ),
         h(
           'article',
-          { class: 'side-out-card' },
-          h('div', { class: 'card-title' }, 'Goal Spec & Notes'),
-          h('div', { class: 'md', html: renderMarkdown(g.doneWhen || '_Done criteria not set._') }),
-          g.rules ? h('div', { class: 'md', html: renderMarkdown(`**Rules:** ${g.rules}`) }) : null,
+          { class: 'side-out-card side-out-refs' },
+          h(
+            'div',
+            { class: 'side-out-card-head' },
+            h('div', { class: 'card-title' }, 'References & Release'),
+            !editingContext
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn btn-small',
+                    disabled: st.savingGoalField,
+                    onClick: () => {
+                      contextInput.value = specGoal.context ?? '';
+                      store.setState({ editingContextGoalId: g.id });
+                      setTimeout(() => contextInput.focus?.(), 0);
+                    },
+                  },
+                  String(specGoal.context ?? '').trim() ? 'Edit' : 'Add',
+                )
+              : null,
+          ),
+          editingContext
+            ? h(
+                'div',
+                { class: 'side-out-editor' },
+                contextInput,
+                h(
+                  'div',
+                  { class: 'side-out-editor-actions' },
+                  h('button', { type: 'button', class: 'btn btn-small btn-primary', disabled: st.savingGoalField, onClick: () => void saveGoalContext(g) }, st.savingGoalField ? 'Saving…' : 'Save'),
+                  h('button', { type: 'button', class: 'btn btn-small', disabled: st.savingGoalField, onClick: () => store.setState({ editingContextGoalId: null }) }, 'Cancel'),
+                  h('span', { class: 'faint' }, 'Markdown & links supported · Ctrl+Enter'),
+                ),
+              )
+            : String(specGoal.context ?? '').trim()
+              ? h('div', { class: 'md side-out-refs-body', html: renderMarkdown(specGoal.context) })
+              : h('div', { class: 'faint' }, 'No references or release links yet — add QA links, build URLs, or release notes.'),
+        ),
+        h(
+          'article',
+          { class: 'side-out-card side-out-spec' },
+          h(
+            'div',
+            { class: 'side-out-card-head' },
+            h('div', { class: 'card-title' }, 'Goal Spec & Notes'),
+            !editingSpec
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn btn-small',
+                    disabled: st.savingGoalField,
+                    onClick: () => {
+                      specDoneInput.value = specGoal.doneWhen ?? '';
+                      specRulesInput.value = specGoal.rules ?? '';
+                      store.setState({ editingSpecGoalId: g.id });
+                      setTimeout(() => specDoneInput.focus?.(), 0);
+                    },
+                  },
+                  'Edit spec',
+                )
+              : null,
+          ),
+          editingSpec
+            ? h(
+                'div',
+                { class: 'side-out-editor' },
+                h('label', { class: 'side-out-editor-label' }, 'Done when'),
+                specDoneInput,
+                h('label', { class: 'side-out-editor-label' }, 'Rules'),
+                specRulesInput,
+                h(
+                  'div',
+                  { class: 'side-out-editor-actions' },
+                  h('button', { type: 'button', class: 'btn btn-small btn-primary', disabled: st.savingGoalField, onClick: () => void saveGoalSpec(g) }, st.savingGoalField ? 'Saving…' : 'Save'),
+                  h('button', { type: 'button', class: 'btn btn-small', disabled: st.savingGoalField, onClick: () => store.setState({ editingSpecGoalId: null }) }, 'Cancel'),
+                ),
+              )
+            : h(
+                'div',
+                { class: 'side-out-spec-body' },
+                h('div', { class: 'md', html: renderMarkdown(specGoal.doneWhen || '_Done criteria not set._') }),
+                specGoal.rules ? h('div', { class: 'md', html: renderMarkdown(`**Rules:** ${specGoal.rules}`) }) : null,
+              ),
           h(
             'div',
             { class: 'side-out-note-form' },
             noteInput,
             h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => void addGoalNote(noteInput.value) }, 'Add'),
           ),
-          ...notes.slice(0, 4).map((n) =>
-            h(
+          ...visibleNotes.map((n) => {
+            const editingThisNote = n.id != null && st.editingNoteId === n.id;
+            return h(
               'div',
-              { class: 'list-line' },
-              h('span', { class: 'faint' }, `${elapsedLabel(n.at, { ago: true })} · `),
-              String(n.text ?? '').slice(0, 200),
-            ),
-          ),
+              { class: 'side-out-note' },
+              h(
+                'div',
+                { class: 'side-out-note-head' },
+                h('span', { class: 'faint' }, elapsedLabel(n.at, { ago: true })),
+                n.id != null && !editingThisNote
+                  ? h(
+                      'div',
+                      { class: 'side-out-note-actions' },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          class: 'side-out-note-btn',
+                          disabled: st.savingGoalField,
+                          onClick: () => {
+                            noteEditInput.value = n.text ?? '';
+                            store.setState({ editingNoteId: n.id });
+                            setTimeout(() => noteEditInput.focus?.(), 0);
+                          },
+                        },
+                        'Edit',
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          class: 'side-out-note-btn is-danger',
+                          disabled: st.savingGoalField,
+                          onClick: () => confirmDeleteNote(g, n),
+                        },
+                        'Delete',
+                      ),
+                    )
+                  : null,
+              ),
+              editingThisNote
+                ? h(
+                    'div',
+                    { class: 'side-out-editor' },
+                    noteEditInput,
+                    h(
+                      'div',
+                      { class: 'side-out-editor-actions' },
+                      h('button', { type: 'button', class: 'btn btn-small btn-primary', disabled: st.savingGoalField, onClick: () => void saveEditedNote(g, n.id) }, st.savingGoalField ? 'Saving…' : 'Save'),
+                      h('button', { type: 'button', class: 'btn btn-small', disabled: st.savingGoalField, onClick: () => store.setState({ editingNoteId: null }) }, 'Cancel'),
+                    ),
+                  )
+                : h('div', { class: 'md side-out-note-body', html: renderMarkdown(String(n.text ?? '')) }),
+            );
+          }),
+          notes.length > 4
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'side-out-note-toggle',
+                  onClick: () => store.setState({ showAllNotes: !st.showAllNotes }),
+                },
+                st.showAllNotes
+                  ? 'Show fewer notes'
+                  : `Show all ${notes.length} notes${totalNotes > notes.length ? ` (${totalNotes} total)` : ''}`,
+              )
+            : null,
         ),
       ),
     );
+
+    if (savedFocus?.el?.parentNode && doc?.activeElement !== savedFocus.el) {
+      savedFocus.el.focus?.();
+      if (typeof savedFocus.start === 'number' && typeof savedFocus.end === 'number') {
+        savedFocus.el.setSelectionRange?.(savedFocus.start, savedFocus.end);
+      }
+    }
 
     mount(
       regions.rightActivity,
@@ -1853,7 +2156,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     if (changed('center', st.selectedGoalId, st.goalDetail, st.approvals, activeGoalObj, st.flowExpanded)) {
       renderCenter(st);
     }
-    if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy)) {
+    if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy, st.editingContextGoalId, st.editingSpecGoalId, st.editingNoteId, st.showAllNotes, st.savingGoalField)) {
       renderRight(st);
     }
     if (changed('omni', st.omniOpen, st.draft, st.models, st.loops, st.completionSources, st.omniSending, st.omniError, st.omniMatchIndex, st.omniOpen ? st.goals : null, st.selectedGoalId)) {

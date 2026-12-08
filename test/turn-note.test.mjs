@@ -122,4 +122,17 @@ describe('buildTurnNote', () => {
     assert.match(note, /System rule \(max 5-minute timeout\)/);
     assert.match(note, /cancel\/kill it, inspect its logs/);
   });
+
+  it('includes goal.context references and multi-line notes without 240-char truncation', () => {
+    const longContext = `QA: https://qa.example/release\n${'r'.repeat(2100)}`;
+    const longNote = `Line 1: https://notes.example/1\nLine 2: ${'n'.repeat(400)}`;
+    const note = buildTurnNote({
+      goal: { id: 12, status: 'working', title: 'QA Release', context: longContext },
+      goalNotes: [{ data: longNote }],
+    });
+
+    assert.match(note, /Goal references & release info/);
+    assert.match(note, /QA: https:\/\/qa\.example\/release/);
+    assert.match(note, /- Line 1: https:\/\/notes\.example\/1\n  Line 2: n{400}/);
+  });
 });

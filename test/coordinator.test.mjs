@@ -237,6 +237,22 @@ describe('domain/coordinator', () => {
       assert.match(prompt, /- steps:/);
       assert.match(prompt, /Raw plan step/);
     });
+
+    it('includes Goal References & Release Info and multi-line notes', () => {
+      const prompt = buildCoordinatorPrompt({
+        goal: {
+          id: 5,
+          title: 'Promote QA',
+          context: 'QA link: https://qa.example/build-5\nRelease notes: v1.2',
+        },
+        notes: [{ data: 'First line\nSecond line with https://ticket.example/9' }],
+      });
+
+      assert.match(prompt, /## Goal References & Release Info/);
+      assert.match(prompt, /QA link: https:\/\/qa\.example\/build-5/);
+      assert.match(prompt, /## Task Notes & Context/);
+      assert.match(prompt, /- First line\n  Second line with https:\/\/ticket\.example\/9/);
+    });
   });
 
   describe('parseLoopDecision', () => {

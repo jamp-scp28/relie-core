@@ -14,7 +14,7 @@ import { normalizeTemplateSteps } from '../domain/loop-ledger.mjs';
 import { clearActivity } from '../infra/activity.mjs';
 import { createApi } from '../infra/api.mjs';
 import { listPendingApprovals } from '../infra/approvals-store.mjs';
-import { filterUserGoalNotes, getGoal, goalEvents, setGoalStatus } from '../infra/db/goals.mjs';
+import { getGoal, recentUserNotes, setGoalStatus } from '../infra/db/goals.mjs';
 import { claimJob, dueAgentJobs, finishJob } from '../infra/db/jobs.mjs';
 import { ensureLoopProgressSchema } from '../infra/db/loop-progress.mjs';
 import { getGoalLoop, getLoopTemplate, updateGoalLoopState } from '../infra/db/loops.mjs';
@@ -323,7 +323,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   const { memories, postmortems } = loadCoordinatorContext(db, goal);
   let notes = [];
   try {
-    notes = filterUserGoalNotes(goalEvents(db, goal.id, { limit: 15 }));
+    notes = recentUserNotes(db, goal.id, 10);
   } catch {
     notes = [];
   }

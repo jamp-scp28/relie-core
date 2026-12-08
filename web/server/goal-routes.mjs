@@ -9,7 +9,7 @@ import { clearLoopLedger, getLoopLedger, seedLoopLedger } from '../../src/app/lo
 import { batchLaunchRequest } from '../../src/app/views/batch.mjs';
 import { isClosed } from '../../src/domain/goals.mjs';
 import { listBatches } from '../../src/infra/db/batches.mjs';
-import { addNote, getGoal, goalNotes, listGoalGates } from '../../src/infra/db/goals.mjs';
+import { addNote, deleteGoalNote, getGoal, goalNotes, listGoalGates, updateGoalNote } from '../../src/infra/db/goals.mjs';
 import {
   attachGoalLoop,
   detachGoalLoop,
@@ -191,7 +191,22 @@ export function createGoalRoutes({ db, api = null, pinsFile = defaultPinsPath(),
       const text = String(body?.text ?? '').trim();
       if (!text) return json(res, 400, { error: 'Note text is required' });
       if (!safe(() => getGoal(db, Number(m[1])), null)) return json(res, 404, { error: `Goal #${m[1]} not found` });
-      addNote(db, Number(m[1]), text);
+      const id = addNote(db, Number(m[1]), text);
+      return { ok: true, id };
+    }
+
+    m = /^\/api\/goals\/(\d+)\/notes\/(\d+)$/.exec(pathname);
+    if (m && (method === 'PATCH' || method === 'DELETE')) {
+      const goalId = Number(m[1]);
+      const noteId = Number(m[2]);
+      if (!safe(() => getGoal(db, goalId), null)) return json(res, 404, { error: `Goal #${goalId} not found` });
+      if (method === 'PATCH') {
+        const text = String(body?.text ?? '').trim();
+        if (!text) return json(res, 400, { error: 'Note text is required' });
+        if (!updateGoalNote(db, goalId, noteId, text)) return json(res, 404, { error: `Note #${noteId} not found on goal #${goalId}` });
+        return { ok: true };
+      }
+      if (!deleteGoalNote(db, goalId, noteId)) return json(res, 404, { error: `Note #${noteId} not found on goal #${goalId}` });
       return { ok: true };
     }
 

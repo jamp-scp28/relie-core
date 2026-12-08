@@ -1495,3 +1495,73 @@ button.approval-card-session:hover { text-decoration: underline; }
 .loop-panel-finished { color: var(--color-emerald); overflow-wrap: anywhere; }
 .loop-panel.is-finished { border-color: color-mix(in srgb, var(--color-emerald) 45%, var(--color-line)); }
 .loop-panel.is-closed { opacity: 0.85; }
+
+/* ---------- goal references, spec editor & notes ---------- */
+.side-out-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+}
+.side-out-card-head .card-title { margin-bottom: 0; }
+.side-out-card .md { overflow-wrap: anywhere; }
+.side-out-spec-body { display: flex; flex-direction: column; gap: var(--space-xs); }
+.side-out-editor { display: flex; flex-direction: column; gap: var(--space-xs); }
+.side-out-editor-label {
+  font-size: var(--text-label-sm);
+  font-weight: 600;
+  color: var(--color-muted);
+}
+.side-out-editor-input {
+  margin-bottom: 0;
+  min-height: 54px;
+  font-size: var(--text-body-sm);
+}
+.side-out-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.side-out-note {
+  padding: 6px 0;
+  border-top: 1px dashed color-mix(in srgb, var(--color-line) 65%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.side-out-note-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  font-size: var(--text-label-sm);
+}
+.side-out-note-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.side-out-note-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: var(--text-label-sm);
+  color: var(--color-azure-text);
+  cursor: pointer;
+}
+.side-out-note-btn:hover:not(:disabled) { text-decoration: underline; }
+.side-out-note-btn.is-danger { color: var(--color-danger); }
+.side-out-note-body { font-size: var(--text-body-sm); }
+.side-out-note-toggle {
+  align-self: flex-start;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: var(--text-label-sm);
+  color: var(--color-azure-text);
+  cursor: pointer;
+}
+.side-out-note-toggle:hover { text-decoration: underline; }

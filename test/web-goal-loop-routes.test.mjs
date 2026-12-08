@@ -100,4 +100,40 @@ describe('web/server/goal-routes loop endpoints', () => {
       db.close();
     }
   });
+
+  it('creates, updates, and deletes goal notes through /api/goals/:id/notes', async () => {
+    const db = createFixture();
+    let web;
+    try {
+      const goalId = addGoal(db, { title: 'Notes route goal', project: 'relie-core' });
+      web = await runWeb({ db, workspace: null, api: {}, token: 'tok', pollMs: 50, pinsFile: null, seenFile: null });
+      const call = async (path, method = 'GET', body) => {
+        const res = await fetch(`${web.url}${path}`, {
+          method,
+          headers: { 'x-relie-token': 'tok', 'content-type': 'application/json' },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        return { status: res.status, json: await res.json() };
+      };
+
+      const created = await call(`/api/goals/${goalId}/notes`, 'POST', { text: 'First\nSecond' });
+      assert.equal(created.status, 200);
+      assert.equal(created.json.ok, true);
+      assert.equal(typeof created.json.id, 'number');
+
+      const notePath = `/api/goals/${goalId}/notes/${created.json.id}`;
+      assert.deepEqual(await call(notePath, 'PATCH', { text: 'Updated\nLink: https://qa.example/1' }), { status: 200, json: { ok: true } });
+      assert.equal(loadGoalDetail(db, goalId).notes[0].text, 'Updated\nLink: https://qa.example/1');
+
+      assert.equal((await call(notePath, 'PATCH', { text: '  ' })).status, 400);
+      assert.equal((await call(`/api/goals/${goalId}/notes/99999`, 'PATCH', { text: 'x' })).status, 404);
+
+      assert.deepEqual(await call(notePath, 'DELETE'), { status: 200, json: { ok: true } });
+      assert.equal(loadGoalDetail(db, goalId).notes.length, 0);
+      assert.equal((await call(notePath, 'DELETE')).status, 404);
+    } finally {
+      await web?.close();
+      db.close();
+    }
+  });
 });

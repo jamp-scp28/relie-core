@@ -598,10 +598,18 @@ export function buildCoordinatorPrompt({
     sections.push(`## Task Rules (MUST ENFORCE)\n${goalRules}`);
   }
 
+  const goalContext = typeof goal?.context === 'string' ? goal.context.trim() : '';
+  if (goalContext) {
+    sections.push(
+      `## Goal References & Release Info (kept by the user; treat as the source of truth)\n${goalContext.slice(0, 4000)}`,
+    );
+  }
+
   const noteLines = (Array.isArray(notes) ? notes : [])
     .map((n) => (typeof n === 'string' ? n.trim() : String(n?.data ?? '').trim()))
     .filter(Boolean)
-    .map((text) => `- ${text}`);
+    // Multi-line notes stay readable as one bullet each.
+    .map((text) => `- ${text.slice(0, 1000).replace(/\n/g, '\n  ')}`);
   if (noteLines.length > 0) {
     sections.push(`## Task Notes & Context\n${noteLines.join('\n')}`);
   }

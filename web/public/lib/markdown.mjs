@@ -70,6 +70,17 @@ export function renderInline(text) {
     return `\x00CODE${idx}\x00`;
   });
 
+  // Bare http(s) URLs (release links get pasted as-is). Trailing punctuation stays outside the link.
+  out = out.replace(/(^|[\s(])(https?:\/\/[^\s<\x00]+)/g, (_, lead, escapedUrl) => {
+    const trail = /[.,;:!?)]+$/.exec(escapedUrl)?.[0] ?? '';
+    const shown = trail ? escapedUrl.slice(0, -trail.length) : escapedUrl;
+    const rawUrl = shown.replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/&quot;/g, '"');
+    if (!isSafeUrl(rawUrl)) return `${lead}${escapedUrl}`;
+    const idx = codeSpans.length;
+    codeSpans.push(`<a href="${escapeHtml(rawUrl)}" target="_blank" rel="noopener noreferrer">${shown}</a>`);
+    return `${lead}\x00CODE${idx}\x00${trail}`;
+  });
+
   // Bold, italic, strikethrough
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/__([^_]+)__/g, '<strong>$1</strong>');

@@ -222,6 +222,12 @@ describe('web/public/lib/markdown.mjs', () => {
     assert.ok(!out.includes('<em>'), out);
   });
 
+  it('linkifies bare http(s) URLs while keeping trailing punctuation outside the link', () => {
+    const out = renderInline('QA at https://qa.example/build?v=1&env=qa. Also [named](https://docs.example/a).');
+    assert.ok(out.includes('<a href="https://qa.example/build?v=1&amp;env=qa" target="_blank" rel="noopener noreferrer">https://qa.example/build?v=1&amp;env=qa</a>.'), out);
+    assert.ok(out.includes('<a href="https://docs.example/a" target="_blank" rel="noopener noreferrer">named</a>.'), out);
+  });
+
   it('renders headings, lists, blockquotes, and tables', () => {
     const md = [
       '# Title',
