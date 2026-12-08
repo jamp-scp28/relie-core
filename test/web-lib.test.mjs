@@ -321,10 +321,18 @@ describe('web/public shell files', () => {
     assert.ok(html.includes('./app.css'));
     assert.ok(html.includes('./layout.css'));
     assert.ok(html.includes('./main.mjs'));
-    assert.ok(css.includes('--color-paper: #e8dcc4'));
+    assert.ok(css.includes('--color-paper: #F9F9FF'));
     assert.ok(css.includes('[data-theme="navy"]'));
+    assert.ok(css.includes('--color-violet: #8B5CF6'));
+    assert.ok(css.includes('--color-emerald: #10B981'));
+    assert.ok(css.includes('--color-danger: #F87171'));
     assert.ok(layout.includes('"left main side"'));
+    assert.ok(layout.includes('290px'));
+    assert.ok(layout.includes('370px'));
     assert.ok(layout.includes('[data-view="goal"]'));
+    for (const cls of ['.shell-grid', '.app-header', '.goal-card', '.milestones', '.flow-pane', '.flow-toolbar', '.side-out', '.activity']) {
+      assert.ok(layout.includes(cls), `missing ${cls}`);
+    }
     assert.ok(!/trunk/i.test(html + layout));
   });
 
