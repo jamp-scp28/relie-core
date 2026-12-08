@@ -216,7 +216,8 @@ export function OrchestratorNode({ id, data = {} }) {
   const ctxAction = React.useContext(ActionContext);
   const onAction = data?.onAction ?? ctxAction;
 
-  const st = KIND_STYLES[data?.kind] || KIND_STYLES.session_running;
+  const styleKind = data?.kind === 'gate' ? 'batch_approval' : data?.kind;
+  const st = KIND_STYLES[styleKind] || KIND_STYLES.session_running;
   const iconName = data?.icon || st.icon;
   const actions = Array.isArray(data?.actions) ? data.actions : [];
   const hasProgress = typeof data?.progress === 'number' && Number.isFinite(data.progress);
@@ -413,7 +414,7 @@ export function OrchestratorNode({ id, data = {} }) {
   );
 }
 
-const NODE_TYPES = { orchestratorNode: OrchestratorNode };
+const NODE_TYPES = { orchestratorNode: OrchestratorNode, relie: OrchestratorNode };
 
 function createFlowApp({ React, rawRF, ReactFlow }) {
   const e = React.createElement;
