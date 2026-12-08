@@ -4,6 +4,7 @@ import { createPinsStore, defaultPinsPath } from '../../src/app/pins.mjs';
 import { defaultSeenPath } from '../../src/app/seen.mjs';
 import { listGoals } from '../../src/infra/db/goals.mjs';
 import { listSessions } from '../../src/infra/db/sessions.mjs';
+import { createConfigRoutes } from './config-routes.mjs';
 import { createGoalRoutes, unseenSessionIds, withLoopSteps } from './goal-routes.mjs';
 import { startWebServer } from './http.mjs';
 import { createRoutes } from './routes.mjs';
@@ -14,7 +15,7 @@ export const PUBLIC_DIR = resolve(HERE, '..', 'public');
 const TREE_RE = /^\/api\/tree\/([^/]+)$/;
 
 /**
- * Boots relie-web: the local HTTP/SSE server, the `/api` routes, goal/pin/tree routes, and a
+ * Boots relie-web: the local HTTP/SSE server, the `/api` routes, goal/pin/tree/config routes, and a
  * broadcaster that pushes `{sessions, goals, approvals, pins, unseen}` snapshots over SSE on change.
  * @returns {Promise<{url: string, port: number, token: string, loginUrl: string, close: () => Promise<void>}>}
  */
@@ -31,6 +32,7 @@ export async function runWeb({
 } = {}) {
   const routes = createRoutes({ api, db, workspace });
   const goalRoutes = createGoalRoutes({ db, api, pinsFile, seenFile });
+  const configRoutes = createConfigRoutes({ db, workspace });
 
   const snapshot = async () => {
     let approvals = [];
@@ -65,6 +67,8 @@ export async function runWeb({
     }
     const extra = await goalRoutes(ctx);
     if (extra !== false) return extra;
+    const configResult = await configRoutes(ctx);
+    if (configResult !== false) return configResult;
     // Attachments are raw bytes, not JSON.
     const payload = pathname === '/api/attachments' ? rawBody : body;
     return routes(req, res, url, payload);
