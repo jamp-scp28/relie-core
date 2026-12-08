@@ -139,8 +139,23 @@ function renderStep(h, item, index, active, handlers) {
   );
 }
 
-function renderAttach(h, loops, busy, onAttach) {
+function renderManageLoopsButton(h, onManageLoops) {
+  if (typeof onManageLoops !== 'function') return null;
+  return h(
+    'button',
+    {
+      type: 'button',
+      class: ['btn', 'btn-small', 'loop-panel-manage'],
+      'data-action': 'manage-loops',
+      onClick: () => onManageLoops(),
+    },
+    'Manage loops',
+  );
+}
+
+function renderAttach(h, loops, busy, onAttach, onManageLoops) {
   const templates = list(loops);
+  const manageBtn = renderManageLoopsButton(h, onManageLoops);
   return h(
     'section',
     { class: ['side-out-card', 'loop-panel', 'is-empty'] },
@@ -158,7 +173,13 @@ function renderAttach(h, loops, busy, onAttach) {
     loops == null
       ? h('div', { class: 'faint' }, 'Loading loops…')
       : templates.length === 0
-        ? h('div', { class: 'faint' }, 'No loop templates yet. Create one in the Relie cockpit config.')
+        ? h(
+            'div',
+            { class: 'faint' },
+            manageBtn
+              ? 'No loop templates yet. Create one with Manage loops.'
+              : 'No loop templates yet. Create one in the Relie cockpit config.',
+          )
         : h(
             'div',
             { class: 'loop-panel-attach-list' },
@@ -177,6 +198,7 @@ function renderAttach(h, loops, busy, onAttach) {
               ),
             ),
           ),
+    manageBtn ? h('div', { class: 'loop-panel-actions' }, manageBtn) : null,
   );
 }
 
@@ -196,10 +218,11 @@ function renderAttach(h, loops, busy, onAttach) {
  *   onComplete?: () => void,   // closes the goal once the loop has finished
  *   onOpenSession?: (sessionId: string) => void,
  *   onOpenBatch?: (batchId: number) => void,   // optional; batches are plain text without it
+ *   onManageLoops?: () => void,   // opens workspace loop template configuration
  * }} [handlers]
  */
 export function renderLoopPanel(h, { loop = null, loops = null, busy = false, closed = false } = {}, handlers = {}) {
-  if (!loop) return renderAttach(h, loops, busy, handlers.onAttach);
+  if (!loop) return renderAttach(h, loops, busy, handlers.onAttach, handlers.onManageLoops);
 
   const ledger = list(loop.ledger);
   const phase = loopPhase(loop, closed);
@@ -219,6 +242,7 @@ export function renderLoopPanel(h, { loop = null, loops = null, busy = false, cl
     banner = h('div', { class: 'loop-panel-reason' }, `Paused: ${reason || 'no reason recorded'}`);
   }
 
+  const manageBtn = renderManageLoopsButton(h, handlers.onManageLoops);
   let actions;
   if (phase === 'closed') {
     actions = h('div', { class: 'loop-panel-closed faint' }, 'Goal closed — loop history kept for reference.');
@@ -229,6 +253,7 @@ export function renderLoopPanel(h, { loop = null, loops = null, busy = false, cl
       handlers.onComplete ? button('Close goal', handlers.onComplete, 'btn-primary') : null,
       button('Resume…', handlers.onResume),
       button('Detach', handlers.onDetach, 'btn-danger'),
+      manageBtn,
     );
   } else {
     actions = h(
@@ -236,6 +261,7 @@ export function renderLoopPanel(h, { loop = null, loops = null, busy = false, cl
       { class: 'loop-panel-actions' },
       paused ? button('Resume…', handlers.onResume, 'btn-primary') : button('Pause', handlers.onPause),
       button('Detach', handlers.onDetach, 'btn-danger'),
+      manageBtn,
     );
   }
 

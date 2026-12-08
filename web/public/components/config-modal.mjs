@@ -1,0 +1,1580 @@
+/**
+ * Workspace Configuration modal component for relie-web.
+ *
+ * Provides a left sidebar switcher across all 9 configuration sections
+ * (links, projects, loops, settings, notes, reminders, postmortems, memories,
+ * and read-only plans), full CRUD via `/api/config*`, inline settings controls,
+ * a structured loop-step editor (add/remove/reorder steps with optional id + prompt),
+ * reminder completion toggle, and postmortem evaluation confirmation.
+ *
+ * Pure browser-safe ESM: no Node built-ins.
+ */
+import { h } from '../lib/h.mjs';
+import {
+  CONFIG_SECTIONS,
+  itemKeyFor,
+  sectionFormFields,
+  sectionRowSummary,
+  serializeFormValues,
+} from '../lib/config-sections.mjs';
+import { openConfirmModal, openModal } from './modal.mjs';
+
+const SECTION_BY_ID = new Map(CONFIG_SECTIONS.map((sec) => [sec.id, sec]));
+
+const SIDEBAR_GROUPS = Object.freeze([
+  Object.freeze({ label: 'Workspace', ids: Object.freeze(['links', 'projects', 'loops', 'settings']) }),
+  Object.freeze({
+    label: 'Knowledge & Tasks',
+    ids: Object.freeze(['notes', 'reminders', 'postmortems', 'memories']),
+  }),
+  Object.freeze({ label: 'Read-Only', ids: Object.freeze(['plans']) }),
+]);
+
+function withDoc(doc, fn) {
+  if (!doc || globalThis.document === doc) return fn();
+  const prev = globalThis.document;
+  globalThis.document = doc;
+  try {
+    return fn();
+  } finally {
+    if (prev === undefined) delete globalThis.document;
+    else globalThis.document = prev;
+  }
+}
+
+async function defaultFetchJson(path, options = {}) {
+  if (typeof globalThis.fetch !== 'function') {
+    throw new Error('fetch implementation is not available');
+  }
+  const headers = {
+    ...(options.body !== undefined ? { 'content-type': 'application/json' } : {}),
+    ...(options.headers ?? {}),
+  };
+  const res = await globalThis.fetch(path, { ...options, headers });
+  const text = typeof res.text === 'function' ? await res.text() : '';
+  let json = null;
+  if (text) {
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+  }
+  if (!res.ok) {
+    throw new Error(String(json?.error ?? json?.message ?? (text || res.statusText || `HTTP ${res.status}`)));
+  }
+  return json;
+}
+
+function createRequester({ fetchJson = null, call = null } = {}) {
+  const get =
+    typeof fetchJson === 'function'
+      ? (path) => fetchJson(path)
+      : typeof call === 'function'
+        ? (path) => call(path, undefined, 'GET')
+        : (path) => defaultFetchJson(path);
+
+  const mutate = (method, path, body = undefined) => {
+    if (typeof call === 'function') {
+      return call(path, body, method);
+    }
+    const opts = { method };
+    if (body !== undefined) {
+      opts.body = JSON.stringify(body);
+    }
+    if (typeof fetchJson === 'function') {
+      return fetchJson(path, opts);
+    }
+    return defaultFetchJson(path, opts);
+  };
+
+  return {
+    get,
+    post: (path, body = {}) => mutate('POST', path, body),
+    patch: (path, body = {}) => mutate('PATCH', path, body),
+    del: (path) => mutate('DELETE', path, undefined),
+  };
+}
+
+function resolveInitialSection(initialSection) {
+  if (typeof initialSection === 'string') {
+    const clean = initialSection.trim().toLowerCase();
+    if (SECTION_BY_ID.has(clean)) return clean;
+  } else if (initialSection && typeof initialSection === 'object' && SECTION_BY_ID.has(initialSection.id)) {
+    return initialSection.id;
+  }
+  return CONFIG_SECTIONS[0].id;
+}
+
+function emptyConfigData() {
+  const out = {};
+  for (const sec of CONFIG_SECTIONS) out[sec.id] = [];
+  return out;
+}
+
+function normalizeConfigData(raw) {
+  const out = emptyConfigData();
+  if (!raw || typeof raw !== 'object') return out;
+  for (const sec of CONFIG_SECTIONS) {
+    out[sec.id] = Array.isArray(raw[sec.id]) ? raw[sec.id] : [];
+  }
+  return out;
+}
+
+function isReminderDone(item) {
+  if (!item || typeof item !== 'object') return false;
+  return item.doneAt != null ? Boolean(item.doneAt) : item.enabled === false;
+}
+
+function badgeToneClass(badge) {
+  const text = String(badge ?? '').trim();
+  const lower = text.toLowerCase();
+  if (!lower) return '';
+  if (lower === 'done' || lower === 'evaluated' || lower === 'enabled' || lower === 'on') {
+    return 'config-badge--done';
+  }
+  if (lower === 'open' || lower === 'active' || lower === 'postmortem') {
+    return 'config-badge--active';
+  }
+  if (lower === 'archived' || lower === 'read-only' || lower === 'disabled' || lower === 'global' || lower === 'off') {
+    return 'config-badge--readonly';
+  }
+  if (lower === 'p0') {
+    return 'config-badge--danger';
+  }
+  if (lower === 'secret' || lower === 'p1' || lower === 'gotcha') {
+    return 'config-badge--warn';
+  }
+  if (text.startsWith('@') || lower.startsWith('project:') || lower.startsWith('repo:') || lower === 'lesson') {
+    return 'config-badge--project';
+  }
+  return '';
+}
+
+function renderSelect(props, options, currentValue) {
+  const val = String(currentValue ?? '');
+  const el = h(
+    'select',
+    props,
+    ...options.map((opt) =>
+      h(
+        'option',
+        {
+          value: opt.value,
+          ...(opt.value === val ? { selected: true } : {}),
+        },
+        opt.label,
+      ),
+    ),
+  );
+  el.value = val;
+  return el;
+}
+
+function setDisabledState(el, disabled) {
+  if (!el) return;
+  el.disabled = Boolean(disabled);
+  if (disabled) el.setAttribute?.('disabled', '');
+  else el.removeAttribute?.('disabled');
+}
+
+function buildSidebarGroups() {
+  const seen = new Set();
+  const groups = [];
+  for (const group of SIDEBAR_GROUPS) {
+    const sections = group.ids
+      .map((id) => SECTION_BY_ID.get(id))
+      .filter((sec) => {
+        if (!sec || seen.has(sec.id)) return false;
+        seen.add(sec.id);
+        return true;
+      });
+    if (sections.length > 0) {
+      groups.push({ label: group.label, sections });
+    }
+  }
+  const remaining = CONFIG_SECTIONS.filter((sec) => !seen.has(sec.id));
+  if (remaining.length > 0) {
+    groups.push({ label: 'Other', sections: remaining });
+  }
+  return groups;
+}
+
+function matchesSearchQuery(sectionId, item, summary, query) {
+  if (!query) return true;
+  const needle = query.toLowerCase();
+  const parts = [
+    itemKeyFor(sectionId, item),
+    summary.title,
+    summary.subtitle,
+    summary.meta,
+    ...(summary.badges ?? []),
+    item?.path,
+    item?.description,
+    item?.text,
+    item?.content,
+    item?.summary,
+    item?.lesson,
+    item?.project,
+    item?.repo,
+    item?.key,
+  ];
+  return parts.some((p) => p != null && String(p).toLowerCase().includes(needle));
+}
+
+function cloneSteps(steps) {
+  if (!Array.isArray(steps)) return [];
+  return steps.map((step) => ({
+    id: step?.id != null ? String(step.id) : '',
+    prompt: step?.prompt != null ? String(step.prompt) : '',
+  }));
+}
+
+function formatPlanTaskLine(task, idx) {
+  const wave = task?.wave != null ? `W${task.wave}` : `#${idx + 1}`;
+  const title = String(task?.title ?? task?.task ?? task?.instruction ?? task?.prompt ?? `Task ${idx + 1}`).trim();
+  const suffix = task?.skip || task?.skipped ? ' (skipped)' : '';
+  return `${wave} · ${title}${suffix}`;
+}
+
+/**
+ * Opens the Workspace Configuration modal dialog.
+ *
+ * @param {object} [opts]
+ * @param {(path: string, options?: RequestInit) => Promise<any>} [opts.fetchJson]
+ * @param {(path: string, body?: any, method?: string) => Promise<any>} [opts.call]
+ * @param {Document} [opts.doc]
+ * @param {string | { id: string } | null} [opts.initialSection]
+ * @param {(info: { section: string, action: string, id?: string, item?: any, data: Record<string, any[]> }) => any} [opts.onMutate]
+ * @param {() => void} [opts.onClose]
+ * @param {Node | null} [opts.container]
+ */
+export function openConfigModal({
+  fetchJson = null,
+  call = null,
+  doc = globalThis.document,
+  initialSection = null,
+  onMutate = null,
+  onClose = null,
+  container = null,
+} = {}) {
+  if (!doc) throw new Error('openConfigModal requires a document');
+
+  return withDoc(doc, () => {
+    const requester = createRequester({ fetchJson, call });
+    const sidebarGroups = buildSidebarGroups();
+
+    let activeSectionId = resolveInitialSection(initialSection);
+    let data = emptyConfigData();
+    let loading = true;
+    let loadError = '';
+    let bannerError = '';
+    let bannerNotice = '';
+    let searchQuery = '';
+    let mode = 'list'; // 'list' | 'add' | 'edit'
+    let editingItem = null;
+    let saving = false;
+    let closed = false;
+    let activeConfirmModal = null;
+    const busyKeys = new Set();
+
+    const sidebarEl = h('aside', {
+      class: 'config-sidebar',
+      'aria-label': 'Configuration sections',
+    });
+    const paneHeaderEl = h('div', { class: 'config-pane-header' });
+    const paneBodyEl = h('div', { class: 'config-pane-body' });
+    const mainEl = h(
+      'section',
+      {
+        class: 'config-main',
+        role: 'tabpanel',
+        'data-section': activeSectionId,
+      },
+      paneHeaderEl,
+      paneBodyEl,
+    );
+    const rootEl = h('div', { class: 'config-modal' }, sidebarEl, mainEl);
+
+    const modal = openModal({
+      category: 'WORKSPACE CONFIG',
+      title: 'Configuration',
+      subtitle: SECTION_BY_ID.get(activeSectionId)?.label ?? '',
+      body: rootEl,
+      actions: [
+        {
+          label: 'Close',
+          onClick: () => modal.close(),
+        },
+      ],
+      container,
+      doc,
+      onClose: () => {
+        closed = true;
+        if (activeConfirmModal && !activeConfirmModal.isClosed?.()) {
+          activeConfirmModal.close();
+        }
+        activeConfirmModal = null;
+        onClose?.();
+      },
+    });
+
+    function currentSection() {
+      return SECTION_BY_ID.get(activeSectionId) ?? CONFIG_SECTIONS[0];
+    }
+
+    function currentItems() {
+      return Array.isArray(data[activeSectionId]) ? data[activeSectionId] : [];
+    }
+
+    async function notifyMutate(payload) {
+      if (typeof onMutate !== 'function') return;
+      try {
+        await onMutate({ ...payload, data });
+      } catch {
+        // Mutation already succeeded; ignore secondary listener errors.
+      }
+    }
+
+    function renderSidebar() {
+      withDoc(doc, () => {
+        const groupNodes = sidebarGroups.map((group) =>
+          h(
+            'div',
+            { class: 'config-sidebar-group' },
+            h('div', { class: 'config-sidebar-heading' }, group.label),
+            h(
+              'div',
+              { class: 'config-sidebar-list', role: 'tablist', 'aria-orientation': 'vertical' },
+              ...group.sections.map((sec) => {
+                const isActive = sec.id === activeSectionId;
+                const count = Array.isArray(data[sec.id]) ? data[sec.id].length : 0;
+                return h(
+                  'button',
+                  {
+                    type: 'button',
+                    role: 'tab',
+                    class: ['config-sidebar-item', isActive ? 'is-active' : ''],
+                    'data-section': sec.id,
+                    'aria-selected': isActive ? 'true' : 'false',
+                    ...(isActive ? { 'aria-current': 'page' } : {}),
+                    onClick: () => selectSection(sec.id),
+                  },
+                  h('span', { class: 'config-sidebar-item-label' }, sec.label),
+                  h('span', { class: 'config-sidebar-count' }, String(count)),
+                );
+              }),
+            ),
+          ),
+        );
+        sidebarEl.replaceChildren(...groupNodes);
+      });
+    }
+
+    function renderPaneHeader() {
+      withDoc(doc, () => {
+        const sec = currentSection();
+        mainEl.setAttribute('data-section', sec.id);
+        modal.setSubtitle(sec.label);
+
+        const actions = [];
+        if (mode === 'list') {
+          const searchInput = h('input', {
+            type: 'search',
+            class: 'config-input config-search',
+            placeholder: `Filter ${sec.label.toLowerCase()}…`,
+            'aria-label': `Filter ${sec.label}`,
+            value: searchQuery,
+            onInput: (ev) => {
+              searchQuery = String(ev?.target?.value ?? searchInput.value ?? '');
+              renderPaneBody();
+            },
+          });
+          searchInput.value = searchQuery;
+          actions.push(searchInput);
+
+          actions.push(
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-small',
+                'data-action': 'refresh',
+                disabled: loading,
+                onClick: () => void loadAll(),
+              },
+              'Refresh',
+            ),
+          );
+
+          if (sec.canAdd && !sec.readOnly) {
+            actions.push(
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-small btn-primary',
+                  'data-action': 'add',
+                  onClick: () => startAdd(),
+                },
+                `+ Add ${sec.singular}`,
+              ),
+            );
+          }
+        } else {
+          actions.push(
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-small',
+                'data-action': 'back',
+                disabled: saving,
+                onClick: () => cancelEdit(),
+              },
+              '← Back to list',
+            ),
+          );
+        }
+
+        paneHeaderEl.replaceChildren(
+          h(
+            'div',
+            { class: 'config-pane-heading' },
+            h('h4', { class: 'config-pane-title' }, sec.label),
+            h('p', { class: 'config-pane-subtitle' }, sec.description),
+          ),
+          h('div', { class: 'config-pane-actions' }, ...actions),
+        );
+      });
+    }
+
+    async function saveSetting(item, nextValue, rowErrorCb = null) {
+      const key = itemKeyFor('settings', item);
+      if (!key || busyKeys.has(`settings:${key}`)) return;
+
+      let payload;
+      try {
+        payload = serializeFormValues('settings', { [key]: nextValue }, item);
+      } catch (err) {
+        const msg = err?.message ?? String(err);
+        if (rowErrorCb) rowErrorCb(msg);
+        else {
+          bannerError = msg;
+          renderPaneBody();
+        }
+        return;
+      }
+
+      const busyId = `settings:${key}`;
+      busyKeys.add(busyId);
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+
+      try {
+        const res = await requester.patch(`/api/config/settings/${encodeURIComponent(key)}`, payload);
+        if (closed || modal.isClosed()) return;
+        const label = item.label || key;
+        bannerNotice = `Saved ${label}`;
+        await loadAll({ silent: true });
+        await notifyMutate({
+          section: 'settings',
+          action: 'update',
+          id: key,
+          item: res?.item ?? item,
+        });
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        bannerError = err?.message ?? String(err);
+      } finally {
+        busyKeys.delete(busyId);
+        if (!closed && !modal.isClosed()) {
+          renderSidebar();
+          renderPaneBody();
+        }
+      }
+    }
+
+    async function toggleReminder(item) {
+      const id = itemKeyFor('reminders', item);
+      const busyId = `reminders:${id}`;
+      if (!id || busyKeys.has(busyId)) return;
+
+      busyKeys.add(busyId);
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+
+      try {
+        const res = await requester.post(`/api/config/reminders/${encodeURIComponent(id)}/toggle`, {});
+        if (closed || modal.isClosed()) return;
+        const isNowDone = res?.done ?? !isReminderDone(item);
+        bannerNotice = isNowDone ? 'Reminder marked done' : 'Reminder reopened';
+        await loadAll({ silent: true });
+        await notifyMutate({
+          section: 'reminders',
+          action: 'toggle',
+          id,
+          item: res?.item ?? item,
+        });
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        bannerError = err?.message ?? String(err);
+      } finally {
+        busyKeys.delete(busyId);
+        if (!closed && !modal.isClosed()) {
+          renderSidebar();
+          renderPaneBody();
+        }
+      }
+    }
+
+    function openEvaluateConfirm(item) {
+      const id = itemKeyFor('postmortems', item);
+      if (!id) return;
+      const summary = sectionRowSummary('postmortems', item);
+      const placeholder = item.lesson
+        ? `Current: ${item.lesson} (leave blank to keep)`
+        : 'Optional lesson or takeaway to record…';
+
+      activeConfirmModal = openConfirmModal({
+        category: 'EVALUATE POSTMORTEM',
+        title: 'Evaluate postmortem',
+        subtitle: summary.title,
+        message: `Mark "${summary.title}" as evaluated so its takeaway is promoted for future runs.`,
+        confirmLabel: 'Evaluate',
+        confirmingLabel: 'Evaluating…',
+        variant: 'primary',
+        showReason: true,
+        reasonLabel: 'Lesson / takeaway (optional)',
+        reasonPlaceholder: placeholder,
+        reasonMultiline: true,
+        container,
+        doc,
+        onConfirm: async ({ reason }) => {
+          const payload = reason ? { lesson: reason } : {};
+          const res = await requester.post(
+            `/api/config/postmortems/${encodeURIComponent(id)}/evaluate`,
+            payload,
+          );
+          if (closed || modal.isClosed()) return;
+          bannerError = '';
+          bannerNotice = `Evaluated "${summary.title}"`;
+          await loadAll({ silent: true });
+          await notifyMutate({
+            section: 'postmortems',
+            action: 'evaluate',
+            id,
+            item: res?.item ?? item,
+          });
+        },
+        onClose: () => {
+          activeConfirmModal = null;
+        },
+      });
+    }
+
+    function openDeleteConfirm(sec, item) {
+      const id = itemKeyFor(sec.id, item);
+      if (!id) return;
+      const summary = sectionRowSummary(sec.id, item);
+
+      activeConfirmModal = openConfirmModal({
+        category: 'DELETE CONFIG',
+        title: `Delete ${sec.singular}`,
+        subtitle: summary.title,
+        message: `Remove "${summary.title}" from ${sec.label}?`,
+        warning: 'This action cannot be undone.',
+        confirmLabel: 'Delete',
+        confirmingLabel: 'Deleting…',
+        variant: 'danger',
+        container,
+        doc,
+        onConfirm: async () => {
+          await requester.del(`/api/config/${encodeURIComponent(sec.id)}/${encodeURIComponent(id)}`);
+          if (closed || modal.isClosed()) return;
+          if (editingItem && itemKeyFor(sec.id, editingItem) === id) {
+            mode = 'list';
+            editingItem = null;
+          }
+          bannerError = '';
+          bannerNotice = `Deleted ${sec.singular.toLowerCase()} "${summary.title}"`;
+          await loadAll({ silent: true });
+          await notifyMutate({
+            section: sec.id,
+            action: 'delete',
+            id,
+            item,
+          });
+        },
+        onClose: () => {
+          activeConfirmModal = null;
+        },
+      });
+    }
+
+    function renderSettingsList(items) {
+      const rows = items.map((item) => {
+        const key = itemKeyFor('settings', item);
+        const summary = sectionRowSummary('settings', item);
+        const fields = sectionFormFields('settings', item);
+        const field = fields[0];
+        const isBusy = busyKeys.has(`settings:${key}`);
+
+        let controlNode = null;
+        if (field?.type === 'select') {
+          const selectEl = renderSelect(
+            {
+              class: 'config-select',
+              name: field.key,
+              'aria-label': field.label,
+              'data-setting-key': key,
+              disabled: isBusy,
+              onChange: (ev) => {
+                const next = ev?.target?.value ?? selectEl.value;
+                void saveSetting(item, next);
+              },
+            },
+            field.options ?? [],
+            field.value,
+          );
+          controlNode = selectEl;
+        } else if (field?.type === 'password') {
+          let revealed = false;
+          const inputEl = h('input', {
+            type: 'password',
+            class: 'config-input config-input--secret',
+            name: field.key,
+            'aria-label': field.label,
+            placeholder: field.placeholder ?? '',
+            'data-setting-key': key,
+            disabled: isBusy,
+            onKeydown: (ev) => {
+              if (ev?.key === 'Enter') {
+                ev.preventDefault?.();
+                void saveSetting(item, inputEl.value);
+              }
+            },
+          });
+          inputEl.value = '';
+          const toggleRevealBtn = h(
+            'button',
+            {
+              type: 'button',
+              class: 'config-icon-btn',
+              'aria-label': `Show ${field.label}`,
+              'data-action': 'reveal-secret',
+              'data-setting-key': key,
+              onClick: () => {
+                revealed = !revealed;
+                const nextType = revealed ? 'text' : 'password';
+                inputEl.type = nextType;
+                inputEl.setAttribute('type', nextType);
+                toggleRevealBtn.setAttribute('aria-label', `${revealed ? 'Hide' : 'Show'} ${field.label}`);
+                toggleRevealBtn.replaceChildren(doc.createTextNode(revealed ? '○' : '●'));
+              },
+            },
+            '●',
+          );
+          const saveBtn = h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-small btn-primary',
+              'data-action': 'save-setting',
+              'data-setting-key': key,
+              disabled: isBusy,
+              onClick: () => void saveSetting(item, inputEl.value),
+            },
+            isBusy ? 'Saving…' : 'Save',
+          );
+          const clearBtn = item.value
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-small',
+                  'data-action': 'clear-setting',
+                  'data-setting-key': key,
+                  disabled: isBusy,
+                  onClick: () => void saveSetting(item, ''),
+                },
+                'Clear',
+              )
+            : null;
+          controlNode = h('div', { class: 'config-secret-row' }, inputEl, toggleRevealBtn, saveBtn, clearBtn);
+        } else if (field) {
+          const inputEl = h('input', {
+            type: 'text',
+            class: 'config-input config-input--mono',
+            name: field.key,
+            'aria-label': field.label,
+            value: field.value ?? '',
+            placeholder: field.placeholder ?? '',
+            'data-setting-key': key,
+            disabled: isBusy,
+            onKeydown: (ev) => {
+              if (ev?.key === 'Enter') {
+                ev.preventDefault?.();
+                void saveSetting(item, inputEl.value);
+              }
+            },
+          });
+          inputEl.value = String(field.value ?? '');
+          const saveBtn = h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-small btn-primary',
+              'data-action': 'save-setting',
+              'data-setting-key': key,
+              disabled: isBusy,
+              onClick: () => void saveSetting(item, inputEl.value),
+            },
+            isBusy ? 'Saving…' : 'Save',
+          );
+          controlNode = h('div', { class: 'config-input-group' }, inputEl, saveBtn);
+        }
+
+        return h(
+          'div',
+          { class: 'config-setting-row', 'data-item-key': key },
+          h(
+            'div',
+            { class: 'config-setting-info' },
+            h(
+              'div',
+              { class: 'config-item-title-row' },
+              h('span', { class: 'config-setting-label' }, summary.title),
+              ...(summary.badges ?? []).map((b) =>
+                h('span', { class: ['config-badge', badgeToneClass(b)] }, b),
+              ),
+            ),
+            h('span', { class: 'config-setting-key' }, item.key ?? key),
+            item.hint ? h('span', { class: 'config-setting-hint' }, item.hint) : null,
+          ),
+          h('div', { class: 'config-setting-control' }, controlNode),
+        );
+      });
+
+      return h('div', { class: 'config-settings-list' }, ...rows);
+    }
+
+    function renderItemRow(sec, item) {
+      const key = itemKeyFor(sec.id, item);
+      const summary = sectionRowSummary(sec.id, item);
+      const isDone = sec.id === 'reminders' && isReminderDone(item);
+      const isArchived = Boolean(item?.archived);
+      const isBusy = busyKeys.has(`${sec.id}:${key}`);
+
+      const actionButtons = [];
+
+      if (sec.id === 'reminders' && sec.canToggle) {
+        actionButtons.push(
+          h(
+            'button',
+            {
+              type: 'button',
+              class: ['btn', 'btn-small', isDone ? '' : 'btn-primary'],
+              'data-action': 'toggle',
+              'data-item-key': key,
+              'aria-pressed': isDone ? 'true' : 'false',
+              disabled: isBusy,
+              onClick: () => void toggleReminder(item),
+            },
+            isBusy ? 'Updating…' : isDone ? 'Reopen' : 'Mark done',
+          ),
+        );
+      }
+
+      if (sec.id === 'postmortems' && sec.canEvaluate) {
+        const isEvaluated = String(item?.status ?? '').toLowerCase() === 'evaluated';
+        actionButtons.push(
+          h(
+            'button',
+            {
+              type: 'button',
+              class: ['btn', 'btn-small', isEvaluated ? '' : 'btn-primary'],
+              'data-action': 'evaluate',
+              'data-item-key': key,
+              disabled: isBusy,
+              onClick: () => openEvaluateConfirm(item),
+            },
+            isEvaluated ? 'Re-evaluate' : 'Evaluate',
+          ),
+        );
+      }
+
+      if (sec.canEdit && !sec.readOnly) {
+        actionButtons.push(
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-small',
+              'data-action': 'edit',
+              'data-item-key': key,
+              disabled: isBusy,
+              onClick: () => startEdit(item),
+            },
+            'Edit',
+          ),
+        );
+      }
+
+      if (sec.canDelete && !sec.readOnly) {
+        actionButtons.push(
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-small btn-danger',
+              'data-action': 'delete',
+              'data-item-key': key,
+              disabled: isBusy,
+              onClick: () => openDeleteConfirm(sec, item),
+            },
+            'Delete',
+          ),
+        );
+      }
+
+      let extraPreview = null;
+      if (sec.id === 'plans' && Array.isArray(item?.tasks) && item.tasks.length > 0) {
+        extraPreview = h(
+          'div',
+          { class: 'config-item-body' },
+          item.tasks.map((t, i) => formatPlanTaskLine(t, i)).join('\n'),
+        );
+      } else if (sec.id === 'loops' && Array.isArray(item?.steps) && item.steps.length > 0 && item.description) {
+        const preview = item.steps
+          .map((s, i) => {
+            const label =
+              typeof s === 'string'
+                ? s
+                : String(s?.id || s?.prompt || `Step ${i + 1}`).trim();
+            return `${i + 1}. ${label}`;
+          })
+          .join('  →  ');
+        extraPreview = h('div', { class: 'config-item-code' }, preview);
+      }
+
+      const subtitleClass = sec.id === 'links' ? 'config-item-path' : 'config-item-sub';
+
+      return h(
+        'li',
+        {
+          class: ['config-item', isDone ? 'is-done' : '', isArchived ? 'is-archived' : ''],
+          'data-item-key': key,
+        },
+        h(
+          'div',
+          { class: 'config-item-head' },
+          h(
+            'div',
+            { class: 'config-item-main' },
+            h(
+              'div',
+              { class: 'config-item-title-row' },
+              h('h5', { class: 'config-item-title' }, summary.title),
+              ...(summary.badges ?? []).map((b) =>
+                h('span', { class: ['config-badge', badgeToneClass(b)] }, b),
+              ),
+            ),
+            summary.subtitle ? h('div', { class: subtitleClass }, summary.subtitle) : null,
+          ),
+          actionButtons.length > 0 ? h('div', { class: 'config-item-actions' }, ...actionButtons) : null,
+        ),
+        extraPreview,
+      );
+    }
+
+    function renderEditor() {
+      const sec = currentSection();
+      const isEdit = mode === 'edit' && editingItem != null;
+      const fields = sectionFormFields(sec.id, isEdit ? editingItem : null);
+      const draftValues = {};
+      const fieldControls = new Map();
+      let stepRowControls = [];
+
+      for (const field of fields) {
+        draftValues[field.key] = field.type === 'steps' ? cloneSteps(field.value) : field.value;
+      }
+
+      const formErrorEl = h('div', { class: 'config-error', role: 'alert' });
+      const setFormError = (msg) => {
+        withDoc(doc, () => {
+          formErrorEl.replaceChildren(...(msg ? [doc.createTextNode(String(msg))] : []));
+        });
+      };
+
+      const syncStepControlsToDraft = (fieldKey) => {
+        if (!Array.isArray(draftValues[fieldKey])) draftValues[fieldKey] = [];
+        if (stepRowControls.length === draftValues[fieldKey].length) {
+          draftValues[fieldKey] = stepRowControls.map((ctrl) => ({
+            id: String(ctrl.idInput?.value ?? ''),
+            prompt: String(ctrl.promptInput?.value ?? ''),
+          }));
+        }
+      };
+
+      const buildStepsField = (field) => {
+        const listEl = h('ol', { class: 'config-loop-steps-list' });
+        const emptyHintEl = h(
+          'div',
+          { class: 'config-hint' },
+          'No steps yet. Click "+ Add Step" to define ordered loop steps.',
+        );
+        const bodyHost = h('div', null);
+
+        const idMeta = field.itemFields?.find((f) => f.key === 'id') ?? {
+          label: 'Step ID',
+          placeholder: 'Optional step id (e.g. plan)',
+        };
+        const promptMeta = field.itemFields?.find((f) => f.key === 'prompt') ?? {
+          label: 'Prompt',
+          placeholder: 'Instruction for the coordinator on this step',
+        };
+
+        const renderStepsList = (focusIndex = -1) => {
+          withDoc(doc, () => {
+            const steps = Array.isArray(draftValues[field.key]) ? draftValues[field.key] : [];
+            stepRowControls = [];
+
+            if (steps.length === 0) {
+              bodyHost.replaceChildren(emptyHintEl);
+              return;
+            }
+
+            const rows = steps.map((step, idx) => {
+              const idInput = h('input', {
+                type: 'text',
+                class: 'config-input config-input--mono',
+                name: `steps[${idx}].id`,
+                'data-step-index': String(idx),
+                'data-step-field': 'id',
+                'aria-label': `Step ${idx + 1} ${idMeta.label}`,
+                placeholder: idMeta.placeholder ?? '',
+                value: step.id ?? '',
+                onInput: (ev) => {
+                  steps[idx].id = String(ev?.target?.value ?? idInput.value ?? '');
+                },
+              });
+              idInput.value = String(step.id ?? '');
+
+              const promptInput = h('textarea', {
+                class: 'config-textarea config-step-prompt',
+                name: `steps[${idx}].prompt`,
+                rows: 2,
+                'data-step-index': String(idx),
+                'data-step-field': 'prompt',
+                'aria-label': `Step ${idx + 1} ${promptMeta.label}`,
+                placeholder: promptMeta.placeholder ?? '',
+                required: true,
+                onInput: (ev) => {
+                  steps[idx].prompt = String(ev?.target?.value ?? promptInput.value ?? '');
+                },
+              });
+              promptInput.value = String(step.prompt ?? '');
+
+              stepRowControls.push({ idInput, promptInput });
+
+              const moveUpBtn = h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'config-icon-btn',
+                  'data-step-action': 'up',
+                  'data-step-index': String(idx),
+                  'aria-label': `Move step ${idx + 1} up`,
+                  disabled: idx === 0,
+                  onClick: () => {
+                    syncStepControlsToDraft(field.key);
+                    const arr = draftValues[field.key];
+                    if (idx <= 0 || idx >= arr.length) return;
+                    [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
+                    renderStepsList(idx - 1);
+                  },
+                },
+                '↑',
+              );
+
+              const moveDownBtn = h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'config-icon-btn',
+                  'data-step-action': 'down',
+                  'data-step-index': String(idx),
+                  'aria-label': `Move step ${idx + 1} down`,
+                  disabled: idx === steps.length - 1,
+                  onClick: () => {
+                    syncStepControlsToDraft(field.key);
+                    const arr = draftValues[field.key];
+                    if (idx < 0 || idx >= arr.length - 1) return;
+                    [arr[idx], arr[idx + 1]] = [arr[idx + 1], arr[idx]];
+                    renderStepsList(idx + 1);
+                  },
+                },
+                '↓',
+              );
+
+              const removeBtn = h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'config-icon-btn config-icon-btn--danger',
+                  'data-step-action': 'remove',
+                  'data-step-index': String(idx),
+                  'aria-label': `Remove step ${idx + 1}`,
+                  onClick: () => {
+                    syncStepControlsToDraft(field.key);
+                    draftValues[field.key].splice(idx, 1);
+                    renderStepsList();
+                  },
+                },
+                '✕',
+              );
+
+              return h(
+                'li',
+                { class: 'config-loop-step', 'data-step-index': String(idx) },
+                h('span', { class: 'config-step-index' }, `#${idx + 1}`),
+                h(
+                  'div',
+                  { class: 'config-step-fields' },
+                  h(
+                    'label',
+                    { class: 'config-field' },
+                    h('span', { class: 'config-field-label' }, idMeta.label),
+                    idInput,
+                  ),
+                  h(
+                    'label',
+                    { class: 'config-field' },
+                    h(
+                      'span',
+                      { class: 'config-field-label' },
+                      promptMeta.label,
+                      h('span', { class: 'config-label-required' }, '*'),
+                    ),
+                    promptInput,
+                  ),
+                ),
+                h('div', { class: 'config-step-actions' }, moveUpBtn, moveDownBtn, removeBtn),
+              );
+            });
+
+            listEl.replaceChildren(...rows);
+            bodyHost.replaceChildren(listEl);
+
+            if (focusIndex >= 0 && stepRowControls[focusIndex]) {
+              stepRowControls[focusIndex].promptInput?.focus?.();
+            }
+          });
+        };
+
+        const addStepBtn = h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-small',
+            'data-step-action': 'add',
+            onClick: () => {
+              syncStepControlsToDraft(field.key);
+              if (!Array.isArray(draftValues[field.key])) draftValues[field.key] = [];
+              draftValues[field.key].push({ id: '', prompt: '' });
+              renderStepsList(draftValues[field.key].length - 1);
+            },
+          },
+          '+ Add Step',
+        );
+
+        renderStepsList();
+
+        fieldControls.set(field.key, {
+          type: 'steps',
+          read: () => {
+            syncStepControlsToDraft(field.key);
+            return draftValues[field.key];
+          },
+        });
+
+        return h(
+          'div',
+          { class: 'config-field config-field--full config-loop-steps', 'data-field-key': field.key },
+          h(
+            'div',
+            { class: 'config-loop-steps-head' },
+            h('span', { class: 'config-field-label' }, field.label),
+            addStepBtn,
+          ),
+          bodyHost,
+        );
+      };
+
+      const fieldNodes = fields.map((field, index) => {
+        if (field.type === 'steps') {
+          return buildStepsField(field);
+        }
+
+        if (field.type === 'checkbox') {
+          const inputEl = h('input', {
+            type: 'checkbox',
+            class: 'config-checkbox',
+            name: field.key,
+            'data-field-key': field.key,
+            onChange: (ev) => {
+              const checked = Boolean(ev?.target?.checked ?? inputEl.checked);
+              draftValues[field.key] = checked;
+            },
+          });
+          inputEl.checked = Boolean(field.value);
+          if (field.value) inputEl.setAttribute?.('checked', '');
+
+          fieldControls.set(field.key, {
+            type: 'checkbox',
+            el: inputEl,
+            read: () => Boolean(inputEl.checked),
+          });
+
+          return h(
+            'div',
+            { class: 'config-field config-field--full' },
+            h('label', { class: 'config-checkbox-row' }, inputEl, h('span', null, field.label)),
+          );
+        }
+
+        let controlEl = null;
+        let wrapperEl = null;
+        const isFullWidth =
+          field.type === 'textarea' ||
+          field.key === 'title' ||
+          field.key === 'path' ||
+          field.key === 'doneWhen' ||
+          fields.length <= 2;
+
+        if (field.type === 'textarea') {
+          controlEl = h('textarea', {
+            class: ['config-textarea', field.key === 'hardStops' ? 'config-textarea--mono' : ''],
+            name: field.key,
+            rows: field.key === 'text' || field.key === 'content' ? 5 : 3,
+            placeholder: field.placeholder ?? '',
+            required: Boolean(field.required),
+            ...(index === 0 ? { autofocus: true } : {}),
+            onInput: (ev) => {
+              draftValues[field.key] = String(ev?.target?.value ?? controlEl.value ?? '');
+            },
+          });
+          controlEl.value = String(field.value ?? '');
+          wrapperEl = controlEl;
+        } else if (field.type === 'select') {
+          controlEl = renderSelect(
+            {
+              class: 'config-select',
+              name: field.key,
+              required: Boolean(field.required),
+              ...(index === 0 ? { autofocus: true } : {}),
+              onChange: (ev) => {
+                draftValues[field.key] = String(ev?.target?.value ?? controlEl.value ?? '');
+              },
+            },
+            field.options ?? [],
+            field.value,
+          );
+          wrapperEl = controlEl;
+        } else if (field.type === 'password') {
+          let revealed = false;
+          controlEl = h('input', {
+            type: 'password',
+            class: 'config-input config-input--secret',
+            name: field.key,
+            placeholder: field.placeholder ?? '',
+            ...(index === 0 ? { autofocus: true } : {}),
+            onInput: (ev) => {
+              draftValues[field.key] = String(ev?.target?.value ?? controlEl.value ?? '');
+            },
+          });
+          controlEl.value = String(field.value ?? '');
+          const revealBtn = h(
+            'button',
+            {
+              type: 'button',
+              class: 'config-icon-btn',
+              'aria-label': `Show ${field.label}`,
+              onClick: () => {
+                revealed = !revealed;
+                const nextType = revealed ? 'text' : 'password';
+                controlEl.type = nextType;
+                controlEl.setAttribute('type', nextType);
+                revealBtn.setAttribute('aria-label', `${revealed ? 'Hide' : 'Show'} ${field.label}`);
+                revealBtn.replaceChildren(doc.createTextNode(revealed ? '○' : '●'));
+              },
+            },
+            '●',
+          );
+          wrapperEl = h('div', { class: 'config-secret-row' }, controlEl, revealBtn);
+        } else {
+          const inputType = ['date', 'time', 'number'].includes(field.type) ? field.type : 'text';
+          const monoCls =
+            field.key === 'path'
+              ? 'config-input--path'
+              : field.key === 'key' || field.key === 'repo'
+                ? 'config-input--mono'
+                : '';
+          controlEl = h('input', {
+            type: inputType,
+            class: ['config-input', monoCls],
+            name: field.key,
+            value: field.value ?? '',
+            placeholder: field.placeholder ?? '',
+            required: Boolean(field.required),
+            ...(field.min != null ? { min: String(field.min) } : {}),
+            ...(field.max != null ? { max: String(field.max) } : {}),
+            ...(index === 0 ? { autofocus: true } : {}),
+            onInput: (ev) => {
+              draftValues[field.key] = String(ev?.target?.value ?? controlEl.value ?? '');
+            },
+          });
+          controlEl.value = String(field.value ?? '');
+          wrapperEl = controlEl;
+        }
+
+        fieldControls.set(field.key, {
+          type: field.type,
+          el: controlEl,
+          read: () => String(controlEl?.value ?? draftValues[field.key] ?? ''),
+        });
+
+        return h(
+          'label',
+          { class: ['config-field', isFullWidth ? 'config-field--full' : ''] },
+          h(
+            'span',
+            { class: 'config-field-label' },
+            field.label,
+            field.required ? h('span', { class: 'config-label-required' }, '*') : null,
+          ),
+          wrapperEl,
+          field.hint ? h('span', { class: 'config-field-hint' }, field.hint) : null,
+        );
+      });
+
+      const cancelBtn = h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn',
+          'data-action': 'cancel',
+          onClick: () => {
+            if (!saving) cancelEdit();
+          },
+        },
+        'Cancel',
+      );
+
+      const submitLabel = isEdit ? `Save ${sec.singular}` : `Create ${sec.singular}`;
+      const submitBtn = h(
+        'button',
+        {
+          type: 'submit',
+          class: 'btn btn-primary',
+          'data-action': 'submit',
+        },
+        submitLabel,
+      );
+
+      const submitForm = async (ev) => {
+        ev?.preventDefault?.();
+        if (saving || closed || modal.isClosed()) return;
+
+        const rawValues = {};
+        for (const [key, ctrl] of fieldControls.entries()) {
+          rawValues[key] = ctrl.read();
+        }
+
+        let payload;
+        try {
+          payload = serializeFormValues(sec.id, rawValues, isEdit ? editingItem : null);
+        } catch (err) {
+          setFormError(err?.message ?? String(err));
+          return;
+        }
+
+        saving = true;
+        setFormError('');
+        setDisabledState(submitBtn, true);
+        setDisabledState(cancelBtn, true);
+        submitBtn.replaceChildren(doc.createTextNode('Saving…'));
+
+        try {
+          let res;
+          let targetId = '';
+          if (isEdit) {
+            targetId = itemKeyFor(sec.id, editingItem);
+            res = await requester.patch(
+              `/api/config/${encodeURIComponent(sec.id)}/${encodeURIComponent(targetId)}`,
+              payload,
+            );
+          } else {
+            res = await requester.post(`/api/config/${encodeURIComponent(sec.id)}`, payload);
+            targetId = res?.item ? itemKeyFor(sec.id, res.item) : '';
+          }
+
+          if (closed || modal.isClosed()) return;
+          mode = 'list';
+          editingItem = null;
+          bannerError = '';
+          bannerNotice = isEdit ? `Updated ${sec.singular.toLowerCase()}` : `Created ${sec.singular.toLowerCase()}`;
+          await loadAll({ silent: true });
+          saving = false;
+          await notifyMutate({
+            section: sec.id,
+            action: isEdit ? 'update' : 'create',
+            id: targetId,
+            item: res?.item ?? null,
+          });
+        } catch (err) {
+          if (closed || modal.isClosed()) return;
+          saving = false;
+          setDisabledState(submitBtn, false);
+          setDisabledState(cancelBtn, false);
+          submitBtn.replaceChildren(doc.createTextNode(submitLabel));
+          setFormError(err?.message ?? String(err));
+        }
+      };
+
+      // Clicking the submit button in mock DOMs doesn't trigger form submit automatically,
+      // so bind onClick on the submit button as well (guarded against duplicate dispatch).
+      submitBtn.addEventListener('click', (ev) => {
+        if (ev?.preventDefault) ev.preventDefault();
+        void submitForm(ev);
+      });
+
+      const editSummary = isEdit ? sectionRowSummary(sec.id, editingItem) : null;
+
+      return h(
+        'form',
+        {
+          class: 'config-editor config-form',
+          'data-editor-mode': isEdit ? 'edit' : 'add',
+          'data-section': sec.id,
+          onSubmit: submitForm,
+        },
+        h(
+          'div',
+          { class: 'config-editor-header' },
+          h(
+            'h5',
+            { class: 'config-editor-title' },
+            isEdit ? `Edit ${sec.singular}: ${editSummary?.title ?? ''}` : `New ${sec.singular}`,
+          ),
+        ),
+        formErrorEl,
+        h('div', { class: 'config-field-grid' }, ...fieldNodes),
+        h('div', { class: 'config-editor-footer config-form-actions' }, cancelBtn, submitBtn),
+      );
+    }
+
+    function renderPaneBody() {
+      withDoc(doc, () => {
+        const sec = currentSection();
+        const children = [];
+
+        if (bannerNotice) {
+          children.push(
+            h(
+              'div',
+              { class: 'config-banner config-banner--ok', role: 'status' },
+              h('span', null, bannerNotice),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'config-icon-btn',
+                  'aria-label': 'Dismiss notice',
+                  onClick: () => {
+                    bannerNotice = '';
+                    renderPaneBody();
+                  },
+                },
+                '✕',
+              ),
+            ),
+          );
+        }
+
+        if (bannerError) {
+          children.push(h('div', { class: 'config-error', role: 'alert' }, bannerError));
+        }
+
+        if (loading) {
+          children.push(h('div', { class: 'config-loading' }, 'Loading configuration…'));
+          paneBodyEl.replaceChildren(...children);
+          return;
+        }
+
+        if (loadError) {
+          children.push(
+            h(
+              'div',
+              { class: 'config-error', role: 'alert' },
+              `Failed to load configuration: ${loadError}`,
+            ),
+            h(
+              'div',
+              null,
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-small btn-primary',
+                  'data-action': 'retry',
+                  onClick: () => void loadAll(),
+                },
+                'Retry',
+              ),
+            ),
+          );
+          paneBodyEl.replaceChildren(...children);
+          return;
+        }
+
+        if (mode === 'add' || mode === 'edit') {
+          children.push(renderEditor());
+          paneBodyEl.replaceChildren(...children);
+          return;
+        }
+
+        if (sec.readOnly) {
+          children.push(
+            h(
+              'div',
+              { class: 'config-banner config-banner--info' },
+              'Batch plans are read-only here. Launch or review plans from the Goal view.',
+            ),
+          );
+        }
+
+        const allItems = currentItems();
+        const query = searchQuery.trim();
+        const filtered = query
+          ? allItems.filter((item) => matchesSearchQuery(sec.id, item, sectionRowSummary(sec.id, item), query))
+          : allItems;
+
+        if (filtered.length === 0) {
+          const emptyMsg =
+            allItems.length > 0 && query
+              ? `No ${sec.label.toLowerCase()} match "${query}".`
+              : sec.emptyText;
+          children.push(h('div', { class: 'config-empty' }, emptyMsg));
+        } else if (sec.id === 'settings') {
+          children.push(renderSettingsList(filtered));
+        } else {
+          children.push(h('ul', { class: 'config-list' }, ...filtered.map((item) => renderItemRow(sec, item))));
+        }
+
+        paneBodyEl.replaceChildren(...children);
+      });
+    }
+
+    function renderAll() {
+      renderSidebar();
+      renderPaneHeader();
+      renderPaneBody();
+    }
+
+    function selectSection(nextId) {
+      const resolved = resolveInitialSection(nextId);
+      if (resolved === activeSectionId && mode === 'list') return;
+      activeSectionId = resolved;
+      mode = 'list';
+      editingItem = null;
+      saving = false;
+      searchQuery = '';
+      bannerError = '';
+      bannerNotice = '';
+      renderAll();
+    }
+
+    function startAdd() {
+      const sec = currentSection();
+      if (!sec.canAdd || sec.readOnly) return;
+      mode = 'add';
+      editingItem = null;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneHeader();
+      renderPaneBody();
+    }
+
+    function startEdit(item) {
+      const sec = currentSection();
+      if (!sec.canEdit || sec.readOnly || !item) return;
+      mode = 'edit';
+      editingItem = item;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneHeader();
+      renderPaneBody();
+    }
+
+    function cancelEdit() {
+      mode = 'list';
+      editingItem = null;
+      saving = false;
+      renderPaneHeader();
+      renderPaneBody();
+    }
+
+    async function loadAll({ silent = false } = {}) {
+      if (closed || modal.isClosed()) return data;
+      if (!silent) {
+        loading = true;
+        loadError = '';
+        renderPaneHeader();
+        renderPaneBody();
+      }
+      try {
+        const res = await requester.get('/api/config');
+        if (closed || modal.isClosed()) return data;
+        data = normalizeConfigData(res);
+        loading = false;
+        loadError = '';
+        renderAll();
+        return data;
+      } catch (err) {
+        if (closed || modal.isClosed()) return data;
+        loading = false;
+        const msg = err?.message ?? String(err);
+        if (silent) {
+          bannerError = `Refresh failed: ${msg}`;
+        } else {
+          loadError = msg;
+        }
+        renderAll();
+        return data;
+      }
+    }
+
+    renderAll();
+    const ready = loadAll();
+
+    return {
+      ...modal,
+      ready,
+      refresh: () => loadAll(),
+      selectSection,
+      getSection: () => activeSectionId,
+      getData: () => data,
+      elements: {
+        root: rootEl,
+        sidebar: sidebarEl,
+        main: mainEl,
+        paneHeader: paneHeaderEl,
+        paneBody: paneBodyEl,
+      },
+    };
+  });
+}

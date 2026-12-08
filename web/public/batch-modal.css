@@ -196,6 +196,133 @@
   font-weight: 700;
 }
 
+/* ---------- Plan launch configuration (engine/model defaults + autonomy/finish toggles) ---------- */
+
+.batch-controls-slot:empty {
+  display: none;
+}
+
+.batch-plan-controls {
+  background: var(--color-card);
+  border: 1px solid var(--color-line);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.batch-controls-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.batch-controls-hint {
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--color-muted);
+}
+
+.batch-controls-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  gap: 10px;
+}
+
+.batch-control-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.batch-control-label {
+  font-size: 10.5px;
+  line-height: 14px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+.batch-select {
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--color-line);
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.batch-select:focus {
+  outline: none;
+  border-color: var(--color-azure);
+}
+
+.batch-select:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.batch-select--compact {
+  width: auto;
+  height: 26px;
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  max-width: 200px;
+}
+
+.batch-toggle-group {
+  display: inline-flex;
+  align-items: stretch;
+  height: 32px;
+  border-radius: 6px;
+  border: 1px solid var(--color-line);
+  background: var(--color-paper);
+  overflow: hidden;
+}
+
+.batch-toggle-btn {
+  flex: 1;
+  border: none;
+  background: transparent;
+  color: var(--color-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 0 10px;
+  cursor: pointer;
+  transition: background 120ms ease-out, color 120ms ease-out;
+}
+
+.batch-toggle-btn + .batch-toggle-btn {
+  border-left: 1px solid var(--color-line);
+}
+
+.batch-toggle-btn:hover:not(:disabled):not(.is-active) {
+  color: var(--color-ink);
+  background: var(--batch-slate-bg);
+}
+
+.batch-toggle-btn.is-active {
+  background: var(--batch-blue-bg);
+  color: var(--batch-blue);
+  font-weight: 600;
+}
+
+.batch-toggle-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 /* ---------- Summary / Preflight / Review / Status notice ---------- */
 
 .batch-summary-card {
@@ -321,6 +448,33 @@
   padding: 2px 8px;
   font-size: 11px;
   line-height: 15px;
+}
+
+.batch-task-route {
+  font-family: var(--font-mono);
+}
+
+.batch-task-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding-top: 2px;
+}
+
+.batch-task-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.batch-task-control-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  color: var(--color-muted);
 }
 
 .batch-task-details {

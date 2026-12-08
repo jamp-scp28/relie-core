@@ -9,6 +9,7 @@ import { renderApprovalCard } from './components/approval-card.mjs';
 import { ledgerCounts, renderLoopPanel, stepLabel } from './components/loop-panel.mjs';
 import { openConfirmModal } from './components/modal.mjs';
 import { openBatchModal, openGateModal } from './components/batch-modal.mjs';
+import { openConfigModal } from './components/config-modal.mjs';
 import { buildRequest, createOmnibar, loadDraft, saveDraft } from './components/omnibar.mjs';
 import { buildCompletionSources } from './lib/completions.mjs';
 import {
@@ -410,6 +411,27 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       .then((r) => store.setState({ loops: r?.loops ?? [] }))
       .catch(() => store.setState({ loops: [] }));
 
+  const loadCompletionSources = async () => {
+    try {
+      const [skillsRes, linksRes, pluginsRes, projectsRes] = await Promise.all([
+        store.fetchJson('/api/skills').catch(() => null),
+        store.fetchJson('/api/links').catch(() => null),
+        store.fetchJson('/api/plugins').catch(() => null),
+        store.fetchJson('/api/projects').catch(() => null),
+      ]);
+      store.setState({
+        completionSources: buildCompletionSources({
+          skills: skillsRes?.skills ?? (Array.isArray(skillsRes) ? skillsRes : []),
+          links: linksRes?.links ?? (Array.isArray(linksRes) ? linksRes : []),
+          plugins: pluginsRes?.plugins ?? (Array.isArray(pluginsRes) ? pluginsRes : []),
+          projects: projectsRes?.projects ?? (Array.isArray(projectsRes) ? projectsRes : []),
+        }),
+      });
+    } catch {
+      store.setState({ completionSources: { slash: [], at: [] } });
+    }
+  };
+
   // ---------- modals ----------
   let activeModal = null;
   const closeActiveModal = () => {
@@ -455,9 +477,14 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   const openBatchModalFor = ({ batch = null, plan = null } = {}) => {
     if (!batch && !plan) return;
     closeActiveModal();
+    const selectedGoalId = store.getState().selectedGoalId;
+    const resolvedPlan =
+      plan && plan.goalId == null && plan.goal_id == null && selectedGoalId != null
+        ? { ...plan, goalId: selectedGoalId }
+        : plan;
     const modal = openBatchModal({
       batch,
-      plan,
+      plan: resolvedPlan,
       fetchJson: store.fetchJson,
       call,
       doc,
@@ -465,6 +492,30 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       onAction: async (action) => {
         toast(`Batch ${action} completed`);
         await Promise.all([loadSnapshot(), loadGoal()]);
+      },
+      onClose: () => {
+        if (activeModal === modal) activeModal = null;
+      },
+    });
+    activeModal = modal;
+    return modal;
+  };
+
+  const openConfigModalFor = (initialSection = null) => {
+    closeActiveModal();
+    store.setState({ paletteOpen: false, omniOpen: false });
+    const modal = openConfigModal({
+      fetchJson: store.fetchJson,
+      call,
+      doc,
+      initialSection,
+      onMutate: async () => {
+        await Promise.all([
+          loadSnapshot(),
+          loadLoops(),
+          loadCompletionSources(),
+          loadGoal(),
+        ]);
       },
       onClose: () => {
         if (activeModal === modal) activeModal = null;
@@ -578,27 +629,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     if (!st.loops) void loadLoops();
     if (!st.completionSources) void loadCompletionSources();
     omnibar.focus();
-  };
-
-  const loadCompletionSources = async () => {
-    try {
-      const [skillsRes, linksRes, pluginsRes, projectsRes] = await Promise.all([
-        store.fetchJson('/api/skills').catch(() => null),
-        store.fetchJson('/api/links').catch(() => null),
-        store.fetchJson('/api/plugins').catch(() => null),
-        store.fetchJson('/api/projects').catch(() => null),
-      ]);
-      store.setState({
-        completionSources: buildCompletionSources({
-          skills: skillsRes?.skills ?? (Array.isArray(skillsRes) ? skillsRes : []),
-          links: linksRes?.links ?? (Array.isArray(linksRes) ? linksRes : []),
-          plugins: pluginsRes?.plugins ?? (Array.isArray(pluginsRes) ? pluginsRes : []),
-          projects: projectsRes?.projects ?? (Array.isArray(projectsRes) ? projectsRes : []),
-        }),
-      });
-    } catch {
-      store.setState({ completionSources: { slash: [], at: [] } });
-    }
   };
 
   const currentGoal = () => {
@@ -858,20 +888,10 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     activeModal = modal;
   };
 
-  const launchPlan = async (goalId, plan) => {
-    if (goalId == null || !plan) return;
-    if (plan.sessionId) {
-      try {
-        await call(`/api/goals/${goalId}/plans/${encodeURIComponent(plan.sessionId)}/launch`, {});
-        toast(`Launched ${plan.title || 'batch plan'}`);
-        await Promise.all([loadSnapshot(), loadGoal()]);
-        return;
-      } catch {
-        // Error already stored; fall through or leave visible
-        return;
-      }
-    }
-    openBatchModalFor({ plan });
+  const openPlanForReview = (plan, goalId = store.getState().selectedGoalId) => {
+    if (!plan) return null;
+    const target = goalId != null && plan.goalId == null && plan.goal_id == null ? { ...plan, goalId } : plan;
+    return openBatchModalFor({ plan: target });
   };
 
   // ---------- persistent inputs (typing survives re-renders) ----------
@@ -1090,6 +1110,18 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
               { type: 'button', class: ['btn', st.rightOpen ? '' : 'is-active'], title: st.rightOpen ? 'Hide outputs panel' : 'Show outputs panel', 'aria-pressed': String(!st.rightOpen), onClick: toggleRightPanel },
               'Outputs',
               h('kbd', null, 'Ctrl+.'),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn',
+                title: 'Workspace configuration (Ctrl+,)',
+                'data-action': 'open-config',
+                onClick: () => openConfigModalFor(),
+              },
+              'Config',
+              h('kbd', null, 'Ctrl+,'),
             ),
             h(
               'button',
@@ -1375,7 +1407,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     } else if (ref.type === 'batch') {
       openBatchModalFor({ batch: findBatchForRef(d, ref.id) });
     } else if (ref.type === 'plan') {
-      openBatchModalFor({ plan: findPlanForRef(d, ref, node) });
+      openPlanForReview(findPlanForRef(d, ref, node), g?.id);
     } else if (ref.type === 'gate') {
       openGateModalFor(findGateForRef(d, ref, node));
     } else if (ref.type === 'task') {
@@ -1383,7 +1415,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       if (parentBatch) openBatchModalFor({ batch: parentBatch });
       else {
         const parentPlan = (d?.plans ?? []).find((p) => (p.tasks ?? []).some((t) => String(t.id) === String(ref.id)));
-        if (parentPlan) openBatchModalFor({ plan: parentPlan });
+        if (parentPlan) openPlanForReview(parentPlan, g?.id);
       }
     } else if (ref.type === 'goal') {
       openOmnibar({ goalId: ref.id ?? g?.id });
@@ -1420,12 +1452,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
     if (actionId === 'approve_batch') {
       if (ref.type === 'plan') {
-        const plan = findPlanForRef(d, ref, null);
-        if (g?.id != null && plan?.sessionId) {
-          await launchPlan(g.id, plan);
-        } else {
-          openBatchModalFor({ plan });
-        }
+        openPlanForReview(findPlanForRef(d, ref, null), g?.id);
       } else if (ref.type === 'batch') {
         openBatchModalFor({ batch: findBatchForRef(d, ref.id) });
       }
@@ -1592,7 +1619,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
                 {
                   type: 'button',
                   class: 'btn btn-small btn-primary',
-                  onClick: () => void launchPlan(g.id, dPlans[0]),
+                  title: 'Review engine/model configuration and launch batch plan',
+                  onClick: () => openPlanForReview(dPlans[0], g.id),
                 },
                 `Launch Plan${dPlans.length > 1 ? ` (${dPlans.length})` : ''}`,
               )
@@ -1660,8 +1688,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
                 { class: 'flow-quick-item' },
                 h('span', { class: 'flow-quick-label' }, 'Batch Plan:'),
                 h('span', { class: 'flow-quick-text' }, plan.title || `${(plan.tasks ?? []).length} tasks ready`),
-                h('button', { type: 'button', class: 'btn btn-small', onClick: () => openBatchModalFor({ plan }) }, 'Review Plan'),
-                h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => void launchPlan(g.id, plan) }, 'Launch Plan'),
+                h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => openPlanForReview(plan, g.id) }, 'Review & Launch'),
               ),
             ),
           )
@@ -1772,6 +1799,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
                 onComplete: () => void goalAction('done', g),
                 onOpenSession: openSession,
                 onOpenBatch: (id) => openBatchModalFor({ batch: batches.find((b) => b.id === id) ?? { id } }),
+                onManageLoops: () => openConfigModalFor('loops'),
               },
             )
           : null,
@@ -2228,6 +2256,11 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     if (ctrl && lower === 'k') {
       e.preventDefault();
       st.omniOpen ? store.setState({ omniOpen: false }) : openOmnibar();
+      return;
+    }
+    if (ctrl && key === ',') {
+      e.preventDefault();
+      openConfigModalFor();
       return;
     }
     if (st.omniOpen) return;

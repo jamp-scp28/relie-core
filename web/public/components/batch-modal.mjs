@@ -10,6 +10,205 @@ const FAILED_STATUSES = new Set(['failed', 'error', 'blocked', 'conflict']);
 const DONE_TASK_STATUSES = new Set(['done', 'completed', 'merged', 'pr_open']);
 const RUNNING_STATUSES = new Set(['running', 'working']);
 
+const DEFAULT_ENGINES = Object.freeze(['claude', 'agy', 'deepseek']);
+const DEFAULT_MODELS = Object.freeze({
+  claude: Object.freeze([
+    Object.freeze({ id: 'sonnet', label: 'Sonnet' }),
+    Object.freeze({ id: 'opus', label: 'Opus' }),
+    Object.freeze({ id: 'haiku', label: 'Haiku' }),
+  ]),
+  agy: Object.freeze([]),
+  deepseek: Object.freeze([
+    Object.freeze({ id: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash' }),
+    Object.freeze({ id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' }),
+  ]),
+});
+
+function cleanStr(val) {
+  return typeof val === 'string' ? val.trim() : '';
+}
+
+function taskKeyFor(task, origIdx = 0) {
+  if (task?.id != null && String(task.id).trim() !== '') return String(task.id).trim();
+  if (task?.proposalId != null && String(task.proposalId).trim() !== '') return `proposal:${task.proposalId}`;
+  return `idx:${origIdx}`;
+}
+
+function normalizeModelEntries(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const id = typeof item === 'string' ? item.trim() : cleanStr(item?.id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = typeof item === 'object' && item && cleanStr(item.label) ? cleanStr(item.label) : id;
+    out.push({ id, label });
+  }
+  return out;
+}
+
+/**
+ * Normalizes a `/api/models` response into `{ engines: string[], models: Record<string, Array<{id, label}>> }`.
+ * Ignores non-array metadata keys (e.g. `agyRefreshedAt`) and preserves any engine/model already on `target`.
+ */
+export function normalizeModelsCatalog(raw = null, target = null) {
+  const rawEngines =
+    raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? Object.keys(raw).filter((k) => cleanStr(k) && Array.isArray(raw[k]))
+      : [];
+
+  const engines = [];
+  const models = {};
+  const addEngine = (eng, entries = null) => {
+    const id = cleanStr(eng);
+    if (!id) return;
+    if (!Object.prototype.hasOwnProperty.call(models, id)) {
+      engines.push(id);
+      models[id] = [];
+    }
+    if (entries) {
+      const seen = new Set(models[id].map((m) => m.id));
+      for (const m of normalizeModelEntries(entries)) {
+        if (!seen.has(m.id)) {
+          seen.add(m.id);
+          models[id].push(m);
+        }
+      }
+    }
+  };
+
+  if (rawEngines.length > 0) {
+    for (const eng of rawEngines) addEngine(eng, raw[eng]);
+  } else {
+    for (const eng of DEFAULT_ENGINES) addEngine(eng, DEFAULT_MODELS[eng] ?? []);
+  }
+
+  if (target && typeof target === 'object') {
+    const planEng = cleanStr(target.engine);
+    const planMod = cleanStr(target.model);
+    if (planEng) addEngine(planEng, planMod ? [{ id: planMod, label: planMod }] : null);
+    for (const t of Array.isArray(target.tasks) ? target.tasks : []) {
+      const te = cleanStr(t?.engine);
+      const tm = cleanStr(t?.model);
+      if (te) addEngine(te, tm ? [{ id: tm, label: tm }] : null);
+    }
+  }
+
+  return { engines, models };
+}
+
+function modelLabelFor(catalog, engine, modelId) {
+  const id = cleanStr(modelId);
+  if (!id) return 'Default (CLI)';
+  const list = catalog?.models?.[cleanStr(engine)] ?? [];
+  return list.find((m) => m.id === id)?.label ?? id;
+}
+
+function lookupTaskOverride(taskOverrides, task, origIdx = 0) {
+  if (!taskOverrides) return null;
+  const get = (k) => {
+    if (k == null || k === '') return undefined;
+    if (taskOverrides instanceof Map) return taskOverrides.get(k);
+    if (typeof taskOverrides === 'object' && Object.prototype.hasOwnProperty.call(taskOverrides, k)) {
+      return taskOverrides[k];
+    }
+    return undefined;
+  };
+  const candidates = [
+    taskKeyFor(task, origIdx),
+    task?.id != null ? String(task.id).trim() : null,
+    task?.proposalId != null ? String(task.proposalId).trim() : null,
+    task?.proposalId != null ? `proposal:${task.proposalId}` : null,
+    `idx:${origIdx}`,
+    String(origIdx),
+  ];
+  for (const key of candidates) {
+    const found = get(key);
+    if (found && typeof found === 'object') return found;
+  }
+  return null;
+}
+
+/**
+ * Resolves a task's effective `{ engine, model, hasOverride }` given batch defaults and per-task overrides.
+ * Precedence: per-task override > batch default > task's planned value.
+ * Changing a task's engine drops any stale planned model from the previous engine.
+ */
+export function resolveTaskEngineModel(task, overrides = null, origIdx = 0) {
+  const baseEngine = cleanStr(task?.engine);
+  const baseModel = cleanStr(task?.model);
+  const batchEngine = cleanStr(overrides?.engine);
+  const batchModel = cleanStr(overrides?.model);
+
+  const taskOvr = lookupTaskOverride(overrides?.taskOverrides, task, origIdx);
+  const hasTaskEngine = taskOvr != null && cleanStr(taskOvr.engine) !== '';
+  const taskEngineCleared = taskOvr != null && taskOvr.engine === '';
+  const hasTaskModel = taskOvr != null && Object.prototype.hasOwnProperty.call(taskOvr, 'model') && taskOvr.model !== undefined;
+  const taskModelVal = hasTaskModel ? cleanStr(taskOvr.model) : '';
+
+  let engine = '';
+  if (hasTaskEngine) {
+    engine = cleanStr(taskOvr.engine);
+  } else if (batchEngine) {
+    engine = batchEngine;
+  } else if (!taskEngineCleared && baseEngine) {
+    engine = baseEngine;
+  }
+
+  let model = '';
+  if (hasTaskModel && taskModelVal !== '') {
+    model = taskModelVal;
+  } else if (hasTaskModel && taskModelVal === '') {
+    if (!hasTaskEngine && batchModel && (!batchEngine || engine === batchEngine)) {
+      model = batchModel;
+    } else {
+      model = '';
+    }
+  } else if (batchModel && (!hasTaskEngine || (batchEngine && engine === batchEngine))) {
+    model = batchModel;
+  } else if (baseModel && (!engine || !baseEngine || engine === baseEngine)) {
+    model = baseModel;
+  }
+
+  const hasOverride = Boolean(
+    hasTaskEngine ||
+      (hasTaskModel && taskModelVal !== '') ||
+      (hasTaskModel && taskModelVal === '' && baseModel && !batchModel),
+  );
+
+  return { engine, model, hasOverride };
+}
+
+function formatEngineModelText(engine, model, { fallback = '' } = {}) {
+  const eng = cleanStr(engine);
+  const mod = cleanStr(model);
+  if (eng && mod) return `${eng}:${mod}`;
+  if (eng) return eng;
+  if (mod) return mod;
+  return fallback;
+}
+
+function renderSelect(props, options, currentValue) {
+  const val = String(currentValue ?? '');
+  const el = h(
+    'select',
+    props,
+    ...options.map((opt) =>
+      h(
+        'option',
+        {
+          value: opt.value,
+          ...(opt.value === val ? { selected: true } : {}),
+        },
+        opt.label,
+      ),
+    ),
+  );
+  el.value = val;
+  return el;
+}
+
 function withDoc(doc, fn) {
   if (!doc || globalThis.document === doc) return fn();
   const prev = globalThis.document;
@@ -232,37 +431,48 @@ export function buildBatchManifest(target, { isPlan = false } = {}) {
   return isPlan ? ['Review tasks and approve to launch sessions'] : [];
 }
 
-/** Builds the `POST /api/batches` payload from a batch plan / draft. */
-export function buildLaunchPayload(plan) {
+/** Builds the `POST /api/batches` payload from a batch plan / draft and optional launch overrides. */
+export function buildLaunchPayload(plan, overrides = null) {
   const allTasks = Array.isArray(plan?.tasks) ? plan.tasks : [];
-  const activeTasks = allTasks.filter((t) => !isTaskSkipped(t));
-  const proposalIdsToConsume = activeTasks.map((t) => t?.proposalId).filter((id) => id != null);
+  const activeEntries = allTasks
+    .map((task, origIdx) => ({ task, origIdx }))
+    .filter(({ task }) => !isTaskSkipped(task));
+  const proposalIdsToConsume = activeEntries.map(({ task }) => task?.proposalId).filter((id) => id != null);
   const expectedResult = String(plan?.expectedResult ?? plan?.expected_result ?? '').trim();
   const goalId = plan?.goalId ?? plan?.goal_id ?? plan?.goal?.id ?? null;
   const sourceSessionId = plan?.sourceSessionId ?? plan?.source_session_id ?? plan?.sessionId ?? null;
+
+  const effectiveAutonomy = (overrides?.autonomy ?? plan?.autonomy) === 'auto' ? 'auto' : 'manual';
+  const effectiveFinish = (overrides?.finish ?? plan?.finish) === 'pr' ? 'pr' : 'merge';
+  const routeOverrides = {
+    engine: overrides && overrides.engine !== undefined ? overrides.engine : plan?.engine,
+    model: overrides && overrides.model !== undefined ? overrides.model : plan?.model,
+    taskOverrides: overrides?.taskOverrides ?? null,
+  };
 
   return {
     goalId,
     sourceSessionId,
     title: plan?.title ?? '',
-    maxConcurrency: Math.max(1, Number(plan?.concurrency ?? plan?.maxConcurrency ?? plan?.max_concurrency) || 3),
-    autonomy: plan?.autonomy === 'auto' ? 'auto' : 'manual',
-    ...(plan?.finish === 'pr' ? { finish: 'pr' } : {}),
+    maxConcurrency: Math.max(1, Number(overrides?.concurrency ?? overrides?.maxConcurrency ?? plan?.concurrency ?? plan?.maxConcurrency ?? plan?.max_concurrency) || 3),
+    autonomy: effectiveAutonomy,
+    ...(effectiveFinish === 'pr' ? { finish: 'pr' } : {}),
     ...(plan?.project ? { project: plan.project } : {}),
     ...(expectedResult ? { expectedResult } : {}),
     ...(proposalIdsToConsume.length > 0 ? { proposalIdsToConsume } : {}),
-    tasks: activeTasks.map((t, idx) => {
+    tasks: activeEntries.map(({ task: t, origIdx }, idx) => {
       const title = taskTitle(t, idx);
       const outcome = String(t?.expectedOutcome ?? t?.expected_outcome ?? '').trim();
       const verification = String(t?.verification ?? '').trim();
       const ownedFiles = taskFiles(t);
+      const { engine, model } = resolveTaskEngineModel(t, routeOverrides, origIdx);
       return {
         ...(t?.proposalId != null ? { proposalId: t.proposalId } : {}),
         title,
         prompt: String(t?.prompt ?? title),
         wave: Math.max(1, Number(t?.wave) || 1),
-        ...(t?.engine ? { engine: t.engine } : {}),
-        ...(t?.model ? { model: t.model } : {}),
+        ...(engine ? { engine } : {}),
+        ...(model ? { model } : {}),
         ...(ownedFiles.length > 0 ? { ownedFiles } : {}),
         ...(outcome ? { expectedOutcome: outcome } : {}),
         ...(verification ? { verification } : {}),
@@ -283,7 +493,7 @@ export function formatDiffLineClass(line) {
   return 'gate-diff-line';
 }
 
-function formatBatchSubtitle(target, isPlan) {
+function formatBatchSubtitle(target, isPlan, overrides = null) {
   const parts = [];
   if (!isPlan && target?.id != null) parts.push(`Batch #${target.id}`);
   const goalId = target?.goalId ?? target?.goal_id ?? target?.goal?.id ?? null;
@@ -293,8 +503,10 @@ function formatBatchSubtitle(target, isPlan) {
   if (integ || base) parts.push(`${integ || 'worktree'} → ${base || 'main'}`);
   const conc = Number(target?.concurrency ?? target?.maxConcurrency ?? target?.max_concurrency);
   if (conc > 0) parts.push(`${conc} concurrent`);
-  if (target?.autonomy) parts.push(target.autonomy === 'auto' ? 'auto' : 'manual');
-  if (target?.finish === 'pr') parts.push('PR finish');
+  const autonomy = isPlan && overrides ? overrides.autonomy : target?.autonomy;
+  const finish = isPlan && overrides ? overrides.finish : target?.finish;
+  if (autonomy) parts.push(autonomy === 'auto' ? 'auto' : 'manual');
+  if (finish === 'pr') parts.push('PR finish');
   return parts.join(' • ');
 }
 
@@ -321,7 +533,189 @@ function canPerformBatchAction(batch, action) {
   return false;
 }
 
-function renderTaskCard(task, idx, { isPlan, onOpenSession }) {
+function renderPlanControls({
+  tasks,
+  catalog,
+  overrides,
+  busy,
+  modelsLoading,
+  onBatchEngineChange,
+  onBatchModelChange,
+  onAutonomyChange,
+  onFinishChange,
+}) {
+  const engines = catalog.engines;
+  const batchEngine = cleanStr(overrides.engine);
+  const batchModel = cleanStr(overrides.model);
+  const distinctTaskEngines = [...new Set((tasks ?? []).map((t) => cleanStr(t?.engine)).filter(Boolean))];
+  const modelListEngine =
+    batchEngine ||
+    (distinctTaskEngines.length === 1 ? distinctTaskEngines[0] : distinctTaskEngines.length === 0 ? (engines[0] ?? '') : '');
+
+  const engineOptions = [
+    { value: '', label: distinctTaskEngines.length > 1 ? 'Default (per task)' : 'Default (CLI / plan)' },
+    ...engines.map((eng) => ({ value: eng, label: eng })),
+  ];
+  if (batchEngine && !engines.includes(batchEngine)) {
+    engineOptions.push({ value: batchEngine, label: batchEngine });
+  }
+
+  const rawModels = modelListEngine ? (catalog.models[modelListEngine] ?? []) : [];
+  const modelOptions = [
+    { value: '', label: modelListEngine ? 'Default (CLI)' : 'Select default engine first' },
+    ...rawModels.map((m) => ({ value: m.id, label: m.label })),
+  ];
+  if (batchModel && !rawModels.some((m) => m.id === batchModel)) {
+    modelOptions.push({ value: batchModel, label: batchModel });
+  }
+
+  let engineSelectEl = null;
+  engineSelectEl = renderSelect(
+    {
+      class: 'batch-select batch-default-engine-select',
+      name: 'batch-engine',
+      'aria-label': 'Default Engine',
+      disabled: busy,
+      onChange: (ev) => onBatchEngineChange(cleanStr(ev?.target?.value ?? engineSelectEl?.value ?? '')),
+    },
+    engineOptions,
+    batchEngine,
+  );
+
+  let modelSelectEl = null;
+  modelSelectEl = renderSelect(
+    {
+      class: 'batch-select batch-default-model-select',
+      name: 'batch-model',
+      'aria-label': 'Default Model',
+      disabled: busy || !modelListEngine,
+      title: modelListEngine ? `Default model for ${modelListEngine}` : 'Select a default engine to set a batch default model',
+      onChange: (ev) =>
+        onBatchModelChange(
+          cleanStr(ev?.target?.value ?? modelSelectEl?.value ?? ''),
+          !batchEngine && distinctTaskEngines.length === 0 ? modelListEngine : '',
+        ),
+    },
+    modelOptions,
+    batchModel,
+  );
+
+  const landDesc = overrides.finish === 'pr' ? 'push & open PR' : 'merge locally';
+  const modeHint = modelsLoading
+    ? 'Loading models…'
+    : overrides.autonomy === 'auto'
+      ? `Auto: resolve conflicts and ${landDesc} without stopping`
+      : `Manual: stop for review before ${landDesc}`;
+
+  return h(
+    'div',
+    { class: 'batch-plan-controls' },
+    h(
+      'div',
+      { class: 'batch-controls-head' },
+      h('span', { class: 'batch-manifest-label' }, 'Launch Configuration'),
+      h('span', { class: 'batch-controls-hint' }, modeHint),
+    ),
+    h(
+      'div',
+      { class: 'batch-controls-grid' },
+      h(
+        'label',
+        { class: 'batch-control-field' },
+        h('span', { class: 'batch-control-label' }, 'Default Engine'),
+        engineSelectEl,
+      ),
+      h(
+        'label',
+        { class: 'batch-control-field' },
+        h('span', { class: 'batch-control-label' }, 'Default Model'),
+        modelSelectEl,
+      ),
+      h(
+        'div',
+        { class: 'batch-control-field' },
+        h('span', { class: 'batch-control-label' }, 'Autonomy'),
+        h(
+          'div',
+          { class: 'batch-toggle-group', role: 'group', 'aria-label': 'Autonomy', dataset: { control: 'autonomy' } },
+          h(
+            'button',
+            {
+              type: 'button',
+              class: ['batch-toggle-btn', overrides.autonomy === 'manual' ? 'is-active' : ''],
+              'aria-pressed': overrides.autonomy === 'manual' ? 'true' : 'false',
+              dataset: { control: 'autonomy', value: 'manual' },
+              disabled: busy,
+              onClick: () => onAutonomyChange('manual'),
+            },
+            'Manual',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: ['batch-toggle-btn', overrides.autonomy === 'auto' ? 'is-active' : ''],
+              'aria-pressed': overrides.autonomy === 'auto' ? 'true' : 'false',
+              dataset: { control: 'autonomy', value: 'auto' },
+              disabled: busy,
+              onClick: () => onAutonomyChange('auto'),
+            },
+            'Auto',
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { class: 'batch-control-field' },
+        h('span', { class: 'batch-control-label' }, 'Finish'),
+        h(
+          'div',
+          { class: 'batch-toggle-group', role: 'group', 'aria-label': 'Finish', dataset: { control: 'finish' } },
+          h(
+            'button',
+            {
+              type: 'button',
+              class: ['batch-toggle-btn', overrides.finish !== 'pr' ? 'is-active' : ''],
+              'aria-pressed': overrides.finish !== 'pr' ? 'true' : 'false',
+              dataset: { control: 'finish', value: 'merge' },
+              disabled: busy,
+              onClick: () => onFinishChange('merge'),
+            },
+            'Merge',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: ['batch-toggle-btn', overrides.finish === 'pr' ? 'is-active' : ''],
+              'aria-pressed': overrides.finish === 'pr' ? 'true' : 'false',
+              dataset: { control: 'finish', value: 'pr' },
+              disabled: busy,
+              onClick: () => onFinishChange('pr'),
+            },
+            'PR',
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+function renderTaskCard(
+  task,
+  idx,
+  {
+    origIdx = idx,
+    isPlan,
+    editable = false,
+    catalog = null,
+    overrides = null,
+    busy = false,
+    onOpenSession,
+    onTaskEngineChange,
+    onTaskModelChange,
+  },
+) {
   const badge = taskBadgeInfo(task, { isPlan });
   const title = taskTitle(task, idx);
   const idPrefix = task?.id != null && !String(task.id).startsWith('plan-task-') ? `#${task.id} ` : '';
@@ -331,9 +725,114 @@ function renderTaskCard(task, idx, { isPlan, onOpenSession }) {
   const error = String(task?.error ?? task?.errorMessage ?? task?.lastError ?? '').trim();
   const sessionId = task?.sessionId ?? task?.session_id ?? null;
 
+  const resolved = editable && overrides
+    ? resolveTaskEngineModel(task, overrides, origIdx)
+    : { engine: cleanStr(task?.engine), model: cleanStr(task?.model), hasOverride: false };
+  const routeLabel = formatEngineModelText(resolved.engine, resolved.model, { fallback: isPlan ? 'default' : '' });
+  const skipped = isTaskSkipped(task);
+
+  let controlsRow = null;
+  if (editable && catalog && overrides) {
+    const key = taskKeyFor(task, origIdx);
+    const taskOvr = lookupTaskOverride(overrides.taskOverrides, task, origIdx);
+    const batchEngine = cleanStr(overrides.engine);
+    const batchModel = cleanStr(overrides.model);
+    const baseEngine = cleanStr(task?.engine);
+    const hasTaskEngine = taskOvr != null && cleanStr(taskOvr.engine) !== '';
+    const hasTaskModel = taskOvr != null && Object.prototype.hasOwnProperty.call(taskOvr, 'model') && taskOvr.model !== undefined;
+
+    const selectedEngineVal = hasTaskEngine
+      ? cleanStr(taskOvr.engine)
+      : batchEngine
+        ? ''
+        : taskOvr?.engine === ''
+          ? ''
+          : baseEngine;
+
+    const engineDefaultLabel = batchEngine ? `Batch default (${batchEngine})` : 'Default (CLI)';
+    const engineOptions = [
+      { value: '', label: engineDefaultLabel },
+      ...catalog.engines.map((eng) => ({ value: eng, label: eng })),
+    ];
+    if (selectedEngineVal && !catalog.engines.includes(selectedEngineVal)) {
+      engineOptions.push({ value: selectedEngineVal, label: selectedEngineVal });
+    }
+
+    const modelListEngine = resolved.engine || catalog.engines[0] || '';
+    const rawModels = modelListEngine ? (catalog.models[modelListEngine] ?? []) : [];
+    const inheritsBatchModel = Boolean(batchModel && (!hasTaskEngine || (batchEngine && resolved.engine === batchEngine)));
+    const modelDefaultLabel = inheritsBatchModel
+      ? `Batch default (${modelLabelFor(catalog, modelListEngine, batchModel)})`
+      : 'Default (CLI)';
+
+    const selectedModelVal = hasTaskModel
+      ? cleanStr(taskOvr.model)
+      : inheritsBatchModel
+        ? ''
+        : resolved.model;
+
+    const modelOptions = [
+      { value: '', label: modelDefaultLabel },
+      ...rawModels.map((m) => ({ value: m.id, label: m.label })),
+    ];
+    if (selectedModelVal && !rawModels.some((m) => m.id === selectedModelVal)) {
+      modelOptions.push({ value: selectedModelVal, label: selectedModelVal });
+    }
+
+    let taskEngineSelect = null;
+    taskEngineSelect = renderSelect(
+      {
+        class: 'batch-select batch-select--compact batch-task-engine-select',
+        name: `task-engine-${key}`,
+        'aria-label': `Engine for ${title}`,
+        dataset: { taskKey: key, field: 'engine' },
+        disabled: busy || skipped,
+        onChange: (ev) => onTaskEngineChange?.(key, cleanStr(ev?.target?.value ?? taskEngineSelect?.value ?? '')),
+      },
+      engineOptions,
+      selectedEngineVal,
+    );
+
+    let taskModelSelect = null;
+    taskModelSelect = renderSelect(
+      {
+        class: 'batch-select batch-select--compact batch-task-model-select',
+        name: `task-model-${key}`,
+        'aria-label': `Model for ${title}`,
+        dataset: { taskKey: key, field: 'model' },
+        disabled: busy || skipped || !modelListEngine,
+        onChange: (ev) =>
+          onTaskModelChange?.(
+            key,
+            cleanStr(ev?.target?.value ?? taskModelSelect?.value ?? ''),
+            resolved.engine ? '' : modelListEngine,
+          ),
+      },
+      modelOptions,
+      selectedModelVal,
+    );
+
+    controlsRow = h(
+      'div',
+      { class: 'batch-task-controls', dataset: { taskKey: key } },
+      h(
+        'label',
+        { class: 'batch-task-control' },
+        h('span', { class: 'batch-task-control-label' }, 'Engine'),
+        taskEngineSelect,
+      ),
+      h(
+        'label',
+        { class: 'batch-task-control' },
+        h('span', { class: 'batch-task-control-label' }, 'Model'),
+        taskModelSelect,
+      ),
+    );
+  }
+
   return h(
     'div',
-    { class: 'batch-task', dataset: { taskId: task?.id ?? idx, status: task?.status ?? '' } },
+    { class: 'batch-task', dataset: { taskId: task?.id ?? idx, taskKey: taskKeyFor(task, origIdx), status: task?.status ?? '' } },
     h(
       'div',
       { class: 'batch-task-head' },
@@ -341,7 +840,20 @@ function renderTaskCard(task, idx, { isPlan, onOpenSession }) {
       h(
         'div',
         { class: 'batch-task-badges' },
-        task?.engine ? h('span', { class: 'batch-badge batch-badge--pending' }, task.model ? `${task.engine}:${task.model}` : task.engine) : null,
+        routeLabel
+          ? h(
+              'span',
+              {
+                class: [
+                  'batch-badge',
+                  resolved.hasOverride ? 'batch-badge--side' : 'batch-badge--pending',
+                  'batch-task-route',
+                ],
+                dataset: { engine: resolved.engine, model: resolved.model },
+              },
+              routeLabel,
+            )
+          : null,
         sessionId && typeof onOpenSession === 'function'
           ? h(
               'button',
@@ -356,6 +868,7 @@ function renderTaskCard(task, idx, { isPlan, onOpenSession }) {
         h('span', { class: ['batch-badge', `batch-badge--${badge.tone}`] }, badge.label),
       ),
     ),
+    controlsRow,
     outcome || verification || files.length > 0
       ? h(
           'div',
@@ -400,6 +913,7 @@ function renderTaskCard(task, idx, { isPlan, onOpenSession }) {
  * @param {object} opts
  * @param {object} [opts.batch]
  * @param {object} [opts.plan]
+ * @param {Record<string, Array<{id: string, label?: string} | string>> | null} [opts.models]
  * @param {(path: string, init?: object) => Promise<any>} [opts.fetchJson]
  * @param {(path: string, body?: any, method?: string) => Promise<any>} [opts.call]
  * @param {(action: string, res: any, target: object) => any} [opts.onAction]
@@ -412,6 +926,7 @@ function renderTaskCard(task, idx, { isPlan, onOpenSession }) {
 export function openBatchModal({
   batch = null,
   plan = null,
+  models = null,
   fetchJson = null,
   call = null,
   onAction = null,
@@ -433,28 +948,45 @@ export function openBatchModal({
     String(t?.id ?? '').startsWith('plan:');
 
   return withDoc(doc, () => {
+    const initialIsPlan = detectPlan(initialTarget);
+    const shouldFetchModels =
+      initialIsPlan &&
+      !initialTarget?.approved &&
+      !models &&
+      typeof fetchJson === 'function';
+
     let state = {
       target: initialTarget,
-      isPlan: detectPlan(initialTarget),
+      isPlan: initialIsPlan,
       approved: Boolean(initialTarget?.approved),
       busy: false,
       error: null,
       statusMessage: '',
+      models: models ?? null,
+      modelsLoading: shouldFetchModels,
+      overrides: {
+        engine: cleanStr(initialTarget?.engine),
+        model: cleanStr(initialTarget?.model),
+        autonomy: initialTarget?.autonomy === 'auto' ? 'auto' : 'manual',
+        finish: initialTarget?.finish === 'pr' ? 'pr' : 'merge',
+        taskOverrides: {},
+      },
     };
 
     const metaEl = h('div', { class: 'batch-modal-meta' });
     const manifestSlot = h('div', { class: 'batch-manifest-slot' });
+    const controlsSlot = h('div', { class: 'batch-controls-slot' });
     const summarySlot = h('div', { class: 'batch-summary-slot' });
     const statusEl = h('div', { class: 'batch-status-note' });
     const wavesEl = h('div', { class: 'batch-waves' });
     const errorEl = h('div', { class: 'modal-error' });
-    const bodyNode = h('div', { class: 'batch-modal-root' }, metaEl, manifestSlot, summarySlot, statusEl, wavesEl, errorEl);
+    const bodyNode = h('div', { class: 'batch-modal-root' }, metaEl, manifestSlot, controlsSlot, summarySlot, statusEl, wavesEl, errorEl);
 
     const initialBadge = batchBadgeInfo(state.target, { isPlan: state.isPlan, approved: state.approved });
     const modal = openModalImpl({
       category: initialBadge.category,
       title: state.target.title || (state.isPlan ? 'Batch Plan' : `Batch #${state.target.id ?? ''}`),
-      subtitle: formatBatchSubtitle(state.target, state.isPlan),
+      subtitle: formatBatchSubtitle(state.target, state.isPlan, state.overrides),
       body: bodyNode,
       actions: [],
       onClose,
@@ -462,18 +994,96 @@ export function openBatchModal({
       doc,
     });
 
+    const updateOverrides = (patch) => {
+      state = {
+        ...state,
+        overrides: {
+          ...state.overrides,
+          ...patch,
+        },
+      };
+      renderView();
+    };
+
+    const setBatchEngine = (nextEngine) => {
+      const prevEngine = cleanStr(state.overrides.engine);
+      const clean = cleanStr(nextEngine);
+      updateOverrides({
+        engine: clean,
+        ...(clean !== prevEngine ? { model: '' } : {}),
+      });
+    };
+
+    const setBatchModel = (nextModel, inferredEngine = '') => {
+      const clean = cleanStr(nextModel);
+      const inferred = cleanStr(inferredEngine);
+      updateOverrides({
+        model: clean,
+        ...(clean && !state.overrides.engine && inferred ? { engine: inferred } : {}),
+      });
+    };
+
+    const setAutonomy = (nextAutonomy) => {
+      updateOverrides({ autonomy: nextAutonomy === 'auto' ? 'auto' : 'manual' });
+    };
+
+    const setFinish = (nextFinish) => {
+      updateOverrides({ finish: nextFinish === 'pr' ? 'pr' : 'merge' });
+    };
+
+    const setTaskEngine = (key, nextEngine) => {
+      const nextMap = { ...state.overrides.taskOverrides };
+      const clean = cleanStr(nextEngine);
+      if (!clean) {
+        // Resetting back to batch default / CLI default drops any stale model override too.
+        if (state.overrides.engine) {
+          delete nextMap[key];
+        } else {
+          nextMap[key] = { engine: '', model: '' };
+        }
+      } else {
+        const prev = nextMap[key];
+        const changed = cleanStr(prev?.engine) !== clean;
+        nextMap[key] = {
+          ...(prev ?? {}),
+          engine: clean,
+          ...(changed ? { model: '' } : {}),
+        };
+      }
+      updateOverrides({ taskOverrides: nextMap });
+    };
+
+    const setTaskModel = (key, nextModel, inferredEngine = '') => {
+      const nextMap = { ...state.overrides.taskOverrides };
+      const clean = cleanStr(nextModel);
+      const inferred = cleanStr(inferredEngine);
+      const prev = nextMap[key] ?? {};
+      if (!clean && !cleanStr(prev.engine) && state.overrides.model) {
+        delete nextMap[key];
+      } else {
+        nextMap[key] = {
+          ...prev,
+          ...(clean && !cleanStr(prev.engine) && inferred ? { engine: inferred } : {}),
+          model: clean,
+        };
+      }
+      updateOverrides({ taskOverrides: nextMap });
+    };
+
     const renderView = () => {
       if (modal.isClosed()) return;
       withDoc(doc, () => {
         const t = state.target;
         const isPlan = state.isPlan;
+        const editablePlan = isPlan && !state.approved;
         const badge = batchBadgeInfo(t, { isPlan, approved: state.approved });
         const tasks = Array.isArray(t?.tasks) ? t.tasks : [];
         const doneCount = tasks.filter((x) => DONE_TASK_STATUSES.has(String(x?.status ?? '').toLowerCase())).length;
+        const catalog = editablePlan ? normalizeModelsCatalog(state.models, t) : null;
 
         modal.setCategory?.(badge.category);
         modal.setTitle?.(t?.title || (isPlan ? 'Batch Plan' : `Batch #${t?.id ?? ''}`));
-        modal.setSubtitle?.(formatBatchSubtitle(t, isPlan));
+        modal.setSubtitle?.(formatBatchSubtitle(t, isPlan, editablePlan ? state.overrides : null));
 
         metaEl.replaceChildren(
           ...[
@@ -525,6 +1135,24 @@ export function openBatchModal({
           manifestSlot.replaceChildren();
         }
 
+        if (editablePlan && catalog) {
+          controlsSlot.replaceChildren(
+            renderPlanControls({
+              tasks,
+              catalog,
+              overrides: state.overrides,
+              busy: state.busy,
+              modelsLoading: state.modelsLoading,
+              onBatchEngineChange: setBatchEngine,
+              onBatchModelChange: setBatchModel,
+              onAutonomyChange: setAutonomy,
+              onFinishChange: setFinish,
+            }),
+          );
+        } else {
+          controlsSlot.replaceChildren();
+        }
+
         const summaryRows = [];
         if (t?.prUrl) {
           summaryRows.push(
@@ -570,6 +1198,7 @@ export function openBatchModal({
         statusEl.replaceChildren(...(state.statusMessage ? [doc.createTextNode(state.statusMessage)] : []));
         errorEl.replaceChildren(...(state.error ? [doc.createTextNode(state.error)] : []));
 
+        const origIndexByTask = new Map(tasks.map((task, i) => [task, i]));
         const waves = groupTasksByWave(tasks);
         if (waves.length > 0) {
           wavesEl.replaceChildren(
@@ -591,7 +1220,19 @@ export function openBatchModal({
                 h(
                   'div',
                   { class: 'batch-wave-tasks' },
-                  ...waveTasks.map((task, idx) => renderTaskCard(task, idx, { isPlan, onOpenSession })),
+                  ...waveTasks.map((task, idx) =>
+                    renderTaskCard(task, idx, {
+                      origIdx: origIndexByTask.get(task) ?? idx,
+                      isPlan,
+                      editable: editablePlan,
+                      catalog,
+                      overrides: state.overrides,
+                      busy: state.busy,
+                      onOpenSession,
+                      onTaskEngineChange: setTaskEngine,
+                      onTaskModelChange: setTaskModel,
+                    }),
+                  ),
                 ),
               );
             }),
@@ -645,6 +1286,27 @@ export function openBatchModal({
       });
     };
 
+    const loadModels = async () => {
+      if (modal.isClosed()) return state.models;
+      try {
+        const res = await req.get('/api/models');
+        if (modal.isClosed()) return state.models;
+        state = {
+          ...state,
+          models: res && typeof res === 'object' ? res : {},
+          modelsLoading: false,
+        };
+      } catch {
+        if (modal.isClosed()) return state.models;
+        state = {
+          ...state,
+          modelsLoading: false,
+        };
+      }
+      renderView();
+      return state.models;
+    };
+
     const refresh = async () => {
       if (state.isPlan || state.target?.id == null || modal.isClosed()) return state.target;
       const res = await req.get(`/api/batches/${encodeURIComponent(state.target.id)}`);
@@ -658,7 +1320,7 @@ export function openBatchModal({
 
     const launch = async () => {
       if (state.busy || modal.isClosed()) return null;
-      const payload = buildLaunchPayload(state.target);
+      const payload = buildLaunchPayload(state.target, state.overrides);
       state = { ...state, busy: true, error: null };
       renderView();
       try {
@@ -675,6 +1337,14 @@ export function openBatchModal({
           };
         } else {
           const newId = res?.id ?? res?.batchId ?? null;
+          const mergedTasks = (Array.isArray(state.target?.tasks) ? state.target.tasks : []).map((task, idx) => {
+            const { engine, model } = resolveTaskEngineModel(task, state.overrides, idx);
+            return {
+              ...task,
+              ...(engine ? { engine } : {}),
+              ...(model ? { model } : {}),
+            };
+          });
           state = {
             ...state,
             busy: false,
@@ -682,6 +1352,9 @@ export function openBatchModal({
             isPlan: newId == null ? state.isPlan : false,
             target: {
               ...state.target,
+              autonomy: payload.autonomy,
+              finish: payload.finish ?? 'merge',
+              tasks: mergedTasks,
               ...(newId != null ? { id: newId, status: 'running' } : { approved: true }),
             },
             statusMessage: newId != null ? `Launched Batch #${newId}` : 'Batch launched',
@@ -757,15 +1430,26 @@ export function openBatchModal({
       state.target?.id != null &&
       !Array.isArray(state.target?.tasks) &&
       typeof fetchJson === 'function';
-    const ready = shouldAutoFetch ? refresh().catch((err) => {
-      state = { ...state, error: err?.message ?? String(err) };
-      renderView();
-    }) : Promise.resolve(state.target);
+
+    const initPromises = [];
+    if (shouldAutoFetch) {
+      initPromises.push(
+        refresh().catch((err) => {
+          state = { ...state, error: err?.message ?? String(err) };
+          renderView();
+        }),
+      );
+    }
+    if (shouldFetchModels) {
+      initPromises.push(loadModels());
+    }
+    const ready = initPromises.length > 0 ? Promise.all(initPromises).then(() => state.target) : Promise.resolve(state.target);
 
     return {
       ...modal,
       ready,
       refresh,
+      loadModels,
       launch,
       runAction,
       getState: () => state,
@@ -773,6 +1457,7 @@ export function openBatchModal({
         root: bodyNode,
         meta: metaEl,
         manifest: manifestSlot,
+        controls: controlsSlot,
         summary: summarySlot,
         status: statusEl,
         waves: wavesEl,
