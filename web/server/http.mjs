@@ -7,6 +7,7 @@ const MAX_JSON_BYTES = 1024 * 1024; // 1 MiB
 const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024; // 15 MiB for pasted images/files
 const DEFAULT_HEARTBEAT_MS = 15_000;
 const COOKIE_NAME = 'relie_token';
+const COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -112,6 +113,62 @@ function sendJson(res, status, data, extraHeaders = {}) {
     ...extraHeaders,
   });
   res.end(body);
+}
+
+function sendUnauthorizedHtml(res, { invalidToken = false } = {}) {
+  if (res.writableEnded) return;
+  const note = invalidToken
+    ? 'That token did not match the running Relie server. Paste the latest Open URL or token printed by relie-web.'
+    : 'This installed window is not paired with the running Relie server yet (or the token changed). Paste the Open URL or token printed by relie-web.';
+  const html = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Connect Relie</title>
+    <style>
+      body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0B1220; color: #E2E8F0; font-family: system-ui, -apple-system, sans-serif; padding: 24px; }
+      main { width: min(460px, 100%); background: #111A2E; border: 1px solid #23324D; border-radius: 12px; padding: 24px; box-sizing: border-box; }
+      h1 { margin: 0 0 8px; font-size: 18px; }
+      p { margin: 0 0 16px; color: #94A3B8; font-size: 14px; line-height: 1.45; }
+      form { display: flex; flex-direction: column; gap: 10px; }
+      input { padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; background: #0B1220; color: #F8FAFC; font-family: ui-monospace, monospace; font-size: 13px; }
+      button { padding: 10px 14px; border-radius: 8px; border: 0; background: #6366F1; color: #FFFFFF; font-weight: 600; cursor: pointer; font-size: 14px; }
+      button:hover { background: #4F46E5; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Connect to Relie</h1>
+      <p>${note}</p>
+      <form id="connect-form" method="get" action="/">
+        <input id="token-input" name="t" type="text" placeholder="http://127.0.0.1:4317/?t=... or token" autocomplete="off" spellcheck="false" autofocus required />
+        <button type="submit">Connect</button>
+      </form>
+    </main>
+    <script>
+      document.getElementById('connect-form').addEventListener('submit', function (e) {
+        var input = document.getElementById('token-input');
+        var raw = (input.value || '').trim();
+        if (!raw) { e.preventDefault(); return; }
+        try {
+          if (/^https?:\\/\\//i.test(raw) || raw.indexOf('t=') !== -1) {
+            var parsed = new URL(raw, window.location.origin);
+            var tok = parsed.searchParams.get('t');
+            if (tok) raw = tok;
+          }
+        } catch (_) {}
+        input.value = raw;
+      });
+    </script>
+  </body>
+</html>`;
+  res.writeHead(401, {
+    'content-type': 'text/html; charset=utf-8',
+    'content-length': Buffer.byteLength(html),
+    'cache-control': 'no-store',
+  });
+  res.end(html);
 }
 
 class PayloadTooLargeError extends Error {
@@ -309,7 +366,7 @@ export async function startWebServer({
       if (queryToken !== null) {
         if (tokensMatch(queryToken, activeToken)) {
           authenticated = true;
-          setCookieHeader = `${COOKIE_NAME}=${encodeURIComponent(activeToken)}; HttpOnly; SameSite=Strict; Path=/`;
+          setCookieHeader = `${COOKIE_NAME}=${encodeURIComponent(activeToken)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${COOKIE_MAX_AGE_SECONDS}`;
         }
       } else if (headerToken !== undefined) {
         if (tokensMatch(headerToken, activeToken)) {
@@ -321,14 +378,20 @@ export async function startWebServer({
         }
       }
 
+      const method = (req.method || 'GET').toUpperCase();
+      const pathname = url.pathname;
+
       if (!authenticated) {
+        const accept = String(req.headers.accept || '');
+        if (method === 'GET' && !pathname.startsWith('/api/') && accept.includes('text/html')) {
+          sendUnauthorizedHtml(res, { invalidToken: queryToken !== null });
+          return;
+        }
         sendJson(res, 401, { error: 'Unauthorized' });
         return;
       }
 
       const extraHeaders = setCookieHeader ? { 'set-cookie': setCookieHeader } : {};
-      const method = (req.method || 'GET').toUpperCase();
-      const pathname = url.pathname;
 
       // SSE endpoint
       if (method === 'GET' && pathname === '/api/events') {
@@ -373,6 +436,7 @@ export async function startWebServer({
           res.writeHead(200, {
             'content-type': staticRes.contentType,
             'content-length': staticRes.content.length,
+            'cache-control': 'no-cache',
             ...extraHeaders,
           });
           res.end(method === 'HEAD' ? undefined : staticRes.content);

@@ -1022,6 +1022,11 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         ? `Main Session Active • ${runningCount} running`
         : 'Live • Ready';
     const telemetry = `${openGoals} goal${openGoals === 1 ? '' : 's'} • ${(st.sessions ?? []).length} session${(st.sessions ?? []).length === 1 ? '' : 's'}${approvalsCount ? ` • ${approvalsCount} approval${approvalsCount === 1 ? '' : 's'}` : ''}`;
+    const activeTitleGoal = (st.goals ?? []).find((x) => x.id === st.selectedGoalId) ?? null;
+    if (doc) {
+      const prefix = approvalsCount > 0 ? `(${approvalsCount}) ` : '';
+      doc.title = activeTitleGoal ? `${prefix}Relie — #${activeTitleGoal.id} ${goalTitle(activeTitleGoal)}` : `${prefix}Relie`;
+    }
 
     mount(
       regions.header,
@@ -1031,7 +1036,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         h(
           'div',
           { class: 'brand-pill' },
-          h('span', { class: 'brand-mark' }, '◉'),
+          h('img', { class: 'brand-logo', src: './icons/app-badge.svg', alt: '', width: 24, height: 24, 'aria-hidden': 'true' }),
           h('span', null, 'Relie'),
           approvalsCount ? h('span', { class: 'badge badge-apricot' }, `${approvalsCount} need you`) : null,
           st.error
@@ -1670,6 +1675,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         h(
           'div',
           { class: 'empty big-empty' },
+          h('img', { class: 'empty-brand-logo', src: './icons/logo.svg', alt: 'Relie', width: 64, height: 64 }),
           h('h2', null, 'Pick a goal'),
           h('p', null, 'Choose a goal on the left, Ctrl+P to jump, or Ctrl+K to start a new goal or chat. Pin core goals with ★ so they stay on top as MAIN.'),
           h('button', { type: 'button', class: 'btn btn-primary', onClick: () => openOmnibar() }, 'New goal or chat', h('kbd', null, 'Ctrl+K')),
@@ -2141,12 +2147,23 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     return true;
   };
 
+  let hasConnectedOnce = false;
+  let wasConnected = false;
+
   const render = () => {
     const st = store.getState();
+    if (st.connected && !wasConnected) {
+      if (hasConnectedOnce) {
+        void loadSnapshot();
+        void loadGoal();
+      }
+      hasConnectedOnce = true;
+    }
+    wasConnected = Boolean(st.connected);
     doc?.documentElement?.setAttribute?.('data-theme', st.theme);
     const activeGoalObj = (st.goals ?? []).find((g) => g.id === st.selectedGoalId) ?? null;
 
-    if (changed('header', st.connected, st.error, st.leftOpen, st.rightOpen, st.theme, st.approvals, st.goals, st.sessions)) {
+    if (changed('header', st.connected, st.error, st.leftOpen, st.rightOpen, st.theme, st.approvals, st.goals, st.sessions, st.selectedGoalId)) {
       renderHeader(st);
     }
     if (changed('left', st.goals, st.sessions, st.pins, st.unseen, st.approvals, st.filters, st.leftMode, st.selectedGoalId, st.selectedSessionId, st.leftOpen, st.focus, st.goalDetail)) {
@@ -2320,6 +2337,15 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   win?.addEventListener?.('keydown', onKeyDown);
 
   // ---------- live data ----------
+  try {
+    const locUrl = new URL(String(win?.location?.href ?? ''), win?.location?.origin || 'http://127.0.0.1');
+    if (locUrl.searchParams.has('t')) {
+      locUrl.searchParams.delete('t');
+      win?.history?.replaceState?.(null, '', `${locUrl.pathname}${locUrl.search}${locUrl.hash}`);
+    }
+  } catch {
+    // ignore in minimal test shims
+  }
   store.connect('/api/events');
   let lastGoalActive = null;
   const poll = setInterval(() => {

@@ -1,6 +1,6 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import vm from 'node:vm';
 
@@ -419,6 +419,18 @@ describe('web/public/index.html Aether assets', () => {
     for (const js of ['./vendor/react.production.min.js', './vendor/react-dom.production.min.js', './vendor/reactflow.umd.js', './main.mjs']) {
       assert.ok(html.includes(js), `missing ${js}`);
     }
+    for (const iconRef of ['./icons/app-badge.svg', './icons/32x32.png', './icons/128x128.png', './icons/icon.ico', './icons/128x128@2x.png', './manifest.json']) {
+      assert.ok(html.includes(iconRef), `missing ${iconRef} in index.html`);
+    }
+    const manifest = JSON.parse(readFileSync(join(process.cwd(), 'web/public/manifest.json'), 'utf8'));
+    assert.equal(manifest.name, 'Relie');
+    assert.equal(manifest.display, 'standalone');
+    assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 3);
+    for (const ic of manifest.icons) {
+      const diskPath = join(process.cwd(), 'web', 'public', ic.src.replace(/^\.\//, ''));
+      assert.equal(existsSync(diskPath), true, `missing icon file ${diskPath}`);
+    }
+    assert.equal(existsSync(join(process.cwd(), 'web/public/icons/logo.svg')), true);
   });
 });
 
@@ -579,6 +591,8 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
 
       // 3-column Aether regions rendered (simplified left panel shows goals list without bottom summary)
       assert.ok(root.querySelector('.app-header'));
+      assert.equal(root.querySelector('.brand-logo')?.getAttribute('src'), './icons/app-badge.svg');
+      assert.equal(shim.doc.title, '(1) Relie — #75 Aether Workspace');
       assert.ok(root.querySelector('.app-header-search input'));
       assert.ok(root.querySelector('.app-header-status'));
       assert.ok(root.querySelector('.pane-left .left-list'));

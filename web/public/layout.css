@@ -187,6 +187,7 @@
 
 .header-row { display: flex; align-items: center; justify-content: space-between; width: 100%; gap: var(--space-md); }
 .brand-mark { color: var(--color-violet); font-size: 16px; }
+.brand-logo { display: block; width: 24px; height: 24px; flex: none; border-radius: 6px; }
 kbd {
   font-family: var(--font-mono);
   font-size: var(--text-mono-sm);
@@ -212,6 +213,7 @@ kbd {
 .faint { color: var(--color-faint); font-size: var(--text-body-sm); }
 .empty { color: var(--color-muted); font-size: var(--text-body-md); padding: 14px; }
 .big-empty { max-width: 520px; margin: 12vh auto; text-align: center; }
+.empty-brand-logo { display: block; width: 64px; height: 64px; margin: 0 auto var(--space-sm); filter: drop-shadow(0 6px 16px rgba(0, 0, 0, 0.25)); }
 .li-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 
 /* ---------- left sidebar: goals, goal-card, milestones ---------- */

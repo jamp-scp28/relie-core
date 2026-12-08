@@ -77,6 +77,17 @@ describe('web/server/http.mjs', () => {
       assert.ok(setCookie, 'expected set-cookie header');
       assert.match(setCookie, /HttpOnly/i);
       assert.match(setCookie, /SameSite=Strict/i);
+      assert.match(setCookie, /Max-Age=\d+/i);
+
+      // Browser navigation without token gets an HTML connect form (not raw JSON)
+      const browserNoAuth = await fetch(`${srv.url}/`, {
+        headers: { accept: 'text/html' },
+      });
+      assert.equal(browserNoAuth.status, 401);
+      assert.match(browserNoAuth.headers.get('content-type') || '', /text\/html/);
+      const connectHtml = await browserNoAuth.text();
+      assert.match(connectHtml, /<form[^>]*id="connect-form"/i);
+      assert.match(connectHtml, /name="t"/i);
 
       // Subsequent request with cookie -> 200
       const cookiePair = setCookie.split(';')[0];
@@ -165,6 +176,7 @@ describe('web/server/http.mjs', () => {
       });
       assert.equal(js.status, 200);
       assert.match(js.headers.get('content-type') || '', /application\/javascript/);
+      assert.equal(js.headers.get('cache-control'), 'no-cache');
       assert.equal(await js.text(), 'console.log(1);');
 
       // Encoded traversal attempt
