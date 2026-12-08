@@ -1,0 +1,1231 @@
+/* Workspace Config Modal: left section switcher, right content/editor pane,
+ * typed form controls, structured loop-step rows, semantic badges, and responsive
+ * layout for both beige (light) and navy (dark) themes using app.css / modal.css tokens.
+ */
+
+:root,
+[data-theme="beige"] {
+  --config-sidebar-bg: var(--color-surface-low);
+  --config-pane-bg: var(--color-sheet);
+  --config-surface-elevated: var(--color-card);
+  --config-input-bg: var(--color-paper);
+  --config-row-hover: var(--color-surface-high);
+  --config-step-bg: var(--color-paper);
+  --config-focus-ring: 0 0 0 2px var(--color-azure-soft);
+  --config-danger-ring: 0 0 0 2px var(--color-danger-soft);
+  --config-toggle-track: var(--color-surface-highest);
+  --config-toggle-thumb: #ffffff;
+  --config-divider: color-mix(in srgb, var(--color-line) 75%, transparent);
+}
+
+[data-theme="navy"] {
+  --config-sidebar-bg: var(--color-surface-low);
+  --config-pane-bg: var(--color-sheet);
+  --config-surface-elevated: var(--color-card);
+  --config-input-bg: var(--color-paper);
+  --config-row-hover: var(--color-surface-highest);
+  --config-step-bg: var(--color-surface-low);
+  --config-focus-ring: 0 0 0 2px var(--color-azure-soft);
+  --config-danger-ring: 0 0 0 2px var(--color-danger-soft);
+  --config-toggle-track: var(--color-surface-highest);
+  --config-toggle-thumb: var(--color-ink);
+  --config-divider: color-mix(in srgb, var(--color-line) 85%, transparent);
+}
+
+/* ---------- Modal dialog shell integration ---------- */
+
+.modal-dialog:has(.config-modal) {
+  width: min(1080px, 94vw);
+  max-width: 1080px;
+  height: min(88vh, 820px);
+  max-height: 90vh;
+}
+
+.modal-body:has(> .config-modal) {
+  overflow: hidden;
+  padding: 0;
+  gap: 0;
+}
+
+.config-modal {
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  background: var(--config-pane-bg);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  color: var(--color-ink);
+  overflow: hidden;
+}
+
+/* ---------- Left section switcher (.config-sidebar) ---------- */
+
+.config-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  min-height: 0;
+  min-width: 0;
+  padding: var(--space-md) var(--space-sm);
+  background: var(--config-sidebar-bg);
+  border-right: 1px solid var(--color-line);
+  overflow-y: auto;
+}
+
+.config-sidebar-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.config-sidebar-group + .config-sidebar-group {
+  margin-top: var(--space-sm);
+  padding-top: var(--space-sm);
+  border-top: 1px solid var(--config-divider);
+}
+
+.config-sidebar-heading,
+.config-sidebar-label {
+  padding: var(--space-xs) var(--space-sm);
+  font-size: var(--text-label-sm);
+  line-height: var(--lh-label-sm);
+  font-weight: 600;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  color: var(--color-faint);
+}
+
+.config-sidebar-list,
+.config-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.config-sidebar-item,
+.config-nav-item,
+.config-section-btn {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-body-md);
+  line-height: var(--lh-body-md);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    color var(--ease-state),
+    background var(--ease-state),
+    border-color var(--ease-state);
+}
+
+.config-sidebar-item:hover,
+.config-nav-item:hover,
+.config-section-btn:hover {
+  color: var(--color-ink);
+  background: var(--config-row-hover);
+  border-color: var(--color-line);
+}
+
+.config-sidebar-item:focus-visible,
+.config-nav-item:focus-visible,
+.config-section-btn:focus-visible {
+  outline: none;
+  border-color: var(--color-azure);
+  box-shadow: var(--config-focus-ring);
+}
+
+.config-sidebar-item.is-active,
+.config-sidebar-item[aria-selected="true"],
+.config-sidebar-item[aria-current="page"],
+.config-nav-item.is-active,
+.config-nav-item[aria-selected="true"],
+.config-section-btn.is-active,
+.config-section-btn[aria-selected="true"] {
+  background: var(--color-azure-soft);
+  border-color: var(--color-azure-line);
+  color: var(--color-azure-text);
+  font-weight: 600;
+}
+
+.config-sidebar-item-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.config-sidebar-count,
+.config-nav-count {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-full);
+  background: var(--color-paper);
+  border: 1px solid var(--color-line);
+  color: var(--color-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono-sm);
+  line-height: var(--lh-mono-sm);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.config-sidebar-item.is-active .config-sidebar-count,
+.config-sidebar-item[aria-selected="true"] .config-sidebar-count,
+.config-nav-item.is-active .config-nav-count,
+.config-section-btn.is-active .config-sidebar-count {
+  background: var(--color-sheet);
+  border-color: var(--color-azure-line);
+  color: var(--color-azure-text);
+}
+
+.config-sidebar-footer {
+  margin-top: auto;
+  padding: var(--space-sm) var(--space-sm) 0;
+  border-top: 1px solid var(--config-divider);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono-sm);
+  line-height: var(--lh-mono-sm);
+  color: var(--color-faint);
+}
+
+/* ---------- Right content / editor pane ---------- */
+
+.config-main,
+.config-content,
+.config-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--config-pane-bg);
+  overflow: hidden;
+}
+
+.config-pane-header,
+.config-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-md);
+  flex-wrap: wrap;
+  padding: var(--space-md) var(--space-lg);
+  background: var(--color-sheet);
+  border-bottom: 1px solid var(--color-line);
+}
+
+.config-pane-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.config-pane-title,
+.config-section-title {
+  margin: 0;
+  font-size: var(--text-title-md);
+  line-height: var(--lh-title-md);
+  font-weight: 600;
+  letter-spacing: -0.1px;
+  color: var(--color-ink);
+}
+
+.config-pane-subtitle,
+.config-section-desc {
+  margin: 0;
+  font-size: var(--text-body-sm);
+  line-height: var(--lh-body-sm);
+  color: var(--color-muted);
+}
+
+.config-pane-actions,
+.config-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+}
+
+.config-search {
+  width: 200px;
+  max-width: 100%;
+}
+
+.config-pane-body,
+.config-scroll,
+.config-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-lg);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+}
+
+/* Optional inner split (list + side editor) when rendered side-by-side */
+.config-split {
+  display: grid;
+  grid-template-columns: minmax(220px, 0.9fr) minmax(280px, 1.1fr);
+  gap: var(--space-lg);
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+/* ---------- Status notices, banners & empty states ---------- */
+
+.config-banner,
+.config-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line);
+  background: var(--config-surface-elevated);
+  color: var(--color-ink);
+  font-size: var(--text-body-sm);
+  line-height: var(--lh-body-sm);
+}
+
+.config-banner:empty,
+.config-notice:empty,
+.config-error:empty {
+  display: none;
+}
+
+.config-banner--info {
+  border-color: var(--color-azure-line);
+  background: var(--color-azure-soft);
+  color: var(--color-azure-text);
+}
+
+.config-banner--ok,
+.config-notice--ok {
+  border-color: var(--color-ok-line);
+  background: var(--color-ok-soft);
+  color: var(--color-emerald);
+}
+
+.config-banner--warn {
+  border-color: var(--color-apricot-line);
+  background: var(--color-apricot-soft);
+  color: var(--color-apricot);
+}
+
+.config-error,
+.config-banner--error {
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-danger-line);
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+  font-size: var(--text-body-sm);
+  line-height: var(--lh-body-sm);
+  font-weight: 600;
+}
+
+.config-empty,
+.config-loading {
+  padding: var(--space-2xl) var(--space-lg);
+  border: 1px dashed var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-paper);
+  color: var(--color-muted);
+  text-align: center;
+  font-size: var(--text-body-md);
+  line-height: var(--lh-body-md);
+}
+
+/* ---------- Item list & cards ---------- */
+
+.config-list,
+.config-items {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.config-item,
+.config-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  padding: var(--space-md);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--config-surface-elevated);
+  box-shadow: var(--glow-panel);
+  transition:
+    border-color var(--ease-state),
+    background var(--ease-state);
+}
+
+.config-item:hover,
+.config-card:hover {
+  border-color: var(--color-azure-line);
+}
+
+.config-item.is-selected,
+.config-item.is-editing,
+.config-card.is-selected,
+.config-card.is-editing {
+  border-color: var(--color-azure);
+  background: color-mix(in srgb, var(--color-azure-soft) 55%, var(--config-surface-elevated));
+}
+
+.config-item.is-archived,
+.config-item.is-done,
+.config-item.is-disabled {
+  opacity: 0.72;
+}
+
+.config-item-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-sm);
+}
+
+.config-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.config-item-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.config-item-title {
+  margin: 0;
+  font-size: var(--text-title-sm);
+  line-height: var(--lh-title-sm);
+  font-weight: 600;
+  color: var(--color-ink);
+  overflow-wrap: anywhere;
+}
+
+.config-item.is-done .config-item-title {
+  text-decoration: line-through;
+  color: var(--color-muted);
+}
+
+.config-item-sub,
+.config-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-body-sm);
+  line-height: var(--lh-body-sm);
+  color: var(--color-muted);
+}
+
+.config-item-path,
+.config-item-code {
+  font-family: var(--font-mono);
+  font-size: var(--text-mono-sm);
+  line-height: var(--lh-mono-sm);
+  color: var(--color-muted);
+  word-break: break-all;
+}
+
+.config-item-body,
+.config-item-preview {
+  font-size: var(--text-body-sm);
+  line-height: var(--lh-body-sm);
+  color: var(--color-ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.config-item-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+/* ---------- Settings rows ---------- */
+
+.config-settings-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.config-setting-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(220px, 300px);
+  align-items: center;
+  gap: var(--space-md);
+  padding: var(--space-md);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--config-surface-elevated);
+}
+
+.config-setting-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.config-setting-label {
+  font-size: var(--text-title-sm);
+  line-height: var(--lh-title-sm);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.config-setting-key {
+  font-family: var(--font-mono);
+  font-size: var(--text-mono-sm);
+  color: var(--color-faint);
+}
+
+.config-setting-hint {
+  font-size: var(--text-body-sm);
+  line-height: var(--lh-body-sm);
+  color: var(--color-muted);
+}
+
+.config-setting-control {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+/* ---------- Editor / form container ---------- */
+
+.config-editor,
+.config-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  padding: var(--space-lg);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--config-surface-elevated);
+  box-shadow: var(--glow-panel);
+}
+
+.config-editor-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding-bottom: var(--space-sm);
+  border-bottom: 1px solid var(--config-divider);
+}
+
+.config-editor-title {
+  margin: 0;
+  font-size: var(--text-title-sm);
+  line-height: var(--lh-title-sm);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.config-editor-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+}
+
+.config-editor-footer,
+.config-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+  padding-top: var(--space-md);
+  border-top: 1px solid var(--config-divider);
+}
+
+.config-form-actions-left {
+  margin-right: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+/* ---------- Typed form controls ---------- */
+
+.config-field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-md);
+}
+
+.config-field-grid--3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.config-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.config-field--full {
+  grid-column: 1 / -1;
+}
+
+.config-label,
+.config-field-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  font-size: var(--text-label-sm);
+  line-height: var(--lh-label-sm);
+  font-weight: 600;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+.config-label-required {
+  color: var(--color-danger);
+}
+
+.config-hint,
+.config-field-hint {
+  font-size: var(--text-body-sm);
+  line-height: var(--lh-body-sm);
+  color: var(--color-faint);
+}
+
+.config-field-error {
+  font-size: var(--text-body-sm);
+  line-height: var(--lh-body-sm);
+  font-weight: 600;
+  color: var(--color-danger);
+}
+
+.config-input,
+.config-select,
+.config-textarea {
+  width: 100%;
+  min-width: 0;
+  border-radius: var(--radius-sm);
+  background: var(--config-input-bg);
+  border: 1px solid var(--color-line);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: var(--text-body-md);
+  line-height: var(--lh-body-md);
+  transition:
+    border-color var(--ease-state),
+    box-shadow var(--ease-state),
+    background var(--ease-state);
+}
+
+.config-input,
+.config-select {
+  height: 36px;
+  padding: 0 10px;
+}
+
+.config-textarea {
+  min-height: 84px;
+  padding: 8px 10px;
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.config-input::placeholder,
+.config-textarea::placeholder {
+  color: var(--color-faint);
+}
+
+.config-input:focus,
+.config-select:focus,
+.config-textarea:focus {
+  outline: none;
+  border-color: var(--color-azure);
+  box-shadow: var(--config-focus-ring);
+}
+
+.config-input:disabled,
+.config-select:disabled,
+.config-textarea:disabled,
+.config-input[readonly],
+.config-textarea[readonly] {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.config-input.is-invalid,
+.config-select.is-invalid,
+.config-textarea.is-invalid,
+.config-input[aria-invalid="true"],
+.config-select[aria-invalid="true"],
+.config-textarea[aria-invalid="true"] {
+  border-color: var(--color-danger);
+  box-shadow: var(--config-danger-ring);
+}
+
+.config-input--mono,
+.config-input--path,
+.config-input--secret,
+.config-textarea--mono {
+  font-family: var(--font-mono);
+  font-size: var(--text-body-sm);
+}
+
+.config-modal input[type="number"],
+.config-modal input[type="date"],
+.config-modal input[type="time"] {
+  font-variant-numeric: tabular-nums;
+}
+
+.config-secret-row,
+.config-input-group {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  width: 100%;
+}
+
+.config-secret-row .config-input,
+.config-input-group .config-input {
+  flex: 1 1 auto;
+}
+
+/* Checkboxes & toggle switches */
+.config-checkbox-row,
+.config-toggle-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
+  min-height: 32px;
+  font-size: var(--text-body-md);
+  color: var(--color-ink);
+  cursor: pointer;
+  user-select: none;
+}
+
+.config-checkbox {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--color-azure);
+  cursor: pointer;
+}
+
+.config-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--color-line);
+  background: var(--config-toggle-track);
+  cursor: pointer;
+  transition: background var(--ease-state), border-color var(--ease-state);
+}
+
+.config-switch::after {
+  content: "";
+  width: 14px;
+  height: 14px;
+  border-radius: var(--radius-full);
+  background: var(--config-toggle-thumb);
+  transition: transform var(--ease-state);
+}
+
+.config-switch.is-on,
+.config-switch[aria-checked="true"] {
+  background: var(--color-azure);
+  border-color: var(--color-azure);
+}
+
+.config-switch.is-on::after,
+.config-switch[aria-checked="true"]::after {
+  transform: translateX(16px);
+  background: #ffffff;
+}
+
+.config-switch:focus-visible {
+  outline: none;
+  box-shadow: var(--config-focus-ring);
+}
+
+/* Enum / segmented selector */
+.config-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line);
+  background: var(--config-input-bg);
+  flex-wrap: wrap;
+}
+
+.config-segmented-btn {
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-label-md);
+  line-height: var(--lh-label-md);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    color var(--ease-state),
+    background var(--ease-state),
+    border-color var(--ease-state);
+}
+
+.config-segmented-btn:hover {
+  color: var(--color-ink);
+  background: var(--config-row-hover);
+}
+
+.config-segmented-btn.is-active,
+.config-segmented-btn[aria-pressed="true"] {
+  background: var(--color-azure-soft);
+  border-color: var(--color-azure-line);
+  color: var(--color-azure-text);
+  font-weight: 600;
+}
+
+/* Tag / token chips (tools, hardStops, project tags) */
+.config-tags,
+.config-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.config-tag,
+.config-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--color-line);
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono-sm);
+  line-height: var(--lh-mono-sm);
+}
+
+.config-tag-remove,
+.config-chip-remove {
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--color-muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.config-tag-remove:hover,
+.config-chip-remove:hover {
+  color: var(--color-danger);
+}
+
+/* Compact icon buttons (reorder, remove, reveal) */
+.config-icon-btn {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--color-line);
+  background: var(--color-card);
+  color: var(--color-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    color var(--ease-state),
+    border-color var(--ease-state),
+    background var(--ease-state);
+}
+
+.config-icon-btn:hover:not(:disabled) {
+  color: var(--color-ink);
+  border-color: var(--color-azure-line);
+  background: var(--color-azure-soft);
+}
+
+.config-icon-btn--danger:hover:not(:disabled) {
+  color: var(--color-danger);
+  border-color: var(--color-danger-line);
+  background: var(--color-danger-soft);
+}
+
+.config-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* ---------- Structured loop-step rows ---------- */
+
+.config-loop-steps,
+.config-steps {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.config-loop-steps-head,
+.config-steps-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+}
+
+.config-loop-steps-list,
+.config-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.config-loop-step,
+.config-step-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--space-sm);
+  padding: var(--space-md);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--config-step-bg);
+  transition: border-color var(--ease-state), background var(--ease-state);
+}
+
+.config-loop-step:hover,
+.config-step-row:hover {
+  border-color: var(--color-azure-line);
+}
+
+.config-step-index {
+  flex: none;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--color-azure-line);
+  background: var(--color-azure-soft);
+  color: var(--color-azure-text);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono-sm);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.config-step-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+
+.config-step-header-fields {
+  display: grid;
+  grid-template-columns: minmax(120px, 0.7fr) minmax(0, 1.3fr);
+  gap: var(--space-sm);
+}
+
+.config-step-prompt {
+  min-height: 60px;
+  font-size: var(--text-body-sm);
+}
+
+.config-step-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  flex-shrink: 0;
+}
+
+.config-list-rows {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.config-list-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.config-list-row .config-input {
+  flex: 1 1 auto;
+}
+
+/* ---------- Semantic badges ---------- */
+
+.config-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--color-line);
+  background: var(--color-paper);
+  color: var(--color-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono-sm);
+  line-height: var(--lh-mono-sm);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.config-badge--azure,
+.config-badge--info,
+.config-badge--active {
+  background: var(--color-azure-soft);
+  border-color: var(--color-azure-line);
+  color: var(--color-azure-text);
+}
+
+.config-badge--emerald,
+.config-badge--ok,
+.config-badge--done,
+.config-badge--evaluated,
+.config-badge--enabled {
+  background: var(--color-ok-soft);
+  border-color: var(--color-ok-line);
+  color: var(--color-emerald);
+}
+
+.config-badge--apricot,
+.config-badge--amber,
+.config-badge--warn,
+.config-badge--pending {
+  background: var(--color-apricot-soft);
+  border-color: var(--color-apricot-line);
+  color: var(--color-apricot);
+}
+
+.config-badge--violet,
+.config-badge--project,
+.config-badge--loop {
+  background: var(--color-violet-soft);
+  border-color: var(--color-violet-line);
+  color: var(--color-violet-text);
+}
+
+.config-badge--danger,
+.config-badge--error,
+.config-badge--blocked {
+  background: var(--color-danger-soft);
+  border-color: var(--color-danger-line);
+  color: var(--color-danger);
+}
+
+.config-badge--muted,
+.config-badge--readonly,
+.config-badge--archived,
+.config-badge--disabled {
+  background: var(--color-surface-high);
+  border-color: var(--color-line);
+  color: var(--color-faint);
+}
+
+/* ---------- Theme-specific refinements (beige & navy) ---------- */
+
+[data-theme="beige"] .config-modal,
+:root:not([data-theme="navy"]) .config-modal {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+[data-theme="navy"] .config-modal {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+[data-theme="navy"] .config-input,
+[data-theme="navy"] .config-select,
+[data-theme="navy"] .config-textarea {
+  color-scheme: dark;
+}
+
+[data-theme="beige"] .config-input,
+[data-theme="beige"] .config-select,
+[data-theme="beige"] .config-textarea {
+  color-scheme: light;
+}
+
+/* ---------- Responsive layout ---------- */
+
+@media (max-width: 860px) {
+  .config-modal {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .config-sidebar {
+    flex-direction: row;
+    align-items: center;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: var(--space-sm);
+    border-right: 0;
+    border-bottom: 1px solid var(--color-line);
+  }
+
+  .config-sidebar-group {
+    flex-direction: row;
+    align-items: center;
+    gap: var(--space-xs);
+  }
+
+  .config-sidebar-group + .config-sidebar-group {
+    margin-top: 0;
+    padding-top: 0;
+    padding-left: var(--space-sm);
+    border-top: 0;
+    border-left: 1px solid var(--config-divider);
+  }
+
+  .config-sidebar-heading,
+  .config-sidebar-label,
+  .config-sidebar-footer {
+    display: none;
+  }
+
+  .config-sidebar-list,
+  .config-nav {
+    flex-direction: row;
+    align-items: center;
+    gap: var(--space-xs);
+  }
+
+  .config-sidebar-item,
+  .config-nav-item,
+  .config-section-btn {
+    width: auto;
+    flex: 0 0 auto;
+    padding: 6px 10px;
+    white-space: nowrap;
+  }
+
+  .config-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .config-setting-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-sm);
+  }
+}
+
+@media (max-width: 600px) {
+  .modal-dialog:has(.config-modal) {
+    width: 96vw;
+    height: 92vh;
+    max-height: 94vh;
+    padding: var(--space-md);
+    gap: var(--space-md);
+  }
+
+  .config-pane-header,
+  .config-toolbar {
+    padding: var(--space-sm) var(--space-md);
+  }
+
+  .config-pane-body,
+  .config-scroll,
+  .config-body {
+    padding: var(--space-md);
+  }
+
+  .config-editor,
+  .config-form {
+    padding: var(--space-md);
+  }
+
+  .config-search {
+    width: 100%;
+  }
+
+  .config-field-grid,
+  .config-field-grid--3,
+  .config-step-header-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .config-loop-step,
+  .config-step-row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .config-step-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+    padding-top: var(--space-xs);
+    border-top: 1px dashed var(--config-divider);
+  }
+
+  .config-item-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .config-item-actions {
+    justify-content: flex-end;
+  }
+}
