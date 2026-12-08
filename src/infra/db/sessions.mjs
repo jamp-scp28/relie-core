@@ -45,11 +45,14 @@ export function mapSession(row) {
 }
 
 /** Creates a new session in 'idle' status. */
-export function createSession(db, { id, title, engine, project = null, goalId = null, now = new Date().toISOString() }) {
+export function createSession(
+  db,
+  { id, title, engine, project = null, goalId = null, parentId = null, now = new Date().toISOString() },
+) {
   db.prepare(
-    `INSERT INTO sessions (id, title, engine, status, created_at, updated_at, project, goal_id)
-     VALUES (?1, ?2, ?3, 'idle', ?4, ?4, ?5, ?6)`
-  ).run(id, title, engine, now, project ?? null, goalId ?? null);
+    `INSERT INTO sessions (id, title, engine, status, created_at, updated_at, project, goal_id, parent_id)
+     VALUES (?1, ?2, ?3, 'idle', ?4, ?4, ?5, ?6, ?7)`,
+  ).run(id, title, engine, now, project ?? null, goalId ?? null, parentId ?? null);
 }
 
 /** Returns a single session by id, or null if not found. */

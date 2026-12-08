@@ -4,7 +4,8 @@
  */
 import { createPinsStore, defaultPinsPath } from '../../src/app/pins.mjs';
 import { createSeenStore, defaultSeenPath } from '../../src/app/seen.mjs';
-import { listBatchPlans } from '../../src/app/batch-draft.mjs';
+import { listBatchPlans, openBatchDraft } from '../../src/app/batch-draft.mjs';
+import { batchLaunchRequest } from '../../src/app/views/batch.mjs';
 import { listBatches } from '../../src/infra/db/batches.mjs';
 import { addNote, getGoal, goalNotes, listGoalGates } from '../../src/infra/db/goals.mjs';
 import { getGoalLoop, getLoopTemplate, listLoopTemplates } from '../../src/infra/db/loops.mjs';
@@ -38,6 +39,7 @@ export function loadGoalDetail(db, goalId) {
       null,
     ) || 'marked blocked (no reason recorded)';
   }
+  const plans = safe(() => listBatchPlans(db, { goalId }), []);
   return {
     goal,
     notes: notes.notes,
@@ -46,7 +48,8 @@ export function loadGoalDetail(db, goalId) {
     sessions: safe(() => listGoalSessions(db, goalId, { includeClosed: true }), []),
     tasks: safe(() => listTasks(db, { includeArchived: false, includeDone: true }).filter((t) => t.goal === goalId), []),
     batches: safe(() => listBatches(db, goalId), []),
-    batchPlans: safe(() => listBatchPlans(db, { goalId }), []).length,
+    plans,
+    batchPlans: plans.length,
     loop: goalLoop ? { name: loopTemplate?.name ?? null, state: goalLoop.state ?? null } : null,
     pending,
     blockedReason,
@@ -65,11 +68,43 @@ const json = (res, status, data) => {
   return true;
 };
 
+function applyPlanLaunchOverrides(draft, body) {
+  if (!body || typeof body !== 'object') return draft;
+  const next = { ...draft };
+  if (typeof body.engine === 'string' && body.engine.trim()) {
+    const engine = body.engine.trim();
+    next.engine = engine;
+    next.models = { ...(next.models ?? {}), [engine]: next.models?.[engine] ?? [] };
+  }
+  if (typeof body.model === 'string' && body.model.trim()) {
+    next.model = body.model.trim();
+  }
+  if (body.autonomy === 'auto' || body.autonomy === 'manual') {
+    next.autonomy = body.autonomy;
+  }
+  if (body.finish === 'pr' || body.finish === 'merge') {
+    next.finish = body.finish;
+  }
+  if (body.concurrency != null || body.maxConcurrency != null) {
+    const raw = Number(body.concurrency ?? body.maxConcurrency);
+    if (Number.isFinite(raw) && raw >= 1) {
+      next.concurrency = Math.floor(raw);
+    }
+  }
+  if (Array.isArray(body.skipProposalIds) && Array.isArray(next.tasks)) {
+    const skipSet = new Set(body.skipProposalIds.map((id) => Number(id)));
+    next.tasks = next.tasks.map((t) =>
+      t.proposalId != null && skipSet.has(Number(t.proposalId)) ? { ...t, skip: true } : t,
+    );
+  }
+  return next;
+}
+
 /**
  * Returns a handler `({method, pathname, body, res}) => result | true | false`.
  * Stores are re-read on every call so pins toggled in the Ink cockpit show up here too.
  */
-export function createGoalRoutes({ db, pinsFile = defaultPinsPath(), seenFile = defaultSeenPath() } = {}) {
+export function createGoalRoutes({ db, api = null, pinsFile = defaultPinsPath(), seenFile = defaultSeenPath() } = {}) {
   const pins = () => createPinsStore({ file: pinsFile });
   return async ({ method, pathname, body, res }) => {
     if (method === 'GET' && pathname === '/api/pins') return { pins: pins().ids() };
@@ -99,6 +134,36 @@ export function createGoalRoutes({ db, pinsFile = defaultPinsPath(), seenFile = 
       if (!safe(() => getGoal(db, Number(m[1])), null)) return json(res, 404, { error: `Goal #${m[1]} not found` });
       addNote(db, Number(m[1]), text);
       return { ok: true };
+    }
+
+    m = /^\/api\/goals\/(\d+)\/plans\/([^/]+)\/launch$/.exec(pathname);
+    if (m && method === 'POST') {
+      const goalId = Number(m[1]);
+      let sessionId;
+      try {
+        sessionId = decodeURIComponent(m[2]);
+      } catch {
+        return json(res, 400, { error: 'Invalid session ID' });
+      }
+      const goal = safe(() => getGoal(db, goalId), null);
+      if (!goal) return json(res, 404, { error: `Goal #${goalId} not found` });
+      const plan = safe(() => listBatchPlans(db, { goalId, sessionId }), [])[0] ?? null;
+      if (!plan) return json(res, 404, { error: `Batch plan for session ${sessionId} not found` });
+      if (typeof api?.startBatch !== 'function') {
+        return json(res, 503, { error: 'Batch API unavailable' });
+      }
+
+      const draft = applyPlanLaunchOverrides(openBatchDraft(db, goal, plan.steps), body);
+      const request = batchLaunchRequest(draft);
+      if (request.tasks.length === 0) {
+        return json(res, 400, { error: 'Batch plan has no active tasks' });
+      }
+      try {
+        return await api.startBatch(request);
+      } catch (err) {
+        const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
+        return json(res, status, { error: err?.message ?? String(err) });
+      }
     }
 
     m = /^\/api\/sessions\/([^/]+)\/seen$/.exec(pathname);

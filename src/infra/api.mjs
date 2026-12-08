@@ -168,11 +168,12 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
       return { id: s.id ?? null, project: s.project ?? null, raw: v };
     },
     /** Starts a new agent chat working toward an existing open goal. Returns { id, project }. */
-    startForGoal: async (goalId, { prompt = '', engine = null, model = null } = {}) => {
+    startForGoal: async (goalId, { prompt = '', engine = null, model = null, parentId = null } = {}) => {
       const v = await call('POST', `/goals/${encodeURIComponent(goalId)}/start`, {
         prompt,
         ...(engine ? { engine } : {}),
         ...(model ? { model } : {}),
+        ...(parentId ? { parentId } : {}),
       });
       const s = v?.session ?? v ?? {};
       return { id: s.id ?? null, project: s.project ?? null, raw: v };
