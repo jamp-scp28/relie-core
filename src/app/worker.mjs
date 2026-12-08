@@ -10,11 +10,13 @@ import {
   parseLoopOutcomes,
 } from '../domain/coordinator.mjs';
 import { isClosed } from '../domain/goals.mjs';
+import { normalizeTemplateSteps } from '../domain/loop-ledger.mjs';
 import { clearActivity } from '../infra/activity.mjs';
 import { createApi } from '../infra/api.mjs';
 import { listPendingApprovals } from '../infra/approvals-store.mjs';
 import { filterUserGoalNotes, getGoal, goalEvents, setGoalStatus } from '../infra/db/goals.mjs';
 import { claimJob, dueAgentJobs, finishJob } from '../infra/db/jobs.mjs';
+import { ensureLoopProgressSchema } from '../infra/db/loop-progress.mjs';
 import { getGoalLoop, getLoopTemplate, updateGoalLoopState } from '../infra/db/loops.mjs';
 import { ensureMemoriesSchema, listMemories } from '../infra/db/memories.mjs';
 import { ensurePostmortemsSchema, listPostmortems } from '../infra/db/postmortems.mjs';
@@ -23,6 +25,7 @@ import { readWorkspaceSettings } from '../infra/settings.mjs';
 import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import { planGoals } from './autopilot.mjs';
 import { listBatchPlans, openBatchDraft } from './batch-draft.mjs';
+import { applyProgressUpdates, reconcileLoopLedger, recordBatchLaunched } from './loop-ledger.mjs';
 import { batchLaunchRequest } from './views/batch.mjs';
 
 const DEFAULT_TICK_MS = 30_000;
@@ -239,6 +242,18 @@ function loadCoordinatorContext(db, goal) {
   return { memories, postmortems };
 }
 
+/** The ledger key a batch belongs to: the plan's own, else the loop's current step. */
+function batchStepKey(db, goalId, plan) {
+  const { loop, template } = loadLoopForGoal(db, goalId);
+  const currentStep = loop?.currentStep ?? 0;
+  return (
+    plan.stepKey ||
+    loop?.state?.stepKey ||
+    normalizeTemplateSteps(template?.steps ?? [])[currentStep]?.key ||
+    `step-${currentStep}`
+  );
+}
+
 /**
  * Launches the batch plan a loop step wrote (`/batch-plan`, or `/batch-plan --auto` for a batch that
  * resolves and merges itself). The batch runs on its own; autopilot waits while it is running.
@@ -251,8 +266,16 @@ async function launchLoopBatch({ db, api, goalId, planSessionId, stdout }) {
   const request = batchLaunchRequest(draft);
   if (request.tasks.length === 0) throw new Error('batch plan has no tasks');
   const res = await api.startBatch(request);
-  const batchId = res?.batch?.id ?? res?.id ?? '?';
-  writeLog(stdout, `worker: goal #${goalId} launched batch #${batchId} (${request.tasks.length} tasks, ${request.autonomy})`);
+  const batchId = res?.batch?.id ?? res?.id ?? null;
+  writeLog(stdout, `worker: goal #${goalId} launched batch #${batchId ?? '?'} (${request.tasks.length} tasks, ${request.autonomy})`);
+  if (batchId != null) {
+    try {
+      recordBatchLaunched(db, goalId, batchStepKey(db, goalId, plan), { batchId });
+    } catch (err) {
+      // The batch is already running: a ledger error must not count as a failed launch.
+      writeLog(stdout, `worker: goal #${goalId} could not record batch #${batchId}: ${err?.message ?? err}`);
+    }
+  }
   return res;
 }
 
@@ -333,6 +356,15 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
       forcePause: true,
     });
     return;
+  }
+
+  // Kept on the loop so a batch launched on a later tick is filed under this step.
+  loop.state = { ...(loop.state ?? {}), stepKey: decision.stepKey };
+  try {
+    // Raw entries, so an omitted summary keeps the one already saved.
+    applyProgressUpdates(db, goal.id, decision.data?.progress);
+  } catch (err) {
+    writeLog(stdout, `worker: goal #${goal.id} could not save progress: ${err?.message ?? err}`);
   }
 
   const nextFailures = decision.action === 'retry' ? (loop.consecutiveFailures ?? 0) + 1 : 0;
@@ -515,6 +547,15 @@ export async function runWorker({
         if (workspace) clearActivity(workspace, s.id);
       }
       writeLog(stdout, `worker: recovered ${running.length} interrupted session(s) to idle`);
+    }
+    try {
+      // Nothing is live yet in this worker, so ledger steps still running were interrupted.
+      ensureLoopProgressSchema(db);
+      for (const row of db.prepare('SELECT DISTINCT goal_id AS goalId FROM loop_progress').all()) {
+        reconcileLoopLedger(db, row.goalId);
+      }
+    } catch (err) {
+      writeLog(stdout, `worker: could not reconcile loop progress: ${err?.message ?? err}`);
     }
     const runningJobs = db.prepare("SELECT id FROM jobs WHERE last_status = 'running'").all();
     if (runningJobs.length > 0) {
