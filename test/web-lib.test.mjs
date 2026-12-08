@@ -1,0 +1,329 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { Fragment, h, mount } from '../web/public/lib/h.mjs';
+import {
+  CONSOLE_TABS,
+  isNotesKey,
+  resolveShellKey,
+  resolveShellKeyEvent,
+  resolve_shell_key,
+  tabFromShortcut,
+} from '../web/public/lib/keys.mjs';
+import { escapeHtml, renderInline, renderMarkdown } from '../web/public/lib/markdown.mjs';
+import { createStore } from '../web/public/lib/store.mjs';
+import { renderShell } from '../web/public/main.mjs';
+
+function createMockDocument() {
+  class MockNode {
+    constructor(nodeType, tagName = null) {
+      this.nodeType = nodeType;
+      this.tagName = tagName;
+      this.childNodes = [];
+      this.attributes = {};
+      this.style = {};
+      this.dataset = {};
+      this.listeners = {};
+      this.className = '';
+      this.innerHTML = '';
+      this.value = '';
+    }
+    appendChild(child) {
+      if (child.nodeType === 11) {
+        for (const c of child.childNodes) this.childNodes.push(c);
+      } else {
+        this.childNodes.push(child);
+      }
+      return child;
+    }
+    replaceChildren(...nodes) {
+      this.childNodes = [];
+      for (const n of nodes) this.appendChild(n);
+    }
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+    }
+    addEventListener(type, fn) {
+      this.listeners[type] = this.listeners[type] ?? [];
+      this.listeners[type].push(fn);
+    }
+  }
+
+  return {
+    createElement: (tag) => new MockNode(1, tag.toUpperCase()),
+    createTextNode: (text) => {
+      const n = new MockNode(3);
+      n.textContent = String(text);
+      return n;
+    },
+    createDocumentFragment: () => new MockNode(11),
+  };
+}
+
+function withMockDocument(fn) {
+  const prev = globalThis.document;
+  globalThis.document = createMockDocument();
+  try {
+    return fn(globalThis.document);
+  } finally {
+    if (prev === undefined) delete globalThis.document;
+    else globalThis.document = prev;
+  }
+}
+
+describe('web/public/lib/h.mjs', () => {
+  it('creates elements with props, events, styles, and flattened children', () => {
+    withMockDocument((doc) => {
+      let clicked = 0;
+      const el = h(
+        'button',
+        {
+          type: 'button',
+          class: ['btn', null, 'primary'],
+          style: { color: 'red', padding: '4px' },
+          dataset: { id: 42 },
+          onClick: () => { clicked++; },
+          disabled: false,
+          hidden: true,
+        },
+        'Save',
+        null,
+        false,
+        [' ', h('span', null, 'Now')],
+      );
+
+      assert.equal(el.tagName, 'BUTTON');
+      assert.equal(el.className, 'btn primary');
+      assert.equal(el.style.color, 'red');
+      assert.equal(el.dataset.id, '42');
+      assert.equal(el.attributes.type, 'button');
+      assert.equal('disabled' in el.attributes, false);
+      assert.equal(el.attributes.hidden, '');
+      assert.equal(el.childNodes.length, 3);
+      assert.equal(el.childNodes[0].textContent, 'Save');
+      assert.equal(el.childNodes[2].tagName, 'SPAN');
+
+      el.listeners.click[0]();
+      assert.equal(clicked, 1);
+
+      const frag = h(Fragment, null, h('p', null, 'a'), h('p', null, 'b'));
+      assert.equal(frag.nodeType, 11);
+      const container = doc.createElement('div');
+      mount(container, frag);
+      assert.equal(container.childNodes.length, 2);
+    });
+  });
+
+  it('supports function components and implicit children without props', () => {
+    withMockDocument(() => {
+      const Pill = ({ label, children }) => h('span', { class: 'pill' }, label, ':', ...children);
+      const el = h(Pill, { label: 'status' }, 'ok');
+      assert.equal(el.tagName, 'SPAN');
+      assert.equal(el.className, 'pill');
+      assert.equal(el.childNodes.map((n) => n.textContent).join(''), 'status:ok');
+
+      const p = h('p', 'hello');
+      assert.equal(p.tagName, 'P');
+      assert.equal(p.childNodes[0].textContent, 'hello');
+    });
+  });
+});
+
+describe('web/public/lib/keys.mjs', () => {
+  it('ports resolve_shell_key from relie console/view.rs', () => {
+    assert.equal(resolve_shell_key, resolveShellKey);
+    assert.deepEqual(resolveShellKey('escape', false, false, false), { type: 'back' });
+    assert.deepEqual(resolveShellKey('Escape', false, false, false), { type: 'back' });
+    assert.equal(resolveShellKey('escape', false, true, false), null);
+
+    assert.deepEqual(resolveShellKey('h', false, false, false), { type: 'home' });
+    assert.deepEqual(resolveShellKey('h', true, false, false), { type: 'home' });
+    assert.equal(resolveShellKey('h', false, true, false), null);
+    assert.equal(resolveShellKey('h', false, false, true), null);
+
+    assert.deepEqual(resolveShellKey('1', true, false, false), { type: 'select_tab', tab: CONSOLE_TABS[0].id });
+    assert.deepEqual(resolveShellKey('9', true, false, false), { type: 'select_tab', tab: CONSOLE_TABS[8].id });
+    assert.deepEqual(resolveShellKey('0', true, false, false), { type: 'select_tab', tab: CONSOLE_TABS[9].id });
+    assert.equal(resolveShellKey('1', false, false, false), null);
+    assert.equal(tabFromShortcut('x'), null);
+
+    assert.deepEqual(resolveShellKey('tab', true, false, false), { type: 'step_tab', delta: 1 });
+    assert.deepEqual(resolveShellKey('Tab', true, false, true), { type: 'step_tab', delta: -1 });
+    assert.deepEqual(resolveShellKey('g', true, false, false), { type: 'jump_to_goal' });
+    assert.deepEqual(resolveShellKey('r', true, false, false), { type: 'refresh' });
+    assert.equal(resolveShellKey('x', true, false, false), null);
+  });
+
+  it('supports Ctrl+K command palette and Ctrl+N notes helper', () => {
+    assert.deepEqual(resolveShellKey('k', true, false, false), { type: 'command_palette' });
+    assert.deepEqual(resolveShellKey('K', true, false, false), { type: 'command_palette' });
+    assert.equal(resolveShellKey('k', false, false, false), null);
+    assert.equal(isNotesKey('n', true, false, false), true);
+    assert.equal(isNotesKey('n', false, false, false), false);
+  });
+
+  it('ignores plain h when typing inside editable elements', () => {
+    assert.equal(
+      resolveShellKeyEvent({ key: 'h', ctrlKey: false, altKey: false, shiftKey: false, target: { tagName: 'INPUT' } }),
+      null,
+    );
+    assert.deepEqual(
+      resolveShellKeyEvent({ key: 'h', ctrlKey: true, altKey: false, shiftKey: false, target: { tagName: 'INPUT' } }),
+      { type: 'home' },
+    );
+  });
+});
+
+describe('web/public/lib/markdown.mjs', () => {
+  it('escapes raw HTML in text, inline code, and fenced code blocks', () => {
+    assert.equal(escapeHtml('<script>alert("x")</script>'), '&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;');
+
+    const html = renderMarkdown('Hello <img src=x onerror=alert(1)> and `<b>code</b>`\n\n```html\n<script>bad()</script>\n```');
+    assert.ok(!html.includes('<script>'));
+    assert.ok(!html.includes('<img'));
+    assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'));
+    assert.ok(html.includes('<code>&lt;b&gt;code&lt;/b&gt;</code>'));
+    assert.ok(html.includes('<pre><code class="language-html">&lt;script&gt;bad()&lt;/script&gt;</code></pre>'));
+  });
+
+  it('blocks unsafe javascript: and data: URLs while allowing https links', () => {
+    const safe = renderInline('[site](https://example.com/a?x=1&y=2)');
+    assert.ok(safe.includes('<a href="https://example.com/a?x=1&amp;y=2"'));
+
+    const unsafeJs = renderInline('[click](javascript:alert(1))');
+    assert.ok(!unsafeJs.includes('<a '));
+    assert.equal(unsafeJs, 'click');
+
+    const unsafeData = renderInline('[img](data:text/html,<script>1</script>)');
+    assert.ok(!unsafeData.includes('<a '));
+  });
+
+  it('renders headings, lists, blockquotes, and tables', () => {
+    const md = [
+      '# Title',
+      '',
+      '> quote',
+      '',
+      '- [x] done',
+      '- [ ] todo',
+      '',
+      '| A | B |',
+      '| --- | --- |',
+      '| 1 | 2 |',
+    ].join('\n');
+    const html = renderMarkdown(md);
+    assert.ok(html.includes('<h1>Title</h1>'));
+    assert.ok(html.includes('<blockquote><p>quote</p></blockquote>'));
+    assert.ok(html.includes('<ul><li><input type="checkbox" disabled checked>done</li>'));
+    assert.ok(html.includes('<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>'));
+  });
+});
+
+describe('web/public/lib/store.mjs', () => {
+  it('fetches initial state via injected fetchImpl and notifies subscribers', async () => {
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(url);
+      if (url.endsWith('/api/projects')) return { ok: true, text: async () => JSON.stringify({ projects: [{ name: 'relie-core' }] }) };
+      if (url.endsWith('/api/goals')) return { ok: true, text: async () => JSON.stringify({ goals: [{ id: 73, title: 'Web shell' }] }) };
+      if (url.endsWith('/api/sessions')) return { ok: true, text: async () => JSON.stringify({ sessions: [{ id: 's1', goalId: 73 }] }) };
+      return { ok: false, status: 404, statusText: 'Not Found', text: async () => '' };
+    };
+
+    const store = createStore({ fetchImpl });
+    const seenStates = [];
+    const unsub = store.subscribe((s) => seenStates.push(s));
+
+    await store.refresh();
+    assert.equal(calls.length, 4);
+    assert.equal(store.getState().projects.length, 1);
+    assert.equal(store.getState().goals[0].id, 73);
+    assert.equal(store.getState().sessions[0].id, 's1');
+    assert.equal(store.getState().error, null);
+    assert.ok(seenStates.length >= 2);
+
+    unsub();
+  });
+
+  it('connects and disconnects injected EventSourceImpl and processes SSE messages', () => {
+    const instances = [];
+    class MockEventSource {
+      constructor(url) {
+        this.url = url;
+        this.closed = false;
+        instances.push(this);
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+
+    const store = createStore({ EventSourceImpl: MockEventSource });
+    store.connect('/api/events');
+    assert.equal(instances.length, 1);
+    assert.equal(instances[0].url, '/api/events');
+
+    instances[0].onopen();
+    assert.equal(store.getState().connected, true);
+
+    instances[0].onmessage({ data: JSON.stringify({ type: 'log', message: 'worker ready', goals: [{ id: 1, title: 'G1' }] }) });
+    assert.equal(store.getState().goals.length, 1);
+    assert.equal(store.getState().output.at(-1).text, 'worker ready');
+
+    instances[0].onerror();
+    assert.equal(store.getState().connected, false);
+
+    store.disconnect();
+    assert.equal(instances[0].closed, true);
+  });
+
+  it('handles keyboard actions including Ctrl+K palette, tab stepping, and jump_to_goal', () => {
+    const store = createStore();
+    store.setState({ sessions: [{ id: 's1', goalId: 99 }], selectedSessionId: 's1' });
+
+    store.handleKeyAction({ type: 'command_palette' });
+    assert.equal(store.getState().paletteOpen, true);
+
+    store.handleKeyAction({ type: 'back' });
+    assert.equal(store.getState().paletteOpen, false);
+
+    store.handleKeyAction({ type: 'step_tab', delta: 1 });
+    assert.equal(store.getState().activeTab, 'jobs');
+
+    store.handleKeyAction({ type: 'jump_to_goal' });
+    assert.equal(store.getState().selectedGoalId, 99);
+
+    store.handleKeyAction({ type: 'home' });
+    assert.equal(store.getState().activeTab, 'projects');
+    assert.equal(store.getState().selectedSessionId, null);
+    assert.equal(store.getState().selectedGoalId, null);
+  });
+});
+
+describe('web/public shell files', () => {
+  it('defines tokens in app.css, loads main.mjs in index.html, and renders 4-quadrant grid', () => {
+    const html = readFileSync(join(process.cwd(), 'web/public/index.html'), 'utf8');
+    const css = readFileSync(join(process.cwd(), 'web/public/app.css'), 'utf8');
+
+    assert.ok(html.includes('./app.css'));
+    assert.ok(html.includes('./main.mjs'));
+    assert.ok(css.includes('--color-paper: #e8dcc4'));
+    assert.ok(css.includes('[data-theme="navy"]'));
+    assert.ok(css.includes('"trunk canvas"'));
+    assert.ok(css.includes('"roots output"'));
+
+    withMockDocument(() => {
+      const store = createStore();
+      store.setState({ paletteOpen: true, projects: [{ name: 'relie-core' }] });
+      const tree = renderShell(store);
+      assert.equal(tree.nodeType, 11);
+      assert.equal(tree.childNodes.length, 2);
+      const grid = tree.childNodes[0];
+      assert.equal(grid.className, 'shell-grid');
+      assert.equal(grid.childNodes.length, 5); // header, trunk, canvas, roots, output
+      assert.equal(tree.childNodes[1].className, 'palette-overlay');
+    });
+  });
+});
