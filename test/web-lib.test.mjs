@@ -14,7 +14,8 @@ import {
 } from '../web/public/lib/keys.mjs';
 import { escapeHtml, renderInline, renderMarkdown } from '../web/public/lib/markdown.mjs';
 import { createStore } from '../web/public/lib/store.mjs';
-import { renderShell } from '../web/public/main.mjs';
+import { paletteItems } from '../web/public/main.mjs';
+import { flattenBranches } from '../web/public/components/canvas.mjs';
 
 function createMockDocument() {
   class MockNode {
@@ -310,7 +311,7 @@ describe('web/public/lib/store.mjs', () => {
 });
 
 describe('web/public shell files', () => {
-  it('defines tokens in app.css, loads main.mjs in index.html, and renders 4-quadrant grid', () => {
+  it('defines tokens in app.css, loads main.mjs in index.html, and lays out rail/trunk/canvas/output', () => {
     const html = readFileSync(join(process.cwd(), 'web/public/index.html'), 'utf8');
     const css = readFileSync(join(process.cwd(), 'web/public/app.css'), 'utf8');
 
@@ -318,19 +319,34 @@ describe('web/public shell files', () => {
     assert.ok(html.includes('./main.mjs'));
     assert.ok(css.includes('--color-paper: #e8dcc4'));
     assert.ok(css.includes('[data-theme="navy"]'));
-    assert.ok(css.includes('"trunk canvas"'));
-    assert.ok(css.includes('"roots output"'));
+    assert.ok(css.includes('"rail trunk canvas"'));
+    assert.ok(css.includes('"rail trunk output"'));
+  });
 
-    withMockDocument(() => {
-      const store = createStore();
-      store.setState({ paletteOpen: true, projects: [{ name: 'relie-core' }] });
-      const tree = renderShell(store);
-      assert.equal(tree.nodeType, 11);
-      assert.equal(tree.childNodes.length, 2);
-      const grid = tree.childNodes[0];
-      assert.equal(grid.className, 'shell-grid');
-      assert.equal(grid.childNodes.length, 5); // header, trunk, canvas, roots, output
-      assert.equal(tree.childNodes[1].className, 'palette-overlay');
-    });
+  it('flattens nested branches depth-first with parent rows', () => {
+    const rows = flattenBranches([
+      { id: 'a', children: [{ id: 'a1', children: [] }] },
+      { id: 'b', children: [] },
+    ]);
+    assert.deepEqual(rows.map((r) => [r.branch.id, r.depth, r.parentRow]), [['a', 1, -1], ['a1', 2, 0], ['b', 1, -1]]);
+  });
+
+  it('ranks palette items: matches first, live sessions ahead on an empty query, closed goals hidden', () => {
+    const state = {
+      sessions: [
+        { id: 's1', title: 'idle chat', status: 'idle' },
+        { id: 's2', title: 'web ui trunk', status: 'running' },
+      ],
+      goals: [
+        { id: 7, title: 'Relie-Core Imp', status: 'working' },
+        { id: 8, title: 'old thing', status: 'done' },
+      ],
+    };
+    const empty = paletteItems(state, '');
+    assert.equal(empty[0].id, 's2');
+    assert.ok(!empty.some((it) => it.kind === 'goal' && it.id === 8));
+    const q = paletteItems(state, 'relie');
+    assert.equal(q[0].kind, 'goal');
+    assert.equal(q[0].id, 7);
   });
 });

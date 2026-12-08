@@ -57,6 +57,7 @@ const TARGET_FILES = [
   join(ROOT, 'package.json'),
   ...collectFiles(join(ROOT, 'bin')),
   ...collectFiles(join(ROOT, 'src')),
+  ...collectFiles(join(ROOT, 'web')),
 ];
 
 describe('EDR guardrails', () => {

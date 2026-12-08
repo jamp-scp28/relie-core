@@ -5,7 +5,8 @@
   "type": "module",
   "bin": {
     "relie": "bin/relie.mjs",
-    "relie-ui": "bin/relie-ui.mjs"
+    "relie-ui": "bin/relie-ui.mjs",
+    "relie-web": "bin/relie-web.mjs"
   },
   "engines": {
     "node": ">=22.13"
