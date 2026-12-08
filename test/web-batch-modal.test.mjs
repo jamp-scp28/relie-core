@@ -74,8 +74,10 @@ const {
   formatDiffLineClass,
   groupTasksByWave,
   isPushGate,
+  normalizeModelsCatalog,
   openBatchModal,
   openGateModal,
+  resolveTaskEngineModel,
   taskBadgeInfo,
 } = await import('../web/public/components/batch-modal.mjs');
 
@@ -254,6 +256,79 @@ describe('batch-modal pure helpers', () => {
     assert.equal(payload.tasks.length, 2);
     assert.equal(payload.tasks[0].expectedOutcome, 'Wired');
     assert.equal(payload.tasks[0].verification, 'npm test');
+  });
+
+  it('normalizes /api/models catalogs and resolves batch-default vs per-task overrides in buildLaunchPayload', () => {
+    const catalog = normalizeModelsCatalog(
+      {
+        claude: [{ id: 'sonnet', label: 'Sonnet' }, 'opus'],
+        agy: [{ id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' }],
+        agyRefreshedAt: '2026-12-08T12:00:00Z',
+      },
+      { tasks: [{ engine: 'custom-eng', model: 'custom-mod' }] },
+    );
+    assert.deepEqual(catalog.engines, ['claude', 'agy', 'custom-eng']);
+    assert.deepEqual(catalog.models.claude, [
+      { id: 'sonnet', label: 'Sonnet' },
+      { id: 'opus', label: 'opus' },
+    ]);
+    assert.deepEqual(catalog.models.agy, [{ id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' }]);
+    assert.deepEqual(catalog.models['custom-eng'], [{ id: 'custom-mod', label: 'custom-mod' }]);
+
+    const fallback = normalizeModelsCatalog(null);
+    assert.deepEqual(fallback.engines, ['claude', 'agy', 'deepseek']);
+
+    const plan = {
+      goalId: 9,
+      sourceSessionId: 'sess-2',
+      title: 'Override Plan',
+      autonomy: 'manual',
+      finish: 'merge',
+      tasks: [
+        { id: 't1', proposalId: 101, wave: 1, title: 'Task 1', engine: 'claude', model: 'sonnet' },
+        { id: 't2', proposalId: 102, wave: 1, title: 'Skipped Task', skip: true, engine: 'claude' },
+        { id: 't3', proposalId: 103, wave: 2, title: 'Task 3', engine: 'claude', model: 'haiku' },
+        { id: 't4', proposalId: 104, wave: 2, title: 'Task 4', engine: 'claude', model: 'sonnet' },
+      ],
+    };
+
+    const payload = buildLaunchPayload(plan, {
+      engine: 'agy',
+      model: 'gemini-2.5-pro',
+      autonomy: 'auto',
+      finish: 'pr',
+      taskOverrides: {
+        t3: { engine: 'claude', model: 'opus' },
+        t4: { engine: 'deepseek', model: '' },
+      },
+    });
+
+    assert.equal(payload.autonomy, 'auto');
+    assert.equal(payload.finish, 'pr');
+    assert.deepEqual(payload.proposalIdsToConsume, [101, 103, 104]);
+    assert.equal(payload.tasks.length, 3);
+    // t1 inherits batch default agy:gemini-2.5-pro
+    assert.equal(payload.tasks[0].engine, 'agy');
+    assert.equal(payload.tasks[0].model, 'gemini-2.5-pro');
+    // t3 uses per-task claude:opus
+    assert.equal(payload.tasks[1].engine, 'claude');
+    assert.equal(payload.tasks[1].model, 'opus');
+    // t4 switched engine to deepseek with default model (drops agy's gemini-2.5-pro and claude's sonnet)
+    assert.equal(payload.tasks[2].engine, 'deepseek');
+    assert.equal('model' in payload.tasks[2], false);
+
+    // Changing batch default engine with empty batch model drops stale task model from previous engine.
+    const changedEng = resolveTaskEngineModel(
+      { id: 't1', engine: 'claude', model: 'sonnet' },
+      { engine: 'deepseek', model: '' },
+      0,
+    );
+    assert.equal(changedEng.engine, 'deepseek');
+    assert.equal(changedEng.model, '');
+
+    // Overriding finish back to merge omits finish: 'pr'.
+    const mergedPayload = buildLaunchPayload({ ...plan, finish: 'pr' }, { finish: 'merge' });
+    assert.equal('finish' in mergedPayload, false);
   });
 
   it('classifies push gates and unified diff lines', () => {
@@ -470,15 +545,192 @@ describe('openBatchModal', () => {
             id: 91,
             title: 'Hydrated Batch',
             status: 'done',
-            tasks: [{ id: 5, wave: 1, title: 'Hydrated Task', status: 'done', expectedOutcome: 'Loaded' }],
+            tasks: [
+              { id: 5, wave: 1, title: 'Hydrated Task', status: 'done', engine: 'claude', model: 'opus', expectedOutcome: 'Loaded' },
+              { id: 6, wave: 1, title: 'Model Only Task', status: 'done', model: 'deepseek-v4-pro' },
+            ],
           },
         };
       },
     });
     await modal.ready;
     assert.deepEqual(fetched, ['/api/batches/91']);
-    assert.match(collectText(modal.dialog), /Hydrated Task/);
-    assert.match(collectText(modal.dialog), /Loaded/);
+    const text = collectText(modal.dialog);
+    assert.match(text, /Hydrated Task/);
+    assert.match(text, /Loaded/);
+    assert.match(text, /claude:opus/);
+    assert.match(text, /deepseek-v4-pro/);
+    // Existing batches do not show plan configuration controls or per-task selects.
+    assert.equal(findAll(modal.dialog, (n) => hasClass(n, 'batch-plan-controls')).length, 0);
+    assert.equal(findAll(modal.dialog, (n) => hasClass(n, 'batch-task-controls')).length, 0);
+    modal.close();
+  });
+
+  it('loads /api/models for plans, displays per-task engine/model, edits defaults/per-task/toggles, and submits overrides', async () => {
+    const doc = createMockDocument();
+    const fetched = [];
+    const posts = [];
+
+    const plan = {
+      id: 'plan:sess-42',
+      sessionId: 'sess-42',
+      goalId: 79,
+      status: 'draft',
+      title: 'Batch 79: Model & Plan Controls',
+      autonomy: 'manual',
+      tasks: [
+        {
+          id: 'plan-task-1',
+          proposalId: 201,
+          wave: 1,
+          title: 'Update batch modal',
+          engine: 'claude',
+          model: 'sonnet',
+          status: 'planned',
+        },
+        {
+          id: 'plan-task-2',
+          proposalId: 202,
+          wave: 2,
+          title: 'Style modal controls',
+          engine: 'claude',
+          status: 'planned',
+        },
+      ],
+    };
+
+    const modal = openBatchModal({
+      plan,
+      doc,
+      fetchJson: async (path) => {
+        fetched.push(path);
+        if (path === '/api/models') {
+          return {
+            claude: [
+              { id: 'sonnet', label: 'Sonnet' },
+              { id: 'opus', label: 'Opus' },
+            ],
+            agy: [{ id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' }],
+            deepseek: [{ id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' }],
+            agyRefreshedAt: '2026-12-08T10:00:00Z',
+          };
+        }
+        return {};
+      },
+      call: async (path, body, method) => {
+        posts.push({ path, body, method });
+        return { id: 80 };
+      },
+    });
+
+    await modal.ready;
+    assert.deepEqual(fetched, ['/api/models']);
+
+    // Initial task route badges reflect planned engine/model.
+    const routeBadges = () => findAll(modal.dialog, (n) => hasClass(n, 'batch-task-route')).map((n) => collectText(n).trim());
+    assert.deepEqual(routeBadges(), ['claude:sonnet', 'claude']);
+
+    // Batch-default engine select contains engines from /api/models (without metadata keys).
+    const getBatchEngineSelect = () => findAll(modal.dialog, (n) => hasClass(n, 'batch-default-engine-select'))[0];
+    const getBatchModelSelect = () => findAll(modal.dialog, (n) => hasClass(n, 'batch-default-model-select'))[0];
+    const optionValues = (sel) => (sel?.childNodes ?? []).map((o) => o.value);
+
+    assert.deepEqual(optionValues(getBatchEngineSelect()), ['', 'claude', 'agy', 'deepseek']);
+    assert.deepEqual(optionValues(getBatchModelSelect()), ['', 'sonnet', 'opus']);
+
+    // Set batch default engine to 'agy' -> model select switches to agy models, both tasks show 'agy'.
+    const engSel = getBatchEngineSelect();
+    engSel.value = 'agy';
+    engSel.listeners.change[0]({ target: engSel });
+
+    assert.deepEqual(optionValues(getBatchModelSelect()), ['', 'gemini-2.5-pro']);
+    assert.deepEqual(routeBadges(), ['agy', 'agy']);
+
+    // Set batch default model to 'gemini-2.5-pro' -> both tasks reflect 'agy:gemini-2.5-pro'.
+    const modSel = getBatchModelSelect();
+    modSel.value = 'gemini-2.5-pro';
+    modSel.listeners.change[0]({ target: modSel });
+    assert.deepEqual(routeBadges(), ['agy:gemini-2.5-pro', 'agy:gemini-2.5-pro']);
+
+    // Override task 2 engine to 'claude' and model to 'opus'.
+    const getTaskEngineSelect = (taskKey) =>
+      findAll(modal.dialog, (n) => hasClass(n, 'batch-task-engine-select') && n.dataset.taskKey === taskKey)[0];
+    const getTaskModelSelect = (taskKey) =>
+      findAll(modal.dialog, (n) => hasClass(n, 'batch-task-model-select') && n.dataset.taskKey === taskKey)[0];
+
+    const t2Eng = getTaskEngineSelect('plan-task-2');
+    assert.ok(t2Eng);
+    t2Eng.value = 'claude';
+    t2Eng.listeners.change[0]({ target: t2Eng });
+    assert.deepEqual(routeBadges(), ['agy:gemini-2.5-pro', 'claude']);
+    assert.deepEqual(optionValues(getTaskModelSelect('plan-task-2')), ['', 'sonnet', 'opus']);
+
+    const t2Mod = getTaskModelSelect('plan-task-2');
+    t2Mod.value = 'opus';
+    t2Mod.listeners.change[0]({ target: t2Mod });
+    assert.deepEqual(routeBadges(), ['agy:gemini-2.5-pro', 'claude:opus']);
+
+    // Toggle Autonomy to Auto and Finish to PR.
+    const findToggle = (control, value) =>
+      findAll(modal.dialog, (n) => hasClass(n, 'batch-toggle-btn') && n.dataset.control === control && n.dataset.value === value)[0];
+
+    const autoBtn = findToggle('autonomy', 'auto');
+    const prBtn = findToggle('finish', 'pr');
+    assert.ok(autoBtn && prBtn);
+    autoBtn.listeners.click[0]();
+    prBtn.listeners.click[0]();
+
+    assert.equal(findToggle('autonomy', 'auto').getAttribute('aria-pressed'), 'true');
+    assert.equal(findToggle('autonomy', 'manual').getAttribute('aria-pressed'), 'false');
+    assert.equal(findToggle('finish', 'pr').getAttribute('aria-pressed'), 'true');
+    assert.equal(findToggle('finish', 'merge').getAttribute('aria-pressed'), 'false');
+    assert.match(collectText(modal.header), /auto/);
+    assert.match(collectText(modal.header), /PR finish/);
+
+    // Submit plan and verify POST /api/batches payload carries all overrides.
+    findButton(modal.actionsEl, 'Launch Plan').listeners.click[0]();
+    await flush();
+
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].method, 'POST');
+    assert.equal(posts[0].path, '/api/batches');
+    assert.equal(posts[0].body.autonomy, 'auto');
+    assert.equal(posts[0].body.finish, 'pr');
+    assert.deepEqual(posts[0].body.proposalIdsToConsume, [201, 202]);
+    assert.equal(posts[0].body.tasks[0].engine, 'agy');
+    assert.equal(posts[0].body.tasks[0].model, 'gemini-2.5-pro');
+    assert.equal(posts[0].body.tasks[1].engine, 'claude');
+    assert.equal(posts[0].body.tasks[1].model, 'opus');
+
+    // After launch, plan controls disappear and task route badges remain visible.
+    assert.equal(findAll(modal.dialog, (n) => hasClass(n, 'batch-plan-controls')).length, 0);
+    assert.equal(findAll(modal.dialog, (n) => hasClass(n, 'batch-task-controls')).length, 0);
+    assert.deepEqual(routeBadges(), ['agy:gemini-2.5-pro', 'claude:opus']);
+    modal.close();
+  });
+
+  it('falls back to built-in model options if /api/models fails', async () => {
+    const doc = createMockDocument();
+    const modal = openBatchModal({
+      plan: {
+        id: 'plan:sess-err',
+        status: 'draft',
+        title: 'Fallback Plan',
+        tasks: [{ id: 'pt-1', wave: 1, title: 'Task 1', status: 'planned' }],
+      },
+      doc,
+      fetchJson: async () => {
+        throw new Error('models offline');
+      },
+      call: async () => ({ id: 99 }),
+    });
+
+    await modal.ready;
+    assert.equal(collectText(modal.elements.error).trim(), '');
+    const engSel = findAll(modal.dialog, (n) => hasClass(n, 'batch-default-engine-select'))[0];
+    const modSel = findAll(modal.dialog, (n) => hasClass(n, 'batch-default-model-select'))[0];
+    assert.deepEqual((engSel?.childNodes ?? []).map((o) => o.value), ['', 'claude', 'agy', 'deepseek']);
+    assert.deepEqual((modSel?.childNodes ?? []).map((o) => o.value), ['', 'sonnet', 'opus', 'haiku']);
     modal.close();
   });
 });
@@ -567,6 +819,13 @@ describe('batch-modal.css', () => {
       '.batch-manifest',
       '.batch-approval-row',
       '.batch-approval-btn',
+      '.batch-plan-controls',
+      '.batch-controls-grid',
+      '.batch-select',
+      '.batch-toggle-group',
+      '.batch-toggle-btn',
+      '.batch-task-controls',
+      '.batch-task-route',
       '.batch-badge--approved',
       '.batch-badge--approval',
       '.batch-badge--running',
