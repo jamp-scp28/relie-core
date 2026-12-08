@@ -247,6 +247,33 @@ describe('web/public/lib/markdown.mjs', () => {
     assert.ok(html.includes('<ul><li><input type="checkbox" disabled checked>done</li>'));
     assert.ok(html.includes('<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>'));
   });
+
+  it('handles partial/streaming markdown without ReDoS or infinite loops', () => {
+    const start = Date.now();
+    // 1. Unclosed long markdown link (previously caused exponential ReDoS hang)
+    const partialLink = renderMarkdown('[chat-modal.mjs](file:///C:/Users/jorge/source/repos/relie-core/web/public/components/chat-modal.mjs');
+    assert.ok(partialLink.includes('[chat-modal.mjs]('));
+
+    // 2. Link with spaces inside URL
+    const spacedLink = renderInline('[label](not a valid url with spaces)');
+    assert.ok(spacedLink.includes('[label](not a valid url with spaces)'));
+
+    // 3. Balanced nested parentheses in URL
+    const wiki = renderInline('[Wiki](https://en.wikipedia.org/wiki/Foo_(bar))');
+    assert.ok(wiki.includes('href="https://en.wikipedia.org/wiki/Foo_(bar)"'));
+
+    // 4. Streaming partial heading (`## `) and fence with spaces/inline triple backticks (previously looped forever)
+    const partialHeading = renderMarkdown('## ', { hideProtocolTags: false });
+    assert.equal(partialHeading, '<h2></h2>');
+
+    const spacedFence = renderMarkdown('```bash -lc "npm test"\necho ok\n```');
+    assert.ok(spacedFence.includes('<pre><code class="language-bash">echo ok</code></pre>'));
+
+    const inlineTriple = renderMarkdown('```inline```');
+    assert.ok(inlineTriple.includes('inline'));
+
+    assert.ok(Date.now() - start < 500, 'markdown rendering took too long');
+  });
 });
 
 describe('web/public/lib/store.mjs', () => {

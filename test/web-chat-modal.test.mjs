@@ -697,6 +697,84 @@ describe('web/public/components/chat-modal.mjs — openChatModal', () => {
       }
     });
   });
+
+  it('preserves transcript DOM nodes across polls, guards active selections, and copies whole replies', async () => {
+    await withMockDocument(async (doc) => {
+      let turns = [
+        { id: 1, role: 'user', text: 'First question', createdAt: '2026-12-08T10:00:00Z' },
+        { id: 2, role: 'assistant', text: 'Full **assistant** reply', createdAt: '2026-12-08T10:01:00Z' },
+      ];
+      let partialText = 'Initial streaming';
+      let activeSel = null;
+      const prevGetSelection = globalThis.getSelection;
+      const prevClipboard = globalThis.navigator?.clipboard;
+      const copied = [];
+      globalThis.getSelection = () => activeSel;
+      if (globalThis.navigator) {
+        Object.defineProperty(globalThis.navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: async (text) => { copied.push(text); } },
+        });
+      }
+
+      let modal;
+      try {
+        modal = openChatModal({
+          sessionId: 's-stable',
+          pollMs: 0,
+          doc,
+          fetchJson: async () => ({
+            session: { id: 's-stable', title: 'Stable', status: 'running' },
+            turns,
+            activity: { activeStep: 'Working', partialText, logs: ['line 1'] },
+            approvals: [],
+          }),
+        });
+        await modal.ready;
+
+        const firstAgentBubble = findAll(modal.elements.transcript, (n) => hasClass(n, 'chat-bubble--agent'))[0];
+        const firstStreamingBubble = findAll(modal.elements.transcript, (n) => hasClass(n, 'chat-bubble--streaming'))[0];
+
+        // Refresh with unchanged turns keeps the exact same DOM node reference
+        await modal.refresh();
+        const afterUnchanged = findAll(modal.elements.transcript, (n) => hasClass(n, 'chat-bubble--agent'))[0];
+        assert.equal(afterUnchanged, firstAgentBubble);
+
+        // Appending a new turn keeps earlier turn nodes untouched
+        turns = [...turns, { id: 3, role: 'assistant', text: 'Second reply', createdAt: '2026-12-08T10:02:00Z' }];
+        await modal.refresh();
+        const agentBubbles = findAll(modal.elements.transcript, (n) => hasClass(n, 'chat-bubble--agent'));
+        assert.equal(agentBubbles[0], firstAgentBubble);
+        assert.equal(agentBubbles.length, 3); // 2 finalized + 1 streaming
+
+        // Active selection inside live streaming bubble prevents replacing it mid-drag
+        activeSel = { isCollapsed: false, rangeCount: 1, anchorNode: firstStreamingBubble, focusNode: firstStreamingBubble };
+        partialText = 'Updated streaming text';
+        await modal.refresh();
+        assert.ok(textOf(findAll(modal.elements.transcript, (n) => hasClass(n, 'chat-bubble--streaming'))[0]).includes('Initial streaming'));
+
+        // Clearing selection allows the next refresh to catch up
+        activeSel = null;
+        await modal.refresh();
+        assert.ok(textOf(findAll(modal.elements.transcript, (n) => hasClass(n, 'chat-bubble--streaming'))[0]).includes('Updated streaming text'));
+
+        // Copy button copies raw reply text and updates label to Copied
+        const copyButtons = findAll(firstAgentBubble, (n) => hasClass(n, 'chat-bubble-copy'));
+        assert.equal(copyButtons.length, 1);
+        copyButtons[0].click();
+        await new Promise((r) => setTimeout(r, 10));
+        assert.deepEqual(copied, ['Full **assistant** reply']);
+        assert.equal(textOf(copyButtons[0]), 'Copied');
+      } finally {
+        modal?.close();
+        if (prevGetSelection === undefined) delete globalThis.getSelection;
+        else globalThis.getSelection = prevGetSelection;
+        if (globalThis.navigator && prevClipboard !== undefined) {
+          Object.defineProperty(globalThis.navigator, 'clipboard', { configurable: true, value: prevClipboard });
+        }
+      }
+    });
+  });
 });
 
 describe('web/public/components/chat-modal.mjs — openSpawnModal', () => {

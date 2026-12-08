@@ -95,6 +95,107 @@ function isAtScrollBottom(el, threshold = 32) {
   return el.scrollHeight - el.scrollTop - el.clientHeight < threshold;
 }
 
+function hasActiveSelectionIn(doc, el) {
+  if (!el) return false;
+  const sel = doc?.defaultView?.getSelection?.() ?? globalThis.getSelection?.();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return false;
+  const anchor = sel.anchorNode;
+  const focus = sel.focusNode;
+  return Boolean((anchor && el.contains?.(anchor)) || (focus && el.contains?.(focus)));
+}
+
+async function copyText(text, doc) {
+  const value = String(text ?? '');
+  if (!value) return false;
+  try {
+    const writeText = globalThis.navigator?.clipboard?.writeText;
+    if (typeof writeText === 'function') {
+      await writeText.call(globalThis.navigator.clipboard, value);
+      return true;
+    }
+  } catch {
+    // Fall back to execCommand below.
+  }
+  if (!doc?.createElement || !doc?.body?.appendChild || typeof doc?.execCommand !== 'function') {
+    return false;
+  }
+  const prevActive = doc.activeElement ?? null;
+  const helper = doc.createElement('textarea');
+  helper.value = value;
+  helper.setAttribute?.('readonly', '');
+  helper.style.position = 'fixed';
+  helper.style.left = '-9999px';
+  helper.style.opacity = '0';
+  doc.body.appendChild(helper);
+  try {
+    helper.select?.();
+    helper.setSelectionRange?.(0, value.length);
+    return Boolean(doc.execCommand('copy'));
+  } catch {
+    return false;
+  } finally {
+    helper.remove?.();
+    if (prevActive && prevActive !== helper && typeof prevActive.focus === 'function') {
+      try {
+        prevActive.focus({ preventScroll: true });
+      } catch {
+        prevActive.focus();
+      }
+    }
+  }
+}
+
+function buildTurnBubble(turn, doc, isClosed) {
+  const isUser = turn?.role === 'user';
+  const timeText = formatTurnTime(turn);
+  const rawText = String(turn?.text ?? '');
+  let copiedTimer = null;
+
+  const copyBtn = rawText
+    ? h(
+        'button',
+        {
+          type: 'button',
+          class: 'chat-bubble-copy',
+          title: 'Copy message',
+          'aria-label': 'Copy message',
+          onMousedown: (ev) => ev?.preventDefault?.(),
+          onClick: (ev) => {
+            ev?.stopPropagation?.();
+            void copyText(rawText, doc).then((ok) => {
+              if (!ok || isClosed?.()) return;
+              copyBtn.className = 'chat-bubble-copy is-copied';
+              copyBtn.replaceChildren?.(doc.createTextNode('Copied'));
+              if (copiedTimer !== null) clearTimeout(copiedTimer);
+              copiedTimer = setTimeout(() => {
+                copiedTimer = null;
+                if (isClosed?.()) return;
+                copyBtn.className = 'chat-bubble-copy';
+                copyBtn.replaceChildren?.(doc.createTextNode('Copy'));
+              }, 1500);
+              copiedTimer.unref?.();
+            });
+          },
+        },
+        'Copy',
+      )
+    : null;
+
+  return h(
+    'div',
+    { class: ['chat-bubble', isUser ? 'chat-bubble--user' : 'chat-bubble--agent'] },
+    timeText || copyBtn
+      ? h(
+          'div',
+          { class: 'chat-bubble-meta' },
+          h('span', { class: 'chat-bubble-time' }, timeText || ''),
+          copyBtn,
+        )
+      : null,
+    h('div', { class: 'chat-bubble-body md', html: renderMarkdown(rawText) }),
+  );
+}
+
 /**
  * Opens a session chat modal that polls `/api/sessions/:id`, renders markdown transcripts,
  * displays pending approval gates, supports `/`/`\` skill and `@` mention completions,
@@ -152,7 +253,27 @@ export function openChatModal({
     let refreshQueued = false;
     let initialLoad = true;
     let activityInitialScroll = true;
+    let emptyMode = 'loading';
+    let renderedTurnSigs = [];
+    let renderedTurnNodes = [];
+    let lastLiveSig = '';
+    let lastHeaderSig = '';
+    let lastQueueSig = '';
+    let lastApprovalsSig = '';
+    let lastErrorSig = '';
+    let lastRunning = null;
+    let lastSending = null;
+    let lastActivitySpinner = null;
+    let lastActivityStatus = null;
+    let lastActivityBadge = null;
+    let lastActivityBadgeClass = null;
+    let lastActivityToggle = null;
+    let lastActivityExpanded = null;
+    let lastActivityThought = null;
+    let lastActivityLogsSig = null;
 
+    const turnsListEl = h('div', { class: 'chat-modal-turns' });
+    const liveTurnsEl = h('div', { class: 'chat-modal-turns chat-modal-live-turns' });
     const transcriptEl = h('div', { class: 'chat-modal-transcript' }, h('div', { class: 'empty' }, 'Loading…'));
     const activitySpinnerEl = h('span', { class: 'chat-modal-activity-spinner', 'aria-hidden': 'true' }, SPINNER_FRAMES[0]);
     const activityStatusEl = h('span', { class: 'chat-modal-activity-status' });
@@ -419,8 +540,18 @@ export function openChatModal({
         if (!model) {
           syncLiveTimer(false);
           activityInitialScroll = true;
-          activityEl.className = 'chat-modal-activity';
-          activityEl.replaceChildren?.();
+          if (activityEl.childNodes?.length) {
+            activityEl.className = 'chat-modal-activity';
+            activityEl.replaceChildren?.();
+          }
+          lastActivitySpinner = null;
+          lastActivityStatus = null;
+          lastActivityBadge = null;
+          lastActivityBadgeClass = null;
+          lastActivityToggle = null;
+          lastActivityExpanded = null;
+          lastActivityThought = null;
+          lastActivityLogsSig = null;
           return;
         }
         syncLiveTimer(true);
@@ -429,57 +560,147 @@ export function openChatModal({
         const wasAtBottom = activityInitialScroll || isAtScrollBottom(activityLogsEl);
         const prevLogsScrollTop = typeof activityLogsEl.scrollTop === 'number' ? activityLogsEl.scrollTop : 0;
 
-        activityEl.className = `chat-modal-activity is-${health.state}`;
-        activitySpinnerEl.replaceChildren?.(doc.createTextNode(SPINNER_FRAMES[spinnerFrame]));
-        activityStatusEl.replaceChildren?.(doc.createTextNode(statusText));
+        const nextActivityClass = `chat-modal-activity is-${health.state}`;
+        if (activityEl.className !== nextActivityClass) {
+          activityEl.className = nextActivityClass;
+        }
+        const nextSpinner = SPINNER_FRAMES[spinnerFrame];
+        if (lastActivitySpinner !== nextSpinner) {
+          lastActivitySpinner = nextSpinner;
+          activitySpinnerEl.replaceChildren?.(doc.createTextNode(nextSpinner));
+        }
+        if (lastActivityStatus !== statusText) {
+          lastActivityStatus = statusText;
+          activityStatusEl.replaceChildren?.(doc.createTextNode(statusText));
+        }
 
         let badgeText = '';
         if (health.state === 'stalled') badgeText = health.silentLabel ? `stalled ${health.silentLabel}` : 'stalled';
         else if (health.state === 'waiting') badgeText = 'waiting';
         else if (health.state === 'quiet') badgeText = health.silentLabel ? `quiet ${health.silentLabel}` : 'quiet';
         else if (health.elapsedLabel) badgeText = health.elapsedLabel;
-        activityBadgeEl.className = `chat-modal-activity-badge is-${health.state}`;
-        activityBadgeEl.replaceChildren?.(...(badgeText ? [doc.createTextNode(badgeText)] : []));
+        const nextBadgeClass = `chat-modal-activity-badge is-${health.state}`;
+        if (lastActivityBadgeClass !== nextBadgeClass) {
+          lastActivityBadgeClass = nextBadgeClass;
+          activityBadgeEl.className = nextBadgeClass;
+        }
+        if (lastActivityBadge !== badgeText) {
+          lastActivityBadge = badgeText;
+          activityBadgeEl.replaceChildren?.(...(badgeText ? [doc.createTextNode(badgeText)] : []));
+        }
 
         const toggleLabel = activityExpanded
           ? 'Collapse'
           : hiddenCount > 0
             ? `Expand (+${hiddenCount})`
             : 'Expand';
-        activityToggleBtn.replaceChildren?.(doc.createTextNode(toggleLabel));
-        activityToggleBtn.setAttribute?.('aria-expanded', activityExpanded ? 'true' : 'false');
+        if (lastActivityToggle !== toggleLabel) {
+          lastActivityToggle = toggleLabel;
+          activityToggleBtn.replaceChildren?.(doc.createTextNode(toggleLabel));
+        }
+        if (lastActivityExpanded !== activityExpanded) {
+          lastActivityExpanded = activityExpanded;
+          activityToggleBtn.setAttribute?.('aria-expanded', activityExpanded ? 'true' : 'false');
+          activityLogsEl.className = activityExpanded
+            ? 'chat-modal-activity-logs is-expanded'
+            : 'chat-modal-activity-logs';
+        }
 
-        activityThoughtEl.replaceChildren?.(
-          ...(thoughtText ? [doc.createTextNode(`💭 ${thoughtText}`)] : []),
-        );
+        const nextThought = thoughtText ? `💭 ${thoughtText}` : '';
+        if (lastActivityThought !== nextThought) {
+          lastActivityThought = nextThought;
+          activityThoughtEl.replaceChildren?.(...(nextThought ? [doc.createTextNode(nextThought)] : []));
+        }
 
-        activityLogsEl.className = activityExpanded
-          ? 'chat-modal-activity-logs is-expanded'
-          : 'chat-modal-activity-logs';
-
-        if (logs.length > 0) {
-          activityLogsEl.replaceChildren?.(
-            ...logs.map((entry) =>
-              h('div', { class: ['output-line', `log-tone-${entry.tone}`] }, entry.text),
-            ),
-          );
-        } else {
-          activityLogsEl.replaceChildren?.(
-            h('div', { class: 'output-line output-line--empty' }, 'Waiting for output…'),
-          );
+        const logsSig = JSON.stringify(logs);
+        let logsChanged = false;
+        if (logsSig !== lastActivityLogsSig && !hasActiveSelectionIn(doc, activityLogsEl)) {
+          lastActivityLogsSig = logsSig;
+          logsChanged = true;
+          if (logs.length > 0) {
+            activityLogsEl.replaceChildren?.(
+              ...logs.map((entry) =>
+                h('div', { class: ['output-line', `log-tone-${entry.tone}`] }, entry.text),
+              ),
+            );
+          } else {
+            activityLogsEl.replaceChildren?.(
+              h('div', { class: 'output-line output-line--empty' }, 'Waiting for output…'),
+            );
+          }
         }
 
         if (activityEl.childNodes?.[0] !== activityBoxEl) {
           mount(activityEl, activityBoxEl);
         }
 
-        if (wasAtBottom && typeof activityLogsEl.scrollHeight === 'number') {
-          activityLogsEl.scrollTop = activityLogsEl.scrollHeight;
-        } else if (typeof activityLogsEl.scrollHeight === 'number') {
-          activityLogsEl.scrollTop = prevLogsScrollTop;
+        if ((logsChanged || activityInitialScroll) && !hasActiveSelectionIn(doc, activityLogsEl)) {
+          if (wasAtBottom && typeof activityLogsEl.scrollHeight === 'number') {
+            activityLogsEl.scrollTop = activityLogsEl.scrollHeight;
+          } else if (typeof activityLogsEl.scrollHeight === 'number') {
+            activityLogsEl.scrollTop = prevLogsScrollTop;
+          }
         }
         activityInitialScroll = false;
       });
+    };
+
+    const reconcileTurns = (turns) => {
+      const nextSigs = turns.map(
+        (t, idx) => `${t?.id ?? idx}|${t?.role ?? ''}|${t?.text ?? ''}|${formatTurnTime(t)}`,
+      );
+      let changed = nextSigs.length !== renderedTurnSigs.length;
+      if (!changed) {
+        for (let i = 0; i < nextSigs.length; i += 1) {
+          if (nextSigs[i] !== renderedTurnSigs[i]) {
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (!changed) return false;
+
+      const prefixMatches = nextSigs.length >= renderedTurnSigs.length && renderedTurnSigs.every((s, i) => s === nextSigs[i]);
+      if (prefixMatches) {
+        for (let i = renderedTurnSigs.length; i < turns.length; i += 1) {
+          const node = buildTurnBubble(turns[i], doc, modal.isClosed);
+          renderedTurnNodes.push(node);
+          turnsListEl.appendChild(node);
+        }
+        renderedTurnSigs = nextSigs;
+        return true;
+      }
+
+      if (typeof turnsListEl.replaceChild === 'function') {
+        const minLen = Math.min(renderedTurnNodes.length, turns.length);
+        for (let i = 0; i < minLen; i += 1) {
+          if (renderedTurnSigs[i] !== nextSigs[i]) {
+            const node = buildTurnBubble(turns[i], doc, modal.isClosed);
+            turnsListEl.replaceChild(node, renderedTurnNodes[i]);
+            renderedTurnNodes[i] = node;
+          }
+        }
+        while (renderedTurnNodes.length > turns.length) {
+          const removed = renderedTurnNodes.pop();
+          turnsListEl.removeChild(removed);
+        }
+        for (let i = minLen; i < turns.length; i += 1) {
+          const node = buildTurnBubble(turns[i], doc, modal.isClosed);
+          renderedTurnNodes.push(node);
+          turnsListEl.appendChild(node);
+        }
+        renderedTurnSigs = nextSigs;
+        return true;
+      }
+
+      renderedTurnNodes = turns.map((t, i) =>
+        renderedTurnSigs[i] === nextSigs[i] && renderedTurnNodes[i]
+          ? renderedTurnNodes[i]
+          : buildTurnBubble(t, doc, modal.isClosed),
+      );
+      renderedTurnSigs = nextSigs;
+      turnsListEl.replaceChildren(...renderedTurnNodes);
+      return true;
     };
 
     const renderView = () => {
@@ -490,9 +711,13 @@ export function openChatModal({
         const title = session?.shortTitle || session?.title || String(sessionId);
         const subtitle = loading && !session ? 'loading…' : formatSubtitle(session, sessionId);
 
-        modal.setCategory(category);
-        modal.setTitle(title);
-        modal.setSubtitle(subtitle);
+        const headerSig = `${category}\0${title}\0${subtitle}`;
+        if (headerSig !== lastHeaderSig) {
+          lastHeaderSig = headerSig;
+          modal.setCategory(category);
+          modal.setTitle(title);
+          modal.setSubtitle(subtitle);
+        }
 
         const atBottom = isAtScrollBottom(transcriptEl, 40);
         const prevScrollTop = typeof transcriptEl.scrollTop === 'number' ? transcriptEl.scrollTop : 0;
@@ -501,104 +726,142 @@ export function openChatModal({
           liveModel && (liveModel.notes.length > 0 || liveModel.partialText),
         );
 
+        let transcriptChanged = false;
         if (loading && turns.length === 0 && !hasStreamingContent) {
-          mount(transcriptEl, h('div', { class: 'empty' }, 'Loading…'));
-        } else if (turns.length === 0 && !hasStreamingContent) {
-          mount(transcriptEl, h('div', { class: 'empty' }, 'No messages yet.'));
-        } else {
-          const liveBubbles = [];
-          if (liveModel) {
-            liveModel.notes.forEach((note, idx) => {
-              const isDim = Boolean(liveModel.partialText) || idx < liveModel.notes.length - 1;
-              liveBubbles.push(
-                h(
-                  'div',
-                  { class: ['chat-bubble', 'chat-bubble--agent', 'chat-bubble--streaming', isDim ? 'is-dim' : ''] },
-                  h('div', { class: 'chat-bubble-body md', html: renderMarkdown(note) }),
-                ),
-              );
-            });
-            if (liveModel.partialText) {
-              liveBubbles.push(
-                h(
-                  'div',
-                  { class: ['chat-bubble', 'chat-bubble--agent', 'chat-bubble--streaming'] },
-                  h('div', { class: 'chat-bubble-body md', html: renderMarkdown(liveModel.partialText) }),
-                ),
-              );
-            }
+          if (emptyMode !== 'loading') {
+            emptyMode = 'loading';
+            renderedTurnSigs = [];
+            renderedTurnNodes = [];
+            lastLiveSig = '';
+            turnsListEl.replaceChildren?.();
+            liveTurnsEl.replaceChildren?.();
+            mount(transcriptEl, h('div', { class: 'empty' }, 'Loading…'));
+            transcriptChanged = true;
           }
-          mount(
-            transcriptEl,
-            h(
-              'div',
-              { class: 'chat-modal-turns' },
-              ...turns.map((t) => {
-                const isUser = t?.role === 'user';
-                const timeText = formatTurnTime(t);
-                return h(
-                  'div',
-                  { class: ['chat-bubble', isUser ? 'chat-bubble--user' : 'chat-bubble--agent'] },
-                  timeText ? h('div', { class: 'chat-bubble-meta' }, h('span', { class: 'chat-bubble-time' }, timeText)) : null,
-                  h('div', { class: 'chat-bubble-body md', html: renderMarkdown(t?.text ?? '') }),
+        } else if (turns.length === 0 && !hasStreamingContent) {
+          if (emptyMode !== 'empty') {
+            emptyMode = 'empty';
+            renderedTurnSigs = [];
+            renderedTurnNodes = [];
+            lastLiveSig = '';
+            turnsListEl.replaceChildren?.();
+            liveTurnsEl.replaceChildren?.();
+            mount(transcriptEl, h('div', { class: 'empty' }, 'No messages yet.'));
+            transcriptChanged = true;
+          }
+        } else {
+          emptyMode = null;
+          if (transcriptEl.childNodes?.[0] !== turnsListEl || transcriptEl.childNodes?.[1] !== liveTurnsEl) {
+            transcriptEl.replaceChildren?.(turnsListEl, liveTurnsEl);
+            transcriptChanged = true;
+          }
+          if (reconcileTurns(turns)) {
+            transcriptChanged = true;
+          }
+          const liveSig = liveModel
+            ? JSON.stringify({ notes: liveModel.notes, partialText: liveModel.partialText })
+            : '';
+          if (liveSig !== lastLiveSig && !hasActiveSelectionIn(doc, liveTurnsEl)) {
+            lastLiveSig = liveSig;
+            transcriptChanged = true;
+            const liveBubbles = [];
+            if (liveModel) {
+              liveModel.notes.forEach((note, idx) => {
+                const isDim = Boolean(liveModel.partialText) || idx < liveModel.notes.length - 1;
+                liveBubbles.push(
+                  h(
+                    'div',
+                    { class: ['chat-bubble', 'chat-bubble--agent', 'chat-bubble--streaming', isDim ? 'is-dim' : ''] },
+                    h('div', { class: 'chat-bubble-body md', html: renderMarkdown(note) }),
+                  ),
                 );
-              }),
-              ...liveBubbles,
-            ),
-          );
+              });
+              if (liveModel.partialText) {
+                liveBubbles.push(
+                  h(
+                    'div',
+                    { class: ['chat-bubble', 'chat-bubble--agent', 'chat-bubble--streaming'] },
+                    h('div', { class: 'chat-bubble-body md', html: renderMarkdown(liveModel.partialText) }),
+                  ),
+                );
+              }
+            }
+            liveTurnsEl.replaceChildren?.(...liveBubbles);
+          }
         }
 
-        if (typeof transcriptEl.scrollHeight === 'number') {
-          // Stick to the bottom on first paint and whenever the user is already there;
-          // otherwise keep the exact scroll position so reading older turns isn't yanked down.
-          transcriptEl.scrollTop = atBottom || initialLoad ? transcriptEl.scrollHeight : prevScrollTop;
+        if ((transcriptChanged || initialLoad) && typeof transcriptEl.scrollHeight === 'number') {
+          if (!hasActiveSelectionIn(doc, transcriptEl)) {
+            // Stick to the bottom on first paint and whenever the user is already there;
+            // otherwise keep the exact scroll position so reading older turns isn't yanked down.
+            transcriptEl.scrollTop = atBottom || initialLoad ? transcriptEl.scrollHeight : prevScrollTop;
+          }
         }
         initialLoad = false;
 
         renderActivity(liveModel);
 
-        if (Array.isArray(queue) && queue.length > 0) {
-          const preview = String(queue[0]?.prompt ?? queue[0] ?? '').trim();
-          mount(
-            queueEl,
-            h(
-              'div',
-              { class: 'chat-modal-queue-bar' },
-              h('span', { class: 'chat-modal-queue-badge' }, `Queued (${queue.length})`),
-              preview ? h('span', { class: 'chat-modal-queue-preview' }, preview) : null,
-            ),
-          );
-        } else {
-          queueEl.replaceChildren?.();
+        const queueSig = Array.isArray(queue) && queue.length > 0 ? JSON.stringify(queue) : '';
+        if (queueSig !== lastQueueSig) {
+          lastQueueSig = queueSig;
+          if (queueSig) {
+            const preview = String(queue[0]?.prompt ?? queue[0] ?? '').trim();
+            mount(
+              queueEl,
+              h(
+                'div',
+                { class: 'chat-modal-queue-bar' },
+                h('span', { class: 'chat-modal-queue-badge' }, `Queued (${queue.length})`),
+                preview ? h('span', { class: 'chat-modal-queue-preview' }, preview) : null,
+              ),
+            );
+          } else {
+            queueEl.replaceChildren?.();
+          }
         }
 
         const pending = filterApprovals(approvals, sessionId);
-        if (pending.length === 0) {
-          approvalsEl.replaceChildren?.();
-        } else {
-          mount(
-            approvalsEl,
-            h(
-              'div',
-              { class: 'chat-modal-approvals-list' },
-              ...pending.map((a) =>
-                renderApprovalCard(h, a, {
-                  className: 'chat-modal-approval',
-                  onAnswer: (ap, allow, always) => void answer(ap, allow, always),
-                }),
+        const approvalsSig = JSON.stringify(pending);
+        if (approvalsSig !== lastApprovalsSig) {
+          lastApprovalsSig = approvalsSig;
+          if (pending.length === 0) {
+            approvalsEl.replaceChildren?.();
+          } else {
+            mount(
+              approvalsEl,
+              h(
+                'div',
+                { class: 'chat-modal-approvals-list' },
+                ...pending.map((a) =>
+                  renderApprovalCard(h, a, {
+                    className: 'chat-modal-approval',
+                    onAnswer: (ap, allow, always) => void answer(ap, allow, always),
+                  }),
+                ),
               ),
-            ),
-          );
+            );
+          }
         }
 
-        errorEl.replaceChildren?.(...(error ? [doc.createTextNode(String(error))] : []));
+        const nextError = error ? String(error) : '';
+        if (nextError !== lastErrorSig) {
+          lastErrorSig = nextError;
+          errorEl.replaceChildren?.(...(nextError ? [doc.createTextNode(nextError)] : []));
+        }
 
         const running = Boolean(session && isRunning(session.status));
-        stopSlot.replaceChildren?.(...(running ? [stopBtn] : []));
-        sendBtn.disabled = Boolean(sending);
-        sendBtn.replaceChildren?.(doc.createTextNode(sending ? 'Sending…' : 'Send'));
-        if (sending) sendBtn.setAttribute?.('disabled', '');
-        else sendBtn.removeAttribute?.('disabled');
+        if (running !== lastRunning) {
+          lastRunning = running;
+          stopSlot.replaceChildren?.(...(running ? [stopBtn] : []));
+        }
+        const isSending = Boolean(sending);
+        if (isSending !== lastSending) {
+          lastSending = isSending;
+          sendBtn.disabled = isSending;
+          sendBtn.replaceChildren?.(doc.createTextNode(isSending ? 'Sending…' : 'Send'));
+          if (isSending) sendBtn.setAttribute?.('disabled', '');
+          else sendBtn.removeAttribute?.('disabled');
+        }
       });
     };
 

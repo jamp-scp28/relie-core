@@ -13,6 +13,10 @@ const HTML_ENTITIES = {
   "'": '&#39;',
 };
 
+const FENCE_OPEN_RE = /^```([^\s`]*)(?:\s+[^`]*)?$/;
+const HR_RE = /^\s*(?:[-*_]\s*){3,}$/;
+const HEADING_RE = /^(#{1,6})\s+(.*)$/;
+
 /**
  * Escape HTML special characters so untrusted text cannot inject markup.
  * @param {unknown} str
@@ -34,6 +38,53 @@ function isSafeUrl(raw) {
   return scheme === 'http' || scheme === 'https' || scheme === 'mailto' || scheme === 'file';
 }
 
+function replaceMarkdownLinks(str, onLink) {
+  let result = '';
+  let pos = 0;
+  while (pos < str.length) {
+    const mid = str.indexOf('](', pos);
+    if (mid === -1) {
+      result += str.slice(pos);
+      break;
+    }
+    const open = str.lastIndexOf('[', mid - 1);
+    const prevClose = str.lastIndexOf(']', mid - 1);
+    if (open < pos || prevClose > open || mid === open + 1) {
+      result += str.slice(pos, mid + 2);
+      pos = mid + 2;
+      continue;
+    }
+    const urlStart = mid + 2;
+    let j = urlStart;
+    let depth = 1;
+    let valid = true;
+    while (j < str.length && depth > 0) {
+      const ch = str[j];
+      if (ch === '(') {
+        depth += 1;
+      } else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) break;
+      } else if (/\s/.test(ch) || ch === '\x00') {
+        valid = false;
+        break;
+      }
+      j += 1;
+    }
+    if (!valid || depth !== 0 || j === urlStart) {
+      result += str.slice(pos, mid + 2);
+      pos = mid + 2;
+      continue;
+    }
+    const label = str.slice(open + 1, mid);
+    const url = str.slice(urlStart, j);
+    result += str.slice(pos, open);
+    result += onLink(label, url);
+    pos = j + 1;
+  }
+  return result;
+}
+
 /**
  * Render inline markdown (code spans, links, bold, italic, strikethrough) from plain text.
  * Escapes all HTML first.
@@ -53,8 +104,8 @@ export function renderInline(text) {
 
   let out = escapeHtml(withPlaceholders);
 
-  // Links: [label](url) — allow one level of balanced parentheses in URLs
-  out = out.replace(/\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (_, label, url) => {
+  // Links: [label](url) — linear balanced-parenthesis scan (avoids ReDoS on streaming/unclosed URLs)
+  out = replaceMarkdownLinks(out, (label, url) => {
     const rawUrl = url
       .replace(/&amp;/g, '&')
       .replace(/&#39;/g, "'")
@@ -146,7 +197,7 @@ export function stripHiddenTags(markdown) {
   };
 
   while (i < lines.length) {
-    if (/^```[^\s`]*\s*$/.test(lines[i])) {
+    if (FENCE_OPEN_RE.test(lines[i])) {
       flushText();
       const fenceLines = [lines[i]];
       i += 1;
@@ -193,7 +244,7 @@ export function renderMarkdown(markdown, { hideProtocolTags = true } = {}) {
     }
 
     // Fenced code block
-    const fenceMatch = /^```([^\s`]*)\s*$/.exec(line);
+    const fenceMatch = FENCE_OPEN_RE.exec(line);
     if (fenceMatch) {
       const lang = fenceMatch[1];
       const codeLines = [];
@@ -209,17 +260,18 @@ export function renderMarkdown(markdown, { hideProtocolTags = true } = {}) {
     }
 
     // Horizontal rule
-    if (/^(?:\s*[-*_]\s*){3,}$/.test(line)) {
+    if (HR_RE.test(line)) {
       blocks.push('<hr>');
       i++;
       continue;
     }
 
     // ATX Heading
-    const headingMatch = /^(#{1,6})\s+(.+?)\s*#*$/.exec(line);
+    const headingMatch = HEADING_RE.exec(line);
     if (headingMatch) {
       const level = headingMatch[1].length;
-      blocks.push(`<h${level}>${renderInline(headingMatch[2])}</h${level}>`);
+      const headingText = headingMatch[2].replace(/\s*#*$/, '').trim();
+      blocks.push(`<h${level}>${renderInline(headingText)}</h${level}>`);
       i++;
       continue;
     }
@@ -282,21 +334,21 @@ export function renderMarkdown(markdown, { hideProtocolTags = true } = {}) {
       continue;
     }
 
-    // Paragraph (consume until blank line or block start)
+    // Paragraph (always consume at least the current line so partial/malformed lines cannot loop)
     const paraLines = [];
-    while (
+    do {
+      paraLines.push(lines[i].trim());
+      i++;
+    } while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^```/.test(lines[i]) &&
-      !/^(#{1,6})\s+/.test(lines[i]) &&
+      !FENCE_OPEN_RE.test(lines[i]) &&
+      !HEADING_RE.test(lines[i]) &&
       !/^\s*>\s?/.test(lines[i]) &&
       !/^\s*[-*+]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i]) &&
-      !/^(?:\s*[-*_]\s*){3,}$/.test(lines[i])
-    ) {
-      paraLines.push(lines[i].trim());
-      i++;
-    }
+      !HR_RE.test(lines[i])
+    );
     blocks.push(`<p>${paraLines.map(renderInline).join(' ')}</p>`);
   }
 

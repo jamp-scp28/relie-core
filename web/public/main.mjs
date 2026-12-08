@@ -2210,6 +2210,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   };
 
   const onKeyDown = (e) => {
+    if (doc?.querySelector?.('.modal-backdrop')) return;
     const st = store.getState();
     const ctrl = e.ctrlKey || e.metaKey;
     const key = String(e.key ?? '');
