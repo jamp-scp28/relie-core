@@ -1011,14 +1011,14 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
             h(
               'div',
               { class: 'goal-progress-head' },
-              h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } }, svgIcon('target', 13), 'GOAL VIEW'),
+              h('span', { class: 'goal-progress-label' }, svgIcon('target', 13), 'GOAL VIEW'),
               h('span', null, `Overall Progress: ${pct}%`),
             ),
             h('div', { class: 'goal-progress-track' }, h('div', { class: 'goal-progress-fill', style: { width: `${pct}%` } })),
           ),
           h(
             'section',
-            { class: 'goal-card is-active' },
+            { class: 'goal-card' },
             h(
               'div',
               { class: 'goal-card-head' },

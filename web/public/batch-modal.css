@@ -1,36 +1,49 @@
 /* Batch & Gate modals: Aether manifest, approval gate row, status badges, wave task cards, and gate diff viewer */
 
 :root {
-  --batch-emerald: #047857;
-  --batch-emerald-solid: #10b981;
-  --batch-on-emerald: #041e15;
-  --batch-emerald-bg: rgba(16, 185, 129, 0.14);
-  --batch-emerald-border: rgba(16, 185, 129, 0.42);
-  --batch-amber: #b45309;
-  --batch-amber-bg: rgba(245, 158, 11, 0.16);
-  --batch-amber-border: rgba(245, 158, 11, 0.42);
-  --batch-blue: #1d4ed8;
-  --batch-blue-bg: rgba(59, 130, 246, 0.15);
-  --batch-blue-border: rgba(59, 130, 246, 0.38);
-  --batch-red: #b91c1c;
-  --batch-red-bg: rgba(248, 113, 113, 0.16);
-  --batch-red-border: rgba(248, 113, 113, 0.42);
-  --batch-violet: #6d28d9;
-  --batch-violet-bg: rgba(139, 92, 246, 0.16);
-  --batch-violet-border: rgba(139, 92, 246, 0.38);
+  --batch-emerald: #006947;
+  --batch-emerald-solid: #00855B;
+  --batch-on-emerald: #FFFFFF;
+  --batch-emerald-bg: rgba(0, 105, 71, 0.12);
+  --batch-emerald-border: rgba(0, 105, 71, 0.35);
+  --batch-amber: #9A4D00;
+  --batch-amber-bg: rgba(217, 119, 6, 0.14);
+  --batch-amber-border: rgba(217, 119, 6, 0.42);
+  --batch-blue: #0058BE;
+  --batch-blue-bg: rgba(0, 88, 190, 0.12);
+  --batch-blue-border: rgba(0, 88, 190, 0.35);
+  --batch-red: #BA1A1A;
+  --batch-red-bg: rgba(186, 26, 26, 0.12);
+  --batch-red-border: rgba(186, 26, 26, 0.35);
+  --batch-violet: #6B38D4;
+  --batch-violet-bg: rgba(107, 56, 212, 0.12);
+  --batch-violet-border: rgba(107, 56, 212, 0.35);
   --batch-slate: var(--color-muted);
-  --batch-slate-bg: rgba(100, 116, 139, 0.16);
-  --batch-slate-border: rgba(100, 116, 139, 0.34);
+  --batch-slate-bg: rgba(66, 71, 84, 0.10);
+  --batch-slate-border: rgba(66, 71, 84, 0.28);
 }
 
 [data-theme="navy"] {
   --batch-emerald: #10b981;
+  --batch-emerald-solid: #10b981;
+  --batch-on-emerald: #041e15;
+  --batch-emerald-bg: rgba(16, 185, 129, 0.14);
+  --batch-emerald-border: rgba(16, 185, 129, 0.42);
   --batch-amber: #f59e0b;
+  --batch-amber-bg: rgba(245, 158, 11, 0.16);
+  --batch-amber-border: rgba(245, 158, 11, 0.42);
   --batch-blue: #81aaff;
+  --batch-blue-bg: rgba(59, 130, 246, 0.15);
+  --batch-blue-border: rgba(59, 130, 246, 0.38);
   --batch-red: #f87171;
+  --batch-red-bg: rgba(248, 113, 113, 0.16);
+  --batch-red-border: rgba(248, 113, 113, 0.42);
   --batch-violet: #d0bcff;
+  --batch-violet-bg: rgba(139, 92, 246, 0.16);
+  --batch-violet-border: rgba(139, 92, 246, 0.38);
   --batch-slate: #94a3b8;
   --batch-slate-bg: rgba(100, 116, 139, 0.18);
+  --batch-slate-border: rgba(100, 116, 139, 0.34);
 }
 
 .batch-modal-root,
@@ -302,6 +315,12 @@
   gap: 6px;
   flex-wrap: wrap;
   flex-shrink: 0;
+}
+
+.batch-task-badges .btn-small {
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 15px;
 }
 
 .batch-task-details {

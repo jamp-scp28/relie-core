@@ -400,6 +400,7 @@ export async function startWebServer({
           rawBody = await readBody(req, MAX_JSON_BYTES);
         } catch (err) {
           if (err instanceof PayloadTooLargeError) {
+            req.resume();
             sendJson(res, 413, { error: 'Payload too large' }, { ...extraHeaders, connection: 'close' });
             return;
           }

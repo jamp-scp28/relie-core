@@ -68,8 +68,8 @@
 .app-header-search input {
   width: 100%;
   height: 36px;
-  padding: 0 58px 0 32px;
-  border-radius: var(--radius-sm);
+  padding: 0 64px 0 34px;
+  border-radius: var(--radius-md);
   background: var(--color-paper);
   border: 1px solid var(--color-line);
   color: var(--color-ink);
@@ -358,6 +358,20 @@ kbd {
   color: var(--color-ink);
   font-variant-numeric: tabular-nums;
 }
+.goal-progress-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  font-size: var(--text-label-sm);
+  line-height: var(--lh-label-sm);
+  letter-spacing: 0.8px;
+  font-weight: 600;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+.goal-progress-label svg {
+  color: var(--color-azure-container);
+}
 .goal-progress-track {
   width: 100%;
   height: 8px;
@@ -610,6 +624,10 @@ button.pin:hover { color: var(--color-sun); }
   justify-content: space-between;
   gap: var(--space-sm);
 }
+.flow-toolbar > .header-row {
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}
 .flow-toolbar-left {
   display: flex;
   flex-wrap: wrap;
@@ -643,8 +661,12 @@ button.pin:hover { color: var(--color-sun); }
 .flow-legend-item.is-violet { color: var(--color-violet-text); }
 .flow-toolbar-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-xs);
+}
+.flow-pane .flow-expand-btn {
+  display: none;
 }
 .flow-head-left {
   display: flex;
@@ -1136,24 +1158,55 @@ button.pin:hover { color: var(--color-sun); }
 @keyframes flow { to { stroke-dashoffset: -22; } }
 
 @media (max-width: 1100px) {
+  .app-header,
+  .pane-header {
+    padding: 0 var(--space-md);
+    gap: var(--space-sm);
+  }
+  .app-header-search {
+    min-width: 180px;
+  }
+  .app-header-telemetry,
+  .app-header-controls .btn kbd {
+    display: none;
+  }
+  .app-header-right {
+    gap: var(--space-sm);
+  }
   .shell-grid, .shell-grid.left-closed {
-    grid-template-columns: var(--left-w, 290px) 1fr;
-    grid-template-rows: 64px 1fr auto;
+    height: 100vh;
+    overflow-x: hidden;
+    overflow-y: auto;
+    grid-template-columns: var(--left-w, 270px) minmax(0, 1fr);
+    grid-template-rows: 64px auto auto;
     grid-template-areas:
       "header header"
       "left main"
       "left side";
   }
   .shell-grid.left-closed {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-areas:
       "header"
       "main"
       "side";
   }
+  .shell-grid .pane-left {
+    position: sticky;
+    top: var(--space-lg);
+    max-height: calc(100vh - 80px);
+    align-self: start;
+  }
+  .shell-grid .flow-pane {
+    min-height: 0;
+    overflow: visible;
+  }
+  .shell-grid .side-out {
+    overflow-y: visible;
+  }
   .shell-grid[data-view="session"],
   .shell-grid[data-view="session"].left-closed {
-    grid-template-rows: 64px 1fr 40% 30%;
+    grid-template-rows: 64px minmax(420px, 1fr) 40% 30%;
     grid-template-areas:
       "header header"
       "left main"

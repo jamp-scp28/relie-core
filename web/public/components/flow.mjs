@@ -228,9 +228,9 @@ export function OrchestratorNode({ id, data = {} }) {
     {
       className: 'flow-node',
       'data-node-id': id,
-      'data-node-kind': data?.kind || 'session_running',
+      'data-node-kind': styleKind || 'session_running',
       style: {
-        background: '#111A2B',
+        background: 'var(--color-sheet, #111A2B)',
         border: `1px ${st.dashed ? 'dashed' : 'solid'} ${st.border}`,
         borderRadius: '10px',
         boxShadow: st.glow,
@@ -268,8 +268,8 @@ export function OrchestratorNode({ id, data = {} }) {
               className: 'flow-node-icon',
               'data-icon': iconName,
               style: {
-                background: st.iconBg,
-                color: st.iconColor,
+                background: `var(--flow-icon-bg, ${st.iconBg})`,
+                color: `var(--flow-icon-color, ${st.iconColor})`,
                 width: '26px',
                 height: '26px',
                 borderRadius: '6px',
@@ -290,7 +290,6 @@ export function OrchestratorNode({ id, data = {} }) {
                 {
                   key: 'title',
                   className: 'flow-node-title',
-                  style: { color: '#F1F5F9', fontSize: '11px', fontWeight: 600, lineHeight: '14px' },
                 },
                 data?.title ?? '',
               ),
@@ -299,7 +298,6 @@ export function OrchestratorNode({ id, data = {} }) {
                 {
                   key: 'sub',
                   className: 'flow-node-subtitle',
-                  style: { color: '#94A3B8', fontSize: '10px', lineHeight: '13px' },
                 },
                 data?.subtitle ?? '',
               ),
@@ -313,7 +311,6 @@ export function OrchestratorNode({ id, data = {} }) {
             {
               key: 'foot',
               className: 'flow-node-footer',
-              style: { borderTop: '1px solid #1F2A3D' },
             },
             [
               e(
@@ -322,8 +319,8 @@ export function OrchestratorNode({ id, data = {} }) {
                   key: 'badge',
                   className: 'flow-node-badge',
                   style: {
-                    background: st.badgeBg,
-                    color: st.badgeText,
+                    background: `var(--flow-badge-bg, ${st.badgeBg})`,
+                    color: `var(--flow-badge-text, ${st.badgeText})`,
                     fontSize: '9px',
                     fontWeight: 600,
                     padding: '1px 6px',
@@ -336,7 +333,7 @@ export function OrchestratorNode({ id, data = {} }) {
                 ? null
                 : e(
                     'span',
-                    { key: 'hint', className: 'flow-node-hint', style: { color: '#64748B', fontSize: '9px' } },
+                    { key: 'hint', className: 'flow-node-hint' },
                     data?.hint ?? 'Open',
                   ),
             ],
@@ -377,13 +374,6 @@ export function OrchestratorNode({ id, data = {} }) {
             {
               key: 'bar-wrap',
               className: 'flow-node-progress',
-              style: {
-                height: '2px',
-                background: '#1F2A3D',
-                borderRadius: '9999px',
-                marginTop: '5px',
-                overflow: 'hidden',
-              },
             },
             e('div', {
               className: 'flow-node-progress-bar',
@@ -435,6 +425,9 @@ function createFlowApp({ React, rawRF, ReactFlow }) {
     const onActionRef = useRef(onAction);
     onActionRef.current = onAction;
 
+    const rfRef = useRef(null);
+    const prevNodeSigRef = useRef('');
+
     const stableAction = useCallback((ref, id) => {
       onActionRef.current?.(ref, id);
     }, []);
@@ -444,7 +437,25 @@ function createFlowApp({ React, rawRF, ReactFlow }) {
     }, []);
 
     useEffect(() => {
-      setNodes(normalizeNodes(rawNodes));
+      const normalized = normalizeNodes(rawNodes);
+      setNodes(normalized);
+      const sig = normalized.map((n) => n.id).join('|');
+      if (sig && sig !== prevNodeSigRef.current) {
+        prevNodeSigRef.current = sig;
+        const fit = () => {
+          try {
+            rfRef.current?.fitView?.({ padding: 0.14 });
+          } catch {
+            // ignore in headless/mock environments
+          }
+        };
+        const raf = globalThis.requestAnimationFrame ?? ((fn) => setTimeout(fn, 16));
+        raf(fit);
+        const t = setTimeout(fit, 90);
+        t.unref?.();
+        return () => clearTimeout(t);
+      }
+      return undefined;
     }, [rawNodes, setNodes]);
 
     useEffect(() => {
@@ -494,6 +505,14 @@ function createFlowApp({ React, rawRF, ReactFlow }) {
               key: isExpanded ? 'rf-expanded' : 'rf-inline',
               nodes,
               edges,
+              onInit: (inst) => {
+                if (!isExpanded) rfRef.current = inst;
+                try {
+                  inst?.fitView?.({ padding: 0.14 });
+                } catch {
+                  // ignore
+                }
+              },
               onNodesChange,
               onEdgesChange,
               onNodeClick: handleNodeClick,
@@ -505,7 +524,7 @@ function createFlowApp({ React, rawRF, ReactFlow }) {
               proOptions: { hideAttribution: true },
             },
             [
-              e(Background, { key: 'bg', variant: 'dots', gap: 18, size: 1, color: '#1F2A3D' }),
+              e(Background, { key: 'bg', variant: 'dots', gap: 18, size: 1, color: 'var(--color-line, #1F2A3D)' }),
               e(Controls, { key: 'ctrl', showInteractive: false }),
             ],
           ),

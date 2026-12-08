@@ -21,9 +21,10 @@ import { buildRequest, createOmnibar, cycle, emptyDraft, loadDraft, resolveOmnib
 
 function createMockDocument() {
   class MockNode {
-    constructor(nodeType, tagName = null) {
+    constructor(nodeType, tagName = null, namespaceURI = null) {
       this.nodeType = nodeType;
       this.tagName = tagName;
+      this.namespaceURI = namespaceURI;
       this.childNodes = [];
       this.attributes = {};
       this.style = {};
@@ -56,6 +57,7 @@ function createMockDocument() {
 
   return {
     createElement: (tag) => new MockNode(1, tag.toUpperCase()),
+    createElementNS: (ns, tag) => new MockNode(1, tag, ns),
     createTextNode: (text) => {
       const n = new MockNode(3);
       n.textContent = String(text);
@@ -130,6 +132,16 @@ describe('web/public/lib/h.mjs', () => {
       const p = h('p', 'hello');
       assert.equal(p.tagName, 'P');
       assert.equal(p.childNodes[0].textContent, 'hello');
+    });
+  });
+
+  it('creates SVG elements in the SVG namespace and sets class via setAttribute', () => {
+    withMockDocument(() => {
+      const svg = h('svg', { class: 'icon', viewBox: '0 0 24 24' }, h('path', { d: 'M0 0' }));
+      assert.equal(svg.namespaceURI, 'http://www.w3.org/2000/svg');
+      assert.equal(svg.attributes.class, 'icon');
+      assert.equal(svg.className, '');
+      assert.equal(svg.childNodes[0].namespaceURI, 'http://www.w3.org/2000/svg');
     });
   });
 });
