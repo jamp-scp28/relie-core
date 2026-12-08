@@ -200,6 +200,13 @@ describe('web/public/lib/markdown.mjs', () => {
     assert.ok(!unsafeData.includes('<a '));
   });
 
+  it('keeps underscores and asterisks inside link URLs literal', () => {
+    const out = renderInline('see [ledger](src/app/loop_ledger_v2.mjs) and [q](https://x.io/a*b*c)');
+    assert.ok(out.includes('href="src/app/loop_ledger_v2.mjs"'), out);
+    assert.ok(out.includes('href="https://x.io/a*b*c"'), out);
+    assert.ok(!out.includes('<em>'), out);
+  });
+
   it('renders headings, lists, blockquotes, and tables', () => {
     const md = [
       '# Title',

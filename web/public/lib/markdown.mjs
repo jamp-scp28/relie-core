@@ -64,7 +64,10 @@ export function renderInline(text) {
     if (!isSafeUrl(rawUrl)) {
       return label;
     }
-    return `<a href="${escapeHtml(rawUrl)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    // Hold the anchor as a placeholder so the emphasis passes below cannot rewrite `_`/`*` inside the href.
+    const idx = codeSpans.length;
+    codeSpans.push(`<a href="${escapeHtml(rawUrl)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    return `\x00CODE${idx}\x00`;
   });
 
   // Bold, italic, strikethrough
