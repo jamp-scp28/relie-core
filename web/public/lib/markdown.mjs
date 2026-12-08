@@ -1,0 +1,221 @@
+/**
+ * Zero-dependency Markdown -> safe HTML renderer.
+ * Always escapes raw HTML characters before applying markdown formatting and
+ * blocks unsafe URL schemes (e.g. javascript:, data:, vbscript:).
+ */
+
+const HTML_ESCAPE_RE = /[&<>"']/g;
+const HTML_ENTITIES = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+};
+
+/**
+ * Escape HTML special characters so untrusted text cannot inject markup.
+ * @param {unknown} str
+ * @returns {string}
+ */
+export function escapeHtml(str) {
+  return String(str ?? '').replace(HTML_ESCAPE_RE, (ch) => HTML_ENTITIES[ch]);
+}
+
+function isSafeUrl(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/') || trimmed.startsWith('./') || trimmed.startsWith('../') || trimmed.startsWith('#')) {
+    return true;
+  }
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed);
+  if (!schemeMatch) return true;
+  const scheme = schemeMatch[1].toLowerCase();
+  return scheme === 'http' || scheme === 'https' || scheme === 'mailto' || scheme === 'file';
+}
+
+/**
+ * Render inline markdown (code spans, links, bold, italic, strikethrough) from plain text.
+ * Escapes all HTML first.
+ * @param {string} text
+ * @returns {string}
+ */
+export function renderInline(text) {
+  const input = String(text ?? '');
+  const codeSpans = [];
+
+  // Extract inline code spans before escaping/formatting so inner markers stay literal.
+  const withPlaceholders = input.replace(/`([^`\n]+)`/g, (_, code) => {
+    const idx = codeSpans.length;
+    codeSpans.push(`<code>${escapeHtml(code)}</code>`);
+    return `\x00CODE${idx}\x00`;
+  });
+
+  let out = escapeHtml(withPlaceholders);
+
+  // Links: [label](url) — allow one level of balanced parentheses in URLs
+  out = out.replace(/\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (_, label, url) => {
+    const rawUrl = url
+      .replace(/&amp;/g, '&')
+      .replace(/&#39;/g, "'")
+      .replace(/&quot;/g, '"')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>');
+    if (!isSafeUrl(rawUrl)) {
+      return label;
+    }
+    return `<a href="${escapeHtml(rawUrl)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+  });
+
+  // Bold, italic, strikethrough
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+  out = out.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+  out = out.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+  out = out.replace(/(^|[^_])_([^_\n]+)_(?!_)/g, '$1<em>$2</em>');
+
+  // Restore code spans
+  out = out.replace(/\x00CODE(\d+)\x00/g, (_, idx) => codeSpans[Number(idx)] ?? '');
+
+  return out;
+}
+
+function splitTableRow(line) {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map((cell) => cell.trim());
+}
+
+function isTableSeparator(line) {
+  const cells = splitTableRow(line);
+  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+}
+
+/**
+ * Render a Markdown document into safe HTML wrapped in `<div class="md">...</div>` or raw blocks.
+ * @param {string} markdown
+ * @returns {string}
+ */
+export function renderMarkdown(markdown) {
+  const lines = String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const blocks = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Blank line
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    // Fenced code block
+    const fenceMatch = /^```([^\s`]*)\s*$/.exec(line);
+    if (fenceMatch) {
+      const lang = fenceMatch[1];
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      const cls = lang ? ` class="language-${escapeHtml(lang)}"` : '';
+      blocks.push(`<pre><code${cls}>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(?:\s*[-*_]\s*){3,}$/.test(line)) {
+      blocks.push('<hr>');
+      i++;
+      continue;
+    }
+
+    // ATX Heading
+    const headingMatch = /^(#{1,6})\s+(.+?)\s*#*$/.exec(line);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      blocks.push(`<h${level}>${renderInline(headingMatch[2])}</h${level}>`);
+      i++;
+      continue;
+    }
+
+    // Blockquote
+    if (/^\s*>\s?/.test(line)) {
+      const quoteLines = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      blocks.push(`<blockquote><p>${quoteLines.map(renderInline).join('<br>')}</p></blockquote>`);
+      continue;
+    }
+
+    // Table
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+        rows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      const ths = headers.map((h) => `<th>${renderInline(h)}</th>`).join('');
+      const trs = rows
+        .map((r) => `<tr>${headers.map((_, idx) => `<td>${renderInline(r[idx] ?? '')}</td>`).join('')}</tr>`)
+        .join('');
+      blocks.push(`<table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`);
+      continue;
+    }
+
+    // Unordered list (with optional task checkboxes)
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const text = lines[i].replace(/^\s*[-*+]\s+/, '');
+        const taskMatch = /^\[([ xX])\]\s+(.*)$/.exec(text);
+        if (taskMatch) {
+          const checked = taskMatch[1].toLowerCase() === 'x' ? ' checked' : '';
+          items.push(`<li><input type="checkbox" disabled${checked}>${renderInline(taskMatch[2])}</li>`);
+        } else {
+          items.push(`<li>${renderInline(text)}</li>`);
+        }
+        i++;
+      }
+      blocks.push(`<ul>${items.join('')}</ul>`);
+      continue;
+    }
+
+    // Ordered list
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const text = lines[i].replace(/^\s*\d+\.\s+/, '');
+        items.push(`<li>${renderInline(text)}</li>`);
+        i++;
+      }
+      blocks.push(`<ol>${items.join('')}</ol>`);
+      continue;
+    }
+
+    // Paragraph (consume until blank line or block start)
+    const paraLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^```/.test(lines[i]) &&
+      !/^(#{1,6})\s+/.test(lines[i]) &&
+      !/^\s*>\s?/.test(lines[i]) &&
+      !/^\s*[-*+]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !/^(?:\s*[-*_]\s*){3,}$/.test(lines[i])
+    ) {
+      paraLines.push(lines[i].trim());
+      i++;
+    }
+    blocks.push(`<p>${paraLines.map(renderInline).join(' ')}</p>`);
+  }
+
+  return blocks.join('\n');
+}
