@@ -11,8 +11,11 @@ import {
 import { getBatch } from '../infra/db/batches.mjs';
 import {
   LOOP_PROGRESS_SOURCES,
+  clearLoopProgress,
   ensureLoopProgressSchema,
   listLoopProgress,
+  normalizeStepNotes,
+  normalizeStepSubtasks,
   upsertLoopProgress,
 } from '../infra/db/loop-progress.mjs';
 import { getGoalLoop, getLoopTemplate } from '../infra/db/loops.mjs';
@@ -156,11 +159,25 @@ function cloneRefs(refs) {
   };
 }
 
-function buildRefsPatch({ refs, sessionId, batchId, prUrl } = {}) {
+/** Notes (`notes` array or a single `note`) and subtasks an agent attached to a progress entry. */
+function extractDetails(entry) {
+  if (!entry || typeof entry !== 'object') return { notes: [], subtasks: [] };
+  return {
+    notes: normalizeStepNotes([
+      ...normalizeStepNotes(entry.notes),
+      ...normalizeStepNotes(entry.note),
+    ]),
+    subtasks: normalizeStepSubtasks(entry.subtasks ?? entry.subTasks ?? entry.tasks),
+  };
+}
+
+function buildRefsPatch({ refs, sessionId, batchId, prUrl, notes, subtasks } = {}) {
   const out = {};
   const sessions = [];
   const batches = [];
   let nextPrUrl;
+  if (Array.isArray(notes) && notes.length) out.notes = notes;
+  if (Array.isArray(subtasks) && subtasks.length) out.subtasks = subtasks;
 
   if (refs && typeof refs === 'object' && !Array.isArray(refs)) {
     if (Array.isArray(refs.sessions)) sessions.push(...refs.sessions);
@@ -246,6 +263,8 @@ export function getLoopLedger(db, goalId) {
       ...item,
       status,
       refs,
+      notes: normalizeStepNotes(row?.refs?.notes),
+      subtasks: normalizeStepSubtasks(row?.refs?.subtasks),
       retired,
     };
   });
@@ -514,11 +533,14 @@ export function applyProgressUpdates(db, goalId, updates, options = {}) {
     if (!key) continue;
     const prev = extraByKey.get(key) ?? {};
     const statusToken = normalizeStatusToken(entry.status ?? entry.state ?? entry.outcome);
+    const details = extractDetails(entry);
     const refsPatch = buildRefsPatch({
       refs: entry.refs && typeof entry.refs === 'object' && !Array.isArray(entry.refs) ? entry.refs : undefined,
       sessionId: entry.sessionId,
       batchId: entry.batchId,
       prUrl: entry.prUrl,
+      notes: details.notes,
+      subtasks: details.subtasks,
     });
     extraByKey.set(key, {
       ...prev,
@@ -535,6 +557,8 @@ export function applyProgressUpdates(db, goalId, updates, options = {}) {
               batches: [...(prev.refs?.batches ?? []), ...(refsPatch.batches ?? [])],
               prUrl: refsPatch.prUrl ?? prev.refs?.prUrl,
             },
+            notes: [...(prev.refs?.notes ?? []), ...(refsPatch.notes ?? [])],
+            subtasks: [...(prev.refs?.subtasks ?? []), ...(refsPatch.subtasks ?? [])],
           })
         : prev.refs,
     });
@@ -600,4 +624,34 @@ export function applyProgressUpdates(db, goalId, updates, options = {}) {
   }
 
   return results;
+}
+
+/**
+ * Copies the attached template's steps into `loop_progress` as the goal's own checklist
+ * (status `pending`, source `template`). Existing rows are kept, so it is safe to call again.
+ * With `reset: true` the goal's previous rows are dropped first (a loop was replaced).
+ * Returns the resulting ledger.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number | string} goalId
+ * @param {{ reset?: boolean, now?: string }} [options]
+ */
+export function seedLoopLedger(db, goalId, { reset = false, now } = {}) {
+  ensureLoopProgressSchema(db);
+  if (reset) clearLoopProgress(db, goalId);
+  const existing = new Set(listLoopProgress(db, goalId).map((row) => row.stepKey));
+  for (const step of normalizeTemplateSteps(readGoalTemplateSteps(db, goalId))) {
+    if (existing.has(step.key)) continue;
+    upsertLoopProgress(db, goalId, step.key, {
+      status: 'pending',
+      title: step.title,
+      source: 'template',
+      ...(now !== undefined ? { now } : {}),
+    });
+  }
+  return getLoopLedger(db, goalId);
+}
+
+/** Drops the goal's loop progress (its loop was detached). */
+export function clearLoopLedger(db, goalId) {
+  return clearLoopProgress(db, goalId);
 }

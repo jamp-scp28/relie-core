@@ -836,17 +836,16 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
     try {
       await flush(40);
 
-      // No loop: the picker sits above the spec card and the row has no step label.
-      const select = root.querySelector('.loop-panel-select');
-      assert.ok(select, 'attach picker rendered');
+      // No loop: attach buttons sit right under Status & Progress and the row has no step label.
+      const attach = root.querySelector('.loop-panel-attach');
+      assert.ok(attach, 'attach button rendered');
       const stack = root.querySelector('.loop-panel').parentNode.children;
       const panelAt = stack.indexOf(root.querySelector('.loop-panel'));
-      assert.ok(stack[panelAt + 1].textContent.includes('Goal Spec & Notes'));
-      assert.ok(select.textContent.includes('Ship it (3 steps)'), select.textContent);
+      assert.ok(stack[panelAt - 1].textContent.includes('Status & Progress'));
+      assert.ok(attach.textContent.includes('Attach Ship it (3 steps)'), attach.textContent);
       assert.ok(!rowText().includes('step '), rowText());
 
-      select.value = '4';
-      select.dispatchEvent(new shim.DomEvent('change'));
+      attach.click();
       await flush(40);
       assert.deepEqual(sent('POST', '/api/goals/30/loop').map((r) => r.body), [{ templateId: 4 }]);
       assert.equal(root.querySelector('.loop-panel-name').textContent, 'Ship it');
@@ -858,14 +857,23 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       assert.ok(root.querySelector('.loop-panel-reason'), 'detail reloaded after pause');
 
       panelButton('Resume').click();
+      await flush(10);
+      assert.equal(sent('POST', '/api/goals/30/resume').length, 0, 'resume asks for optional instructions first');
+      const instructions = shim.doc.querySelector('.confirm-modal-textarea');
+      assert.ok(instructions, 'multi-line instructions field');
+      instructions.value = '  Skip docs, focus on tests  ';
+      shim.doc.querySelector('.confirm-modal-confirm').click();
       await flush(40);
-      assert.equal(sent('POST', '/api/goals/30/resume').length, 1);
+      assert.deepEqual(sent('POST', '/api/goals/30/resume').map((r) => r.body), [{ instructions: 'Skip docs, focus on tests' }]);
       assert.equal(root.querySelector('.loop-panel-reason'), null);
 
       panelButton('Detach').click();
+      await flush(10);
+      assert.equal(sent('DELETE', '/api/goals/30/loop').length, 0, 'detach asks first');
+      shim.doc.querySelector('.confirm-modal-confirm').click();
       await flush(40);
       assert.equal(sent('DELETE', '/api/goals/30/loop').length, 1);
-      assert.ok(root.querySelector('.loop-panel-select'), 'picker is back after detach');
+      assert.ok(root.querySelector('.loop-panel-attach'), 'attach buttons are back after detach');
       assert.ok(!rowText().includes('step '), rowText());
     } finally {
       destroy();

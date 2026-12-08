@@ -5,6 +5,7 @@ import { createStore } from './lib/store.mjs';
 import { buildFlowGraph } from './lib/flow-graph.mjs';
 import { mountFlow } from './components/flow.mjs';
 import { openChatModal, openSpawnModal } from './components/chat-modal.mjs';
+import { renderApprovalCard } from './components/approval-card.mjs';
 import { renderLoopPanel, stepLabel } from './components/loop-panel.mjs';
 import { openConfirmModal } from './components/modal.mjs';
 import { openBatchModal, openGateModal } from './components/batch-modal.mjs';
@@ -665,6 +666,58 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
     await Promise.all([loadSnapshot(), loadGoal()]);
     store.setState({ loopBusy: false });
+  };
+
+  /** Resume with optional extra instructions the coordinator (or next step) sees on its next turn. */
+  const openResumeModal = (goal, detail = null) => {
+    closeActiveModal();
+    const loopName = detail?.loop?.name;
+    const modal = openConfirmModal({
+      category: loopName ? 'RESUME LOOP' : 'RESUME GOAL',
+      title: `Resume goal #${goal.id}?`,
+      subtitle: goalTitle(goal),
+      message: loopName
+        ? `The "${loopName}" loop picks up from its next step. Anything you add below is handed to the coordinator on its next turn and saved as a goal note.`
+        : 'Autopilot picks this goal up again. Anything you add below is saved as a goal note for the next session.',
+      warning: detail?.blockedReason ? `Paused because: ${String(detail.blockedReason).slice(0, 240)}` : '',
+      confirmLabel: 'Resume',
+      confirmingLabel: 'Resuming…',
+      showReason: true,
+      reasonLabel: 'Extra instructions (optional) — Ctrl+Enter to resume',
+      reasonMultiline: true,
+      reasonPlaceholder: 'e.g., Skip the docs step, the merge is approved, focus on the failing web tests first…',
+      doc,
+      onConfirm: async ({ reason }) => {
+        const instructions = String(reason ?? '').trim();
+        await call(`/api/goals/${goal.id}/resume`, instructions ? { instructions } : {});
+        toast(`#${goal.id} resumed${instructions ? ' with instructions' : ''}`);
+        await Promise.all([loadSnapshot(), loadGoal()]);
+      },
+      onClose: () => {
+        if (activeModal === modal) activeModal = null;
+      },
+    });
+    activeModal = modal;
+  };
+
+  /** Detaching drops the loop's checklist, so it asks first. */
+  const confirmDetachLoop = (goal, loop) => {
+    closeActiveModal();
+    const modal = openConfirmModal({
+      category: 'DETACH LOOP',
+      title: `Detach ${loop?.name ? `"${loop.name}"` : 'the loop'} from goal #${goal.id}?`,
+      subtitle: goalTitle(goal),
+      message: 'The coordinator stops running loop steps for this goal and its loop checklist (step progress, notes and subtasks) is cleared. Sessions and batches are kept.',
+      confirmLabel: 'Detach Loop',
+      confirmingLabel: 'Detaching…',
+      variant: 'danger',
+      doc,
+      onConfirm: () => setGoalLoop(goal),
+      onClose: () => {
+        if (activeModal === modal) activeModal = null;
+      },
+    });
+    activeModal = modal;
   };
 
   const submitOmnibar = async () => {
@@ -1525,24 +1578,37 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
             ),
           ),
         ),
+        // Wait for the detail so a goal with a loop never flashes the attach picker.
+        d && (d.loop || !isClosed(g.status))
+          ? renderLoopPanel(
+              h,
+              // Closed goals keep their ledger visible, with the controls disabled.
+              { loop: d.loop, loops: st.loops, busy: st.loopBusy || isClosed(g.status) },
+              {
+                onAttach: (templateId) => void setGoalLoop(g, templateId),
+                onDetach: () => confirmDetachLoop(g, d.loop),
+                onPause: () => void goalAction('pause', g),
+                onResume: () => openResumeModal(g, d),
+                onOpenSession: openSession,
+                onOpenBatch: (id) => openBatchModalFor({ batch: batches.find((b) => b.id === id) ?? { id } }),
+              },
+            )
+          : null,
         goalApprovals.length
           ? h(
               'section',
               { class: ['side-out-card', 'side-out-needs', 'needs-attention'] },
               h('div', { class: 'card-title' }, `⚠ Needs you (${goalApprovals.length})`),
-              ...goalApprovals.map((a) =>
-                h(
-                  'div',
-                  { class: 'side-out-approval' },
-                  h('div', { class: 'side-out-approval-head' }, a.tool ?? 'Approval'),
-                  h('div', { class: 'side-out-approval-body' }, a.summary || a.question || (a.input ? JSON.stringify(a.input).slice(0, 200) : 'Answer this approval to continue.')),
-                  h('div', { class: 'side-out-approval-actions' },
-                    h('button', { type: 'button', class: 'btn btn-small btn-ok', onClick: () => void answer(a, true, false) }, 'Allow'),
-                    h('button', { type: 'button', class: 'btn btn-small', onClick: () => void answer(a, true, true) }, 'Allow for session'),
-                    h('button', { type: 'button', class: 'btn btn-small btn-danger', onClick: () => void answer(a, false, false) }, 'Deny'),
-                  ),
-                ),
-              ),
+              ...goalApprovals.map((a) => {
+                const sid = a.sessionId ?? a.session;
+                const owner = sessions.find((s) => s.id === sid);
+                return renderApprovalCard(h, a, {
+                  className: 'side-out-approval',
+                  sessionLabel: owner ? sessionTitle(owner) : sid ? String(sid).slice(0, 13) : '',
+                  onAnswer: (ap, allow, always) => void answer(ap, allow, always),
+                  onOpen: sid ? () => openChatModalForSession(sid) : undefined,
+                });
+              }),
             )
           : null,
         d?.blockedReason
@@ -1552,7 +1618,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
               h('strong', null, '◐ Paused: '),
               d.blockedReason,
               d.pending ? h('div', { class: 'banner-sub' }, `Pending ${d.pending.kind}: ${String(d.pending.text ?? '').slice(0, 160)}`) : null,
-              h('div', null, h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => void goalAction('resume', g) }, 'Resume', h('kbd', null, 'u'))),
+              h('div', null, h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => openResumeModal(g, d) }, 'Resume…', h('kbd', null, 'u'))),
             )
           : null,
         batches.length
@@ -1623,22 +1689,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
               })
             : [h('div', { class: 'empty' }, 'No sessions yet. Press n to start one.')]),
         ),
-        // Wait for the detail so a goal with a loop never flashes the attach picker.
-        d && (d.loop || !isClosed(g.status))
-          ? renderLoopPanel(
-              h,
-              // Closed goals keep their ledger visible, with the controls disabled.
-              { loop: d.loop, loops: st.loops, busy: st.loopBusy || isClosed(g.status) },
-              {
-                onAttach: (templateId) => void setGoalLoop(g, templateId),
-                onDetach: () => void setGoalLoop(g),
-                onPause: () => void goalAction('pause', g),
-                onResume: () => void goalAction('resume', g),
-                onOpenSession: openSession,
-                onOpenBatch: (id) => openBatchModalFor({ batch: batches.find((b) => b.id === id) ?? { id } }),
-              },
-            )
-          : null,
         h(
           'article',
           { class: 'side-out-card' },

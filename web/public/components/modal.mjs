@@ -314,6 +314,7 @@ export function openModal({
  * @param {boolean} [opts.showReason=false]
  * @param {string} [opts.reasonLabel='Reason (optional)']
  * @param {string} [opts.reasonPlaceholder='Add an optional note or reason…']
+ * @param {boolean} [opts.reasonMultiline=false] textarea instead of a one-line input; Ctrl/Cmd+Enter confirms
  * @param {(ctx: { reason: string }) => any} [opts.onConfirm]
  * @param {() => void} [opts.onCancel]
  * @param {() => void} [opts.onClose]
@@ -333,6 +334,7 @@ export function openConfirmModal({
   showReason = false,
   reasonLabel = 'Reason (optional)',
   reasonPlaceholder = 'Add an optional note or reason…',
+  reasonMultiline = false,
   onConfirm = null,
   onCancel = null,
   onClose = null,
@@ -346,14 +348,16 @@ export function openConfirmModal({
     let confirmed = false;
 
     const reasonInput = showReason
-      ? h('input', {
-          type: 'text',
-          class: 'confirm-modal-input',
+      ? h(reasonMultiline ? 'textarea' : 'input', {
+          ...(reasonMultiline ? { rows: 4 } : { type: 'text' }),
+          class: ['confirm-modal-input', reasonMultiline ? 'confirm-modal-textarea' : ''],
           name: 'reason',
           autofocus: true,
           placeholder: reasonPlaceholder,
           onKeydown: (ev) => {
-            if (ev.key === 'Enter' && !ev.isComposing) {
+            // A textarea keeps Enter for new lines; Ctrl/Cmd+Enter confirms.
+            const submit = reasonMultiline ? ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey) : ev.key === 'Enter';
+            if (submit && !ev.isComposing) {
               ev.preventDefault?.();
               void confirm();
             }

@@ -44,6 +44,10 @@ describe('web/server/goal-routes loop endpoints', () => {
         state: {},
       });
       assert.equal(ledger.length, 2);
+      // The template's steps are copied onto the goal as its own checklist.
+      const countRows = () => db.prepare('SELECT COUNT(*) AS n FROM loop_progress WHERE goal_id = ?1').get(goalId).n;
+      assert.equal(countRows(), 2);
+      assert.deepEqual(ledger.map((i) => [i.status, i.notes, i.subtasks]), [['pending', [], []], ['pending', [], []]]);
       assert.deepEqual((await call(path)).json, attached.json);
 
       const [listed] = (await call('/api/snapshot')).json.goals;
@@ -56,6 +60,7 @@ describe('web/server/goal-routes loop endpoints', () => {
 
       assert.deepEqual(await call(path, 'DELETE'), { status: 200, json: { loop: null } });
       assert.equal(loadGoalDetail(db, goalId).loop, null);
+      assert.equal(countRows(), 0, 'detach clears the checklist');
       assert.equal((await call(path, 'DELETE')).status, 200);
     } finally {
       await web?.close();

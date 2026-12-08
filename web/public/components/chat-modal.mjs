@@ -11,6 +11,7 @@ import {
   buildLiveActivityModel,
   nextToolSteps,
 } from '../lib/live-activity.mjs';
+import { renderApprovalCard } from './approval-card.mjs';
 import { openModal } from './modal.mjs';
 
 function withDoc(doc, fn) {
@@ -581,23 +582,10 @@ export function openChatModal({
               'div',
               { class: 'chat-modal-approvals-list' },
               ...pending.map((a) =>
-                h(
-                  'div',
-                  { class: 'chat-modal-approval' },
-                  h('div', { class: 'chat-modal-approval-head' }, `⚠ ${a.tool ?? 'Approval'} needs approval`),
-                  h(
-                    'div',
-                    { class: 'chat-modal-approval-body' },
-                    a.summary || a.question || JSON.stringify(a.input ?? {}).slice(0, 300),
-                  ),
-                  h(
-                    'div',
-                    { class: 'chat-modal-approval-actions' },
-                    h('button', { type: 'button', class: 'btn btn-ok', onClick: () => void answer(a, true, false) }, 'Allow'),
-                    h('button', { type: 'button', class: 'btn', onClick: () => void answer(a, true, true) }, 'Allow for session'),
-                    h('button', { type: 'button', class: 'btn btn-danger', onClick: () => void answer(a, false, false) }, 'Deny'),
-                  ),
-                ),
+                renderApprovalCard(h, a, {
+                  className: 'chat-modal-approval',
+                  onAnswer: (ap, allow, always) => void answer(ap, allow, always),
+                }),
               ),
             ),
           );

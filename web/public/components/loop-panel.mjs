@@ -1,10 +1,21 @@
 /**
- * Goal loop panel: template name, current step, per-step ledger with session/batch/PR links,
- * pause reason and loop controls, or an attach picker when the goal has no loop.
+ * Goal loop panel: the goal's loop checklist (template steps copied onto the goal, plus steps,
+ * notes and subtasks the coordinator added), the current step, session/batch/PR links, pause
+ * reason and loop controls, or an attach list when the goal has no loop.
  * Render-only: data comes in as arguments and every action goes out through a callback.
  */
 
 const list = (value) => (Array.isArray(value) ? value : []);
+
+const STATUS_ICON = {
+  done: '✓',
+  in_progress: '◐',
+  failed: '✕',
+  interrupted: '!',
+  blocked: '!',
+  skipped: '–',
+  pending: '○',
+};
 
 /** "step N/M" (`currentStep` is a 0-based index or a step key), or `null` when there are no steps. */
 export function stepLabel(loop, ledger = []) {
@@ -13,6 +24,20 @@ export function stepLabel(loop, ledger = []) {
   let index = Number(loop.currentStep ?? 0);
   if (!Number.isInteger(index)) index = ledger.findIndex((item) => item.key === loop.currentStep);
   return `step ${Math.min(Math.max(index, 0) + 1, total)}/${total}`;
+}
+
+/** Index of the step the loop is on: the first one still in progress, else the first unfinished one. */
+export function activeStepIndex(ledger) {
+  const live = list(ledger);
+  const running = live.findIndex((item) => !item.retired && item.status === 'in_progress');
+  if (running !== -1) return running;
+  return live.findIndex((item) => !item.retired && !['done', 'skipped'].includes(item.status));
+}
+
+/** `{done, total}` over the non-retired steps. */
+export function ledgerCounts(ledger) {
+  const live = list(ledger).filter((item) => !item.retired);
+  return { done: live.filter((item) => item.status === 'done' || item.status === 'skipped').length, total: live.length };
 }
 
 function renderRefs(h, refs, { onOpenSession, onOpenBatch }) {
@@ -38,43 +63,109 @@ function renderRefs(h, refs, { onOpenSession, onOpenBatch }) {
   return links.length ? h('div', { class: 'loop-panel-refs' }, links) : null;
 }
 
-function renderStep(h, item, handlers) {
+function renderSubtasks(h, subtasks) {
+  const items = list(subtasks);
+  if (!items.length) return null;
+  const done = items.filter((s) => s.status === 'done').length;
+  return h(
+    'div',
+    { class: 'loop-panel-subtasks' },
+    h('div', { class: 'loop-panel-sub-head' }, `Subtasks ${done}/${items.length}`),
+    h(
+      'ul',
+      null,
+      items.map((s) =>
+        h(
+          'li',
+          { class: ['loop-panel-subtask', `is-${s.status || 'pending'}`] },
+          h('span', { class: 'loop-panel-check', 'aria-hidden': 'true' }, s.status === 'done' ? '☑' : '☐'),
+          h('span', null, s.title),
+        ),
+      ),
+    ),
+  );
+}
+
+function renderNotes(h, notes) {
+  const items = list(notes);
+  if (!items.length) return null;
+  return h(
+    'ul',
+    { class: 'loop-panel-notes' },
+    items.slice(-5).map((note) => h('li', null, note)),
+  );
+}
+
+function renderStep(h, item, index, active, handlers) {
   const status = item.status || 'pending';
   return h(
     'li',
-    { class: ['loop-panel-step', `is-${status}`, item.retired ? 'is-retired' : ''] },
+    {
+      class: [
+        'loop-panel-step',
+        `is-${status}`,
+        item.retired ? 'is-retired' : '',
+        active ? 'is-active' : '',
+        item.source === 'orchestrator' ? 'is-added' : '',
+      ],
+    },
     h(
       'div',
       { class: 'loop-panel-step-head' },
-      h('span', { class: 'loop-panel-step-title' }, item.title || item.key),
-      h('span', { class: 'loop-panel-status' }, status.replace(/_/g, ' ')),
+      h('span', { class: 'loop-panel-step-icon', 'aria-hidden': 'true' }, STATUS_ICON[status] ?? '○'),
+      h(
+        'span',
+        { class: 'loop-panel-step-title', title: item.prompt || '' },
+        `${index + 1}. ${item.title || item.key}`,
+        item.source === 'orchestrator' ? h('span', { class: 'loop-panel-tag' }, 'added by AI') : null,
+      ),
+      h('span', { class: 'loop-panel-status' }, active && status === 'pending' ? 'next' : status.replace(/_/g, ' ')),
     ),
     item.summary ? h('div', { class: 'loop-panel-summary' }, item.summary) : null,
+    renderSubtasks(h, item.subtasks),
+    renderNotes(h, item.notes),
     renderRefs(h, item.refs, handlers),
   );
 }
 
 function renderAttach(h, loops, busy, onAttach) {
   const templates = list(loops);
-  const placeholder = loops == null ? 'Loading loops…' : templates.length ? 'Attach a loop…' : 'No loop templates';
   return h(
     'section',
-    { class: ['loop-panel', 'is-empty'] },
-    h('div', { class: 'card-title' }, 'Loop'),
+    { class: ['side-out-card', 'loop-panel', 'is-empty'] },
     h(
-      'select',
-      {
-        class: 'loop-panel-select',
-        'aria-label': 'Attach a loop',
-        disabled: Boolean(busy) || templates.length === 0,
-        onChange: (event) => {
-          const id = Number(event.target.value);
-          if (id) onAttach?.(id);
-        },
-      },
-      h('option', { value: '' }, placeholder),
-      templates.map((t) => h('option', { value: t.id }, t.steps ? `${t.name} (${t.steps} steps)` : t.name)),
+      'div',
+      { class: 'loop-panel-head' },
+      h('div', { class: 'card-title' }, 'Loop'),
+      h('span', { class: 'loop-panel-count' }, 'none attached'),
     ),
+    h(
+      'div',
+      { class: 'faint' },
+      'Attach a loop so the coordinator runs its steps and tracks them here as a checklist.',
+    ),
+    loops == null
+      ? h('div', { class: 'faint' }, 'Loading loops…')
+      : templates.length === 0
+        ? h('div', { class: 'faint' }, 'No loop templates yet. Create one in the Relie cockpit config.')
+        : h(
+            'div',
+            { class: 'loop-panel-attach-list' },
+            templates.map((t) =>
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: ['btn', 'btn-small', 'loop-panel-attach'],
+                  disabled: Boolean(busy),
+                  title: t.description || `Attach ${t.name}`,
+                  'data-template-id': String(t.id),
+                  onClick: () => onAttach?.(t.id),
+                },
+                `＋ Attach ${t.name}${t.steps ? ` (${t.steps} steps)` : ''}`,
+              ),
+            ),
+          ),
   );
 }
 
@@ -82,7 +173,7 @@ function renderAttach(h, loops, busy, onAttach) {
  * @param {Function} h hyperscript helper from `../lib/h.mjs`
  * @param {{
  *   loop?: object | null,   // `detail.loop`: {name, currentStep, stepsCount, state, ledger}
- *   loops?: Array<{id: number, name: string, steps?: number}> | null,   // `null` while loading
+ *   loops?: Array<{id: number, name: string, steps?: number, description?: string}> | null,   // `null` while loading
  *   busy?: boolean,
  * }} data
  * @param {{
@@ -100,20 +191,38 @@ export function renderLoopPanel(h, { loop = null, loops = null, busy = false } =
   const ledger = list(loop.ledger);
   const paused = Boolean(loop.state?.paused);
   const step = stepLabel(loop, ledger);
+  const active = activeStepIndex(ledger);
+  const { done, total } = ledgerCounts(ledger);
+  const pct = total ? Math.round((done / total) * 100) : 0;
   const button = (label, onClick, extra = '') =>
     h('button', { type: 'button', class: ['btn', 'btn-small', extra], disabled: Boolean(busy), onClick: () => onClick?.() }, label);
 
   return h(
     'section',
-    { class: ['loop-panel', paused ? 'is-paused' : '', paused ? 'needs-attention' : ''] },
+    { class: ['side-out-card', 'loop-panel', paused ? 'is-paused' : '', paused ? 'needs-attention' : ''] },
+    h(
+      'div',
+      { class: 'loop-panel-head' },
+      h('div', { class: 'card-title' }, 'Loop'),
+      step ? h('span', { class: 'loop-panel-count' }, step) : null,
+    ),
     h(
       'div',
       { class: 'loop-panel-head' },
       h('span', { class: 'loop-panel-name' }, loop.name || 'Unknown loop'),
-      step ? h('span', { class: 'loop-panel-count' }, step) : null,
+      total ? h('span', { class: 'loop-panel-count' }, `${done}/${total} done`) : null,
     ),
+    total
+      ? h(
+          'div',
+          { class: 'goal-progress-track', role: 'progressbar', 'aria-valuenow': String(pct), 'aria-valuemin': '0', 'aria-valuemax': '100' },
+          h('div', { class: 'goal-progress-fill', style: { width: `${pct}%` } }),
+        )
+      : null,
     paused ? h('div', { class: 'loop-panel-reason' }, `Paused: ${loop.state.pauseReason || 'no reason recorded'}`) : null,
-    ledger.length ? h('ol', { class: 'loop-panel-steps' }, ledger.map((item) => renderStep(h, item, handlers))) : null,
+    ledger.length
+      ? h('ol', { class: 'loop-panel-steps' }, ledger.map((item, i) => renderStep(h, item, i, i === active, handlers)))
+      : h('div', { class: 'faint' }, 'This loop has no steps yet.'),
     h(
       'div',
       { class: 'loop-panel-actions' },

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { buildBrief } from '../app/brief.mjs';
-import { reconcileLoopLedger } from '../app/loop-ledger.mjs';
+import { reconcileLoopLedger, seedLoopLedger } from '../app/loop-ledger.mjs';
 import { buildTurnNote } from '../app/turn-note.mjs';
 import { resolveGrants } from '../domain/grants.mjs';
 import { isDisallowedByEffects } from '../domain/command-policy.mjs';
@@ -32,6 +32,7 @@ import { getBatch as getBatchDb, listBatches as listBatchesDb } from './db/batch
 import { completeTask, listTasks, takeParked, takeProposal } from './db/board.mjs';
 import {
   addGoal,
+  addNote as addGoalNote,
   autoStatus,
   closeGoal,
   filterUserGoalNotes,
@@ -1083,6 +1084,12 @@ export function createStandaloneApi({
         const tpl = getLoopTemplate(db, loopId);
         if (tpl) {
           attachGoalLoop(db, { goalId, templateId: tpl.id, now });
+          // The template's steps become this goal's own checklist; bookkeeping must not fail the create.
+          try {
+            seedLoopLedger(db, goalId, { now });
+          } catch {
+            // getLoopLedger still merges the template steps on read.
+          }
         }
       }
       const id = `sess-${randomUUID()}`;
@@ -1303,10 +1310,16 @@ export function createStandaloneApi({
     },
 
     /** Clears a paused loop, resets interrupted running sessions, and unblocks/enables autopilot so the next worker tick picks it up. */
-    resumeGoal: async (id) => {
+    resumeGoal: async (id, { instructions = null } = {}) => {
       const goal = requireGoal(db, id);
       if (isClosed(goal.status)) {
         throw new RelieApiError(`Goal #${goal.id} is closed; reopen it instead`, 400);
+      }
+      const resumeInstructions =
+        typeof instructions === 'string' && instructions.trim() ? instructions.trim().slice(0, 4000) : null;
+      if (resumeInstructions) {
+        // A goal note keeps them visible (and in every later prompt's notes) after the loop has used them.
+        addGoalNote(db, goal.id, `Resume instructions: ${resumeInstructions}`);
       }
       ensureLoopsSchema(db);
       const loop = getGoalLoop(db, goal.id);
@@ -1333,6 +1346,8 @@ export function createStandaloneApi({
             pauseReason: null,
             resumedByUser: true,
             resumedAt: new Date().toISOString(),
+            // Handed to the coordinator on its next turn, then cleared by the worker.
+            ...(resumeInstructions ? { resumeInstructions } : {}),
           },
         });
       }

@@ -210,3 +210,38 @@ test('resumeGoal reconciles loop ledger (dead running -> interrupted, landed bat
     db.close();
   }
 });
+
+test('resumeGoal with instructions saves a goal note and hands them to the next coordinator prompt', async () => {
+  const { goalNotes } = await import('../src/infra/db/goals.mjs');
+  const noteTexts = (db, goalId) => goalNotes(db, goalId, 50).notes.map((n) => n.text);
+  const { buildCoordinatorPrompt } = await import('../src/domain/coordinator.mjs');
+  const db = createFixture();
+  try {
+    ensureLoopsSchema(db);
+    const tpl = createLoopTemplate(db, { name: 'ship', steps: [{ name: 'plan', prompt: 'Plan' }] });
+    const goalId = Number(addGoal(db, { title: 'Resumable', project: 'Relie' }));
+    attachGoalLoop(db, { goalId, templateId: tpl.id });
+    setGoalStatus(db, goalId, 'blocked', { reason: 'hard stop' });
+    const api = createStandaloneApi({ db, runner: {} });
+
+    await api.resumeGoal(goalId, { instructions: '  Merge is approved; skip the docs step.  ' });
+    const loop = getGoalLoop(db, goalId);
+    assert.equal(loop.state.resumeInstructions, 'Merge is approved; skip the docs step.');
+    assert.equal(loop.state.resumedByUser, true);
+    assert.deepEqual(noteTexts(db, goalId), ['Resume instructions: Merge is approved; skip the docs step.']);
+
+    const prompt = buildCoordinatorPrompt({ goal: getGoal(db, goalId), loop, template: tpl, trigger: 'resumed' });
+    assert.match(prompt, /## Instructions From the Human \(given on resume\)\n[^\n]+\nMerge is approved; skip the docs step\./);
+
+    // A plain resume adds no note and no instructions.
+    setGoalStatus(db, goalId, 'blocked', { reason: 'again' });
+    await api.resumeGoal(goalId, { instructions: '   ' });
+    assert.equal(noteTexts(db, goalId).length, 1, 'blank instructions add no note');
+    assert.doesNotMatch(
+      buildCoordinatorPrompt({ goal: getGoal(db, goalId), loop: { ...loop, state: {} }, template: tpl }),
+      /Instructions From the Human/,
+    );
+  } finally {
+    db.close();
+  }
+});

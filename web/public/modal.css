@@ -756,3 +756,5 @@
   flex: 1;
   min-height: 0;
 }
+
+.confirm-modal-textarea { min-height: 84px; resize: vertical; line-height: 1.45; font-family: inherit; }

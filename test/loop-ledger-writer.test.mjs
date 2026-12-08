@@ -6,11 +6,13 @@ import { fileURLToPath } from 'node:url';
 
 import {
   applyProgressUpdates,
+  clearLoopLedger,
   getLoopLedger,
   reconcileLoopLedger,
   recordBatchLaunched,
   recordStepFinished,
   recordStepStarted,
+  seedLoopLedger,
 } from '../src/app/loop-ledger.mjs';
 import { buildCoordinatorPrompt } from '../src/domain/coordinator.mjs';
 import { createBatchRecord, insertBatchTask, updateBatchStatus, updateTaskStatus, setBatchPrUrl } from '../src/infra/db/batches.mjs';
@@ -334,6 +336,99 @@ describe('app/loop-ledger (single writer)', () => {
       assert.equal(applied2[0].status, 'done');
       assert.equal(applied2[0].summary, 'All green');
       assert.equal(applied2[0].source, 'orchestrator');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('seedLoopLedger copies template steps onto the goal; reset replaces them, clearLoopLedger drops them', () => {
+    const db = createFixture();
+    try {
+      ensureLoopsSchema(db);
+      const goalId = Number(addGoal(db, { title: 'Seed test', project: 'Relie' }));
+      const tpl = createLoopTemplate(db, {
+        name: 'seed-tpl',
+        steps: [
+          { id: 'plan', title: 'Plan', prompt: 'Plan work' },
+          { id: 'build', title: 'Build', prompt: 'Build it' },
+        ],
+      });
+      attachGoalLoop(db, { goalId, templateId: tpl.id });
+
+      const seeded = seedLoopLedger(db, goalId, { now: '2026-12-08T10:00:00Z' });
+      assert.deepEqual(seeded.map((i) => [i.key, i.status, i.source]), [
+        ['plan', 'pending', 'template'],
+        ['build', 'pending', 'template'],
+      ]);
+      assert.deepEqual(listLoopProgress(db, goalId).map((r) => r.stepKey).sort(), ['build', 'plan']);
+
+      // Seeding again keeps existing progress.
+      recordStepFinished(db, goalId, 'plan', { summary: 'Planned' });
+      applyProgressUpdates(db, goalId, [{ step: 'extra', title: 'Extra', add: true }]);
+      seedLoopLedger(db, goalId);
+      assert.equal(getLoopLedger(db, goalId).find((i) => i.key === 'plan').status, 'done');
+
+      // reset drops AI-added steps and progress.
+      const reset = seedLoopLedger(db, goalId, { reset: true });
+      assert.deepEqual(reset.map((i) => [i.key, i.status]), [['plan', 'pending'], ['build', 'pending']]);
+
+      assert.equal(clearLoopLedger(db, goalId), 2);
+      assert.deepEqual(listLoopProgress(db, goalId), []);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('applyProgressUpdates records notes and subtasks per step and merges them across turns', () => {
+    const db = createFixture();
+    try {
+      ensureLoopsSchema(db);
+      const goalId = Number(addGoal(db, { title: 'Notes test', project: 'Relie' }));
+      const tpl = createLoopTemplate(db, { name: 'notes-tpl', steps: [{ id: 'build', title: 'Build', prompt: 'Build it' }] });
+      attachGoalLoop(db, { goalId, templateId: tpl.id });
+
+      applyProgressUpdates(db, goalId, [
+        {
+          step: 'build',
+          status: 'in_progress',
+          notes: ['API first'],
+          subtasks: ['Add route', { title: 'Add tests', status: 'pending' }],
+        },
+      ]);
+      // A later turn ticks one subtask off, adds one and a note (also via the single `note` field).
+      applyProgressUpdates(db, goalId, [
+        {
+          step: 'build',
+          note: 'Route merged',
+          subtasks: [{ title: 'Add route', done: true }, { title: 'Docs', status: 'completed' }],
+        },
+      ]);
+
+      const build = getLoopLedger(db, goalId).find((i) => i.key === 'build');
+      assert.equal(build.status, 'in_progress');
+      assert.deepEqual(build.notes, ['API first', 'Route merged']);
+      assert.deepEqual(build.subtasks, [
+        { title: 'Add route', status: 'done' },
+        { title: 'Add tests', status: 'pending' },
+        { title: 'Docs', status: 'done' },
+      ]);
+      // Other ref writers keep the details.
+      recordStepFinished(db, goalId, 'build', { sessionId: 's-9' });
+      const after = getLoopLedger(db, goalId).find((i) => i.key === 'build');
+      assert.deepEqual(after.notes, ['API first', 'Route merged']);
+      assert.equal(after.subtasks.length, 3);
+      assert.deepEqual(after.refs.sessions, ['s-9']);
+
+      // The coordinator sees them in its prompt.
+      const prompt = buildCoordinatorPrompt({
+        goal: { id: goalId, title: 'Notes test' },
+        loop: { currentStep: 0, consecutiveFailures: 0 },
+        template: tpl,
+        ledger: getLoopLedger(db, goalId),
+      });
+      assert.match(prompt, /note: Route merged/);
+      assert.match(prompt, /\[x\] Add route/);
+      assert.match(prompt, /\[ \] Add tests/);
     } finally {
       db.close();
     }

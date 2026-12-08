@@ -5,7 +5,7 @@
 import { createPinsStore, defaultPinsPath } from '../../src/app/pins.mjs';
 import { createSeenStore, defaultSeenPath } from '../../src/app/seen.mjs';
 import { listBatchPlans, openBatchDraft } from '../../src/app/batch-draft.mjs';
-import { getLoopLedger } from '../../src/app/loop-ledger.mjs';
+import { clearLoopLedger, getLoopLedger, seedLoopLedger } from '../../src/app/loop-ledger.mjs';
 import { batchLaunchRequest } from '../../src/app/views/batch.mjs';
 import { listBatches } from '../../src/infra/db/batches.mjs';
 import { addNote, getGoal, goalNotes, listGoalGates } from '../../src/infra/db/goals.mjs';
@@ -171,10 +171,14 @@ export function createGoalRoutes({ db, api = null, pinsFile = defaultPinsPath(),
       if (method === 'POST') {
         ensureLoopsSchema(db);
         if (!getLoopTemplate(db, templateId)) return json(res, 404, { error: `Loop template #${templateId} not found` });
+        // Re-attaching the same template keeps its progress; a different one starts a fresh checklist.
+        const previous = safe(() => getGoalLoop(db, goalId), null);
         attachGoalLoop(db, { goalId, templateId });
+        seedLoopLedger(db, goalId, { reset: previous?.templateId !== templateId });
       } else if (method === 'DELETE') {
         ensureLoopsSchema(db);
         detachGoalLoop(db, goalId);
+        clearLoopLedger(db, goalId);
       }
       return { loop: loadLoop(db, goalId) };
     }

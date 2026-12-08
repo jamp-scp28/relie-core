@@ -211,7 +211,7 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     /** Pauses a goal's loop and stops active sessions for the goal. */
     pauseGoal: (id, { reason = '' } = {}) => call('POST', `/goals/${encodeURIComponent(id)}/pause`, reason ? { reason } : {}),
     /** Resumes a paused or blocked goal so the worker picks it up. */
-    resumeGoal: (id) => call('POST', `/goals/${encodeURIComponent(id)}/resume`, {}),
+    resumeGoal: (id, body = {}) => call('POST', `/goals/${encodeURIComponent(id)}/resume`, body ?? {}),
     /** Approves a pending proposal and starts/reuses a session for it. */
     approveProposal: (id, { details = null, engine = null, fresh = false } = {}) =>
       call('POST', `/proposals/${encodeURIComponent(id)}/approve`, {

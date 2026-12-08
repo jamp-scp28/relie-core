@@ -77,13 +77,69 @@ function normalizePrUrl(value) {
   return trimmed ? trimmed : null;
 }
 
+export const MAX_STEP_NOTES = 20;
+export const MAX_STEP_SUBTASKS = 30;
+const SUBTASK_STATUSES = new Set(['pending', 'in_progress', 'done', 'failed', 'skipped', 'blocked']);
+
+/** Agent notes on a step: trimmed, deduped, newest last, capped. */
+export function normalizeStepNotes(values) {
+  const list = typeof values === 'string' ? [values] : Array.isArray(values) ? values : [];
+  const out = [];
+  for (const raw of list) {
+    if (typeof raw !== 'string') continue;
+    const text = raw.trim().slice(0, 500);
+    if (text && !out.includes(text)) out.push(text);
+  }
+  return out.slice(-MAX_STEP_NOTES);
+}
+
+function normalizeSubtaskStatus(raw, done) {
+  if (done === true) return 'done';
+  const token = typeof raw === 'string' ? raw.trim().toLowerCase().replace(/[\s-]+/g, '_') : '';
+  if (token === 'completed' || token === 'complete' || token === 'finished') return 'done';
+  if (token === 'running' || token === 'active') return 'in_progress';
+  return SUBTASK_STATUSES.has(token) ? token : 'pending';
+}
+
+/** Subtasks on a step: `[{title, status}]`, unique by title (last write wins), capped. */
+export function normalizeStepSubtasks(values) {
+  if (!Array.isArray(values)) return [];
+  const byTitle = new Map();
+  for (const raw of values) {
+    const rawTitle = typeof raw === 'string' ? raw : (raw?.title ?? raw?.name ?? raw?.text ?? '');
+    const title = String(rawTitle).trim().slice(0, 300);
+    if (!title) continue;
+    const status = typeof raw === 'string' ? 'pending' : normalizeSubtaskStatus(raw.status, raw.done);
+    byTitle.set(title, { title, status });
+  }
+  return [...byTitle.values()].slice(0, MAX_STEP_SUBTASKS);
+}
+
+/** Merges subtasks by title: existing order kept, statuses updated, new ones appended. */
+function mergeSubtasks(existing, incoming) {
+  const merged = new Map(existing.map((s) => [s.title, s]));
+  for (const s of normalizeStepSubtasks(incoming)) merged.set(s.title, s);
+  return [...merged.values()].slice(0, MAX_STEP_SUBTASKS);
+}
+
+// `notes` and `subtasks` ride along in refs_json (no schema change) and are only present when set.
+function withDetails(refs, notes, subtasks) {
+  if (notes.length) refs.notes = notes;
+  if (subtasks.length) refs.subtasks = subtasks;
+  return refs;
+}
+
 function normalizeRefs(raw) {
   const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  return {
-    sessions: dedupeRefList(obj.sessions),
-    batches: dedupeRefList(obj.batches),
-    prUrl: normalizePrUrl(obj.prUrl),
-  };
+  return withDetails(
+    {
+      sessions: dedupeRefList(obj.sessions),
+      batches: dedupeRefList(obj.batches),
+      prUrl: normalizePrUrl(obj.prUrl),
+    },
+    normalizeStepNotes(obj.notes),
+    normalizeStepSubtasks(obj.subtasks),
+  );
 }
 
 function mergeRefs(existingRefs, incomingRefs) {
@@ -91,15 +147,32 @@ function mergeRefs(existingRefs, incomingRefs) {
   if (!incomingRefs || typeof incomingRefs !== 'object' || Array.isArray(incomingRefs)) {
     return base;
   }
-  return {
-    sessions: Array.isArray(incomingRefs.sessions)
-      ? dedupeRefList([...base.sessions, ...incomingRefs.sessions])
-      : base.sessions,
-    batches: Array.isArray(incomingRefs.batches)
-      ? dedupeRefList([...base.batches, ...incomingRefs.batches])
-      : base.batches,
-    prUrl: normalizePrUrl(incomingRefs.prUrl) ?? base.prUrl,
-  };
+  const baseNotes = base.notes ?? [];
+  const baseSubtasks = base.subtasks ?? [];
+  return withDetails(
+    {
+      sessions: Array.isArray(incomingRefs.sessions)
+        ? dedupeRefList([...base.sessions, ...incomingRefs.sessions])
+        : base.sessions,
+      batches: Array.isArray(incomingRefs.batches)
+        ? dedupeRefList([...base.batches, ...incomingRefs.batches])
+        : base.batches,
+      prUrl: normalizePrUrl(incomingRefs.prUrl) ?? base.prUrl,
+    },
+    Array.isArray(incomingRefs.notes) ? normalizeStepNotes([...baseNotes, ...incomingRefs.notes]) : baseNotes,
+    Array.isArray(incomingRefs.subtasks) ? mergeSubtasks(baseSubtasks, incomingRefs.subtasks) : baseSubtasks,
+  );
+}
+
+/**
+ * Deletes every progress row for a goal (used when its loop is detached or replaced).
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number | string} goalId
+ */
+export function clearLoopProgress(db, goalId) {
+  const cleanGoalId = requireGoalId(goalId);
+  ensureLoopProgressSchema(db);
+  return Number(db.prepare('DELETE FROM loop_progress WHERE goal_id = ?1').run(cleanGoalId).changes ?? 0);
 }
 
 function loopProgressFromRow(row) {

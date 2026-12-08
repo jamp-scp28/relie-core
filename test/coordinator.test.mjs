@@ -133,7 +133,7 @@ describe('domain/coordinator', () => {
       assert.match(prompt, /<loop-decision>/);
       assert.match(prompt, /## Decision Format[\s\S]*"stepKey"/);
       assert.match(prompt, /## Decision Format[\s\S]*"progress"/);
-      assert.match(prompt, /## Decision Format[\s\S]*\[\{step,\s*status,\s*summary,\s*title\?,\s*add\?\}\]/);
+      assert.match(prompt, /## Decision Format[\s\S]*\[\{step,\s*status,\s*summary,\s*title\?,\s*add\?,\s*notes\?,\s*subtasks\?\}\]/);
     });
 
     it('renders Progress Ledger instead of raw steps when ledger items are provided', () => {

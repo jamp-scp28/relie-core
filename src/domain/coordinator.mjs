@@ -436,6 +436,12 @@ function normalizeLedgerItems(ledger) {
       ? rawRefs.sessions.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean)
       : [];
     const prUrl = typeof rawRefs.prUrl === 'string' ? rawRefs.prUrl.trim() : '';
+    const notes = (Array.isArray(raw.notes) ? raw.notes : [])
+      .filter((n) => typeof n === 'string' && n.trim())
+      .map((n) => n.trim());
+    const subtasks = (Array.isArray(raw.subtasks) ? raw.subtasks : [])
+      .filter((t) => t && typeof t.title === 'string' && t.title.trim())
+      .map((t) => ({ title: t.title.trim(), status: normalizeLedgerStatus(t.status) }));
     items.push({
       key,
       title,
@@ -443,6 +449,8 @@ function normalizeLedgerItems(ledger) {
       attempts,
       summary,
       refs: { sessions, batches, prUrl },
+      notes,
+      subtasks,
     });
   }
   return items;
@@ -474,7 +482,11 @@ function formatLedgerItem(item, isNext) {
   }
 
   const base = `${marker}${statusTag} ${label} (${meta.join(', ')})`;
-  return item.summary ? `${base} — ${item.summary}` : base;
+  const lines = [item.summary ? `${base} — ${item.summary}` : base];
+  // Only the most recent notes: the ledger keeps more, the prompt stays short.
+  for (const note of item.notes.slice(-5)) lines.push(`     note: ${note}`);
+  for (const sub of item.subtasks) lines.push(`     [${sub.status === 'done' ? 'x' : ' '}] ${sub.title}${sub.status !== 'done' && sub.status !== 'pending' ? ` (${sub.status})` : ''}`);
+  return lines.join('\n');
 }
 
 function formatProgressLedgerSection(items) {
@@ -649,6 +661,18 @@ export function buildCoordinatorPrompt({
   // Trigger section
   sections.push(`## Trigger\n- ${formatTrigger(trigger)}`);
 
+  const resumeInstructions =
+    typeof loop?.state?.resumeInstructions === 'string' ? loop.state.resumeInstructions.trim() : '';
+  if (resumeInstructions) {
+    sections.push(
+      [
+        '## Instructions From the Human (given on resume)',
+        'Follow these when deciding this turn and carry them into "nextPrompt" for the step you launch; they override the template where they conflict (hard stops still apply).',
+        resumeInstructions,
+      ].join('\n'),
+    );
+  }
+
   // Hard stops section
   const customStops = Array.isArray(template?.hardStops) ? template.hardStops : [];
   const stopLines = ['## Hard Stops (pause and request human approval before proceeding)'];
@@ -686,7 +710,9 @@ export function buildCoordinatorPrompt({
       `Declare "effects" using only: ${EFFECT_VOCABULARY.join(', ')}.`,
       'Condition stops (e.g. ticket_mismatch, blocking_finding, plan_deviation) are reported by step sessions as `<loop-outcome>` after running, not as step effects.',
       'Optional "stepKey" identifies the ledger step key being run or targeted.',
-      'Optional "progress" updates ledger entries: `[{step, status, summary, title?, add?}]` (set `add: true` with `title` to append a new step).',
+      'Optional "progress" updates ledger entries: `[{step, status, summary, title?, add?, notes?, subtasks?}]` (set `add: true` with `title` to append a new step).',
+      'Use "notes" (strings, appended) to record findings or decisions on a step, and "subtasks" (`[{title, status}]`, merged by title) to break a step into a checklist you tick off on later turns.',
+      'Read the Progress Ledger to see where the loop is: continue from the step marked next, and keep its subtasks and notes up to date.',
       '<loop-decision>',
       '{',
       '  "action": "continue" | "pause" | "stop" | "done" | "retry" | "escalate",',
@@ -696,7 +722,7 @@ export function buildCoordinatorPrompt({
       '  "nextPrompt": "instruction for the next step (optional)",',
       '  "reason": "brief explanation",',
       '  "requiresApproval": false,',
-      '  "progress": [{ "step": "key", "status": "done", "summary": "brief outcome", "title": "optional title", "add": false }]',
+      '  "progress": [{ "step": "key", "status": "done", "summary": "brief outcome", "title": "optional title", "add": false, "notes": ["optional note"], "subtasks": [{ "title": "optional subtask", "status": "pending" }] }]',
       '}',
       '</loop-decision>',
     ].join('\n'),

@@ -8,7 +8,7 @@ import { renderLoopPanel } from '../web/public/components/loop-panel.mjs';
 /** Just enough DOM for `h()`. */
 class MockNode {
   constructor(nodeType, tagName = null) {
-    Object.assign(this, { nodeType, tagName, childNodes: [], attributes: {}, listeners: {}, className: '', disabled: false });
+    Object.assign(this, { nodeType, tagName, childNodes: [], attributes: {}, listeners: {}, className: '', disabled: false, style: {} });
   }
   appendChild(child) {
     this.childNodes.push(child);
@@ -68,7 +68,7 @@ describe('web/public/components/loop-panel', () => {
     const el = renderLoopPanel(h, { loop: LOOP }, { onOpenSession: (id) => opened.push(id), onOpenBatch: (id) => batches.push(id) });
 
     assert.equal(text(byClass(el, 'loop-panel-name')[0]), 'Ship');
-    assert.equal(text(byClass(el, 'loop-panel-count')[0]), 'step 2/3');
+    assert.deepEqual(byClass(el, 'loop-panel-count').map(text), ['step 2/3', '1/3 done']);
     assert.deepEqual(byClass(el, 'loop-panel-status').map(text), ['done', 'in progress', 'pending']);
     assert.match(text(el), /Plan agreed/);
 
@@ -113,10 +113,10 @@ describe('web/public/components/loop-panel', () => {
   });
 
   it('clamps the step number, accepts a step key and omits it with no steps', () => {
-    const count = (loop) => byClass(renderLoopPanel(h, { loop }), 'loop-panel-count').map(text);
-    assert.deepEqual(count({ ...LOOP, currentStep: 9 }), ['step 3/3']);
-    assert.deepEqual(count({ ...LOOP, currentStep: 'review' }), ['step 3/3']);
-    assert.deepEqual(count({ name: 'Bare', state: null }), []);
+    const count = (loop) => byClass(renderLoopPanel(h, { loop }), 'loop-panel-count').map(text)[0];
+    assert.equal(count({ ...LOOP, currentStep: 9 }), 'step 3/3');
+    assert.equal(count({ ...LOOP, currentStep: 'review' }), 'step 3/3');
+    assert.equal(count({ name: 'Bare', state: null }), undefined);
   });
 
   it('disables the buttons while busy', () => {
@@ -124,28 +124,62 @@ describe('web/public/components/loop-panel', () => {
     assert.deepEqual(byTag(el, 'BUTTON').map((b) => b.disabled), [true, true]);
   });
 
-  it('attaches the chosen template when there is no loop', () => {
-    const attached = [];
-    const el = renderLoopPanel(h, { loop: null, loops: [{ id: 4, name: 'Ship', steps: 2 }] }, { onAttach: (id) => attached.push(id) });
-    const [select] = byTag(el, 'SELECT');
-    assert.equal(select.disabled, false);
-    assert.deepEqual(byTag(select, 'OPTION').map(text), ['Attach a loop…', 'Ship (2 steps)']);
-    select.listeners.change({ target: { value: '' } });
-    select.listeners.change({ target: { value: '4' } });
-    assert.deepEqual(attached, [4]);
-    assert.equal(byTag(el, 'BUTTON').length, 0);
+  it('marks the active step and shows AI-added steps, subtasks and notes', () => {
+    const loop = {
+      ...LOOP,
+      ledger: [
+        LOOP.ledger[0],
+        {
+          ...LOOP.ledger[1],
+          notes: ['Split the API work first'],
+          subtasks: [
+            { title: 'Add route', status: 'done' },
+            { title: 'Add tests', status: 'pending' },
+          ],
+        },
+        { key: 'docs', title: 'Write docs', status: 'pending', source: 'orchestrator', refs: {} },
+      ],
+    };
+    const el = renderLoopPanel(h, { loop });
+    const steps = byClass(el, 'loop-panel-step');
+    assert.ok(steps[1].className.includes('is-active'), 'the in-progress step is active');
+    assert.equal(steps[0].className.includes('is-active'), false);
+    assert.equal(text(byClass(steps[1], 'loop-panel-sub-head')[0]), 'Subtasks 1/2');
+    assert.deepEqual(byClass(steps[1], 'loop-panel-subtask').map((n) => n.className), [
+      'loop-panel-subtask is-done',
+      'loop-panel-subtask is-pending',
+    ]);
+    assert.match(text(byClass(steps[1], 'loop-panel-notes')[0]), /Split the API work first/);
+    assert.ok(steps[2].className.includes('is-added'));
+    assert.match(text(steps[2]), /added by AI/);
   });
 
-  it('disables the picker while loading, empty or busy', () => {
-    const select = (data) => byTag(renderLoopPanel(h, data), 'SELECT')[0];
-    for (const [data, label] of [
-      [{ loops: null }, 'Loading loops…'],
-      [{ loops: [] }, 'No loop templates'],
-      [{ loops: [{ id: 1, name: 'Ship' }], busy: true }, 'Attach a loop… Ship'],
-    ]) {
-      assert.equal(select(data).disabled, true, label);
-      assert.equal(text(select(data)), label);
-    }
+  it('calls the next pending step "next" when nothing is running', () => {
+    const loop = { ...LOOP, ledger: [LOOP.ledger[0], { ...LOOP.ledger[1], status: 'pending' }, LOOP.ledger[2]] };
+    const el = renderLoopPanel(h, { loop });
+    assert.deepEqual(byClass(el, 'loop-panel-status').map(text), ['done', 'next', 'pending']);
+  });
+
+  it('offers one Attach button per template when there is no loop', () => {
+    const attached = [];
+    const el = renderLoopPanel(
+      h,
+      { loop: null, loops: [{ id: 4, name: 'Ship', steps: 2 }, { id: 5, name: 'Fix' }] },
+      { onAttach: (id) => attached.push(id) },
+    );
+    const buttons = byClass(el, 'loop-panel-attach');
+    assert.deepEqual(buttons.map(text), ['＋ Attach Ship (2 steps)', '＋ Attach Fix']);
+    assert.equal(buttons[0].disabled, false);
+    buttons[1].listeners.click();
+    assert.deepEqual(attached, [5]);
+    assert.equal(byTag(el, 'SELECT').length, 0);
+  });
+
+  it('explains loading and empty template lists and disables attach while busy', () => {
+    assert.match(text(renderLoopPanel(h, { loops: null })), /Loading loops/);
+    assert.match(text(renderLoopPanel(h, { loops: [] })), /No loop templates yet/);
+    const busy = renderLoopPanel(h, { loops: [{ id: 1, name: 'Ship' }], busy: true });
+    assert.equal(byClass(busy, 'loop-panel-attach')[0].disabled, true);
   });
 
   it('never fetches and ships its styles', () => {

@@ -386,7 +386,9 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   }
 
   // Kept on the loop so a batch launched on a later tick is filed under this step.
-  loop.state = { ...(loop.state ?? {}), stepKey: decision.stepKey };
+  // Resume instructions have now reached the coordinator, so they are not repeated next turn.
+  const { resumeInstructions: _consumed, ...keptState } = loop.state ?? {};
+  loop.state = { ...keptState, stepKey: decision.stepKey };
   // Raw entries, so an omitted summary keeps the one already saved.
   tryLedger(stdout, goal.id, () => applyProgressUpdates(db, goal.id, decision.data?.progress));
 
