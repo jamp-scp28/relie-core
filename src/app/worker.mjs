@@ -16,6 +16,7 @@ import { createApi } from '../infra/api.mjs';
 import { listPendingApprovals } from '../infra/approvals-store.mjs';
 import { filterUserGoalNotes, getGoal, goalEvents, setGoalStatus } from '../infra/db/goals.mjs';
 import { claimJob, dueAgentJobs, finishJob } from '../infra/db/jobs.mjs';
+import { ensureLoopProgressSchema } from '../infra/db/loop-progress.mjs';
 import { getGoalLoop, getLoopTemplate, updateGoalLoopState } from '../infra/db/loops.mjs';
 import { ensureMemoriesSchema, listMemories } from '../infra/db/memories.mjs';
 import { ensurePostmortemsSchema, listPostmortems } from '../infra/db/postmortems.mjs';
@@ -28,6 +29,7 @@ import {
   applyProgressUpdates,
   getLoopLedger,
   reconcileLoopLedger,
+  recordBatchLaunched,
   recordStepFinished,
   recordStepStarted,
 } from './loop-ledger.mjs';
@@ -257,6 +259,18 @@ function loadCoordinatorContext(db, goal) {
   return { memories, postmortems };
 }
 
+/** The ledger key a batch belongs to: the plan's own, else the loop's current step. */
+function batchStepKey(db, goalId, plan) {
+  const { loop, template } = loadLoopForGoal(db, goalId);
+  const currentStep = loop?.currentStep ?? 0;
+  return (
+    plan.stepKey ||
+    loop?.state?.stepKey ||
+    normalizeTemplateSteps(template?.steps ?? [])[currentStep]?.key ||
+    `step-${currentStep}`
+  );
+}
+
 /**
  * Launches the batch plan a loop step wrote (`/batch-plan`, or `/batch-plan --auto` for a batch that
  * resolves and merges itself). The batch runs on its own; autopilot waits while it is running.
@@ -269,8 +283,17 @@ async function launchLoopBatch({ db, api, goalId, planSessionId, stdout }) {
   const request = batchLaunchRequest(draft);
   if (request.tasks.length === 0) throw new Error('batch plan has no tasks');
   const res = await api.startBatch(request);
-  const batchId = res?.batch?.id ?? res?.id ?? '?';
-  writeLog(stdout, `worker: goal #${goalId} launched batch #${batchId} (${request.tasks.length} tasks, ${request.autonomy})`);
+  const batchId = res?.batch?.id ?? res?.id ?? null;
+  writeLog(stdout, `worker: goal #${goalId} launched batch #${batchId ?? '?'} (${request.tasks.length} tasks, ${request.autonomy})`);
+  if (batchId != null) {
+    // The batch is already running: a ledger error must not count as a failed launch.
+    tryLedger(stdout, goalId, () => {
+      const stepKey = batchStepKey(db, goalId, plan);
+      // The step session that wrote the plan already counted this attempt.
+      const counted = getLoopLedger(db, goalId).some((item) => item.key === stepKey && item.attempts > 0);
+      recordBatchLaunched(db, goalId, stepKey, { batchId, ...(counted ? { bumpAttempt: false } : {}) });
+    });
+  }
   return res;
 }
 
@@ -362,7 +385,10 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
     return;
   }
 
-  tryLedger(stdout, goal.id, () => applyProgressUpdates(db, goal.id, decision.progress));
+  // Kept on the loop so a batch launched on a later tick is filed under this step.
+  loop.state = { ...(loop.state ?? {}), stepKey: decision.stepKey };
+  // Raw entries, so an omitted summary keeps the one already saved.
+  tryLedger(stdout, goal.id, () => applyProgressUpdates(db, goal.id, decision.data?.progress));
 
   const nextFailures = decision.action === 'retry' ? (loop.consecutiveFailures ?? 0) + 1 : 0;
   const nextStep = decision.step ?? loop.currentStep;
@@ -563,6 +589,15 @@ export async function runWorker({
         if (workspace) clearActivity(workspace, s.id);
       }
       writeLog(stdout, `worker: recovered ${running.length} interrupted session(s) to idle`);
+    }
+    try {
+      // Nothing is live yet in this worker, so ledger steps still running were interrupted.
+      ensureLoopProgressSchema(db);
+      for (const row of db.prepare('SELECT DISTINCT goal_id AS goalId FROM loop_progress').all()) {
+        reconcileLoopLedger(db, row.goalId);
+      }
+    } catch (err) {
+      writeLog(stdout, `worker: could not reconcile loop progress: ${err?.message ?? err}`);
     }
     const runningJobs = db.prepare("SELECT id FROM jobs WHERE last_status = 'running'").all();
     if (runningJobs.length > 0) {
