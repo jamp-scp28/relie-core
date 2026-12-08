@@ -4,7 +4,7 @@ import { createPinsStore, defaultPinsPath } from '../../src/app/pins.mjs';
 import { defaultSeenPath } from '../../src/app/seen.mjs';
 import { listGoals } from '../../src/infra/db/goals.mjs';
 import { listSessions } from '../../src/infra/db/sessions.mjs';
-import { createGoalRoutes, unseenSessionIds } from './goal-routes.mjs';
+import { createGoalRoutes, unseenSessionIds, withLoopSteps } from './goal-routes.mjs';
 import { startWebServer } from './http.mjs';
 import { createRoutes } from './routes.mjs';
 import { loadTree } from './tree.mjs';
@@ -43,7 +43,7 @@ export async function runWeb({
     const sessions = listSessions(db, { open: true, limit: 150 });
     return {
       sessions,
-      goals: listGoals(db),
+      goals: withLoopSteps(db, listGoals(db)),
       approvals,
       pins: createPinsStore({ file: pinsFile }).ids(),
       unseen: unseenSessionIds(sessions, seenFile),

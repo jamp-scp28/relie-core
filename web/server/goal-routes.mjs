@@ -44,6 +44,16 @@ function loadLoop(db, goalId) {
   };
 }
 
+/** Adds `loop: {currentStep, stepsCount}` to each goal that has one, for the goal list. */
+export function withLoopSteps(db, goals) {
+  return goals.map((goal) => {
+    const goalLoop = safe(() => getGoalLoop(db, goal.id), null);
+    if (!goalLoop) return goal;
+    const stepsCount = safe(() => getLoopTemplate(db, goalLoop.templateId)?.steps.length, 0) ?? 0;
+    return { ...goal, loop: { currentStep: goalLoop.currentStep, stepsCount } };
+  });
+}
+
 /** Everything the goal drill-down shows, mirroring `loadGoalDetails` in ui/views/goals.mjs. */
 export function loadGoalDetail(db, goalId) {
   const goal = safe(() => getGoal(db, goalId), null);

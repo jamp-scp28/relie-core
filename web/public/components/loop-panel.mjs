@@ -7,7 +7,7 @@
 const list = (value) => (Array.isArray(value) ? value : []);
 
 /** "step N/M" (`currentStep` is a 0-based index or a step key), or `null` when there are no steps. */
-function stepLabel(loop, ledger) {
+export function stepLabel(loop, ledger = []) {
   const total = Number(loop.stepsCount) || ledger.filter((item) => !item.retired).length;
   if (!total) return null;
   let index = Number(loop.currentStep ?? 0);

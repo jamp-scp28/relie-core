@@ -794,4 +794,82 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       root.remove();
     }
   });
+
+  it('attaches, pauses, resumes and detaches a goal loop and labels the goal row with its step', async () => {
+    const requests = [];
+    const goal = { id: 30, title: 'Loop Goal', project: 'relie', status: 'working', autopilot: true, kind: 'goal' };
+    let loop = null;
+    const fetchImpl = async (url, init = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url, body });
+      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+      if (url === '/api/snapshot') {
+        const summary = loop ? { loop: { currentStep: loop.currentStep, stepsCount: loop.stepsCount } } : {};
+        return respond({ goals: [{ ...goal, ...summary }], sessions: [], approvals: [], pins: [], unseen: [] });
+      }
+      if (url === '/api/goals/30/detail') {
+        return respond({ goal, loop, sessions: [], batches: [], plans: [], gates: [], tasks: [], notes: [] });
+      }
+      if (url === '/api/loops') return respond({ loops: [{ id: 4, name: 'Ship it', steps: 3 }] });
+      if (url === '/api/goals/30/loop' && method === 'POST') {
+        loop = { templateId: 4, name: 'Ship it', currentStep: 1, stepsCount: 3, state: {}, ledger: [] };
+      }
+      if (url === '/api/goals/30/loop' && method === 'DELETE') loop = null;
+      if (url === '/api/goals/30/pause') loop = { ...loop, state: { paused: true, pauseReason: 'paused from relie-web' } };
+      if (url === '/api/goals/30/resume') loop = { ...loop, state: {} };
+      return respond({ ok: true });
+    };
+
+    class MockES {
+      close() {}
+    }
+
+    const root = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root);
+    const store = createStore({ fetchImpl, EventSourceImpl: MockES });
+    const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
+    const rowText = () => root.querySelector('.goal-row').textContent;
+    const panelButton = (label) => root.querySelectorAll('.loop-panel button').find((b) => b.textContent === label);
+    const sent = (method, url) => requests.filter((r) => r.method === method && r.url === url);
+
+    try {
+      await flush(40);
+
+      // No loop: the picker sits above the spec card and the row has no step label.
+      const select = root.querySelector('.loop-panel-select');
+      assert.ok(select, 'attach picker rendered');
+      const stack = root.querySelector('.loop-panel').parentNode.children;
+      const panelAt = stack.indexOf(root.querySelector('.loop-panel'));
+      assert.ok(stack[panelAt + 1].textContent.includes('Goal Spec & Notes'));
+      assert.ok(select.textContent.includes('Ship it (3 steps)'), select.textContent);
+      assert.ok(!rowText().includes('step '), rowText());
+
+      select.value = '4';
+      select.dispatchEvent(new shim.DomEvent('change'));
+      await flush(40);
+      assert.deepEqual(sent('POST', '/api/goals/30/loop').map((r) => r.body), [{ templateId: 4 }]);
+      assert.equal(root.querySelector('.loop-panel-name').textContent, 'Ship it');
+      assert.ok(rowText().includes('step 2/3'), rowText());
+
+      panelButton('Pause').click();
+      await flush(40);
+      assert.equal(sent('POST', '/api/goals/30/pause').length, 1);
+      assert.ok(root.querySelector('.loop-panel-reason'), 'detail reloaded after pause');
+
+      panelButton('Resume').click();
+      await flush(40);
+      assert.equal(sent('POST', '/api/goals/30/resume').length, 1);
+      assert.equal(root.querySelector('.loop-panel-reason'), null);
+
+      panelButton('Detach').click();
+      await flush(40);
+      assert.equal(sent('DELETE', '/api/goals/30/loop').length, 1);
+      assert.ok(root.querySelector('.loop-panel-select'), 'picker is back after detach');
+      assert.ok(!rowText().includes('step '), rowText());
+    } finally {
+      destroy();
+      root.remove();
+    }
+  });
 });

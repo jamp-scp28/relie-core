@@ -46,6 +46,9 @@ describe('web/server/goal-routes loop endpoints', () => {
       assert.equal(ledger.length, 2);
       assert.deepEqual((await call(path)).json, attached.json);
 
+      const [listed] = (await call('/api/snapshot')).json.goals;
+      assert.deepEqual(listed.loop, { currentStep: 0, stepsCount: 2 });
+
       updateGoalLoopState(db, goalId, { state: { paused: true, pauseReason: 'needs review' } });
       const detail = loadGoalDetail(db, goalId);
       assert.equal(detail.blockedReason, 'needs review');
