@@ -1,0 +1,336 @@
+/* Modals: node-detail / chat modal and side-session spawn modal (Aether reference layout) */
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(11, 18, 32, 0.72);
+  backdrop-filter: blur(4px);
+}
+
+.modal-dialog {
+  width: 100%;
+  max-width: 672px;
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px;
+  background: var(--color-sheet);
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  color: var(--color-ink);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.04),
+    0 24px 60px -18px var(--color-shadow);
+  overflow: hidden;
+  outline: none;
+}
+
+.modal-dialog--sm {
+  max-width: 448px;
+  gap: 12px;
+}
+
+.modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.modal-header-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.modal-category {
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  color: var(--color-azure);
+}
+
+.modal-category:empty {
+  display: none;
+}
+
+.modal-title {
+  margin: 0;
+  font-size: 18px;
+  line-height: 24px;
+  letter-spacing: -0.25px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.modal-subtitle {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--color-muted);
+}
+
+.modal-subtitle:empty {
+  display: none;
+}
+
+.modal-close {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  background: var(--color-card);
+  border: 1px solid var(--color-line);
+  color: var(--color-muted);
+  font-size: 14px;
+  line-height: 1;
+  transition: color 120ms ease-out, border-color 120ms ease-out, background 120ms ease-out;
+}
+
+.modal-close:hover,
+.modal-close:focus-visible {
+  color: var(--color-ink);
+  border-color: var(--color-azure-line);
+  background: var(--color-azure-soft);
+  outline: none;
+}
+
+.modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.modal-actions:empty {
+  display: none;
+}
+
+.modal-error {
+  font-size: 12px;
+  font-weight: 600;
+  color: #d1453b;
+}
+
+.modal-error:empty {
+  display: none;
+}
+
+/* ---------- Chat modal (transcript, approvals, reply row) ---------- */
+
+.chat-modal-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  max-height: 50vh;
+  padding-right: 2px;
+}
+
+.chat-bubble {
+  border-radius: 6px;
+  padding: 12px;
+  border: 1px solid var(--color-line);
+}
+
+.chat-bubble--user {
+  background: var(--color-azure-soft);
+  border-color: var(--color-azure-line);
+  margin-left: 20px;
+}
+
+.chat-bubble--agent {
+  background: var(--color-card);
+  border-color: var(--color-line);
+  margin-right: 20px;
+}
+
+.chat-bubble-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.chat-bubble-role {
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+.chat-bubble-time {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-faint);
+}
+
+.chat-bubble-body {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--color-ink);
+  word-break: break-word;
+}
+
+.chat-modal-activity {
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px dashed var(--color-azure-line);
+  background: var(--color-card);
+  font-size: 12px;
+  color: var(--color-azure);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chat-modal-activity:empty {
+  display: none;
+}
+
+.chat-modal-approvals {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chat-modal-approvals:empty {
+  display: none;
+}
+
+.chat-modal-approval {
+  background: var(--color-apricot-soft);
+  border: 1px solid var(--color-apricot-line);
+  border-radius: 6px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chat-modal-approval-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-apricot);
+}
+
+.chat-modal-approval-body {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--color-ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.chat-modal-approval-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.chat-modal-reply {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-line);
+}
+
+.chat-modal-input {
+  flex: 1;
+  min-height: 38px;
+  max-height: 160px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: var(--color-paper);
+  border: 1px solid var(--color-line);
+  color: var(--color-ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 18px;
+  resize: vertical;
+}
+
+.chat-modal-input::placeholder {
+  color: var(--color-faint);
+}
+
+.chat-modal-input:focus {
+  outline: none;
+  border-color: var(--color-azure);
+}
+
+/* ---------- Spawn modal ---------- */
+
+.spawn-modal-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.spawn-modal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.spawn-modal-label {
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+.spawn-modal-select,
+.spawn-modal-input {
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 6px;
+  background: var(--color-paper);
+  border: 1px solid var(--color-line);
+  color: var(--color-ink);
+  font-family: inherit;
+  font-size: 12.5px;
+}
+
+.spawn-modal-input::placeholder {
+  color: var(--color-faint);
+}
+
+.spawn-modal-select:focus,
+.spawn-modal-input:focus {
+  outline: none;
+  border-color: var(--color-azure);
+}
