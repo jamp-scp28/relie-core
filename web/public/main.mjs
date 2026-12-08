@@ -3,6 +3,7 @@ import { isEditableTarget } from './lib/keys.mjs';
 import { renderMarkdown } from './lib/markdown.mjs';
 import { createStore } from './lib/store.mjs';
 import { flattenBranches, renderCanvas } from './components/canvas.mjs';
+import { buildRequest, createOmnibar, loadDraft, saveDraft } from './components/omnibar.mjs';
 import {
   GOAL_STATUS_FILTERS,
   elapsedLabel,
@@ -38,7 +39,7 @@ function fuzzyScore(query, text) {
   return 1;
 }
 
-/** Ctrl+K items: open goals and sessions, fuzzy-ranked; pinned and live work first on an empty query. */
+/** Ctrl+P (jump) items: open goals and sessions, fuzzy-ranked; pinned and live work first on an empty query. */
 export function paletteItems(state, query) {
   const pins = new Set((state.pins ?? []).map(Number));
   const items = [
@@ -77,7 +78,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     detail: null,
     tree: null,
     selectedBranchId: null,
-    compose: null,
+    draft: loadDraft(win?.localStorage),
+    omniOpen: false,
+    omniSending: false,
+    omniError: null,
+    omniMatchIndex: -1,
+    loops: null,
     models: null,
     paletteQuery: '',
     paletteIndex: 0,
@@ -172,12 +178,27 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
     if (st.focus === 'right') return store.setState({ focus: 'left' });
   };
-  const openCompose = (goalId = null) => {
-    store.setState({ view: 'compose', compose: { goalId, engine: null, model: null, project: null }, focus: 'right', paletteOpen: false });
-    if (!store.getState().models) {
-      store.fetchJson('/api/models').then((m) => store.setState({ models: m ?? {} })).catch(() => store.setState({ models: {} }));
-    }
-    setTimeout(() => composeInput.focus?.(), 0);
+  /**
+   * Opens the omnibar. The draft is kept across opens; `goalId` switches it to a session for that
+   * goal, and `type` forces a type (e.g. Ctrl+N from the goal list opens a plain goal + chat).
+   */
+  const openOmnibar = ({ goalId, type } = {}) => {
+    const st = store.getState();
+    const patch = {};
+    if (goalId != null) Object.assign(patch, { type: 'session', goalId });
+    else if (type) Object.assign(patch, { type, ...(type === 'session' ? {} : { goalId: null }) });
+    else if (st.draft.type === 'session' && st.draft.goalId == null) patch.goalId = st.selectedGoalId ?? null;
+    updateDraft(patch);
+    store.setState({ omniOpen: true, paletteOpen: false, omniError: null, omniMatchIndex: -1 });
+    if (!st.models) store.fetchJson('/api/models').then((m) => store.setState({ models: m ?? {} })).catch(() => store.setState({ models: {} }));
+    if (!st.loops) store.fetchJson('/api/loops').then((r) => store.setState({ loops: r?.loops ?? [] })).catch(() => store.setState({ loops: [] }));
+    omnibar.focus();
+  };
+  const updateDraft = (patch) => {
+    if (!patch || !Object.keys(patch).length) return;
+    const draft = { ...store.getState().draft, ...patch };
+    saveDraft(win?.localStorage, draft);
+    store.setState({ draft, omniError: null });
   };
 
   // ---------- goal actions (same API calls as the Ink cockpit) ----------
@@ -235,26 +256,27 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       store.setState({ sending: false });
     }
   };
-  const startCompose = async () => {
+  /** Creates what the omnibar draft describes; only a successful create clears the title and message. */
+  const submitOmnibar = async () => {
     const st = store.getState();
-    const prompt = composeInput.value.trim();
-    if (!prompt || st.sending) return;
-    const c = st.compose ?? {};
-    store.setState({ sending: true });
+    if (st.omniSending) return;
+    const draft = st.draft.type === 'session' && st.draft.goalId == null ? { ...st.draft, goalId: st.selectedGoalId } : st.draft;
+    const req = buildRequest(draft);
+    if (req.error) return store.setState({ omniError: req.error });
+    store.setState({ omniSending: true, omniError: null });
     try {
-      const opts = { prompt, ...(c.engine ? { engine: c.engine } : {}), ...(c.model ? { model: c.model } : {}) };
-      const res = c.goalId != null
-        ? await call(`/api/goals/${c.goalId}/start`, opts)
-        : await call('/api/sessions', { ...opts, ...(c.project ? { project: c.project } : {}) });
-      composeInput.value = '';
+      const res = await store.fetchJson(req.path, { method: 'POST', body: JSON.stringify(req.body) });
+      updateDraft({ title: '', message: '' });
+      store.setState({ omniOpen: false });
       await loadSnapshot();
       const id = res?.id ?? res?.session?.id ?? res?.sessionId;
+      toast(draft.type === 'goal' ? 'Goal created' : 'Session started');
       if (id) openSession(id);
-      else if (c.goalId != null) selectGoal(c.goalId, { focus: 'right' });
-    } catch {
-      // shown
+      else if (draft.goalId != null) selectGoal(draft.goalId, { focus: 'right' });
+    } catch (err) {
+      store.setState({ omniError: err.message });
     } finally {
-      store.setState({ sending: false });
+      store.setState({ omniSending: false });
     }
   };
   const stop = async () => {
@@ -286,17 +308,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       }
     },
   });
-  const composeInput = h('textarea', {
-    class: 'composer-input compose-big',
-    rows: 8,
-    placeholder: 'What should this session do?  Ctrl+Enter to start',
-    onKeydown: (e) => {
-      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-        e.preventDefault();
-        void startCompose();
-      }
-    },
-  });
   const searchInput = h('input', {
     class: 'search-input',
     placeholder: 'Filter…  ( / )',
@@ -314,7 +325,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     leftList: h('div', { class: 'left-list' }),
     leftFoot: h('div', { class: 'left-foot' }),
     goal: h('section', { class: 'pane-goal' }),
-    compose: h('section', { class: 'pane-compose' }),
+    omni: h('div', { class: 'omni-host' }),
     chatHead: h('div', { class: 'pane-title' }),
     transcript: h('div', { class: 'transcript' }),
     approvals: h('div', { class: 'approvals' }),
@@ -326,10 +337,27 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   };
   const leftPane = h('nav', { class: 'pane-left' }, regions.leftHead, searchInput, regions.leftList, regions.leftFoot);
   const chatPane = h('section', { class: 'pane-chat' }, regions.chatHead, regions.transcript, regions.approvals, h('div', { class: 'composer' }, composer, regions.composerBar));
-  const shell = h('div', { class: 'shell-grid' }, regions.header, leftPane, regions.goal, regions.compose, chatPane, regions.canvas, regions.output);
+  const shell = h('div', { class: 'shell-grid' }, regions.header, leftPane, regions.goal, chatPane, regions.canvas, regions.output);
   mount(root, shell);
+  root.appendChild(regions.omni);
   root.appendChild(regions.palette);
   root.appendChild(regions.toast);
+
+  const omnibar = createOmnibar(regions.omni, {
+    onDraft: (patch) => updateDraft(patch),
+    onSubmit: () => void submitOmnibar(),
+    onClose: () => store.setState({ omniOpen: false }),
+    onMatchIndex: (i) => store.setState({ omniMatchIndex: i }),
+    onOpenMatch: (it) => {
+      store.setState({ omniOpen: false });
+      if (it.kind === 'session') openSession(it.id);
+      else selectGoal(it.id, { focus: 'right' });
+    },
+  });
+  const omniMatches = (st) => {
+    const q = String(st.draft.title || st.draft.message || '').split('\n')[0].trim();
+    return q.length >= 3 ? paletteItems(st, q).filter((it) => it.score > 1).slice(0, 5) : [];
+  };
 
   // ---------- renderers ----------
   const renderHeader = (st) =>
@@ -350,8 +378,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         h(
           'div',
           { class: 'header-actions' },
-          h('button', { type: 'button', class: 'btn', onClick: () => openPalette() }, 'Jump', h('kbd', null, 'Ctrl+K')),
-          h('button', { type: 'button', class: 'btn', onClick: () => openCompose(null) }, 'New session', h('kbd', null, 'Ctrl+N')),
+          h('button', { type: 'button', class: 'btn btn-primary', onClick: () => openOmnibar() }, '＋ New', h('kbd', null, 'Ctrl+K')),
+          h('button', { type: 'button', class: 'btn', onClick: () => openPalette() }, 'Jump', h('kbd', null, 'Ctrl+P')),
           h('button', { type: 'button', class: 'btn', onClick: () => store.setState({ leftOpen: !st.leftOpen }) }, 'List', h('kbd', null, 'Ctrl+B')),
           h('button', { type: 'button', class: 'btn', title: 'Theme', onClick: () => { store.setState({ theme: st.theme === 'navy' ? 'beige' : 'navy' }); savePrefs(); } }, st.theme === 'navy' ? '☀' : '☾'),
         ),
@@ -472,7 +500,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     active?.scrollIntoView?.({ block: 'nearest' });
     mount(
       regions.leftFoot,
-      h('div', null, st.leftMode === 'goals' ? 'j/k move · Enter open · P pin · n new session · a auto · m sessions' : 'j/k move · Enter open · m goals'),
+      h('div', null, st.leftMode === 'goals' ? 'j/k move · Enter open · P pin · n new session · a auto · m sessions · Ctrl+K new · Ctrl+P jump' : 'j/k move · Enter open · m goals · Ctrl+K new · Ctrl+P jump'),
     );
   };
 
@@ -486,8 +514,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
           'div',
           { class: 'empty big-empty' },
           h('h2', null, 'Pick a goal'),
-          h('p', null, 'Choose a goal on the left, or press Ctrl+K to jump. Pin your core goals with ★ so they stay on top as MAIN.'),
-          h('button', { type: 'button', class: 'btn btn-primary', onClick: () => openCompose(null) }, 'New session'),
+          h('p', null, 'Choose a goal on the left, Ctrl+P to jump, or Ctrl+K to start a new goal or chat. Pin core goals with ★ so they stay on top as MAIN.'),
+          h('button', { type: 'button', class: 'btn btn-primary', onClick: () => openOmnibar() }, 'New goal or chat', h('kbd', null, 'Ctrl+K')),
         ),
       );
       return;
@@ -620,7 +648,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
           h(
             'div',
             { class: 'goal-actions' },
-            h('button', { type: 'button', class: 'btn btn-primary', onClick: () => openCompose(g.id) }, 'New session', h('kbd', null, 'n')),
+            h('button', { type: 'button', class: 'btn btn-primary', onClick: () => openOmnibar({ goalId: g.id }) }, 'New session', h('kbd', null, 'n')),
             act(pinned ? 'Unpin' : 'Pin', 'P', 'pin'),
             !closed ? act(g.autopilot ? 'Autopilot off' : 'Autopilot on', 'a', 'autopilot') : null,
             !closed ? act(paused ? 'Resume' : 'Pause', 'u', paused ? 'resume' : 'pause') : null,
@@ -641,46 +669,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
           ),
         ),
         h('div', { class: 'goal-body' }, body),
-      ),
-    );
-  };
-
-  const renderCompose = (st) => {
-    if (st.view !== 'compose') return;
-    const c = st.compose ?? {};
-    const goal = c.goalId != null ? (st.goals ?? []).find((g) => g.id === c.goalId) : null;
-    const models = st.models ?? {};
-    const engines = Object.keys(models).filter((k) => Array.isArray(models[k]));
-    const engine = c.engine ?? engines[0] ?? '';
-    const modelList = Array.isArray(models[engine]) ? models[engine] : [];
-    const projects = projectOptions(st.goals ?? []).filter((p) => p !== 'all' && p !== '(none)');
-    const setC = (patch) => store.setState((p) => ({ compose: { ...p.compose, ...patch } }));
-    mount(
-      regions.compose,
-      h(
-        'div',
-        { class: 'compose-view' },
-        h('div', { class: 'goal-head' }, h('div', { class: 'goal-head-title' }, goal ? `New session for #${goal.id} ${goalTitle(goal)}` : 'New session')),
-        h(
-          'div',
-          { class: 'filter-row compose-opts' },
-          engines.length
-            ? h('label', null, 'Engine ', h('select', { class: 'select', onChange: (e) => setC({ engine: e.target.value, model: null }) }, ...engines.map((e) => h('option', { value: e, ...(e === engine ? { selected: true } : {}) }, e))))
-            : null,
-          modelList.length
-            ? h('label', null, 'Model ', h('select', { class: 'select', onChange: (e) => setC({ model: e.target.value || null }) }, h('option', { value: '' }, 'default'), ...modelList.map((m) => h('option', { value: m.id ?? m, ...((m.id ?? m) === c.model ? { selected: true } : {}) }, m.label ?? m.id ?? m))))
-            : null,
-          !goal
-            ? h('label', null, 'Project ', h('select', { class: 'select', onChange: (e) => setC({ project: e.target.value || null }) }, h('option', { value: '' }, 'none'), ...projects.map((p) => h('option', { value: p, ...(p === c.project ? { selected: true } : {}) }, p))))
-            : null,
-        ),
-        composeInput,
-        h(
-          'div',
-          { class: 'composer-actions' },
-          h('button', { type: 'button', class: 'btn btn-primary', disabled: st.sending, onClick: () => startCompose() }, st.sending ? 'Starting…' : 'Start session', h('kbd', null, 'Ctrl+Enter')),
-          h('button', { type: 'button', class: 'btn', onClick: () => back() }, 'Cancel', h('kbd', null, 'Esc')),
-        ),
       ),
     );
   };
@@ -884,7 +872,9 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     if (changed('header', st.connected, st.error, st.leftOpen, st.theme, st.approvals?.length)) renderHeader(st);
     if (changed('left', st.goals, st.sessions, st.pins, st.unseen, st.approvals, st.filters, st.leftMode, st.selectedGoalId, st.selectedSessionId, st.leftOpen, st.focus)) renderLeft(st);
     if (changed('goal', st.view, st.goalDetail, st.goalSection, st.pins, st.unseen, st.view === 'goal' ? (st.goals ?? []).find((g) => g.id === st.selectedGoalId) : null, st.selectedGoalId)) renderGoal(st);
-    if (changed('compose', st.view, st.compose, st.models, st.sending)) renderCompose(st);
+    if (changed('omni', st.omniOpen, st.draft, st.models, st.loops, st.omniSending, st.omniError, st.omniMatchIndex, st.omniOpen ? st.goals : null, st.selectedGoalId)) {
+      omnibar.render({ open: st.omniOpen, draft: st.draft, goals: st.goals, projects: projectOptions(st.goals ?? []).filter((p) => p !== 'all' && p !== '(none)'), models: st.models, loops: st.loops, matches: omniMatches(st), matchIndex: st.omniMatchIndex, sending: st.omniSending, error: st.omniError, selectedGoalId: st.selectedGoalId });
+    }
     if (changed('chat', st.view, st.detail, st.approvals, st.selectedSessionId, st.sending, st.goals?.length)) renderChat(st);
     if (changed('canvas', st.view, st.tree, st.selectedBranchId)) renderCanvasPane(st);
     if (changed('output', st.view, st.tree, st.selectedBranchId)) renderOutput(st);
@@ -909,14 +899,23 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const ctrl = e.ctrlKey || e.metaKey;
     const key = String(e.key ?? '');
     const lower = key.toLowerCase();
-    if (ctrl && lower === 'k') { e.preventDefault(); st.paletteOpen ? store.setState({ paletteOpen: false }) : openPalette(); return; }
+    // The omnibar handles its own keys (Esc, Enter, Alt+hotkeys) and marks them handled.
+    if (e.defaultPrevented) return;
+    if (ctrl && (lower === 'p' || (lower === 'k' && e.shiftKey))) {
+      e.preventDefault();
+      if (st.paletteOpen) store.setState({ paletteOpen: false });
+      else { store.setState({ omniOpen: false }); openPalette(); }
+      return;
+    }
+    if (ctrl && lower === 'k') { e.preventDefault(); st.omniOpen ? store.setState({ omniOpen: false }) : openOmnibar(); return; }
+    if (st.omniOpen) return;
     if (ctrl && lower === 'b') { e.preventDefault(); store.setState({ leftOpen: !st.leftOpen }); return; }
-    if (ctrl && lower === 'n') { e.preventDefault(); openCompose(st.view === 'goal' && st.focus === 'right' ? st.selectedGoalId : null); return; }
+    if (ctrl && lower === 'n') { e.preventDefault(); openOmnibar(st.view === 'goal' && st.focus === 'right' && st.selectedGoalId != null ? { goalId: st.selectedGoalId } : { type: st.draft.type === 'session' ? 'goal' : st.draft.type }); return; }
     if (ctrl && lower === 'r') { e.preventDefault(); void loadSnapshot(); void loadGoal(); void loadSession(); return; }
     if (ctrl && lower === 'g') { e.preventDefault(); if (st.selectedGoalId != null) selectGoal(st.selectedGoalId, { focus: 'right' }); return; }
     if (st.paletteOpen) return;
     if (key === 'Escape') {
-      if (isEditableTarget(e.target)) { e.target.blur?.(); if (st.view === 'compose') back(); return; }
+      if (isEditableTarget(e.target)) { e.target.blur?.(); return; }
       back();
       return;
     }
@@ -954,7 +953,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       const g = currentGoal();
       const closed = isClosed(g?.status);
       if (key === 'P') return void goalAction('pin');
-      if (key === 'n') return openCompose(st.selectedGoalId);
+      if (key === 'n') return openOmnibar({ goalId: st.selectedGoalId });
       if (key === 'a' && !closed) return void goalAction('autopilot');
       if (key === 'u' && !closed) return void goalAction(st.goalDetail?.blockedReason || g?.status === 'blocked' ? 'resume' : 'pause');
       if (key === 'd' && !closed) return void goalAction('done');

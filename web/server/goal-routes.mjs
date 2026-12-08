@@ -7,7 +7,7 @@ import { createSeenStore, defaultSeenPath } from '../../src/app/seen.mjs';
 import { listBatchPlans } from '../../src/app/batch-draft.mjs';
 import { listBatches } from '../../src/infra/db/batches.mjs';
 import { addNote, getGoal, goalNotes, listGoalGates } from '../../src/infra/db/goals.mjs';
-import { getGoalLoop, getLoopTemplate } from '../../src/infra/db/loops.mjs';
+import { getGoalLoop, getLoopTemplate, listLoopTemplates } from '../../src/infra/db/loops.mjs';
 import { getSession, listGoalSessions } from '../../src/infra/db/sessions.mjs';
 import { listTasks } from '../../src/infra/db/tasks.mjs';
 
@@ -73,6 +73,11 @@ export function createGoalRoutes({ db, pinsFile = defaultPinsPath(), seenFile = 
   const pins = () => createPinsStore({ file: pinsFile });
   return async ({ method, pathname, body, res }) => {
     if (method === 'GET' && pathname === '/api/pins') return { pins: pins().ids() };
+    if (method === 'GET' && pathname === '/api/loops') {
+      // Read-only: a DB without the loops tables simply has no templates.
+      const loops = safe(() => listLoopTemplates(db), []);
+      return { loops: loops.map((t) => ({ id: t.id, name: t.name, steps: Array.isArray(t.steps) ? t.steps.length : 0 })) };
+    }
 
     let m = /^\/api\/pins\/(\d+)$/.exec(pathname);
     if (m && method === 'POST') {

@@ -17,6 +17,7 @@ import { createStore } from '../web/public/lib/store.mjs';
 import { paletteItems } from '../web/public/main.mjs';
 import { flattenBranches } from '../web/public/components/canvas.mjs';
 import { filterGoals, goalRows, projectOptions, sessionRows, statusText } from '../web/public/lib/goals.mjs';
+import { buildRequest, createOmnibar, cycle, emptyDraft, loadDraft, resolveOmnibarKey, saveDraft, typeChoices } from '../web/public/components/omnibar.mjs';
 
 function createMockDocument() {
   class MockNode {
@@ -398,5 +399,76 @@ describe('web/public/lib/goals.mjs', () => {
       { id: 'c', project: null, status: 'idle', updatedAt: '2026-12-09' },
     ]);
     assert.deepEqual(order.map((s) => s.id), ['b', 'a', 'c']);
+  });
+});
+
+describe('web/public/components/omnibar.mjs', () => {
+  it('builds goal, chat and goal-session requests like the Ink composer', () => {
+    const base = { engine: 'claude', model: 'opus', project: 'relie', loopId: 3, goalId: null };
+    assert.deepEqual(buildRequest({ ...base, type: 'goal', title: 'Web UI', message: 'Build it' }), {
+      path: '/api/sessions',
+      body: { prompt: 'goal: Web UI\nBuild it', engine: 'claude', model: 'opus', project: 'relie', loopId: 3 },
+    });
+    assert.equal(buildRequest({ ...base, type: 'goal', title: '', message: 'Build it' }).body.prompt, 'goal: Build it');
+    assert.deepEqual(buildRequest({ ...base, type: 'chat', title: 'ignored', message: 'hi' }), {
+      path: '/api/sessions',
+      body: { prompt: 'hi', engine: 'claude', model: 'opus', project: 'relie' },
+    });
+    assert.deepEqual(buildRequest({ ...base, type: 'session', goalId: 154, message: '' }), {
+      path: '/api/goals/154/start',
+      body: { prompt: '', engine: 'claude', model: 'opus' },
+    });
+    assert.ok(buildRequest({ ...base, type: 'goal', message: '  ' }).error);
+    assert.ok(buildRequest({ ...base, type: 'session', goalId: null }).error);
+  });
+
+  it('maps Alt+hotkeys to fields (Shift reverses) and cycles options with wrap-around', () => {
+    assert.deepEqual(resolveOmnibarKey({ altKey: true, code: 'KeyE', key: 'e' }), { field: 'engine', delta: 1 });
+    assert.deepEqual(resolveOmnibarKey({ altKey: true, shiftKey: true, code: 'KeyM', key: 'M' }), { field: 'model', delta: -1 });
+    assert.equal(resolveOmnibarKey({ altKey: true, ctrlKey: true, code: 'KeyE' }), null);
+    assert.equal(resolveOmnibarKey({ code: 'KeyE', key: 'e' }), null);
+    assert.deepEqual(resolveOmnibarKey({ altKey: true, code: 'ArrowDown', key: 'ArrowDown' }), { field: 'match', delta: 1 });
+    assert.equal(cycle([null, 'a', 'b'], 'b', 1), null);
+    assert.equal(cycle([null, 'a', 'b'], null, -1), 'b');
+    assert.deepEqual(typeChoices(null), ['goal', 'chat']);
+    assert.deepEqual(typeChoices(7), ['goal', 'chat', 'session']);
+  });
+
+  it('persists the draft and tolerates broken storage', () => {
+    const mem = new Map();
+    const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
+    saveDraft(storage, { ...emptyDraft(), message: 'keep me', engine: 'agy' });
+    assert.equal(loadDraft(storage).message, 'keep me');
+    assert.equal(loadDraft(storage).engine, 'agy');
+    mem.set('relie-web-omnibar', '{broken');
+    assert.deepEqual(loadDraft(storage), emptyDraft());
+  });
+
+  it('Esc closes without touching the draft, Enter submits, Alt+E cycles the engine', () => {
+    withMockDocument(() => {
+      const calls = [];
+      const host = document.createElement('div');
+      const bar = createOmnibar(host, {
+        onDraft: (p) => calls.push(['draft', p]),
+        onSubmit: () => calls.push(['submit']),
+        onClose: () => calls.push(['close']),
+        onOpenMatch: () => {},
+        onMatchIndex: () => {},
+      });
+      bar.render({ open: true, draft: { ...emptyDraft(), type: 'chat', message: 'half typed' }, models: { claude: [], agy: [], agyRefreshedAt: '2026-12-08' }, goals: [], projects: [], loops: [] });
+      assert.equal(bar.elements.message.value, 'half typed');
+      const key = (props) => {
+        const evt = { preventDefault() { evt.prevented = true; }, target: bar.elements.message, ...props };
+        bar.elements.message.listeners.keydown.forEach((fn) => fn(evt));
+        return evt;
+      };
+      assert.ok(key({ key: 'Escape' }).prevented);
+      key({ key: 'Enter' });
+      key({ key: 'Enter', shiftKey: true });
+      key({ key: 'e', code: 'KeyE', altKey: true });
+      key({ key: 'E', code: 'KeyE', altKey: true, shiftKey: true });
+      // Shift+Alt+E wraps backwards past metadata keys like agyRefreshedAt.
+      assert.deepEqual(calls, [['close'], ['submit'], ['draft', { engine: 'agy', model: null }], ['draft', { engine: 'agy', model: null }]]);
+    });
   });
 });
