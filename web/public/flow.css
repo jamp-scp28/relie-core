@@ -1,0 +1,359 @@
+/* Aether-inspired React Flow styles for relie-web */
+
+.react-flow__attribution {
+  display: none !important;
+}
+
+.react-flow__controls {
+  background: var(--color-card, #172236) !important;
+  border: 1px solid var(--color-line, #1F2A3D) !important;
+  border-radius: 8px !important;
+  box-shadow: none !important;
+  overflow: hidden;
+}
+
+.react-flow__controls-button {
+  background: var(--color-card, #172236) !important;
+  border-bottom: 1px solid var(--color-line, #1F2A3D) !important;
+  fill: var(--color-muted, #94A3B8) !important;
+  color: var(--color-muted, #94A3B8) !important;
+  width: 26px !important;
+  height: 26px !important;
+}
+
+.react-flow__controls-button:last-child {
+  border-bottom: none !important;
+}
+
+.react-flow__controls-button:hover {
+  background: var(--color-surface-highest, #1E2B42) !important;
+  fill: var(--color-ink, #F1F5F9) !important;
+  color: var(--color-ink, #F1F5F9) !important;
+}
+
+.react-flow__controls-button svg {
+  fill: currentColor !important;
+}
+
+.react-flow__edge-textbg {
+  fill: var(--color-card, #172236) !important;
+}
+
+.react-flow__edge-text {
+  fill: var(--color-muted, #94A3B8) !important;
+  font-family: 'JetBrains Mono', var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace) !important;
+  font-size: 10px !important;
+}
+
+.flow-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  height: 100%;
+  min-height: 420px;
+  position: relative;
+}
+
+.flow-canvas {
+  width: 100%;
+  flex: 1;
+  min-height: 420px;
+  border-radius: 10px;
+  border: 1px solid var(--color-line, #1F2A3D);
+  background: var(--color-paper, #0B1220);
+  overflow: hidden;
+  position: relative;
+}
+
+.flow-canvas.is-expanded {
+  height: 620px;
+  min-height: 620px;
+  flex: none;
+}
+
+.flow-expand-btn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: var(--color-card, #172236);
+  border: 1px solid var(--color-line, #1F2A3D);
+  color: var(--color-muted, #94A3B8);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  cursor: pointer;
+  transition: color 120ms ease-out, background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+.flow-expand-btn:hover {
+  background: var(--color-surface-highest, #1E2B42);
+  color: var(--color-ink, #F1F5F9);
+  border-color: var(--color-azure, #3B82F6);
+}
+
+.flow-node {
+  background: var(--color-sheet, #111A2B);
+  border-radius: 10px;
+  min-width: 188px;
+  max-width: 210px;
+  padding: 8px 10px;
+  cursor: pointer;
+  position: relative;
+  box-sizing: border-box;
+  transition: background-color 120ms ease-out;
+}
+
+.flow-node:hover {
+  background: var(--color-card, #172236);
+}
+
+.flow-node-handle {
+  border: none !important;
+  width: 6px !important;
+  height: 6px !important;
+  min-width: 6px !important;
+  min-height: 6px !important;
+}
+
+.flow-node-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.flow-node-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.flow-node-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.flow-node-title {
+  color: var(--color-ink, #F1F5F9);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flow-node-subtitle {
+  color: var(--color-muted, #94A3B8);
+  font-size: 10px;
+  line-height: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flow-node-footer {
+  margin-top: 4px;
+  padding-top: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  border-top: 1px solid var(--color-line, #1F2A3D);
+}
+
+.flow-node-badge {
+  font-size: 9px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  font-family: 'JetBrains Mono', var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+}
+
+.flow-node-hint {
+  color: var(--color-faint, #64748B);
+  font-size: 9px;
+}
+
+.flow-node-actions {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--color-line, #1F2A3D);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.flow-node-action {
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--color-line, #1F2A3D);
+  background: var(--color-card, #172236);
+  color: var(--color-ink, #F1F5F9);
+  cursor: pointer;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+.flow-node-action:hover {
+  background: var(--color-surface-highest, #1E2B42);
+  border-color: var(--color-azure, #3B82F6);
+}
+
+.flow-node-action:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.flow-node-action.is-primary {
+  background: var(--color-azure-soft, rgba(59, 130, 246, 0.18));
+  border-color: var(--color-azure-line, rgba(59, 130, 246, 0.5));
+  color: var(--color-azure-text, #ADC6FF);
+}
+
+.flow-node-action.is-ok {
+  background: var(--color-ok-soft, rgba(16, 185, 129, 0.16));
+  border-color: var(--color-ok-line, rgba(16, 185, 129, 0.45));
+  color: var(--color-emerald, #4EDEA3);
+}
+
+.flow-node-action.is-warn {
+  background: var(--color-apricot-soft, rgba(245, 158, 11, 0.16));
+  border-color: var(--color-apricot-line, rgba(245, 158, 11, 0.45));
+  color: var(--color-apricot, #F59E0B);
+}
+
+.flow-node-action.is-danger {
+  background: var(--color-danger-soft, rgba(248, 113, 113, 0.16));
+  border-color: var(--color-danger-line, rgba(248, 113, 113, 0.45));
+  color: var(--color-danger, #F87171);
+}
+
+.flow-node-progress {
+  height: 2px;
+  background: var(--color-line, #1F2A3D);
+  border-radius: 9999px;
+  margin-top: 5px;
+  overflow: hidden;
+}
+
+.flow-node-progress-bar {
+  height: 100%;
+  transition: width 120ms ease-out;
+}
+
+/* Light (beige) theme overrides for flow node semantic icons & badges */
+:root:not([data-theme="navy"]) [data-node-kind="orchestrator"] {
+  --flow-icon-bg: rgba(107, 56, 212, 0.12);
+  --flow-icon-color: #6B38D4;
+  --flow-badge-bg: rgba(0, 105, 71, 0.12);
+  --flow-badge-text: #006947;
+}
+:root:not([data-theme="navy"]) [data-node-kind="batch_approved"],
+:root:not([data-theme="navy"]) [data-node-kind="session_done"] {
+  --flow-icon-bg: rgba(0, 105, 71, 0.12);
+  --flow-icon-color: #006947;
+  --flow-badge-bg: rgba(0, 105, 71, 0.12);
+  --flow-badge-text: #006947;
+}
+:root:not([data-theme="navy"]) [data-node-kind="batch_approval"],
+:root:not([data-theme="navy"]) [data-node-kind="gate"] {
+  --flow-icon-bg: rgba(217, 119, 6, 0.14);
+  --flow-icon-color: #9A4D00;
+  --flow-badge-bg: rgba(217, 119, 6, 0.14);
+  --flow-badge-text: #9A4D00;
+}
+:root:not([data-theme="navy"]) [data-node-kind="session_running"],
+:root:not([data-theme="navy"]) [data-node-kind="independent"] {
+  --flow-icon-bg: rgba(0, 88, 190, 0.12);
+  --flow-icon-color: #0058BE;
+  --flow-badge-bg: rgba(0, 88, 190, 0.12);
+  --flow-badge-text: #0058BE;
+}
+:root:not([data-theme="navy"]) [data-node-kind="session_pending"] {
+  --flow-icon-bg: rgba(66, 71, 84, 0.12);
+  --flow-icon-color: #424754;
+  --flow-badge-bg: rgba(66, 71, 84, 0.12);
+  --flow-badge-text: #424754;
+}
+:root:not([data-theme="navy"]) [data-node-kind="side_session"] {
+  --flow-icon-bg: rgba(107, 56, 212, 0.12);
+  --flow-icon-color: #6B38D4;
+  --flow-badge-bg: rgba(107, 56, 212, 0.12);
+  --flow-badge-text: #6B38D4;
+}
+
+.flow-expanded-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(21, 27, 42, 0.45);
+  backdrop-filter: blur(4px);
+  padding: 20px;
+}
+
+[data-theme="navy"] .flow-expanded-backdrop {
+  background: rgba(11, 18, 32, 0.85);
+}
+
+.flow-expanded-modal {
+  width: 100%;
+  max-width: 1152px;
+  background: var(--color-sheet, #111A2B);
+  border: 1px solid var(--color-line, #1F2A3D);
+  border-radius: 12px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: var(--glow-panel, inset 0 1px 0 0 rgba(255, 255, 255, 0.04));
+}
+
+.flow-expanded-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.flow-expanded-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 24px;
+  letter-spacing: -0.25px;
+  color: var(--color-ink, #F1F5F9);
+}
+
+.flow-expanded-close {
+  padding: 4px 12px;
+  border-radius: 8px;
+  background: var(--color-card, #172236);
+  border: 1px solid var(--color-line, #1F2A3D);
+  color: var(--color-ink, #F1F5F9);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  cursor: pointer;
+}
+
+.flow-expanded-close:hover {
+  background: var(--color-surface-highest, #1E2B42);
+}

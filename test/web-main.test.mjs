@@ -1,0 +1,660 @@
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import vm from 'node:vm';
+
+import {
+  buildActivityStream,
+  buildMilestones,
+  computeGoalProgress,
+  createApp,
+  paletteItems,
+} from '../web/public/main.mjs';
+import { createStore } from '../web/public/lib/store.mjs';
+
+function createDomShim() {
+  class DomEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.bubbles = init.bubbles ?? true;
+      this.cancelable = init.cancelable ?? true;
+      this.defaultPrevented = false;
+      this.cancelBubble = false;
+      this.target = null;
+      this.currentTarget = null;
+      this.key = init.key ?? '';
+      this.code = init.code ?? '';
+      this.button = init.button ?? 0;
+      this.ctrlKey = Boolean(init.ctrlKey);
+      this.shiftKey = Boolean(init.shiftKey);
+      this.altKey = Boolean(init.altKey);
+      this.metaKey = Boolean(init.metaKey);
+    }
+    preventDefault() {
+      if (this.cancelable) this.defaultPrevented = true;
+    }
+    stopPropagation() {
+      this.cancelBubble = true;
+    }
+    stopImmediatePropagation() {
+      this.cancelBubble = true;
+    }
+  }
+
+  let docRef;
+  class DomNode {
+    constructor(nodeType, nodeName = null, namespaceURI = null) {
+      this.nodeType = nodeType;
+      this.nodeName = nodeName;
+      this.tagName = nodeName;
+      this.namespaceURI = namespaceURI;
+      this.childNodes = [];
+      this.parentNode = null;
+      this.ownerDocument = null;
+      this.attributes = Object.create(null);
+      this.dataset = {};
+      this.listeners = Object.create(null);
+      this.className = '';
+      this.id = '';
+      this.innerHTML = '';
+      this.nodeValue = null;
+      this._text = '';
+      this.value = '';
+      this.disabled = false;
+      this.hidden = false;
+      this.autofocus = false;
+      this.type = '';
+      this.tabIndex = 0;
+      this.style = {
+        setProperty(k, v) { this[k] = v; },
+        removeProperty(k) { delete this[k]; },
+        getPropertyValue(k) { return this[k] ?? ''; },
+      };
+      this.viewBox = { baseVal: { x: 0, y: 0, width: 0, height: 0 } };
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx >= 0 ? this.parentNode.childNodes[idx + 1] || null : null;
+    }
+    get previousSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx > 0 ? this.parentNode.childNodes[idx - 1] || null : null;
+    }
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+    get textContent() {
+      if (this.nodeType === 3 || this.nodeType === 8) return String(this.nodeValue ?? '');
+      if (this.innerHTML) return this.innerHTML;
+      return this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      const next = String(v ?? '');
+      this.nodeValue = next;
+      if (this.nodeType === 1) {
+        for (const c of this.childNodes) c.parentNode = null;
+        this.childNodes = [];
+        if (next) this.appendChild(this.ownerDocument.createTextNode(next));
+      }
+    }
+    appendChild(child) { return this.insertBefore(child, null); }
+    insertBefore(child, ref) {
+      if (child.nodeType === 11) {
+        for (const c of [...child.childNodes]) this.insertBefore(c, ref);
+        return child;
+      }
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      const idx = ref ? this.childNodes.indexOf(ref) : -1;
+      if (idx >= 0) this.childNodes.splice(idx, 0, child);
+      else this.childNodes.push(child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx >= 0) {
+        this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    }
+    remove() { this.parentNode?.removeChild(this); }
+    replaceChild(next, old) {
+      const idx = this.childNodes.indexOf(old);
+      if (idx >= 0) {
+        this.insertBefore(next, old);
+        this.removeChild(old);
+      }
+      return old;
+    }
+    replaceChildren(...nodes) {
+      for (const c of this.childNodes) c.parentNode = null;
+      this.childNodes = [];
+      for (const n of nodes) this.appendChild(n);
+    }
+    setAttribute(k, v) {
+      const str = String(v);
+      this.attributes[k] = str;
+      if (k === 'class') this.className = str;
+      if (k === 'id') this.id = str;
+      if (k === 'disabled') this.disabled = true;
+      if (k === 'hidden') this.hidden = true;
+      if (k === 'autofocus') this.autofocus = true;
+      if (k === 'type') this.type = str;
+      if (k.startsWith('data-')) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        this.dataset[camel] = str;
+      }
+    }
+    setAttributeNS(_ns, k, v) { this.setAttribute(k, v); }
+    getAttribute(k) {
+      if (k === 'class') return this.className || null;
+      return k in this.attributes ? this.attributes[k] : null;
+    }
+    getAttributeNS(_ns, k) { return this.getAttribute(k); }
+    removeAttribute(k) {
+      delete this.attributes[k];
+      if (k === 'class') this.className = '';
+      if (k === 'disabled') this.disabled = false;
+      if (k === 'hidden') this.hidden = false;
+    }
+    hasAttribute(k) { return k in this.attributes; }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    removeEventListener(type, fn) {
+      const arr = this.listeners[type];
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    }
+    dispatchEvent(ev) {
+      if (!ev.target) ev.target = this;
+      let cur = this;
+      while (cur) {
+        ev.currentTarget = cur;
+        for (const fn of [...(cur.listeners?.[ev.type] || [])]) fn.call(cur, ev);
+        if (ev.cancelBubble || !ev.bubbles) break;
+        cur = cur.parentNode;
+      }
+      return !ev.defaultPrevented;
+    }
+    click() {
+      this.dispatchEvent(new DomEvent('click', { bubbles: true, cancelable: true }));
+    }
+    get classList() {
+      const self = this;
+      const tokens = () => self.className.split(/\s+/).filter(Boolean);
+      const api = {
+        contains: (c) => tokens().includes(c),
+        add: (...cs) => {
+          const set = new Set(tokens());
+          for (const c of cs) set.add(c);
+          self.className = [...set].join(' ');
+        },
+        remove: (...cs) => {
+          const set = new Set(tokens());
+          for (const c of cs) set.delete(c);
+          self.className = [...set].join(' ');
+        },
+        toggle: (c, force) => {
+          const has = tokens().includes(c);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) api.add(c);
+          else api.remove(c);
+          return next;
+        },
+      };
+      return api;
+    }
+    matches(sel) {
+      if (this.nodeType !== 1) return false;
+      if (sel.startsWith('.') && sel.indexOf('.', 1) > 0) {
+        return sel.slice(1).split('.').every((cls) => this.classList.contains(cls));
+      }
+      if (sel.startsWith('.')) return this.classList.contains(sel.slice(1));
+      if (sel.startsWith('#')) return this.id === sel.slice(1);
+      if (sel.startsWith('[') && sel.endsWith(']')) {
+        const inner = sel.slice(1, -1);
+        const eq = inner.indexOf('=');
+        if (eq < 0) return this.hasAttribute(inner);
+        const key = inner.slice(0, eq);
+        const val = inner.slice(eq + 1).replace(/^['"]|['"]$/g, '');
+        return this.getAttribute(key) === val;
+      }
+      return String(this.tagName).toLowerCase() === sel.toLowerCase();
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (cur.nodeType === 1 && cur.matches(sel)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    }
+    querySelectorAll(sel) {
+      const parts = sel.trim().split(/\s+/);
+      const matchTail = (node, idx) => {
+        if (!node.matches(parts[idx])) return false;
+        if (idx === 0) return true;
+        let p = node.parentNode;
+        while (p) {
+          if (p.nodeType === 1 && matchTail(p, idx - 1)) return true;
+          p = p.parentNode;
+        }
+        return false;
+      };
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.childNodes) {
+          if (c.nodeType === 1 && matchTail(c, parts.length - 1)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    getBoundingClientRect() { return { x: 0, y: 0, top: 0, left: 0, right: 800, bottom: 600, width: 800, height: 600 }; }
+    get offsetWidth() { return 200; }
+    get offsetHeight() { return 64; }
+    get clientWidth() { return 800; }
+    get clientHeight() { return 600; }
+    focus() { if (docRef) docRef.activeElement = this; }
+    blur() { if (docRef && docRef.activeElement === this) docRef.activeElement = null; }
+    scrollIntoView() {}
+    setPointerCapture() {}
+    releasePointerCapture() {}
+  }
+
+  const docListeners = Object.create(null);
+  const doc = {
+    nodeType: 9,
+    activeElement: null,
+    createElement(tag) {
+      const n = new DomNode(1, tag.toUpperCase(), 'http://www.w3.org/1999/xhtml');
+      n.ownerDocument = doc;
+      return n;
+    },
+    createElementNS(ns, tag) {
+      const n = new DomNode(1, tag, ns);
+      n.ownerDocument = doc;
+      return n;
+    },
+    createTextNode(t) {
+      const n = new DomNode(3, '#text');
+      n.ownerDocument = doc;
+      n._text = String(t ?? '');
+      n.nodeValue = n._text;
+      return n;
+    },
+    createComment(t) {
+      const n = new DomNode(8, '#comment');
+      n.ownerDocument = doc;
+      n._text = String(t ?? '');
+      return n;
+    },
+    createDocumentFragment() {
+      const n = new DomNode(11, '#document-fragment');
+      n.ownerDocument = doc;
+      return n;
+    },
+    addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
+    removeEventListener(type, fn) {
+      const arr = docListeners[type];
+      if (!arr) return;
+      const i = arr.indexOf(fn);
+      if (i >= 0) arr.splice(i, 1);
+    },
+    dispatchEvent(ev) {
+      for (const fn of [...(docListeners[ev.type] || [])]) fn.call(doc, ev);
+      return !ev.defaultPrevented;
+    },
+    querySelectorAll(sel) { return doc.documentElement.querySelectorAll(sel); },
+    querySelector(sel) { return doc.documentElement.querySelector(sel); },
+  };
+  docRef = doc;
+  doc.documentElement = doc.createElement('html');
+  doc.head = doc.createElement('head');
+  doc.body = doc.createElement('body');
+  doc.documentElement.appendChild(doc.head);
+  doc.documentElement.appendChild(doc.body);
+
+  const winListeners = Object.create(null);
+  const storageMap = new Map();
+  const win = {
+    document: doc,
+    navigator: { userAgent: 'node' },
+    location: { href: 'http://localhost/', hash: '' },
+    history: { replaceState() {} },
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+    },
+    addEventListener(type, fn) { (winListeners[type] ||= []).push(fn); },
+    removeEventListener(type, fn) {
+      const arr = winListeners[type];
+      if (!arr) return;
+      const i = arr.indexOf(fn);
+      if (i >= 0) arr.splice(i, 1);
+    },
+    dispatchEvent(ev) {
+      for (const fn of [...(winListeners[ev.type] || [])]) fn.call(win, ev);
+      return !ev.defaultPrevented;
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    requestAnimationFrame: (cb) => setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    ResizeObserver: class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+    Event: DomEvent,
+    SVGElement: class {},
+    HTMLElement: class {},
+    HTMLIFrameElement: class {},
+    Element: class {},
+    Node: class {},
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console,
+    Math,
+    Date,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Error,
+    TypeError,
+    Map,
+    Set,
+    WeakMap,
+    Promise,
+    JSON,
+    Symbol,
+    RegExp,
+    parseFloat,
+    parseInt,
+    isNaN,
+    isFinite,
+  };
+  win.window = win;
+  win.self = win;
+  win.globalThis = win;
+  doc.defaultView = win;
+
+  vm.createContext(win);
+  const vendorDir = join(process.cwd(), 'web', 'public', 'vendor');
+  vm.runInContext(readFileSync(join(vendorDir, 'react.production.min.js'), 'utf8'), win);
+  vm.runInContext(readFileSync(join(vendorDir, 'react-dom.production.min.js'), 'utf8'), win);
+  vm.runInContext(readFileSync(join(vendorDir, 'reactflow.umd.js'), 'utf8'), win);
+
+  return { doc, win, DomEvent };
+}
+
+const flush = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe('web/public/index.html Aether assets', () => {
+  it('links all Aether CSS sheets cleanly without duplicates and loads React Flow UMD + main.mjs', () => {
+    const html = readFileSync(join(process.cwd(), 'web/public/index.html'), 'utf8');
+    const sheets = ['./app.css', './layout.css', './vendor/style.css', './flow.css', './modal.css', './batch-modal.css'];
+    for (const s of sheets) {
+      const count = html.split(s).length - 1;
+      assert.equal(count, 1, `expected ${s} once in index.html, saw ${count}`);
+    }
+    for (const js of ['./vendor/react.production.min.js', './vendor/react-dom.production.min.js', './vendor/reactflow.umd.js', './main.mjs']) {
+      assert.ok(html.includes(js), `missing ${js}`);
+    }
+  });
+});
+
+describe('web/public/main.mjs pure helpers', () => {
+  it('computes goal progress, milestones, and activity stream', () => {
+    const goal = { id: 7, title: 'Ship Aether UI', status: 'working' };
+    const detail = {
+      goal,
+      batches: [{ id: 1, title: 'Batch 01', status: 'running', tasks: [{ status: 'done' }, { status: 'running' }] }],
+      plans: [{ id: 'plan:s1', sessionId: 's1', title: 'Batch 02 Plan', tasks: [{ id: 1 }] }],
+      gates: [{ id: 9, text: 'Approve push' }],
+      tasks: [],
+      sessions: [{ id: 's1', title: 'Main Session', status: 'running', updatedAt: '2026-12-08T10:43:18Z' }],
+      notes: [{ text: 'First checkpoint', at: '2026-12-08T10:42:00Z' }],
+    };
+
+    assert.equal(computeGoalProgress(goal, detail), 50);
+    const milestones = buildMilestones(goal, detail);
+    assert.deepEqual(milestones.map((m) => m.id), ['batch-1', 'plan-plan:s1', 'gate-9']);
+    const stream = buildActivityStream({ detail, approvals: [{ id: 'a1', tool: 'Bash', summary: 'npm test' }] });
+    assert.ok(stream.some((e) => e.tone === 'amber' && e.text.includes('Bash')));
+    assert.ok(stream.some((e) => e.text.includes('Main Session')));
+    assert.ok(Array.isArray(paletteItems({ goals: [goal], sessions: detail.sessions, pins: [7] }, '')));
+  });
+});
+
+describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
+  let prevGlobals;
+  let shim;
+
+  before(() => {
+    prevGlobals = {
+      window: globalThis.window,
+      document: globalThis.document,
+      React: globalThis.React,
+      ReactDOM: globalThis.ReactDOM,
+      ReactFlow: globalThis.ReactFlow,
+      ResizeObserver: globalThis.ResizeObserver,
+    };
+    shim = createDomShim();
+    globalThis.window = shim.win;
+    globalThis.document = shim.doc;
+    globalThis.React = shim.win.React;
+    globalThis.ReactDOM = shim.win.ReactDOM;
+    globalThis.ReactFlow = shim.win.ReactFlow;
+    globalThis.ResizeObserver = shim.win.ResizeObserver;
+  });
+
+  after(() => {
+    for (const [k, v] of Object.entries(prevGlobals)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+  });
+
+  it('mounts header, left goal card/milestones, center React Flow + toolbar, right outputs/activity, and opens modals for nodes & actions', async () => {
+    const requests = [];
+    const goal = { id: 75, title: 'Aether Workspace', project: 'relie', status: 'working', autopilot: true, kind: 'goal' };
+    const detail = {
+      goal,
+      sessions: [
+        { id: 'sess-main', title: 'Main Orchestrator', status: 'running', engine: 'claude', model: 'sonnet', goalId: 75 },
+        { id: 'sess-sub', title: 'Research Worker', status: 'idle', engine: 'claude', parentId: 'sess-main', goalId: 75 },
+      ],
+      batches: [
+        {
+          id: 11,
+          sourceSessionId: 'sess-main',
+          title: 'Batch 11: UI Build',
+          status: 'running',
+          integrationBranch: 'relie/b11',
+          tasks: [{ id: 1, title: 'Task 1', status: 'done', sessionId: 'sess-sub' }],
+        },
+      ],
+      plans: [
+        {
+          id: 'plan:sess-main',
+          sessionId: 'sess-main',
+          title: 'Batch 12: Verification',
+          status: 'draft',
+          tasks: [{ id: 'p1', title: 'Run tests', status: 'planned', wave: 1 }],
+        },
+      ],
+      batchPlans: 1,
+      gates: [{ id: 33, session: 'sess-main', text: 'Commit web changes' }],
+      tasks: [],
+      notes: [{ text: 'Started integration', at: '2026-12-08T10:00:00Z' }],
+      totalNotes: 1,
+    };
+
+    const fetchImpl = async (url, init = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url, body });
+      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+
+      if (url === '/api/snapshot') {
+        return respond({
+          goals: [goal],
+          sessions: detail.sessions,
+          approvals: [{ id: 'app-1', sessionId: 'sess-main', tool: 'Bash', summary: 'node --test' }],
+          pins: [75],
+          unseen: [],
+        });
+      }
+      if (url === '/api/goals/75/detail') return respond(detail);
+      if (url === '/api/sessions/sess-main') {
+        return respond({ session: detail.sessions[0], turns: [{ role: 'user', text: 'Run pipeline' }], approvals: [] });
+      }
+      if (url === '/api/batches/11') return respond({ batch: detail.batches[0] });
+      if (url === '/api/gates/33/diff') return respond({ diff: '+hello\n', files: ['web/public/main.mjs'] });
+      if (url === '/api/goals/75/start' && method === 'POST') return respond({ id: 'sess-side-1' });
+      if (url === '/api/sessions/sess-side-1') {
+        return respond({ session: { id: 'sess-side-1', title: 'Side Q', status: 'running' }, turns: [], approvals: [] });
+      }
+      if (url === '/api/goals/75/plans/sess-main/launch' && method === 'POST') return respond({ id: 12 });
+      if (url === '/api/approvals/app-1' && method === 'POST') return respond({ ok: true });
+      if (url === '/api/sessions/sess-main/seen') return respond({ ok: true });
+      if (url === '/api/models') return respond({ claude: ['sonnet'] });
+      if (url === '/api/loops') return respond({ loops: [] });
+      return respond({ ok: true });
+    };
+
+    class MockES {
+      constructor() {}
+      close() {}
+    }
+
+    const root = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root);
+    const store = createStore({ fetchImpl, EventSourceImpl: MockES });
+    const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
+
+    try {
+      await flush(40);
+
+      // 3-column Aether regions rendered
+      assert.ok(root.querySelector('.app-header'));
+      assert.ok(root.querySelector('.app-header-search input'));
+      assert.ok(root.querySelector('.app-header-status'));
+      assert.ok(root.querySelector('.pane-left .goal-card'));
+      assert.ok(root.querySelector('.pane-left .goal-progress'));
+      assert.ok(root.querySelectorAll('.pane-left .milestone-item').length >= 3);
+      assert.ok(root.querySelector('.flow-pane .flow-toolbar'));
+      assert.ok(root.querySelector('.flow-pane .flow-legend'));
+      assert.ok(root.querySelector('.side-out .activity'));
+      assert.ok(root.querySelectorAll('.side-out .activity-item').length >= 2);
+
+      // Flow nodes mounted from buildFlowGraph
+      assert.ok(root.querySelector('[data-node-id="main"]'));
+      assert.ok(root.querySelector('[data-node-id="batch-11"]'));
+      assert.ok(root.querySelector('[data-node-id="plan-sess-main"]'));
+      assert.ok(root.querySelector('[data-node-id="gate-33"]'));
+
+      // 1. Clicking session node opens openChatModal
+      root.querySelector('[data-node-id="main"]').click();
+      await flush(30);
+      assert.ok(shim.doc.body.querySelector('.chat-modal-root'));
+      assert.ok(requests.some((r) => r.url === '/api/sessions/sess-main'));
+      shim.doc.body.querySelector('.modal-close').click();
+      await flush(15);
+
+      // 2. Clicking batch node opens openBatchModal
+      root.querySelector('[data-node-id="batch-11"]').click();
+      await flush(30);
+      assert.ok(shim.doc.body.querySelector('.batch-modal-root'));
+      assert.ok(shim.doc.body.querySelector('.modal-title').textContent.includes('Batch 11'));
+      shim.doc.body.querySelector('.modal-close').click();
+      await flush(15);
+
+      // 3. Clicking plan node opens openBatchModal with Batch Work Manifest
+      root.querySelector('[data-node-id="plan-sess-main"]').click();
+      await flush(30);
+      assert.ok(shim.doc.body.querySelector('.batch-manifest'));
+      shim.doc.body.querySelector('.modal-close').click();
+      await flush(15);
+
+      // 4. Clicking gate node opens openGateModal
+      root.querySelector('[data-node-id="gate-33"]').click();
+      await flush(30);
+      assert.ok(shim.doc.body.querySelector('.gate-modal-root'));
+      assert.ok(requests.some((r) => r.url === '/api/gates/33/diff'));
+      shim.doc.body.querySelector('.modal-close').click();
+      await flush(15);
+
+      // 5. Toolbar '+ Attach Side Session' -> openSpawnModal -> POST /api/goals/75/start with parentId
+      const attachBtn = root.querySelectorAll('.flow-toolbar-actions button').find((b) => b.textContent.includes('Attach Side Session'));
+      attachBtn.click();
+      await flush(20);
+      const spawnSelect = shim.doc.body.querySelector('.spawn-modal-select');
+      const spawnInput = shim.doc.body.querySelector('.spawn-modal-input');
+      assert.ok(spawnSelect && spawnInput);
+      spawnSelect.value = 'sess-main';
+      spawnInput.value = 'Check side edge';
+      shim.doc.body.querySelector('.modal-actions .btn-primary').click();
+      await flush(30);
+      assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/goals/75/start' && r.body.parentId === 'sess-main' && r.body.prompt === 'Check side edge'));
+      shim.doc.body.querySelector('.modal-close')?.click();
+      await flush(15);
+
+      // 6. Toolbar 'Launch Plan' calls POST /api/goals/75/plans/sess-main/launch
+      const launchBtn = root.querySelectorAll('.flow-toolbar-actions button').find((b) => b.textContent.includes('Launch Plan'));
+      launchBtn.click();
+      await flush(25);
+      assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/goals/75/plans/sess-main/launch'));
+
+      // 7. Quick approval 'Allow' in flow quick bar calls POST /api/approvals/app-1
+      const allowBtn = root.querySelectorAll('.flow-quick-bar button').find((b) => b.textContent === 'Allow');
+      allowBtn.click();
+      await flush(25);
+      assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/approvals/app-1' && r.body.allow === true));
+
+      // 8. Toolbar 'Auto layout' & 'Expand Diagram'
+      const autoLayoutBtn = root.querySelectorAll('.flow-toolbar-actions button').find((b) => b.textContent.includes('Auto layout'));
+      autoLayoutBtn.click();
+      await flush(20);
+      const expandBtn = root.querySelectorAll('.flow-toolbar-actions button').find((b) => b.textContent.includes('Expand Diagram'));
+      expandBtn.click();
+      await flush(25);
+      assert.ok(root.querySelector('.flow-expanded-backdrop'));
+      root.querySelector('[data-flow-close="true"]').click();
+      await flush(20);
+      assert.equal(root.querySelector('.flow-expanded-backdrop'), null);
+
+      // 9. Ctrl+K opens omnibar, Ctrl+P opens palette, Ctrl+B toggles left sidebar
+      shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'k', ctrlKey: true }));
+      assert.equal(store.getState().omniOpen, true);
+      shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'p', ctrlKey: true }));
+      assert.equal(store.getState().omniOpen, false);
+      assert.equal(store.getState().paletteOpen, true);
+      shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'p', ctrlKey: true }));
+      assert.equal(store.getState().paletteOpen, false);
+      shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'b', ctrlKey: true }));
+      assert.equal(store.getState().leftOpen, false);
+    } finally {
+      destroy();
+      root.remove();
+    }
+  });
+});

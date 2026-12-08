@@ -21,9 +21,10 @@ import { buildRequest, createOmnibar, cycle, emptyDraft, loadDraft, resolveOmnib
 
 function createMockDocument() {
   class MockNode {
-    constructor(nodeType, tagName = null) {
+    constructor(nodeType, tagName = null, namespaceURI = null) {
       this.nodeType = nodeType;
       this.tagName = tagName;
+      this.namespaceURI = namespaceURI;
       this.childNodes = [];
       this.attributes = {};
       this.style = {};
@@ -56,6 +57,7 @@ function createMockDocument() {
 
   return {
     createElement: (tag) => new MockNode(1, tag.toUpperCase()),
+    createElementNS: (ns, tag) => new MockNode(1, tag, ns),
     createTextNode: (text) => {
       const n = new MockNode(3);
       n.textContent = String(text);
@@ -130,6 +132,16 @@ describe('web/public/lib/h.mjs', () => {
       const p = h('p', 'hello');
       assert.equal(p.tagName, 'P');
       assert.equal(p.childNodes[0].textContent, 'hello');
+    });
+  });
+
+  it('creates SVG elements in the SVG namespace and sets class via setAttribute', () => {
+    withMockDocument(() => {
+      const svg = h('svg', { class: 'icon', viewBox: '0 0 24 24' }, h('path', { d: 'M0 0' }));
+      assert.equal(svg.namespaceURI, 'http://www.w3.org/2000/svg');
+      assert.equal(svg.attributes.class, 'icon');
+      assert.equal(svg.className, '');
+      assert.equal(svg.childNodes[0].namespaceURI, 'http://www.w3.org/2000/svg');
     });
   });
 });
@@ -321,10 +333,18 @@ describe('web/public shell files', () => {
     assert.ok(html.includes('./app.css'));
     assert.ok(html.includes('./layout.css'));
     assert.ok(html.includes('./main.mjs'));
-    assert.ok(css.includes('--color-paper: #e8dcc4'));
+    assert.ok(css.includes('--color-paper: #F9F9FF'));
     assert.ok(css.includes('[data-theme="navy"]'));
+    assert.ok(css.includes('--color-violet: #8B5CF6'));
+    assert.ok(css.includes('--color-emerald: #10B981'));
+    assert.ok(css.includes('--color-danger: #F87171'));
     assert.ok(layout.includes('"left main side"'));
+    assert.ok(layout.includes('290px'));
+    assert.ok(layout.includes('370px'));
     assert.ok(layout.includes('[data-view="goal"]'));
+    for (const cls of ['.shell-grid', '.app-header', '.goal-card', '.milestones', '.flow-pane', '.flow-toolbar', '.side-out', '.activity']) {
+      assert.ok(layout.includes(cls), `missing ${cls}`);
+    }
     assert.ok(!/trunk/i.test(html + layout));
   });
 

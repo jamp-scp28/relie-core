@@ -16,7 +16,14 @@ const DEP_FIELDS = [
 ];
 
 const FORBIDDEN_PATTERNS = [
-  { name: '.node addon reference', regex: /\.node\b/i },
+  {
+    name: '.node addon reference',
+    regex: /\.node\b/i,
+    // Browser client code (DOM Range .node, d3 .node(), ReactFlow node objects, ...node spread)
+    // cannot load native .node addons; only flag quoted .node addon filenames in web/public/.
+    allowLine: (relPath, line) =>
+      relPath.startsWith('web/public/') && !/['"`][^'"`\n]*\.node['"`]/i.test(line),
+  },
   { name: 'shell: true', regex: /\bshell\s*:\s*true\b/ },
   { name: 'powershell', regex: /\bpowershell\b/i },
   { name: 'pwsh', regex: /\bpwsh\b/i },

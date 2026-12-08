@@ -769,7 +769,10 @@ export function createStandaloneApi({
     return { dirs, note };
   };
 
-  const startGoalSession = async (goalId, { prompt = '', engine = null, model = null, stepEffects = null } = {}) => {
+  const startGoalSession = async (
+    goalId,
+    { prompt = '', engine = null, model = null, stepEffects = null, parentId = null } = {},
+  ) => {
     const resolvedEngine = engine || 'claude';
     if (isUnattended) assertUnattendedEngine(resolvedEngine, allowAgy);
     const goal = requireGoal(db, goalId);
@@ -780,6 +783,7 @@ export function createStandaloneApi({
     const now = new Date().toISOString();
     const id = `sess-${randomUUID()}`;
     const resolvedModel = resolveModelFor(resolvedEngine, model);
+    const cleanParentId = typeof parentId === 'string' && parentId.trim() !== '' ? parentId.trim() : null;
     const effectivePrompt =
       typeof prompt === 'string' && prompt.trim() !== ''
         ? prompt
@@ -787,6 +791,8 @@ export function createStandaloneApi({
 
     const priorDirs = (() => {
       try {
+        const parent = cleanParentId ? getSession(db, cleanParentId) : null;
+        if (parent && Array.isArray(parent.dirs) && parent.dirs.length > 0) return parent.dirs;
         const latest = listGoalSessions(db, goal.id, { includeClosed: true }).find((s) => Array.isArray(s.dirs) && s.dirs.length > 0);
         return latest ? latest.dirs : [];
       } catch {
@@ -800,6 +806,7 @@ export function createStandaloneApi({
       engine: resolvedEngine,
       project: goal.project ?? null,
       goalId: goal.id,
+      parentId: cleanParentId,
       now,
     });
     if (resolvedModel) {

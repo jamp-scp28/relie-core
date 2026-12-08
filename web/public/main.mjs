@@ -2,7 +2,10 @@ import { h, mount } from './lib/h.mjs';
 import { isEditableTarget } from './lib/keys.mjs';
 import { renderMarkdown } from './lib/markdown.mjs';
 import { createStore } from './lib/store.mjs';
-import { flattenBranches, renderCanvas } from './components/canvas.mjs';
+import { buildFlowGraph } from './lib/flow-graph.mjs';
+import { mountFlow } from './components/flow.mjs';
+import { openChatModal, openSpawnModal } from './components/chat-modal.mjs';
+import { openBatchModal, openGateModal } from './components/batch-modal.mjs';
 import { buildRequest, createOmnibar, loadDraft, saveDraft } from './components/omnibar.mjs';
 import {
   GOAL_STATUS_FILTERS,
@@ -19,10 +22,70 @@ import {
 } from './lib/goals.mjs';
 
 const POLL_MS = 1500;
-const GOAL_SECTIONS = ['overview', 'sessions', 'batches', 'notes', 'tasks'];
+const DONE_STATUSES = new Set(['done', 'completed', 'finished', 'merged', 'pr_open', 'approved', 'passed']);
 
 const sessionTitle = (s) => s?.shortTitle || s?.title || s?.id || '';
 const goalTitle = (g) => g?.shortTitle || g?.title || `Goal #${g?.id}`;
+
+const ICONS = {
+  search: [
+    ['circle', { cx: 11, cy: 11, r: 7 }],
+    ['line', { x1: 21, y1: 21, x2: 16.65, y2: 16.65 }],
+  ],
+  memory: [
+    ['rect', { x: 6, y: 6, width: 12, height: 12, rx: 2 }],
+    ['rect', { x: 9, y: 9, width: 6, height: 6 }],
+    ['path', { d: 'M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4' }],
+  ],
+  target: [
+    ['circle', { cx: 12, cy: 12, r: 9 }],
+    ['circle', { cx: 12, cy: 12, r: 5 }],
+    ['circle', { cx: 12, cy: 12, r: 1.5 }],
+  ],
+  add_comment: [
+    ['path', { d: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z' }],
+    ['path', { d: 'M12 7v6M9 10h6' }],
+  ],
+  account_tree: [
+    ['rect', { x: 3, y: 3, width: 6, height: 6, rx: 1 }],
+    ['rect', { x: 15, y: 4, width: 6, height: 6, rx: 1 }],
+    ['rect', { x: 15, y: 14, width: 6, height: 6, rx: 1 }],
+    ['path', { d: 'M9 6h6M9 6v11h6' }],
+  ],
+  open_in_full: [
+    ['polyline', { points: '15 3 21 3 21 9' }],
+    ['polyline', { points: '9 21 3 21 3 15' }],
+    ['line', { x1: 21, y1: 3, x2: 14, y2: 10 }],
+    ['line', { x1: 3, y1: 21, x2: 10, y2: 14 }],
+  ],
+  layers: [
+    ['polygon', { points: '12 2 2 7 12 12 22 7 12 2' }],
+    ['polyline', { points: '2 12 12 17 22 12' }],
+    ['polyline', { points: '2 17 12 22 22 17' }],
+  ],
+  chat: [
+    ['path', { d: 'M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z' }],
+  ],
+};
+
+function svgIcon(name, size = 14) {
+  const shapes = ICONS[name] ?? ICONS.layers;
+  return h(
+    'svg',
+    {
+      width: size,
+      height: size,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 2,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': 'true',
+    },
+    ...shapes.map(([tag, attrs]) => h(tag, attrs)),
+  );
+}
 
 function fuzzyScore(query, text) {
   const q = query.toLowerCase();
@@ -45,14 +108,180 @@ export function paletteItems(state, query) {
   const items = [
     ...(state.goals ?? [])
       .filter((g) => g.kind !== 'group' && !isClosed(g.status))
-      .map((g) => ({ kind: 'goal', id: g.id, label: `#${g.id} ${goalTitle(g)}`, hint: g.project ? `@${g.project}` : statusLabel(g.status), boost: pins.has(Number(g.id)) ? 1 : 0 })),
-    ...(state.sessions ?? []).map((s) => ({ kind: 'session', id: s.id, label: sessionTitle(s), hint: statusLabel(s.status), boost: isRunning(s.status) ? 0.5 : 0 })),
+      .map((g) => ({
+        kind: 'goal',
+        id: g.id,
+        label: `#${g.id} ${goalTitle(g)}`,
+        hint: g.project ? `@${g.project}` : statusLabel(g.status),
+        boost: pins.has(Number(g.id)) ? 1 : 0,
+      })),
+    ...(state.sessions ?? []).map((s) => ({
+      kind: 'session',
+      id: s.id,
+      label: sessionTitle(s),
+      hint: statusLabel(s.status),
+      boost: isRunning(s.status) ? 0.5 : 0,
+    })),
   ];
   return items
     .map((it) => ({ ...it, score: fuzzyScore(query, it.label) + it.boost }))
     .filter((it) => it.score > 0)
     .sort((a, b) => b.score - a.score)
     .slice(0, 40);
+}
+
+/** Computes overall progress percentage (0-100) for a goal and its detail snapshot. */
+export function computeGoalProgress(goal, detail) {
+  if (!goal) return 0;
+  const gs = String(goal.status ?? '').toLowerCase();
+  if (DONE_STATUSES.has(gs) || gs === 'done') return 100;
+  const batches = detail?.batches ?? [];
+  const batchTasks = batches.flatMap((b) => b?.tasks ?? []);
+  const goalTasks = detail?.tasks ?? [];
+  const total = batchTasks.length + goalTasks.length;
+  if (total > 0) {
+    const done =
+      batchTasks.filter((t) => DONE_STATUSES.has(String(t?.status ?? '').toLowerCase())).length +
+      goalTasks.filter((t) => Boolean(t?.doneAt) || DONE_STATUSES.has(String(t?.status ?? '').toLowerCase())).length;
+    return Math.round((done / total) * 100);
+  }
+  const sessions = detail?.sessions ?? [];
+  if (sessions.length > 0) {
+    const doneSessions = sessions.filter((s) => !isRunning(s.status) && ['idle', 'done', 'completed', 'closed'].includes(String(s.status ?? '').toLowerCase())).length;
+    return Math.round((doneSessions / sessions.length) * 100);
+  }
+  return 0;
+}
+
+/** Builds milestone timeline entries for the left sidebar from batches, plans, gates, and tasks. */
+export function buildMilestones(goal, detail) {
+  if (!goal || !detail) return [];
+  const items = [];
+  const batches = Array.isArray(detail.batches) ? detail.batches : [];
+  const plans = Array.isArray(detail.plans) ? detail.plans : [];
+  const gates = Array.isArray(detail.gates) ? detail.gates : [];
+  const tasks = Array.isArray(detail.tasks) ? detail.tasks : [];
+
+  for (const b of batches) {
+    const bTasks = b?.tasks ?? [];
+    const done = bTasks.filter((t) => DONE_STATUSES.has(String(t?.status ?? '').toLowerCase())).length;
+    const st = String(b?.status ?? '').toLowerCase();
+    const isDone = DONE_STATUSES.has(st);
+    const isActive = isRunning(st) || st === 'reviewing';
+    items.push({
+      id: `batch-${b.id}`,
+      title: b.title || `Batch #${b.id}`,
+      meta: `${statusLabel(b.status)}${bTasks.length ? ` • ${done}/${bTasks.length} tasks` : ''}`,
+      state: isDone ? 'done' : isActive ? 'active' : 'pending',
+      ref: { type: 'batch', id: b.id },
+    });
+  }
+
+  for (const p of plans) {
+    items.push({
+      id: `plan-${p.id ?? p.sessionId}`,
+      title: p.title || 'Batch Plan',
+      meta: `Needs approval • ${(p.tasks ?? []).length} tasks`,
+      state: 'active',
+      ref: { type: 'plan', id: p.id ?? p.sessionId, plan: p },
+    });
+  }
+
+  for (const g of gates) {
+    items.push({
+      id: `gate-${g.id}`,
+      title: g.text || `Gate #${g.id}`,
+      meta: 'Human gate • blocked',
+      state: 'active',
+      ref: { type: 'gate', id: g.id, gate: g },
+    });
+  }
+
+  for (const t of tasks.slice(0, 6)) {
+    const isDone = Boolean(t?.doneAt) || DONE_STATUSES.has(String(t?.status ?? '').toLowerCase());
+    items.push({
+      id: `task-${t.id}`,
+      title: t.title ?? t.text ?? `Task #${t.id}`,
+      meta: isDone ? 'Completed' : statusLabel(t.status || 'open'),
+      state: isDone ? 'done' : isRunning(t.status) ? 'active' : 'pending',
+      ref: null,
+    });
+  }
+
+  if (items.length === 0) {
+    for (const s of (detail.sessions ?? []).slice(0, 5)) {
+      const running = isRunning(s.status);
+      const isDone = !running && ['idle', 'done', 'completed', 'closed'].includes(String(s.status ?? '').toLowerCase());
+      items.push({
+        id: `sess-${s.id}`,
+        title: sessionTitle(s),
+        meta: statusText(s.status, s.updatedAt),
+        state: isDone ? 'done' : running ? 'active' : 'pending',
+        ref: { type: 'session', id: s.id },
+      });
+    }
+  }
+
+  return items;
+}
+
+function formatClock(ts) {
+  if (!ts) return '';
+  if (typeof ts === 'number') {
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(11, 19);
+  }
+  const s = String(ts);
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) return s.slice(11, 19);
+  return elapsedLabel(ts, { ago: true });
+}
+
+/** Builds live activity stream entries for the right panel. */
+export function buildActivityStream({ detail, approvals = [], output = [] } = {}) {
+  const entries = [];
+  for (const a of approvals ?? []) {
+    entries.push({
+      tone: 'amber',
+      text: `Approval needed: ${a.tool ?? 'tool'}${a.summary ? ` — ${String(a.summary).slice(0, 80)}` : ''}`,
+      time: formatClock(a.createdAt) || 'now',
+    });
+  }
+  for (const g of detail?.gates ?? []) {
+    entries.push({
+      tone: 'amber',
+      text: `Gate: ${String(g.text ?? `Gate #${g.id}`).slice(0, 80)}`,
+      time: formatClock(g.createdAt) || 'gate',
+    });
+  }
+  for (const s of (detail?.sessions ?? []).slice(0, 6)) {
+    entries.push({
+      tone: isRunning(s.status) ? 'azure' : 'emerald',
+      text: `${sessionTitle(s)} • ${statusLabel(s.status)}`,
+      time: formatClock(s.updatedAt) || '',
+    });
+  }
+  for (const b of (detail?.batches ?? []).slice(0, 4)) {
+    entries.push({
+      tone: isRunning(b.status) ? 'azure' : 'emerald',
+      text: `Batch #${b.id} ${b.title ?? ''} (${statusLabel(b.status)})`.trim(),
+      time: formatClock(b.updatedAt ?? b.createdAt) || '',
+    });
+  }
+  for (const n of (detail?.notes ?? []).slice(0, 4)) {
+    entries.push({
+      tone: 'violet',
+      text: `Note: ${String(n.text ?? '').slice(0, 90)}`,
+      time: formatClock(n.at) || '',
+    });
+  }
+  for (const o of (output ?? []).slice(-5).reverse()) {
+    entries.push({
+      tone: 'violet',
+      text: String(o.text ?? '').slice(0, 90),
+      time: formatClock(o.ts) || '',
+    });
+  }
+  return entries.slice(0, 12);
 }
 
 const loadPrefs = (win) => {
@@ -66,7 +295,6 @@ const loadPrefs = (win) => {
 export function createApp({ root, store = createStore(), doc = globalThis.document, win = globalThis.window } = {}) {
   const prefs = loadPrefs(win);
   store.setState({
-    view: 'goal',
     leftMode: prefs.leftMode ?? 'goals',
     leftOpen: true,
     focus: 'left',
@@ -74,10 +302,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     pins: [],
     unseen: [],
     goalDetail: null,
-    goalSection: 'overview',
-    detail: null,
-    tree: null,
-    selectedBranchId: null,
     draft: loadDraft(win?.localStorage),
     omniOpen: false,
     omniSending: false,
@@ -85,20 +309,29 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     omniMatchIndex: -1,
     loops: null,
     models: null,
+    paletteOpen: false,
     paletteQuery: '',
     paletteIndex: 0,
-    sending: false,
     theme: prefs.theme ?? 'navy',
     toast: null,
   });
+
   const savePrefs = () => {
     const st = store.getState();
-    win?.localStorage?.setItem('relie-web-prefs', JSON.stringify({ leftMode: st.leftMode, filters: { ...st.filters, query: '' }, theme: st.theme }));
+    win?.localStorage?.setItem(
+      'relie-web-prefs',
+      JSON.stringify({ leftMode: st.leftMode, filters: { ...st.filters, query: '' }, theme: st.theme }),
+    );
   };
+
   const toast = (text) => {
     store.setState({ toast: text });
-    setTimeout(() => { if (store.getState().toast === text) store.setState({ toast: null }); }, 3500);
+    const t = setTimeout(() => {
+      if (store.getState().toast === text) store.setState({ toast: null });
+    }, 3500);
+    t.unref?.();
   };
+
   const call = async (path, body, method = 'POST') => {
     try {
       return await store.fetchJson(path, { method, body: JSON.stringify(body ?? {}) });
@@ -112,7 +345,14 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   const loadSnapshot = async () => {
     try {
       const snap = await store.fetchJson('/api/snapshot');
-      store.setState({ sessions: snap.sessions ?? [], goals: snap.goals ?? [], approvals: snap.approvals ?? [], pins: snap.pins ?? [], unseen: snap.unseen ?? [], error: null });
+      store.setState({
+        sessions: snap.sessions ?? [],
+        goals: snap.goals ?? [],
+        approvals: snap.approvals ?? [],
+        pins: snap.pins ?? [],
+        unseen: snap.unseen ?? [],
+        error: null,
+      });
     } catch (err) {
       store.setState({ error: err.message });
     }
@@ -129,59 +369,162 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
   };
 
-  const loadSession = async () => {
-    const id = store.getState().selectedSessionId;
-    if (!id) return;
-    try {
-      const [detail, tree] = await Promise.all([
-        store.fetchJson(`/api/sessions/${encodeURIComponent(id)}`),
-        store.fetchJson(`/api/tree/${encodeURIComponent(id)}`).catch(() => null),
-      ]);
-      if (store.getState().selectedSessionId === id) store.setState({ detail, tree });
-    } catch (err) {
-      store.setState({ error: err.message });
+  // ---------- modals ----------
+  let activeModal = null;
+  const closeActiveModal = () => {
+    if (activeModal && !activeModal.isClosed?.()) {
+      const prev = activeModal;
+      activeModal = null;
+      prev.close?.();
     }
   };
 
-  // ---------- navigation ----------
+  const openChatModalForSession = (sessionId) => {
+    if (!sessionId) return;
+    closeActiveModal();
+    store.setState({ selectedSessionId: sessionId, paletteOpen: false });
+    void call(`/api/sessions/${encodeURIComponent(sessionId)}/seen`).catch(() => {});
+    const modal = openChatModal({
+      sessionId,
+      fetchJson: store.fetchJson,
+      pollMs: POLL_MS,
+      doc,
+      onSend: async (prompt) => {
+        await call(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, { prompt });
+        await Promise.all([loadSnapshot(), loadGoal()]);
+      },
+      onStop: async (sid) => {
+        await call(`/api/sessions/${encodeURIComponent(sid)}/stop`);
+        await Promise.all([loadSnapshot(), loadGoal()]);
+      },
+      onAnswer: async (approval, allow, always) => {
+        await call(`/api/approvals/${encodeURIComponent(approval.id)}`, { allow, always });
+        await Promise.all([loadSnapshot(), loadGoal()]);
+      },
+      onClose: () => {
+        if (activeModal === modal) activeModal = null;
+        void loadSnapshot();
+        void loadGoal();
+      },
+    });
+    activeModal = modal;
+    return modal;
+  };
+
+  const openBatchModalFor = ({ batch = null, plan = null } = {}) => {
+    if (!batch && !plan) return;
+    closeActiveModal();
+    const modal = openBatchModal({
+      batch,
+      plan,
+      fetchJson: store.fetchJson,
+      call,
+      doc,
+      onOpenSession: (sid) => openChatModalForSession(sid),
+      onAction: async (action) => {
+        toast(`Batch ${action} completed`);
+        await Promise.all([loadSnapshot(), loadGoal()]);
+      },
+      onClose: () => {
+        if (activeModal === modal) activeModal = null;
+      },
+    });
+    activeModal = modal;
+    return modal;
+  };
+
+  const openGateModalFor = (gate) => {
+    if (!gate || gate.id == null) return;
+    closeActiveModal();
+    const modal = openGateModal({
+      gate,
+      fetchJson: store.fetchJson,
+      call,
+      doc,
+      onAction: async (action) => {
+        toast(`Gate ${action} completed`);
+        await Promise.all([loadSnapshot(), loadGoal()]);
+      },
+      onClose: () => {
+        if (activeModal === modal) activeModal = null;
+      },
+    });
+    activeModal = modal;
+    return modal;
+  };
+
+  const openSpawnForGoal = (goal, detail) => {
+    if (!goal) return;
+    closeActiveModal();
+    const dSessions = detail?.sessions ?? [];
+    const fallback = (store.getState().sessions ?? []).filter((s) => s.goalId === goal.id);
+    const list = dSessions.length ? dSessions : fallback;
+    const parents = list.length
+      ? list.map((s) => ({ id: s.id, title: `${sessionTitle(s)} (${statusLabel(s.status)})` }))
+      : [{ id: '', title: `Goal #${goal.id}: ${goalTitle(goal)} (Root)` }];
+    const modal = openSpawnModal({
+      parents,
+      subtitle: `Goal #${goal.id} • ${goalTitle(goal)}`,
+      doc,
+      onSpawn: async ({ parentId, prompt }) => {
+        const res = await call(`/api/goals/${goal.id}/start`, {
+          prompt,
+          ...(parentId ? { parentId } : {}),
+        });
+        await Promise.all([loadSnapshot(), loadGoal()]);
+        toast('Side session attached');
+        const createdId = res?.id ?? res?.session?.id ?? res?.sessionId;
+        if (createdId) openChatModalForSession(createdId);
+      },
+      onClose: () => {
+        if (activeModal === modal) activeModal = null;
+      },
+    });
+    activeModal = modal;
+    return modal;
+  };
+
+  // ---------- navigation & actions ----------
   const setHash = (hash) => win?.history?.replaceState?.(null, '', hash);
   const selectGoal = (goalId, { focus } = {}) => {
-    const same = store.getState().selectedGoalId === goalId && store.getState().view === 'goal';
-    store.setState({ selectedGoalId: goalId, view: 'goal', paletteOpen: false, ...(same ? {} : { goalDetail: null, goalSection: 'overview' }), ...(focus ? { focus } : {}) });
+    const same = store.getState().selectedGoalId === goalId;
+    store.setState({
+      selectedGoalId: goalId,
+      paletteOpen: false,
+      ...(same ? {} : { goalDetail: null }),
+      ...(focus ? { focus } : {}),
+    });
     setHash(`#g=${goalId}`);
     void loadGoal();
   };
+
   const openSession = (id) => {
-    const s = (store.getState().sessions ?? []).find((x) => x.id === id) ?? store.getState().goalDetail?.sessions?.find((x) => x.id === id);
-    store.setState({
-      selectedSessionId: id,
-      view: 'session',
-      detail: null,
-      tree: null,
-      selectedBranchId: null,
-      paletteOpen: false,
-      focus: 'right',
-      ...(s?.goalId != null ? { selectedGoalId: s.goalId } : {}),
-    });
+    const st = store.getState();
+    const s = (st.sessions ?? []).find((x) => x.id === id) ?? st.goalDetail?.sessions?.find((x) => x.id === id);
+    if (s?.goalId != null && s.goalId !== st.selectedGoalId) {
+      selectGoal(s.goalId);
+    }
     setHash(`#s=${encodeURIComponent(id)}`);
-    void loadSession();
-    void call(`/api/sessions/${encodeURIComponent(id)}/seen`).catch(() => {});
-    focusComposer();
+    openChatModalForSession(id);
   };
+
   const back = () => {
     const st = store.getState();
-    if (st.paletteOpen) return store.setState({ paletteOpen: false });
-    if (st.view === 'session' && st.selectedBranchId) return store.setState({ selectedBranchId: null });
-    if (st.view !== 'goal') {
-      if (st.selectedGoalId != null) return selectGoal(st.selectedGoalId, { focus: 'right' });
-      return store.setState({ view: 'goal', focus: 'left' });
+    if (activeModal && !activeModal.isClosed?.()) {
+      closeActiveModal();
+      return;
     }
+    if (st.paletteOpen) return store.setState({ paletteOpen: false });
     if (st.focus === 'right') return store.setState({ focus: 'left' });
   };
-  /**
-   * Opens the omnibar. The draft is kept across opens; `goalId` switches it to a session for that
-   * goal, and `type` forces a type (e.g. Ctrl+N from the goal list opens a plain goal + chat).
-   */
+
+  const updateDraft = (patch) => {
+    if (!patch || !Object.keys(patch).length) return;
+    const draft = { ...store.getState().draft, ...patch };
+    saveDraft(win?.localStorage, draft);
+    store.setState({ draft, omniError: null });
+  };
+
   const openOmnibar = ({ goalId, type } = {}) => {
     const st = store.getState();
     const patch = {};
@@ -194,18 +537,14 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     if (!st.loops) store.fetchJson('/api/loops').then((r) => store.setState({ loops: r?.loops ?? [] })).catch(() => store.setState({ loops: [] }));
     omnibar.focus();
   };
-  const updateDraft = (patch) => {
-    if (!patch || !Object.keys(patch).length) return;
-    const draft = { ...store.getState().draft, ...patch };
-    saveDraft(win?.localStorage, draft);
-    store.setState({ draft, omniError: null });
-  };
 
-  // ---------- goal actions (same API calls as the Ink cockpit) ----------
   const currentGoal = () => {
     const st = store.getState();
-    return st.goalDetail?.goal?.id === st.selectedGoalId ? { ...st.goalDetail.goal, ...(st.goals ?? []).find((g) => g.id === st.selectedGoalId) } : (st.goals ?? []).find((g) => g.id === st.selectedGoalId);
+    return st.goalDetail?.goal?.id === st.selectedGoalId
+      ? { ...st.goalDetail.goal, ...(st.goals ?? []).find((g) => g.id === st.selectedGoalId) }
+      : (st.goals ?? []).find((g) => g.id === st.selectedGoalId);
   };
+
   const goalAction = async (action, goal = currentGoal()) => {
     if (!goal) return;
     try {
@@ -226,7 +565,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         toast(`#${goal.id} resumed`);
       } else if (action === 'done' || action === 'drop') {
         const status = action === 'done' ? 'done' : 'dropped';
-        if (!win?.confirm?.(`Mark goal #${goal.id} "${goalTitle(goal)}" as ${status}?`)) return;
+        if (win?.confirm && !win.confirm(`Mark goal #${goal.id} "${goalTitle(goal)}" as ${status}?`)) return;
         await call(`/api/goals/${goal.id}`, { status }, 'PATCH');
         toast(`#${goal.id} ${status}`);
       } else if (action === 'reopen') {
@@ -240,23 +579,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
   };
 
-  // ---------- session actions ----------
-  const send = async ({ queue = false } = {}) => {
-    const text = composer.value.trim();
-    const id = store.getState().selectedSessionId;
-    if (!text || !id || store.getState().sending) return;
-    store.setState({ sending: true });
-    try {
-      await call(`/api/sessions/${encodeURIComponent(id)}/messages`, queue ? { prompt: text, queue: true } : { prompt: text });
-      composer.value = '';
-      await loadSession();
-    } catch {
-      // shown
-    } finally {
-      store.setState({ sending: false });
-    }
-  };
-  /** Creates what the omnibar draft describes; only a successful create clears the title and message. */
   const submitOmnibar = async () => {
     const st = store.getState();
     if (st.omniSending) return;
@@ -271,73 +593,96 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       await loadSnapshot();
       const id = res?.id ?? res?.session?.id ?? res?.sessionId;
       toast(draft.type === 'goal' ? 'Goal created' : 'Session started');
-      if (id) openSession(id);
-      else if (draft.goalId != null) selectGoal(draft.goalId, { focus: 'right' });
+      if (draft.goalId != null) selectGoal(draft.goalId, { focus: 'right' });
+      if (id) openChatModalForSession(id);
     } catch (err) {
       store.setState({ omniError: err.message });
     } finally {
       store.setState({ omniSending: false });
     }
   };
-  const stop = async () => {
-    const id = store.getState().selectedSessionId;
-    if (!id) return;
-    await call(`/api/sessions/${encodeURIComponent(id)}/stop`).catch(() => {});
-    await loadSession();
-  };
+
   const answer = async (approval, allow, always = false) => {
     await call(`/api/approvals/${encodeURIComponent(approval.id)}`, { allow, always }).catch(() => {});
-    await loadSnapshot();
+    await Promise.all([loadSnapshot(), loadGoal()]);
   };
+
   const addGoalNote = async (text) => {
     const id = store.getState().selectedGoalId;
-    if (!text.trim() || id == null) return;
+    if (!String(text ?? '').trim() || id == null) return;
     await call(`/api/goals/${id}/notes`, { text }).catch(() => {});
+    noteInput.value = '';
     await loadGoal();
   };
 
-  // ---------- persistent inputs (typing survives re-renders) ----------
-  const composer = h('textarea', {
-    class: 'composer-input',
-    rows: 3,
-    placeholder: 'Message this session…  Enter send · Shift+Enter newline · Ctrl+Enter queue',
-    onKeydown: (e) => {
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        void send({ queue: e.ctrlKey || e.metaKey });
+  const launchPlan = async (goalId, plan) => {
+    if (goalId == null || !plan) return;
+    if (plan.sessionId) {
+      try {
+        await call(`/api/goals/${goalId}/plans/${encodeURIComponent(plan.sessionId)}/launch`, {});
+        toast(`Launched ${plan.title || 'batch plan'}`);
+        await Promise.all([loadSnapshot(), loadGoal()]);
+        return;
+      } catch {
+        // Error already stored; fall through or leave visible
+        return;
       }
-    },
-  });
+    }
+    openBatchModalFor({ plan });
+  };
+
+  // ---------- persistent inputs (typing survives re-renders) ----------
   const searchInput = h('input', {
     class: 'search-input',
     placeholder: 'Filter…  ( / )',
     onInput: (e) => store.setState((p) => ({ filters: { ...p.filters, query: e.target.value } })),
     onKeydown: (e) => {
-      if (e.key === 'Escape' || e.key === 'Enter') { e.preventDefault(); searchInput.blur?.(); store.setState({ focus: 'left' }); }
+      if (e.key === 'Escape' || e.key === 'Enter') {
+        e.preventDefault();
+        searchInput.blur?.();
+        store.setState({ focus: 'left' });
+      }
     },
   });
-  const focusComposer = () => setTimeout(() => composer.focus?.(), 0);
 
-  // ---------- layout ----------
+  const noteInput = h('textarea', {
+    class: 'composer-input',
+    rows: 2,
+    placeholder: 'Add a note to this goal…  Ctrl+Enter',
+    onKeydown: (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        void addGoalNote(noteInput.value);
+      }
+    },
+  });
+
+  // ---------- 3-column Aether layout ----------
   const regions = {
-    header: h('header', { class: 'pane-header' }),
+    header: h('header', { class: 'app-header' }),
     leftHead: h('div', { class: 'left-head' }),
     leftList: h('div', { class: 'left-list' }),
+    leftGoal: h('div', { class: 'left-goal-panel' }),
     leftFoot: h('div', { class: 'left-foot' }),
-    goal: h('section', { class: 'pane-goal' }),
+    flowHead: h('div', { class: 'flow-head' }),
+    flowToolbar: h('div', { class: 'flow-toolbar' }),
+    flowQuickBar: h('div', { class: 'flow-quick-slot' }),
+    flowEmpty: h('div', { class: 'flow-empty-slot' }),
+    flowHost: h('div', { class: 'flow-host relie-dots-bg', 'aria-label': 'Orchestration Pipeline' }),
+    rightHead: h('div', { class: 'side-out-head' }),
+    rightOutputs: h('div', { class: 'side-out-outputs' }),
+    rightActivity: h('div', { class: 'side-out-activity' }),
     omni: h('div', { class: 'omni-host' }),
-    chatHead: h('div', { class: 'pane-title' }),
-    transcript: h('div', { class: 'transcript' }),
-    approvals: h('div', { class: 'approvals' }),
-    composerBar: h('div', { class: 'composer-bar' }),
-    canvas: h('section', { class: 'pane-canvas relie-dots-bg', 'aria-label': 'Branches' }),
-    output: h('section', { class: 'pane-output', 'aria-label': 'Output' }),
     palette: h('div', { class: 'palette-host' }),
     toast: h('div', { class: 'toast-host' }),
   };
-  const leftPane = h('nav', { class: 'pane-left' }, regions.leftHead, searchInput, regions.leftList, regions.leftFoot);
-  const chatPane = h('section', { class: 'pane-chat' }, regions.chatHead, regions.transcript, regions.approvals, h('div', { class: 'composer' }, composer, regions.composerBar));
-  const shell = h('div', { class: 'shell-grid' }, regions.header, leftPane, regions.goal, chatPane, regions.canvas, regions.output);
+
+  const leftScroll = h('div', { class: 'left-scroll' }, regions.leftList, regions.leftGoal);
+  const leftPane = h('nav', { class: 'pane-left', 'aria-label': 'Goals and sessions' }, regions.leftHead, searchInput, leftScroll, regions.leftFoot);
+  const centerPane = h('section', { class: 'flow-pane', 'aria-label': 'Orchestration pipeline' }, regions.flowHead, regions.flowToolbar, regions.flowQuickBar, regions.flowEmpty, regions.flowHost);
+  const rightPane = h('aside', { class: 'side-out', 'aria-label': 'Outputs and activity' }, regions.rightHead, regions.rightOutputs, regions.rightActivity);
+
+  const shell = h('div', { class: 'shell-grid' }, regions.header, leftPane, centerPane, rightPane);
   mount(root, shell);
   root.appendChild(regions.omni);
   root.appendChild(regions.palette);
@@ -354,13 +699,25 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       else selectGoal(it.id, { focus: 'right' });
     },
   });
+
   const omniMatches = (st) => {
     const q = String(st.draft.title || st.draft.message || '').split('\n')[0].trim();
     return q.length >= 3 ? paletteItems(st, q).filter((it) => it.score > 1).slice(0, 5) : [];
   };
 
   // ---------- renderers ----------
-  const renderHeader = (st) =>
+  const renderHeader = (st) => {
+    const runningCount = (st.sessions ?? []).filter((s) => isRunning(s.status)).length;
+    const openGoals = (st.goals ?? []).filter((g) => g.kind !== 'group' && !isClosed(g.status)).length;
+    const approvalsCount = (st.approvals ?? []).length;
+    const dotClass = !st.connected ? 'status-dot is-muted' : approvalsCount > 0 ? 'status-dot is-amber' : 'status-dot';
+    const statusLine = !st.connected
+      ? 'Offline • Reconnecting…'
+      : runningCount > 0
+        ? `Main Session Active • ${runningCount} running`
+        : 'Live • Ready';
+    const telemetry = `${openGoals} goal${openGoals === 1 ? '' : 's'} • ${(st.sessions ?? []).length} session${(st.sessions ?? []).length === 1 ? '' : 's'}${approvalsCount ? ` • ${approvalsCount} approval${approvalsCount === 1 ? '' : 's'}` : ''}`;
+
     mount(
       regions.header,
       h(
@@ -371,20 +728,71 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
           { class: 'brand-pill' },
           h('span', { class: 'brand-mark' }, '◉'),
           h('span', null, 'Relie'),
-          h('span', { class: st.connected ? 'badge badge-ok' : 'badge' }, st.connected ? 'Live' : 'Offline'),
-          (st.approvals ?? []).length ? h('span', { class: 'badge badge-apricot' }, `${st.approvals.length} need you`) : null,
-          st.error ? h('span', { class: 'badge badge-apricot', title: st.error, onClick: () => store.setState({ error: null }) }, `⚠ ${String(st.error).slice(0, 80)}  ✕`) : null,
+          approvalsCount ? h('span', { class: 'badge badge-apricot' }, `${approvalsCount} need you`) : null,
+          st.error
+            ? h(
+                'span',
+                {
+                  class: 'badge badge-danger',
+                  title: st.error,
+                  onClick: () => store.setState({ error: null }),
+                },
+                `⚠ ${String(st.error).slice(0, 72)}  ✕`,
+              )
+            : null,
         ),
         h(
           'div',
-          { class: 'header-actions' },
-          h('button', { type: 'button', class: 'btn btn-primary', onClick: () => openOmnibar() }, '＋ New', h('kbd', null, 'Ctrl+K')),
-          h('button', { type: 'button', class: 'btn', onClick: () => openPalette() }, 'Jump', h('kbd', null, 'Ctrl+P')),
-          h('button', { type: 'button', class: 'btn', onClick: () => store.setState({ leftOpen: !st.leftOpen }) }, 'List', h('kbd', null, 'Ctrl+B')),
-          h('button', { type: 'button', class: 'btn', title: 'Theme', onClick: () => { store.setState({ theme: st.theme === 'navy' ? 'beige' : 'navy' }); savePrefs(); } }, st.theme === 'navy' ? '☀' : '☾'),
+          { class: 'app-header-search' },
+          h('span', { class: 'app-header-search-icon' }, svgIcon('search', 14)),
+          h('input', {
+            type: 'text',
+            readonly: true,
+            value: '',
+            placeholder: 'New goal, agent session, or jump to work…',
+            'aria-label': 'Open omnibar (Ctrl+K)',
+            onClick: () => openOmnibar(),
+          }),
+          h('kbd', null, 'Ctrl+K'),
+        ),
+        h(
+          'div',
+          { class: 'app-header-right' },
+          h(
+            'div',
+            { class: 'app-header-status' },
+            h(
+              'div',
+              { class: 'app-header-status-row' },
+              h('span', { class: dotClass, 'aria-hidden': 'true' }),
+              h('span', null, statusLine),
+            ),
+            h('span', { class: 'app-header-telemetry' }, telemetry),
+          ),
+          h(
+            'div',
+            { class: 'app-header-controls' },
+            h('button', { type: 'button', class: 'btn btn-primary', onClick: () => openOmnibar() }, '＋ New', h('kbd', null, 'Ctrl+K')),
+            h('button', { type: 'button', class: 'btn', onClick: () => openPalette() }, 'Jump', h('kbd', null, 'Ctrl+P')),
+            h('button', { type: 'button', class: 'btn', onClick: () => store.setState({ leftOpen: !st.leftOpen }) }, 'List', h('kbd', null, 'Ctrl+B')),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn',
+                title: 'Toggle theme',
+                onClick: () => {
+                  store.setState({ theme: st.theme === 'navy' ? 'beige' : 'navy' });
+                  savePrefs();
+                },
+              },
+              st.theme === 'navy' ? '☀' : '☾',
+            ),
+          ),
         ),
       ),
     );
+  };
 
   const goalVisible = (st) => filterGoals(st.goals, st.filters);
   const leftOrder = (st) =>
@@ -399,7 +807,11 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     leftPane.classList?.toggle('is-focused', st.focus === 'left');
     const projects = projectOptions((st.goals ?? []).filter((g) => g.kind !== 'group'));
     const visibleGoals = goalVisible(st);
-    const setFilter = (patch) => { store.setState((p) => ({ filters: { ...p.filters, ...patch } })); savePrefs(); };
+    const setFilter = (patch) => {
+      store.setState((p) => ({ filters: { ...p.filters, ...patch } }));
+      savePrefs();
+    };
+
     mount(
       regions.leftHead,
       h(
@@ -408,8 +820,32 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         h(
           'div',
           { class: 'left-tabs' },
-          h('button', { type: 'button', class: ['tab', st.leftMode === 'goals' ? 'is-active' : ''], onClick: () => { store.setState({ leftMode: 'goals' }); savePrefs(); } }, 'Goals', h('span', { class: 'tab-count' }, String(visibleGoals.length))),
-          h('button', { type: 'button', class: ['tab', st.leftMode === 'sessions' ? 'is-active' : ''], onClick: () => { store.setState({ leftMode: 'sessions' }); savePrefs(); } }, 'Sessions', h('span', { class: 'tab-count' }, String((st.sessions ?? []).length))),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: ['tab', st.leftMode === 'goals' ? 'is-active' : ''],
+              onClick: () => {
+                store.setState({ leftMode: 'goals' });
+                savePrefs();
+              },
+            },
+            'Goals',
+            h('span', { class: 'tab-count' }, String(visibleGoals.length)),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: ['tab', st.leftMode === 'sessions' ? 'is-active' : ''],
+              onClick: () => {
+                store.setState({ leftMode: 'sessions' });
+                savePrefs();
+              },
+            },
+            'Sessions',
+            h('span', { class: 'tab-count' }, String((st.sessions ?? []).length)),
+          ),
           h('span', { class: 'tab-hint' }, 'm'),
         ),
         st.leftMode === 'goals'
@@ -426,7 +862,16 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
                 { class: 'select', title: 'Status (s)', onChange: (e) => setFilter({ status: e.target.value }) },
                 ...GOAL_STATUS_FILTERS.map((s) => h('option', { value: s, ...(s === st.filters.status ? { selected: true } : {}) }, s)),
               ),
-              h('button', { type: 'button', class: ['btn', 'btn-small', st.filters.grouped ? 'is-on' : ''], title: 'Group by project (g)', onClick: () => setFilter({ grouped: !st.filters.grouped }) }, st.filters.grouped ? '▤ grouped' : '≡ flat'),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: ['btn', 'btn-small', st.filters.grouped ? 'is-on' : ''],
+                  title: 'Group by project (g)',
+                  onClick: () => setFilter({ grouped: !st.filters.grouped }),
+                },
+                st.filters.grouped ? '▤ grouped' : '≡ flat',
+              ),
             )
           : null,
       ),
@@ -436,12 +881,17 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const unseen = new Set(st.unseen ?? []);
     const needsYou = new Set((st.approvals ?? []).map((a) => a.sessionId));
     const cursorId = st.leftMode === 'goals' ? st.selectedGoalId : st.selectedSessionId;
+
     let rows;
     if (st.leftMode === 'goals') {
       const unseenByGoal = new Map();
-      for (const s of st.sessions ?? []) if (s.goalId != null && unseen.has(s.id)) unseenByGoal.set(s.goalId, (unseenByGoal.get(s.goalId) ?? 0) + 1);
+      for (const s of st.sessions ?? []) {
+        if (s.goalId != null && unseen.has(s.id)) unseenByGoal.set(s.goalId, (unseenByGoal.get(s.goalId) ?? 0) + 1);
+      }
       rows = goalRows(visibleGoals, st.pins, { grouped: st.filters.grouped && st.filters.project === 'all' }).rows.map((row) => {
-        if (row.type === 'header') return h('div', { class: ['group-header', row.isMain ? 'is-main' : ''] }, h('span', null, row.label), h('span', { class: 'tab-count' }, String(row.count)));
+        if (row.type === 'header') {
+          return h('div', { class: ['group-header', row.isMain ? 'is-main' : ''] }, h('span', null, row.label), h('span', { class: 'tab-count' }, String(row.count)));
+        }
         const g = row.goal;
         const pinned = pins.has(Number(g.id));
         const finished = unseenByGoal.get(g.id) ?? 0;
@@ -453,7 +903,19 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
             onClick: () => selectGoal(g.id),
             onDblclick: () => selectGoal(g.id, { focus: 'right' }),
           },
-          h('button', { type: 'button', class: ['pin', pinned ? 'is-pinned' : ''], title: pinned ? 'Unpin from MAIN (P)' : 'Pin to MAIN (P)', onClick: (e) => { e.stopPropagation(); void goalAction('pin', g); } }, pinned ? '★' : '☆'),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: ['pin', pinned ? 'is-pinned' : ''],
+              title: pinned ? 'Unpin from MAIN (P)' : 'Pin to MAIN (P)',
+              onClick: (e) => {
+                e.stopPropagation();
+                void goalAction('pin', g);
+              },
+            },
+            pinned ? '★' : '☆',
+          ),
           h(
             'div',
             { class: 'goal-main' },
@@ -473,11 +935,17 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       });
     } else {
       rows = sessionRows(st.sessions, { query: st.filters.query }).rows.map((row) => {
-        if (row.type === 'header') return h('div', { class: 'group-header' }, h('span', null, row.label), h('span', { class: 'tab-count' }, String(row.count)));
+        if (row.type === 'header') {
+          return h('div', { class: 'group-header' }, h('span', null, row.label), h('span', { class: 'tab-count' }, String(row.count)));
+        }
         const s = row.session;
         return h(
           'div',
-          { class: ['goal-row', s.id === cursorId ? 'is-active' : ''], dataset: { id: s.id }, onClick: () => openSession(s.id) },
+          {
+            class: ['goal-row', s.id === cursorId ? 'is-active' : ''],
+            dataset: { id: s.id },
+            onClick: () => openSession(s.id),
+          },
           h('span', { class: 'pin' }, isRunning(s.status) ? '●' : '○'),
           h(
             'div',
@@ -495,21 +963,453 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         );
       });
     }
+
     mount(regions.leftList, h('div', null, ...(rows.length ? rows : [h('div', { class: 'empty' }, 'Nothing matches the current filter.')])));
-    const active = regions.leftList.querySelector?.('.goal-row.is-active');
-    active?.scrollIntoView?.({ block: 'nearest' });
+    regions.leftList.querySelector?.('.goal-row.is-active')?.scrollIntoView?.({ block: 'nearest' });
+
+    const g = currentGoal();
+    if (!g) {
+      mount(regions.leftGoal, h('div', { class: 'empty' }, 'Select a goal to view progress & milestones.'));
+    } else {
+      const d = st.goalDetail?.goal?.id === g.id ? st.goalDetail : null;
+      const pinned = pins.has(Number(g.id));
+      const closed = isClosed(g.status);
+      const paused = Boolean(d?.loop?.state?.paused) || g.status === 'blocked';
+      const pct = computeGoalProgress(g, d);
+      const dSessions = d?.sessions ?? [];
+      const liveSessions = dSessions.filter((s) => isRunning(s.status)).length;
+      const dBatches = d?.batches ?? [];
+      const dGates = d?.gates ?? [];
+      const milestones = buildMilestones(g, d);
+
+      const handleMilestoneClick = (item) => {
+        if (!item?.ref) return;
+        if (item.ref.type === 'session') return openChatModalForSession(item.ref.id);
+        if (item.ref.type === 'batch') {
+          const b = dBatches.find((x) => x.id === item.ref.id) ?? { id: item.ref.id };
+          return openBatchModalFor({ batch: b });
+        }
+        if (item.ref.type === 'plan') return openBatchModalFor({ plan: item.ref.plan });
+        if (item.ref.type === 'gate') return openGateModalFor(item.ref.gate);
+      };
+
+      mount(
+        regions.leftGoal,
+        h(
+          'div',
+          { class: 'left-goal-inner' },
+          h(
+            'nav',
+            { class: 'left-breadcrumb', 'aria-label': 'Workspace breadcrumb' },
+            h('span', null, 'Workspaces'),
+            h('span', null, '/'),
+            h('span', { class: 'left-breadcrumb-current' }, g.project ? `@${g.project}` : `Goal #${g.id}`),
+          ),
+          h(
+            'section',
+            { class: 'goal-progress' },
+            h(
+              'div',
+              { class: 'goal-progress-head' },
+              h('span', { class: 'goal-progress-label' }, svgIcon('target', 13), 'GOAL VIEW'),
+              h('span', null, `Overall Progress: ${pct}%`),
+            ),
+            h('div', { class: 'goal-progress-track' }, h('div', { class: 'goal-progress-fill', style: { width: `${pct}%` } })),
+          ),
+          h(
+            'section',
+            { class: 'goal-card' },
+            h(
+              'div',
+              { class: 'goal-card-head' },
+              h('span', { class: 'goal-card-kicker' }, pinned ? `★ ACTIVE MAIN GOAL • #${g.id}` : `ACTIVE GOAL • #${g.id}`),
+              h('h2', { class: 'goal-card-title' }, goalTitle(g)),
+            ),
+            h(
+              'div',
+              { class: 'goal-card-metrics' },
+              h('div', { class: 'goal-card-metric' }, h('span', { class: 'goal-card-metric-label' }, 'Status'), h('span', { class: 'goal-card-metric-value' }, statusLabel(g.status))),
+              h('div', { class: 'goal-card-metric' }, h('span', { class: 'goal-card-metric-label' }, 'Sessions'), h('span', { class: 'goal-card-metric-value' }, `${dSessions.length || g.sessions || 0} (${liveSessions} live)`)),
+              h('div', { class: 'goal-card-metric' }, h('span', { class: 'goal-card-metric-label' }, 'Batches'), h('span', { class: 'goal-card-metric-value' }, `${dBatches.length}${dGates.length ? ` • ${dGates.length}g` : ''}`)),
+            ),
+            h(
+              'div',
+              { class: 'goal-card-actions' },
+              h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => openOmnibar({ goalId: g.id }) }, '+ Session'),
+              h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction('pin', g) }, pinned ? 'Unpin' : 'Pin'),
+              !closed ? h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction('autopilot', g) }, g.autopilot ? 'Auto off' : 'Auto on') : null,
+              !closed ? h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction(paused ? 'resume' : 'pause', g) }, paused ? 'Resume' : 'Pause') : null,
+              !closed ? h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction('done', g) }, 'Done') : null,
+              !closed ? h('button', { type: 'button', class: 'btn btn-small btn-danger', onClick: () => void goalAction('drop', g) }, 'Drop') : null,
+              closed ? h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction('reopen', g) }, 'Reopen') : null,
+            ),
+          ),
+          h(
+            'section',
+            { style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '4px' } },
+            h('h3', { class: 'milestones-heading' }, 'Goal Breakdown & Milestones'),
+            milestones.length
+              ? h(
+                  'ol',
+                  { class: 'milestones' },
+                  ...milestones.map((m) =>
+                    h(
+                      'li',
+                      {
+                        class: ['milestone-item', m.state === 'done' ? 'is-done' : m.state === 'active' ? 'is-active' : '', m.ref ? 'is-clickable' : ''],
+                        onClick: m.ref ? () => handleMilestoneClick(m) : undefined,
+                      },
+                      h('span', { class: 'milestone-dot' }, m.state === 'done' ? '✓' : m.state === 'active' ? '•' : ''),
+                      h('span', { class: 'milestone-title' }, m.title),
+                      h('span', { class: 'milestone-meta' }, m.meta),
+                    ),
+                  ),
+                )
+              : h('div', { class: 'faint' }, d ? 'No milestones yet. Start a session or batch.' : 'Loading milestones…'),
+          ),
+        ),
+      );
+    }
+
     mount(
       regions.leftFoot,
-      h('div', null, st.leftMode === 'goals' ? 'j/k move · Enter open · P pin · n new session · a auto · m sessions · Ctrl+K new · Ctrl+P jump' : 'j/k move · Enter open · m goals · Ctrl+K new · Ctrl+P jump'),
+      h(
+        'div',
+        null,
+        h(
+          'div',
+          { class: 'left-foot-actions' },
+          h('button', { type: 'button', class: 'btn btn-small', onClick: () => openPalette() }, 'Jump (Ctrl+P)'),
+          h('button', { type: 'button', class: 'btn btn-small', onClick: () => openOmnibar({ type: 'goal' }) }, '+ Add Goal'),
+        ),
+        h(
+          'div',
+          { style: { marginTop: '4px' } },
+          st.leftMode === 'goals'
+            ? 'j/k move · Enter open · P pin · n new · a auto · m sessions · / filter'
+            : 'j/k move · Enter open · m goals · / filter',
+        ),
+      ),
     );
   };
 
-  const renderGoal = (st) => {
-    if (st.view !== 'goal') return;
+  // ---------- center panel: React Flow + toolbar ----------
+  let flowInstance = null;
+  let lastGraph = { nodes: [], edges: [] };
+
+  const normalizeGraphNodes = (nodes) => (nodes ?? []).map((n) => ({ ...n, type: 'orchestratorNode' }));
+
+  const findBatchForRef = (detail, batchId) =>
+    (detail?.batches ?? []).find((b) => String(b.id) === String(batchId)) ?? { id: batchId };
+
+  const findPlanForRef = (detail, ref, node) => {
+    const plans = Array.isArray(detail?.plans) ? detail.plans : (Array.isArray(detail?.batchPlans) ? detail.batchPlans : []);
+    const matched = plans.find((p, idx) => String(p.id ?? p.sessionId ?? idx + 1) === String(ref.id));
+    if (matched) return matched;
+    return {
+      id: `plan-${ref.id}`,
+      title: node?.data?.title || 'Batch Plan',
+      status: 'draft',
+      goalId: detail?.goal?.id ?? store.getState().selectedGoalId,
+      tasks: [],
+    };
+  };
+
+  const findGateForRef = (detail, ref, node) =>
+    (detail?.gates ?? []).find((x) => String(x.id) === String(ref.id)) ?? {
+      id: ref.id,
+      text: node?.data?.title || `Gate #${ref.id}`,
+    };
+
+  const handleFlowNodeClick = (_ev, node) => {
     const g = currentGoal();
+    const d = g && store.getState().goalDetail?.goal?.id === g.id ? store.getState().goalDetail : null;
+    const ref = node?.data?.ref;
+    if (!ref) return;
+    if (ref.type === 'session') {
+      openChatModalForSession(ref.id);
+    } else if (ref.type === 'batch') {
+      openBatchModalFor({ batch: findBatchForRef(d, ref.id) });
+    } else if (ref.type === 'plan') {
+      openBatchModalFor({ plan: findPlanForRef(d, ref, node) });
+    } else if (ref.type === 'gate') {
+      openGateModalFor(findGateForRef(d, ref, node));
+    } else if (ref.type === 'task') {
+      const parentBatch = (d?.batches ?? []).find((b) => (b.tasks ?? []).some((t) => String(t.id) === String(ref.id)));
+      if (parentBatch) openBatchModalFor({ batch: parentBatch });
+      else {
+        const parentPlan = (d?.plans ?? []).find((p) => (p.tasks ?? []).some((t) => String(t.id) === String(ref.id)));
+        if (parentPlan) openBatchModalFor({ plan: parentPlan });
+      }
+    } else if (ref.type === 'goal') {
+      openOmnibar({ goalId: ref.id ?? g?.id });
+    }
+  };
+
+  const handleFlowAction = async (ref, actionId) => {
+    const st = store.getState();
+    const g = currentGoal();
+    const d = g && st.goalDetail?.goal?.id === g.id ? st.goalDetail : null;
+    if (!ref) return;
+
+    if (actionId === 'open' || actionId === 'review_plan') {
+      handleFlowNodeClick(null, { data: { ref } });
+      return;
+    }
+    if (actionId === 'new_session') {
+      openOmnibar({ goalId: ref.id ?? g?.id });
+      return;
+    }
+    if (actionId === 'approve' || actionId === 'deny') {
+      const approval = (st.approvals ?? []).find((a) => String(a.sessionId) === String(ref.id));
+      if (approval) await answer(approval, actionId === 'approve', false);
+      return;
+    }
+    if (actionId === 'stop' && ref.type === 'session') {
+      await call(`/api/sessions/${encodeURIComponent(ref.id)}/stop`).catch(() => {});
+      await Promise.all([loadSnapshot(), loadGoal()]);
+      return;
+    }
+    if (actionId === 'approve_batch') {
+      if (ref.type === 'plan') {
+        const plan = findPlanForRef(d, ref, null);
+        if (g?.id != null && plan?.sessionId) {
+          await launchPlan(g.id, plan);
+        } else {
+          openBatchModalFor({ plan });
+        }
+      } else if (ref.type === 'batch') {
+        openBatchModalFor({ batch: findBatchForRef(d, ref.id) });
+      }
+      return;
+    }
+    if (ref.type === 'batch' && ['merge', 'pr', 'cancel', 'resolve'].includes(actionId)) {
+      await call(`/api/batches/${encodeURIComponent(ref.id)}/${actionId}`, {}).catch(() => {});
+      toast(`Batch ${actionId} triggered`);
+      await Promise.all([loadSnapshot(), loadGoal()]);
+      return;
+    }
+    if (ref.type === 'gate' && actionId === 'approve_gate') {
+      await call(`/api/proposals/${encodeURIComponent(ref.id)}/approve`, {}).catch(() => {});
+      toast('Gate approved');
+      await Promise.all([loadSnapshot(), loadGoal()]);
+      return;
+    }
+    if (ref.type === 'gate' && actionId === 'dismiss_gate') {
+      await call(`/api/proposals/${encodeURIComponent(ref.id)}`, {}, 'DELETE').catch(() => {});
+      toast('Gate dismissed');
+      await Promise.all([loadSnapshot(), loadGoal()]);
+    }
+  };
+
+  const syncFlow = (graph, force = false) => {
+    lastGraph = graph;
+    const nodes = normalizeGraphNodes(graph.nodes);
+    const edges = graph.edges ?? [];
+    const hasVendor = Boolean((win?.React ?? globalThis.React) && (win?.ReactDOM ?? globalThis.ReactDOM) && (win?.ReactFlow ?? globalThis.ReactFlow));
+    if (!hasVendor) {
+      if (!flowInstance) {
+        mount(regions.flowHost, h('div', { class: 'empty' }, `${nodes.length} pipeline node${nodes.length === 1 ? '' : 's'} ready.`));
+      }
+      return;
+    }
+    if (!flowInstance) {
+      flowInstance = mountFlow(regions.flowHost, {
+        nodes,
+        edges,
+        onNodeClick: handleFlowNodeClick,
+        onAction: handleFlowAction,
+      });
+    } else if (force) {
+      flowInstance.update({
+        nodes: nodes.map((n) => ({ ...n, position: { ...n.position } })),
+        edges: edges.map((e) => ({ ...e })),
+        onNodeClick: handleFlowNodeClick,
+        onAction: handleFlowAction,
+      });
+    } else {
+      flowInstance.update({
+        nodes,
+        edges,
+        onNodeClick: handleFlowNodeClick,
+        onAction: handleFlowAction,
+      });
+    }
+  };
+
+  const renderCenter = (st, { forceFlow = false } = {}) => {
+    const g = currentGoal();
+    const d = g && st.goalDetail?.goal?.id === g.id ? st.goalDetail : null;
+    const dSessions = d?.sessions ?? [];
+    const dPlans = d?.plans ?? [];
+    const dGates = d?.gates ?? [];
+    const runningCount = dSessions.filter((s) => isRunning(s.status)).length;
+    const goalSessionIds = new Set(dSessions.map((s) => s.id));
+    const goalApprovals = (st.approvals ?? []).filter((a) => !a.sessionId || goalSessionIds.has(a.sessionId));
+
+    mount(
+      regions.flowHead,
+      g
+        ? h(
+            'div',
+            { class: 'header-row' },
+            h(
+              'div',
+              { class: 'flow-head-left' },
+              h('div', { class: 'flow-head-icon' }, svgIcon('memory', 18)),
+              h(
+                'div',
+                { class: 'flow-head-meta' },
+                h('h1', { class: 'flow-head-title' }, `#${g.id} ${goalTitle(g)}`),
+                h(
+                  'div',
+                  { class: 'flow-head-sub' },
+                  h('span', { class: runningCount > 0 ? 'status-dot' : g.status === 'blocked' ? 'status-dot is-amber' : 'status-dot is-muted' }),
+                  h('span', null, runningCount > 0 ? `Multi-Agent Coordination Active (${runningCount} running)` : `${statusLabel(g.status)} • ${dSessions.length} session${dSessions.length === 1 ? '' : 's'}`),
+                  g.project ? h('span', { class: 'chip' }, `@${g.project}`) : null,
+                  g.autopilot ? h('span', { class: 'chip chip-run' }, 'autopilot on') : null,
+                ),
+              ),
+            ),
+            h(
+              'div',
+              { class: 'flow-head-actions' },
+              h(
+                'span',
+                { class: runningCount > 0 ? 'badge badge-emerald' : goalApprovals.length || dGates.length ? 'badge badge-apricot' : 'badge' },
+                runningCount > 0 ? 'Active Session' : goalApprovals.length ? `${goalApprovals.length} Need You` : statusLabel(g.status),
+              ),
+              h('button', { type: 'button', class: 'btn btn-primary btn-small', onClick: () => openOmnibar({ goalId: g.id }) }, '+ New Session', h('kbd', null, 'n')),
+            ),
+          )
+        : h(
+            'div',
+            { class: 'header-row' },
+            h('div', { class: 'flow-head-left' }, h('div', { class: 'flow-head-icon' }, svgIcon('memory', 18)), h('h1', { class: 'flow-head-title' }, 'Orchestration Workspace')),
+            h('button', { type: 'button', class: 'btn btn-primary btn-small', onClick: () => openOmnibar() }, 'New goal or chat', h('kbd', null, 'Ctrl+K')),
+          ),
+    );
+
+    const legendDot = (cls) => h('span', { class: `status-dot ${cls}`, 'aria-hidden': 'true' });
+
+    mount(
+      regions.flowToolbar,
+      h(
+        'div',
+        { class: 'header-row' },
+        h(
+          'div',
+          { class: 'flow-toolbar-left' },
+          h('span', { class: 'flow-toolbar-label' }, 'ORCHESTRATION PIPELINE'),
+          h(
+            'div',
+            { class: 'flow-legend' },
+            h('span', { class: 'flow-legend-item is-emerald' }, legendDot(''), 'Batch'),
+            h('span', { class: 'flow-legend-item is-amber' }, legendDot('is-amber'), 'Approval Gate'),
+            h('span', { class: 'flow-legend-item is-azure' }, legendDot('is-azure'), 'Independent'),
+            h('span', { class: 'flow-legend-item is-violet' }, legendDot('is-violet'), 'Side Q&A'),
+          ),
+        ),
+        h(
+          'div',
+          { class: 'flow-toolbar-actions' },
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-small btn-violet',
+              disabled: !g,
+              onClick: () => g && openSpawnForGoal(g, d),
+            },
+            svgIcon('add_comment', 13),
+            '+ Attach Side Session',
+          ),
+          dPlans.length > 0
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-small btn-primary',
+                  onClick: () => void launchPlan(g.id, dPlans[0]),
+                },
+                `Launch Plan${dPlans.length > 1 ? ` (${dPlans.length})` : ''}`,
+              )
+            : null,
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-small',
+              disabled: !g,
+              onClick: () => {
+                if (!g) return;
+                syncFlow(buildFlowGraph({ goal: g, detail: d, approvals: st.approvals }), true);
+                toast('Layout reset');
+              },
+            },
+            svgIcon('account_tree', 13),
+            'Auto layout',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-small',
+              disabled: !g,
+              onClick: () => regions.flowHost.querySelector?.('[data-flow-expand="true"]')?.click?.(),
+            },
+            svgIcon('open_in_full', 13),
+            'Expand Diagram',
+          ),
+        ),
+      ),
+    );
+
+    const hasQuickItems = Boolean(g && (goalApprovals.length > 0 || dGates.length > 0 || dPlans.length > 0));
+    mount(
+      regions.flowQuickBar,
+      hasQuickItems
+        ? h(
+            'div',
+            { class: 'flow-quick-bar' },
+            ...goalApprovals.slice(0, 2).map((a) =>
+              h(
+                'div',
+                { class: 'flow-quick-item' },
+                h('span', { class: 'flow-quick-label' }, `⚠ ${a.tool ?? 'Approval'}:`),
+                h('span', { class: 'flow-quick-text' }, a.summary || JSON.stringify(a.input ?? {}).slice(0, 120)),
+                h('button', { type: 'button', class: 'btn btn-small btn-ok', onClick: () => void answer(a, true, false) }, 'Allow'),
+                h('button', { type: 'button', class: 'btn btn-small', onClick: () => void answer(a, true, true) }, 'Allow session'),
+                h('button', { type: 'button', class: 'btn btn-small btn-danger', onClick: () => void answer(a, false, false) }, 'Deny'),
+              ),
+            ),
+            ...dGates.slice(0, 2).map((gate) =>
+              h(
+                'div',
+                { class: 'flow-quick-item' },
+                h('span', { class: 'flow-quick-label' }, 'Gate:'),
+                h('span', { class: 'flow-quick-text' }, gate.text || `Gate #${gate.id}`),
+                h('button', { type: 'button', class: 'btn btn-small', onClick: () => openGateModalFor(gate) }, 'Review Gate'),
+              ),
+            ),
+            ...dPlans.slice(0, 1).map((plan) =>
+              h(
+                'div',
+                { class: 'flow-quick-item' },
+                h('span', { class: 'flow-quick-label' }, 'Batch Plan:'),
+                h('span', { class: 'flow-quick-text' }, plan.title || `${(plan.tasks ?? []).length} tasks ready`),
+                h('button', { type: 'button', class: 'btn btn-small', onClick: () => openBatchModalFor({ plan }) }, 'Review Plan'),
+                h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => void launchPlan(g.id, plan) }, 'Launch Plan'),
+              ),
+            ),
+          )
+        : h('div', null),
+    );
+
     if (!g) {
+      regions.flowHost.style.display = 'none';
       mount(
-        regions.goal,
+        regions.flowEmpty,
         h(
           'div',
           { class: 'empty big-empty' },
@@ -520,298 +1420,170 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       );
       return;
     }
-    const d = st.goalDetail?.goal?.id === g.id ? st.goalDetail : null;
-    const pinned = (st.pins ?? []).map(Number).includes(Number(g.id));
-    const closed = isClosed(g.status);
-    const paused = Boolean(d?.loop?.state?.paused) || g.status === 'blocked';
-    const section = st.goalSection;
-    const act = (label, key, action, cls = '') => h('button', { type: 'button', class: `btn ${cls}`, onClick: () => void goalAction(action, g) }, label, h('kbd', null, key));
 
-    const sessionItem = (s) =>
+    regions.flowHost.style.display = 'flex';
+    mount(regions.flowEmpty, h('div', null));
+    const graph = buildFlowGraph({ goal: g, detail: d, approvals: st.approvals });
+    syncFlow(graph, forceFlow);
+  };
+
+  // ---------- right panel: outputs & activity ----------
+  const renderRight = (st) => {
+    const g = currentGoal();
+    const d = g && st.goalDetail?.goal?.id === g.id ? st.goalDetail : null;
+
+    mount(
+      regions.rightHead,
       h(
         'div',
-        { class: 'goal-row', onClick: () => openSession(s.id) },
-        h('span', { class: 'pin' }, isRunning(s.status) ? '●' : '○'),
-        h(
-          'div',
-          { class: 'goal-main' },
-          h('div', { class: 'goal-title' }, sessionTitle(s)),
-          h('div', { class: 'goal-meta' }, statusChip(s.status, s.updatedAt, { unseen: (st.unseen ?? []).includes(s.id) }), s.model || s.engine ? h('span', { class: 'chip' }, s.model || s.engine) : null),
-        ),
-      );
+        null,
+        h('span', { class: 'side-out-kicker' }, 'GENERATED OUTPUTS & ARTIFACTS'),
+        h('h2', { class: 'side-out-title' }, 'Outputs & Activity'),
+      ),
+    );
 
-    let body;
-    if (!d) body = h('div', { class: 'empty' }, 'Loading…');
-    else if (section === 'overview') {
-      body = h(
+    if (!g) {
+      mount(regions.rightOutputs, h('div', { class: 'empty' }, 'Select a goal to inspect outputs, sessions, and notes.'));
+      mount(regions.rightActivity, h('div', null));
+      return;
+    }
+
+    const batches = d?.batches ?? [];
+    const sessions = d?.sessions ?? [];
+    const notes = d?.notes ?? [];
+    const activityItems = buildActivityStream({ detail: d, approvals: st.approvals, output: st.output });
+
+    mount(
+      regions.rightOutputs,
+      h(
         'div',
-        { class: 'overview' },
-        d.blockedReason
+        { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
+        d?.blockedReason
           ? h(
               'div',
               { class: 'banner banner-wait' },
               h('strong', null, '◐ Paused: '),
               d.blockedReason,
-              d.pending ? h('div', { class: 'banner-sub' }, `Pending ${d.pending.kind}: ${String(d.pending.text ?? '').slice(0, 200)}`) : null,
-              h('div', null, act('Resume', 'u', 'resume', 'btn-primary')),
+              d.pending ? h('div', { class: 'banner-sub' }, `Pending ${d.pending.kind}: ${String(d.pending.text ?? '').slice(0, 160)}`) : null,
+              h('div', null, h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => void goalAction('resume', g) }, 'Resume', h('kbd', null, 'u'))),
             )
           : null,
-        h('div', { class: 'card' }, h('div', { class: 'card-title' }, 'Done when'), h('div', { class: 'md', html: renderMarkdown(g.doneWhen || '_Not set._') })),
-        g.rules ? h('div', { class: 'card' }, h('div', { class: 'card-title' }, 'Rules'), h('div', { class: 'md', html: renderMarkdown(g.rules) })) : null,
-        g.nonGoals ? h('div', { class: 'card' }, h('div', { class: 'card-title' }, 'Non-goals'), h('div', { class: 'md', html: renderMarkdown(g.nonGoals) })) : null,
-        d.gates.length
-          ? h('div', { class: 'card' }, h('div', { class: 'card-title' }, `Gates (${d.gates.length})`), ...d.gates.map((x) => h('div', { class: 'list-line' }, `▲ ${x.text}`)))
+        batches.length
+          ? h(
+              'section',
+              { class: 'side-out-list' },
+              h('h3', { class: 'side-out-section-title' }, `Batch Outputs (${batches.length})`),
+              ...batches.slice(0, 6).map((b) => {
+                const tasks = b.tasks ?? [];
+                const done = tasks.filter((t) => DONE_STATUSES.has(String(t.status ?? '').toLowerCase())).length;
+                const toneCls = isRunning(b.status) ? '' : DONE_STATUSES.has(String(b.status ?? '').toLowerCase()) ? 'is-emerald' : 'is-amber';
+                return h(
+                  'div',
+                  {
+                    class: 'side-out-item is-clickable',
+                    onClick: () => openBatchModalFor({ batch: b }),
+                  },
+                  h(
+                    'div',
+                    { class: 'side-out-item-main' },
+                    h('div', { class: ['side-out-item-icon', toneCls] }, svgIcon('layers', 15)),
+                    h(
+                      'div',
+                      { class: 'side-out-item-text' },
+                      h('span', { class: 'side-out-item-title' }, `#${b.id} ${b.title || 'Work Batch'}`),
+                      h(
+                        'span',
+                        { class: 'side-out-item-sub' },
+                        `${statusLabel(b.status)}${tasks.length ? ` • ${done}/${tasks.length} tasks` : ''}${b.integrationBranch ? ` • ${b.integrationBranch}` : ''}`,
+                      ),
+                    ),
+                  ),
+                  h('span', { class: 'btn btn-small' }, 'Inspect'),
+                );
+              }),
+            )
           : null,
         h(
-          'div',
-          { class: 'card' },
-          h('div', { class: 'card-title' }, `Recent sessions (${d.sessions.length})`),
-          ...d.sessions.slice(0, 6).map(sessionItem),
-          d.sessions.length === 0 ? h('div', { class: 'empty' }, 'No sessions yet. Press n to start one.') : null,
-        ),
-        d.notes.length
-          ? h('div', { class: 'card' }, h('div', { class: 'card-title' }, 'Latest notes'), ...d.notes.slice(0, 4).map((n) => h('div', { class: 'list-line' }, h('span', { class: 'faint' }, `${elapsedLabel(n.at, { ago: true })} · `), String(n.text ?? '').slice(0, 220))))
-          : null,
-      );
-    } else if (section === 'sessions') {
-      body = h('div', null, ...(d.sessions.length ? d.sessions.map(sessionItem) : [h('div', { class: 'empty' }, 'No sessions yet.')]));
-    } else if (section === 'batches') {
-      body = h(
-        'div',
-        null,
-        d.batchPlans ? h('div', { class: 'banner banner-wait' }, `${d.batchPlans} batch plan${d.batchPlans === 1 ? '' : 's'} waiting for approval.`) : null,
-        ...(d.batches.length
-          ? d.batches.map((b) => {
-              const tasks = b.tasks ?? [];
-              const done = tasks.filter((t) => ['done', 'merged', 'completed'].includes(t.status)).length;
-              return h(
-                'div',
-                { class: 'goal-row', onClick: () => b.sourceSessionId && b.sourceSessionId !== 'standalone' ? openSession(b.sourceSessionId) : null },
-                h('span', { class: 'pin' }, '⎇'),
+          'section',
+          { class: 'side-out-list' },
+          h('h3', { class: 'side-out-section-title' }, `Sessions (${sessions.length})`),
+          ...(sessions.length
+            ? sessions.slice(0, 6).map((s) =>
                 h(
                   'div',
-                  { class: 'goal-main' },
-                  h('div', { class: 'goal-title' }, `#${b.id} ${b.title ?? ''}`),
-                  h('div', { class: 'goal-meta' }, statusChip(b.status, b.updatedAt ?? b.createdAt), tasks.length ? h('span', { class: 'chip' }, `${done}/${tasks.length} tasks`) : null, b.integrationBranch ? h('span', { class: 'chip' }, b.integrationBranch) : null),
+                  {
+                    class: 'side-out-item is-clickable',
+                    onClick: () => openChatModalForSession(s.id),
+                  },
+                  h(
+                    'div',
+                    { class: 'side-out-item-main' },
+                    h('div', { class: ['side-out-item-icon', s.parentId ? 'is-violet' : isRunning(s.status) ? '' : 'is-emerald'] }, svgIcon('chat', 15)),
+                    h(
+                      'div',
+                      { class: 'side-out-item-text' },
+                      h('span', { class: 'side-out-item-title' }, sessionTitle(s)),
+                      h('span', { class: 'side-out-item-sub' }, `${statusText(s.status, s.updatedAt)}${s.model || s.engine ? ` • ${s.model || s.engine}` : ''}`),
+                    ),
+                  ),
+                  h('span', { class: 'btn btn-small' }, 'Chat'),
                 ),
-              );
-            })
-          : [h('div', { class: 'empty' }, 'No batches for this goal.')]),
-      );
-    } else if (section === 'notes') {
-      const noteInput = h('textarea', { class: 'composer-input', rows: 2, placeholder: 'Add a note to this goal…  Ctrl+Enter to save' });
-      noteInput.addEventListener?.('keydown', (e) => {
-        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void addGoalNote(noteInput.value); }
-      });
-      body = h(
-        'div',
-        null,
-        h('div', { class: 'note-add' }, noteInput, h('button', { type: 'button', class: 'btn btn-primary', onClick: () => addGoalNote(noteInput.value) }, 'Add note')),
-        ...d.notes.map((n) => h('div', { class: 'card' }, h('div', { class: 'faint' }, `${String(n.at ?? '').slice(0, 16).replace('T', ' ')}${n.session ? ` · ${n.session}` : ''}`), h('div', { class: 'md', html: renderMarkdown(n.text ?? '') }))),
-        d.totalNotes > d.notes.length ? h('div', { class: 'faint' }, `…and ${d.totalNotes - d.notes.length} older`) : null,
-      );
-    } else {
-      const open = d.tasks.filter((t) => !t.doneAt);
-      body = h(
-        'div',
-        null,
-        ...(d.tasks.length
-          ? [...open, ...d.tasks.filter((t) => t.doneAt)].map((t) => h('div', { class: ['list-line', t.doneAt ? 'is-closed' : ''] }, `${t.doneAt ? '☑' : '☐'} ${t.title ?? t.text ?? ''}`))
-          : [h('div', { class: 'empty' }, 'No tasks for this goal.')]),
-      );
-    }
-
-    mount(
-      regions.goal,
-      h(
-        'div',
-        { class: 'goal-view' },
-        h(
-          'div',
-          { class: 'goal-head' },
-          h(
-            'div',
-            { class: 'goal-head-title' },
-            pinned ? h('span', { class: 'main-badge' }, '★ MAIN') : null,
-            h('span', { class: 'goal-id' }, `#${g.id}`),
-            h('span', null, g.title ?? ''),
-          ),
-          h(
-            'div',
-            { class: 'goal-meta' },
-            statusChip(g.status, g.lastActiveAt),
-            g.project ? h('span', { class: 'chip' }, `@${g.project}`) : null,
-            h('span', { class: ['chip', g.autopilot ? 'chip-run' : ''] }, `autopilot ${g.autopilot ? 'on' : 'off'}`),
-            d?.loop?.name ? h('span', { class: 'chip' }, `loop: ${d.loop.name}`) : null,
-            h('span', { class: 'chip' }, `${g.sessions ?? d?.sessions?.length ?? 0} sessions`),
-          ),
-          h(
-            'div',
-            { class: 'goal-actions' },
-            h('button', { type: 'button', class: 'btn btn-primary', onClick: () => openOmnibar({ goalId: g.id }) }, 'New session', h('kbd', null, 'n')),
-            act(pinned ? 'Unpin' : 'Pin', 'P', 'pin'),
-            !closed ? act(g.autopilot ? 'Autopilot off' : 'Autopilot on', 'a', 'autopilot') : null,
-            !closed ? act(paused ? 'Resume' : 'Pause', 'u', paused ? 'resume' : 'pause') : null,
-            !closed ? act('Done', 'd', 'done') : null,
-            !closed ? act('Drop', 'x', 'drop', 'btn-danger') : null,
-            closed ? act('Reopen', 'r', 'reopen') : null,
-          ),
+              )
+            : [h('div', { class: 'empty' }, 'No sessions yet. Press n to start one.')]),
         ),
         h(
-          'div',
-          { class: 'section-tabs' },
-          ...GOAL_SECTIONS.map((s, i) =>
-            h('button', { type: 'button', class: ['tab', s === section ? 'is-active' : ''], onClick: () => store.setState({ goalSection: s }) }, `${i + 1} ${s[0].toUpperCase()}${s.slice(1)}`,
-              s === 'sessions' && d ? h('span', { class: 'tab-count' }, String(d.sessions.length)) : null,
-              s === 'batches' && d ? h('span', { class: 'tab-count' }, String(d.batches.length)) : null,
-              s === 'notes' && d ? h('span', { class: 'tab-count' }, String(d.totalNotes)) : null,
-              s === 'tasks' && d ? h('span', { class: 'tab-count' }, String(d.tasks.filter((t) => !t.doneAt).length)) : null),
-          ),
-        ),
-        h('div', { class: 'goal-body' }, body),
-      ),
-    );
-  };
-
-  let lastTranscriptSession;
-  const renderChat = (st) => {
-    if (st.view !== 'session') return;
-    const session = st.detail?.session ?? (st.sessions ?? []).find((s) => s.id === st.selectedSessionId);
-    const goal = session?.goalId != null ? (st.goals ?? []).find((g) => g.id === session.goalId) : null;
-    mount(
-      regions.chatHead,
-      h(
-        'div',
-        { class: 'chat-head' },
-        goal ? h('button', { type: 'button', class: 'crumb', title: 'Back to goal (Esc / Ctrl+G)', onClick: () => selectGoal(goal.id, { focus: 'right' }) }, `← #${goal.id} ${goalTitle(goal)}`) : null,
-        h('span', { class: 'li-title chat-title' }, session ? sessionTitle(session) : 'Session'),
-        session ? statusChip(session.status, session.updatedAt) : null,
-        session?.model ? h('span', { class: 'chip' }, session.model) : null,
-      ),
-    );
-
-    const el = regions.transcript;
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-    const turns = st.detail?.turns ?? [];
-    const activity = st.detail?.activity;
-    mount(
-      el,
-      h(
-        'div',
-        null,
-        !st.detail ? h('div', { class: 'empty' }, 'Loading…') : null,
-        ...turns.map((t) =>
-          h('div', { class: `turn turn-${t.role === 'user' ? 'user' : 'agent'}` }, h('div', { class: 'turn-role' }, t.role === 'user' ? 'you' : (session?.engine ?? 'agent')), h('div', { class: 'md', html: renderMarkdown(t.text ?? '') })),
-        ),
-        session && isRunning(session.status) && activity
-          ? h('div', { class: 'activity' }, h('div', { class: 'activity-step' }, `◌ ${activity.activeStep ?? 'working…'}`), ...(activity.logs ?? []).slice(-8).map((l) => h('div', { class: 'output-line' }, l)))
-          : null,
-      ),
-    );
-    if (atBottom || lastTranscriptSession !== st.selectedSessionId) el.scrollTop = el.scrollHeight;
-    lastTranscriptSession = st.selectedSessionId;
-
-    const pending = (st.approvals ?? []).filter((a) => a.sessionId === st.selectedSessionId);
-    mount(
-      regions.approvals,
-      h(
-        'div',
-        null,
-        ...pending.map((a) =>
+          'article',
+          { class: 'side-out-card' },
+          h('div', { class: 'card-title' }, 'Goal Spec & Notes'),
+          h('div', { class: 'md', html: renderMarkdown(g.doneWhen || '_Done criteria not set._') }),
+          g.rules ? h('div', { class: 'md', html: renderMarkdown(`**Rules:** ${g.rules}`) }) : null,
           h(
             'div',
-            { class: 'approval-card' },
-            h('div', { class: 'approval-title' }, `⚠ ${a.tool ?? 'Approval'} needs you`),
-            h('div', { class: 'approval-body' }, a.summary || JSON.stringify(a.input ?? {}).slice(0, 300)),
+            { class: 'side-out-note-form' },
+            noteInput,
+            h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => void addGoalNote(noteInput.value) }, 'Add'),
+          ),
+          ...notes.slice(0, 4).map((n) =>
             h(
               'div',
-              { class: 'approval-actions' },
-              h('button', { type: 'button', class: 'btn btn-ok', onClick: () => answer(a, true) }, 'Allow'),
-              h('button', { type: 'button', class: 'btn', onClick: () => answer(a, true, true) }, 'Allow for session'),
-              h('button', { type: 'button', class: 'btn btn-danger', onClick: () => answer(a, false) }, 'Deny'),
+              { class: 'list-line' },
+              h('span', { class: 'faint' }, `${elapsedLabel(n.at, { ago: true })} · `),
+              String(n.text ?? '').slice(0, 200),
             ),
           ),
         ),
       ),
     );
-    const live = session && isRunning(session.status);
+
     mount(
-      regions.composerBar,
+      regions.rightActivity,
       h(
-        'div',
-        { class: 'composer-actions' },
-        h('button', { type: 'button', class: 'btn btn-primary', disabled: st.sending, onClick: () => send() }, st.sending ? 'Sending…' : 'Send', h('kbd', null, 'Enter')),
-        live ? h('button', { type: 'button', class: 'btn', onClick: () => send({ queue: true }) }, 'Queue', h('kbd', null, 'Ctrl+Enter')) : null,
-        live ? h('button', { type: 'button', class: 'btn btn-danger', onClick: () => stop() }, 'Stop') : null,
+        'section',
+        { class: 'activity' },
+        h('h3', { class: 'activity-title' }, 'Live Activity Stream'),
+        activityItems.length
+          ? h(
+              'ul',
+              { class: 'activity-list' },
+              ...activityItems.map((it) =>
+                h(
+                  'li',
+                  { class: 'activity-item' },
+                  h('span', { class: ['activity-dot', it.tone !== 'emerald' ? `is-${it.tone}` : ''], 'aria-hidden': 'true' }),
+                  h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' } }, it.text),
+                  it.time ? h('span', { class: 'activity-time' }, it.time) : null,
+                ),
+              ),
+            )
+          : h('div', { class: 'faint' }, 'Waiting for activity events…'),
       ),
     );
   };
 
-  const selectedBranch = (st) => flattenBranches(st.tree?.branches ?? []).find((r) => r.branch.id === st.selectedBranchId)?.branch ?? null;
-
-  const renderCanvasPane = (st) => {
-    if (st.view !== 'session') return;
-    const rows = flattenBranches(st.tree?.branches ?? []);
-    const running = rows.filter((r) => r.branch.status === 'running').length;
-    mount(
-      regions.canvas,
-      h(
-        'div',
-        { class: 'canvas-wrap' },
-        h('div', { class: 'pane-title canvas-title' }, h('span', null, 'Branches'), h('span', null, st.tree ? `${rows.length} total · ${running} running · j/k select · Enter open` : '')),
-        st.tree
-          ? renderCanvas({ tree: st.tree, selectedId: st.selectedBranchId, onSelect: (b) => store.setState({ selectedBranchId: b.id }) })
-          : h('div', { class: 'empty' }, 'Loading…'),
-      ),
-    );
-  };
-
-  const renderOutput = (st) => {
-    if (st.view !== 'session') return;
-    const b = selectedBranch(st);
-    if (!b) {
-      mount(regions.output, h('div', { class: 'output-wrap' }, h('div', { class: 'pane-title' }, h('span', null, 'Output'), h('span', null, 'select a branch to see what it brought back'))));
-      return;
-    }
-    const r = b.returned ?? {};
-    mount(
-      regions.output,
-      h(
-        'div',
-        { class: 'output-wrap' },
-        h(
-          'div',
-          { class: 'pane-title' },
-          h('span', null, `${b.kind === 'task' ? 'Task' : 'Session'}: ${b.label}`),
-          h(
-            'span',
-            { class: 'header-actions' },
-            b.sessionId ? h('button', { type: 'button', class: 'btn btn-primary', onClick: () => openSession(b.sessionId) }, 'Open', h('kbd', null, 'Enter')) : null,
-            h('button', { type: 'button', class: 'btn', onClick: () => store.setState({ selectedBranchId: null }) }, 'Close', h('kbd', null, 'Esc')),
-          ),
-        ),
-        h(
-          'div',
-          { class: 'pane-body' },
-          h(
-            'div',
-            { class: 'meta-row' },
-            h('span', { class: `status status-${statusTone(b.status)}` }, b.status),
-            r.engine ? h('span', { class: 'chip' }, r.engine) : null,
-            r.model ? h('span', { class: 'chip' }, r.model) : null,
-            r.branch ? h('span', { class: 'chip' }, `⎇ ${r.branch}`) : null,
-            b.startedAt ? h('span', { class: 'chip' }, `started ${elapsedLabel(b.startedAt, { ago: true })}`) : null,
-            b.endedAt ? h('span', { class: 'chip' }, `ended ${elapsedLabel(b.endedAt, { ago: true })}`) : null,
-          ),
-          h('div', { class: 'md', html: renderMarkdown(r.summary || '_No report yet._') }),
-        ),
-      ),
-    );
-  };
-
+  // ---------- palette (Ctrl+P) ----------
   const openPalette = () => store.setState({ paletteOpen: true, paletteQuery: '', paletteIndex: 0 });
   const choose = (it) => (it.kind === 'session' ? openSession(it.id) : selectGoal(it.id, { focus: 'right' }));
-  // Built once so the search input is never detached (detaching it drops focus while typing).
+
   const paletteInput = h('input', {
     class: 'palette-input',
     placeholder: 'Jump to a goal or session…   ↑/↓ select · Enter open · Esc close',
@@ -819,16 +1591,28 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     onKeydown: (e) => {
       const cur = store.getState();
       const list = paletteItems(cur, cur.paletteQuery);
-      if (e.key === 'ArrowDown') { e.preventDefault(); store.setState({ paletteIndex: Math.min(cur.paletteIndex + 1, list.length - 1) }); }
-      else if (e.key === 'ArrowUp') { e.preventDefault(); store.setState({ paletteIndex: Math.max(cur.paletteIndex - 1, 0) }); }
-      else if (e.key === 'Enter') { e.preventDefault(); if (list[cur.paletteIndex]) choose(list[cur.paletteIndex]); }
-      else if (e.key === 'Escape') { e.preventDefault(); store.setState({ paletteOpen: false }); }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        store.setState({ paletteIndex: Math.min(cur.paletteIndex + 1, list.length - 1) });
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        store.setState({ paletteIndex: Math.max(cur.paletteIndex - 1, 0) });
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        if (list[cur.paletteIndex]) choose(list[cur.paletteIndex]);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        store.setState({ paletteOpen: false });
+      }
     },
   });
   const paletteList = h('div', { class: 'palette-list' });
   const paletteOverlay = h('div', { class: 'palette-overlay', style: { display: 'none' } }, h('div', { class: 'palette-dialog', role: 'dialog' }, paletteInput, paletteList));
-  paletteOverlay.addEventListener?.('mousedown', (e) => { if (e.target === paletteOverlay) store.setState({ paletteOpen: false }); });
+  paletteOverlay.addEventListener?.('mousedown', (e) => {
+    if (e.target === paletteOverlay) store.setState({ paletteOpen: false });
+  });
   mount(regions.palette, paletteOverlay);
+
   let paletteWasOpen = false;
   const renderPalette = (st) => {
     paletteOverlay.style.display = st.paletteOpen ? '' : 'none';
@@ -849,12 +1633,24 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         null,
         items.length === 0 ? h('div', { class: 'empty' }, 'No matches') : null,
         ...items.map((it, i) =>
-          h('button', { type: 'button', tabindex: -1, class: ['list-item', i === st.paletteIndex ? 'is-active' : ''], onMousedown: (e) => e.preventDefault(), onClick: () => choose(it) }, h('span', { class: 'li-title' }, `${it.kind === 'goal' ? '◎' : '○'} ${it.label}`), h('span', { class: 'badge' }, `${it.kind} · ${it.hint ?? ''}`)),
+          h(
+            'button',
+            {
+              type: 'button',
+              tabindex: -1,
+              class: ['list-item', i === st.paletteIndex ? 'is-active' : ''],
+              onMousedown: (e) => e.preventDefault(),
+              onClick: () => choose(it),
+            },
+            h('span', { class: 'li-title' }, `${it.kind === 'goal' ? '◎' : '○'} ${it.label}`),
+            h('span', { class: 'badge' }, `${it.kind} · ${it.hint ?? ''}`),
+          ),
         ),
       ),
     );
   };
-  // ---------- render loop: re-render only regions whose inputs changed ----------
+
+  // ---------- render loop ----------
   const memo = {};
   const changed = (key, ...deps) => {
     const sig = JSON.stringify(deps);
@@ -862,19 +1658,39 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     memo[key] = sig;
     return true;
   };
+
   const render = () => {
     const st = store.getState();
     doc?.documentElement?.setAttribute?.('data-theme', st.theme);
-    shell.dataset.view = st.view;
-    if (changed('header', st.connected, st.error, st.leftOpen, st.theme, st.approvals?.length)) renderHeader(st);
-    if (changed('left', st.goals, st.sessions, st.pins, st.unseen, st.approvals, st.filters, st.leftMode, st.selectedGoalId, st.selectedSessionId, st.leftOpen, st.focus)) renderLeft(st);
-    if (changed('goal', st.view, st.goalDetail, st.goalSection, st.pins, st.unseen, st.view === 'goal' ? (st.goals ?? []).find((g) => g.id === st.selectedGoalId) : null, st.selectedGoalId)) renderGoal(st);
-    if (changed('omni', st.omniOpen, st.draft, st.models, st.loops, st.omniSending, st.omniError, st.omniMatchIndex, st.omniOpen ? st.goals : null, st.selectedGoalId)) {
-      omnibar.render({ open: st.omniOpen, draft: st.draft, goals: st.goals, projects: projectOptions(st.goals ?? []).filter((p) => p !== 'all' && p !== '(none)'), models: st.models, loops: st.loops, matches: omniMatches(st), matchIndex: st.omniMatchIndex, sending: st.omniSending, error: st.omniError, selectedGoalId: st.selectedGoalId });
+    const activeGoalObj = (st.goals ?? []).find((g) => g.id === st.selectedGoalId) ?? null;
+
+    if (changed('header', st.connected, st.error, st.leftOpen, st.theme, st.approvals, st.goals, st.sessions)) {
+      renderHeader(st);
     }
-    if (changed('chat', st.view, st.detail, st.approvals, st.selectedSessionId, st.sending, st.goals?.length)) renderChat(st);
-    if (changed('canvas', st.view, st.tree, st.selectedBranchId)) renderCanvasPane(st);
-    if (changed('output', st.view, st.tree, st.selectedBranchId)) renderOutput(st);
+    if (changed('left', st.goals, st.sessions, st.pins, st.unseen, st.approvals, st.filters, st.leftMode, st.selectedGoalId, st.selectedSessionId, st.leftOpen, st.focus, st.goalDetail)) {
+      renderLeft(st);
+    }
+    if (changed('center', st.selectedGoalId, st.goalDetail, st.approvals, activeGoalObj)) {
+      renderCenter(st);
+    }
+    if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj)) {
+      renderRight(st);
+    }
+    if (changed('omni', st.omniOpen, st.draft, st.models, st.loops, st.omniSending, st.omniError, st.omniMatchIndex, st.omniOpen ? st.goals : null, st.selectedGoalId)) {
+      omnibar.render({
+        open: st.omniOpen,
+        draft: st.draft,
+        goals: st.goals,
+        projects: projectOptions(st.goals ?? []).filter((p) => p !== 'all' && p !== '(none)'),
+        models: st.models,
+        loops: st.loops,
+        matches: omniMatches(st),
+        matchIndex: st.omniMatchIndex,
+        sending: st.omniSending,
+        error: st.omniError,
+        selectedGoalId: st.selectedGoalId,
+      });
+    }
     if (changed('palette', st.paletteOpen, st.paletteQuery, st.paletteIndex)) renderPalette(st);
     if (changed('toast', st.toast)) mount(regions.toast, st.toast ? h('div', { class: 'toast' }, st.toast) : h('div', null));
   };
@@ -891,62 +1707,97 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     if (st.leftMode === 'goals') selectGoal(next.id);
     else store.setState({ selectedSessionId: next.id });
   };
+
   const onKeyDown = (e) => {
     const st = store.getState();
     const ctrl = e.ctrlKey || e.metaKey;
     const key = String(e.key ?? '');
     const lower = key.toLowerCase();
-    // The omnibar handles its own keys (Esc, Enter, Alt+hotkeys) and marks them handled.
     if (e.defaultPrevented) return;
     if (ctrl && (lower === 'p' || (lower === 'k' && e.shiftKey))) {
       e.preventDefault();
       if (st.paletteOpen) store.setState({ paletteOpen: false });
-      else { store.setState({ omniOpen: false }); openPalette(); }
+      else {
+        store.setState({ omniOpen: false });
+        openPalette();
+      }
       return;
     }
-    if (ctrl && lower === 'k') { e.preventDefault(); st.omniOpen ? store.setState({ omniOpen: false }) : openOmnibar(); return; }
+    if (ctrl && lower === 'k') {
+      e.preventDefault();
+      st.omniOpen ? store.setState({ omniOpen: false }) : openOmnibar();
+      return;
+    }
     if (st.omniOpen) return;
-    if (ctrl && lower === 'b') { e.preventDefault(); store.setState({ leftOpen: !st.leftOpen }); return; }
-    if (ctrl && lower === 'n') { e.preventDefault(); openOmnibar(st.view === 'goal' && st.focus === 'right' && st.selectedGoalId != null ? { goalId: st.selectedGoalId } : { type: st.draft.type === 'session' ? 'goal' : st.draft.type }); return; }
-    if (ctrl && lower === 'r') { e.preventDefault(); void loadSnapshot(); void loadGoal(); void loadSession(); return; }
-    if (ctrl && lower === 'g') { e.preventDefault(); if (st.selectedGoalId != null) selectGoal(st.selectedGoalId, { focus: 'right' }); return; }
+    if (ctrl && lower === 'b') {
+      e.preventDefault();
+      store.setState({ leftOpen: !st.leftOpen });
+      return;
+    }
+    if (ctrl && lower === 'n') {
+      e.preventDefault();
+      openOmnibar(st.focus === 'right' && st.selectedGoalId != null ? { goalId: st.selectedGoalId } : { type: st.draft.type === 'session' ? 'goal' : st.draft.type });
+      return;
+    }
+    if (ctrl && lower === 'r') {
+      e.preventDefault();
+      void loadSnapshot();
+      void loadGoal();
+      return;
+    }
+    if (ctrl && lower === 'g') {
+      e.preventDefault();
+      if (st.selectedGoalId != null) selectGoal(st.selectedGoalId, { focus: 'right' });
+      return;
+    }
     if (st.paletteOpen) return;
     if (key === 'Escape') {
-      if (isEditableTarget(e.target)) { e.target.blur?.(); return; }
+      if (isEditableTarget(e.target)) {
+        e.target.blur?.();
+        return;
+      }
       back();
       return;
     }
     if (isEditableTarget(e.target) || ctrl || e.altKey) return;
 
-    if (key === '/') { e.preventDefault(); store.setState({ focus: 'left', leftOpen: true }); searchInput.focus?.(); return; }
-    if (key === 'm') { store.setState({ leftMode: st.leftMode === 'goals' ? 'sessions' : 'goals' }); savePrefs(); return; }
-    if (key === 'h' || key === 'ArrowLeft') { store.setState({ focus: 'left' }); return; }
-    if (key === 'l' || key === 'ArrowRight') { store.setState({ focus: 'right' }); return; }
-
-    // Session view, right side: branches and the composer.
-    if (st.view === 'session' && st.focus === 'right') {
-      const rows = flattenBranches(st.tree?.branches ?? []);
-      const idx = rows.findIndex((r) => r.branch.id === st.selectedBranchId);
-      if (key === 'j' || key === 'ArrowDown') { e.preventDefault(); const r = rows[Math.min(idx + 1, rows.length - 1)]; if (r) store.setState({ selectedBranchId: r.branch.id }); return; }
-      if (key === 'k' || key === 'ArrowUp') { e.preventDefault(); const r = rows[Math.max(idx - 1, 0)]; if (r) store.setState({ selectedBranchId: r.branch.id }); return; }
-      if (key === 'Enter' && idx >= 0 && rows[idx].branch.sessionId) { e.preventDefault(); openSession(rows[idx].branch.sessionId); return; }
-      if (key === 'i') { e.preventDefault(); focusComposer(); return; }
+    if (key === '/') {
+      e.preventDefault();
+      store.setState({ focus: 'left', leftOpen: true });
+      searchInput.focus?.();
+      return;
+    }
+    if (key === 'm') {
+      store.setState({ leftMode: st.leftMode === 'goals' ? 'sessions' : 'goals' });
+      savePrefs();
+      return;
+    }
+    if (key === 'h' || key === 'ArrowLeft') {
+      store.setState({ focus: 'left' });
+      return;
+    }
+    if (key === 'l' || key === 'ArrowRight') {
+      store.setState({ focus: 'right' });
       return;
     }
 
-    // Goal view, right side: sections.
-    if (st.view === 'goal' && st.focus === 'right' && /^[1-5]$/.test(key)) { store.setState({ goalSection: GOAL_SECTIONS[Number(key) - 1] }); return; }
-
-    // Left list navigation (also works while the goal view is focused).
-    if (key === 'j' || key === 'ArrowDown') { e.preventDefault(); moveLeft(1); return; }
-    if (key === 'k' || key === 'ArrowUp') { e.preventDefault(); moveLeft(-1); return; }
+    if (key === 'j' || key === 'ArrowDown') {
+      e.preventDefault();
+      moveLeft(1);
+      return;
+    }
+    if (key === 'k' || key === 'ArrowUp') {
+      e.preventDefault();
+      moveLeft(-1);
+      return;
+    }
     if (key === 'Enter') {
       e.preventDefault();
       if (st.leftMode === 'sessions' && st.selectedSessionId) openSession(st.selectedSessionId);
       else if (st.selectedGoalId != null) selectGoal(st.selectedGoalId, { focus: 'right' });
       return;
     }
-    if (st.leftMode === 'goals' && st.view === 'goal' && st.selectedGoalId != null) {
+    if (st.leftMode === 'goals' && st.selectedGoalId != null) {
       const g = currentGoal();
       const closed = isClosed(g?.status);
       if (key === 'P') return void goalAction('pin');
@@ -956,7 +1807,11 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       if (key === 'd' && !closed) return void goalAction('done');
       if (key === 'x' && !closed) return void goalAction('drop');
       if (key === 'r' && closed) return void goalAction('reopen');
-      if (key === 'g') { store.setState((p) => ({ filters: { ...p.filters, grouped: !p.filters.grouped } })); savePrefs(); return; }
+      if (key === 'g') {
+        store.setState((p) => ({ filters: { ...p.filters, grouped: !p.filters.grouped } }));
+        savePrefs();
+        return;
+      }
       if (key === 'p') {
         const opts = projectOptions((st.goals ?? []).filter((x) => x.kind !== 'group'));
         const next = opts[(opts.indexOf(st.filters.project) + 1) % opts.length];
@@ -977,25 +1832,20 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
 
   // ---------- live data ----------
   store.connect('/api/events');
-  let lastUpdated = null;
   let lastGoalActive = null;
   const poll = setInterval(() => {
     const st = store.getState();
-    if (st.view === 'session') {
-      const s = (st.sessions ?? []).find((x) => x.id === st.selectedSessionId);
-      if (s && (isRunning(s.status) || s.updatedAt !== lastUpdated)) {
-        lastUpdated = s.updatedAt;
-        void loadSession();
-      }
-    } else if (st.view === 'goal' && st.selectedGoalId != null) {
+    if (st.selectedGoalId != null) {
       const g = (st.goals ?? []).find((x) => x.id === st.selectedGoalId);
-      const sig = `${g?.lastActiveAt}|${g?.status}|${g?.autopilot}`;
+      const hasLive = (st.sessions ?? []).some((s) => s.goalId === st.selectedGoalId && isRunning(s.status));
+      const sig = `${g?.lastActiveAt}|${g?.status}|${g?.autopilot}|${hasLive ? Date.now() : ''}`;
       if (g && sig !== lastGoalActive) {
         lastGoalActive = sig;
         void loadGoal();
       }
     }
   }, POLL_MS);
+  poll.unref?.();
 
   render();
   void loadSnapshot().then(() => {
@@ -1014,6 +1864,9 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   return () => {
     clearInterval(poll);
     unsubscribe();
+    closeActiveModal();
+    flowInstance?.destroy?.();
+    flowInstance = null;
     win?.removeEventListener?.('keydown', onKeyDown);
     store.disconnect();
   };

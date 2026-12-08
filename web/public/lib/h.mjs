@@ -3,6 +3,9 @@
  * Supports tag strings, function components, Fragment, props/events/styles, and nested children.
  */
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const SVG_TAGS = new Set(['svg', 'path', 'circle', 'rect', 'line', 'polyline', 'polygon', 'g', 'defs', 'marker']);
+
 export const Fragment = Symbol('Fragment');
 
 function isDomNode(val) {
@@ -48,7 +51,10 @@ function applyProps(el, props) {
 
     if (key === 'class' || key === 'className') {
       const cls = Array.isArray(val) ? val.filter(Boolean).join(' ') : val;
-      if (cls != null && cls !== false) el.className = String(cls);
+      if (cls != null && cls !== false) {
+        if (el.namespaceURI === SVG_NS) el.setAttribute('class', String(cls));
+        else el.className = String(cls);
+      }
       continue;
     }
 
@@ -125,7 +131,10 @@ export function h(tag, props, ...kids) {
     return frag;
   }
 
-  const el = doc.createElement(tag);
+  const el =
+    SVG_TAGS.has(tag) && typeof doc.createElementNS === 'function'
+      ? doc.createElementNS(SVG_NS, tag)
+      : doc.createElement(tag);
   applyProps(el, actualProps);
   appendChild(el, children, doc);
   return el;
