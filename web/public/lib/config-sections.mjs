@@ -1,0 +1,1083 @@
+/**
+ * Pure configuration section metadata, row summaries, form descriptors, item keys,
+ * and form value serialization for relie-web.
+ *
+ * Covers: links, projects, loops (with structured steps: optional id + prompt),
+ * settings, notes, reminders, postmortems, memories, and read-only plans.
+ *
+ * Pure browser-safe ESM: no DOM, no fetch, no Node built-ins.
+ */
+
+const POSTMORTEM_KINDS = Object.freeze(['postmortem', 'gotcha', 'lesson']);
+const POSTMORTEM_STATUSES = Object.freeze(['active', 'evaluated', 'archived']);
+
+const POSTMORTEM_KIND_OPTIONS = Object.freeze([
+  Object.freeze({ value: 'postmortem', label: 'Postmortem' }),
+  Object.freeze({ value: 'gotcha', label: 'Gotcha' }),
+  Object.freeze({ value: 'lesson', label: 'Lesson' }),
+]);
+
+const POSTMORTEM_STATUS_OPTIONS = Object.freeze([
+  Object.freeze({ value: 'active', label: 'Active' }),
+  Object.freeze({ value: 'evaluated', label: 'Evaluated' }),
+  Object.freeze({ value: 'archived', label: 'Archived' }),
+]);
+
+export const CONFIG_SECTIONS = Object.freeze([
+  Object.freeze({
+    id: 'links',
+    label: 'Links',
+    singular: 'Link',
+    description: 'Named @repo shortcuts pointing to local directories.',
+    emptyText: 'No links configured yet.',
+    canAdd: true,
+    canEdit: true,
+    canDelete: true,
+    readOnly: false,
+    canToggle: false,
+    canEvaluate: false,
+  }),
+  Object.freeze({
+    id: 'projects',
+    label: 'Projects',
+    singular: 'Project',
+    description: 'Project metadata, categories, tools, and archive state.',
+    emptyText: 'No projects configured yet.',
+    canAdd: true,
+    canEdit: true,
+    canDelete: true,
+    readOnly: false,
+    canToggle: false,
+    canEvaluate: false,
+  }),
+  Object.freeze({
+    id: 'loops',
+    label: 'Loops',
+    singular: 'Loop',
+    description: 'Reusable step templates the coordinator runs on goals.',
+    emptyText: 'No loop templates yet.',
+    canAdd: true,
+    canEdit: true,
+    canDelete: true,
+    readOnly: false,
+    canToggle: false,
+    canEvaluate: false,
+  }),
+  Object.freeze({
+    id: 'settings',
+    label: 'Settings',
+    singular: 'Setting',
+    description: 'Workspace defaults for permission modes, models, ACP, and provider keys.',
+    emptyText: 'No settings available.',
+    canAdd: false,
+    canEdit: true,
+    canDelete: false,
+    readOnly: false,
+    canToggle: true,
+    canEvaluate: false,
+  }),
+  Object.freeze({
+    id: 'notes',
+    label: 'Notes',
+    singular: 'Note',
+    description: 'Quick plain-text workspace notes; the first line acts as the title.',
+    emptyText: 'No notes yet.',
+    canAdd: true,
+    canEdit: true,
+    canDelete: true,
+    readOnly: false,
+    canToggle: false,
+    canEvaluate: false,
+  }),
+  Object.freeze({
+    id: 'reminders',
+    label: 'Reminders',
+    singular: 'Reminder',
+    description: 'Tasks, deadlines, and scheduled reminders.',
+    emptyText: 'No reminders yet.',
+    canAdd: true,
+    canEdit: true,
+    canDelete: true,
+    readOnly: false,
+    canToggle: true,
+    canEvaluate: false,
+  }),
+  Object.freeze({
+    id: 'postmortems',
+    label: 'Postmortems',
+    singular: 'Postmortem',
+    description: 'Postmortems, gotchas, and lessons learned fed back into future runs.',
+    emptyText: 'No postmortems recorded yet.',
+    canAdd: true,
+    canEdit: true,
+    canDelete: true,
+    readOnly: false,
+    canToggle: false,
+    canEvaluate: true,
+  }),
+  Object.freeze({
+    id: 'memories',
+    label: 'Memories',
+    singular: 'Memory',
+    description: 'Persistent key/value knowledge scoped to a repo, project, or globally.',
+    emptyText: 'No memories stored yet.',
+    canAdd: true,
+    canEdit: true,
+    canDelete: true,
+    readOnly: false,
+    canToggle: false,
+    canEvaluate: false,
+  }),
+  Object.freeze({
+    id: 'plans',
+    label: 'Plans',
+    singular: 'Plan',
+    description: 'Saved wave-based batch plans waiting to launch (read-only here).',
+    emptyText: 'No batch plans waiting to launch.',
+    canAdd: false,
+    canEdit: false,
+    canDelete: false,
+    readOnly: true,
+    canToggle: false,
+    canEvaluate: false,
+  }),
+]);
+
+const SECTION_BY_ID = new Map(CONFIG_SECTIONS.map((sec) => [sec.id, sec]));
+
+function resolveSectionId(section) {
+  if (section && typeof section === 'object' && typeof section.id === 'string') {
+    return section.id;
+  }
+  return typeof section === 'string' ? section : '';
+}
+
+function assertSection(section) {
+  const id = resolveSectionId(section);
+  if (!SECTION_BY_ID.has(id)) {
+    throw new Error(`Unknown config section: ${String(section)}`);
+  }
+  return id;
+}
+
+function clip(text, max = 120) {
+  const single = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (!single || max <= 0) return '';
+  if (single.length <= max) return single;
+  return max > 1 ? `${single.slice(0, max - 1).trimEnd()}…` : single.slice(0, max);
+}
+
+function plural(count, one, many) {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+function linkProjectOf(item) {
+  if (!item || typeof item !== 'object') return '';
+  if (item.project != null && String(item.project).trim() !== '') {
+    return String(item.project).trim();
+  }
+  if (Array.isArray(item.projects) && item.projects.length > 0) {
+    return String(item.projects[0] ?? '').trim();
+  }
+  return '';
+}
+
+function formatSettingDisplay(item) {
+  if (item.kind === 'secret') {
+    return item.value ? String(item.value) : '(not set)';
+  }
+  if (item.kind === 'enum' && (item.value === '' || item.value == null)) {
+    return `inherit (${item.effective || 'auto'})`;
+  }
+  if (item.value === '' || item.value == null) {
+    return '(CLI default)';
+  }
+  return String(item.value);
+}
+
+function formatStepBrief(step) {
+  if (typeof step === 'string') return step.trim();
+  if (step && typeof step === 'object') {
+    const id = String(step.id ?? step.key ?? '').trim();
+    if (id) return id;
+    const prompt = String(step.prompt ?? step.title ?? step.text ?? '').trim();
+    if (prompt) return clip(prompt, 32);
+  }
+  return '';
+}
+
+function normalizeStepsForForm(steps) {
+  if (!Array.isArray(steps)) return [];
+  const out = [];
+  for (const step of steps) {
+    if (step == null) continue;
+    if (typeof step === 'string') {
+      out.push({ id: '', prompt: step });
+    } else if (typeof step === 'object' && !Array.isArray(step)) {
+      const id = step.id != null ? String(step.id) : step.key != null ? String(step.key) : '';
+      const prompt =
+        step.prompt != null
+          ? String(step.prompt)
+          : step.text != null
+            ? String(step.text)
+            : step.description != null
+              ? String(step.description)
+              : '';
+      out.push({ id, prompt });
+    }
+  }
+  return out;
+}
+
+function serializeLoopSteps(raw) {
+  if (raw === undefined || raw === null || raw === '') return [];
+
+  let entries;
+  if (Array.isArray(raw)) {
+    entries = raw;
+  } else if (typeof raw === 'string') {
+    const text = raw.trim();
+    if (!text) return [];
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error('Loop steps must be an array or valid JSON array');
+    }
+    if (!Array.isArray(parsed)) {
+      throw new Error('Loop steps must be an array');
+    }
+    entries = parsed;
+  } else {
+    throw new Error('Loop steps must be an array');
+  }
+
+  const out = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry == null) continue;
+    if (typeof entry === 'string') {
+      const prompt = entry.trim();
+      if (!prompt) continue;
+      out.push({ prompt });
+      continue;
+    }
+    if (typeof entry === 'object' && !Array.isArray(entry)) {
+      const id = entry.id != null ? String(entry.id).trim() : '';
+      const prompt = entry.prompt != null ? String(entry.prompt).trim() : '';
+      if (!id && !prompt) continue;
+      if (!prompt) {
+        throw new Error(`Loop step ${i + 1}${id ? ` ("${id}")` : ''} requires a prompt`);
+      }
+      out.push(id ? { id, prompt } : { prompt });
+      continue;
+    }
+    throw new Error(`Invalid loop step at index ${i}`);
+  }
+  return out;
+}
+
+function parseStringList(raw, label) {
+  if (raw === undefined || raw === null) return [];
+  if (Array.isArray(raw)) {
+    return raw.map((entry) => String(entry ?? '').trim()).filter(Boolean);
+  }
+  if (typeof raw !== 'string') {
+    throw new Error(`${label} must be an array or string`);
+  }
+  const text = raw.trim();
+  if (!text) return [];
+  if (text.startsWith('[')) {
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error(`Invalid ${label} JSON array`);
+    }
+    if (!Array.isArray(parsed)) {
+      throw new Error(`Invalid ${label}: expected JSON array`);
+    }
+    return parsed.map((entry) => String(entry ?? '').trim()).filter(Boolean);
+  }
+  const parts = /\r?\n/.test(text) ? text.split(/\r?\n/) : text.split(',');
+  return parts.map((entry) => entry.trim()).filter(Boolean);
+}
+
+function parseOptionalString(raw) {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = String(raw).trim();
+  return trimmed ? trimmed : null;
+}
+
+function parseBool(raw, label = 'value') {
+  if (typeof raw === 'boolean') return raw;
+  if (raw === 1 || raw === '1' || raw === 'true' || raw === 'on') return true;
+  if (raw === 0 || raw === '0' || raw === 'false' || raw === 'off' || raw === '') return false;
+  throw new Error(`Invalid boolean ${label}: ${String(raw)}`);
+}
+
+function parsePriority(raw, fallback = 2) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isInteger(num) || num < 0) {
+    throw new Error(`Invalid priority: ${String(raw)}`);
+  }
+  return num;
+}
+
+function parseOptionalPositiveInt(raw, label) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const text = typeof raw === 'number' ? String(raw) : String(raw).trim();
+  if (!text) return null;
+  const num = Number(text);
+  if (!Number.isInteger(num) || num <= 0) {
+    throw new Error(`${label} must be a positive integer`);
+  }
+  return num;
+}
+
+/**
+ * Returns a stable string identifier for `item` within `section`, or `''` if unavailable.
+ *
+ * @param {string | { id: string }} section
+ * @param {Record<string, any> | null | undefined} item
+ * @returns {string}
+ */
+export function itemKeyFor(section, item) {
+  if (!item || typeof item !== 'object') return '';
+  const id = resolveSectionId(section);
+
+  switch (id) {
+    case 'links':
+      return item.name != null ? String(item.name).trim().replace(/^@+/, '') : '';
+    case 'projects':
+      return item.name != null ? String(item.name).trim() : '';
+    case 'loops':
+      if (item.id != null) return String(item.id);
+      return item.name != null ? String(item.name).trim() : '';
+    case 'settings':
+      return item.key != null ? String(item.key) : '';
+    case 'notes':
+    case 'reminders':
+    case 'postmortems':
+      return item.id != null ? String(item.id) : '';
+    case 'memories':
+      if (item.id != null) return String(item.id);
+      return item.key != null
+        ? `${item.project ?? ''}:${item.repo ?? ''}:${String(item.key).trim()}`
+        : '';
+    case 'plans':
+      if (item.id != null) return String(item.id);
+      return item.sessionId ? `plan:${String(item.sessionId)}` : '';
+    default:
+      return item.id != null
+        ? String(item.id)
+        : item.key != null
+          ? String(item.key)
+          : item.name != null
+            ? String(item.name)
+            : '';
+  }
+}
+
+/**
+ * Produces a display summary `{ title, subtitle, meta, badges }` for a row in `section`.
+ *
+ * @param {string | { id: string }} section
+ * @param {Record<string, any> | null | undefined} item
+ * @returns {{ title: string, subtitle: string, meta: string, badges: string[] }}
+ */
+export function sectionRowSummary(section, item) {
+  if (!item || typeof item !== 'object') {
+    return { title: '(empty)', subtitle: '', meta: '', badges: [] };
+  }
+  const id = resolveSectionId(section);
+
+  switch (id) {
+    case 'links': {
+      const cleanName = item.name ? String(item.name).trim().replace(/^@+/, '') : '';
+      const title = cleanName ? `@${cleanName}` : '(unnamed)';
+      const subtitle = item.path ? String(item.path) : '(no path)';
+      const projects = item.project
+        ? [String(item.project)]
+        : Array.isArray(item.projects)
+          ? item.projects.map(String).filter(Boolean)
+          : [];
+      const badges = projects.map((p) => `@${p}`);
+      const meta = projects.length > 0 ? badges.join(', ') : 'unmapped';
+      return { title, subtitle, meta, badges };
+    }
+
+    case 'projects': {
+      const title = item.name ? String(item.name) : '(unnamed)';
+      const category = item.category ? String(item.category).trim() : 'Uncategorized';
+      const tools = Array.isArray(item.tools) ? item.tools.map(String).filter(Boolean) : [];
+      const subtitle = tools.length > 0 ? `${category} · ${tools.join(', ')}` : category;
+      const badges = [];
+      if (item.category) badges.push(String(item.category).trim());
+      if (item.archived) badges.push('archived');
+      if (tools.length > 0) badges.push(plural(tools.length, 'tool', 'tools'));
+      const meta = item.archived ? 'archived' : category;
+      return { title, subtitle, meta, badges };
+    }
+
+    case 'loops': {
+      const title = item.name ? String(item.name) : '(unnamed)';
+      const steps = Array.isArray(item.steps) ? item.steps : [];
+      const stepCount = Array.isArray(item.steps)
+        ? steps.length
+        : typeof item.steps === 'number' && Number.isFinite(item.steps)
+          ? item.steps
+          : 0;
+      const hardStops = Array.isArray(item.hardStops) ? item.hardStops.filter(Boolean) : [];
+      const stepLabel = plural(stepCount, 'step', 'steps');
+      const stepPreview = steps.map(formatStepBrief).filter(Boolean).join(' → ');
+      const subtitle = item.description
+        ? clip(item.description, 120)
+        : stepPreview
+          ? clip(stepPreview, 120)
+          : item.doneWhen
+            ? clip(`Done when: ${item.doneWhen}`, 120)
+            : '';
+      const badges = [stepLabel];
+      if (hardStops.length > 0) {
+        badges.push(plural(hardStops.length, 'hard stop', 'hard stops'));
+      }
+      return { title, subtitle, meta: stepLabel, badges };
+    }
+
+    case 'settings': {
+      const title = item.label ? String(item.label) : item.key ? String(item.key) : '(setting)';
+      const displayValue = formatSettingDisplay(item);
+      const subtitle = item.hint ? String(item.hint) : String(item.key ?? '');
+      const badges = [displayValue];
+      if (item.kind === 'secret') badges.push('secret');
+      return { title, subtitle, meta: displayValue, badges };
+    }
+
+    case 'notes': {
+      const lines = String(item.text ?? item.title ?? '')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const title = lines[0] ? clip(lines[0], 100) : '(empty note)';
+      const subtitle = lines.length > 1 ? clip(lines.slice(1).join(' '), 120) : '';
+      const badges = item.project ? [`@${item.project}`] : [];
+      const meta = item.id != null ? `#${item.id}` : '';
+      return { title, subtitle, meta, badges };
+    }
+
+    case 'reminders': {
+      const isDone = item.doneAt != null ? Boolean(item.doneAt) : item.enabled === false;
+      const title = item.title ?? item.text ?? '(untitled)';
+      const schedule =
+        (typeof item.schedule === 'string' && item.schedule.trim()) ||
+        [item.due, item.dueTime].filter(Boolean).join(' ');
+      const priority = `P${item.priority ?? 2}`;
+      const subParts = [];
+      if (schedule) subParts.push(schedule);
+      if (item.project) subParts.push(`@${item.project}`);
+      const badges = [isDone ? 'done' : 'open', priority];
+      if (item.archived) badges.push('archived');
+      const meta = schedule || (isDone ? 'done' : 'open');
+      return { title: String(title), subtitle: subParts.join(' · '), meta, badges };
+    }
+
+    case 'postmortems': {
+      const kind = item.kind ? String(item.kind) : 'postmortem';
+      const status = item.status ? String(item.status) : 'active';
+      const title = item.title ? String(item.title) : '(untitled)';
+      const scopeParts = [];
+      if (item.repo) scopeParts.push(`repo:${item.repo}`);
+      else if (item.project) scopeParts.push(`project:${item.project}`);
+      if (item.goalId != null) scopeParts.push(`goal #${item.goalId}`);
+      if (item.loopId != null) scopeParts.push(`loop #${item.loopId}`);
+      const subtitle = clip(item.lesson || item.summary || scopeParts.join(' · '), 120);
+      const badges = [kind, status];
+      if (item.repo) badges.push(`repo:${item.repo}`);
+      else if (item.project) badges.push(`project:${item.project}`);
+      return { title, subtitle, meta: `${kind}/${status}`, badges };
+    }
+
+    case 'memories': {
+      const scope = item.repo
+        ? `repo:${item.repo}`
+        : item.project
+          ? `project:${item.project}`
+          : 'global';
+      const title = item.key ? String(item.key) : '(unnamed)';
+      const subtitle = clip(item.content ?? '', 120);
+      const badges = [scope];
+      if (item.kind && item.kind !== 'memory') badges.push(String(item.kind));
+      return { title, subtitle, meta: scope, badges };
+    }
+
+    case 'plans': {
+      const title = item.title ? String(item.title) : '(untitled plan)';
+      const tasks = Array.isArray(item.tasks) ? item.tasks : [];
+      const taskLabel = plural(tasks.length, 'task', 'tasks');
+      const subParts = [];
+      if (item.goalId != null) subParts.push(`Goal #${item.goalId}`);
+      if (item.project) subParts.push(`@${item.project}`);
+      if (item.sessionId) subParts.push(`Session ${item.sessionId}`);
+      const badges = ['read-only', taskLabel];
+      if (item.autonomy) badges.push(String(item.autonomy));
+      return { title, subtitle: subParts.join(' · '), meta: taskLabel, badges };
+    }
+
+    default: {
+      const title = String(item.name ?? item.title ?? item.key ?? '(item)');
+      return { title, subtitle: '', meta: '', badges: [] };
+    }
+  }
+}
+
+/**
+ * Returns form field descriptors for adding (`item = null`) or editing (`item`)
+ * an entry in `section`.
+ *
+ * Returns `[]` for read-only `plans` and for `settings` when `item` is null (edit-only).
+ * Throws on unknown section, invalid non-object item, or a setting item without a key.
+ *
+ * @param {string | { id: string }} section
+ * @param {Record<string, any> | null | undefined} [item=null]
+ * @returns {Array<Record<string, any>>}
+ */
+export function sectionFormFields(section, item = null) {
+  const id = assertSection(section);
+  if (item != null && (typeof item !== 'object' || Array.isArray(item))) {
+    throw new Error('Item must be an object or null');
+  }
+
+  switch (id) {
+    case 'links':
+      return [
+        {
+          key: 'name',
+          label: 'Name',
+          type: 'text',
+          required: true,
+          value: item?.name ? String(item.name).trim().replace(/^@+/, '') : '',
+          placeholder: 'e.g. relie-core',
+        },
+        {
+          key: 'path',
+          label: 'Path',
+          type: 'text',
+          required: true,
+          value: item?.path ? String(item.path) : '',
+          placeholder: 'Local directory path',
+        },
+        {
+          key: 'project',
+          label: 'Project',
+          type: 'text',
+          required: false,
+          value: linkProjectOf(item),
+          placeholder: 'Optional project name',
+        },
+      ];
+
+    case 'projects': {
+      const fields = [
+        {
+          key: 'name',
+          label: 'Name',
+          type: 'text',
+          required: true,
+          value: item?.name ? String(item.name) : '',
+          placeholder: 'Project name',
+        },
+        {
+          key: 'category',
+          label: 'Category',
+          type: 'text',
+          required: false,
+          value: item?.category ? String(item.category) : '',
+          placeholder: 'e.g. Work, Personal',
+        },
+        {
+          key: 'tools',
+          label: 'Tools',
+          type: 'text',
+          required: false,
+          value: Array.isArray(item?.tools)
+            ? item.tools.join(', ')
+            : item?.tools
+              ? String(item.tools)
+              : '',
+          placeholder: 'Comma-separated, e.g. git, node',
+        },
+      ];
+      if (item != null) {
+        fields.push({
+          key: 'archived',
+          label: 'Archived',
+          type: 'checkbox',
+          required: false,
+          value: Boolean(item.archived),
+        });
+      }
+      return fields;
+    }
+
+    case 'loops':
+      return [
+        {
+          key: 'name',
+          label: 'Name',
+          type: 'text',
+          required: true,
+          value: item?.name ? String(item.name) : '',
+          placeholder: 'e.g. release-checklist',
+        },
+        {
+          key: 'description',
+          label: 'Description',
+          type: 'textarea',
+          required: false,
+          value: item?.description ? String(item.description) : '',
+          placeholder: 'When to use this loop template',
+        },
+        {
+          key: 'steps',
+          label: 'Steps',
+          type: 'steps',
+          required: false,
+          value: normalizeStepsForForm(item?.steps),
+          itemFields: [
+            {
+              key: 'id',
+              label: 'Step ID',
+              type: 'text',
+              required: false,
+              placeholder: 'Optional step id (e.g. plan)',
+            },
+            {
+              key: 'prompt',
+              label: 'Prompt',
+              type: 'textarea',
+              required: true,
+              placeholder: 'Instruction for the coordinator on this step',
+            },
+          ],
+        },
+        {
+          key: 'doneWhen',
+          label: 'Done when',
+          type: 'text',
+          required: false,
+          value: item?.doneWhen ? String(item.doneWhen) : '',
+          placeholder: 'Condition for considering the loop complete',
+        },
+        {
+          key: 'hardStops',
+          label: 'Hard stops',
+          type: 'textarea',
+          required: false,
+          value: Array.isArray(item?.hardStops)
+            ? item.hardStops.map(String).join('\n')
+            : item?.hardStops != null
+              ? String(item.hardStops)
+              : '',
+          placeholder: 'One hard stop per line',
+        },
+      ];
+
+    case 'settings': {
+      if (!item) return [];
+      if (typeof item.key !== 'string' || !item.key.trim()) {
+        throw new Error('Setting item must have a key');
+      }
+      const label = item.label ? String(item.label) : item.key;
+      const hint = item.hint ? String(item.hint) : '';
+
+      if (item.kind === 'enum' || Array.isArray(item.options)) {
+        const rawOptions = Array.isArray(item.options) ? item.options : [];
+        return [
+          {
+            key: item.key,
+            label,
+            type: 'select',
+            required: false,
+            value: item.value != null ? String(item.value) : '',
+            options: rawOptions.map((opt) => ({
+              value: String(opt),
+              label: opt === '' ? `inherit (${item.effective || 'auto'})` : String(opt),
+            })),
+            hint,
+          },
+        ];
+      }
+
+      if (item.kind === 'secret') {
+        return [
+          {
+            key: item.key,
+            label,
+            type: 'password',
+            required: false,
+            value: '',
+            maskedValue: item.value ? String(item.value) : '',
+            placeholder: item.value
+              ? `Current: ${item.value} (leave blank to clear)`
+              : 'Enter secret value',
+            hint,
+          },
+        ];
+      }
+
+      return [
+        {
+          key: item.key,
+          label,
+          type: 'text',
+          required: false,
+          value: item.value != null ? String(item.value) : '',
+          placeholder: '(CLI default)',
+          hint,
+        },
+      ];
+    }
+
+    case 'notes':
+      return [
+        {
+          key: 'text',
+          label: 'Text',
+          type: 'textarea',
+          required: true,
+          value: item?.text != null ? String(item.text) : '',
+          placeholder: 'First line becomes the note title',
+        },
+      ];
+
+    case 'reminders': {
+      const fields = [
+        {
+          key: 'title',
+          label: 'Title',
+          type: 'text',
+          required: true,
+          value: item?.title ? String(item.title) : '',
+          placeholder: 'What to remember',
+        },
+        {
+          key: 'due',
+          label: 'Due date',
+          type: 'date',
+          required: false,
+          value: item?.due ? String(item.due) : '',
+          placeholder: 'YYYY-MM-DD',
+        },
+        {
+          key: 'dueTime',
+          label: 'Due time',
+          type: 'time',
+          required: false,
+          value: item?.dueTime ? String(item.dueTime) : '',
+          placeholder: 'HH:MM',
+        },
+        {
+          key: 'priority',
+          label: 'Priority',
+          type: 'number',
+          required: false,
+          min: 0,
+          max: 4,
+          value: item?.priority != null ? String(item.priority) : '2',
+          placeholder: '0–4 (default 2)',
+        },
+        {
+          key: 'project',
+          label: 'Project',
+          type: 'text',
+          required: false,
+          value: item?.project ? String(item.project) : '',
+          placeholder: 'Optional project name',
+        },
+      ];
+      if (item != null) {
+        const isDone = item.doneAt != null ? Boolean(item.doneAt) : item.enabled === false;
+        fields.push({
+          key: 'done',
+          label: 'Completed',
+          type: 'checkbox',
+          required: false,
+          value: isDone,
+        });
+      }
+      return fields;
+    }
+
+    case 'postmortems':
+      return [
+        {
+          key: 'title',
+          label: 'Title',
+          type: 'text',
+          required: true,
+          value: item?.title ? String(item.title) : '',
+          placeholder: 'Short title for the incident or lesson',
+        },
+        {
+          key: 'kind',
+          label: 'Kind',
+          type: 'select',
+          required: true,
+          value: item?.kind ? String(item.kind) : 'postmortem',
+          options: POSTMORTEM_KIND_OPTIONS.map((o) => ({ ...o })),
+        },
+        {
+          key: 'status',
+          label: 'Status',
+          type: 'select',
+          required: true,
+          value: item?.status ? String(item.status) : 'active',
+          options: POSTMORTEM_STATUS_OPTIONS.map((o) => ({ ...o })),
+        },
+        {
+          key: 'summary',
+          label: 'Summary',
+          type: 'textarea',
+          required: false,
+          value: item?.summary ? String(item.summary) : '',
+          placeholder: 'What happened',
+        },
+        {
+          key: 'lesson',
+          label: 'Lesson',
+          type: 'textarea',
+          required: false,
+          value: item?.lesson ? String(item.lesson) : '',
+          placeholder: 'Rule or takeaway to apply next time',
+        },
+        {
+          key: 'project',
+          label: 'Project',
+          type: 'text',
+          required: false,
+          value: item?.project ? String(item.project) : '',
+          placeholder: 'Optional project scope',
+        },
+        {
+          key: 'repo',
+          label: 'Repo',
+          type: 'text',
+          required: false,
+          value: item?.repo ? String(item.repo) : '',
+          placeholder: 'Optional repo scope',
+        },
+        {
+          key: 'goalId',
+          label: 'Goal ID',
+          type: 'number',
+          required: false,
+          min: 1,
+          value: item?.goalId != null ? String(item.goalId) : '',
+          placeholder: 'Optional goal number',
+        },
+        {
+          key: 'loopId',
+          label: 'Loop ID',
+          type: 'number',
+          required: false,
+          min: 1,
+          value: item?.loopId != null ? String(item.loopId) : '',
+          placeholder: 'Optional loop template ID',
+        },
+      ];
+
+    case 'memories':
+      return [
+        {
+          key: 'key',
+          label: 'Key',
+          type: 'text',
+          required: true,
+          value: item?.key ? String(item.key) : '',
+          placeholder: 'Unique key within scope, e.g. test-cmd',
+        },
+        {
+          key: 'content',
+          label: 'Content',
+          type: 'textarea',
+          required: true,
+          value: item?.content != null ? String(item.content) : '',
+          placeholder: 'Fact, preference, or convention to remember',
+        },
+        {
+          key: 'kind',
+          label: 'Kind',
+          type: 'text',
+          required: false,
+          value: item?.kind ? String(item.kind) : 'memory',
+          placeholder: 'e.g. memory, fact, preference',
+        },
+        {
+          key: 'project',
+          label: 'Project',
+          type: 'text',
+          required: false,
+          value: item?.project ? String(item.project) : '',
+          placeholder: 'Optional project scope',
+        },
+        {
+          key: 'repo',
+          label: 'Repo',
+          type: 'text',
+          required: false,
+          value: item?.repo ? String(item.repo) : '',
+          placeholder: 'Optional repo scope',
+        },
+      ];
+
+    case 'plans':
+      return [];
+  }
+}
+
+/**
+ * Validates and normalizes raw form values for `section` into an API-ready payload.
+ * Throws a descriptive `Error` for read-only sections (`plans`), unknown sections,
+ * or invalid/missing required fields.
+ *
+ * @param {string | { id: string }} section
+ * @param {Record<string, any>} values
+ * @param {Record<string, any> | null | undefined} [item=null]
+ * @returns {Record<string, any>}
+ */
+export function serializeFormValues(section, values, item = null) {
+  const id = assertSection(section);
+  if (id === 'plans') {
+    throw new Error('Plans are read-only');
+  }
+  if (!values || typeof values !== 'object' || Array.isArray(values)) {
+    throw new Error('Form values must be an object');
+  }
+  if (item != null && (typeof item !== 'object' || Array.isArray(item))) {
+    throw new Error('Item must be an object or null');
+  }
+
+  switch (id) {
+    case 'links': {
+      const name = String(values.name ?? '').trim().replace(/^@+/, '');
+      if (!name) throw new Error('Link name is required');
+      const path = String(values.path ?? '').trim();
+      if (!path) throw new Error('Link path is required');
+      const project = parseOptionalString(values.project);
+      return { name, path, project };
+    }
+
+    case 'projects': {
+      const name = String(values.name ?? '').trim();
+      if (!name) throw new Error('Project name is required');
+      const category = values.category != null ? String(values.category).trim() : '';
+      const tools = parseStringList(values.tools, 'tools');
+      const out = { name, category, tools };
+      if (values.archived !== undefined) {
+        out.archived = parseBool(values.archived, 'archived');
+      }
+      return out;
+    }
+
+    case 'loops': {
+      const name = String(values.name ?? '').trim();
+      if (!name) throw new Error('Loop name is required');
+      const description = values.description != null ? String(values.description).trim() : '';
+      const steps = serializeLoopSteps(values.steps);
+      const doneWhen = values.doneWhen != null ? String(values.doneWhen).trim() : '';
+      const hardStops = parseStringList(values.hardStops, 'hardStops');
+      return { name, description, steps, doneWhen, hardStops };
+    }
+
+    case 'settings': {
+      if (item && typeof item.key === 'string' && item.key.trim()) {
+        const settingKey = item.key.trim();
+        const hasKey = Object.prototype.hasOwnProperty.call(values, settingKey);
+        const hasValue = Object.prototype.hasOwnProperty.call(values, 'value');
+        if (!hasKey && !hasValue) {
+          throw new Error(`Missing value for setting "${settingKey}"`);
+        }
+        const raw = hasKey ? values[settingKey] : values.value;
+        const cleaned = raw == null ? '' : String(raw).trim();
+        if ((item.kind === 'enum' || Array.isArray(item.options)) && Array.isArray(item.options)) {
+          if (!item.options.includes(cleaned)) {
+            throw new Error(
+              `Invalid value "${cleaned}" for setting "${settingKey}"`,
+            );
+          }
+        }
+        return { [settingKey]: cleaned };
+      }
+
+      const entries = Object.entries(values);
+      if (entries.length === 0) {
+        throw new Error('Setting values cannot be empty');
+      }
+      const out = {};
+      for (const [k, v] of entries) {
+        out[k] = v == null ? '' : String(v).trim();
+      }
+      return out;
+    }
+
+    case 'notes': {
+      const text = typeof values.text === 'string' ? values.text.trim() : '';
+      if (!text) throw new Error('Note text is required');
+      return { text };
+    }
+
+    case 'reminders': {
+      const title = typeof values.title === 'string' ? values.title.trim() : '';
+      if (!title) throw new Error('Reminder title is required');
+      const due = parseOptionalString(values.due);
+      const dueTime = parseOptionalString(values.dueTime);
+      const priority = parsePriority(values.priority, item?.priority ?? 2);
+      const project = parseOptionalString(values.project);
+      const out = { title, due, dueTime, priority, project };
+      if (values.done !== undefined) {
+        out.done = parseBool(values.done, 'done');
+      }
+      if (values.archived !== undefined) {
+        out.archived = parseBool(values.archived, 'archived');
+      }
+      return out;
+    }
+
+    case 'postmortems': {
+      const title = typeof values.title === 'string' ? values.title.trim() : '';
+      if (!title) throw new Error('Postmortem title is required');
+      const kind = parseOptionalString(values.kind) ?? 'postmortem';
+      if (!POSTMORTEM_KINDS.includes(kind)) {
+        throw new Error(
+          `Invalid postmortem kind "${kind}": expected one of ${POSTMORTEM_KINDS.join(', ')}`,
+        );
+      }
+      const status = parseOptionalString(values.status) ?? 'active';
+      if (!POSTMORTEM_STATUSES.includes(status)) {
+        throw new Error(
+          `Invalid postmortem status "${status}": expected one of ${POSTMORTEM_STATUSES.join(', ')}`,
+        );
+      }
+      const summary = values.summary != null ? String(values.summary).trim() : '';
+      const lesson = values.lesson != null ? String(values.lesson).trim() : '';
+      const project = parseOptionalString(values.project);
+      const repo = parseOptionalString(values.repo);
+      const goalId = parseOptionalPositiveInt(values.goalId, 'Goal ID');
+      const loopId = parseOptionalPositiveInt(values.loopId, 'Loop ID');
+      return { title, kind, status, summary, lesson, project, repo, goalId, loopId };
+    }
+
+    case 'memories': {
+      const key = typeof values.key === 'string' ? values.key.trim() : '';
+      if (!key) throw new Error('Memory key is required');
+      const content = typeof values.content === 'string' ? values.content.trim() : '';
+      if (!content) throw new Error('Memory content is required');
+      const kind = parseOptionalString(values.kind) ?? 'memory';
+      const project = parseOptionalString(values.project);
+      const repo = parseOptionalString(values.repo);
+      return { key, content, kind, project, repo };
+    }
+  }
+}
