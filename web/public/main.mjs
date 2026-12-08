@@ -810,53 +810,50 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   };
 
   const openPalette = () => store.setState({ paletteOpen: true, paletteQuery: '', paletteIndex: 0 });
-  let paletteInput = null;
   const choose = (it) => (it.kind === 'session' ? openSession(it.id) : selectGoal(it.id, { focus: 'right' }));
+  // Built once so the search input is never detached (detaching it drops focus while typing).
+  const paletteInput = h('input', {
+    class: 'palette-input',
+    placeholder: 'Jump to a goal or session…   ↑/↓ select · Enter open · Esc close',
+    onInput: (e) => store.setState({ paletteQuery: e.target.value, paletteIndex: 0 }),
+    onKeydown: (e) => {
+      const cur = store.getState();
+      const list = paletteItems(cur, cur.paletteQuery);
+      if (e.key === 'ArrowDown') { e.preventDefault(); store.setState({ paletteIndex: Math.min(cur.paletteIndex + 1, list.length - 1) }); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); store.setState({ paletteIndex: Math.max(cur.paletteIndex - 1, 0) }); }
+      else if (e.key === 'Enter') { e.preventDefault(); if (list[cur.paletteIndex]) choose(list[cur.paletteIndex]); }
+      else if (e.key === 'Escape') { e.preventDefault(); store.setState({ paletteOpen: false }); }
+    },
+  });
+  const paletteList = h('div', { class: 'palette-list' });
+  const paletteOverlay = h('div', { class: 'palette-overlay', style: { display: 'none' } }, h('div', { class: 'palette-dialog', role: 'dialog' }, paletteInput, paletteList));
+  paletteOverlay.addEventListener?.('mousedown', (e) => { if (e.target === paletteOverlay) store.setState({ paletteOpen: false }); });
+  mount(regions.palette, paletteOverlay);
+  let paletteWasOpen = false;
   const renderPalette = (st) => {
+    paletteOverlay.style.display = st.paletteOpen ? '' : 'none';
     if (!st.paletteOpen) {
-      mount(regions.palette, h('div', null));
-      paletteInput = null;
+      paletteWasOpen = false;
       return;
     }
-    const items = paletteItems(st, st.paletteQuery);
-    if (!paletteInput) {
-      paletteInput = h('input', {
-        class: 'palette-input',
-        placeholder: 'Jump to a goal or session…',
-        onInput: (e) => store.setState({ paletteQuery: e.target.value, paletteIndex: 0 }),
-        onKeydown: (e) => {
-          const cur = store.getState();
-          const list = paletteItems(cur, cur.paletteQuery);
-          if (e.key === 'ArrowDown') { e.preventDefault(); store.setState({ paletteIndex: Math.min(cur.paletteIndex + 1, list.length - 1) }); }
-          else if (e.key === 'ArrowUp') { e.preventDefault(); store.setState({ paletteIndex: Math.max(cur.paletteIndex - 1, 0) }); }
-          else if (e.key === 'Enter') { e.preventDefault(); if (list[cur.paletteIndex]) choose(list[cur.paletteIndex]); }
-          else if (e.key === 'Escape') { e.preventDefault(); store.setState({ paletteOpen: false }); }
-        },
-      });
+    if (!paletteWasOpen) {
+      paletteWasOpen = true;
+      paletteInput.value = st.paletteQuery ?? '';
+      setTimeout(() => paletteInput.focus?.(), 0);
     }
+    const items = paletteItems(st, st.paletteQuery);
     mount(
-      regions.palette,
+      paletteList,
       h(
         'div',
-        { class: 'palette-overlay', onClick: (e) => { if (e.target === e.currentTarget) store.setState({ paletteOpen: false }); } },
-        h(
-          'div',
-          { class: 'palette-dialog', role: 'dialog' },
-          paletteInput,
-          h(
-            'div',
-            { class: 'palette-list' },
-            items.length === 0 ? h('div', { class: 'empty' }, 'No matches') : null,
-            ...items.map((it, i) =>
-              h('button', { type: 'button', class: ['list-item', i === st.paletteIndex ? 'is-active' : ''], onClick: () => choose(it) }, h('span', { class: 'li-title' }, `${it.kind === 'goal' ? '◎' : '○'} ${it.label}`), h('span', { class: 'badge' }, `${it.kind} · ${it.hint ?? ''}`)),
-            ),
-          ),
+        null,
+        items.length === 0 ? h('div', { class: 'empty' }, 'No matches') : null,
+        ...items.map((it, i) =>
+          h('button', { type: 'button', tabindex: -1, class: ['list-item', i === st.paletteIndex ? 'is-active' : ''], onMousedown: (e) => e.preventDefault(), onClick: () => choose(it) }, h('span', { class: 'li-title' }, `${it.kind === 'goal' ? '◎' : '○'} ${it.label}`), h('span', { class: 'badge' }, `${it.kind} · ${it.hint ?? ''}`)),
         ),
       ),
     );
-    setTimeout(() => paletteInput?.focus?.(), 0);
   };
-
   // ---------- render loop: re-render only regions whose inputs changed ----------
   const memo = {};
   const changed = (key, ...deps) => {

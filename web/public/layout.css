@@ -196,7 +196,9 @@ button.pin:hover { color: var(--color-sun); }
   padding: 14px 16px; background: var(--color-sheet); border: 1px solid var(--color-line); border-radius: 12px;
   box-shadow: 0 24px 60px -18px var(--color-shadow);
 }
-.omni-head { display: flex; align-items: center; gap: 8px; }
+.omni-head-row, .omni-chip-row, .omni-foot-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.omni-head-row { gap: 8px; flex-wrap: nowrap; }
+.omni-error:empty { display: none; }
 .omni-heading { font-size: 15px; font-weight: 700; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .omni-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .omni-chip {

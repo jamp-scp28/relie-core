@@ -422,12 +422,15 @@ describe('web/public/components/omnibar.mjs', () => {
     assert.ok(buildRequest({ ...base, type: 'session', goalId: null }).error);
   });
 
-  it('maps Alt+hotkeys to fields (Shift reverses) and cycles options with wrap-around', () => {
-    assert.deepEqual(resolveOmnibarKey({ altKey: true, code: 'KeyE', key: 'e' }), { field: 'engine', delta: 1 });
-    assert.deepEqual(resolveOmnibarKey({ altKey: true, shiftKey: true, code: 'KeyM', key: 'M' }), { field: 'model', delta: -1 });
+  it('maps Ctrl+hotkeys to fields by key code (Shift reverses) and cycles options with wrap-around', () => {
+    assert.deepEqual(resolveOmnibarKey({ ctrlKey: true, code: 'KeyE', key: 'e' }), { field: 'engine', delta: 1 });
+    assert.deepEqual(resolveOmnibarKey({ ctrlKey: true, shiftKey: true, code: 'KeyM', key: 'M' }), { field: 'model', delta: -1 });
+    assert.deepEqual(resolveOmnibarKey({ ctrlKey: true, code: 'KeyG', key: 'g' }), { field: 'type', delta: 1 });
+    assert.equal(resolveOmnibarKey({ ctrlKey: true, code: 'KeyT', key: 't' }), null, 'Ctrl+T belongs to the browser');
+    assert.equal(resolveOmnibarKey({ ctrlKey: true, code: 'KeyC', key: 'c' }), null, 'copy/paste keep working');
     assert.equal(resolveOmnibarKey({ altKey: true, ctrlKey: true, code: 'KeyE' }), null);
     assert.equal(resolveOmnibarKey({ code: 'KeyE', key: 'e' }), null);
-    assert.deepEqual(resolveOmnibarKey({ altKey: true, code: 'ArrowDown', key: 'ArrowDown' }), { field: 'match', delta: 1 });
+    assert.deepEqual(resolveOmnibarKey({ ctrlKey: true, code: 'ArrowDown', key: 'ArrowDown' }), { field: 'match', delta: 1 });
     assert.equal(cycle([null, 'a', 'b'], 'b', 1), null);
     assert.equal(cycle([null, 'a', 'b'], null, -1), 'b');
     assert.deepEqual(typeChoices(null), ['goal', 'chat']);
@@ -444,7 +447,7 @@ describe('web/public/components/omnibar.mjs', () => {
     assert.deepEqual(loadDraft(storage), emptyDraft());
   });
 
-  it('Esc closes without touching the draft, Enter submits, Alt+E cycles the engine', () => {
+  it('Esc closes without touching the draft, Enter submits, Ctrl+E cycles the engine, inputs are never rebuilt', () => {
     withMockDocument(() => {
       const calls = [];
       const host = document.createElement('div');
@@ -465,10 +468,19 @@ describe('web/public/components/omnibar.mjs', () => {
       assert.ok(key({ key: 'Escape' }).prevented);
       key({ key: 'Enter' });
       key({ key: 'Enter', shiftKey: true });
-      key({ key: 'e', code: 'KeyE', altKey: true });
-      key({ key: 'E', code: 'KeyE', altKey: true, shiftKey: true });
-      // Shift+Alt+E wraps backwards past metadata keys like agyRefreshedAt.
+      key({ key: 'e', code: 'KeyE', ctrlKey: true });
+      key({ key: 'E', code: 'KeyE', ctrlKey: true, shiftKey: true });
+      // Ctrl+Shift+E wraps backwards past metadata keys like agyRefreshedAt.
       assert.deepEqual(calls, [['close'], ['submit'], ['draft', { engine: 'agy', model: null }], ['draft', { engine: 'agy', model: null }]]);
+      // Re-rendering while typing must keep the very same input elements attached (focus would drop otherwise).
+      const { message, title } = bar.elements;
+      const parentOf = (root, target) => { for (const c of root.childNodes ?? []) { if (c === target) return root; const p = parentOf(c, target); if (p) return p; } return null; };
+      const before = parentOf(host, message);
+      bar.render({ open: true, draft: { ...emptyDraft(), type: 'goal', title: 'T', message: 'half typed more' }, models: {}, goals: [], projects: [], loops: [], matches: [{ kind: 'goal', id: 1, label: '#1 x' }], matchIndex: 0 });
+      assert.equal(bar.elements.message, message);
+      assert.equal(parentOf(host, message), before);
+      assert.ok(parentOf(host, title));
+      assert.equal(message.value, 'half typed more');
     });
   });
 });

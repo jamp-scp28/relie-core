@@ -1,8 +1,11 @@
 /**
  * Omnibar (Ctrl+K): create-first. Type (goal + chat / chat / session for a goal), project, engine,
- * model, loop and title are set with Alt+hotkeys (same letters as the Ink cockpit composer), then the
- * message; Enter creates. The draft survives closing and is only cleared after a successful create.
- * Matching goals/sessions are listed under the box so a typed phrase can still jump to existing work.
+ * model, loop and title are set with Ctrl+hotkeys, then the message; Enter creates. The draft survives
+ * closing and is only cleared after a successful create. Matching goals/sessions are listed under the
+ * box so a typed phrase can still jump to existing work.
+ *
+ * The dialog is built once: re-renders only refresh the chips/header/footer/matches around the inputs,
+ * so the title and message inputs are never detached and keep focus and caret while you type.
  */
 import { h, mount } from '../lib/h.mjs';
 
@@ -63,31 +66,43 @@ export function buildRequest(draft) {
   };
 }
 
-/** Resolves an Alt+key press to a draft field action, or null. Shift reverses the cycle. */
+/**
+ * Omnibar hotkeys. Ctrl+T/N/W are reserved by browsers, so "type" is Ctrl+G (goal/chat).
+ * Uses `event.code` so it works on any keyboard layout. Shift reverses a cycle.
+ */
+export const OMNIBAR_KEYS = Object.freeze({
+  KeyG: 'type',
+  KeyP: 'project',
+  KeyE: 'engine',
+  KeyM: 'model',
+  KeyL: 'loop',
+  KeyD: 'title',
+  KeyI: 'message',
+});
+
+/** Resolves a Ctrl+key press inside the omnibar to a field action, or null. */
 export function resolveOmnibarKey(event) {
-  if (!event?.altKey || event.ctrlKey || event.metaKey) return null;
+  if (!(event?.ctrlKey || event?.metaKey) || event.altKey) return null;
   const code = String(event.code ?? '');
-  const letter = code.startsWith('Key') ? code.slice(3).toLowerCase() : String(event.key ?? '').toLowerCase();
   const delta = event.shiftKey ? -1 : 1;
-  const map = { t: 'type', p: 'project', e: 'engine', m: 'model', l: 'loop', d: 'title', i: 'message' };
-  if (map[letter]) return { field: map[letter], delta };
+  if (OMNIBAR_KEYS[code]) return { field: OMNIBAR_KEYS[code], delta };
   if (code === 'ArrowDown' || event.key === 'ArrowDown') return { field: 'match', delta: 1 };
   if (code === 'ArrowUp' || event.key === 'ArrowUp') return { field: 'match', delta: -1 };
-  if (event.key === 'Enter') return { field: 'open-match', delta: 0 };
   return null;
 }
 
 /**
- * Mounts the omnibar overlay into `host`. Inputs are created once so typing and the caret survive
- * re-renders; call `render(ctx)` whenever options change.
+ * Mounts the omnibar overlay into `host` once; call `render(ctx)` whenever state changes.
  * ctx: { open, draft, goals, projects, models, loops, matches, matchIndex, sending, error, selectedGoalId }
  * handlers: { onDraft(patch), onSubmit(), onClose(), onOpenMatch(item), onMatchIndex(i) }
  */
 export function createOmnibar(host, handlers) {
   let ctx = null;
+  let wasOpen = false;
+
   const title = h('input', {
     class: 'omni-title',
-    placeholder: 'Goal title (optional)   Alt+D',
+    placeholder: 'Goal title (optional)   Ctrl+D',
     onInput: (e) => handlers.onDraft({ title: e.target.value }),
   });
   const message = h('textarea', {
@@ -96,12 +111,31 @@ export function createOmnibar(host, handlers) {
     placeholder: 'What should it do?   Enter to create · Shift+Enter newline · Esc keeps the draft',
     onInput: (e) => handlers.onDraft({ message: e.target.value }),
   });
+  const headEl = h('div', { class: 'omni-head' });
+  const chipsEl = h('div', { class: 'omni-chips' });
+  const errorEl = h('div', { class: 'omni-error' });
+  const footEl = h('div', { class: 'omni-foot' });
+  const matchesEl = h('div', { class: 'omni-matches' });
+  const dialog = h('div', { class: 'omnibar', role: 'dialog', 'aria-label': 'New goal or chat' }, headEl, chipsEl, title, message, errorEl, footEl, matchesEl);
+  const overlay = h('div', { class: 'palette-overlay', style: { display: 'none' } }, dialog);
+  overlay.addEventListener?.('mousedown', (e) => {
+    if (e.target === overlay) handlers.onClose();
+  });
+  mount(host, overlay);
+
+  const focusTarget = () => (ctx?.draft?.type === 'goal' && !ctx.draft.title && !ctx.draft.message ? title : message);
+  const keepFocus = () => {
+    // Clicking a chip or button must not steal focus from the text you are typing.
+    const doc = globalThis.document;
+    if (doc?.activeElement !== title && doc?.activeElement !== message) message.focus?.();
+  };
 
   const onKey = (e) => {
     if (!ctx?.open) return;
     const act = resolveOmnibarKey(e);
     if (act) {
       e.preventDefault();
+      e.stopPropagation?.();
       applyField(act);
       return;
     }
@@ -110,8 +144,13 @@ export function createOmnibar(host, handlers) {
       handlers.onClose();
       return;
     }
-    if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+    if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
+      // Ctrl+Enter on a highlighted match opens it; otherwise Enter creates.
+      if ((e.ctrlKey || e.metaKey) && (ctx.matchIndex ?? -1) >= 0 && ctx.matches?.[ctx.matchIndex]) {
+        handlers.onOpenMatch(ctx.matches[ctx.matchIndex]);
+        return;
+      }
       if (e.target === title && ctx.draft.type === 'goal' && !String(ctx.draft.message ?? '').trim()) {
         message.focus?.();
         return;
@@ -143,7 +182,7 @@ export function createOmnibar(host, handlers) {
     const opts = options();
     if (field === 'title') {
       if (d.type !== 'goal') handlers.onDraft({ type: 'goal' });
-      setTimeout(() => title.focus?.(), 0);
+      title.focus?.();
     } else if (field === 'message') {
       message.focus?.();
     } else if (field === 'type') {
@@ -160,37 +199,42 @@ export function createOmnibar(host, handlers) {
     } else if (field === 'match') {
       const n = ctx.matches?.length ?? 0;
       if (n) handlers.onMatchIndex(((ctx.matchIndex ?? -1) + delta + n) % n);
-    } else if (field === 'open-match') {
-      const item = ctx.matches?.[ctx.matchIndex ?? -1];
-      if (item) handlers.onOpenMatch(item);
     }
   }
 
-  const chip = (label, value, key, field, enabled = true) =>
+  const chip = (label, value, keyLabel, field, enabled = true) =>
     h(
       'button',
       {
         type: 'button',
+        tabindex: -1,
         class: ['omni-chip', enabled ? '' : 'is-disabled'],
-        title: `${label}: click or Alt+${key} (Shift reverses)`,
+        title: `${label}: click or ${keyLabel} (Shift or right-click reverses)`,
         disabled: !enabled,
-        onClick: (e) => applyField({ field, delta: e.shiftKey ? -1 : 1 }),
-        onContextmenu: (e) => { e.preventDefault(); applyField({ field, delta: -1 }); },
+        onMousedown: (e) => e.preventDefault(),
+        onClick: (e) => { applyField({ field, delta: e.shiftKey ? -1 : 1 }); keepFocus(); },
+        onContextmenu: (e) => { e.preventDefault(); applyField({ field, delta: -1 }); keepFocus(); },
       },
       h('span', { class: 'omni-chip-label' }, label),
       h('span', { class: 'omni-chip-value' }, value),
-      h('kbd', null, `Alt+${key.toUpperCase()}`),
+      h('kbd', null, keyLabel),
     );
+  const button = (label, cls, onClick, keyLabel) =>
+    h('button', { type: 'button', tabindex: -1, class: `btn ${cls}`, onMousedown: (e) => e.preventDefault(), onClick }, label, keyLabel ? h('kbd', null, keyLabel) : null);
 
   function render(next) {
     ctx = next;
+    overlay.style.display = ctx.open ? '' : 'none';
     if (!ctx.open) {
-      mount(host, h('div', null));
+      wasOpen = false;
       return;
     }
     const d = ctx.draft;
+    // Only write the inputs when the draft changed from outside (e.g. cleared after create), never while typing.
     if (title.value !== (d.title ?? '')) title.value = d.title ?? '';
     if (message.value !== (d.message ?? '')) message.value = d.message ?? '';
+    title.style.display = d.type === 'goal' ? '' : 'none';
+
     const goal = d.type === 'session' ? (ctx.goals ?? []).find((g) => g.id === (d.goalId ?? ctx.selectedGoalId)) : null;
     const loop = (ctx.loops ?? []).find((l) => l.id === d.loopId);
     const models = Array.isArray(ctx.models?.[d.engine]) ? ctx.models[d.engine] : [];
@@ -198,57 +242,56 @@ export function createOmnibar(host, handlers) {
     const heading = d.type === 'session' ? `New session for #${goal?.id ?? '?'} ${goal?.title ?? ''}` : d.type === 'chat' ? 'New chat' : 'New goal + chat';
     const hasDraft = Boolean(String(d.message ?? '').trim() || String(d.title ?? '').trim());
 
+    mount(headEl, h('div', { class: 'omni-head-row' }, h('span', { class: 'omni-heading' }, heading), hasDraft ? h('span', { class: 'chip' }, 'draft kept') : null, h('span', { class: 'faint' }, 'Esc closes · draft is kept')));
     mount(
-      host,
+      chipsEl,
       h(
         'div',
-        { class: 'palette-overlay', onClick: (e) => { if (e.target === e.currentTarget) handlers.onClose(); } },
-        h(
-          'div',
-          { class: 'omnibar', role: 'dialog', 'aria-label': 'New session' },
-          h('div', { class: 'omni-head' }, h('span', { class: 'omni-heading' }, heading), hasDraft ? h('span', { class: 'chip' }, 'draft kept') : null, h('span', { class: 'faint' }, 'Ctrl+P jumps to existing work')),
+        { class: 'omni-chip-row' },
+        chip('Type', TYPE_LABELS[d.type] ?? d.type, 'Ctrl+G', 'type'),
+        chip('Project', d.type === 'session' ? (goal?.project ?? '—') : (d.project ?? 'none'), 'Ctrl+P', 'project', d.type !== 'session'),
+        chip('Engine', d.engine, 'Ctrl+E', 'engine'),
+        chip('Model', modelLabel, 'Ctrl+M', 'model'),
+        chip('Loop', loop?.name ?? 'none', 'Ctrl+L', 'loop', d.type === 'goal'),
+      ),
+    );
+    mount(errorEl, h('span', null, ctx.error ?? ''));
+    mount(
+      footEl,
+      h(
+        'div',
+        { class: 'omni-foot-row' },
+        button(ctx.sending ? 'Creating…' : d.type === 'chat' ? 'Start chat' : d.type === 'session' ? 'Start session' : 'Create goal', 'btn-primary', () => handlers.onSubmit(), 'Enter'),
+        button('Close', '', () => handlers.onClose(), 'Esc'),
+        hasDraft ? button('Clear draft', '', () => { handlers.onDraft({ title: '', message: '' }); keepFocus(); }) : null,
+      ),
+    );
+    matchesEl.style.display = ctx.matches?.length ? '' : 'none';
+    mount(
+      matchesEl,
+      h(
+        'div',
+        null,
+        h('div', { class: 'card-title' }, 'Or jump to existing work  ·  Ctrl+↑/↓ select · Ctrl+Enter open'),
+        ...(ctx.matches ?? []).map((it, i) =>
           h(
-            'div',
-            { class: 'omni-chips' },
-            chip('Type', TYPE_LABELS[d.type] ?? d.type, 't', 'type'),
-            chip('Project', d.type === 'session' ? (goal?.project ?? '—') : (d.project ?? 'none'), 'p', 'project', d.type !== 'session'),
-            chip('Engine', d.engine, 'e', 'engine'),
-            chip('Model', modelLabel, 'm', 'model'),
-            chip('Loop', loop?.name ?? 'none', 'l', 'loop', d.type === 'goal'),
+            'button',
+            { type: 'button', tabindex: -1, class: ['list-item', i === ctx.matchIndex ? 'is-active' : ''], onMousedown: (e) => e.preventDefault(), onClick: () => handlers.onOpenMatch(it) },
+            h('span', { class: 'li-title' }, `${it.kind === 'goal' ? '◎' : '○'} ${it.label}`),
+            h('span', { class: 'badge' }, `${it.kind} · ${it.hint ?? ''}`),
           ),
-          d.type === 'goal' ? title : null,
-          message,
-          ctx.error ? h('div', { class: 'omni-error' }, ctx.error) : null,
-          h(
-            'div',
-            { class: 'omni-foot' },
-            h('button', { type: 'button', class: 'btn btn-primary', disabled: ctx.sending, onClick: () => handlers.onSubmit() }, ctx.sending ? 'Creating…' : d.type === 'chat' ? 'Start chat' : d.type === 'session' ? 'Start session' : 'Create goal', h('kbd', null, 'Enter')),
-            h('button', { type: 'button', class: 'btn', onClick: () => handlers.onClose() }, 'Close', h('kbd', null, 'Esc')),
-            hasDraft ? h('button', { type: 'button', class: 'btn', onClick: () => handlers.onDraft({ title: '', message: '' }) }, 'Clear draft') : null,
-          ),
-          ctx.matches?.length
-            ? h(
-                'div',
-                { class: 'omni-matches' },
-                h('div', { class: 'card-title' }, 'Or jump to existing work  ·  Alt+↑/↓ · Alt+Enter'),
-                ...ctx.matches.map((it, i) =>
-                  h(
-                    'button',
-                    { type: 'button', class: ['list-item', i === ctx.matchIndex ? 'is-active' : ''], onClick: () => handlers.onOpenMatch(it) },
-                    h('span', { class: 'li-title' }, `${it.kind === 'goal' ? '◎' : '○'} ${it.label}`),
-                    h('span', { class: 'badge' }, `${it.kind} · ${it.hint ?? ''}`),
-                  ),
-                ),
-              )
-            : null,
         ),
       ),
     );
+    if (!wasOpen) {
+      wasOpen = true;
+      setTimeout(() => focusTarget().focus?.(), 0);
+    }
   }
 
   return {
     render,
-    focus: () => setTimeout(() => (ctx?.draft?.type === 'goal' && !ctx.draft.title && !ctx.draft.message ? title : message).focus?.(), 0),
-    elements: { title, message },
+    focus: () => setTimeout(() => focusTarget().focus?.(), 0),
+    elements: { title, message, overlay },
   };
 }
