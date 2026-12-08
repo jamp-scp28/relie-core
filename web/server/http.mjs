@@ -1,0 +1,494 @@
+import { createServer } from 'node:http';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+
+const MAX_JSON_BYTES = 1024 * 1024; // 1 MiB
+const DEFAULT_HEARTBEAT_MS = 15_000;
+const COOKIE_NAME = 'relie_token';
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.map': 'application/json; charset=utf-8',
+};
+
+function tokensMatch(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function parseCookies(header) {
+  const cookies = Object.create(null);
+  if (!header || typeof header !== 'string') return cookies;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      cookies[key] = decodeURIComponent(val);
+    } catch {
+      cookies[key] = val;
+    }
+  }
+  return cookies;
+}
+
+function parseHostHeader(hostHeader) {
+  if (!hostHeader || typeof hostHeader !== 'string') return null;
+  const trimmed = hostHeader.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx === -1) return null;
+    const hostname = trimmed.slice(1, closeIdx).toLowerCase();
+    const rest = trimmed.slice(closeIdx + 1);
+    if (!rest) return { hostname, port: '' };
+    if (!rest.startsWith(':')) return null;
+    return { hostname, port: rest.slice(1) };
+  }
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx === -1) {
+    return { hostname: trimmed.toLowerCase(), port: '' };
+  }
+  // Reject multiple colons without brackets
+  if (trimmed.indexOf(':', colonIdx + 1) !== -1) return null;
+  return {
+    hostname: trimmed.slice(0, colonIdx).toLowerCase(),
+    port: trimmed.slice(colonIdx + 1),
+  };
+}
+
+function isAllowedHostAndOrigin(req, allowedHosts, actualPort) {
+  const parsedHost = parseHostHeader(req.headers.host);
+  if (!parsedHost) return false;
+  if (!allowedHosts.has(parsedHost.hostname)) return false;
+  if (parsedHost.port && parsedHost.port !== String(actualPort)) return false;
+
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    let originUrl;
+    try {
+      originUrl = new URL(origin);
+    } catch {
+      return false;
+    }
+    if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') return false;
+    const originHost = originUrl.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!allowedHosts.has(originHost)) return false;
+    if (originUrl.port !== String(actualPort)) return false;
+  }
+
+  return true;
+}
+
+function sendJson(res, status, data, extraHeaders = {}) {
+  if (res.writableEnded) return;
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+    'cache-control': 'no-store',
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super('Payload too large');
+    this.name = 'PayloadTooLargeError';
+    this.status = 413;
+  }
+}
+
+async function readBody(req, maxBytes = MAX_JSON_BYTES) {
+  const contentLengthHeader = req.headers['content-length'];
+  if (contentLengthHeader !== undefined) {
+    const len = Number(contentLengthHeader);
+    if (Number.isFinite(len) && len > maxBytes) {
+      throw new PayloadTooLargeError();
+    }
+  }
+
+  const chunks = [];
+  let totalBytes = 0;
+
+  for await (const chunk of req) {
+    totalBytes += chunk.length;
+    if (totalBytes > maxBytes) {
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(chunk);
+  }
+
+  return Buffer.concat(chunks);
+}
+
+function formatSseMessage(event, data) {
+  let out = '';
+  if (event) {
+    out += `event: ${String(event).replace(/[\r\n]/g, '')}\n`;
+  }
+  if (typeof data === 'string') {
+    for (const line of data.split(/\r?\n/)) {
+      out += `data: ${line}\n`;
+    }
+  } else {
+    out += `data: ${JSON.stringify(data ?? null)}\n`;
+  }
+  return `${out}\n`;
+}
+
+function isWithinRoot(root, target) {
+  const rel = path.relative(root, target);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+async function resolveStaticFile(publicDir, rawPath, pathname) {
+  // Reject explicit traversal segments in the raw request path before URL normalization
+  const rawSegments = rawPath.split('/');
+  for (const seg of rawSegments) {
+    let decodedSeg;
+    try {
+      decodedSeg = decodeURIComponent(seg);
+    } catch {
+      return { status: 400 };
+    }
+    if (decodedSeg === '..' || decodedSeg.includes('\0') || decodedSeg.includes('\\')) {
+      return { status: 403 };
+    }
+  }
+
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(pathname);
+  } catch {
+    return { status: 400 };
+  }
+
+  if (decodedPath.includes('\0') || decodedPath.includes('\\')) {
+    return { status: 403 };
+  }
+
+  const root = path.resolve(publicDir);
+  let realRoot;
+  try {
+    realRoot = await fs.realpath(root);
+  } catch {
+    return { status: 404 };
+  }
+
+  const relPath = decodedPath.replace(/^\/+/, '');
+  let candidate = path.resolve(root, relPath || 'index.html');
+  if (!isWithinRoot(root, candidate)) {
+    return { status: 403 };
+  }
+
+  let stat;
+  try {
+    stat = await fs.stat(candidate);
+  } catch {
+    return { status: 404 };
+  }
+
+  if (stat.isDirectory()) {
+    candidate = path.join(candidate, 'index.html');
+    if (!isWithinRoot(root, candidate)) {
+      return { status: 403 };
+    }
+    try {
+      stat = await fs.stat(candidate);
+    } catch {
+      return { status: 404 };
+    }
+  }
+
+  if (!stat.isFile()) {
+    return { status: 404 };
+  }
+
+  let realTarget;
+  try {
+    realTarget = await fs.realpath(candidate);
+  } catch {
+    return { status: 404 };
+  }
+
+  if (!isWithinRoot(realRoot, realTarget)) {
+    return { status: 403 };
+  }
+
+  const ext = path.extname(realTarget).toLowerCase();
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const content = await fs.readFile(realTarget);
+  return { status: 200, content, contentType };
+}
+
+/**
+ * Starts a local HTTP + SSE web server using only `node:http`.
+ */
+export async function startWebServer({
+  host = '127.0.0.1',
+  port = 0,
+  token,
+  publicDir,
+  handle,
+  heartbeatMs = DEFAULT_HEARTBEAT_MS,
+} = {}) {
+  const activeToken = token ? String(token) : randomBytes(24).toString('hex');
+  const allowedHosts = new Set(['127.0.0.1', 'localhost', '::1', host.toLowerCase()]);
+  const sseClients = new Set();
+
+  let actualPort = Number(port) || 0;
+
+  const broadcast = (event, data) => {
+    const payload = formatSseMessage(event, data);
+    for (const client of sseClients) {
+      if (client.res.writableEnded || client.res.destroyed) {
+        clearInterval(client.timer);
+        sseClients.delete(client);
+        continue;
+      }
+      try {
+        client.res.write(payload);
+      } catch {
+        clearInterval(client.timer);
+        sseClients.delete(client);
+      }
+    }
+  };
+
+  const server = createServer(async (req, res) => {
+    try {
+      if (!isAllowedHostAndOrigin(req, allowedHosts, actualPort)) {
+        sendJson(res, 403, { error: 'Forbidden host or origin' });
+        return;
+      }
+
+      const rawUrl = req.url || '/';
+      const rawPath = rawUrl.split('?')[0];
+      let url;
+      try {
+        url = new URL(rawUrl, `http://${host}:${actualPort}`);
+      } catch {
+        sendJson(res, 400, { error: 'Bad request URL' });
+        return;
+      }
+
+      const queryToken = url.searchParams.get('t');
+      const headerToken = typeof req.headers['x-relie-token'] === 'string'
+        ? req.headers['x-relie-token'].trim()
+        : undefined;
+      const cookies = parseCookies(req.headers.cookie);
+      const cookieToken = cookies[COOKIE_NAME];
+
+      let authenticated = false;
+      let setCookieHeader = null;
+
+      if (queryToken !== null) {
+        if (tokensMatch(queryToken, activeToken)) {
+          authenticated = true;
+          setCookieHeader = `${COOKIE_NAME}=${encodeURIComponent(activeToken)}; HttpOnly; SameSite=Strict; Path=/`;
+        }
+      } else if (headerToken !== undefined) {
+        if (tokensMatch(headerToken, activeToken)) {
+          authenticated = true;
+        }
+      } else if (cookieToken !== undefined) {
+        if (tokensMatch(cookieToken, activeToken)) {
+          authenticated = true;
+        }
+      }
+
+      if (!authenticated) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return;
+      }
+
+      const extraHeaders = setCookieHeader ? { 'set-cookie': setCookieHeader } : {};
+      const method = (req.method || 'GET').toUpperCase();
+      const pathname = url.pathname;
+
+      // SSE endpoint
+      if (method === 'GET' && pathname === '/api/events') {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache, no-transform',
+          connection: 'keep-alive',
+          ...extraHeaders,
+        });
+        res.write(': connected\n\n');
+
+        const client = { res, timer: null };
+        client.timer = setInterval(() => {
+          if (res.writableEnded || res.destroyed) {
+            clearInterval(client.timer);
+            sseClients.delete(client);
+            return;
+          }
+          try {
+            res.write(': heartbeat\n\n');
+          } catch {
+            clearInterval(client.timer);
+            sseClients.delete(client);
+          }
+        }, heartbeatMs);
+        client.timer.unref?.();
+
+        sseClients.add(client);
+        const cleanup = () => {
+          clearInterval(client.timer);
+          sseClients.delete(client);
+        };
+        req.on('close', cleanup);
+        res.on('close', cleanup);
+        return;
+      }
+
+      // Static files (non-API GET/HEAD)
+      if (publicDir && (method === 'GET' || method === 'HEAD') && !pathname.startsWith('/api/')) {
+        const staticRes = await resolveStaticFile(publicDir, rawPath, pathname);
+        if (staticRes.status === 200) {
+          res.writeHead(200, {
+            'content-type': staticRes.contentType,
+            'content-length': staticRes.content.length,
+            ...extraHeaders,
+          });
+          res.end(method === 'HEAD' ? undefined : staticRes.content);
+          return;
+        }
+        if (staticRes.status === 403) {
+          sendJson(res, 403, { error: 'Forbidden' }, extraHeaders);
+          return;
+        }
+        if (staticRes.status === 400) {
+          sendJson(res, 400, { error: 'Bad request' }, extraHeaders);
+          return;
+        }
+        if (!handle) {
+          sendJson(res, 404, { error: 'Not found' }, extraHeaders);
+          return;
+        }
+      }
+
+      // Parse request body for non-GET/HEAD or API routes with content
+      let rawBody = Buffer.alloc(0);
+      let body;
+      const hasBody = method !== 'GET' && method !== 'HEAD';
+      if (hasBody) {
+        try {
+          rawBody = await readBody(req, MAX_JSON_BYTES);
+        } catch (err) {
+          if (err instanceof PayloadTooLargeError) {
+            sendJson(res, 413, { error: 'Payload too large' }, { ...extraHeaders, connection: 'close' });
+            return;
+          }
+          throw err;
+        }
+
+        const contentType = String(req.headers['content-type'] || '').toLowerCase();
+        if (rawBody.length > 0 && contentType.includes('application/json')) {
+          try {
+            body = JSON.parse(rawBody.toString('utf8'));
+          } catch {
+            sendJson(res, 400, { error: 'Invalid JSON' }, extraHeaders);
+            return;
+          }
+        }
+      }
+
+      if (typeof handle === 'function') {
+        if (setCookieHeader) {
+          res.setHeader('set-cookie', setCookieHeader);
+        }
+        const json = (data, status = 200) => sendJson(res, status, data, extraHeaders);
+        const result = await handle({
+          req,
+          res,
+          url,
+          method,
+          pathname,
+          query: url.searchParams,
+          body,
+          rawBody,
+          broadcast,
+          json,
+        });
+
+        if (res.writableEnded || res.headersSent) {
+          return;
+        }
+
+        if (result !== undefined && result !== false) {
+          sendJson(res, 200, result, extraHeaders);
+          return;
+        }
+      }
+
+      sendJson(res, 404, { error: 'Not found' }, extraHeaders);
+    } catch (err) {
+      if (!res.headersSent && !res.writableEnded) {
+        sendJson(res, 500, { error: err?.message || 'Internal server error' });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  actualPort = typeof addr === 'object' && addr ? addr.port : Number(port);
+  const urlHost = host.includes(':') ? `[${host}]` : host;
+  const url = `http://${urlHost}:${actualPort}`;
+
+  const close = async () => {
+    for (const client of sseClients) {
+      clearInterval(client.timer);
+      try {
+        if (!client.res.writableEnded) client.res.end();
+      } catch {
+        // ignore
+      }
+    }
+    sseClients.clear();
+    server.closeAllConnections?.();
+    await new Promise((resolve) => {
+      server.close(() => resolve());
+    });
+  };
+
+  return {
+    url,
+    port: actualPort,
+    token: activeToken,
+    close,
+    broadcast,
+  };
+}
