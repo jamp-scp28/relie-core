@@ -30,7 +30,7 @@ export async function runWeb({
   seenFile = defaultSeenPath(),
 } = {}) {
   const routes = createRoutes({ api, db, workspace });
-  const goalRoutes = createGoalRoutes({ db, pinsFile, seenFile });
+  const goalRoutes = createGoalRoutes({ db, api, pinsFile, seenFile });
 
   const snapshot = async () => {
     let approvals = [];
