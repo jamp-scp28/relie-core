@@ -5,6 +5,7 @@ import { createStore } from './lib/store.mjs';
 import { buildFlowGraph } from './lib/flow-graph.mjs';
 import { mountFlow } from './components/flow.mjs';
 import { openChatModal, openSpawnModal } from './components/chat-modal.mjs';
+import { renderLoopPanel, stepLabel } from './components/loop-panel.mjs';
 import { openConfirmModal } from './components/modal.mjs';
 import { openBatchModal, openGateModal } from './components/batch-modal.mjs';
 import { buildRequest, createOmnibar, loadDraft, saveDraft } from './components/omnibar.mjs';
@@ -312,6 +313,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     omniError: null,
     omniMatchIndex: -1,
     loops: null,
+    loopBusy: false,
     models: null,
     completionSources: null,
     paletteOpen: false,
@@ -368,11 +370,20 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     if (id == null) return;
     try {
       const detail = await store.fetchJson(`/api/goals/${id}/detail`);
-      if (store.getState().selectedGoalId === id) store.setState({ goalDetail: detail });
+      if (store.getState().selectedGoalId !== id) return;
+      store.setState({ goalDetail: detail });
+      // The attach picker needs the templates.
+      if (!detail?.loop && !store.getState().loops) void loadLoops();
     } catch (err) {
       store.setState({ error: err.message });
     }
   };
+
+  const loadLoops = () =>
+    store
+      .fetchJson('/api/loops')
+      .then((r) => store.setState({ loops: r?.loops ?? [] }))
+      .catch(() => store.setState({ loops: [] }));
 
   // ---------- modals ----------
   let activeModal = null;
@@ -539,7 +550,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     updateDraft(patch);
     store.setState({ omniOpen: true, paletteOpen: false, omniError: null, omniMatchIndex: -1 });
     if (!st.models) store.fetchJson('/api/models').then((m) => store.setState({ models: m ?? {} })).catch(() => store.setState({ models: {} }));
-    if (!st.loops) store.fetchJson('/api/loops').then((r) => store.setState({ loops: r?.loops ?? [] })).catch(() => store.setState({ loops: [] }));
+    if (!st.loops) void loadLoops();
     if (!st.completionSources) void loadCompletionSources();
     omnibar.focus();
   };
@@ -638,6 +649,22 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     } catch {
       // error already shown
     }
+  };
+
+  /** Attaches `templateId` to the goal, or detaches its loop when `templateId` is null. */
+  const setGoalLoop = async (goal, templateId = null) => {
+    if (store.getState().loopBusy) return;
+    store.setState({ loopBusy: true });
+    try {
+      const path = `/api/goals/${goal.id}/loop`;
+      if (templateId == null) await call(path, null, 'DELETE');
+      else await call(path, { templateId });
+      toast(`#${goal.id} loop ${templateId == null ? 'detached' : 'attached'}`);
+    } catch {
+      // error already shown
+    }
+    await Promise.all([loadSnapshot(), loadGoal()]);
+    store.setState({ loopBusy: false });
   };
 
   const submitOmnibar = async () => {
@@ -976,6 +1003,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         const pinned = pins.has(Number(g.id));
         const finished = unseenByGoal.get(g.id) ?? 0;
         const pendingApproval = approvalsByGoal.has(g.id);
+        const loopStep = g.loop ? stepLabel(g.loop) : null;
         return h(
           'div',
           {
@@ -1005,6 +1033,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
               'div',
               { class: 'goal-meta' },
               goalStatusChip(g),
+              loopStep ? h('span', { class: 'chip', title: 'Loop progress' }, loopStep) : null,
               (pinned || !st.filters.grouped || st.filters.project !== 'all') && g.project ? h('span', { class: 'chip' }, `@${g.project}`) : null,
               g.liveSessions > 0 ? h('span', { class: 'chip chip-run' }, `${g.liveSessions} live`) : null,
               pendingApproval ? h('span', { class: 'chip chip-wait' }, 'needs you') : null,
@@ -1594,6 +1623,22 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
               })
             : [h('div', { class: 'empty' }, 'No sessions yet. Press n to start one.')]),
         ),
+        // Wait for the detail so a goal with a loop never flashes the attach picker.
+        d && (d.loop || !isClosed(g.status))
+          ? renderLoopPanel(
+              h,
+              // Closed goals keep their ledger visible, with the controls disabled.
+              { loop: d.loop, loops: st.loops, busy: st.loopBusy || isClosed(g.status) },
+              {
+                onAttach: (templateId) => void setGoalLoop(g, templateId),
+                onDetach: () => void setGoalLoop(g),
+                onPause: () => void goalAction('pause', g),
+                onResume: () => void goalAction('resume', g),
+                onOpenSession: openSession,
+                onOpenBatch: (id) => openBatchModalFor({ batch: batches.find((b) => b.id === id) ?? { id } }),
+              },
+            )
+          : null,
         h(
           'article',
           { class: 'side-out-card' },
@@ -1737,7 +1782,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     if (changed('center', st.selectedGoalId, st.goalDetail, st.approvals, activeGoalObj, st.flowExpanded)) {
       renderCenter(st);
     }
-    if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj)) {
+    if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy)) {
       renderRight(st);
     }
     if (changed('omni', st.omniOpen, st.draft, st.models, st.loops, st.completionSources, st.omniSending, st.omniError, st.omniMatchIndex, st.omniOpen ? st.goals : null, st.selectedGoalId)) {

@@ -5,10 +5,18 @@
 import { createPinsStore, defaultPinsPath } from '../../src/app/pins.mjs';
 import { createSeenStore, defaultSeenPath } from '../../src/app/seen.mjs';
 import { listBatchPlans, openBatchDraft } from '../../src/app/batch-draft.mjs';
+import { getLoopLedger } from '../../src/app/loop-ledger.mjs';
 import { batchLaunchRequest } from '../../src/app/views/batch.mjs';
 import { listBatches } from '../../src/infra/db/batches.mjs';
 import { addNote, getGoal, goalNotes, listGoalGates } from '../../src/infra/db/goals.mjs';
-import { getGoalLoop, getLoopTemplate, listLoopTemplates } from '../../src/infra/db/loops.mjs';
+import {
+  attachGoalLoop,
+  detachGoalLoop,
+  ensureLoopsSchema,
+  getGoalLoop,
+  getLoopTemplate,
+  listLoopTemplates,
+} from '../../src/infra/db/loops.mjs';
 import { getSession, listGoalSessions } from '../../src/infra/db/sessions.mjs';
 import { listTasks } from '../../src/infra/db/tasks.mjs';
 
@@ -20,19 +28,44 @@ const safe = (fn, fallback) => {
   }
 };
 
+/** The goal's attached loop plus its progress ledger, or `null` when none is attached. */
+function loadLoop(db, goalId) {
+  const goalLoop = safe(() => getGoalLoop(db, goalId), null);
+  if (!goalLoop) return null;
+  const template = safe(() => getLoopTemplate(db, goalLoop.templateId), null);
+  return {
+    templateId: goalLoop.templateId,
+    name: template?.name ?? null,
+    currentStep: goalLoop.currentStep,
+    stepsCount: template?.steps.length ?? 0,
+    consecutiveFailures: goalLoop.consecutiveFailures,
+    state: goalLoop.state,
+    ledger: safe(() => getLoopLedger(db, goalId), []),
+  };
+}
+
+/** Adds `loop: {currentStep, stepsCount}` to each goal that has one, for the goal list. */
+export function withLoopSteps(db, goals) {
+  return goals.map((goal) => {
+    const goalLoop = safe(() => getGoalLoop(db, goal.id), null);
+    if (!goalLoop) return goal;
+    const stepsCount = safe(() => getLoopTemplate(db, goalLoop.templateId)?.steps.length, 0) ?? 0;
+    return { ...goal, loop: { currentStep: goalLoop.currentStep, stepsCount } };
+  });
+}
+
 /** Everything the goal drill-down shows, mirroring `loadGoalDetails` in ui/views/goals.mjs. */
 export function loadGoalDetail(db, goalId) {
   const goal = safe(() => getGoal(db, goalId), null);
   if (!goal) return null;
   const notes = safe(() => goalNotes(db, goalId, 30), { notes: [], total: 0 });
-  const goalLoop = safe(() => getGoalLoop(db, goalId), null);
-  const loopTemplate = goalLoop ? safe(() => getLoopTemplate(db, goalLoop.templateId), null) : null;
+  const loop = safe(() => loadLoop(db, goalId), null);
   const pending = safe(
     () => db.prepare("SELECT id, kind, text FROM proposals WHERE goal_id = ?1 AND kind != 'gate' ORDER BY id LIMIT 1").get(goalId) ?? null,
     null,
   );
   let blockedReason = null;
-  if (goalLoop?.state?.paused) blockedReason = goalLoop.state.pauseReason || 'loop is paused';
+  if (loop?.state?.paused) blockedReason = loop.state.pauseReason || 'loop is paused';
   else if (goal.status === 'blocked') {
     blockedReason = safe(
       () => db.prepare("SELECT text FROM goal_events WHERE goal_id = ?1 AND kind = 'status' ORDER BY id DESC LIMIT 1").get(goalId)?.text,
@@ -50,7 +83,7 @@ export function loadGoalDetail(db, goalId) {
     batches: safe(() => listBatches(db, goalId), []),
     plans,
     batchPlans: plans.length,
-    loop: goalLoop ? { name: loopTemplate?.name ?? null, state: goalLoop.state ?? null } : null,
+    loop,
     pending,
     blockedReason,
   };
@@ -111,7 +144,7 @@ export function createGoalRoutes({ db, api = null, pinsFile = defaultPinsPath(),
     if (method === 'GET' && pathname === '/api/loops') {
       // Read-only: a DB without the loops tables simply has no templates.
       const loops = safe(() => listLoopTemplates(db), []);
-      return { loops: loops.map((t) => ({ id: t.id, name: t.name, steps: Array.isArray(t.steps) ? t.steps.length : 0 })) };
+      return { loops: loops.map((t) => ({ id: t.id, name: t.name, description: t.description, steps: t.steps.length })) };
     }
 
     let m = /^\/api\/pins\/(\d+)$/.exec(pathname);
@@ -125,6 +158,25 @@ export function createGoalRoutes({ db, api = null, pinsFile = defaultPinsPath(),
     if (m && method === 'GET') {
       const detail = loadGoalDetail(db, Number(m[1]));
       return detail ?? json(res, 404, { error: `Goal #${m[1]} not found` });
+    }
+
+    m = /^\/api\/goals\/(\d+)\/loop$/.exec(pathname);
+    if (m && (method === 'GET' || method === 'POST' || method === 'DELETE')) {
+      const goalId = Number(m[1]);
+      const templateId = Number(body?.templateId);
+      if (method === 'POST' && !(Number.isInteger(templateId) && templateId > 0)) {
+        return json(res, 400, { error: 'templateId must be a positive integer' });
+      }
+      if (!safe(() => getGoal(db, goalId), null)) return json(res, 404, { error: `Goal #${goalId} not found` });
+      if (method === 'POST') {
+        ensureLoopsSchema(db);
+        if (!getLoopTemplate(db, templateId)) return json(res, 404, { error: `Loop template #${templateId} not found` });
+        attachGoalLoop(db, { goalId, templateId });
+      } else if (method === 'DELETE') {
+        ensureLoopsSchema(db);
+        detachGoalLoop(db, goalId);
+      }
+      return { loop: loadLoop(db, goalId) };
     }
 
     m = /^\/api\/goals\/(\d+)\/notes$/.exec(pathname);
