@@ -426,6 +426,7 @@ export function openChatModal({
         const { activityExpanded } = state;
         const { health, statusText, thoughtText, logs, hiddenCount } = model;
         const wasAtBottom = activityInitialScroll || isAtScrollBottom(activityLogsEl);
+        const prevLogsScrollTop = typeof activityLogsEl.scrollTop === 'number' ? activityLogsEl.scrollTop : 0;
 
         activityEl.className = `chat-modal-activity is-${health.state}`;
         activitySpinnerEl.replaceChildren?.(doc.createTextNode(SPINNER_FRAMES[spinnerFrame]));
@@ -473,6 +474,8 @@ export function openChatModal({
 
         if (wasAtBottom && typeof activityLogsEl.scrollHeight === 'number') {
           activityLogsEl.scrollTop = activityLogsEl.scrollHeight;
+        } else if (typeof activityLogsEl.scrollHeight === 'number') {
+          activityLogsEl.scrollTop = prevLogsScrollTop;
         }
         activityInitialScroll = false;
       });
@@ -491,6 +494,7 @@ export function openChatModal({
         modal.setSubtitle(subtitle);
 
         const atBottom = isAtScrollBottom(transcriptEl, 40);
+        const prevScrollTop = typeof transcriptEl.scrollTop === 'number' ? transcriptEl.scrollTop : 0;
         const liveModel = currentLiveModel();
         const hasStreamingContent = Boolean(
           liveModel && (liveModel.notes.length > 0 || liveModel.partialText),
@@ -543,8 +547,10 @@ export function openChatModal({
           );
         }
 
-        if ((atBottom || initialLoad) && typeof transcriptEl.scrollHeight === 'number') {
-          transcriptEl.scrollTop = transcriptEl.scrollHeight;
+        if (typeof transcriptEl.scrollHeight === 'number') {
+          // Stick to the bottom on first paint and whenever the user is already there;
+          // otherwise keep the exact scroll position so reading older turns isn't yanked down.
+          transcriptEl.scrollTop = atBottom || initialLoad ? transcriptEl.scrollHeight : prevScrollTop;
         }
         initialLoad = false;
 

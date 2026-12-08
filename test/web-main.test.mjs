@@ -656,4 +656,142 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       root.remove();
     }
   });
+
+  it('pulses goal rows with pending approvals and labels idle working goals "active" instead of "running"', async () => {
+    const goalPending = { id: 10, title: 'Needs Approval', project: 'relie', status: 'working', autopilot: false, kind: 'goal', liveSessions: 0, lastActiveAt: '2026-12-08T10:00:00Z' };
+    const goalQuiet = { id: 11, title: 'Quiet Goal', project: 'relie', status: 'working', autopilot: false, kind: 'goal', liveSessions: 0, lastActiveAt: '2026-12-08T09:00:00Z' };
+    const goalRunning = { id: 12, title: 'Running Goal', project: 'relie', status: 'working', autopilot: false, kind: 'goal', liveSessions: 1, lastActiveAt: '2026-12-08T11:00:00Z' };
+    const sessions = [
+      { id: 's1', title: 'Worker', status: 'running', goalId: 10 },
+      { id: 's2', title: 'Active Worker', status: 'running', goalId: 12 },
+    ];
+    const fetchImpl = async (url) => {
+      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+      if (url === '/api/snapshot') {
+        return respond({
+          goals: [goalPending, goalQuiet, goalRunning],
+          sessions,
+          approvals: [{ id: 'app-1', sessionId: 's1', tool: 'Bash', summary: 'npm test' }],
+          pins: [],
+          unseen: [],
+        });
+      }
+      if (url.startsWith('/api/goals/')) {
+        const id = Number(url.split('/')[3]);
+        const goal = [goalPending, goalQuiet, goalRunning].find((g) => g.id === id);
+        return respond({ goal, sessions: sessions.filter((s) => s.goalId === id), batches: [], plans: [], gates: [], tasks: [], notes: [] });
+      }
+      return respond({});
+    };
+
+    class MockES {
+      constructor() {}
+      close() {}
+    }
+
+    const root = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root);
+    const store = createStore({ fetchImpl, EventSourceImpl: MockES });
+    const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
+
+    try {
+      await flush(40);
+
+      const rows = root.querySelectorAll('.goal-row');
+      const pendingRow = rows.find((r) => r.textContent.includes('Needs Approval'));
+      const quietRow = rows.find((r) => r.textContent.includes('Quiet Goal'));
+      const runningRow = rows.find((r) => r.textContent.includes('Running Goal'));
+      assert.ok(pendingRow, 'pending goal row rendered');
+      assert.ok(quietRow, 'quiet goal row rendered');
+      assert.ok(runningRow, 'running goal row rendered');
+
+      // Pending approval maps to the goal and pulses + shows a "needs you" chip.
+      assert.equal(pendingRow.classList.contains('needs-attention'), true);
+      assert.ok(pendingRow.textContent.includes('needs you'));
+      assert.equal(quietRow.classList.contains('needs-attention'), false);
+      assert.ok(!quietRow.textContent.includes('needs you'));
+
+      // A "working" goal with no live sessions reads "active", not "running".
+      assert.ok(pendingRow.textContent.includes('● active'), pendingRow.textContent);
+      assert.ok(!pendingRow.textContent.includes('running'), pendingRow.textContent);
+
+      // A "working" goal with a live session still reads "running".
+      assert.ok(runningRow.textContent.includes('● running'), runningRow.textContent);
+      assert.ok(runningRow.textContent.includes('1 live'), runningRow.textContent);
+    } finally {
+      destroy();
+      root.remove();
+    }
+  });
+
+  it('shows goal status & progress on the right panel and answers a pending approval inline', async () => {
+    const requests = [];
+    const goal = { id: 20, title: 'Blocked Loop', project: 'relie', status: 'working', autopilot: true, kind: 'goal', liveSessions: 1, lastActiveAt: '2026-12-08T10:00:00Z' };
+    const detail = {
+      goal,
+      sessions: [{ id: 's-main', title: 'Main Orchestrator', status: 'running', goalId: 20, engine: 'claude' }],
+      batches: [{ id: 1, title: 'Batch 1', status: 'running', tasks: [{ status: 'done' }, { status: 'running' }] }],
+      plans: [],
+      gates: [],
+      tasks: [],
+      notes: [],
+    };
+    const fetchImpl = async (url, init = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url, body });
+      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+      if (url === '/api/snapshot') {
+        return respond({
+          goals: [goal],
+          sessions: detail.sessions,
+          approvals: [{ id: 'app-1', sessionId: 's-main', tool: 'Bash', summary: 'Run npm test?' }],
+          pins: [],
+          unseen: [],
+        });
+      }
+      if (url === '/api/goals/20/detail') return respond(detail);
+      if (url === '/api/approvals/app-1' && method === 'POST') return respond({ ok: true });
+      return respond({});
+    };
+
+    class MockES {
+      constructor() {}
+      close() {}
+    }
+
+    const root = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root);
+    const store = createStore({ fetchImpl, EventSourceImpl: MockES });
+    const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
+
+    try {
+      await flush(40);
+
+      // Status & progress card with a progress track/fill and percent.
+      const statusCard = root.querySelector('.side-out .side-out-card');
+      assert.ok(statusCard, 'status card rendered');
+      assert.ok(statusCard.textContent.includes('Status & Progress'), statusCard.textContent);
+      assert.ok(root.querySelector('.goal-progress-track'), 'progress track rendered');
+      assert.ok(root.querySelector('.goal-progress-fill'), 'progress fill rendered');
+      assert.ok(statusCard.textContent.includes('50%'), statusCard.textContent);
+
+      // Needs-you card lists the approval and pulses.
+      const needsCard = root.querySelector('.side-out-needs');
+      assert.ok(needsCard, 'needs-you card rendered');
+      assert.equal(needsCard.classList.contains('needs-attention'), true);
+      assert.ok(needsCard.textContent.includes('Bash'), needsCard.textContent);
+      assert.ok(needsCard.textContent.includes('Run npm test?'), needsCard.textContent);
+
+      // Inline Allow answers the approval.
+      const allowBtn = [...needsCard.querySelectorAll('button')].find((b) => b.textContent === 'Allow');
+      assert.ok(allowBtn, 'Allow button rendered');
+      allowBtn.click();
+      await flush(30);
+      assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/approvals/app-1' && r.body?.allow === true));
+    } finally {
+      destroy();
+      root.remove();
+    }
+  });
 });

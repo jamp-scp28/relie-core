@@ -868,6 +868,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       : sessionRows(st.sessions, { query: st.filters.query }).order;
 
   const statusChip = (status, ts, opts) => h('span', { class: `status status-${statusTone(opts?.unseen ? 'done' : status)}` }, statusText(status, ts, opts));
+  // A "working" goal with no live sessions is active but not actively running a session,
+  // so label it `active` instead of the misleading `running`.
+  const goalStatusChip = (g) =>
+    isRunning(g.status) && !(g.liveSessions > 0)
+      ? h('span', { class: 'status status-active' }, '● active')
+      : statusChip(g.status, g.lastActiveAt);
 
   const renderLeft = (st) => {
     shell.classList?.toggle('left-closed', !st.leftOpen);
@@ -947,6 +953,13 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const pins = new Set((st.pins ?? []).map(Number));
     const unseen = new Set(st.unseen ?? []);
     const needsYou = new Set((st.approvals ?? []).map((a) => a.sessionId));
+    const approvalsByGoal = new Set();
+    for (const a of st.approvals ?? []) {
+      const sid = a?.sessionId ?? a?.session;
+      if (sid == null) continue;
+      const s = (st.sessions ?? []).find((x) => x.id === sid);
+      if (s?.goalId != null) approvalsByGoal.add(s.goalId);
+    }
     const cursorId = st.leftMode === 'goals' ? st.selectedGoalId : st.selectedSessionId;
 
     let rows;
@@ -962,10 +975,11 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         const g = row.goal;
         const pinned = pins.has(Number(g.id));
         const finished = unseenByGoal.get(g.id) ?? 0;
+        const pendingApproval = approvalsByGoal.has(g.id);
         return h(
           'div',
           {
-            class: ['goal-row', g.id === cursorId ? 'is-active' : '', isClosed(g.status) ? 'is-closed' : ''],
+            class: ['goal-row', g.id === cursorId ? 'is-active' : '', isClosed(g.status) ? 'is-closed' : '', pendingApproval ? 'needs-attention' : ''],
             dataset: { id: g.id },
             onClick: () => selectGoal(g.id),
             onDblclick: () => selectGoal(g.id, { focus: 'right' }),
@@ -990,9 +1004,10 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
             h(
               'div',
               { class: 'goal-meta' },
-              statusChip(g.status, g.lastActiveAt),
+              goalStatusChip(g),
               (pinned || !st.filters.grouped || st.filters.project !== 'all') && g.project ? h('span', { class: 'chip' }, `@${g.project}`) : null,
               g.liveSessions > 0 ? h('span', { class: 'chip chip-run' }, `${g.liveSessions} live`) : null,
+              pendingApproval ? h('span', { class: 'chip chip-wait' }, 'needs you') : null,
               finished > 0 ? h('span', { class: 'chip chip-done' }, `✦ ${finished} finished`) : null,
               g.gates > 0 ? h('span', { class: 'chip chip-wait' }, `${g.gates} gate${g.gates === 1 ? '' : 's'}`) : null,
               g.autopilot ? h('span', { class: 'chip', title: 'Autopilot on' }, 'auto') : null,
@@ -1453,12 +1468,54 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const sessions = d?.sessions ?? [];
     const notes = d?.notes ?? [];
     const activityItems = buildActivityStream({ detail: d, approvals: st.approvals, output: st.output });
+    const goalSessionIds = new Set(sessions.map((s) => s.id));
+    const goalApprovals = (st.approvals ?? []).filter((a) => !a.sessionId || goalSessionIds.has(a.sessionId));
+    const approvalSessions = new Set(goalApprovals.map((a) => a.sessionId ?? a.session));
+    const progress = computeGoalProgress(g, d);
 
     mount(
       regions.rightOutputs,
       h(
         'div',
         { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
+        h(
+          'section',
+          { class: 'side-out-card' },
+          h('div', { class: 'goal-progress' },
+            h('div', { class: 'goal-progress-head' },
+              h('span', { class: 'goal-progress-label' }, 'Status & Progress'),
+              goalStatusChip(g),
+            ),
+            h('div', { class: 'goal-progress-track', role: 'progressbar', 'aria-valuenow': String(progress), 'aria-valuemin': '0', 'aria-valuemax': '100' },
+              h('div', { class: 'goal-progress-fill', style: { width: `${progress}%` } }),
+            ),
+            h('div', { class: 'side-out-progress-meta' },
+              h('span', { class: 'faint' }, `${progress}% complete`),
+              g.liveSessions > 0 ? h('span', { class: 'chip chip-run' }, `${g.liveSessions} live`) : null,
+              g.autopilot ? h('span', { class: 'chip' }, 'auto') : null,
+            ),
+          ),
+        ),
+        goalApprovals.length
+          ? h(
+              'section',
+              { class: ['side-out-card', 'side-out-needs', 'needs-attention'] },
+              h('div', { class: 'card-title' }, `⚠ Needs you (${goalApprovals.length})`),
+              ...goalApprovals.map((a) =>
+                h(
+                  'div',
+                  { class: 'side-out-approval' },
+                  h('div', { class: 'side-out-approval-head' }, a.tool ?? 'Approval'),
+                  h('div', { class: 'side-out-approval-body' }, a.summary || a.question || (a.input ? JSON.stringify(a.input).slice(0, 200) : 'Answer this approval to continue.')),
+                  h('div', { class: 'side-out-approval-actions' },
+                    h('button', { type: 'button', class: 'btn btn-small btn-ok', onClick: () => void answer(a, true, false) }, 'Allow'),
+                    h('button', { type: 'button', class: 'btn btn-small', onClick: () => void answer(a, true, true) }, 'Allow for session'),
+                    h('button', { type: 'button', class: 'btn btn-small btn-danger', onClick: () => void answer(a, false, false) }, 'Deny'),
+                  ),
+                ),
+              ),
+            )
+          : null,
         d?.blockedReason
           ? h(
               'div',
@@ -1509,11 +1566,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
           { class: 'side-out-list' },
           h('h3', { class: 'side-out-section-title' }, `Sessions (${sessions.length})`),
           ...(sessions.length
-            ? sessions.slice(0, 6).map((s) =>
-                h(
+            ? sessions.slice(0, 6).map((s) => {
+                const needsYou = approvalSessions.has(s.id);
+                return h(
                   'div',
                   {
-                    class: 'side-out-item is-clickable',
+                    class: ['side-out-item', 'is-clickable', needsYou ? 'needs-attention' : ''],
                     onClick: () => openChatModalForSession(s.id),
                   },
                   h(
@@ -1524,12 +1582,16 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
                       'div',
                       { class: 'side-out-item-text' },
                       h('span', { class: 'side-out-item-title' }, sessionTitle(s)),
-                      h('span', { class: 'side-out-item-sub' }, `${statusText(s.status, s.updatedAt)}${s.model || s.engine ? ` • ${s.model || s.engine}` : ''}`),
+                      h(
+                        'span',
+                        { class: 'side-out-item-sub' },
+                        `${statusText(s.status, s.updatedAt)}${s.model || s.engine ? ` • ${s.model || s.engine}` : ''}${needsYou ? ' • needs you' : ''}`,
+                      ),
                     ),
                   ),
-                  h('span', { class: 'btn btn-small' }, 'Chat'),
-                ),
-              )
+                  h('span', { class: 'btn btn-small' }, needsYou ? 'Reply' : 'Chat'),
+                );
+              })
             : [h('div', { class: 'empty' }, 'No sessions yet. Press n to start one.')]),
         ),
         h(

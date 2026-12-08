@@ -533,6 +533,11 @@ kbd {
 .goal-row:hover { background: var(--color-card); border-color: var(--color-line); }
 .goal-row.is-active { background: var(--color-azure-soft); border-color: var(--color-azure-line); }
 .goal-row.is-closed { opacity: 0.6; }
+.needs-attention { animation: goal-attention-pulse 1.5s ease-in-out infinite; }
+@keyframes goal-attention-pulse {
+  0%, 100% { border-color: var(--color-apricot-line); }
+  50% { border-color: var(--color-apricot); box-shadow: 0 0 0 3px var(--color-apricot-soft); }
+}
 .pin {
   flex: none;
   width: 20px;
@@ -578,6 +583,7 @@ button.pin:hover { color: var(--color-sun); }
 .status-fail { color: var(--color-danger); }
 .status-done { color: var(--color-sun); }
 .status-idle { color: var(--color-faint); }
+.status-active { color: var(--color-azure); }
 
 /* ---------- center panel: orchestration flow (.flow-pane & .flow-toolbar) ---------- */
 .flow-pane {
@@ -887,6 +893,14 @@ button.pin:hover { color: var(--color-sun); }
   flex-direction: column;
   gap: var(--space-md);
 }
+.side-out-progress-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: var(--text-body-sm); }
+.side-out-needs { border: 1px solid var(--color-apricot-line); background: var(--color-apricot-soft); }
+.side-out-needs .card-title { color: var(--color-apricot); margin-bottom: 4px; }
+.side-out-approval { padding: 8px 0; border-top: 1px solid var(--color-apricot-line); }
+.side-out-approval:first-of-type { border-top: 0; padding-top: 0; }
+.side-out-approval-head { font-weight: 600; color: var(--color-apricot); font-size: var(--text-body-sm); }
+.side-out-approval-body { font-size: var(--text-body-sm); color: var(--color-ink); margin: 2px 0 6px; overflow-wrap: anywhere; }
+.side-out-approval-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .side-out-table-wrap {
   width: 100%;
   overflow: hidden;
