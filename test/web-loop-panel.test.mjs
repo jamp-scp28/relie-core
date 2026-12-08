@@ -107,9 +107,31 @@ describe('web/public/components/loop-panel', () => {
     const el = renderLoopPanel(h, { loop }, { onResume: () => calls.push('resume') });
     assert.equal(byClass(el, 'needs-attention')[0], el);
     assert.equal(text(byClass(el, 'loop-panel-reason')[0]), 'Paused: needs review');
-    button(el, 'Resume').listeners.click();
+    button(el, 'Resume…').listeners.click();
     assert.deepEqual(calls, ['resume']);
     assert.equal(button(el, 'Pause'), undefined);
+  });
+
+  it('shows a finished loop as finished with Close goal, not as an amber pause', () => {
+    const calls = [];
+    const loop = { ...LOOP, state: { paused: true, lastDecision: 'done', pauseReason: 'All steps reached.' } };
+    const el = renderLoopPanel(h, { loop }, { onComplete: () => calls.push('complete'), onResume: () => calls.push('resume') });
+    assert.ok(el.className.includes('is-finished'));
+    assert.equal(byClass(el, 'loop-panel-reason').length, 0);
+    assert.match(text(byClass(el, 'loop-panel-finished')[0]), /Loop finished .* All steps reached\./);
+    button(el, 'Close goal').listeners.click();
+    button(el, 'Resume…').listeners.click();
+    assert.deepEqual(calls, ['complete', 'resume']);
+  });
+
+  it('shows a closed goal loop as history: no pulse, no controls, no active step', () => {
+    const loop = { ...LOOP, state: { paused: true, lastDecision: 'done', pauseReason: 'All steps reached.' } };
+    const el = renderLoopPanel(h, { loop, closed: true });
+    assert.ok(el.className.includes('is-closed'));
+    assert.equal(byClass(el, 'needs-attention').length, 0);
+    assert.equal(byTag(el, 'BUTTON').filter((b) => ['Resume…', 'Pause', 'Detach', 'Close goal'].includes(text(b))).length, 0);
+    assert.equal(byClass(el, 'is-active').length, 0);
+    assert.match(text(el), /Goal closed/);
   });
 
   it('clamps the step number, accepts a step key and omits it with no steps', () => {

@@ -655,3 +655,56 @@ export function seedLoopLedger(db, goalId, { reset = false, now } = {}) {
 export function clearLoopLedger(db, goalId) {
   return clearLoopProgress(db, goalId);
 }
+
+const SETTLEABLE_STATUSES = new Set(['pending', 'in_progress', 'interrupted']);
+const SETTLED_ON_ADVANCE = 'Marked done: the loop moved on past this step.';
+const SETTLED_ON_FINISH = 'Closed out when the coordinator reported the loop finished.';
+
+/**
+ * Brings the ledger in line with where the loop actually is, so finished work never reads as
+ * pending:
+ * - `finished: true` (the coordinator said `done`): every open step becomes `done`.
+ * - otherwise every open step before the target step (`throughKey`, else `throughIndex`) becomes
+ *   `done`, except one still running in a live session.
+ * Open means `pending`, `in_progress` or `interrupted`; `failed`/`skipped`/`done` are left as
+ * reported. Steps without a summary get one saying why. Returns the keys it settled.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number | string} goalId
+ * @param {{ throughKey?: string | null, throughIndex?: number | null, finished?: boolean,
+ *   liveSessionIds?: Iterable<string> | null, now?: string }} [options]
+ */
+export function settleLoopLedger(
+  db,
+  goalId,
+  { throughKey = null, throughIndex = null, finished = false, liveSessionIds = [], now } = {},
+) {
+  ensureLoopProgressSchema(db);
+  const ledger = getLoopLedger(db, goalId).filter((item) => !item.retired);
+  let target = ledger.length;
+  if (!finished) {
+    const byKey = typeof throughKey === 'string' && throughKey.trim() ? ledger.findIndex((i) => i.key === throughKey.trim()) : -1;
+    if (byKey !== -1) target = byKey;
+    else if (Number.isInteger(throughIndex) && throughIndex >= 0) target = Math.min(throughIndex, ledger.length);
+    else return [];
+  }
+
+  const live = normalizeLiveSessionIds(liveSessionIds);
+  const existingMap = getExistingRowMap(db, goalId);
+  const templateMap = getTemplateStepMap(db, goalId);
+  const settled = [];
+  for (const item of ledger.slice(0, target)) {
+    if (!SETTLEABLE_STATUSES.has(item.status)) continue;
+    if (!finished && item.status === 'in_progress' && (item.refs?.sessions ?? []).some((sid) => live.has(sid))) continue;
+    const existing = existingMap.get(item.key);
+    const source = resolveSourceForWrite(undefined, existing, templateMap.get(item.key));
+    upsertLoopProgress(db, goalId, item.key, {
+      status: 'done',
+      ...(existing?.title ? {} : { title: item.title }),
+      ...(source !== undefined ? { source } : {}),
+      ...(item.summary ? {} : { summary: finished ? SETTLED_ON_FINISH : SETTLED_ON_ADVANCE }),
+      ...(now !== undefined ? { now } : {}),
+    });
+    settled.push(item.key);
+  }
+  return settled;
+}

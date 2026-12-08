@@ -713,6 +713,8 @@ export function buildCoordinatorPrompt({
       'Optional "progress" updates ledger entries: `[{step, status, summary, title?, add?, notes?, subtasks?}]` (set `add: true` with `title` to append a new step).',
       'Use "notes" (strings, appended) to record findings or decisions on a step, and "subtasks" (`[{title, status}]`, merged by title) to break a step into a checklist you tick off on later turns.',
       'Read the Progress Ledger to see where the loop is: continue from the step marked next, and keep its subtasks and notes up to date.',
+      'Keep the ledger true before deciding: compare it with the recent sessions and notes, and send "progress" for every step whose real state differs — mark finished work "done" with a one-line summary, and for a step that is nearly done say so in its summary and list what remains as open subtasks.',
+      'Steps before the one you run next that are still open are marked done automatically, and action "done" closes out every open step; report "failed" or "skipped" explicitly where that is the truth.',
       '<loop-decision>',
       '{',
       '  "action": "continue" | "pause" | "stop" | "done" | "retry" | "escalate",',

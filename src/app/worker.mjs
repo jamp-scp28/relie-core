@@ -32,6 +32,7 @@ import {
   recordBatchLaunched,
   recordStepFinished,
   recordStepStarted,
+  settleLoopLedger,
 } from './loop-ledger.mjs';
 import { batchLaunchRequest } from './views/batch.mjs';
 
@@ -302,13 +303,12 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   const { loop, template } = loadLoopForGoal(db, goalId);
   if (!goal || !loop) return;
 
-  tryLedger(stdout, goal.id, () => {
-    const liveSessionIds = db
+  const runningSessionIds = () =>
+    db
       .prepare("SELECT id FROM sessions WHERE status = 'running'")
       .all()
       .map((s) => s.id);
-    reconcileLoopLedger(db, goal.id, { liveSessionIds });
-  });
+  tryLedger(stdout, goal.id, () => reconcileLoopLedger(db, goal.id, { liveSessionIds: runningSessionIds() }));
 
   if (loop.consecutiveFailures >= 2) {
     pauseGoalLoop(
@@ -391,6 +391,19 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   loop.state = { ...keptState, stepKey: decision.stepKey };
   // Raw entries, so an omitted summary keeps the one already saved.
   tryLedger(stdout, goal.id, () => applyProgressUpdates(db, goal.id, decision.data?.progress));
+  // Then catch up anything the coordinator left open: steps the loop has moved past (or all of
+  // them once it says done). `stop`/`escalate` abandon or hand off, so they settle nothing.
+  if (decision.action !== 'stop' && decision.action !== 'escalate') {
+    tryLedger(stdout, goal.id, () => {
+      const settled = settleLoopLedger(db, goal.id, {
+        finished: decision.action === 'done',
+        throughKey: decision.stepKey ?? null,
+        throughIndex: decision.step ?? loop.currentStep ?? null,
+        liveSessionIds: runningSessionIds(),
+      });
+      if (settled.length) writeLog(stdout, `worker: goal #${goal.id} ledger caught up: ${settled.join(', ')} done`);
+    });
+  }
 
   const nextFailures = decision.action === 'retry' ? (loop.consecutiveFailures ?? 0) + 1 : 0;
   const nextStep = decision.step ?? loop.currentStep;

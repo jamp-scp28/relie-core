@@ -56,6 +56,10 @@ describe('web/server/goal-routes loop endpoints', () => {
       updateGoalLoopState(db, goalId, { state: { paused: true, pauseReason: 'needs review' } });
       const detail = loadGoalDetail(db, goalId);
       assert.equal(detail.blockedReason, 'needs review');
+      // A closed goal is not waiting on anyone, whatever its loop last said.
+      db.prepare("UPDATE goals SET status = 'done' WHERE id = ?1").run(goalId);
+      assert.equal(loadGoalDetail(db, goalId).blockedReason, null);
+      db.prepare("UPDATE goals SET status = 'working' WHERE id = ?1").run(goalId);
       assert.deepEqual(detail.loop.ledger, ledger);
 
       assert.deepEqual(await call(path, 'DELETE'), { status: 200, json: { loop: null } });

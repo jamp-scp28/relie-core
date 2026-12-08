@@ -34,6 +34,17 @@ export function activeStepIndex(ledger) {
   return live.findIndex((item) => !item.retired && !['done', 'skipped'].includes(item.status));
 }
 
+/**
+ * Where the loop stands for the person looking at it:
+ * `closed` (goal closed), `finished` (coordinator said done, waiting for you to close the goal),
+ * `paused` (waiting on you for another reason) or `running`.
+ */
+export function loopPhase(loop, closed = false) {
+  if (closed) return 'closed';
+  if (!loop?.state?.paused) return 'running';
+  return loop.state.lastDecision === 'done' ? 'finished' : 'paused';
+}
+
 /** `{done, total}` over the non-retired steps. */
 export function ledgerCounts(ledger) {
   const live = list(ledger).filter((item) => !item.retired);
@@ -175,21 +186,24 @@ function renderAttach(h, loops, busy, onAttach) {
  *   loop?: object | null,   // `detail.loop`: {name, currentStep, stepsCount, state, ledger}
  *   loops?: Array<{id: number, name: string, steps?: number, description?: string}> | null,   // `null` while loading
  *   busy?: boolean,
+ *   closed?: boolean,   // the goal is closed: history only, no pulse or controls
  * }} data
  * @param {{
  *   onAttach?: (templateId: number) => void,
  *   onDetach?: () => void,
  *   onPause?: () => void,
  *   onResume?: () => void,
+ *   onComplete?: () => void,   // closes the goal once the loop has finished
  *   onOpenSession?: (sessionId: string) => void,
  *   onOpenBatch?: (batchId: number) => void,   // optional; batches are plain text without it
  * }} [handlers]
  */
-export function renderLoopPanel(h, { loop = null, loops = null, busy = false } = {}, handlers = {}) {
+export function renderLoopPanel(h, { loop = null, loops = null, busy = false, closed = false } = {}, handlers = {}) {
   if (!loop) return renderAttach(h, loops, busy, handlers.onAttach);
 
   const ledger = list(loop.ledger);
-  const paused = Boolean(loop.state?.paused);
+  const phase = loopPhase(loop, closed);
+  const paused = phase === 'paused';
   const step = stepLabel(loop, ledger);
   const active = activeStepIndex(ledger);
   const { done, total } = ledgerCounts(ledger);
@@ -197,9 +211,45 @@ export function renderLoopPanel(h, { loop = null, loops = null, busy = false } =
   const button = (label, onClick, extra = '') =>
     h('button', { type: 'button', class: ['btn', 'btn-small', extra], disabled: Boolean(busy), onClick: () => onClick?.() }, label);
 
+  const reason = String(loop.state?.pauseReason ?? '').trim();
+  let banner = null;
+  if (phase === 'finished') {
+    banner = h('div', { class: 'loop-panel-finished' }, `✓ Loop finished — close the goal to wrap up.${reason ? ` ${reason}` : ''}`);
+  } else if (paused) {
+    banner = h('div', { class: 'loop-panel-reason' }, `Paused: ${reason || 'no reason recorded'}`);
+  }
+
+  let actions;
+  if (phase === 'closed') {
+    actions = h('div', { class: 'loop-panel-closed faint' }, 'Goal closed — loop history kept for reference.');
+  } else if (phase === 'finished') {
+    actions = h(
+      'div',
+      { class: 'loop-panel-actions' },
+      handlers.onComplete ? button('Close goal', handlers.onComplete, 'btn-primary') : null,
+      button('Resume…', handlers.onResume),
+      button('Detach', handlers.onDetach, 'btn-danger'),
+    );
+  } else {
+    actions = h(
+      'div',
+      { class: 'loop-panel-actions' },
+      paused ? button('Resume…', handlers.onResume, 'btn-primary') : button('Pause', handlers.onPause),
+      button('Detach', handlers.onDetach, 'btn-danger'),
+    );
+  }
+
   return h(
     'section',
-    { class: ['side-out-card', 'loop-panel', paused ? 'is-paused' : '', paused ? 'needs-attention' : ''] },
+    {
+      class: [
+        'side-out-card',
+        'loop-panel',
+        `is-${phase}`,
+        // Only a loop that is actually waiting on you pulses.
+        paused || phase === 'finished' ? 'needs-attention' : '',
+      ],
+    },
     h(
       'div',
       { class: 'loop-panel-head' },
@@ -219,15 +269,10 @@ export function renderLoopPanel(h, { loop = null, loops = null, busy = false } =
           h('div', { class: 'goal-progress-fill', style: { width: `${pct}%` } }),
         )
       : null,
-    paused ? h('div', { class: 'loop-panel-reason' }, `Paused: ${loop.state.pauseReason || 'no reason recorded'}`) : null,
+    banner,
     ledger.length
-      ? h('ol', { class: 'loop-panel-steps' }, ledger.map((item, i) => renderStep(h, item, i, i === active, handlers)))
+      ? h('ol', { class: 'loop-panel-steps' }, ledger.map((item, i) => renderStep(h, item, i, phase !== 'closed' && i === active, handlers)))
       : h('div', { class: 'faint' }, 'This loop has no steps yet.'),
-    h(
-      'div',
-      { class: 'loop-panel-actions' },
-      paused ? button('Resume', handlers.onResume, 'btn-primary') : button('Pause', handlers.onPause),
-      button('Detach', handlers.onDetach, 'btn-danger'),
-    ),
+    actions,
   );
 }

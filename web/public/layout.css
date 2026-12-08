@@ -1492,3 +1492,6 @@ button.approval-card-session:hover { text-decoration: underline; }
 .approval-card-questions { margin: 0; padding-left: 16px; font-size: var(--text-body-sm); color: var(--color-ink); }
 .approval-card-options { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
 .approval-card-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+.loop-panel-finished { color: var(--color-emerald); overflow-wrap: anywhere; }
+.loop-panel.is-finished { border-color: color-mix(in srgb, var(--color-emerald) 45%, var(--color-line)); }
+.loop-panel.is-closed { opacity: 0.85; }

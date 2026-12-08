@@ -13,6 +13,7 @@ import {
   recordStepFinished,
   recordStepStarted,
   seedLoopLedger,
+  settleLoopLedger,
 } from '../src/app/loop-ledger.mjs';
 import { buildCoordinatorPrompt } from '../src/domain/coordinator.mjs';
 import { createBatchRecord, insertBatchTask, updateBatchStatus, updateTaskStatus, setBatchPrUrl } from '../src/infra/db/batches.mjs';
@@ -429,6 +430,55 @@ describe('app/loop-ledger (single writer)', () => {
       assert.match(prompt, /note: Route merged/);
       assert.match(prompt, /\[x\] Add route/);
       assert.match(prompt, /\[ \] Add tests/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('settleLoopLedger marks open steps the loop moved past as done, and all open steps when finished', () => {
+    const db = createFixture();
+    try {
+      ensureLoopsSchema(db);
+      const goalId = Number(addGoal(db, { title: 'Settle test', project: 'Relie' }));
+      const tpl = createLoopTemplate(db, {
+        name: 'settle-tpl',
+        steps: [
+          { id: 'inspect', title: 'Inspect', prompt: 'a' },
+          { id: 'fix', title: 'Fix', prompt: 'b' },
+          { id: 'verify', title: 'Verify', prompt: 'c' },
+          { id: 'ship', title: 'Ship', prompt: 'd' },
+          { id: 'report', title: 'Report', prompt: 'e' },
+        ],
+      });
+      attachGoalLoop(db, { goalId, templateId: tpl.id });
+      seedLoopLedger(db, goalId);
+      recordStepStarted(db, goalId, 'fix', { sessionId: 's-live' });
+      recordStepFinished(db, goalId, 'verify', { ok: false, summary: 'Tests failed' });
+      applyProgressUpdates(db, goalId, [{ step: 'inspect', summary: 'Found 2 issues' }]);
+
+      // Moving on to "ship": inspect settles, the live fix session is left alone, failed stays failed.
+      assert.deepEqual(settleLoopLedger(db, goalId, { throughKey: 'ship', liveSessionIds: ['s-live'] }), ['inspect']);
+      const byKey = () => new Map(getLoopLedger(db, goalId).map((i) => [i.key, i]));
+      assert.equal(byKey().get('inspect').status, 'done');
+      assert.equal(byKey().get('inspect').summary, 'Found 2 issues', 'an existing summary is kept');
+      assert.equal(byKey().get('fix').status, 'in_progress');
+      assert.equal(byKey().get('verify').status, 'failed');
+
+      // Once that session is gone, an index target settles it too, with an explanatory summary.
+      assert.deepEqual(settleLoopLedger(db, goalId, { throughIndex: 3 }), ['fix']);
+      assert.match(byKey().get('fix').summary, /moved on past this step/);
+
+      // No target and not finished: nothing to do.
+      assert.deepEqual(settleLoopLedger(db, goalId, {}), []);
+
+      // Finished closes every open step, AI-added ones included.
+      applyProgressUpdates(db, goalId, [{ step: 'docs', title: 'Docs', add: true }]);
+      assert.deepEqual(settleLoopLedger(db, goalId, { finished: true }), ['ship', 'report', 'docs']);
+      assert.deepEqual(
+        getLoopLedger(db, goalId).map((i) => [i.key, i.status]),
+        [['inspect', 'done'], ['fix', 'done'], ['verify', 'failed'], ['ship', 'done'], ['report', 'done'], ['docs', 'done']],
+      );
+      assert.match(byKey().get('report').summary, /loop finished/);
     } finally {
       db.close();
     }

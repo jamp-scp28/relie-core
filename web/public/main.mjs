@@ -6,7 +6,7 @@ import { buildFlowGraph } from './lib/flow-graph.mjs';
 import { mountFlow } from './components/flow.mjs';
 import { openChatModal, openSpawnModal } from './components/chat-modal.mjs';
 import { renderApprovalCard } from './components/approval-card.mjs';
-import { renderLoopPanel, stepLabel } from './components/loop-panel.mjs';
+import { ledgerCounts, renderLoopPanel, stepLabel } from './components/loop-panel.mjs';
 import { openConfirmModal } from './components/modal.mjs';
 import { openBatchModal, openGateModal } from './components/batch-modal.mjs';
 import { buildRequest, createOmnibar, loadDraft, saveDraft } from './components/omnibar.mjs';
@@ -134,11 +134,25 @@ export function paletteItems(state, query) {
     .slice(0, 40);
 }
 
-/** Computes overall progress percentage (0-100) for a goal and its detail snapshot. */
-export function computeGoalProgress(goal, detail) {
-  if (!goal) return 0;
+/**
+ * Overall progress for a goal and what it is measured on, so the Status & Progress card
+ * never disagrees with the Loop card:
+ * - a closed goal is 100%;
+ * - a goal with a loop is measured on its loop steps (the loop is the plan);
+ * - otherwise on batch + goal tasks, then on sessions that have finished.
+ * @returns {{ percent: number, basis: string }}  `basis` reads e.g. "2/5 loop steps"
+ */
+export function describeGoalProgress(goal, detail) {
+  if (!goal) return { percent: 0, basis: '' };
   const gs = String(goal.status ?? '').toLowerCase();
-  if (DONE_STATUSES.has(gs) || gs === 'done') return 100;
+  if (DONE_STATUSES.has(gs) || gs === 'done') return { percent: 100, basis: 'goal closed' };
+  const pct = (done, total) => (total ? Math.round((done / total) * 100) : 0);
+
+  if (detail?.loop) {
+    const { done, total } = ledgerCounts(detail.loop.ledger);
+    if (total > 0) return { percent: pct(done, total), basis: `${done}/${total} loop steps` };
+  }
+
   const batches = detail?.batches ?? [];
   const batchTasks = batches.flatMap((b) => b?.tasks ?? []);
   const goalTasks = detail?.tasks ?? [];
@@ -147,14 +161,19 @@ export function computeGoalProgress(goal, detail) {
     const done =
       batchTasks.filter((t) => DONE_STATUSES.has(String(t?.status ?? '').toLowerCase())).length +
       goalTasks.filter((t) => Boolean(t?.doneAt) || DONE_STATUSES.has(String(t?.status ?? '').toLowerCase())).length;
-    return Math.round((done / total) * 100);
+    return { percent: pct(done, total), basis: `${done}/${total} tasks` };
   }
   const sessions = detail?.sessions ?? [];
   if (sessions.length > 0) {
     const doneSessions = sessions.filter((s) => !isRunning(s.status) && ['idle', 'done', 'completed', 'closed'].includes(String(s.status ?? '').toLowerCase())).length;
-    return Math.round((doneSessions / sessions.length) * 100);
+    return { percent: pct(doneSessions, sessions.length), basis: `${doneSessions}/${sessions.length} sessions finished` };
   }
-  return 0;
+  return { percent: 0, basis: '' };
+}
+
+/** Overall progress percentage (0-100); see `describeGoalProgress`. */
+export function computeGoalProgress(goal, detail) {
+  return describeGoalProgress(goal, detail).percent;
 }
 
 /** Builds milestone timeline entries for the left sidebar from batches, plans, gates, and tasks. */
@@ -1553,7 +1572,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const goalSessionIds = new Set(sessions.map((s) => s.id));
     const goalApprovals = (st.approvals ?? []).filter((a) => !a.sessionId || goalSessionIds.has(a.sessionId));
     const approvalSessions = new Set(goalApprovals.map((a) => a.sessionId ?? a.session));
-    const progress = computeGoalProgress(g, d);
+    const { percent: progress, basis: progressBasis } = describeGoalProgress(g, d);
 
     mount(
       regions.rightOutputs,
@@ -1572,7 +1591,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
               h('div', { class: 'goal-progress-fill', style: { width: `${progress}%` } }),
             ),
             h('div', { class: 'side-out-progress-meta' },
-              h('span', { class: 'faint' }, `${progress}% complete`),
+              h('span', { class: 'faint', title: 'What the percentage is measured on' }, `${progress}% complete${progressBasis ? ` · ${progressBasis}` : ''}`),
               g.liveSessions > 0 ? h('span', { class: 'chip chip-run' }, `${g.liveSessions} live`) : null,
               g.autopilot ? h('span', { class: 'chip' }, 'auto') : null,
             ),
@@ -1583,12 +1602,13 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
           ? renderLoopPanel(
               h,
               // Closed goals keep their ledger visible, with the controls disabled.
-              { loop: d.loop, loops: st.loops, busy: st.loopBusy || isClosed(g.status) },
+              { loop: d.loop, loops: st.loops, busy: st.loopBusy, closed: isClosed(g.status) },
               {
                 onAttach: (templateId) => void setGoalLoop(g, templateId),
                 onDetach: () => confirmDetachLoop(g, d.loop),
                 onPause: () => void goalAction('pause', g),
                 onResume: () => openResumeModal(g, d),
+                onComplete: () => void goalAction('done', g),
                 onOpenSession: openSession,
                 onOpenBatch: (id) => openBatchModalFor({ batch: batches.find((b) => b.id === id) ?? { id } }),
               },
@@ -1611,7 +1631,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
               }),
             )
           : null,
-        d?.blockedReason
+        // A goal with a loop shows its pause in the Loop card; this banner is for loop-less goals.
+        d?.blockedReason && !d.loop
           ? h(
               'div',
               { class: 'banner banner-wait' },

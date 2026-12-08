@@ -8,6 +8,7 @@ import {
   buildActivityStream,
   buildMilestones,
   computeGoalProgress,
+  describeGoalProgress,
   createApp,
   paletteItems,
 } from '../web/public/main.mjs';
@@ -435,6 +436,28 @@ describe('web/public/main.mjs pure helpers', () => {
     };
 
     assert.equal(computeGoalProgress(goal, detail), 50);
+    assert.deepEqual(describeGoalProgress(goal, detail), { percent: 50, basis: '1/2 tasks' });
+
+    // With a loop, progress follows the loop steps even when every batch task is done.
+    const allBatchDone = { ...detail, batches: [{ id: 1, status: 'merged', tasks: [{ status: 'done' }, { status: 'done' }] }] };
+    assert.equal(computeGoalProgress(goal, allBatchDone), 100);
+    const looped = {
+      ...allBatchDone,
+      loop: {
+        name: 'Ship',
+        ledger: [
+          { key: 'plan', status: 'done' },
+          { key: 'build', status: 'in_progress' },
+          { key: 'old', status: 'done', retired: true },
+          { key: 'ship', status: 'pending' },
+          { key: 'docs', status: 'skipped' },
+        ],
+      },
+    };
+    assert.deepEqual(describeGoalProgress(goal, looped), { percent: 50, basis: '2/4 loop steps' });
+    // An empty ledger falls back to tasks; a closed goal is complete.
+    assert.equal(computeGoalProgress(goal, { ...allBatchDone, loop: { ledger: [] } }), 100);
+    assert.deepEqual(describeGoalProgress({ ...goal, status: 'done' }, looped), { percent: 100, basis: 'goal closed' });
     const milestones = buildMilestones(goal, detail);
     assert.deepEqual(milestones.map((m) => m.id), ['batch-1', 'plan-plan:s1', 'gate-9']);
     const stream = buildActivityStream({ detail, approvals: [{ id: 'a1', tool: 'Bash', summary: 'npm test' }] });
@@ -856,7 +879,7 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       assert.equal(sent('POST', '/api/goals/30/pause').length, 1);
       assert.ok(root.querySelector('.loop-panel-reason'), 'detail reloaded after pause');
 
-      panelButton('Resume').click();
+      panelButton('Resume…').click();
       await flush(10);
       assert.equal(sent('POST', '/api/goals/30/resume').length, 0, 'resume asks for optional instructions first');
       const instructions = shim.doc.querySelector('.confirm-modal-textarea');
