@@ -1,0 +1,313 @@
+/* Aether-inspired React Flow styles for relie-web */
+
+.react-flow__attribution {
+  display: none !important;
+}
+
+.react-flow__controls {
+  background: #172236 !important;
+  border: 1px solid #1F2A3D !important;
+  border-radius: 8px !important;
+  box-shadow: none !important;
+  overflow: hidden;
+}
+
+.react-flow__controls-button {
+  background: #172236 !important;
+  border-bottom: 1px solid #1F2A3D !important;
+  fill: #94A3B8 !important;
+  color: #94A3B8 !important;
+  width: 26px !important;
+  height: 26px !important;
+}
+
+.react-flow__controls-button:last-child {
+  border-bottom: none !important;
+}
+
+.react-flow__controls-button:hover {
+  background: #1E2B42 !important;
+  fill: #F1F5F9 !important;
+  color: #F1F5F9 !important;
+}
+
+.react-flow__controls-button svg {
+  fill: currentColor !important;
+}
+
+.react-flow__edge-textbg {
+  fill: #172236 !important;
+}
+
+.react-flow__edge-text {
+  fill: #94A3B8 !important;
+  font-family: 'JetBrains Mono', var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace) !important;
+  font-size: 10px !important;
+}
+
+.flow-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  height: 100%;
+  min-height: 420px;
+  position: relative;
+}
+
+.flow-canvas {
+  width: 100%;
+  flex: 1;
+  min-height: 420px;
+  border-radius: 10px;
+  border: 1px solid #1F2A3D;
+  background: #0B1220;
+  overflow: hidden;
+  position: relative;
+}
+
+.flow-canvas.is-expanded {
+  height: 620px;
+  min-height: 620px;
+  flex: none;
+}
+
+.flow-expand-btn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: #172236;
+  border: 1px solid #1F2A3D;
+  color: #94A3B8;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  cursor: pointer;
+  transition: color 120ms ease-out, background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+.flow-expand-btn:hover {
+  background: #1E2B42;
+  color: #F1F5F9;
+  border-color: #3B82F6;
+}
+
+.flow-node {
+  background: #111A2B;
+  border-radius: 10px;
+  min-width: 188px;
+  max-width: 210px;
+  padding: 8px 10px;
+  cursor: pointer;
+  position: relative;
+  box-sizing: border-box;
+  transition: background-color 120ms ease-out;
+}
+
+.flow-node:hover {
+  background: #172236;
+}
+
+.flow-node-handle {
+  border: none !important;
+  width: 6px !important;
+  height: 6px !important;
+  min-width: 6px !important;
+  min-height: 6px !important;
+}
+
+.flow-node-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.flow-node-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.flow-node-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.flow-node-title {
+  color: #F1F5F9;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flow-node-subtitle {
+  color: #94A3B8;
+  font-size: 10px;
+  line-height: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flow-node-footer {
+  margin-top: 4px;
+  padding-top: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  border-top: 1px solid #1F2A3D;
+}
+
+.flow-node-badge {
+  font-size: 9px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  font-family: 'JetBrains Mono', var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+}
+
+.flow-node-hint {
+  color: #64748B;
+  font-size: 9px;
+}
+
+.flow-node-actions {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid #1F2A3D;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.flow-node-action {
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid #1F2A3D;
+  background: #172236;
+  color: #F1F5F9;
+  cursor: pointer;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+.flow-node-action:hover {
+  background: #1E2B42;
+  border-color: #3B82F6;
+}
+
+.flow-node-action:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.flow-node-action.is-primary {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(59, 130, 246, 0.5);
+  color: #ADC6FF;
+}
+
+.flow-node-action.is-ok {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #4EDEA3;
+}
+
+.flow-node-action.is-warn {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #F59E0B;
+}
+
+.flow-node-action.is-danger {
+  background: rgba(248, 113, 113, 0.16);
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #F87171;
+}
+
+.flow-node-progress {
+  height: 2px;
+  background: #1F2A3D;
+  border-radius: 9999px;
+  margin-top: 5px;
+  overflow: hidden;
+}
+
+.flow-node-progress-bar {
+  height: 100%;
+  transition: width 120ms ease-out;
+}
+
+.flow-expanded-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(11, 18, 32, 0.85);
+  padding: 20px;
+}
+
+.flow-expanded-modal {
+  width: 100%;
+  max-width: 1152px;
+  background: #111A2B;
+  border: 1px solid #1F2A3D;
+  border-radius: 12px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.04);
+}
+
+.flow-expanded-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.flow-expanded-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 24px;
+  letter-spacing: -0.25px;
+  color: #F1F5F9;
+}
+
+.flow-expanded-close {
+  padding: 4px 12px;
+  border-radius: 8px;
+  background: #172236;
+  border: 1px solid #1F2A3D;
+  color: #F1F5F9;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  cursor: pointer;
+}
+
+.flow-expanded-close:hover {
+  background: #1E2B42;
+}
