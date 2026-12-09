@@ -215,6 +215,7 @@ function renderAttach(h, loops, busy, onAttach, onManageLoops) {
  *   onDetach?: () => void,
  *   onPause?: () => void,
  *   onResume?: () => void,
+ *   onReviewPause?: () => void,
  *   onComplete?: () => void,   // closes the goal once the loop has finished
  *   onOpenSession?: (sessionId: string) => void,
  *   onOpenBatch?: (batchId: number) => void,   // optional; batches are plain text without it
@@ -259,7 +260,8 @@ export function renderLoopPanel(h, { loop = null, loops = null, busy = false, cl
     actions = h(
       'div',
       { class: 'loop-panel-actions' },
-      paused ? button('Resume…', handlers.onResume, 'btn-primary') : button('Pause', handlers.onPause),
+      paused ? button('Review pause', handlers.onReviewPause ?? handlers.onResume, 'btn-primary') : null,
+      paused ? button('Resume…', handlers.onResume) : button('Pause', handlers.onPause),
       button('Detach', handlers.onDetach, 'btn-danger'),
       manageBtn,
     );
