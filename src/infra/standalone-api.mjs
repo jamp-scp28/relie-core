@@ -1307,10 +1307,11 @@ export function createStandaloneApi({
       let nextState = null;
       if (loop) {
         nextState = { ...(loop.state ?? {}) };
+        // The worker resumes the loop once this session's reply finishes (see worker.mjs resumeAfter).
         if (resumeAfter === true) {
-          nextState.resumeAfter = true;
+          nextState.resumeAfter = { sessionId: pause.sessionId, at: new Date().toISOString() };
         } else if (resumeAfter === false) {
-          nextState.resumeAfter = false;
+          delete nextState.resumeAfter;
         }
         const pauseObj =
           nextState.pause && typeof nextState.pause === 'object' && !Array.isArray(nextState.pause)
@@ -1433,7 +1434,9 @@ export function createStandaloneApi({
             ? resolveCurrentStepKey(db, loop)
             : null;
       if (loop) {
-        const { pause: _clearedPause, resumeAfter: _clearedResumeAfter, ...keptState } = loop.state ?? {};
+        // `pause` stays until the coordinator continues: its next turn reads `pause.at` to hand over the
+        // human follow-up since the pause. Only the pending auto-resume is cleared.
+        const { resumeAfter: _clearedResumeAfter, ...keptState } = loop.state ?? {};
         updateGoalLoopState(db, goal.id, {
           consecutiveFailures: 0,
           state: {

@@ -245,7 +245,8 @@ describe('pause API (getGoalPause, answerGoalPause, resumeGoal, loadGoalDetail, 
         resumeAfter: true,
       });
       assert.equal(res2.resumeAfter, true);
-      assert.equal(getGoalLoop(db, goalId).state.resumeAfter, true);
+      assert.equal(getGoalLoop(db, goalId).state.resumeAfter.sessionId, 'sess-ans', 'worker reads resumeAfter.sessionId');
+      assert.ok(getGoalLoop(db, goalId).state.resumeAfter.at);
       assert.equal((await api.getGoalPause(goalId)).resumeAfter, true);
       assert.equal(res2.pause.followUp.length, 2);
 
@@ -283,7 +284,7 @@ describe('pause API (getGoalPause, answerGoalPause, resumeGoal, loadGoalDetail, 
     }
   });
 
-  it('resumeGoal with markStepDone marks step finished ok and clears state.pause and resumeAfter', async () => {
+  it('resumeGoal with markStepDone marks step finished ok, clears resumeAfter and keeps state.pause for the coordinator follow-up', async () => {
     const db = createFixture();
     try {
       ensureLoopsSchema(db);
@@ -314,8 +315,9 @@ describe('pause API (getGoalPause, answerGoalPause, resumeGoal, loadGoalDetail, 
 
       const loop = getGoalLoop(db, goalId);
       assert.equal(loop.state.paused, false);
-      assert.equal(loop.state.pause, undefined);
+      assert.equal(loop.state.pause.kind, 'step', 'pause kept until the coordinator continues');
       assert.equal(loop.state.resumeAfter, undefined);
+      assert.equal((await api.getGoalPause(goalId)).paused, false);
 
       const byKey = new Map(getLoopLedger(db, goalId).map((item) => [item.key, item]));
       assert.equal(byKey.get('verify').status, 'done');

@@ -122,9 +122,9 @@ export function readGoalPause(db, goalId) {
   const rawPause = loop?.state?.pause;
   const pauseMeta = rawPause && typeof rawPause === 'object' && !Array.isArray(rawPause) ? rawPause : null;
 
+  // `state.pause` outlives a resume (the coordinator still needs `pause.at`), so it alone is not a pause.
   const paused = Boolean(
     loop?.state?.paused ||
-      pauseMeta ||
       (loop?.consecutiveFailures ?? 0) >= 2 ||
       goal.status === 'blocked',
   );

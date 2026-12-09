@@ -246,7 +246,7 @@ test('resumeGoal with instructions saves a goal note and hands them to the next 
   }
 });
 
-test('resumeGoal clears state.pause and state.resumeAfter and marks the current step done when markStepDone is true', async () => {
+test('resumeGoal keeps state.pause, clears state.resumeAfter and marks the current step done when markStepDone is true', async () => {
   const { updateGoalLoopState, getGoalLoop } = await import('../src/infra/db/loops.mjs');
   const { seedLoopLedger } = await import('../src/app/loop-ledger.mjs');
   const db = createFixture();
@@ -284,7 +284,8 @@ test('resumeGoal clears state.pause and state.resumeAfter and marks the current 
     const updatedLoop = getGoalLoop(db, goalId);
     assert.equal(updatedLoop.state.paused, false);
     assert.equal(updatedLoop.state.pauseReason, null);
-    assert.equal(updatedLoop.state.pause, undefined);
+    // Kept so the coordinator's next turn can read pause.at for the human follow-up.
+    assert.equal(updatedLoop.state.pause.kind, 'coordinator');
     assert.equal(updatedLoop.state.resumeAfter, undefined);
     assert.equal(updatedLoop.state.resumedByUser, true);
 
