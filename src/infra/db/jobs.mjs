@@ -1,8 +1,10 @@
 /**
- * Background jobs: scheduled agent prompts (and Desktop-only plugin-tool rows in shared relie.db).
+ * Background jobs: scheduled agent prompts and runnable `.mjs` tool scripts (plus Desktop-only
+ * plugin-tool rows in shared relie.db).
  * Ported from relie/server/src/infra/db/jobs.rs.
- * Note: relie-core only executes `kind = 'agent'` jobs; `kind = 'tool'` jobs are Desktop-only
- * and remain readable/manageable here solely for shared-database compatibility.
+ * Note: relie-core executes `kind = 'agent'` jobs and `kind = 'tool'` jobs whose `tool` ends
+ * in `.mjs`; other `kind = 'tool'` jobs remain Desktop-only and are readable/manageable here
+ * for shared-database compatibility.
  */
 
 const JOB_COLS = `id, name, project, kind, tool, args, prompt, every_min, out_dir,
@@ -194,6 +196,20 @@ export function deleteJob(db, id) {
   return info.changes === 1;
 }
 
+function queryDueJobs(db, nowSec, kindClause) {
+  return db
+    .prepare(
+      `SELECT ${JOB_COLS} FROM jobs
+       WHERE ${kindClause}
+         AND enabled = 1 AND approved = 1
+         AND (next_run_at IS NULL OR next_run_at <= ?1)
+         AND (last_status IS NULL OR last_status != 'running')
+       ORDER BY next_run_at ASC, id ASC`,
+    )
+    .all(nowSec)
+    .map(jobFromRow);
+}
+
 /**
  * Enabled, approved `agent` jobs whose `next_run_at` is null or `<= nowSec`.
  * Intentionally excludes `kind = 'tool'` jobs, which are Desktop-only.
@@ -201,16 +217,18 @@ export function deleteJob(db, id) {
  * @param {number} nowSec
  */
 export function dueAgentJobs(db, nowSec) {
-  return db
-    .prepare(
-      `SELECT ${JOB_COLS} FROM jobs
-       WHERE kind = 'agent' AND enabled = 1 AND approved = 1
-         AND (next_run_at IS NULL OR next_run_at <= ?1)
-         AND (last_status IS NULL OR last_status != 'running')
-       ORDER BY next_run_at ASC, id ASC`,
-    )
-    .all(nowSec)
-    .map(jobFromRow);
+  return queryDueJobs(db, nowSec, "kind = 'agent'");
+}
+
+/**
+ * Enabled, approved runnable jobs whose `next_run_at` is null or `<= nowSec`.
+ * Includes `kind = 'agent'` jobs plus `kind = 'tool'` jobs whose `tool` ends in `.mjs`;
+ * other `kind = 'tool'` jobs remain Desktop-only.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number} nowSec
+ */
+export function dueRunnableJobs(db, nowSec) {
+  return queryDueJobs(db, nowSec, "(kind = 'agent' OR (kind = 'tool' AND tool GLOB '*.mjs'))");
 }
 
 /**
