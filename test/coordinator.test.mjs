@@ -253,6 +253,22 @@ describe('domain/coordinator', () => {
       assert.match(prompt, /## Task Notes & Context/);
       assert.match(prompt, /- First line\n  Second line with https:\/\/ticket\.example\/9/);
     });
+
+    it('renders Human follow-up since pause capped at 1500 chars and includes loop-questions rule', () => {
+      const longFollowUp = 'f'.repeat(1800);
+      const prompt = buildCoordinatorPrompt({
+        followUp: `  ${longFollowUp}  `,
+      });
+
+      assert.match(prompt, /## Human follow-up since pause/);
+      const sectionMatch = prompt.match(/## Human follow-up since pause\n([\s\S]*?)\n\n## /);
+      assert.ok(sectionMatch);
+      assert.equal(sectionMatch[1].length, 1500);
+
+      const plain = buildCoordinatorPrompt({ followUp: '   ' });
+      assert.doesNotMatch(plain, /## Human follow-up since pause/);
+      assert.match(plain, /## Decision Format[\s\S]*pause[\s\S]*escalate[\s\S]*<loop-questions>/);
+    });
   });
 
   describe('parseLoopDecision', () => {

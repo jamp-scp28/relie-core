@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildTurnNote, skillBody, skillNote, skillRefs } from '../src/app/turn-note.mjs';
+import { buildTurnNote, LOOP_QUESTIONS_RULE, skillBody, skillNote, skillRefs } from '../src/app/turn-note.mjs';
 
 describe('skillRefs and skillBody', () => {
   it('parses /skill references and skips paths and reserved commands', () => {
@@ -134,5 +134,14 @@ describe('buildTurnNote', () => {
     assert.match(note, /Goal references & release info/);
     assert.match(note, /QA: https:\/\/qa\.example\/release/);
     assert.match(note, /- Line 1: https:\/\/notes\.example\/1\n  Line 2: n{400}/);
+  });
+
+  it('includes LOOP_QUESTIONS_RULE only when loop is set', () => {
+    const withoutLoop = buildTurnNote({ prompt: 'Hello', brief: 'project: Core' });
+    assert.doesNotMatch(withoutLoop, /<loop-questions>/);
+
+    const withLoop = buildTurnNote({ loop: { currentStep: 0 } });
+    assert.ok(withLoop.includes(LOOP_QUESTIONS_RULE));
+    assert.match(withLoop, /<loop-questions>/);
   });
 });
