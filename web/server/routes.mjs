@@ -85,7 +85,9 @@ const ROUTES = [
   ['POST', /^\/api\/goals\/([^/]+)\/start$/, ({ api, body }, [id]) => api.startForGoal(id, body ?? {})],
   ['PATCH', /^\/api\/goals\/([^/]+)$/, ({ api, body }, [id]) => api.updateGoal(id, body ?? {})],
   ['POST', /^\/api\/goals\/([^/]+)\/reopen$/, ({ api, body }, [id]) => api.reopenGoal(id, body?.reason ?? '')],
+  ['GET', /^\/api\/goals\/([^/]+)\/pause$/, ({ api }, [id]) => api.getGoalPause(id)],
   ['POST', /^\/api\/goals\/([^/]+)\/pause$/, ({ api, body }, [id]) => api.pauseGoal(id, body ?? {})],
+  ['POST', /^\/api\/goals\/([^/]+)\/pause\/answer$/, ({ api, body }, [id]) => api.answerGoalPause(id, body ?? {})],
   ['POST', /^\/api\/goals\/([^/]+)\/resume$/, ({ api, body }, [id]) => api.resumeGoal(id, body ?? {})],
 
   ['POST', /^\/api\/proposals\/([^/]+)\/approve$/, ({ api, body }, [id]) => api.approveProposal(id, body ?? {})],
