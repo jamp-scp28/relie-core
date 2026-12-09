@@ -49,6 +49,8 @@ export function batchLaunchRequest(draft) {
     goalId: draft?.goalId ?? null,
     sourceSessionId: draft?.sourceSessionId ?? null,
     title: draft?.title ?? '',
+    ...(String(draft?.repoRoot ?? '').trim() ? { repoRoot: String(draft.repoRoot).trim() } : {}),
+    ...(String(draft?.repo ?? '').trim() ? { repo: String(draft.repo).trim() } : {}),
     maxConcurrency: Math.max(1, Number(draft?.concurrency ?? draft?.maxConcurrency) || 3),
     autonomy: draft?.autonomy === 'auto' ? 'auto' : 'manual',
     ...(draft?.finish === 'pr' ? { finish: 'pr' } : {}),

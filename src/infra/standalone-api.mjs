@@ -1516,6 +1516,8 @@ export function createStandaloneApi({
       return batchRunner.startBatch(body);
     },
 
+    previewBatchRepo: (body) => batchRunner.previewBatchRepo(body ?? {}),
+
     mergeBatch: (id) => batchRunner.mergeBatch(id),
 
     openBatchPr: (id) => batchRunner.openPullRequest(id),

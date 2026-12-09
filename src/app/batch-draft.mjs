@@ -44,6 +44,7 @@ export function withPlan(target, plan) {
   const own = String(target.expectedResult ?? '').trim();
   return {
     ...target,
+    repo: String(target.repo ?? '').trim() || plan.targetRepo || '',
     expectedResult: own || plan.expectedResult || '',
     tasks: applyPlanToTasks(Array.isArray(target.tasks) ? target.tasks : [], plan.rows),
   };
@@ -89,8 +90,10 @@ export function listBatchPlans(db, { goalId = null, sessionId = null } = {}) {
     const [first] = steps;
     const goal = first.goal != null ? { id: first.goal, title: first.goalTitle } : { title: first.title };
     const { title, tasks } = buildBatchDraft(goal, steps);
+    const sourcePlan = readSourcePlan(db, first.session);
     return {
       id: `plan:${first.session}`,
+      ...(sourcePlan?.targetRepo ? { repo: sourcePlan.targetRepo } : {}),
       sessionId: first.session,
       status: 'draft',
       autonomy: planAutonomy(db, first.session),

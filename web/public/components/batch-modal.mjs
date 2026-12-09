@@ -469,10 +469,15 @@ export function buildLaunchPayload(plan, overrides = null) {
     taskOverrides: overrides?.taskOverrides ?? null,
   };
 
+  const repoRoot = cleanStr(overrides?.repoRoot ?? plan?.repoRoot);
+  const repo = cleanStr(plan?.repo);
+
   return {
     goalId,
     sourceSessionId,
     title: plan?.title ?? '',
+    ...(repoRoot ? { repoRoot } : {}),
+    ...(repo ? { repo } : {}),
     maxConcurrency: Math.max(1, Number(overrides?.concurrency ?? overrides?.maxConcurrency ?? plan?.concurrency ?? plan?.maxConcurrency ?? plan?.max_concurrency) || 3),
     autonomy: effectiveAutonomy,
     ...(effectiveFinish === 'pr' ? { finish: 'pr' } : {}),
@@ -512,8 +517,68 @@ export function formatDiffLineClass(line) {
   return 'gate-diff-line';
 }
 
+function repoNameOf(root) {
+  const clean = cleanStr(root).replace(/[\/]+$/, '');
+  return clean ? clean.split(/[\/]/).pop() : '';
+}
+
+const REPO_SOURCE_INFO = Object.freeze({
+  selected: { label: 'you picked', tone: 'running' },
+  plan: { label: 'from plan', tone: 'done' },
+  title: { label: 'guessed from title', tone: 'approval' },
+  default: { label: 'default folder', tone: 'approval' },
+  none: { label: 'no git repo', tone: 'failed' },
+  error: { label: 'not found', tone: 'failed' },
+});
+
+/**
+ * What the Target Repository row shows: `{ name, root, branch, source, tone, warning, blocking }`.
+ * `blocking` means launching must wait (preview error, or a guess among several repos the user
+ * hasn't confirmed). Pure, so tests can check the rules without a DOM.
+ */
+export function describeRepoTarget({ preview = null, selectedRoot = '', loading = false, failed = false } = {}) {
+  if (loading) return { name: '', root: '', branch: '', source: 'loading', tone: 'pending', warning: '', blocking: true };
+  if (failed || !preview) {
+    return {
+      name: '',
+      root: '',
+      branch: '',
+      source: 'unknown',
+      tone: 'approval',
+      warning: 'Could not preview the target repo; it will be detected at launch.',
+      blocking: false,
+    };
+  }
+  const candidates = Array.isArray(preview.candidates) ? preview.candidates : [];
+  const sel = cleanStr(selectedRoot);
+  const picked = sel ? candidates.find((c) => cleanStr(c.repoRoot).toLowerCase() === sel.toLowerCase()) : null;
+  if (picked) {
+    return { name: picked.name, root: picked.repoRoot, branch: picked.baseBranch, source: 'selected', tone: 'running', warning: '', blocking: false };
+  }
+  if (preview.error) {
+    return { name: '', root: '', branch: '', source: 'error', tone: 'failed', warning: preview.error, blocking: true };
+  }
+  const info = REPO_SOURCE_INFO[preview.source] ?? REPO_SOURCE_INFO.default;
+  const ambiguous = Boolean(preview.ambiguous);
+  return {
+    name: preview.name || repoNameOf(preview.repoRoot),
+    root: preview.repoRoot ?? '',
+    branch: preview.baseBranch ?? '',
+    source: preview.source ?? 'default',
+    tone: ambiguous ? 'failed' : info.tone,
+    warning: ambiguous
+      ? `Guessed among ${candidates.length} repos (${candidates.map((c) => c.name).join(', ')}) — pick the right one to launch.`
+      : preview.source === 'title' || preview.source === 'default'
+        ? 'The plan does not name a repo; check this is the right one.'
+        : '',
+    blocking: ambiguous,
+  };
+}
+
 function formatBatchSubtitle(target, isPlan, overrides = null) {
   const parts = [];
+  const repoName = !isPlan ? repoNameOf(target?.repoRoot ?? target?.repo_root) : '';
+  if (repoName) parts.push(repoName);
   if (!isPlan && target?.id != null) parts.push(`Batch #${target.id}`);
   const goalId = target?.goalId ?? target?.goal_id ?? target?.goal?.id ?? null;
   if (goalId != null) parts.push(`Goal #${goalId}`);
@@ -717,6 +782,70 @@ function renderPlanControls({
         ),
       ),
     ),
+  );
+}
+
+function renderRepoRow({ target, editable, info, preview, selectedRoot, busy, onSelect }) {
+  if (!editable) {
+    const root = cleanStr(target?.repoRoot ?? target?.repo_root);
+    if (!root) return null;
+    const integ = cleanStr(target?.integrationBranch ?? target?.integration_branch);
+    const base = cleanStr(target?.baseBranch ?? target?.base_branch);
+    return h(
+      'div',
+      { class: 'batch-repo-row', title: root },
+      h('span', { class: 'batch-stat-label' }, 'Target Repository'),
+      h('span', { class: 'batch-repo-name' }, repoNameOf(root)),
+      base || integ ? h('span', { class: 'batch-repo-branch' }, `${integ || 'worktree'} → ${base || 'main'}`) : null,
+      h('code', { class: 'batch-repo-path' }, root),
+    );
+  }
+
+  const candidates = Array.isArray(preview?.candidates) ? preview.candidates : [];
+  const sourceLabel =
+    info.source === 'loading'
+      ? 'checking…'
+      : info.source === 'unknown'
+        ? 'auto at launch'
+        : (REPO_SOURCE_INFO[info.source]?.label ?? info.source);
+
+  let control;
+  if (candidates.length > 0) {
+    const resolvedRoot = cleanStr(preview?.repoRoot);
+    const options = [
+      ...(info.blocking && !cleanStr(selectedRoot) ? [{ value: '', label: 'Pick a repository…' }] : []),
+      ...candidates.map((c) => ({
+        value: c.repoRoot,
+        label: `${c.name} · ${c.baseBranch || 'HEAD'}`,
+      })),
+    ];
+    const current = cleanStr(selectedRoot) || (info.blocking ? '' : resolvedRoot);
+    let sel = null;
+    sel = renderSelect(
+      {
+        class: 'batch-select batch-repo-select',
+        name: 'batch-repo',
+        'aria-label': 'Target repository',
+        title: info.root || 'Target repository',
+        disabled: busy,
+        onChange: (ev) => onSelect(ev?.target?.value ?? sel?.value ?? ''),
+      },
+      options,
+      current,
+    );
+    control = sel;
+  } else {
+    control = h('span', { class: 'batch-repo-name' }, info.name || (info.source === 'loading' ? '…' : 'auto-detect'));
+  }
+
+  return h(
+    'div',
+    { class: ['batch-repo-row', 'is-editable', info.blocking ? 'is-blocking' : ''], dataset: { source: info.source } },
+    h('span', { class: 'batch-stat-label' }, 'Target Repository'),
+    control,
+    h('span', { class: ['batch-badge', `batch-badge--${info.tone}`, 'batch-repo-source'] }, sourceLabel),
+    info.root ? h('code', { class: 'batch-repo-path' }, info.root) : null,
+    info.warning ? h('div', { class: 'batch-repo-warning' }, info.warning) : null,
   );
 }
 
@@ -972,6 +1101,8 @@ export function openBatchModal({
       !initialTarget?.approved &&
       !models &&
       typeof fetchJson === 'function';
+    const shouldPreviewRepo =
+      initialIsPlan && !initialTarget?.approved && (typeof fetchJson === 'function' || typeof call === 'function');
 
     let state = {
       target: initialTarget,
@@ -982,7 +1113,11 @@ export function openBatchModal({
       statusMessage: '',
       models: models ?? null,
       modelsLoading: shouldFetchModels,
+      repoPreview: null,
+      repoLoading: shouldPreviewRepo,
+      repoFailed: false,
       overrides: {
+        repoRoot: '',
         engine: cleanStr(initialTarget?.engine),
         model: cleanStr(initialTarget?.model),
         autonomy: initialTarget?.autonomy === 'auto' ? 'auto' : 'manual',
@@ -1104,6 +1239,24 @@ export function openBatchModal({
 
         metaEl.replaceChildren();
 
+        const repoInfo = editablePlan
+          ? describeRepoTarget({
+              preview: state.repoPreview,
+              selectedRoot: state.overrides.repoRoot,
+              loading: state.repoLoading,
+              failed: state.repoFailed,
+            })
+          : null;
+        const repoRow = renderRepoRow({
+          target: t,
+          editable: editablePlan,
+          info: repoInfo,
+          preview: state.repoPreview,
+          selectedRoot: state.overrides.repoRoot,
+          busy: state.busy,
+          onSelect: (root) => updateOverrides({ repoRoot: cleanStr(root) }),
+        });
+        const repoBlocks = Boolean(repoInfo?.blocking);
         const manifestItems = buildBatchManifest(t);
         const showApprovalRow = (isPlan || Boolean(t?.requiresApproval)) && !state.approved;
         const summary = summarizeBatch(t, { overrides: editablePlan ? state.overrides : null });
@@ -1145,6 +1298,7 @@ export function openBatchModal({
                   ].filter(Boolean),
                 ),
               ),
+              repoRow,
               manifestItems.length > 0
                 ? h(
                     'ul',
@@ -1180,13 +1334,20 @@ export function openBatchModal({
                 ? h(
                     'div',
                     { class: 'batch-approval-row' },
-                    h('span', { class: 'batch-approval-note' }, 'Human approval required to launch attached sessions'),
+                    h(
+                      'span',
+                      { class: 'batch-approval-note' },
+                      'Human approval required to launch attached sessions',
+                      repoInfo?.name
+                        ? h('span', { class: 'batch-approval-repo' }, ` → branches ${repoInfo.name}${repoInfo.branch ? ` @ ${repoInfo.branch}` : ''}`)
+                        : null,
+                    ),
                     h(
                       'button',
                       {
                         type: 'button',
                         class: 'batch-approval-btn',
-                        disabled: state.busy,
+                        disabled: state.busy || repoBlocks,
                         onClick: () => void launch(),
                       },
                       h('span', { class: 'batch-approval-icon', 'aria-hidden': 'true' }, '✓'),
@@ -1313,7 +1474,7 @@ export function openBatchModal({
             {
               label: state.busy ? 'Launching…' : 'Launch Plan',
               variant: 'primary',
-              disabled: state.busy || tasks.filter((x) => !isTaskSkipped(x)).length === 0,
+              disabled: state.busy || repoBlocks || tasks.filter((x) => !isTaskSkipped(x)).length === 0,
               onClick: () => void launch(),
             },
           ]);
@@ -1370,6 +1531,25 @@ export function openBatchModal({
       }
       renderView();
       return state.models;
+    };
+
+    const loadRepoPreview = async () => {
+      if (modal.isClosed()) return state.repoPreview;
+      const payload = buildLaunchPayload(state.target, state.overrides);
+      try {
+        // fetchJson (not `call`) so a missing endpoint on older servers doesn't raise a global error.
+        const res = typeof fetchJson === 'function'
+          ? await fetchJson('/api/batches/preview-repo', { method: 'POST', body: JSON.stringify(payload) })
+          : await req.post('/api/batches/preview-repo', payload);
+        if (modal.isClosed()) return state.repoPreview;
+        const ok = res && typeof res === 'object' && Array.isArray(res.candidates);
+        state = { ...state, repoPreview: ok ? res : null, repoFailed: !ok, repoLoading: false };
+      } catch {
+        if (modal.isClosed()) return state.repoPreview;
+        state = { ...state, repoPreview: null, repoFailed: true, repoLoading: false };
+      }
+      renderView();
+      return state.repoPreview;
     };
 
     const refresh = async () => {
@@ -1508,6 +1688,9 @@ export function openBatchModal({
     if (shouldFetchModels) {
       initPromises.push(loadModels());
     }
+    if (shouldPreviewRepo) {
+      initPromises.push(loadRepoPreview());
+    }
     const ready = initPromises.length > 0 ? Promise.all(initPromises).then(() => state.target) : Promise.resolve(state.target);
 
     return {
@@ -1515,6 +1698,7 @@ export function openBatchModal({
       ready,
       refresh,
       loadModels,
+      loadRepoPreview,
       launch,
       runAction,
       getState: () => state,

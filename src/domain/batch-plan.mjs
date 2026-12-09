@@ -130,6 +130,7 @@ function extractWavePlanJson(text) {
           ...(typeof item?.engine === 'string' && item.engine ? { engine: item.engine } : {}),
           ...(typeof item?.model === 'string' && item.model ? { model: item.model } : {}),
           ...(typeof item?.role === 'string' && item.role ? { role: item.role } : {}),
+          ...(typeof item?.repo === 'string' && item.repo.trim() ? { repo: item.repo.trim() } : {}),
         };
       })
       .filter(Boolean);
@@ -174,9 +175,32 @@ export function extractWavePlan(text) {
   return [];
 }
 
+const TARGET_REPO_RE = /^\s*(?:[-*]\s*)?\**\s*target\s+repo(?:sitory)?\s*:?\s*\**\s*:?\s*(.+)$/im;
+
+/**
+ * The repo a plan says it targets: its `**Target Repository:** \`name\`` line, else the repo most
+ * `<wave-plan>` rows name. Returns `''` when the plan doesn't say.
+ * @param {string} text
+ * @param {Array<{ repo?: string }>} [rows]
+ */
+export function extractTargetRepo(text, rows = []) {
+  const m = TARGET_REPO_RE.exec(String(text ?? ''));
+  if (m) {
+    const rest = m[1].replace(/\*\*/g, '').trim();
+    const name = (/`([^`]+)`/.exec(rest)?.[1] ?? rest.split(/[\s,(]/)[0]).trim();
+    if (name) return name;
+  }
+  const counts = new Map();
+  for (const r of Array.isArray(rows) ? rows : []) {
+    const repo = String(r?.repo ?? '').trim();
+    if (repo) counts.set(repo, (counts.get(repo) ?? 0) + 1);
+  }
+  return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? '';
+}
+
 /**
  * Finds the newest assistant turn that holds a batch plan and returns
- * `{ expectedResult, rows }`, or `null` when no turn looks like a plan.
+ * `{ expectedResult, rows, targetRepo }`, or `null` when no turn looks like a plan.
  * @param {Array<{ role?: string, text?: string }>} turns chronological
  */
 export function planFromTurns(turns) {
@@ -186,7 +210,7 @@ export function planFromTurns(turns) {
     if (!t || t.role === 'user' || typeof t.text !== 'string') continue;
     const expectedResult = extractExpectedResult(t.text);
     const rows = extractWavePlan(t.text);
-    if (expectedResult || rows.length > 0) return { expectedResult, rows };
+    if (expectedResult || rows.length > 0) return { expectedResult, rows, targetRepo: extractTargetRepo(t.text, rows) };
   }
   return null;
 }

@@ -235,6 +235,7 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     getBatch: async (id) => (await call('GET', `/batches/${encodeURIComponent(id)}`))?.batch ?? null,
     /** Starts a new parallel batch. */
     startBatch: (req) => call('POST', '/batches', req),
+    previewBatchRepo: (req) => call('POST', '/batches/preview-repo', req),
     /** Merges a completed batch into its base branch. */
     mergeBatch: (id) => batchAction(id, 'merge'),
     /** Pushes a completed batch's integration branch and opens a GitHub pull request into its base branch. */

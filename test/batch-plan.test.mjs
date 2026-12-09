@@ -1,7 +1,32 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { applyPlanToTasks, extractExpectedResult, extractWavePlan, planFromTurns } from '../src/domain/batch-plan.mjs';
+import { applyPlanToTasks, extractExpectedResult, extractTargetRepo, extractWavePlan, planFromTurns } from '../src/domain/batch-plan.mjs';
+
+describe('extractTargetRepo', () => {
+  it('reads the **Target Repository:** line in its common shapes', () => {
+    assert.equal(extractTargetRepo('**Target Repository:** `relie-core` (`C:\\repos\\relie-core`, base `main`)'), 'relie-core');
+    assert.equal(extractTargetRepo('- **Target Repository:** relie-core, base main'), 'relie-core');
+    assert.equal(extractTargetRepo('Target Repo: flowmap'), 'flowmap');
+  });
+
+  it('falls back to the repo most wave-plan rows name, else empty', () => {
+    assert.equal(extractTargetRepo('no header', [{ repo: 'a' }, { repo: 'b' }, { repo: 'b' }]), 'b');
+    assert.equal(extractTargetRepo('no header', []), '');
+  });
+
+  it('planFromTurns exposes targetRepo and keeps wave-plan repo per row', () => {
+    const text = [
+      '**Target Repository:** `relie-core`',
+      '<wave-plan>',
+      '[{"wave":1,"task":"Do it","repo":"relie-core","ownedFiles":["a.mjs"]}]',
+      '</wave-plan>',
+    ].join('\n');
+    const plan = planFromTurns([{ role: 'assistant', text }]);
+    assert.equal(plan.targetRepo, 'relie-core');
+    assert.equal(plan.rows[0].repo, 'relie-core');
+  });
+});
 
 const PLAN = `Some analysis first.
 

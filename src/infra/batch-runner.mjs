@@ -165,33 +165,92 @@ async function mergeOrAbort(cwd, args) {
   }
 }
 
-async function detectGitRepo(candidateDirs, hintText = '') {
-  const hint = String(hintText ?? '').toLowerCase();
+/** Lowercases and folds every non-alphanumeric run into one space so "Relie core" matches "relie-core". */
+function normalizeRepoHint(text) {
+  return ` ${String(text ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()} `;
+}
+
+/** Git repos behind `candidateDirs` (deduped by top-level): `[{ name, repoRoot, baseBranch }]`. */
+export async function listRepoCandidates(candidateDirs) {
   const found = [];
   const seen = new Set();
-  for (const dir of candidateDirs) {
+  for (const dir of candidateDirs ?? []) {
     if (!dir || !existsSync(dir)) continue;
     try {
       const { stdout: root } = await gitRun(dir, ['rev-parse', '--show-toplevel']);
-      if (!root || seen.has(root)) continue;
-      seen.add(root);
+      if (!root || seen.has(root.toLowerCase())) continue;
+      seen.add(root.toLowerCase());
       const { stdout: branch } = await gitRun(root, ['rev-parse', '--abbrev-ref', 'HEAD']);
       let baseBranch = branch && branch !== 'HEAD' ? branch : '';
       if (!baseBranch) {
         const { stdout: sha } = await gitRun(root, ['rev-parse', '--short', 'HEAD']);
         baseBranch = sha || 'main';
       }
-      const name = basename(root).toLowerCase();
-      // Longest mentioned name wins, so a hint naming "relie-core" doesn't pick the "relie" repo.
-      const score = name && hint.includes(name) ? name.length : 0;
-      found.push({ repoRoot: root, baseBranch, score });
+      found.push({ name: basename(root), repoRoot: root, baseBranch });
     } catch {
       // Not a git repo; try next candidate.
     }
   }
-  if (found.length === 0) return { repoRoot: '', baseBranch: '' };
-  found.sort((a, b) => b.score - a.score);
-  return { repoRoot: found[0].repoRoot, baseBranch: found[0].baseBranch };
+  return found;
+}
+
+function sameRepoPath(a, b) {
+  const norm = (p) => String(p ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  return norm(a) !== '' && norm(a) === norm(b);
+}
+
+/**
+ * Picks the batch's repo from `candidates`. Precedence: explicit `repoRoot` (the UI's pick) >
+ * `repo` name (the plan's "Target Repository" / wave-plan `repo`) > a repo name mentioned in
+ * `hintText` (longest wins) > the first candidate. `source` says which rule decided; `ambiguous`
+ * is true when it was a guess among several repos. An explicit pick that matches nothing returns
+ * `error` instead of silently falling back.
+ */
+export function chooseBatchRepo(candidates, { repoRoot = '', repo = '', hintText = '' } = {}) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  const names = list.map((c) => c.name).join(', ') || 'none';
+  const pick = (c, source, ambiguous = false) => ({
+    repoRoot: c.repoRoot,
+    baseBranch: c.baseBranch,
+    name: c.name,
+    source,
+    ambiguous,
+  });
+
+  const wantRoot = String(repoRoot ?? '').trim();
+  if (wantRoot) {
+    const hit = list.find((c) => sameRepoPath(c.repoRoot, wantRoot));
+    return hit ? pick(hit, 'selected') : { error: `Selected repo ${wantRoot} is not available (found: ${names})` };
+  }
+
+  const wantName = normalizeRepoHint(repo).trim();
+  if (wantName) {
+    const hit = list.find((c) => normalizeRepoHint(c.name).trim() === wantName);
+    return hit
+      ? pick(hit, 'plan')
+      : { error: `Plan targets repo "${String(repo).trim()}" but this session's folders hold: ${names}` };
+  }
+
+  if (list.length === 0) return { repoRoot: '', baseBranch: '', name: '', source: 'none', ambiguous: false };
+
+  // Longest mentioned name wins, so "Relie core" picks relie-core over relie. Whole words only.
+  const hint = normalizeRepoHint(hintText);
+  const scored = list
+    .map((c) => {
+      const n = normalizeRepoHint(c.name).trim();
+      return { c, score: n && hint.includes(` ${n} `) ? n.length : 0 };
+    })
+    .sort((a, b) => b.score - a.score);
+  if (scored[0].score > 0) {
+    return pick(scored[0].c, 'title', scored.length > 1 && scored[1].score === scored[0].score);
+  }
+  return pick(list[0], 'default', list.length > 1);
+}
+
+/** Back-compat helper: `{ repoRoot, baseBranch }` guessed from `hintText` among `candidateDirs`. */
+export async function detectGitRepo(candidateDirs, hintText = '') {
+  const res = chooseBatchRepo(await listRepoCandidates(candidateDirs), { hintText });
+  return { repoRoot: res.repoRoot ?? '', baseBranch: res.baseBranch ?? '' };
 }
 
 function worktreeRootFor(repoRoot, workspace) {
@@ -635,6 +694,55 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     }
   }
 
+  /** Hint text for repo guessing: title, expected result, and every task's title + prompt. */
+  function repoHintText(body) {
+    const tasks = Array.isArray(body?.tasks) ? body.tasks : [];
+    return [body?.title ?? '', body?.expectedResult ?? '', ...tasks.map((t) => `${t?.title ?? ''} ${t?.prompt ?? ''}`)].join('\n');
+  }
+
+  /** The plan-declared repo: `body.repo`, else the repo most tasks name (`task.repo`). */
+  function declaredRepo(body) {
+    const own = String(body?.repo ?? '').trim();
+    if (own) return own;
+    const counts = new Map();
+    for (const t of Array.isArray(body?.tasks) ? body.tasks : []) {
+      const r = String(t?.repo ?? '').trim();
+      if (r) counts.set(r, (counts.get(r) ?? 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? '';
+  }
+
+  async function resolveBatchRepo(body = {}) {
+    const candidates = await listRepoCandidates(resolveCandidateDirs(body));
+    const explicitRoot = String(body?.repoRoot ?? '').trim();
+    // An explicit path outside the session's folders is still fine if it is a git repo.
+    if (explicitRoot && !candidates.some((c) => sameRepoPath(c.repoRoot, explicitRoot))) {
+      for (const extra of await listRepoCandidates([explicitRoot])) {
+        if (!candidates.some((c) => sameRepoPath(c.repoRoot, extra.repoRoot))) candidates.push(extra);
+      }
+    }
+    const choice = chooseBatchRepo(candidates, {
+      repoRoot: explicitRoot,
+      repo: declaredRepo(body),
+      hintText: repoHintText(body),
+    });
+    return { ...choice, candidates };
+  }
+
+  /** What `startBatch(body)` would branch, without creating anything (for the approval UI). */
+  async function previewBatchRepo(body = {}) {
+    const res = await resolveBatchRepo(body);
+    return {
+      repoRoot: res.repoRoot ?? '',
+      name: res.name ?? '',
+      baseBranch: res.baseBranch ?? '',
+      source: res.source ?? (res.error ? 'error' : 'none'),
+      ambiguous: Boolean(res.ambiguous),
+      ...(res.error ? { error: res.error } : {}),
+      candidates: res.candidates.map(({ name, repoRoot, baseBranch }) => ({ name, repoRoot, baseBranch })),
+    };
+  }
+
   async function startBatch(body = {}) {
     const tasksInput = Array.isArray(body?.tasks) ? body.tasks : [];
     if (tasksInput.length === 0) {
@@ -660,9 +768,9 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
 
     const title = String(body.title ?? '').trim() || (goalId != null ? `Goal #${goalId} batch` : 'Batch run');
     const expectedResult = String(body.expectedResult ?? '').trim() || null;
-    const candidateDirs = resolveCandidateDirs(body);
-    const hintText = [title, ...tasksInput.map((t) => `${t?.title ?? ''} ${t?.prompt ?? ''}`)].join('\n');
-    const { repoRoot, baseBranch } = await detectGitRepo(candidateDirs, hintText);
+    const target = await resolveBatchRepo(body);
+    if (target.error) throw new RelieApiError(target.error, 400);
+    const { repoRoot, baseBranch } = target;
 
     const batchId = createBatchRecord(db, {
       goalId,
@@ -1324,6 +1432,7 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     busy,
     recoverBatches,
     startBatch,
+    previewBatchRepo,
     cancelBatch,
     resolveBatch,
     mergeBatch,

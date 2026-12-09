@@ -96,6 +96,7 @@ const ROUTES = [
 
   ['GET', '/api/batches', async ({ api, url }) => ({ batches: await api.listBatches(url.searchParams.get('goalId')) })],
   ['POST', '/api/batches', ({ api, body }) => api.startBatch(body ?? {})],
+  ['POST', '/api/batches/preview-repo', ({ api, body }) => api.previewBatchRepo(body ?? {})],
   ['GET', /^\/api\/batches\/([^/]+)$/, async ({ api }, [id]) => ({ batch: await api.getBatch(id) })],
   ['POST', /^\/api\/batches\/([^/]+)\/merge$/, ({ api }, [id]) => api.mergeBatch(id)],
   ['POST', /^\/api\/batches\/([^/]+)\/pr$/, ({ api }, [id]) => api.openBatchPr(id)],

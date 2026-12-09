@@ -71,6 +71,7 @@ const {
   batchBadgeInfo,
   buildBatchManifest,
   buildLaunchPayload,
+  describeRepoTarget,
   formatDiffLineClass,
   groupTasksByWave,
   isPushGate,
@@ -382,10 +383,23 @@ describe('openBatchModal', () => {
       plan,
       doc,
       call: async (path, body, method) => {
+        if (path === '/api/batches/preview-repo') {
+          return {
+            repoRoot: 'C:/repos/relie-core',
+            name: 'relie-core',
+            baseBranch: 'main',
+            source: 'plan',
+            ambiguous: false,
+            candidates: [{ name: 'relie-core', repoRoot: 'C:/repos/relie-core', baseBranch: 'main' }],
+          };
+        }
         calls.push({ path, body, method });
         return {
           batch: {
             id: 44,
+            repoRoot: 'C:/repos/relie-core',
+            baseBranch: 'main',
+            integrationBranch: 'feature/web-modals',
             goalId: 12,
             title: 'Batch 02: Web Modals',
             status: 'running',
@@ -419,6 +433,10 @@ describe('openBatchModal', () => {
     assert.match(text, /Batch & gate modals render cleanly/);
     assert.match(text, /node --test test\/web-batch-modal\.test\.mjs/);
 
+    await modal.ready;
+    assert.match(collectText(modal.dialog), /branches relie-core @ main/);
+    assert.match(collectText(modal.dialog), /from plan/);
+
     const approveBtn = findAll(modal.dialog, (n) => hasClass(n, 'batch-approval-btn'))[0];
     assert.ok(approveBtn, 'Approve & Launch Sessions button should exist');
     assert.ok(findButton(modal.actionsEl, 'Launch Plan'), 'Launch Plan action should exist');
@@ -431,6 +449,7 @@ describe('openBatchModal', () => {
     assert.equal(calls[0].path, '/api/batches');
     assert.equal(calls[0].body.goalId, 12);
     assert.deepEqual(calls[0].body.proposalIdsToConsume, [51, 52]);
+    assert.equal(calls[0].body.repoRoot, undefined, 'a plan-resolved repo is not pinned unless the user picks one');
     assert.equal(calls[0].body.tasks.length, 2);
     assert.deepEqual(actionsLog, [{ name: 'launch', id: 44 }]);
 
@@ -438,6 +457,9 @@ describe('openBatchModal', () => {
     assert.ok(findButton(modal.actionsEl, 'Cancel'));
     assert.ok(findButton(modal.actionsEl, 'Merge'));
     assert.match(collectText(modal.dialog), /Launched Batch #44/);
+    // Launched batches show the repo they actually branched.
+    assert.match(collectText(modal.elements.manifest), /relie-core/);
+    assert.match(collectText(modal.header), /relie-core/);
 
     modal.close();
   });
@@ -628,7 +650,7 @@ describe('openBatchModal', () => {
     });
 
     await modal.ready;
-    assert.deepEqual(fetched, ['/api/models']);
+    assert.deepEqual(fetched.sort(), ['/api/batches/preview-repo', '/api/models']);
 
     // Initial task route badges reflect planned engine/model.
     // While editing, each task shows a joined engine│model picker (route on its dataset);
@@ -850,5 +872,88 @@ describe('batch-modal.css', () => {
     ]) {
       assert.ok(css.includes(selector), `Expected ${selector} in web/public/batch-modal.css`);
     }
+  });
+});
+
+describe('batch modal target repository', () => {
+  const plan = () => ({
+    id: 'plan:sess-r',
+    status: 'draft',
+    title: 'Goal #161: Relie core - web',
+    tasks: [{ id: 'pt-1', proposalId: 9, wave: 1, title: 'Task 1', status: 'planned' }],
+  });
+  const candidates = [
+    { name: 'relie', repoRoot: 'C:/repos/relie', baseBranch: 'main' },
+    { name: 'relie-core', repoRoot: 'C:/repos/relie-core', baseBranch: 'main' },
+  ];
+
+  it('describeRepoTarget blocks ambiguous guesses and preview errors, not plan-declared repos', () => {
+    assert.equal(describeRepoTarget({ loading: true }).blocking, true);
+    assert.equal(describeRepoTarget({ failed: true }).blocking, false);
+    const fromPlan = describeRepoTarget({ preview: { ...candidates[1], source: 'plan', candidates } });
+    assert.equal(fromPlan.name, 'relie-core');
+    assert.equal(fromPlan.blocking, false);
+    const guess = describeRepoTarget({ preview: { ...candidates[0], source: 'default', ambiguous: true, candidates } });
+    assert.equal(guess.blocking, true);
+    assert.match(guess.warning, /pick the right one/);
+    const picked = describeRepoTarget({ preview: { ...candidates[0], source: 'default', ambiguous: true, candidates }, selectedRoot: 'C:/repos/relie-core' });
+    assert.equal(picked.blocking, false);
+    assert.equal(picked.name, 'relie-core');
+    assert.equal(picked.source, 'selected');
+    const err = describeRepoTarget({ preview: { error: 'Plan targets repo "x"', source: 'error', candidates } });
+    assert.equal(err.blocking, true);
+  });
+
+  it('disables launch on an ambiguous guess until a repo is picked, then sends repoRoot', async () => {
+    const doc = createMockDocument();
+    const posts = [];
+    const modal = openBatchModal({
+      plan: plan(),
+      doc,
+      fetchJson: async (path) => {
+        if (path === '/api/batches/preview-repo') {
+          return { ...candidates[0], source: 'default', ambiguous: true, candidates };
+        }
+        return {};
+      },
+      call: async (path, body) => {
+        posts.push({ path, body });
+        return { id: 5 };
+      },
+    });
+    await modal.ready;
+    assert.equal(findButton(modal.actionsEl, 'Launch Plan').disabled, true);
+    assert.equal(findAll(modal.dialog, (n) => hasClass(n, 'batch-approval-btn'))[0].disabled, true);
+    assert.match(collectText(modal.dialog), /Guessed among 2 repos/);
+
+    const sel = findAll(modal.dialog, (n) => hasClass(n, 'batch-repo-select'))[0];
+    assert.deepEqual(sel.childNodes.map((o) => o.value), ['', 'C:/repos/relie', 'C:/repos/relie-core']);
+    sel.value = 'C:/repos/relie-core';
+    sel.listeners.change[0]({ target: sel });
+
+    assert.equal(findButton(modal.actionsEl, 'Launch Plan').disabled, false);
+    assert.match(collectText(modal.dialog), /branches relie-core @ main/);
+    findButton(modal.actionsEl, 'Launch Plan').listeners.click[0]();
+    await flush();
+    assert.equal(posts[0].path, '/api/batches');
+    assert.equal(posts[0].body.repoRoot, 'C:/repos/relie-core');
+    modal.close();
+  });
+
+  it('still allows launch when the preview endpoint is unavailable', async () => {
+    const doc = createMockDocument();
+    const modal = openBatchModal({
+      plan: plan(),
+      doc,
+      fetchJson: async (path) => {
+        if (path === '/api/batches/preview-repo') throw new Error('404');
+        return {};
+      },
+      call: async () => ({ id: 6 }),
+    });
+    await modal.ready;
+    assert.equal(findButton(modal.actionsEl, 'Launch Plan').disabled, false);
+    assert.match(collectText(modal.dialog), /detected at launch/);
+    modal.close();
   });
 });

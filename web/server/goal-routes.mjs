@@ -122,6 +122,12 @@ function applyPlanLaunchOverrides(draft, body) {
   if (body.autonomy === 'auto' || body.autonomy === 'manual') {
     next.autonomy = body.autonomy;
   }
+  if (typeof body.repoRoot === 'string' && body.repoRoot.trim()) {
+    next.repoRoot = body.repoRoot.trim();
+  }
+  if (typeof body.repo === 'string' && body.repo.trim()) {
+    next.repo = body.repo.trim();
+  }
   if (body.finish === 'pr' || body.finish === 'merge') {
     next.finish = body.finish;
   }
