@@ -185,7 +185,7 @@ export const WAVE_PLAN_RULE =
 export const LOOP_QUESTIONS_RULE =
   'If you are blocked on a human decision or need clarification before continuing, emit a `<loop-questions>` JSON block:\n' +
   '<loop-questions>\n' +
-  '{"summary":"Brief context for the human","questions":[{"id":"q1","text":"Question for the human?","options":["Option A","Option B"],"allowOther":true}]}\n' +
+  '{"summary":"Brief context for the human","questions":[{"id":"q1","text":"Question for the human?","options":["Option A","Option B"],"recommended":"Option A","allowOther":true}]}\n' +
   '</loop-questions>';
 
 export const BACKGROUND_PROCESS_TIMEOUT_RULE =

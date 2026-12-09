@@ -6,7 +6,7 @@ import { buildFlowGraph } from './lib/flow-graph.mjs';
 import { mountFlow } from './components/flow.mjs';
 import { openChatModal, openSpawnModal } from './components/chat-modal.mjs';
 import { renderApprovalCard } from './components/approval-card.mjs';
-import { ledgerCounts, renderLoopActivity, renderLoopPanel, stepLabel } from './components/loop-panel.mjs';
+import { activeStepIndex, ledgerCounts, renderLoopActivity, renderLoopPanel, stepLabel } from './components/loop-panel.mjs';
 import { describeLoopActivity } from './lib/loop-activity.mjs';
 import { openConfirmModal } from './components/modal.mjs';
 import { openBatchModal, openGateModal } from './components/batch-modal.mjs';
@@ -14,6 +14,7 @@ import { openConfigModal } from './components/config-modal.mjs';
 import { buildRequest, createOmnibar, loadDraft, saveDraft } from './components/omnibar.mjs';
 import { openPauseReviewModal } from './components/pause-review.mjs';
 import { buildCompletionSources } from './lib/completions.mjs';
+import { icon, projectIconFor } from './lib/sidebar-icons.mjs';
 import {
   GOAL_STATUS_FILTERS,
   elapsedLabel,
@@ -332,6 +333,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     flowExpanded: {},
     focus: 'left',
     filters: { project: 'all', status: 'active', grouped: true, query: '', ...(prefs.filters ?? {}) },
+    collapsed: Array.isArray(prefs.collapsed) ? prefs.collapsed : [],
     pins: [],
     unseen: [],
     goalDetail: null,
@@ -360,7 +362,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const st = store.getState();
     win?.localStorage?.setItem(
       'relie-web-prefs',
-      JSON.stringify({ leftMode: st.leftMode, filters: { ...st.filters, query: '' }, theme: st.theme, rightOpen: st.rightOpen }),
+      JSON.stringify({ leftMode: st.leftMode, filters: { ...st.filters, query: '' }, collapsed: st.collapsed ?? [], theme: st.theme, rightOpen: st.rightOpen }),
     );
   };
 
@@ -701,11 +703,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     store.setState({ draft, omniError: null });
   };
 
-  const openOmnibar = ({ goalId, type } = {}) => {
+  const openOmnibar = ({ goalId, type, project } = {}) => {
     const st = store.getState();
     const patch = {};
     if (goalId != null) Object.assign(patch, { type: 'session', goalId });
     else if (type) Object.assign(patch, { type, ...(type === 'session' ? {} : { goalId: null }) });
+    if (project !== undefined && goalId == null) patch.project = project;
     else if (st.draft.type === 'session' && st.draft.goalId == null) patch.goalId = st.selectedGoalId ?? null;
     updateDraft(patch);
     store.setState({ omniOpen: true, paletteOpen: false, omniError: null, omniMatchIndex: -1 });
@@ -810,10 +813,18 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   const openPauseReviewModalFor = (goal, detail = null) => {
     if (!goal) return null;
     closeActiveModal();
+    // Checkpoint context for the modal header/strip: "step 2/4" and the step that just finished.
+    const ledger = Array.isArray(detail?.loop?.ledger) ? detail.loop.ledger.filter((item) => !item.retired) : [];
+    const activeIdx = activeStepIndex(ledger);
+    const doneBefore = ledger.slice(0, activeIdx === -1 ? ledger.length : activeIdx).filter((item) => item.status === 'done');
+    const lastDone = doneBefore[doneBefore.length - 1];
     const initialPause = {
       goalId: goal.id,
       goalTitle: goalTitle(goal),
       loopName: detail?.loop?.name ?? null,
+      stepLabel: detail?.loop ? stepLabel(detail.loop, ledger) : null,
+      stepTitle: activeIdx >= 0 ? (ledger[activeIdx].title || ledger[activeIdx].key || null) : null,
+      lastDoneStep: lastDone ? lastDone.title || lastDone.key || null : null,
       reason: detail?.loop?.state?.pauseReason ?? detail?.blockedReason ?? '',
       sessionId: detail?.loop?.coordinatorSessionId ?? detail?.loop?.state?.sessionId ?? null,
       isCauseSession: false,
@@ -1017,6 +1028,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   const searchInput = h('input', {
     class: 'search-input',
     placeholder: 'Filter…  ( / )',
+    'aria-label': 'Filter goals and sessions',
     onInput: (e) => store.setState((p) => ({ filters: { ...p.filters, query: e.target.value } })),
     onKeydown: (e) => {
       if (e.key === 'Escape' || e.key === 'Enter') {
@@ -1134,8 +1146,11 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   };
 
   const leftScroll = h('div', { class: 'left-scroll' }, regions.leftList);
-  const leftPane = h('nav', { class: 'pane-left', 'aria-label': 'Goals and sessions' }, regions.leftHead, searchInput, leftScroll, regions.leftFoot);
-  const centerPane = h('section', { class: 'flow-pane', 'aria-label': 'Orchestration pipeline' }, regions.flowHead, regions.flowToolbar, regions.flowQuickBar, regions.flowEmpty, regions.flowHost);
+  const searchField = h('label', { class: 'search-field' }, icon('search', { size: 14, className: 'search-icon' }), searchInput);
+  const leftPane = h('nav', { class: 'pane-left', 'aria-label': 'Goals and sessions' }, regions.leftHead, searchField, leftScroll, regions.leftFoot);
+  // The toolbar floats over the canvas (top-right), so it shares a positioned stage with the graph.
+  const flowStage = h('div', { class: 'flow-stage' }, regions.flowHost, regions.flowToolbar);
+  const centerPane = h('section', { class: 'flow-pane', 'aria-label': 'Orchestration pipeline' }, regions.flowHead, regions.flowQuickBar, regions.flowEmpty, flowStage);
   const rightPane = h('aside', { class: 'side-out', 'aria-label': 'Outputs and activity' }, regions.rightHead, regions.rightOutputs, regions.rightActivity);
 
   const shell = h('div', { class: 'shell-grid' }, regions.header, leftPane, centerPane, rightPane);
@@ -1275,10 +1290,30 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   };
 
   const goalVisible = (st) => filterGoals(st.goals, st.filters);
+  const goalTreeOpts = (st) => ({
+    grouped: st.filters.grouped && st.filters.project === 'all',
+    projects: st.projects ?? [],
+    collapsed: st.collapsed ?? [],
+    includeEmpty: !String(st.filters.query ?? '').trim(),
+  });
   const leftOrder = (st) =>
-    st.leftMode === 'goals'
-      ? goalRows(goalVisible(st), st.pins, { grouped: st.filters.grouped && st.filters.project === 'all' }).order
-      : sessionRows(st.sessions, { query: st.filters.query }).order;
+    st.leftMode === 'goals' ? goalRows(goalVisible(st), st.pins, goalTreeOpts(st)).order : sessionRows(st.sessions, { query: st.filters.query }).order;
+  const toggleCollapsed = (key) => {
+    store.setState((p) => {
+      const cur = new Set(p.collapsed ?? []);
+      if (cur.has(key)) cur.delete(key);
+      else cur.add(key);
+      return { collapsed: [...cur] };
+    });
+    savePrefs();
+  };
+  /** All known project names: registered (non-archived) projects plus any used by goals. */
+  const knownProjects = (st) => {
+    const seen = new Map();
+    for (const p of st.projects ?? []) if (p?.name && !p.archived) seen.set(String(p.name).toLowerCase(), String(p.name));
+    for (const g of st.goals ?? []) if (g?.project && !seen.has(String(g.project).toLowerCase())) seen.set(String(g.project).toLowerCase(), String(g.project));
+    return [...seen.values()].sort((a, b) => a.localeCompare(b));
+  };
 
   const statusChip = (status, ts, opts) => h('span', { class: `status status-${statusTone(opts?.unseen ? 'done' : status)}` }, statusText(status, ts, opts));
   // A "working" goal with no live sessions is active but not actively running a session,
@@ -1332,31 +1367,43 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
             'Sessions',
             h('span', { class: 'tab-count' }, String((st.sessions ?? []).length)),
           ),
-          h('span', { class: 'tab-hint' }, 'm'),
+          h('kbd', { class: 'tab-hint', title: 'Switch Goals / Sessions (m)' }, 'm'),
         ),
         st.leftMode === 'goals'
           ? h(
               'div',
               { class: 'filter-row' },
               h(
-                'select',
-                { class: 'select', title: 'Project (p)', onChange: (e) => setFilter({ project: e.target.value }) },
-                ...projects.map((p) => h('option', { value: p, ...(p === st.filters.project ? { selected: true } : {}) }, p === 'all' ? 'All projects' : p)),
+                'div',
+                { class: 'select-wrap select-wrap--project' },
+                h(
+                  'select',
+                  { class: 'select', title: 'Project (p)', 'aria-label': 'Project filter', onChange: (e) => setFilter({ project: e.target.value }) },
+                  ...projects.map((p) => h('option', { value: p, ...(p === st.filters.project ? { selected: true } : {}) }, p === 'all' ? 'All projects' : p)),
+                ),
+                icon('chevron', { size: 14, className: 'select-chevron' }),
               ),
               h(
-                'select',
-                { class: 'select', title: 'Status (s)', onChange: (e) => setFilter({ status: e.target.value }) },
-                ...GOAL_STATUS_FILTERS.map((s) => h('option', { value: s, ...(s === st.filters.status ? { selected: true } : {}) }, s)),
+                'div',
+                { class: 'select-wrap select-wrap--status' },
+                h(
+                  'select',
+                  { class: 'select', title: 'Status (s)', 'aria-label': 'Status filter', onChange: (e) => setFilter({ status: e.target.value }) },
+                  ...GOAL_STATUS_FILTERS.map((s) => h('option', { value: s, ...(s === st.filters.status ? { selected: true } : {}) }, s)),
+                ),
+                icon('chevron', { size: 14, className: 'select-chevron' }),
               ),
               h(
                 'button',
                 {
                   type: 'button',
-                  class: ['btn', 'btn-small', st.filters.grouped ? 'is-on' : ''],
+                  class: ['group-toggle', st.filters.grouped ? 'is-on' : ''],
                   title: 'Group by project (g)',
+                  'aria-pressed': String(Boolean(st.filters.grouped)),
                   onClick: () => setFilter({ grouped: !st.filters.grouped }),
                 },
-                st.filters.grouped ? '▤ grouped' : '≡ flat',
+                icon(st.filters.grouped ? 'tree' : 'list', { size: 14 }),
+                st.filters.grouped ? 'grouped' : 'flat',
               ),
             )
           : null,
@@ -1381,40 +1428,96 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       for (const s of st.sessions ?? []) {
         if (s.goalId != null && unseen.has(s.id)) unseenByGoal.set(s.goalId, (unseenByGoal.get(s.goalId) ?? 0) + 1);
       }
-      rows = goalRows(visibleGoals, st.pins, { grouped: st.filters.grouped && st.filters.project === 'all' }).rows.map((row) => {
+      rows = goalRows(visibleGoals, st.pins, goalTreeOpts(st)).rows.map((row) => {
         if (row.type === 'header') {
-          return h('div', { class: ['group-header', row.isMain ? 'is-main' : ''] }, h('span', null, row.label), h('span', { class: 'tab-count' }, String(row.count)));
+          return h(
+            'div',
+            { class: ['group-header', row.isMain ? 'is-main' : ''] },
+            h(
+              'span',
+              { class: 'tree-label' },
+              row.isMain ? icon('chevron', { size: 12, className: 'tree-chevron' }) : null,
+              row.isMain ? icon('star', { size: 12, className: 'main-star' }) : null,
+              row.isMain ? 'MAIN' : row.label,
+            ),
+            h('span', { class: 'count-badge' }, String(row.count)),
+          );
+        }
+        if (row.type === 'category') {
+          return h(
+            'button',
+            {
+              type: 'button',
+              class: ['group-header', 'tree-category', row.collapsed ? 'is-collapsed' : ''],
+              'aria-expanded': String(!row.collapsed),
+              title: row.collapsed ? 'Expand category' : 'Collapse category',
+              onClick: () => toggleCollapsed(row.key),
+            },
+            h('span', { class: 'tree-label' }, icon('chevron', { size: 12, className: 'tree-chevron' }), row.label),
+            h('span', { class: 'tree-sub' }, `${row.count} project${row.count === 1 ? '' : 's'}`),
+          );
+        }
+        if (row.type === 'project') {
+          const pIcon = projectIconFor(row.project);
+          return h(
+            'div',
+            { class: ['tree-project', row.collapsed ? 'is-collapsed' : ''], dataset: { project: row.project ?? '' } },
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'tree-project-toggle',
+                'aria-expanded': String(!row.collapsed),
+                title: row.collapsed ? 'Expand project' : 'Collapse project',
+                onClick: () => toggleCollapsed(row.key),
+              },
+              icon('chevron', { size: 12, className: 'tree-chevron' }),
+              h('span', { class: ['project-icon', `tone-${pIcon.tone}`] }, icon(pIcon.icon, { size: 13 })),
+              h('span', { class: 'tree-project-name' }, row.label),
+              h('span', { class: 'tree-sub' }, `(${row.count})`),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'tree-add',
+                title: row.project ? `New goal in ${row.project}` : 'New goal without a project',
+                'aria-label': row.project ? `New goal in ${row.project}` : 'New goal without a project',
+                onClick: (e) => {
+                  e.stopPropagation();
+                  openOmnibar({ type: 'goal', project: row.project ?? null });
+                },
+              },
+              icon('plus', { size: 14 }),
+            ),
+          );
         }
         const g = row.goal;
         const pinned = pins.has(Number(g.id));
         const finished = unseenByGoal.get(g.id) ?? 0;
         const pendingApproval = approvalsByGoal.has(g.id);
         const loopStep = g.loop ? stepLabel(g.loop) : null;
+        const isPinCard = Boolean(row.pinned);
         return h(
           'div',
           {
-            class: ['goal-row', g.id === cursorId ? 'is-active' : '', isClosed(g.status) ? 'is-closed' : '', pendingApproval ? 'needs-attention' : ''],
+            class: [
+              'goal-row',
+              row.nested ? 'is-nested' : '',
+              isPinCard ? 'is-pin-card' : '',
+              g.id === cursorId ? 'is-active' : '',
+              isClosed(g.status) ? 'is-closed' : '',
+              pendingApproval ? 'needs-attention' : '',
+            ],
             dataset: { id: g.id },
             onClick: () => selectGoal(g.id),
             onDblclick: () => selectGoal(g.id, { focus: 'right' }),
           },
-          h(
-            'button',
-            {
-              type: 'button',
-              class: ['pin', pinned ? 'is-pinned' : ''],
-              title: pinned ? 'Unpin from MAIN (P)' : 'Pin to MAIN (P)',
-              onClick: (e) => {
-                e.stopPropagation();
-                void goalAction('pin', g);
-              },
-            },
-            pinned ? '★' : '☆',
-          ),
+          isPinCard ? h('span', { class: 'pin-star', 'aria-hidden': 'true' }, icon('star', { size: 13 })) : null,
           h(
             'div',
             { class: 'goal-main' },
-            h('div', { class: 'goal-title' }, h('span', { class: 'goal-id' }, `#${g.id}`), ' ', goalTitle(g)),
+            h('div', { class: 'goal-title' }, h('span', { class: 'goal-id' }, `#${g.id}`), h('span', { class: 'goal-name' }, goalTitle(g))),
             h(
               'div',
               { class: 'goal-meta' },
@@ -1425,15 +1528,30 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
               pendingApproval ? h('span', { class: 'chip chip-wait' }, 'needs you') : null,
               finished > 0 ? h('span', { class: 'chip chip-done' }, `✦ ${finished} finished`) : null,
               g.gates > 0 ? h('span', { class: 'chip chip-wait' }, `${g.gates} gate${g.gates === 1 ? '' : 's'}`) : null,
-              g.autopilot ? h('span', { class: 'chip', title: 'Autopilot on' }, 'auto') : null,
+              g.autopilot ? h('span', { class: 'chip chip-mono', title: 'Autopilot on' }, 'auto') : null,
             ),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: ['pin', pinned ? 'is-pinned' : ''],
+              title: pinned ? 'Unpin from MAIN (P)' : 'Pin to MAIN (P)',
+              'aria-label': pinned ? `Unpin goal #${g.id}` : `Pin goal #${g.id} to MAIN`,
+              'aria-pressed': String(pinned),
+              onClick: (e) => {
+                e.stopPropagation();
+                void goalAction('pin', g);
+              },
+            },
+            icon('pin', { size: 13 }),
           ),
         );
       });
     } else {
       rows = sessionRows(st.sessions, { query: st.filters.query }).rows.map((row) => {
         if (row.type === 'header') {
-          return h('div', { class: 'group-header' }, h('span', null, row.label), h('span', { class: 'tab-count' }, String(row.count)));
+          return h('div', { class: 'group-header' }, h('span', { class: 'tree-label' }, row.label), h('span', { class: 'count-badge' }, String(row.count)));
         }
         const s = row.session;
         return h(
@@ -1443,7 +1561,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
             dataset: { id: s.id },
             onClick: () => openSession(s.id),
           },
-          h('span', { class: 'pin' }, isRunning(s.status) ? '●' : '○'),
+          h('span', { class: ['session-dot', isRunning(s.status) ? 'is-live' : ''], 'aria-hidden': 'true' }),
           h(
             'div',
             { class: 'goal-main' },
@@ -1472,15 +1590,16 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         h(
           'div',
           { class: 'left-foot-actions' },
-          h('button', { type: 'button', class: 'btn btn-small', onClick: () => openPalette() }, 'Jump (Ctrl+P)'),
-          h('button', { type: 'button', class: 'btn btn-small', onClick: () => openOmnibar({ type: 'goal' }) }, '+ Add Goal'),
+          h('button', { type: 'button', class: 'foot-btn foot-btn--ghost', onClick: () => openPalette() }, 'Jump ', h('kbd', null, 'Ctrl+P')),
+          h('button', { type: 'button', class: 'foot-btn foot-btn--primary', onClick: () => openOmnibar({ type: 'goal' }) }, icon('plus', { size: 14 }), 'Add Goal'),
         ),
         h(
           'div',
-          { style: { marginTop: '4px' } },
-          st.leftMode === 'goals'
-            ? 'j/k move · Enter open · P pin · n new · a auto · m sessions · / filter'
-            : 'j/k move · Enter open · m goals · / filter',
+          { class: 'left-hints' },
+          ...(st.leftMode === 'goals'
+            ? [['j/k', 'move'], ['Enter', 'open'], ['P', 'pin'], ['n', 'new'], ['a', 'auto'], ['m', 'sessions'], ['/', 'filter']]
+            : [['j/k', 'move'], ['Enter', 'open'], ['m', 'goals'], ['/', 'filter']]
+          ).map(([k, label]) => h('span', { class: 'hint' }, h('kbd', null, k), ` ${label}`)),
         ),
       ),
     );
@@ -1686,30 +1805,58 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
               h(
                 'div',
                 { class: 'flow-head-meta' },
-                h('h1', { class: 'flow-head-title', title: `#${g.id} ${goalTitle(g)}` }, h('span', { class: 'flow-head-id' }, `#${g.id}`), ` ${goalTitle(g)}`),
+                h(
+                  'div',
+                  { class: 'flow-head-title-row' },
+                  h('h1', { class: 'flow-head-title', title: `#${g.id} ${goalTitle(g)}` }, h('span', { class: 'flow-head-id' }, `#${g.id}`), ` ${goalTitle(g)}`),
+                  g.autopilot ? h('span', { class: 'flow-head-pill', title: 'Autopilot on' }, 'autopilot') : null,
+                ),
                 h(
                   'div',
                   { class: 'flow-head-sub' },
-                  h('span', { class: runningCount > 0 ? 'status-dot' : g.status === 'blocked' ? 'status-dot is-amber' : 'status-dot is-muted' }),
                   // Between loop sessions, say what the loop is doing instead of a static status.
                   headActivity?.busy
                     ? renderLoopActivity(h, headActivity, 'is-inline')
                     : h(
                         'span',
-                        { class: 'flow-head-status' },
-                        runningCount > 0
-                          ? `${runningCount} running · ${dSessions.length} session${dSessions.length === 1 ? '' : 's'}`
-                          : `${statusLabel(g.status)} · ${dSessions.length} session${dSessions.length === 1 ? '' : 's'}`,
+                        { class: ['flow-head-state', runningCount > 0 ? 'is-running' : g.status === 'blocked' ? 'is-blocked' : closed ? 'is-closed' : 'is-idle'] },
+                        h('span', { class: 'flow-head-state-dot', 'aria-hidden': 'true' }),
+                        runningCount > 0 ? `${runningCount} running` : statusLabel(g.status),
                       ),
-                  g.project ? h('span', { class: 'flow-head-sep', 'aria-hidden': 'true' }, '·') : null,
+                  h('span', { class: 'flow-head-sep', 'aria-hidden': 'true' }, '•'),
+                  h('span', { class: 'flow-head-status' }, `${dSessions.length} session${dSessions.length === 1 ? '' : 's'}`),
+                  g.project ? h('span', { class: 'flow-head-sep', 'aria-hidden': 'true' }, '•') : null,
                   g.project ? h('span', { class: 'flow-head-project' }, `@${g.project}`) : null,
-                  g.autopilot ? h('span', { class: 'chip chip-run chip-tight', title: 'Autopilot on' }, 'autopilot') : null,
                 ),
               ),
             ),
             h(
               'div',
               { class: 'flow-head-actions' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-small flow-head-side',
+                  title: 'Attach a side Q&A session to this goal',
+                  'aria-label': 'Attach Side Session',
+                  onClick: () => openSpawnForGoal(g, d),
+                },
+                svgIcon('add_comment', 14),
+                h('span', { class: 'flow-head-btn-label' }, 'Side session'),
+              ),
+              dPlans.length > 0
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      class: 'btn btn-small btn-warn-soft',
+                      title: 'Review engine/model configuration and launch batch plan',
+                      onClick: () => openPlanForReview(dPlans[0], g.id),
+                    },
+                    `Launch Plan${dPlans.length > 1 ? ` (${dPlans.length})` : ''}`,
+                  )
+                : null,
               !closed
                 ? h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction(paused ? 'resume' : 'pause', g) }, paused ? 'Resume' : 'Pause')
                 : h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction('reopen', g) }, 'Reopen'),
@@ -1750,82 +1897,40 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
           ),
     );
 
-    const legendDot = (cls) => h('span', { class: `status-dot ${cls}`, 'aria-hidden': 'true' });
-
+    // Floating canvas toolbar (top-right of the graph): layout reset and full-screen view.
+    regions.flowToolbar.style.display = g ? '' : 'none';
     mount(
       regions.flowToolbar,
       h(
         'div',
-        { class: 'header-row' },
+        { class: 'flow-toolbar-actions', role: 'toolbar', 'aria-label': 'Diagram tools' },
         h(
-          'div',
-          { class: 'flow-toolbar-left' },
-          h(
-            'div',
-            { class: 'flow-legend' },
-            h('span', { class: 'flow-legend-item is-cyan' }, legendDot(''), 'Batch'),
-            h('span', { class: 'flow-legend-item is-amber' }, legendDot('is-amber'), 'Approval Gate'),
-            h('span', { class: 'flow-legend-item is-azure' }, legendDot('is-azure'), 'Independent'),
-            h('span', { class: 'flow-legend-item is-violet' }, legendDot('is-violet'), 'Side Q&A'),
-          ),
+          'button',
+          {
+            type: 'button',
+            class: 'flow-tool-btn',
+            title: 'Auto layout',
+            'aria-label': 'Auto layout',
+            disabled: !g,
+            onClick: () => {
+              if (!g) return;
+              syncFlow(buildFlowGraph({ goal: g, detail: d, approvals: st.approvals, expanded: st.flowExpanded }), true);
+              toast('Layout reset');
+            },
+          },
+          svgIcon('account_tree', 14),
         ),
         h(
-          'div',
-          { class: 'flow-toolbar-actions' },
-          h(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-small btn-violet',
-              title: 'Attach a side Q&A session to this goal',
-              'aria-label': 'Attach Side Session',
-              disabled: !g,
-              onClick: () => g && openSpawnForGoal(g, d),
-            },
-            svgIcon('add_comment', 13),
-            'Side session',
-          ),
-          dPlans.length > 0
-            ? h(
-                'button',
-                {
-                  type: 'button',
-                  class: 'btn btn-small btn-primary',
-                  title: 'Review engine/model configuration and launch batch plan',
-                  onClick: () => openPlanForReview(dPlans[0], g.id),
-                },
-                `Launch Plan${dPlans.length > 1 ? ` (${dPlans.length})` : ''}`,
-              )
-            : null,
-          h('span', { class: 'flow-toolbar-divider', 'aria-hidden': 'true' }),
-          h(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-small btn-icon',
-              title: 'Auto layout',
-              'aria-label': 'Auto layout',
-              disabled: !g,
-              onClick: () => {
-                if (!g) return;
-                syncFlow(buildFlowGraph({ goal: g, detail: d, approvals: st.approvals, expanded: st.flowExpanded }), true);
-                toast('Layout reset');
-              },
-            },
-            svgIcon('account_tree', 14),
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-small btn-icon',
-              title: 'Expand diagram',
-              'aria-label': 'Expand Diagram',
-              disabled: !g,
-              onClick: () => regions.flowHost.querySelector?.('[data-flow-expand="true"]')?.click?.(),
-            },
-            svgIcon('open_in_full', 14),
-          ),
+          'button',
+          {
+            type: 'button',
+            class: 'flow-tool-btn',
+            title: 'Expand diagram',
+            'aria-label': 'Expand Diagram',
+            disabled: !g,
+            onClick: () => regions.flowHost.querySelector?.('[data-flow-expand="true"]')?.click?.(),
+          },
+          svgIcon('open_in_full', 14),
         ),
       ),
     );
@@ -1944,7 +2049,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
         h(
           'section',
-          { class: 'side-out-card' },
+          { class: 'side-out-card side-out-status' },
           h('div', { class: 'goal-progress' },
             h('div', { class: 'goal-progress-head' },
               h('span', { class: 'goal-progress-label' }, 'Status & Progress'),
@@ -2021,7 +2126,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
               ...batches.slice(0, 6).map((b) => {
                 const tasks = b.tasks ?? [];
                 const done = tasks.filter((t) => DONE_STATUSES.has(String(t.status ?? '').toLowerCase())).length;
-                const toneCls = isRunning(b.status) ? '' : DONE_STATUSES.has(String(b.status ?? '').toLowerCase()) ? 'is-emerald' : 'is-amber';
+                const toneCls = isRunning(b.status) ? '' : DONE_STATUSES.has(String(b.status ?? '').toLowerCase()) ? 'is-cyan' : 'is-amber';
                 return h(
                   'div',
                   {
@@ -2055,10 +2160,11 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
           ...(sessions.length
             ? sessions.slice(0, 6).map((s) => {
                 const needsYou = approvalSessions.has(s.id);
+                const tone = needsYou ? 'amber' : isRunning(s.status) ? 'azure' : DONE_STATUSES.has(String(s.status ?? '').toLowerCase()) ? 'emerald' : 'muted';
                 return h(
                   'div',
                   {
-                    class: ['side-out-item', 'is-clickable', needsYou ? 'needs-attention' : ''],
+                    class: ['side-out-item', 'side-out-session', `is-tone-${tone}`, 'is-clickable', needsYou ? 'needs-attention' : ''],
                     onClick: () => openChatModalForSession(s.id),
                   },
                   h(
@@ -2376,7 +2482,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     if (changed('header', st.connected, st.error, st.leftOpen, st.rightOpen, st.theme, st.approvals, st.goals, st.sessions, st.selectedGoalId)) {
       renderHeader(st);
     }
-    if (changed('left', st.goals, st.sessions, st.pins, st.unseen, st.approvals, st.filters, st.leftMode, st.selectedGoalId, st.selectedSessionId, st.leftOpen, st.focus, st.goalDetail)) {
+    if (changed('left', st.goals, st.projects, st.collapsed, st.sessions, st.pins, st.unseen, st.approvals, st.filters, st.leftMode, st.selectedGoalId, st.selectedSessionId, st.leftOpen, st.focus, st.goalDetail)) {
       renderLeft(st);
     }
     shell.classList?.toggle('right-closed', !st.rightOpen);
@@ -2386,12 +2492,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy, st.worker, st.editingContextGoalId, st.editingSpecGoalId, st.editingNoteId, st.showAllNotes, st.savingGoalField)) {
       renderRight(st);
     }
-    if (changed('omni', st.omniOpen, st.draft, st.models, st.loops, st.completionSources, st.omniSending, st.omniError, st.omniMatchIndex, st.omniOpen ? st.goals : null, st.selectedGoalId)) {
+    if (changed('omni', st.omniOpen, st.draft, st.models, st.loops, st.completionSources, st.omniSending, st.omniError, st.omniMatchIndex, st.omniOpen ? st.goals : null, st.omniOpen ? st.projects : null, st.selectedGoalId)) {
       omnibar.render({
         open: st.omniOpen,
         draft: st.draft,
         goals: st.goals,
-        projects: projectOptions(st.goals ?? []).filter((p) => p !== 'all' && p !== '(none)'),
+        projects: knownProjects(st),
         models: st.models,
         loops: st.loops,
         completionSources: st.completionSources ?? { slash: [], at: [] },
@@ -2592,7 +2698,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     else if (g) selectGoal(Number(g[1]));
     else {
       const st = store.getState();
-      const first = goalRows(filterGoals(st.goals, st.filters), st.pins, { grouped: st.filters.grouped }).order[0];
+      const first = goalRows(filterGoals(st.goals, st.filters), st.pins, goalTreeOpts(st)).order[0];
       if (first) selectGoal(first.id);
     }
   });

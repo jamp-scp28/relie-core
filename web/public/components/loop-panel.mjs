@@ -107,7 +107,11 @@ function renderNotes(h, notes) {
   );
 }
 
-function renderStep(h, item, index, active, handlers) {
+/**
+ * One checklist row. The active step expands into a highlighted card; when the loop is paused on
+ * it, `checkpoint` (reason + Review pause button) renders inside that card.
+ */
+function renderStep(h, item, index, active, handlers, checkpoint = null) {
   const status = item.status || 'pending';
   return h(
     'li',
@@ -117,13 +121,14 @@ function renderStep(h, item, index, active, handlers) {
         `is-${status}`,
         item.retired ? 'is-retired' : '',
         active ? 'is-active' : '',
+        checkpoint ? 'is-checkpoint' : '',
         item.source === 'orchestrator' ? 'is-added' : '',
       ],
     },
     h(
       'div',
       { class: 'loop-panel-step-head' },
-      h('span', { class: 'loop-panel-step-icon', 'aria-hidden': 'true' }, STATUS_ICON[status] ?? '○'),
+      h('span', { class: 'loop-panel-step-icon', 'aria-hidden': 'true' }, checkpoint ? 'Ⅱ' : STATUS_ICON[status] ?? '○'),
       h(
         'span',
         { class: 'loop-panel-step-title', title: item.prompt || '' },
@@ -133,6 +138,7 @@ function renderStep(h, item, index, active, handlers) {
       h('span', { class: 'loop-panel-status' }, active && status === 'pending' ? 'next' : status.replace(/_/g, ' ')),
     ),
     item.summary ? h('div', { class: 'loop-panel-summary' }, item.summary) : null,
+    checkpoint,
     renderSubtasks(h, item.subtasks),
     renderNotes(h, item.notes),
     renderRefs(h, item.refs, handlers),
@@ -233,6 +239,32 @@ export function renderLoopActivity(h, activity, extraClass = '') {
   );
 }
 
+const PHASE_PILL = {
+  running: { icon: '●', label: 'Running' },
+  paused: { icon: 'Ⅱ', label: 'Awaiting input' },
+  finished: { icon: '✓', label: 'Finished' },
+  closed: { icon: '■', label: 'Closed' },
+};
+
+/** Segmented step bar: one segment per live step, coloured by its status. */
+function renderSegments(h, ledger, active, pct) {
+  const live = ledger.map((item, i) => ({ item, i })).filter(({ item }) => !item.retired);
+  return h(
+    'div',
+    {
+      class: 'loop-panel-segments',
+      role: 'progressbar',
+      'aria-valuenow': String(pct),
+      'aria-valuemin': '0',
+      'aria-valuemax': '100',
+      style: { gridTemplateColumns: `repeat(${Math.max(live.length, 1)}, minmax(0, 1fr))` },
+    },
+    live.map(({ item, i }) =>
+      h('span', { class: ['loop-panel-seg', `is-${item.status || 'pending'}`, i === active ? 'is-current' : ''], title: item.title || item.key || '' }),
+    ),
+  );
+}
+
 export function renderLoopPanel(h, { loop = null, loops = null, busy = false, closed = false, activity = null } = {}, handlers = {}) {
   if (!loop) return renderAttach(h, loops, busy, handlers.onAttach, handlers.onManageLoops);
 
@@ -247,14 +279,28 @@ export function renderLoopPanel(h, { loop = null, loops = null, busy = false, cl
     h('button', { type: 'button', class: ['btn', 'btn-small', extra], disabled: Boolean(busy), onClick: () => onClick?.() }, label);
 
   const reason = String(loop.state?.pauseReason ?? '').trim();
+  const reviewHandler = handlers.onReviewPause ?? handlers.onResume;
+  // A pause on a known step renders as a checkpoint inside that step; otherwise as a banner.
+  const inlineCheckpoint = paused && active !== -1;
   let banner = null;
   if (phase === 'finished') {
     banner = h('div', { class: 'loop-panel-finished' }, `✓ Loop finished — close the goal to wrap up.${reason ? ` ${reason}` : ''}`);
-  } else if (paused) {
+  } else if (paused && !inlineCheckpoint) {
     banner = h('div', { class: 'loop-panel-reason' }, `Paused: ${reason || 'no reason recorded'}`);
   }
+  const checkpoint = inlineCheckpoint
+    ? h(
+        'div',
+        { class: 'loop-panel-checkpoint' },
+        h('p', { class: 'loop-panel-reason' }, `Paused: ${reason || 'no reason recorded'}`),
+        // The Review pause dialog holds the answers and the Resume controls, so a paused loop needs
+        // no separate Resume button here (the header's Resume still resumes in one click).
+        h('div', { class: 'loop-panel-checkpoint-actions' }, button('Review pause', reviewHandler, 'btn-primary')),
+      )
+    : null;
 
   const manageBtn = renderManageLoopsButton(h, handlers.onManageLoops);
+  const detachBtn = () => button('Detach', handlers.onDetach, 'btn-quiet-danger');
   let actions;
   if (phase === 'closed') {
     actions = h('div', { class: 'loop-panel-closed faint' }, 'Goal closed — loop history kept for reference.');
@@ -262,24 +308,31 @@ export function renderLoopPanel(h, { loop = null, loops = null, busy = false, cl
     actions = h(
       'div',
       { class: 'loop-panel-actions' },
-      handlers.onComplete ? button('Close goal', handlers.onComplete, 'btn-primary') : null,
-      button('Resume…', handlers.onResume),
-      button('Detach', handlers.onDetach, 'btn-danger'),
-      manageBtn,
+      h(
+        'div',
+        { class: 'loop-panel-actions-main' },
+        handlers.onComplete ? button('Close goal', handlers.onComplete, 'btn-primary') : null,
+        button('Resume…', handlers.onResume),
+        manageBtn,
+      ),
+      detachBtn(),
     );
   } else {
     actions = h(
       'div',
       { class: 'loop-panel-actions' },
-      // The Review pause dialog holds the answers and the Resume controls, so a paused loop needs
-      // no separate Resume button here (the header's Resume still resumes in one click).
-      paused
-        ? button('Review pause', handlers.onReviewPause ?? handlers.onResume, 'btn-primary')
-        : button('Pause', handlers.onPause),
-      button('Detach', handlers.onDetach, 'btn-danger'),
-      manageBtn,
+      h(
+        'div',
+        { class: 'loop-panel-actions-main' },
+        paused ? (inlineCheckpoint ? null : button('Review pause', reviewHandler, 'btn-primary')) : button('Pause', handlers.onPause),
+        manageBtn,
+      ),
+      detachBtn(),
     );
   }
+
+  const pill = PHASE_PILL[phase] ?? PHASE_PILL.running;
+  const progressHint = paused ? 'checkpoint active' : phase === 'finished' ? 'all steps reached' : phase === 'closed' ? 'history' : activity?.busy ? 'working' : 'in progress';
 
   return h(
     'section',
@@ -294,27 +347,45 @@ export function renderLoopPanel(h, { loop = null, loops = null, busy = false, cl
     },
     h(
       'div',
-      { class: 'loop-panel-head' },
-      h('div', { class: 'card-title' }, 'Loop'),
-      step ? h('span', { class: 'loop-panel-count' }, step) : null,
-    ),
-    h(
-      'div',
-      { class: 'loop-panel-head' },
-      h('span', { class: 'loop-panel-name' }, loop.name || 'Unknown loop'),
-      total ? h('span', { class: 'loop-panel-count' }, `${done}/${total} done`) : null,
+      { class: 'loop-panel-top' },
+      h(
+        'div',
+        { class: 'loop-panel-titles' },
+        h(
+          'div',
+          { class: 'loop-panel-kicker' },
+          h('span', { class: 'card-title' }, 'Loop'),
+          step ? h('span', { class: 'loop-panel-sep', 'aria-hidden': 'true' }, '•') : null,
+          step ? h('span', { class: 'loop-panel-count' }, step) : null,
+        ),
+        h('span', { class: 'loop-panel-name' }, loop.name || 'Unknown loop'),
+      ),
+      h('span', { class: ['loop-panel-phase', `is-${phase}`] }, h('span', { class: 'loop-panel-phase-icon', 'aria-hidden': 'true' }, pill.icon), pill.label),
     ),
     total
       ? h(
           'div',
-          { class: 'goal-progress-track', role: 'progressbar', 'aria-valuenow': String(pct), 'aria-valuemin': '0', 'aria-valuemax': '100' },
-          h('div', { class: 'goal-progress-fill', style: { width: `${pct}%` } }),
+          { class: 'loop-panel-progress' },
+          renderSegments(h, ledger, phase === 'closed' ? -1 : active, pct),
+          h(
+            'div',
+            { class: 'loop-panel-progress-meta' },
+            h('span', { class: 'loop-panel-count' }, `${done}/${total} done`),
+            h('span', { class: 'loop-panel-progress-hint' }, progressHint),
+          ),
         )
       : null,
     banner,
     paused || phase === 'finished' || phase === 'closed' ? null : renderLoopActivity(h, activity),
     ledger.length
-      ? h('ol', { class: 'loop-panel-steps' }, ledger.map((item, i) => renderStep(h, item, i, phase !== 'closed' && i === active, handlers)))
+      ? h(
+          'ol',
+          { class: 'loop-panel-steps' },
+          ledger.map((item, i) => {
+            const isActive = phase !== 'closed' && i === active;
+            return renderStep(h, item, i, isActive, handlers, isActive && inlineCheckpoint ? checkpoint : null);
+          }),
+        )
       : h('div', { class: 'faint' }, 'This loop has no steps yet.'),
     actions,
   );

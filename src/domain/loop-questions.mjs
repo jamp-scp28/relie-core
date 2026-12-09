@@ -37,8 +37,25 @@ function normalizeQuestion(raw, idx) {
     : [];
 
   const allowOther = typeof raw.allowOther === 'boolean' ? raw.allowOther : true;
+  const out = { id, text, options, allowOther };
 
-  return { id, text, options, allowOther };
+  // Optional extras for richer UIs; only present when the agent sent them, so the plain shape is unchanged.
+  const clean = (v) => (typeof v === 'string' ? v.trim() : '');
+  const descriptions = Array.isArray(raw.options)
+    ? raw.options
+        .filter((opt) => (typeof opt === 'string' ? opt.trim() : opt && typeof opt === 'object' && clean(opt.label ?? opt.text ?? opt.value)))
+        .map((opt) => (opt && typeof opt === 'object' ? clean(opt.description ?? opt.hint) : ''))
+    : [];
+  if (descriptions.some(Boolean)) out.optionDescriptions = descriptions;
+  const flagged = Array.isArray(raw.options)
+    ? raw.options.find((opt) => opt && typeof opt === 'object' && (opt.recommended === true || opt.suggested === true))
+    : null;
+  const recommended = clean(raw.recommended ?? raw.suggested) || (flagged ? clean(flagged.label ?? flagged.text ?? flagged.value) : '');
+  if (recommended && options.includes(recommended)) out.recommended = recommended;
+  const hint = clean(raw.hint);
+  if (hint) out.hint = hint;
+
+  return out;
 }
 
 /**

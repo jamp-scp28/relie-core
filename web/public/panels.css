@@ -1,0 +1,489 @@
+/*
+ * Center + right panel overhaul: goal header, floating diagram toolbar, Status & Progress card,
+ * the loop checkpoint card and session rows. Loaded after layout.css/flow.css so it refines them;
+ * every colour comes from the theme tokens in app.css, so navy and light themes both work.
+ */
+
+/* ---------- center: goal header ---------- */
+.flow-pane {
+  padding: 0;
+  gap: 0;
+}
+.flow-head {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--color-line);
+}
+.flow-head-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-md);
+  background: var(--color-card);
+  color: var(--color-azure-container);
+}
+.flow-head-meta {
+  gap: 2px;
+}
+.flow-head-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.flow-head-title {
+  font-size: 15px;
+  line-height: 20px;
+}
+.flow-head-id {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  margin-right: 2px;
+}
+.flow-head-pill {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: var(--radius-full);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 16px;
+  color: var(--color-emerald);
+  background: var(--color-ok-soft);
+  border: 1px solid var(--color-ok-line);
+}
+.flow-head-sub {
+  gap: 6px;
+  font-size: 11px;
+  line-height: 15px;
+}
+.flow-head-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
+  color: var(--color-muted);
+  flex: none;
+}
+.flow-head-state-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: currentColor;
+}
+.flow-head-state.is-running { color: var(--color-emerald); }
+.flow-head-state.is-blocked { color: var(--color-apricot); }
+.flow-head-state.is-closed { color: var(--color-faint); }
+.flow-head-state.is-running .flow-head-state-dot {
+  box-shadow: 0 0 0 3px var(--color-ok-soft);
+}
+.flow-head-actions {
+  gap: 8px;
+}
+.flow-head-actions .btn {
+  height: 30px;
+}
+.flow-head-side svg {
+  color: var(--color-violet-text);
+}
+.btn.btn-warn-soft {
+  color: var(--color-apricot);
+  background: var(--color-apricot-soft);
+  border-color: var(--color-apricot-line);
+}
+.btn.btn-warn-soft:hover:not(:disabled) {
+  border-color: var(--color-apricot);
+}
+@media (max-width: 1280px) {
+  .flow-head-btn-label { display: none; }
+}
+
+.flow-quick-slot:not(:empty) > .flow-quick-bar {
+  margin: 10px 16px 0;
+}
+
+/* ---------- center: canvas stage + floating toolbar ---------- */
+.flow-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.flow-stage > .flow-host {
+  flex: 1;
+}
+.flow-stage .flow-canvas {
+  border: 0;
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+}
+.flow-stage > .flow-toolbar {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 6;
+  display: block;
+}
+.flow-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-sheet) 92%, transparent);
+  border: 1px solid var(--color-line);
+  box-shadow: 0 10px 24px -14px rgba(0, 0, 0, 0.6);
+}
+.flow-tool-btn {
+  appearance: none;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-muted);
+  cursor: pointer;
+  transition: background-color var(--ease-state), color var(--ease-state);
+}
+.flow-tool-btn:hover:not(:disabled) {
+  background: var(--color-card);
+  color: var(--color-ink);
+}
+.flow-tool-btn:focus-visible {
+  outline: 2px solid var(--color-azure);
+  outline-offset: 1px;
+}
+.flow-tool-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* ---------- right: panel shell ---------- */
+.side-out {
+  padding: 14px;
+  gap: 12px;
+}
+.side-out-kicker {
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--color-faint);
+}
+.side-out-title {
+  font-size: 14px;
+  line-height: 20px;
+  margin-top: 2px;
+}
+.side-out-collapse {
+  color: var(--color-faint);
+}
+.side-out-card {
+  background: color-mix(in srgb, var(--color-paper) 70%, transparent);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  gap: 10px;
+}
+.side-out .card-title {
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--color-faint);
+  margin-bottom: 0;
+}
+
+/* Status & Progress */
+.side-out-status .goal-progress {
+  gap: 8px;
+}
+.side-out-status .goal-progress-label {
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--color-faint);
+}
+.side-out-status .goal-progress-head .status {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.side-out-status .goal-progress-track {
+  height: 6px;
+  background: var(--color-card);
+}
+.side-out-status .goal-progress-fill {
+  background: var(--color-emerald);
+}
+.side-out-progress-meta {
+  font-size: 11px;
+  color: var(--color-muted);
+}
+.side-out-progress-meta .chip {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 0 6px;
+}
+
+/* ---------- right: loop checkpoint card ---------- */
+.loop-panel {
+  gap: 12px;
+  font-size: 11px;
+}
+/* Waiting on you is shown calmly (phase pill + highlighted step) rather than by pulsing. */
+.loop-panel.needs-attention {
+  animation: none;
+}
+.loop-panel.is-paused {
+  border-color: var(--color-azure-line);
+}
+.loop-panel-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.loop-panel-titles {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.loop-panel-kicker {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-faint);
+}
+.loop-panel-kicker .loop-panel-count {
+  font-family: inherit;
+  color: inherit;
+}
+.loop-panel-sep {
+  color: var(--color-faint);
+}
+.loop-panel-name {
+  font-size: 13px;
+  line-height: 18px;
+}
+.loop-panel-phase {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 14px;
+  color: var(--color-emerald);
+  background: var(--color-ok-soft);
+  border: 1px solid var(--color-ok-line);
+}
+.loop-panel-phase-icon {
+  font-size: 9px;
+}
+.loop-panel-phase.is-paused {
+  color: var(--color-azure-text);
+  background: var(--color-azure-soft);
+  border-color: var(--color-azure-line);
+}
+.loop-panel-phase.is-closed {
+  color: var(--color-faint);
+  background: var(--color-card);
+  border-color: var(--color-line);
+}
+
+.loop-panel-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.loop-panel-segments {
+  display: grid;
+  gap: 4px;
+}
+.loop-panel-seg {
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: var(--color-card);
+}
+.loop-panel-seg.is-done { background: var(--color-emerald); }
+.loop-panel-seg.is-skipped { background: color-mix(in srgb, var(--color-emerald) 45%, var(--color-card)); }
+.loop-panel-seg.is-in_progress,
+.loop-panel-seg.is-current { background: var(--color-azure); }
+.loop-panel-seg.is-blocked,
+.loop-panel-seg.is-interrupted { background: var(--color-sun); }
+.loop-panel-seg.is-failed { background: var(--color-danger); }
+.loop-panel-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--color-faint);
+}
+.loop-panel-progress-meta .loop-panel-count {
+  color: inherit;
+}
+
+/* Step list */
+.loop-panel-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.loop-panel-step {
+  padding: 5px 8px;
+  border-top: 0;
+  border-radius: var(--radius-sm);
+}
+.loop-panel-step-head {
+  align-items: center;
+  gap: 8px;
+}
+.loop-panel-step-icon {
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-full);
+  border: 1.5px solid currentColor;
+  font-size: 8.5px;
+  line-height: 1;
+  font-weight: 700;
+}
+.loop-panel-step.is-done .loop-panel-step-icon {
+  background: var(--color-emerald);
+  border-color: var(--color-emerald);
+  color: var(--color-on-emerald);
+}
+.loop-panel-step.is-pending .loop-panel-step-icon {
+  color: transparent;
+  border-color: var(--color-faint);
+}
+.loop-panel-step-title {
+  font-size: 11px;
+  color: var(--color-muted);
+}
+.loop-panel-step.is-pending .loop-panel-step-title {
+  color: var(--color-faint);
+}
+.loop-panel-status {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+}
+.loop-panel-step.is-active {
+  margin: 2px 0;
+  padding: 10px;
+  background: color-mix(in srgb, var(--color-card) 90%, transparent);
+  border: 1px solid var(--color-azure-line);
+  border-left: 2px solid var(--color-azure);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.loop-panel-step.is-active .loop-panel-step-title {
+  color: var(--color-ink);
+}
+.loop-panel-step.is-active .loop-panel-step-icon {
+  color: var(--color-azure-text);
+}
+.loop-panel-step.is-active .loop-panel-status {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs, 4px);
+  background: var(--color-azure-soft);
+  color: var(--color-azure-text);
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.loop-panel-step.is-active .loop-panel-summary,
+.loop-panel-step.is-active .loop-panel-subtasks,
+.loop-panel-step.is-active .loop-panel-notes,
+.loop-panel-step.is-active .loop-panel-refs {
+  margin-left: 0;
+}
+.loop-panel-checkpoint {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.loop-panel-checkpoint .loop-panel-reason {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--color-muted);
+}
+.loop-panel-checkpoint-actions {
+  display: flex;
+  gap: 8px;
+}
+.loop-panel-reason {
+  color: var(--color-apricot);
+}
+
+/* Footer: primary controls left, Detach quietly on the right */
+.loop-panel-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid color-mix(in srgb, var(--color-line) 70%, transparent);
+}
+.loop-panel-actions-main {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.btn.btn-quiet-danger {
+  background: transparent;
+  color: var(--color-faint);
+  border-color: color-mix(in srgb, var(--color-line) 70%, transparent);
+}
+.btn.btn-quiet-danger:hover:not(:disabled) {
+  color: var(--color-danger);
+  border-color: var(--color-danger-line);
+  background: transparent;
+}
+
+/* ---------- right: session & batch rows ---------- */
+.side-out-section-title {
+  font-size: 12px;
+}
+.side-out-item {
+  background: color-mix(in srgb, var(--color-paper) 70%, transparent);
+  border-radius: var(--radius-md);
+  padding: 10px;
+}
+.side-out-item-title {
+  font-size: 12px;
+  font-weight: 500;
+}
+.side-out-session .side-out-item-sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+.side-out-session.is-tone-emerald { border-color: color-mix(in srgb, var(--color-emerald) 40%, var(--color-line)); }
+.side-out-session.is-tone-emerald .side-out-item-sub { color: var(--color-emerald); }
+.side-out-session.is-tone-azure { border-color: var(--color-azure-line); }
+.side-out-session.is-tone-azure .side-out-item-sub { color: var(--color-azure-text); }
+.side-out-session.is-tone-amber .side-out-item-sub { color: var(--color-apricot); }
+.side-out-item > .btn {
+  flex: none;
+}
+
+/* Completed batches share the graph's cyan so they read apart from done sessions (emerald). */
+.side-out-item-icon.is-cyan {
+  background: rgba(34, 211, 238, 0.14);
+  border-color: rgba(34, 211, 238, 0.45);
+  color: #22D3EE;
+}
+:root:not([data-theme="navy"]) .side-out-item-icon.is-cyan {
+  background: rgba(14, 116, 144, 0.12);
+  border-color: rgba(14, 116, 144, 0.35);
+  color: #0E7490;
+}

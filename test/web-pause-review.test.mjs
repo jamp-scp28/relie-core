@@ -247,100 +247,201 @@ describe('web/public/components/pause-review.mjs — renderPauseQuestions', () =
 });
 
 describe('web/public/components/pause-review.mjs — openPauseReviewModal', () => {
-  it('displays reason, markdown lastReply (hiding <loop-questions>), followUp turns, and handles onOpenSession, onAnswer, and onResume', async () => {
+  const CHECKPOINT = {
+    ...SAMPLE_PAUSE,
+    stepLabel: 'step 2/4',
+    lastDoneStep: 'Scout (read-only)',
+    questions: [
+      {
+        id: 'flag',
+        text: 'What should the feature flag name be?',
+        options: ['enablePauseReviewSmoke', 'pauseReviewEnabled', 'smokeTestFlag'],
+        optionDescriptions: ['Matches loop & action verb', 'Boolean suffix convention', 'Short test-scoped name'],
+        recommended: 'enablePauseReviewSmoke',
+        hint: 'camelCase identifier',
+        allowOther: true,
+      },
+      { id: 'default', text: 'Default value', options: ['false', 'true'], allowOther: true },
+      { id: 'scope', text: 'Flag scope', options: ['workspace', 'global'], allowOther: true },
+    ],
+  };
+
+  it('renders the checkpoint header, calm context strip, cards + segmented controls and a live decision', () => {
+    const doc = createMockDocument();
+    const opened = [];
+    const modal = openPauseReviewModal({ pause: CHECKPOINT, onAnswer: async () => ({}), onOpenSession: (sid) => opened.push(sid), doc });
+    try {
+      assert.match(text(modal.header), /Loop checkpoint • step 2\/4/);
+      assert.match(text(modal.header), /Awaiting input/);
+      assert.match(text(modal.header), /Pause review — Goal #42/);
+      assert.match(text(modal.header), /Ship Pause Review • Delivery Loop • sess-abc-1234/);
+
+      const strip = text(byClass(modal.dialog, 'pause-review-reason')[0]);
+      assert.match(strip, /Two quick decisions needed/);
+      assert.equal(modal.elements.reason.getAttribute('title'), 'Paused: Waiting for human answers before continuing.');
+      assert.match(strip, /3 decisions/);
+
+      // Q1 as option cards with the recommended one suggested + preselected, plus a custom card
+      const cards = byClass(modal.dialog, 'pause-card');
+      assert.equal(cards.length, 4);
+      assert.match(text(cards[0]), /enablePauseReviewSmoke Matches loop & action verb Suggested/);
+      assert.equal(cards[0].getAttribute('aria-checked'), 'true');
+      assert.ok(byClass(modal.dialog, 'pause-card-custom')[0]);
+
+      // Q2/Q3 as segmented controls side by side, each with Other
+      assert.equal(byClass(modal.dialog, 'pause-seg').length, 2);
+      assert.equal(byClass(modal.dialog, 'pause-q-row').length, 1);
+      assert.equal(text(modal.elements.decision), 'enablePauseReviewSmoke');
+
+      const segs = byClass(modal.dialog, 'pause-seg-opt');
+      segs.find((b) => text(b) === 'false').dispatchEvent('click');
+      segs.find((b) => text(b) === 'workspace').dispatchEvent('click');
+      assert.equal(text(modal.elements.decision), 'enablePauseReviewSmoke • false • workspace');
+
+      // Typing a custom flag name selects the custom card
+      const customInput = byClass(byClass(modal.dialog, 'pause-card-custom')[0], 'pause-question-other-input')[0];
+      customInput.value = 'pauseSmokeFlag';
+      customInput.dispatchEvent('input', { target: customInput });
+      assert.equal(cards[0].getAttribute('aria-checked'), 'false');
+      assert.equal(text(modal.elements.decision), 'pauseSmokeFlag • false • workspace');
+
+      // Segmented Other reveals its input
+      const scopeOther = byClass(modal.dialog, 'pause-seg-custom')[1];
+      assert.equal(scopeOther.hidden, true);
+      segs.filter((b) => text(b) === 'Other')[1].dispatchEvent('click');
+      assert.equal(scopeOther.hidden, false);
+
+      button(modal.dialog, 'Open session').dispatchEvent('click');
+      assert.deepEqual(opened, ['sess-abc-123456']);
+    } finally {
+      modal.close();
+    }
+  });
+
+  it('shows the reply and follow-up, sends without resuming, then Resume loop sends answers with resumeAfter and closes', async () => {
     const doc = createMockDocument();
     const answered = [];
-    const resumed = [];
-    const openedSessions = [];
-
     const modal = openPauseReviewModal({
-      pause: SAMPLE_PAUSE,
+      pause: CHECKPOINT,
       onAnswer: async (payload) => {
         answered.push(payload);
-        return {
-          followUp: [
-            ...SAMPLE_PAUSE.followUp,
-            { role: 'user', text: payload.message || 'Answered' },
-          ],
-        };
+        return { followUp: [...SAMPLE_PAUSE.followUp, { role: 'user', text: payload.message || 'Answered' }] };
       },
-      onResume: async (payload) => {
-        resumed.push(payload);
-      },
-      onOpenSession: (sid) => openedSessions.push(sid),
       doc,
     });
 
     try {
-      // Reason
-      const reasonText = text(byClass(modal.dialog, 'pause-review-reason')[0]);
-      assert.match(reasonText, /Waiting for human answers before continuing\./);
-
-      // Last reply as markdown with <loop-questions> hidden
       const replyEl = byClass(modal.dialog, 'pause-review-markdown')[0];
       assert.ok(replyEl.innerHTML.includes('<strong>analysis</strong>'));
-      assert.ok(replyEl.innerHTML.includes('<li>Option A keeps zero dependencies</li>'));
       assert.ok(!replyEl.innerHTML.includes('loop-questions'));
-
-      // Follow-up turns
       const turns = byClass(modal.dialog, 'pause-review-turn');
       assert.equal(turns.length, 2);
       assert.ok(turns[0].className.includes('pause-review-turn--user'));
-      assert.ok(turns[1].className.includes('pause-review-turn--agent'));
       assert.ok(byClass(turns[1], 'pause-review-turn-body')[0].innerHTML.includes('<code>existing_schema</code>'));
 
-      // Open session button
-      button(modal.dialog, 'Open session').dispatchEvent('click');
-      assert.deepEqual(openedSessions, ['sess-abc-123456']);
-
-      // Answer questions via Send
-      const discuss = byClass(modal.dialog, 'pause-discuss-input')[0];
-      discuss.value = 'Looks good';
-      button(modal.dialog, 'Send').dispatchEvent('click');
+      // More options: note + send without resuming keeps the modal open
+      modal.elements.discussInput.value = 'Looks good';
+      button(modal.dialog, 'Send without resuming').dispatchEvent('click');
       await new Promise((r) => setTimeout(r, 10));
-
-      assert.equal(answered.length, 1);
-      assert.equal(answered[0].message, 'Looks good');
-      assert.equal(answered[0].resumeAfter, true);
+      assert.deepEqual(answered[0], { answers: { flag: 'enablePauseReviewSmoke' }, message: 'Looks good', resumeAfter: false });
       assert.equal(modal.isClosed(), false);
       assert.equal(byClass(modal.dialog, 'pause-review-turn').length, 3);
+      assert.equal(modal.elements.discussInput.value, '');
 
-      // Resume with instructions & markStepDone
-      modal.elements.instructionsInput.value = 'Proceed with step 3';
-      modal.elements.markDoneCheckbox.checked = true;
+      // Selections survive the re-render; primary sends answers and resumes after the reply
+      const segs = byClass(modal.dialog, 'pause-seg-opt');
+      segs.find((b) => text(b) === 'true').dispatchEvent('click');
       button(modal.dialog, 'Resume loop').dispatchEvent('click');
       await new Promise((r) => setTimeout(r, 10));
-
-      assert.deepEqual(resumed, [{ instructions: 'Proceed with step 3', markStepDone: true }]);
+      assert.deepEqual(answered[1], { answers: { flag: 'enablePauseReviewSmoke', default: 'true' }, message: '', resumeAfter: true });
       assert.equal(modal.isClosed(), true);
     } finally {
       modal.close();
     }
   });
 
-  it('keeps modal open and shows error if onResume or onAnswer rejects', async () => {
+  it('resumes without answering from More options, and resumes directly when there is nothing to answer', async () => {
     const doc = createMockDocument();
+    const resumed = [];
+    const answered = [];
     const modal = openPauseReviewModal({
+      pause: CHECKPOINT,
+      onAnswer: async (p) => answered.push(p),
+      onResume: async (p) => resumed.push(p),
+      doc,
+    });
+    modal.elements.instructionsInput.value = 'Proceed with step 3';
+    modal.elements.markDoneCheckbox.checked = true;
+    button(modal.dialog, 'Resume without answering').dispatchEvent('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(resumed, [{ instructions: 'Proceed with step 3', markStepDone: true }]);
+    assert.deepEqual(answered, []);
+    assert.equal(modal.isClosed(), true);
+
+    const plain = openPauseReviewModal({ pause: { goalId: 7, reason: 'Budget reached', questions: [] }, onResume: async (p) => resumed.push(p), doc });
+    assert.equal(byClass(plain.dialog, 'pause-card').length, 0);
+    assert.equal(plain.elements.more.hidden, true);
+    assert.equal(plain.elements.resume.hidden, false);
+    assert.match(text(plain.elements.reason), /Budget reached/);
+    const done = openPauseReviewModal({ pause: { reason: 'Need a call', lastDoneStep: 'Scout', questions: [] }, doc });
+    assert.match(text(done.elements.reason), /Scout completed\. Need a call/);
+    done.close();
+    assert.equal(text(plain.elements.decision), 'Resume as is');
+    plain.elements.instructionsInput.value = 'Raise the budget';
+    button(plain.dialog, 'Resume loop').dispatchEvent('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(resumed[1], { instructions: 'Raise the budget', markStepDone: false });
+    assert.equal(plain.isClosed(), true);
+  });
+
+  it('keeps the modal open and shows the error if onResume or onAnswer rejects', async () => {
+    const doc = createMockDocument();
+    const plain = openPauseReviewModal({
       pause: { reason: 'Paused', questions: [] },
-      onAnswer: async () => {
-        throw new Error('Failed to post reply');
-      },
       onResume: async () => {
         throw new Error('Failed to resume loop');
       },
       doc,
     });
-
     try {
-      button(modal.dialog, 'Send').dispatchEvent('click');
+      button(plain.dialog, 'Resume loop').dispatchEvent('click');
       await new Promise((r) => setTimeout(r, 10));
-      assert.equal(text(modal.elements.error), 'Failed to post reply');
-      assert.equal(modal.isClosed(), false);
+      assert.equal(text(plain.elements.error), 'Failed to resume loop');
+      assert.equal(plain.isClosed(), false);
+    } finally {
+      plain.close();
+    }
 
-      button(modal.dialog, 'Resume loop').dispatchEvent('click');
+    const withQuestions = openPauseReviewModal({
+      pause: CHECKPOINT,
+      onAnswer: async () => {
+        throw new Error('Failed to post reply');
+      },
+      doc,
+    });
+    try {
+      button(withQuestions.dialog, 'Resume loop').dispatchEvent('click');
       await new Promise((r) => setTimeout(r, 10));
-      assert.equal(text(modal.elements.error), 'Failed to resume loop');
-      assert.equal(modal.isClosed(), false);
+      assert.equal(text(withQuestions.elements.error), 'Failed to post reply');
+      assert.equal(withQuestions.isClosed(), false);
+      assert.equal(withQuestions.getState().busy, false);
+    } finally {
+      withQuestions.close();
+    }
+  });
+
+  it('disables Resume loop until an answer or note exists when nothing is preselected', () => {
+    const doc = createMockDocument();
+    const modal = openPauseReviewModal({
+      pause: { goalId: 1, sessionId: 's1', questions: [{ id: 'q', text: 'Pick?', options: ['A', 'B'] }] },
+      onAnswer: async () => ({}),
+      doc,
+    });
+    try {
+      assert.equal(modal.elements.primary.disabled, true);
+      assert.equal(text(modal.elements.decision), 'Pick an answer to continue');
+      byClass(modal.dialog, 'pause-seg-opt')[0].dispatchEvent('click');
+      assert.equal(modal.elements.primary.disabled, false);
     } finally {
       modal.close();
     }

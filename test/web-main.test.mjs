@@ -607,7 +607,7 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       assert.ok(root.querySelector('.pane-left .left-list'));
       assert.equal(root.querySelector('.pane-left .left-goal-panel'), null);
       assert.ok(root.querySelector('.flow-pane .flow-toolbar'));
-      assert.ok(root.querySelector('.flow-pane .flow-legend'));
+      assert.equal(root.querySelector('.flow-pane .flow-legend'), null, 'no legend strip; rows carry level labels instead');
       assert.ok(root.querySelector('.side-out .activity'));
       assert.ok(root.querySelectorAll('.side-out .activity-item').length >= 2);
 
@@ -648,8 +648,8 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       shim.doc.body.querySelector('.modal-close').click();
       await flush(15);
 
-      // 5. Toolbar '+ Attach Side Session' -> openSpawnModal -> POST /api/goals/75/start with parentId
-      const attachBtn = root.querySelectorAll('.flow-toolbar-actions button').find((b) => b.getAttribute('aria-label') === 'Attach Side Session');
+      // 5. Header 'Side session' -> openSpawnModal -> POST /api/goals/75/start with parentId
+      const attachBtn = root.querySelectorAll('.flow-head-actions button').find((b) => b.getAttribute('aria-label') === 'Attach Side Session');
       attachBtn.click();
       await flush(20);
       const spawnSelect = shim.doc.body.querySelector('.spawn-modal-select');
@@ -664,7 +664,7 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       await flush(15);
 
       // 6. Plan clicks (toolbar 'Launch Plan', quick bar, and flow node 'Approve & Launch') open openBatchModal for engine/model review
-      const launchBtn = root.querySelectorAll('.flow-toolbar-actions button').find((b) => b.textContent.includes('Launch Plan'));
+      const launchBtn = root.querySelectorAll('.flow-head-actions button').find((b) => b.textContent.includes('Launch Plan'));
       launchBtn.click();
       await flush(30);
       assert.equal(requests.some((r) => r.url === '/api/goals/75/plans/sess-main/launch'), false, 'should not bypass batch modal');
@@ -1425,21 +1425,21 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
 
       assert.equal(sent('GET', '/api/goals/80/pause').length, 1);
       assert.ok(shim.doc.body.querySelector('.pause-review-root'), 'pause review modal opened');
-      assert.ok(shim.doc.body.querySelector('.pause-questions-summary').textContent.includes('Need a quick answer'));
+      assert.ok(shim.doc.body.querySelector('.pause-review-reason').textContent.includes('Need a quick answer'));
+      assert.ok(shim.doc.body.querySelector('.pause-review-kicker').textContent.includes('step 2/3'), 'checkpoint step in header');
 
-      // Answer question -> POST /api/goals/80/pause/answer
-      const radio = shim.doc.body.querySelector('.pause-question-radio');
-      radio.checked = true;
-      radio.dispatchEvent(new shim.DomEvent('change'));
+      // Answer question (segmented control) + note, send without resuming -> POST /api/goals/80/pause/answer
+      shim.doc.body.querySelectorAll('.pause-seg-opt').find((b) => b.textContent === 'SQLite').click();
       const discuss = shim.doc.body.querySelector('.pause-discuss-input');
       discuss.value = 'Keep it simple';
-      shim.doc.body.querySelector('.pause-questions-send').click();
+      shim.doc.body.querySelector('.pause-review-send-only').click();
       await flush(40);
 
       const answerPost = sent('POST', '/api/goals/80/pause/answer')[0];
       assert.ok(answerPost, 'POST /api/goals/80/pause/answer called');
       assert.deepEqual(answerPost.body.answers, { db: 'SQLite' });
       assert.equal(answerPost.body.message, 'Keep it simple');
+      assert.equal(answerPost.body.resumeAfter, false);
       assert.equal(shim.doc.body.querySelectorAll('.pause-review-turn').length, 1);
 
       // Close pause review modal, then open chat modal for cause session vs side session
@@ -1470,8 +1470,8 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       await flush(30);
       shim.doc.body.querySelector('.pause-resume-instructions').value = 'Move to step 3';
       shim.doc.body.querySelector('.pause-resume-mark-done').checked = true;
-      const resumeLoopBtn = shim.doc.body.querySelectorAll('.modal-actions button').find((b) => b.textContent === 'Resume loop');
-      resumeLoopBtn.click();
+      // With open questions, resuming without answering lives under More options
+      shim.doc.body.querySelector('.pause-review-skip').click();
       await flush(40);
 
       assert.deepEqual(sent('POST', '/api/goals/80/resume').map((r) => r.body), [

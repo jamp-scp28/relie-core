@@ -309,3 +309,586 @@
   margin: 0;
   accent-color: var(--color-azure);
 }
+
+/* ==========================================================================
+   Loop checkpoint modal (openPauseReviewModal) — calm, single-screen review.
+   Everything is scoped to .pause-review-dialog so the inline chat-modal
+   questions above keep their compact radio styling.
+   ========================================================================== */
+
+.pause-review-dialog {
+  width: min(760px, 94vw);
+  max-width: 760px;
+  padding: 0;
+  gap: 0;
+  border-radius: 14px;
+}
+
+.pause-review-dialog .modal-header {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--color-line);
+  align-items: flex-start;
+}
+
+.pause-review-dialog .modal-header-text {
+  gap: 4px;
+}
+
+.pause-review-dialog .modal-category {
+  color: inherit;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.pause-review-category {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pause-review-kicker {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--color-faint);
+}
+
+.pause-review-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  background: var(--color-azure-soft);
+  border: 1px solid var(--color-azure-line);
+  color: var(--color-azure-text);
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 500;
+}
+
+.pause-review-dialog .modal-title {
+  font-size: 17px;
+  line-height: 22px;
+}
+
+.pause-review-dialog .modal-subtitle {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-muted);
+}
+
+.pause-review-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.pause-review-open-session {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  color: var(--color-muted);
+}
+
+.pause-review-open-session:hover:not(:disabled) {
+  color: var(--color-ink);
+}
+
+.pause-review-dialog .modal-body {
+  padding: 16px 20px;
+  gap: 16px;
+}
+
+.pause-review-dialog .pause-review-root {
+  gap: 16px;
+}
+
+.pause-review-icon {
+  flex: none;
+  display: block;
+}
+
+/* Calm context strip (replaces the amber warning banner) */
+.pause-review-dialog .pause-review-reason {
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-paper) 70%, transparent);
+  border: 1px solid var(--color-line);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.pause-review-reason-icon {
+  color: var(--color-azure-text);
+  display: inline-flex;
+}
+
+.pause-review-reason-icon.is-done {
+  color: var(--color-emerald);
+}
+
+.pause-review-reason-lead,
+.pause-review-reason-sub {
+  margin: 0;
+}
+
+.pause-review-reason-lead {
+  color: var(--color-muted);
+}
+
+.pause-review-dialog .pause-review-reason-text strong {
+  color: var(--color-ink);
+  font-weight: 600;
+}
+
+.pause-review-reason-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--color-faint);
+}
+
+.pause-review-reason-count {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--color-faint);
+}
+
+/* Questions */
+.pause-review-dialog .pause-review-questions {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  gap: 16px;
+}
+
+.pause-review-dialog .pause-q {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pause-q-row.is-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.pause-q-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pause-q-title {
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.pause-q-hint {
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--color-faint);
+}
+
+.pause-q-hint.is-mono {
+  flex: none;
+  font-family: var(--font-mono);
+}
+
+/* Option cards (2-column) */
+.pause-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pause-cards.is-free {
+  grid-template-columns: 1fr;
+}
+
+.pause-card {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 52px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-line);
+  background: color-mix(in srgb, var(--color-paper) 70%, transparent);
+  color: var(--color-ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease-out, background-color 120ms ease-out;
+}
+
+.pause-card:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--color-faint) 60%, transparent);
+}
+
+.pause-card:focus-visible,
+.pause-seg-opt:focus-visible {
+  outline: 2px solid var(--color-azure);
+  outline-offset: 1px;
+}
+
+.pause-card.is-selected {
+  border-color: color-mix(in srgb, var(--color-azure) 75%, transparent);
+  background: color-mix(in srgb, var(--color-azure) 14%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-azure) 25%, transparent);
+}
+
+.pause-card:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.pause-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pause-card-label {
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.pause-card-label.is-code,
+.pause-seg-label.is-code {
+  font-family: var(--font-mono);
+}
+
+.pause-card-desc {
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--color-faint);
+}
+
+.pause-card.is-selected .pause-card-desc {
+  color: var(--color-muted);
+}
+
+.pause-card-badge {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs, 4px);
+  background: color-mix(in srgb, var(--color-azure) 20%, transparent);
+  color: var(--color-azure-text);
+  font-size: 9px;
+  line-height: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.pause-card-custom {
+  cursor: text;
+  justify-content: flex-start;
+  color: var(--color-faint);
+}
+
+.pause-card-custom:focus-within {
+  border-color: color-mix(in srgb, var(--color-azure) 60%, transparent);
+}
+
+.pause-review-dialog .pause-review-other-input {
+  flex: 1;
+  height: auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.pause-review-dialog .pause-review-other-input:focus {
+  outline: none;
+}
+
+.pause-review-dialog .pause-review-other-input::placeholder {
+  color: var(--color-faint);
+}
+
+/* Segmented control */
+.pause-seg {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-line);
+  background: color-mix(in srgb, var(--color-paper) 80%, transparent);
+}
+
+.pause-seg-opt {
+  appearance: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--color-muted);
+  font: inherit;
+  font-size: 12px;
+  line-height: 17px;
+  cursor: pointer;
+  transition: color 120ms ease-out, background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+.pause-seg-opt:hover:not(:disabled) {
+  color: var(--color-ink);
+}
+
+.pause-seg-opt.is-other {
+  flex: 0 0 auto;
+  padding: 6px 10px;
+  font-size: 11px;
+  color: var(--color-faint);
+}
+
+.pause-seg-opt.is-selected {
+  background: var(--color-card);
+  border-color: color-mix(in srgb, var(--color-azure) 50%, transparent);
+  color: var(--color-ink);
+  font-weight: 600;
+}
+
+.pause-seg-label {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pause-seg-custom {
+  display: flex;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line);
+  background: var(--color-paper);
+}
+
+.pause-seg-custom:focus-within {
+  border-color: color-mix(in srgb, var(--color-azure) 60%, transparent);
+}
+
+/* Resume fields (inline when nothing to answer, inside More options otherwise) */
+.pause-review-dialog .pause-review-resume {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.pause-review-resume-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pause-review-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pause-review-field-label {
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  color: var(--color-muted);
+}
+
+.pause-review-dialog .pause-review-textarea {
+  background: color-mix(in srgb, var(--color-paper) 80%, transparent);
+  border-radius: var(--radius-md);
+  font-size: 12px;
+}
+
+/* Disclosures: More options, last reply, follow-up */
+.pause-review-more,
+.pause-review-dialog .pause-review-reply,
+.pause-review-dialog .pause-review-followup {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.pause-review-more {
+  border-top: 1px solid color-mix(in srgb, var(--color-line) 70%, transparent);
+  padding-top: 12px;
+}
+
+.pause-review-more-summary,
+.pause-review-disclosure > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--color-muted);
+  user-select: none;
+}
+
+.pause-review-disclosure > summary {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-faint);
+}
+
+.pause-review-more-summary::-webkit-details-marker,
+.pause-review-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.pause-review-more-summary::before,
+.pause-review-disclosure > summary::before {
+  content: '▸';
+  font-size: 9px;
+  transition: transform 120ms ease-out;
+}
+
+.pause-review-more[open] > .pause-review-more-summary::before,
+.pause-review-disclosure[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.pause-review-more-summary:hover,
+.pause-review-disclosure > summary:hover {
+  color: var(--color-ink);
+}
+
+.pause-review-more-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.pause-review-more-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pause-review-more-hint {
+  font-size: 11px;
+  color: var(--color-faint);
+}
+
+.pause-review-divider {
+  height: 1px;
+  background: color-mix(in srgb, var(--color-line) 70%, transparent);
+}
+
+.pause-review-disclosure[open] > .pause-review-markdown,
+.pause-review-disclosure[open] > .pause-review-turns {
+  margin-top: 8px;
+}
+
+/* Footer: live decision summary + actions */
+.pause-review-dialog .modal-actions {
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--color-line);
+  background: color-mix(in srgb, var(--color-paper) 50%, transparent);
+}
+
+.pause-review-decision {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pause-review-decision-label {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-faint);
+}
+
+.pause-review-decision-value {
+  min-width: 0;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--color-card);
+  border: 1px solid var(--color-line);
+  color: var(--color-azure-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pause-review-decision-value.is-empty {
+  color: var(--color-faint);
+}
+
+.pause-review-footer-buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.pause-review-dialog .modal-actions .pause-review-primary:not(:disabled) {
+  background: var(--color-azure);
+  border-color: var(--color-azure);
+}
+
+.pause-review-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pause-review-dialog .modal-error:not(:empty) {
+  color: var(--color-danger);
+}
+
+@media (max-width: 640px) {
+  .pause-cards,
+  .pause-q-row.is-pair {
+    grid-template-columns: 1fr;
+  }
+  .pause-review-dialog .modal-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

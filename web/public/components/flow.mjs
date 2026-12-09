@@ -1,99 +1,115 @@
 /**
- * React Flow orchestration pipeline view ported from Aether reference.
+ * React Flow orchestration pipeline view.
  * Uses vendored UMD globals (`React`, `ReactDOM`, `ReactFlow`) so relie-web needs no build step.
+ * Cards are sized by tier (root / batch / session), rows get left-edge level labels, and the
+ * canvas carries zoom controls bottom-left and a minimap card bottom-right.
  */
+
+import { nodeSize, NODE_WIDTHS } from '../lib/flow-graph.mjs';
 
 export const KIND_STYLES = {
   orchestrator: {
     border: '#8B5CF6',
-    glow: '0 0 0 1px rgba(139,92,246,0.35), 0 0 18px -4px rgba(139,92,246,0.35)',
-    iconBg: 'rgba(139,92,246,0.16)',
+    glow: '0 0 24px -6px rgba(139,92,246,0.45)',
+    iconBg: 'rgba(139,92,246,0.15)',
     iconColor: '#D0BCFF',
     icon: 'memory',
-    badgeBg: 'rgba(16,185,129,0.14)',
+    badgeBg: 'rgba(16,185,129,0.15)',
     badgeText: '#10B981',
   },
   batch_approved: {
-    border: '#06B6D4',
-    glow: '0 0 0 1px rgba(6,182,212,0.32), 0 0 16px -4px rgba(6,182,212,0.28)',
-    iconBg: 'rgba(6,182,212,0.16)',
-    iconColor: '#22D3EE',
+    border: '#10B981',
+    glow: '0 0 22px -6px rgba(16,185,129,0.42)',
+    iconBg: 'rgba(16,185,129,0.15)',
+    iconColor: '#10B981',
     icon: 'layers',
-    badgeBg: 'rgba(6,182,212,0.16)',
-    badgeText: '#22D3EE',
+    badgeBg: 'rgba(16,185,129,0.15)',
+    badgeText: '#10B981',
   },
   batch_approval: {
     border: '#F59E0B',
-    glow: '0 0 0 1px rgba(245,158,11,0.28)',
-    iconBg: 'rgba(245,158,11,0.14)',
+    glow: '0 0 22px -6px rgba(245,158,11,0.42)',
+    iconBg: 'rgba(245,158,11,0.15)',
     iconColor: '#F59E0B',
     icon: 'verified_user',
-    badgeBg: 'rgba(245,158,11,0.16)',
+    badgeBg: 'rgba(245,158,11,0.2)',
     badgeText: '#F59E0B',
+  },
+  batch_done: {
+    border: '#22D3EE',
+    glow: '0 0 22px -6px rgba(34,211,238,0.4)',
+    iconBg: 'rgba(34,211,238,0.14)',
+    iconColor: '#22D3EE',
+    icon: 'check_circle',
+    badgeBg: 'rgba(34,211,238,0.16)',
+    badgeText: '#67E8F9',
   },
   session_done: {
     border: '#10B981',
     glow: 'none',
-    iconBg: 'rgba(16,185,129,0.14)',
+    iconBg: 'rgba(16,185,129,0.15)',
     iconColor: '#10B981',
     icon: 'check_circle',
-    badgeBg: 'rgba(16,185,129,0.14)',
+    badgeBg: 'rgba(16,185,129,0.15)',
     badgeText: '#10B981',
   },
   session_running: {
     border: '#3B82F6',
-    glow: '0 0 0 1px rgba(59,130,246,0.25)',
+    glow: '0 0 22px -8px rgba(59,130,246,0.42)',
     iconBg: 'rgba(59,130,246,0.15)',
     iconColor: '#4D8EFF',
     icon: 'smart_toy',
-    badgeBg: 'rgba(59,130,246,0.15)',
+    badgeBg: 'rgba(59,130,246,0.2)',
     badgeText: '#81AAFF',
   },
   session_pending: {
-    border: '#64748B',
+    border: 'var(--color-line, #1F2A3D)',
     glow: 'none',
     iconBg: 'rgba(100,116,139,0.16)',
     iconColor: '#94A3B8',
     icon: 'hourglass_top',
     badgeBg: 'rgba(100,116,139,0.18)',
     badgeText: '#94A3B8',
+    accent: '#64748B',
   },
   independent: {
     border: '#3B82F6',
-    glow: '0 0 0 1px rgba(59,130,246,0.25)',
+    glow: '0 0 22px -6px rgba(59,130,246,0.42)',
     iconBg: 'rgba(59,130,246,0.15)',
     iconColor: '#4D8EFF',
     icon: 'bolt',
-    badgeBg: 'rgba(59,130,246,0.15)',
+    badgeBg: 'rgba(59,130,246,0.2)',
     badgeText: '#81AAFF',
   },
   side_session: {
-    border: '#8B5CF6',
+    border: 'rgba(139,92,246,0.7)',
     dashed: true,
     glow: 'none',
-    iconBg: 'rgba(139,92,246,0.14)',
+    iconBg: 'rgba(139,92,246,0.15)',
     iconColor: '#D0BCFF',
     icon: 'forum',
-    badgeBg: 'rgba(139,92,246,0.16)',
+    badgeBg: 'rgba(139,92,246,0.15)',
     badgeText: '#D0BCFF',
+    accent: '#8B5CF6',
   },
   group: {
-    border: '#64748B',
+    border: '#3B82F6',
     dashed: true,
     glow: 'none',
-    iconBg: 'rgba(100,116,139,0.16)',
-    iconColor: '#94A3B8',
-    icon: 'layers',
-    badgeBg: 'rgba(100,116,139,0.18)',
-    badgeText: '#CBD5E1',
+    iconBg: 'rgba(59,130,246,0.15)',
+    iconColor: '#4D8EFF',
+    icon: 'bolt',
+    badgeBg: 'rgba(59,130,246,0.18)',
+    badgeText: '#81AAFF',
   },
 };
 
 export const EDGE_STYLES = {
-  batch_approved: { stroke: '#06B6D4', strokeWidth: 1.5, animated: false },
+  batch_approved: { stroke: '#10B981', strokeWidth: 1.5, animated: false },
   approved: { stroke: '#10B981', strokeWidth: 1.5, animated: false },
   done: { stroke: '#10B981', strokeWidth: 1.5, animated: false },
-  batch: { stroke: '#06B6D4', strokeWidth: 1.5, animated: false },
+  batch: { stroke: '#10B981', strokeWidth: 1.5, animated: false },
+  batch_done: { stroke: '#22D3EE', strokeWidth: 1.5, animated: false },
   batch_approval: { stroke: '#F59E0B', strokeWidth: 1.5, animated: true },
   needs_approval: { stroke: '#F59E0B', strokeWidth: 1.5, animated: true },
   approval: { stroke: '#F59E0B', strokeWidth: 1.5, animated: true },
@@ -194,6 +210,11 @@ export function normalizeNodes(nodes = []) {
   }));
 }
 
+/** Edge-label chip text colour: the edge colour, except neutral grey edges get the muted ink. */
+function labelInk(stroke) {
+  return !stroke || stroke === '#64748B' ? 'var(--color-muted, #94A3B8)' : stroke;
+}
+
 export function styleEdge(edge, MarkerType) {
   const kind = edge?.kind ?? edge?.data?.kind ?? null;
   const preset = (kind && EDGE_STYLES[kind]) || EDGE_STYLES.default;
@@ -203,20 +224,27 @@ export function styleEdge(edge, MarkerType) {
     ...(edge?.style ?? {}),
   };
   const stroke = style.stroke || '#64748B';
-  const arrowClosed = MarkerType?.ArrowClosed ?? 'arrowclosed';
-  const markerEnd = edge?.markerEnd ?? { type: arrowClosed, color: stroke };
+  // Connectors end on the target card's port dot, so they carry no arrowhead.
+  const { markerEnd: _markerEnd, ...rest } = edge ?? {};
+  void MarkerType;
   return {
     type: 'smoothstep',
-    ...edge,
+    pathOptions: { borderRadius: 10 },
+    ...rest,
     animated: edge?.animated ?? presetAnimated ?? false,
     style,
-    markerEnd,
+    labelStyle: { fill: labelInk(stroke), ...(edge?.labelStyle ?? {}) },
+    labelShowBg: true,
+    labelBgPadding: [7, 3],
+    labelBgBorderRadius: 4,
   };
 }
 
 export function normalizeEdges(edges = [], MarkerType) {
   return (Array.isArray(edges) ? edges : []).map((edge) => styleEdge(edge, MarkerType));
 }
+
+const ACTION_LABEL_OPEN = 'Open';
 
 export function OrchestratorNode({ id, data = {} }) {
   const { React, rawRF } = getRuntime();
@@ -228,121 +256,87 @@ export function OrchestratorNode({ id, data = {} }) {
 
   const styleKind = data?.kind === 'gate' ? 'batch_approval' : data?.kind;
   const st = KIND_STYLES[styleKind] || KIND_STYLES.session_running;
+  const accent = st.accent || st.border;
+  const size = nodeSize(styleKind);
   const iconName = data?.icon || st.icon;
   const actions = Array.isArray(data?.actions) ? data.actions : [];
   const hasProgress = typeof data?.progress === 'number' && Number.isFinite(data.progress);
   const pct = hasProgress ? Math.max(0, Math.min(100, data.progress)) : 0;
+  const iconSize = size === 'lg' ? 20 : size === 'md' ? 17 : 15;
+
+  const port = (key, type, position, extra = {}) =>
+    e(Handle, {
+      key,
+      type,
+      position,
+      className: `flow-node-handle${extra.id ? ' is-side' : ''}`,
+      style: { borderColor: accent },
+      ...extra,
+    });
 
   return e(
     'div',
     {
-      className: 'flow-node',
+      className: `flow-node is-${size}`,
       'data-node-id': id,
       'data-node-kind': styleKind || 'session_running',
       style: {
         background: 'var(--color-sheet, #111A2B)',
-        border: `1px ${st.dashed ? 'dashed' : 'solid'} ${st.border}`,
-        borderRadius: '10px',
+        border: `${size === 'lg' ? 2 : 1}px ${st.dashed ? 'dashed' : 'solid'} ${st.border}`,
         boxShadow: st.glow,
-        width: '220px',
-        boxSizing: 'border-box',
-        padding: '8px 10px',
-        cursor: 'pointer',
-        position: 'relative',
+        width: `${NODE_WIDTHS[size]}px`,
+        '--flow-accent': accent,
       },
     },
     [
-      e(Handle, {
-        key: 't-top',
-        type: 'target',
-        position: Position.Top,
-        className: 'flow-node-handle',
-        style: { background: st.border, border: 'none', width: 6, height: 6 },
-      }),
-      e(Handle, {
-        key: 't-left',
-        type: 'target',
-        position: Position.Left,
-        id: 'left',
-        className: 'flow-node-handle',
-        style: { background: st.border, border: 'none', width: 6, height: 6 },
-      }),
-      e(
-        'div',
-        { key: 'row', className: 'flow-node-row' },
-        [
-          e(
-            'div',
-            {
-              key: 'ico',
-              className: 'flow-node-icon',
-              'data-icon': iconName,
-              style: {
-                background: `var(--flow-icon-bg, ${st.iconBg})`,
-                color: `var(--flow-icon-color, ${st.iconColor})`,
-                width: '26px',
-                height: '26px',
-                borderRadius: '6px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                flexShrink: 0,
-              },
+      port('t-top', 'target', Position.Top),
+      port('t-left', 'target', Position.Left, { id: 'left' }),
+      e('div', { key: 'row', className: 'flow-node-row' }, [
+        e(
+          'div',
+          {
+            key: 'ico',
+            className: 'flow-node-icon',
+            'data-icon': iconName,
+            style: {
+              background: `var(--flow-icon-bg, ${st.iconBg})`,
+              color: `var(--flow-icon-color, ${st.iconColor})`,
             },
-            renderIcon(e, iconName, 15),
-          ),
-          e(
-            'div',
-            { key: 'txt', className: 'flow-node-text' },
-            [
-              e(
-                'span',
-                {
-                  key: 'title',
-                  className: 'flow-node-title',
+          },
+          renderIcon(e, iconName, iconSize),
+        ),
+        e('div', { key: 'txt', className: 'flow-node-text' }, [
+          e('span', { key: 'title', className: 'flow-node-title', title: data?.title ?? '' }, data?.title ?? ''),
+          e('span', { key: 'sub', className: 'flow-node-subtitle', title: data?.subtitle ?? '' }, data?.subtitle ?? ''),
+        ]),
+      ]),
+      e('div', { key: 'foot', className: 'flow-node-footer' }, [
+        data?.badge
+          ? e(
+              'span',
+              {
+                key: 'badge',
+                className: 'flow-node-badge',
+                style: {
+                  background: `var(--flow-badge-bg, ${st.badgeBg})`,
+                  color: `var(--flow-badge-text, ${st.badgeText})`,
                 },
-                data?.title ?? '',
-              ),
-              e(
-                'span',
-                {
-                  key: 'sub',
-                  className: 'flow-node-subtitle',
-                },
-                data?.subtitle ?? '',
-              ),
-            ],
-          ),
-        ],
-      ),
-      data?.badge
+              },
+              data.badge,
+            )
+          : e('span', { key: 'badge-gap' }),
+        data?.hint
+          ? e('span', { key: 'hint', className: 'flow-node-hint' }, data.hint)
+          : e('span', { key: 'open', className: 'flow-node-open', 'aria-hidden': 'true' }, ACTION_LABEL_OPEN),
+      ]),
+      hasProgress
         ? e(
             'div',
-            {
-              key: 'foot',
-              className: 'flow-node-footer',
-            },
-            [
-              e(
-                'span',
-                {
-                  key: 'badge',
-                  className: 'flow-node-badge',
-                  style: {
-                    background: `var(--flow-badge-bg, ${st.badgeBg})`,
-                    color: `var(--flow-badge-text, ${st.badgeText})`,
-                    fontSize: '9px',
-                    fontWeight: 600,
-                    padding: '1px 6px',
-                    borderRadius: '9999px',
-                  },
-                },
-                data.badge,
-              ),
-              data?.hint
-                ? e('span', { key: 'hint', className: 'flow-node-hint' }, data.hint)
-                : null,
-            ],
+            { key: 'bar-wrap', className: 'flow-node-progress' },
+            e('div', {
+              className: 'flow-node-progress-bar',
+              style: { width: `${pct}%`, height: '100%', background: accent },
+            }),
           )
         : null,
       actions.length > 0
@@ -374,49 +368,173 @@ export function OrchestratorNode({ id, data = {} }) {
             }),
           )
         : null,
-      hasProgress
-        ? e(
-            'div',
-            {
-              key: 'bar-wrap',
-              className: 'flow-node-progress',
-            },
-            e('div', {
-              className: 'flow-node-progress-bar',
-              style: {
-                width: `${pct}%`,
-                height: '100%',
-                background: st.border,
-              },
-            }),
-          )
-        : null,
-      e(Handle, {
-        key: 's-bot',
-        type: 'source',
-        position: Position.Bottom,
-        className: 'flow-node-handle',
-        style: { background: st.border, border: 'none', width: 6, height: 6 },
-      }),
-      e(Handle, {
-        key: 's-right',
-        type: 'source',
-        position: Position.Right,
-        id: 'right',
-        className: 'flow-node-handle',
-        style: { background: st.border, border: 'none', width: 6, height: 6 },
-      }),
+      port('s-bot', 'source', Position.Bottom),
+      port('s-right', 'source', Position.Right, { id: 'right' }),
     ],
   );
 }
 
-const NODE_TYPES = { orchestratorNode: OrchestratorNode, relie: OrchestratorNode };
+/** Non-interactive row label pinned to the left edge of a graph tier ("L2 • Batches"). */
+export function TierLabelNode({ data = {} }) {
+  const { React } = getRuntime();
+  const e = React.createElement;
+  return e('div', { className: 'flow-tier-label', 'data-tone': data.tone || 'slate' }, [
+    e('span', { key: 'dot', className: 'flow-tier-dot', 'aria-hidden': 'true' }),
+    e('span', { key: 'txt' }, data.label ?? ''),
+  ]);
+}
+
+export const TIER_LABEL_TYPE = 'tierLabel';
+const TIER_LABEL_GAP = 150;
+const BATCH_KINDS = new Set(['batch_approved', 'batch_done', 'batch_approval', 'gate']);
+const SESSION_KINDS = new Set(['session_done', 'session_running', 'session_pending', 'independent', 'group']);
+
+/**
+ * One label node per graph row: L1 is the root, then each row is named by what it holds
+ * (batches/gates first, then batch sub-agents, sessions, side Q&A). Pure: positions come from
+ * the laid-out nodes, so the labels follow the auto layout rather than manual drags.
+ */
+export function tierLabelNodes(nodes = []) {
+  const list = (Array.isArray(nodes) ? nodes : []).filter((n) => n && n.type !== TIER_LABEL_TYPE && n.position);
+  if (list.length < 2) return [];
+  const rows = new Map();
+  let minX = Infinity;
+  for (const n of list) {
+    const y = Number(n.position.y) || 0;
+    if (!rows.has(y)) rows.set(y, []);
+    rows.get(y).push(n);
+    minX = Math.min(minX, Number(n.position.x) || 0);
+  }
+  const ys = [...rows.keys()].sort((a, b) => a - b);
+  return ys.map((y, i) => {
+    const row = rows.get(y);
+    const kinds = new Set(row.map((n) => (n.data?.kind === 'gate' ? 'gate' : n.data?.kind)));
+    let name = 'Sessions';
+    let tone = 'blue';
+    if (i === 0 && kinds.has('orchestrator')) {
+      name = 'Root';
+      tone = 'violet';
+    } else if ([...kinds].some((k) => BATCH_KINDS.has(k))) {
+      name = 'Batches';
+      tone = 'amber';
+    } else if (row.some((n) => /^(task-|plan-.*-task-)/.test(String(n.id)))) {
+      name = 'Sub-agents';
+      tone = 'emerald';
+    } else if (![...kinds].some((k) => SESSION_KINDS.has(k)) && kinds.has('side_session')) {
+      name = 'Side Q&A';
+      tone = 'violet';
+    }
+    return {
+      id: `tier-label-${i + 1}`,
+      type: TIER_LABEL_TYPE,
+      position: { x: minX - TIER_LABEL_GAP, y: y + 18 },
+      draggable: false,
+      selectable: false,
+      connectable: false,
+      focusable: false,
+      data: { label: `L${i + 1} • ${name}`, tone },
+    };
+  });
+}
+
+const MINIMAP_COLORS = {
+  orchestrator: '#8B5CF6',
+  batch_approved: '#10B981',
+  batch_done: '#22D3EE',
+  batch_approval: '#F59E0B',
+  gate: '#F59E0B',
+  session_done: 'rgba(16,185,129,0.8)',
+  session_running: '#3B82F6',
+  independent: '#3B82F6',
+  group: 'rgba(59,130,246,0.7)',
+  session_pending: 'rgba(100,116,139,0.55)',
+  side_session: 'rgba(139,92,246,0.75)',
+};
+
+function minimapColor(node) {
+  if (node?.type === TIER_LABEL_TYPE) return 'transparent';
+  return MINIMAP_COLORS[node?.data?.kind] ?? 'rgba(100,116,139,0.55)';
+}
+
+/** Fit the whole graph, but never blow a small one past 100%. */
+const FIT_OPTIONS = { padding: 0.14, maxZoom: 1 };
+
+const NODE_TYPES = { orchestratorNode: OrchestratorNode, relie: OrchestratorNode, [TIER_LABEL_TYPE]: TierLabelNode };
 
 function createFlowApp({ React, rawRF, ReactFlow }) {
   const e = React.createElement;
   const { useState, useCallback, useEffect, useMemo, useRef } = React;
-  const { Background, Controls, MarkerType, useNodesState, useEdgesState } = rawRF;
+  const { Background, Controls, MiniMap, Panel, useViewport, useStore, useReactFlow, MarkerType, useNodesState, useEdgesState } = rawRF;
   const ActionContext = getActionContext(React);
+
+  /**
+   * `<1|0>|<card ids>` for the nodes React Flow currently holds: 1 once every node is measured.
+   * Tier labels are left out so the ids line up with the graph's own node signature.
+   */
+  const measuredSelector = (state) => {
+    let all = true;
+    const ids = [];
+    try {
+      state?.nodeInternals?.forEach?.((n) => {
+        if (!n?.width || !n?.height) all = false;
+        if (n?.type !== TIER_LABEL_TYPE) ids.push(n.id);
+      });
+    } catch {
+      return '0|';
+    }
+    return `${all && ids.length ? 1 : 0}|${ids.join('|')}`;
+  };
+
+  /**
+   * Fits the viewport once React Flow holds and has measured exactly this node set. Fitting
+   * earlier sees zero-size cards (or the previous goal's) and lands on the wrong zoom and offset.
+   */
+  function AutoFit({ sig }) {
+    const snapshot = useStore ? useStore(measuredSelector) : '0|';
+    const rf = useReactFlow ? useReactFlow() : null;
+    const lastRef = useRef('');
+    useEffect(() => {
+      const cut = String(snapshot).indexOf('|');
+      const ready = snapshot.slice(0, cut) === '1';
+      if (!sig || !ready || snapshot.slice(cut + 1) !== sig || lastRef.current === sig) return;
+      lastRef.current = sig;
+      try {
+        rf?.fitView?.(FIT_OPTIONS);
+      } catch {
+        // ignore in headless/mock environments
+      }
+    }, [snapshot, sig, rf]);
+    return null;
+  }
+
+  /** "MINIMAP • N NODES  100%" card; lives inside ReactFlow so it can read the zoom level. */
+  function MinimapCard({ count }) {
+    let zoom = 1;
+    try {
+      zoom = useViewport?.()?.zoom ?? 1;
+    } catch {
+      zoom = 1;
+    }
+    return e(Panel, { position: 'bottom-right', className: 'flow-minimap-card' }, [
+      e('div', { key: 'head', className: 'flow-minimap-head' }, [
+        e('span', { key: 'l' }, `Minimap • ${count} node${count === 1 ? '' : 's'}`),
+        e('span', { key: 'z', className: 'flow-minimap-zoom' }, `${Math.round(zoom * 100)}%`),
+      ]),
+      MiniMap
+        ? e(MiniMap, {
+            key: 'map',
+            className: 'flow-minimap',
+            nodeColor: minimapColor,
+            nodeStrokeWidth: 0,
+            nodeBorderRadius: 6,
+            maskColor: 'rgba(11,18,32,0.55)',
+            pannable: true,
+            zoomable: true,
+            ariaLabel: 'Pipeline minimap',
+          })
+        : null,
+    ]);
+  }
 
   return function FlowApp({ nodes: rawNodes, edges: rawEdges, onNodeClick, onAction }) {
     const initialNodes = useMemo(() => normalizeNodes(rawNodes), []);
@@ -431,37 +549,24 @@ function createFlowApp({ React, rawRF, ReactFlow }) {
     const onActionRef = useRef(onAction);
     onActionRef.current = onAction;
 
-    const rfRef = useRef(null);
-    const prevNodeSigRef = useRef('');
 
     const stableAction = useCallback((ref, id) => {
       onActionRef.current?.(ref, id);
     }, []);
 
     const handleNodeClick = useCallback((ev, node) => {
+      if (node?.type === TIER_LABEL_TYPE) return;
       onNodeClickRef.current?.(ev, node);
     }, []);
 
+    // Row labels follow the laid-out positions, not manual drags.
+    const labelNodes = useMemo(() => tierLabelNodes(normalizeNodes(rawNodes)), [rawNodes]);
+    const displayNodes = useMemo(() => (labelNodes.length ? [...nodes, ...labelNodes] : nodes), [nodes, labelNodes]);
+    const cardCount = nodes.length;
+    const nodeSig = useMemo(() => normalizeNodes(rawNodes).map((n) => n.id).join('|'), [rawNodes]);
+
     useEffect(() => {
-      const normalized = normalizeNodes(rawNodes);
-      setNodes(normalized);
-      const sig = normalized.map((n) => n.id).join('|');
-      if (sig && sig !== prevNodeSigRef.current) {
-        prevNodeSigRef.current = sig;
-        const fit = () => {
-          try {
-            rfRef.current?.fitView?.({ padding: 0.14 });
-          } catch {
-            // ignore in headless/mock environments
-          }
-        };
-        const raf = globalThis.requestAnimationFrame ?? ((fn) => setTimeout(fn, 16));
-        raf(fit);
-        const t = setTimeout(fit, 90);
-        t.unref?.();
-        return () => clearTimeout(t);
-      }
-      return undefined;
+      setNodes(normalizeNodes(rawNodes));
     }, [rawNodes, setNodes]);
 
     useEffect(() => {
@@ -481,6 +586,11 @@ function createFlowApp({ React, rawRF, ReactFlow }) {
       win.addEventListener('keydown', onKeyDown, true);
       return () => win.removeEventListener('keydown', onKeyDown, true);
     }, [expanded]);
+
+    const onNodesChangeSafe = useCallback(
+      (changes) => onNodesChange((changes ?? []).filter((c) => !String(c?.id ?? '').startsWith('tier-label-'))),
+      [onNodesChange],
+    );
 
     const renderGraph = (isExpanded) =>
       e(
@@ -509,29 +619,30 @@ function createFlowApp({ React, rawRF, ReactFlow }) {
             ReactFlow,
             {
               key: isExpanded ? 'rf-expanded' : 'rf-inline',
-              nodes,
+              nodes: displayNodes,
               edges,
               onInit: (inst) => {
-                if (!isExpanded) rfRef.current = inst;
                 try {
-                  inst?.fitView?.({ padding: 0.14 });
+                  inst?.fitView?.(FIT_OPTIONS);
                 } catch {
                   // ignore
                 }
               },
-              onNodesChange,
+              onNodesChange: onNodesChangeSafe,
               onEdgesChange,
               onNodeClick: handleNodeClick,
               nodeTypes: NODE_TYPES,
               fitView: true,
-              fitViewOptions: { padding: 0.14 },
-              minZoom: 0.45,
+              fitViewOptions: FIT_OPTIONS,
+              minZoom: 0.35,
               maxZoom: 1.6,
               proOptions: { hideAttribution: true },
             },
             [
-              e(Background, { key: 'bg', variant: 'dots', gap: 18, size: 1, color: 'var(--color-line, #1F2A3D)' }),
-              e(Controls, { key: 'ctrl', showInteractive: false }),
+              e(Background, { key: 'bg', variant: 'dots', gap: 20, size: 1, color: 'var(--flow-dot, rgba(148,163,184,0.18))' }),
+              e(Controls, { key: 'ctrl', showInteractive: false, position: 'bottom-left' }),
+              Panel ? e(MinimapCard, { key: 'minimap', count: cardCount }) : null,
+              e(AutoFit, { key: 'autofit', sig: nodeSig }),
             ],
           ),
         ],

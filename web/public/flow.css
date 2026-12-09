@@ -4,47 +4,116 @@
   display: none !important;
 }
 
+/* ---------- canvas chrome: zoom controls (bottom-left) & minimap card (bottom-right) ---------- */
 .react-flow__controls {
-  background: var(--color-card, #172236) !important;
+  background: color-mix(in srgb, var(--color-sheet, #111A2B) 95%, transparent) !important;
   border: 1px solid var(--color-line, #1F2A3D) !important;
-  border-radius: 8px !important;
-  box-shadow: none !important;
+  border-radius: 10px !important;
+  box-shadow: 0 12px 28px -12px rgba(0, 0, 0, 0.55) !important;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   overflow: hidden;
 }
 
 .react-flow__controls-button {
-  background: var(--color-card, #172236) !important;
-  border-bottom: 1px solid var(--color-line, #1F2A3D) !important;
+  box-sizing: border-box !important;
+  background: transparent !important;
+  border: none !important;
+  border-radius: 6px;
   fill: var(--color-muted, #94A3B8) !important;
   color: var(--color-muted, #94A3B8) !important;
-  width: 26px !important;
-  height: 26px !important;
-}
-
-.react-flow__controls-button:last-child {
-  border-bottom: none !important;
+  width: 28px !important;
+  height: 28px !important;
+  padding: 7px !important;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
 }
 
 .react-flow__controls-button:hover {
-  background: var(--color-surface-highest, #1E2B42) !important;
+  background: var(--color-card, #172236) !important;
   fill: var(--color-ink, #F1F5F9) !important;
   color: var(--color-ink, #F1F5F9) !important;
 }
 
 .react-flow__controls-button svg {
   fill: currentColor !important;
+  max-width: 12px;
+  max-height: 12px;
 }
 
+.flow-minimap-card {
+  width: 214px;
+  padding: 10px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--color-sheet, #111A2B) 95%, transparent);
+  border: 1px solid var(--color-line, #1F2A3D);
+  box-shadow: 0 18px 40px -16px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.flow-minimap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: 'JetBrains Mono', var(--font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  line-height: 14px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-faint, #64748B);
+}
+
+.flow-minimap-zoom {
+  color: var(--color-emerald, #10B981);
+}
+
+.flow-minimap-card .react-flow__minimap {
+  position: static !important;
+  margin: 0 !important;
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid var(--color-line, #1F2A3D);
+  background: var(--color-paper, #0B1220) !important;
+  overflow: hidden;
+}
+
+.flow-minimap-card .react-flow__minimap svg {
+  display: block;
+  width: 100%;
+  height: 86px;
+}
+
+.flow-minimap-card .react-flow__minimap-mask {
+  stroke: var(--color-azure-container, #4D8EFF);
+  stroke-width: 6;
+  stroke-opacity: 0.6;
+}
+
+:root:not([data-theme="navy"]) .flow-minimap-card .react-flow__minimap-mask {
+  fill: rgba(241, 243, 255, 0.55);
+}
+
+/* ---------- edges: orthogonal connectors with mono label chips ---------- */
 .react-flow__edge-textbg {
-  fill: var(--color-card, #172236) !important;
+  fill: var(--color-sheet, #111A2B) !important;
+  stroke: var(--color-line, #1F2A3D);
+  stroke-width: 1px;
 }
 
 .react-flow__edge-text {
-  fill: var(--color-muted, #94A3B8) !important;
   font-family: 'JetBrains Mono', var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace) !important;
   font-size: 10px !important;
+  font-weight: 500;
 }
 
+.react-flow__edge-path {
+  stroke-linecap: round;
+}
+
+/* ---------- canvas ---------- */
 .flow-root {
   display: flex;
   flex-direction: column;
@@ -56,6 +125,7 @@
 }
 
 .flow-canvas {
+  --flow-dot: rgba(148, 163, 184, 0.16);
   width: 100%;
   flex: 1;
   min-height: 420px;
@@ -64,6 +134,10 @@
   background: var(--color-paper, #0B1220);
   overflow: hidden;
   position: relative;
+}
+
+:root:not([data-theme="navy"]) .flow-canvas {
+  --flow-dot: rgba(66, 71, 84, 0.22);
 }
 
 .flow-canvas.is-expanded {
@@ -98,97 +172,203 @@
   border-color: var(--color-azure, #3B82F6);
 }
 
+/* ---------- tier labels (left edge, one per row) ---------- */
+.react-flow__node-tierLabel {
+  pointer-events: none !important;
+  cursor: default !important;
+}
+
+.flow-tier-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: 'JetBrains Mono', var(--font-mono, ui-monospace, monospace);
+  font-size: 9.5px;
+  line-height: 12px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: color-mix(in srgb, var(--color-faint, #64748B) 85%, transparent);
+  user-select: none;
+}
+
+.flow-tier-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--color-faint, #64748B);
+}
+
+.flow-tier-label[data-tone="violet"] .flow-tier-dot { background: #8B5CF6; }
+.flow-tier-label[data-tone="amber"] .flow-tier-dot { background: #F59E0B; }
+.flow-tier-label[data-tone="emerald"] .flow-tier-dot { background: #10B981; }
+.flow-tier-label[data-tone="blue"] .flow-tier-dot { background: #3B82F6; }
+
+/* ---------- node cards: lg root · md batches · sm sessions ---------- */
 .flow-node {
+  --flow-pad: 10px;
   background: var(--color-sheet, #111A2B);
-  border-radius: 10px;
-  width: 220px;
-  padding: 8px 10px;
+  border-radius: 12px;
+  padding: var(--flow-pad);
   cursor: pointer;
   position: relative;
   box-sizing: border-box;
-  transition: background-color 120ms ease-out;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: background-color 120ms ease-out, transform 120ms ease-out, box-shadow 200ms ease-out;
 }
+
+.flow-node.is-md { --flow-pad: 14px; gap: 10px; }
+.flow-node.is-lg { --flow-pad: 16px; gap: 12px; border-radius: 14px; }
 
 .flow-node:hover {
-  background: var(--color-card, #172236);
+  background: color-mix(in srgb, var(--color-card, #172236) 70%, var(--color-sheet, #111A2B));
 }
 
+.react-flow__node.selected .flow-node,
+.flow-node:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--flow-accent, #3B82F6) 55%, transparent);
+  outline-offset: 2px;
+}
+
+/* Port dots: hollow rings on the top/bottom edge; side handles stay invisible routing anchors. */
 .flow-node-handle {
-  border: none !important;
-  width: 6px !important;
-  height: 6px !important;
-  min-width: 6px !important;
-  min-height: 6px !important;
+  width: 9px !important;
+  height: 9px !important;
+  min-width: 9px !important;
+  min-height: 9px !important;
+  background: var(--color-sheet, #111A2B) !important;
+  border: 2px solid var(--flow-accent, #64748B) !important;
+  border-radius: 9999px !important;
+}
+
+.flow-node.is-lg .flow-node-handle,
+.flow-node.is-md .flow-node-handle {
+  width: 11px !important;
+  height: 11px !important;
+}
+
+.flow-node-handle.is-side {
+  opacity: 0 !important;
+  pointer-events: none;
 }
 
 .flow-node-row {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
 }
 
 .flow-node-icon {
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  border: 1px solid color-mix(in srgb, var(--flow-accent, #3B82F6) 30%, transparent);
 }
+
+.flow-node.is-md .flow-node-icon { width: 32px; height: 32px; border-radius: 8px; }
+.flow-node.is-lg .flow-node-icon { width: 38px; height: 38px; border-radius: 10px; }
+.flow-node[data-node-kind="session_pending"] .flow-node-icon { border-color: transparent; }
 
 .flow-node-text {
   display: flex;
   flex-direction: column;
+  gap: 2px;
   min-width: 0;
   flex: 1;
 }
 
 .flow-node-title {
   color: var(--color-ink, #F1F5F9);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
+  line-height: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flow-node.is-lg .flow-node-title { font-size: 13.5px; line-height: 18px; }
+
+.flow-node-subtitle {
+  color: var(--color-muted, #94A3B8);
+  font-size: 10.5px;
   line-height: 14px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.flow-node-subtitle {
-  color: var(--color-muted, #94A3B8);
-  font-size: 10px;
-  line-height: 13px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.flow-node.is-md .flow-node-subtitle,
+.flow-node.is-lg .flow-node-subtitle { font-size: 11px; line-height: 15px; }
 
 .flow-node-footer {
-  margin-top: 4px;
-  padding-top: 4px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
-  border-top: 1px solid var(--color-line, #1F2A3D);
+  gap: 6px;
+  min-width: 0;
 }
 
 .flow-node-badge {
-  font-size: 9px;
+  font-size: 10px;
   font-weight: 600;
-  padding: 1px 6px;
+  line-height: 16px;
+  padding: 1px 8px;
   border-radius: 9999px;
-  font-family: 'JetBrains Mono', var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 75%;
 }
 
+.flow-node.is-md .flow-node-badge,
+.flow-node.is-lg .flow-node-badge { font-size: 11px; padding: 2px 10px; }
+
+.flow-node[data-node-kind="batch_approval"] .flow-node-badge {
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+
+.flow-node-open,
 .flow-node-hint {
-  color: var(--color-faint, #64748B);
-  font-size: 9px;
+  flex: none;
+  color: var(--color-muted, #94A3B8);
+  font-size: 11px;
+  font-weight: 500;
+  transition: color 120ms ease-out;
+}
+
+.flow-node:hover .flow-node-open {
+  color: var(--color-ink, #F1F5F9);
+}
+
+.flow-node-progress {
+  height: 4px;
+  background: var(--color-card, #172236);
+  border-radius: 9999px;
+  overflow: hidden;
+}
+
+.flow-node.is-lg .flow-node-progress { height: 6px; }
+
+.flow-node-progress-bar {
+  height: 100%;
+  border-radius: 9999px;
+  transition: width 200ms ease-out;
+}
+
+.flow-node[data-node-kind="session_pending"] .flow-node-progress-bar {
+  opacity: 0.45;
 }
 
 .flow-node-actions {
-  margin-top: 6px;
-  padding-top: 6px;
+  padding-top: 8px;
   border-top: 1px solid var(--color-line, #1F2A3D);
   display: flex;
   flex-wrap: wrap;
@@ -196,10 +376,10 @@
 }
 
 .flow-node-action {
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 600;
   line-height: 14px;
-  padding: 2px 7px;
+  padding: 3px 8px;
   border-radius: 6px;
   border: 1px solid var(--color-line, #1F2A3D);
   background: var(--color-card, #172236);
@@ -211,6 +391,11 @@
 .flow-node-action:hover {
   background: var(--color-surface-highest, #1E2B42);
   border-color: var(--color-azure, #3B82F6);
+}
+
+.flow-node-action:focus-visible {
+  outline: 2px solid var(--color-azure, #3B82F6);
+  outline-offset: 1px;
 }
 
 .flow-node-action:disabled {
@@ -242,22 +427,10 @@
   color: var(--color-danger, #F87171);
 }
 
-.flow-node-progress {
-  height: 2px;
-  background: var(--color-line, #1F2A3D);
-  border-radius: 9999px;
-  margin-top: 5px;
-  overflow: hidden;
-}
-
-.flow-node-progress-bar {
-  height: 100%;
-  transition: width 120ms ease-out;
-}
-
-/* Distinct cyan tint on batch cards so they stand out from session cards */
-[data-node-kind="batch_approved"] {
-  background: linear-gradient(180deg, rgba(6, 182, 212, 0.12), rgba(6, 182, 212, 0.04)), var(--color-card, #111827);
+@media (prefers-reduced-motion: reduce) {
+  .flow-node,
+  .flow-node-progress-bar { transition: none; }
+  .react-flow__edge.animated path { animation: none; }
 }
 
 /* Light (beige) theme overrides for flow node semantic icons & badges */
@@ -267,18 +440,18 @@
   --flow-badge-bg: rgba(0, 105, 71, 0.12);
   --flow-badge-text: #006947;
 }
-:root:not([data-theme="navy"]) [data-node-kind="batch_approved"] {
-  background: linear-gradient(180deg, rgba(8, 145, 178, 0.10), rgba(8, 145, 178, 0.03)), var(--color-card, #ffffff);
-  --flow-icon-bg: rgba(8, 145, 178, 0.14);
-  --flow-icon-color: #0E7490;
-  --flow-badge-bg: rgba(8, 145, 178, 0.14);
-  --flow-badge-text: #0E7490;
-}
+:root:not([data-theme="navy"]) [data-node-kind="batch_approved"],
 :root:not([data-theme="navy"]) [data-node-kind="session_done"] {
   --flow-icon-bg: rgba(0, 105, 71, 0.12);
   --flow-icon-color: #006947;
   --flow-badge-bg: rgba(0, 105, 71, 0.12);
   --flow-badge-text: #006947;
+}
+:root:not([data-theme="navy"]) [data-node-kind="batch_done"] {
+  --flow-icon-bg: rgba(14, 116, 144, 0.12);
+  --flow-icon-color: #0E7490;
+  --flow-badge-bg: rgba(14, 116, 144, 0.12);
+  --flow-badge-text: #0E7490;
 }
 :root:not([data-theme="navy"]) [data-node-kind="batch_approval"],
 :root:not([data-theme="navy"]) [data-node-kind="gate"] {
@@ -288,7 +461,8 @@
   --flow-badge-text: #9A4D00;
 }
 :root:not([data-theme="navy"]) [data-node-kind="session_running"],
-:root:not([data-theme="navy"]) [data-node-kind="independent"] {
+:root:not([data-theme="navy"]) [data-node-kind="independent"],
+:root:not([data-theme="navy"]) [data-node-kind="group"] {
   --flow-icon-bg: rgba(0, 88, 190, 0.12);
   --flow-icon-color: #0058BE;
   --flow-badge-bg: rgba(0, 88, 190, 0.12);
@@ -305,6 +479,9 @@
   --flow-icon-color: #6B38D4;
   --flow-badge-bg: rgba(107, 56, 212, 0.12);
   --flow-badge-text: #6B38D4;
+}
+:root:not([data-theme="navy"]) .flow-node {
+  box-shadow: 0 1px 2px rgba(21, 27, 42, 0.06) !important;
 }
 
 .flow-expanded-backdrop {

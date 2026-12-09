@@ -10,15 +10,18 @@ import { isRunning, statusLabel } from './goals.mjs';
 const TIER_Y = [10, 115, 230, 335];
 const CENTER_X = 250;
 
-/** Card width rendered by components/flow.mjs; layout slots must stay wider than this. */
+/** Default card width rendered by components/flow.mjs; layout slots must stay wider than any card. */
 export const NODE_W = 220;
-const SLOT_W = 248;
+/** Card widths per size class: the root orchestrator is widest, batches medium, sessions compact. */
+export const NODE_WIDTHS = { lg: 320, md: 248, sm: NODE_W };
+const SLOT_W = 272;
 const ROW_H = 200;
 const GRID_COLS = 4;
 const LINE_MAX_W = 6 * SLOT_W;
 /** Independent sessions beyond this collapse into one expandable group node. */
 export const GROUP_LIMIT = 5;
 export const SESSION_GROUP_ID = 'group-sessions';
+const BATCH_COMPLETE_STATUSES = new Set(['merged', 'done', 'completed', 'pr_open']);
 const FINISHED_BATCH_STATUSES = new Set(['merged', 'done', 'completed', 'pr_open', 'cancelled', 'canceled']);
 
 const DONE_STATUSES = new Set(['done', 'completed', 'finished', 'idle', 'closed', 'merged', 'pr_open', 'approved', 'passed']);
@@ -26,13 +29,25 @@ const PENDING_STATUSES = new Set(['pending', 'queued', 'waiting', 'paused', 'blo
 const DRAFT_BATCH_STATUSES = new Set(['draft', 'pending', 'awaiting_approval', 'needs_approval']);
 
 const COLORS = {
+  cyan: '#22D3EE',
   emerald: '#10B981',
-  cyan: '#06B6D4',
   amber: '#F59E0B',
   blue: '#3B82F6',
   slate: '#64748B',
   violet: '#8B5CF6',
 };
+
+/** Size class of a card: `lg` root, `md` batches/plans/gates/groups, `sm` sessions. */
+export function nodeSize(kind) {
+  if (kind === 'orchestrator') return 'lg';
+  if (kind === 'batch_approved' || kind === 'batch_done' || kind === 'batch_approval' || kind === 'gate' || kind === 'group') return 'md';
+  return 'sm';
+}
+
+/** Rendered card width for a node kind. */
+export function nodeWidth(kind) {
+  return NODE_WIDTHS[nodeSize(kind)];
+}
 
 function clip(text, max = 48) {
   const s = String(text ?? '').replace(/\s+/g, ' ').trim();
@@ -406,7 +421,9 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [], exp
 
   batches.forEach((b, idx) => {
     const isDraftBatch = DRAFT_BATCH_STATUSES.has(String(b?.status ?? '').trim().toLowerCase());
-    const batchKind = isDraftBatch ? 'batch_approval' : 'batch_approved';
+    const batchStatus = String(b?.status ?? '').trim().toLowerCase();
+    // Completed batches get their own kind/colour so they read apart from running batches and done sessions.
+    const batchKind = isDraftBatch ? 'batch_approval' : BATCH_COMPLETE_STATUSES.has(batchStatus) ? 'batch_done' : 'batch_approved';
     const tasks = Array.isArray(b?.tasks) ? b.tasks : [];
     const doneTasks = tasks.filter((t) => isDoneStatus(t?.status)).length;
     const sourceNodeId = (b?.sourceSessionId && nodeIdBySessionId.get(b.sourceSessionId)) || mainNode.id;
@@ -453,7 +470,7 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [], exp
         target: batchId,
         label,
         animated: isDraftBatch,
-        color: isDraftBatch ? COLORS.amber : COLORS.cyan,
+        color: isDraftBatch ? COLORS.amber : batchKind === 'batch_done' ? COLORS.cyan : COLORS.emerald,
       }),
     );
 
@@ -799,11 +816,12 @@ export function layoutTree(nodes, edges, rootId) {
   };
   measure(rootId);
 
+  const widthOf = new Map(nodes.map((n) => [n.id, nodeWidth(n?.data?.kind)]));
   const pos = new Map();
   const place = (id, left, row) => {
     const b = box.get(id);
     if (!b || pos.has(id)) return;
-    pos.set(id, { x: Math.round(left + b.w / 2 - NODE_W / 2), y: row * ROW_H });
+    pos.set(id, { x: Math.round(left + b.w / 2 - (widthOf.get(id) ?? NODE_W) / 2), y: row * ROW_H });
     let lineRow = row + 1;
     for (const line of b.lines) {
       // Leaf grids stay left-aligned so columns line up; subtree bands are centred.

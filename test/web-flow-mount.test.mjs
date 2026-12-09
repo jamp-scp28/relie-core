@@ -461,6 +461,7 @@ describe('web/public/components/flow.mjs', () => {
       'orchestrator',
       'batch_approved',
       'batch_approval',
+      'batch_done',
       'session_done',
       'session_running',
       'session_pending',
@@ -479,7 +480,8 @@ describe('web/public/components/flow.mjs', () => {
     assert.equal(gated.style.stroke, '#64748B');
     assert.equal(gated.style.strokeDasharray, '4 4');
     assert.equal(gated.animated, false);
-    assert.deepEqual(gated.markerEnd, { type: 'arrowclosed', color: '#64748B' });
+    assert.equal(gated.markerEnd, undefined, 'connectors end on port dots, no arrowheads');
+    assert.equal(gated.labelStyle.fill, 'var(--color-muted, #94A3B8)', 'grey edges get muted label ink');
 
     const approvalEdges = normalizeEdges(
       [{ id: 'e2', source: 'a', target: 'b', kind: 'batch_approval', label: 'needs approval' }],
@@ -487,7 +489,7 @@ describe('web/public/components/flow.mjs', () => {
     );
     assert.equal(approvalEdges[0].animated, true);
     assert.equal(approvalEdges[0].style.stroke, '#F59E0B');
-    assert.equal(approvalEdges[0].markerEnd.color, '#F59E0B');
+    assert.equal(approvalEdges[0].labelStyle.fill, '#F59E0B', 'label chip text takes the edge colour');
     assert.equal(typeof OrchestratorNode, 'function');
   });
 
@@ -526,7 +528,11 @@ describe('web/public/components/flow.mjs', () => {
       assert.equal(mainEl.querySelector('.flow-node-title').textContent, 'Title orchestrator');
       assert.equal(mainEl.querySelector('.flow-node-subtitle').textContent, 'Sub orchestrator');
       assert.equal(mainEl.querySelector('.flow-node-badge').textContent, 'Badge orchestrator');
-      assert.equal(mainEl.querySelector('.flow-node-hint'), null, 'cards carry no "Open" hint');
+      assert.equal(mainEl.querySelector('.flow-node-hint'), null);
+      assert.equal(mainEl.querySelector('.flow-node-open').textContent, 'Open', 'cards show an Open affordance');
+      assert.ok(mainEl.className.includes('is-lg'), 'root card uses the large size');
+      assert.ok(host.querySelector('[data-node-id="k-batch_approved"]').className.includes('is-md'));
+      assert.ok(host.querySelector('[data-node-id="k-session_done"]').className.includes('is-sm'));
       assert.equal(mainEl.querySelector('.flow-node-progress-bar').style.width, '74%');
       assert.equal(mainEl.querySelector('.flow-node-icon').getAttribute('data-icon'), 'memory');
       // 4 handles (2 target + 2 source)
@@ -543,6 +549,11 @@ describe('web/public/components/flow.mjs', () => {
       // Dot background & Controls rendered, attribution hidden via proOptions
       assert.ok(host.querySelector('.react-flow__background'));
       assert.ok(host.querySelector('.react-flow__controls'));
+      assert.ok(host.querySelector('.flow-minimap-card'), 'minimap card rendered');
+      assert.match(host.querySelector('.flow-minimap-head').textContent, /Minimap • 10 nodes/);
+      const tierLabels = host.querySelectorAll('.flow-tier-label');
+      assert.ok(tierLabels.length >= 2, 'one level label per row');
+      assert.match(tierLabels[0].textContent, /^L1 • Root$/);
       assert.equal(host.querySelector('.react-flow__attribution'), null);
     } finally {
       flow?.destroy();

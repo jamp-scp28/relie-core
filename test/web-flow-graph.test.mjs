@@ -142,7 +142,7 @@ describe('web/public/lib/flow-graph buildFlowGraph', () => {
     // Edge labels and styles match reference
     const edgeTo = (targetId) => edges.find((e) => e.target === targetId);
     assert.equal(edgeTo('batch-1').label, 'batch 01');
-    assert.equal(edgeTo('batch-1').style.stroke, '#06B6D4');
+    assert.equal(edgeTo('batch-1').style.stroke, '#10B981');
 
     assert.equal(edgeTo('plan-s-main').label, 'needs approval');
     assert.equal(edgeTo('plan-s-main').animated, true);
@@ -324,5 +324,25 @@ describe('flow-graph collapsing and layout', () => {
   it('puts no "Open" action on any card', () => {
     const { nodes } = buildFlowGraph({ ...bigGoal(), expanded: { [SESSION_GROUP_ID]: true, 'batch-75': true } });
     for (const n of nodes) assert.ok(!n.data.actions.some((a) => a.label === 'Open'), n.id);
+  });
+
+  it('gives completed batches their own kind and cyan edge, apart from running batches', () => {
+    const goal = { id: 9, title: 'G', status: 'working' };
+    const detail = {
+      goal,
+      sessions: [{ id: 's-main', status: 'running' }],
+      batches: [
+        { id: 1, title: 'Done', status: 'merged', sourceSessionId: 's-main', tasks: [] },
+        { id: 2, title: 'PR', status: 'pr_open', sourceSessionId: 's-main', tasks: [] },
+        { id: 3, title: 'Live', status: 'running', sourceSessionId: 's-main', tasks: [] },
+      ],
+    };
+    const { nodes, edges } = buildFlowGraph({ goal, detail });
+    const kind = (id) => nodes.find((n) => n.id === id).data.kind;
+    assert.equal(kind('batch-1'), 'batch_done');
+    assert.equal(kind('batch-2'), 'batch_done');
+    assert.equal(kind('batch-3'), 'batch_approved');
+    assert.equal(edges.find((e) => e.target === 'batch-1').style.stroke, '#22D3EE');
+    assert.equal(edges.find((e) => e.target === 'batch-3').style.stroke, '#10B981');
   });
 });
