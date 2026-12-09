@@ -406,29 +406,48 @@ export function groupTasksByWave(tasks) {
     .map(([wave, list]) => ({ wave, tasks: list }));
 }
 
-/** Builds the bullet items shown inside the Aether Batch Work Manifest block. */
-export function buildBatchManifest(target, { isPlan = false } = {}) {
+/**
+ * Builds the "Expected Results" bullets shown at the top of the batch modal.
+ * Only uses the batch-level manifest / expected result — task titles are already
+ * listed in the wave cards below, so repeating them here would duplicate the list.
+ */
+export function buildBatchManifest(target) {
   if (Array.isArray(target?.manifest) && target.manifest.length > 0) {
     return target.manifest.map((item) => String(item ?? '').trim()).filter(Boolean);
   }
   const expected = String(target?.expectedResult ?? target?.expected_result ?? '').trim();
-  if (expected) {
-    const lines = expected
-      .split(/\r?\n/)
-      .map((l) => l.trim().replace(/^([-*•]|\d+[.)])\s+/, '').trim())
-      .filter(Boolean);
-    if (lines.length > 0) return lines;
-  }
+  if (!expected) return [];
+  return expected
+    .split(/\r?\n/)
+    .map((l) => l.trim().replace(/^([-*•]|\d+[.)])\s+/, '').trim())
+    .filter(Boolean);
+}
+
+/** Aggregates task progress / scope for the batch overview stat strip. */
+export function summarizeBatch(target, { overrides = null } = {}) {
   const tasks = Array.isArray(target?.tasks) ? target.tasks : [];
-  if (tasks.length > 0) {
-    return tasks.map((t, idx) => {
-      const wave = Math.max(1, Number(t?.wave) || 1);
-      const outcome = String(t?.expectedOutcome ?? t?.expected_outcome ?? '').trim();
-      const head = taskTitle(t, idx);
-      return outcome ? `[W${wave}] ${head} — ${outcome}` : `[W${wave}] ${head}`;
-    });
-  }
-  return isPlan ? ['Review tasks and approve to launch sessions'] : [];
+  const active = tasks.filter((t) => !isTaskSkipped(t));
+  const statusOf = (t) => String(t?.status ?? '').toLowerCase();
+  const files = new Set();
+  const routes = new Set();
+  active.forEach((t) => {
+    for (const f of taskFiles(t)) files.add(f);
+    const origIdx = tasks.indexOf(t);
+    const { engine, model } = overrides
+      ? resolveTaskEngineModel(t, overrides, origIdx)
+      : { engine: cleanStr(t?.engine), model: cleanStr(t?.model) };
+    const route = formatEngineModelText(engine, model);
+    if (route) routes.add(route);
+  });
+  return {
+    total: active.length,
+    done: active.filter((t) => DONE_TASK_STATUSES.has(statusOf(t))).length,
+    running: active.filter((t) => RUNNING_STATUSES.has(statusOf(t))).length,
+    failed: active.filter((t) => FAILED_STATUSES.has(statusOf(t))).length,
+    waves: new Set(active.map((t) => Math.max(1, Number(t?.wave) || 1))).size,
+    files: [...files],
+    routes: [...routes],
+  };
 }
 
 /** Builds the `POST /api/batches` payload from a batch plan / draft and optional launch overrides. */
@@ -562,7 +581,7 @@ function renderPlanControls({
 
   const rawModels = modelListEngine ? (catalog.models[modelListEngine] ?? []) : [];
   const modelOptions = [
-    { value: '', label: modelListEngine ? 'Default (CLI)' : 'Select default engine first' },
+    { value: '', label: modelListEngine ? 'Default (CLI)' : 'Pick an engine first' },
     ...rawModels.map((m) => ({ value: m.id, label: m.label })),
   ];
   if (batchModel && !rawModels.some((m) => m.id === batchModel)) {
@@ -749,7 +768,7 @@ function renderTaskCard(
           ? ''
           : baseEngine;
 
-    const engineDefaultLabel = batchEngine ? `Batch default (${batchEngine})` : 'Default (CLI)';
+    const engineDefaultLabel = batchEngine ? `${batchEngine} (batch)` : 'default engine';
     const engineOptions = [
       { value: '', label: engineDefaultLabel },
       ...catalog.engines.map((eng) => ({ value: eng, label: eng })),
@@ -762,8 +781,8 @@ function renderTaskCard(
     const rawModels = modelListEngine ? (catalog.models[modelListEngine] ?? []) : [];
     const inheritsBatchModel = Boolean(batchModel && (!hasTaskEngine || (batchEngine && resolved.engine === batchEngine)));
     const modelDefaultLabel = inheritsBatchModel
-      ? `Batch default (${modelLabelFor(catalog, modelListEngine, batchModel)})`
-      : 'Default (CLI)';
+      ? `${modelLabelFor(catalog, modelListEngine, batchModel)} (batch)`
+      : 'default model';
 
     const selectedModelVal = hasTaskModel
       ? cleanStr(taskOvr.model)
@@ -812,21 +831,20 @@ function renderTaskCard(
       selectedModelVal,
     );
 
+    // One joined "engine │ model" picker that sits in the task header instead of a
+    // separate labelled row; it replaces the read-only route badge while editing.
     controlsRow = h(
       'div',
-      { class: 'batch-task-controls', dataset: { taskKey: key } },
-      h(
-        'label',
-        { class: 'batch-task-control' },
-        h('span', { class: 'batch-task-control-label' }, 'Engine'),
-        taskEngineSelect,
-      ),
-      h(
-        'label',
-        { class: 'batch-task-control' },
-        h('span', { class: 'batch-task-control-label' }, 'Model'),
-        taskModelSelect,
-      ),
+      {
+        class: ['batch-task-controls', 'batch-route-picker', resolved.hasOverride ? 'is-overridden' : ''],
+        role: 'group',
+        'aria-label': `Engine and model for ${title}`,
+        title: routeLabel ? `Runs on ${routeLabel}` : 'Runs on the default engine',
+        dataset: { taskKey: key, engine: resolved.engine, model: resolved.model },
+      },
+      taskEngineSelect,
+      h('span', { class: 'batch-route-sep', 'aria-hidden': 'true' }),
+      taskModelSelect,
     );
   }
 
@@ -840,7 +858,8 @@ function renderTaskCard(
       h(
         'div',
         { class: 'batch-task-badges' },
-        routeLabel
+        controlsRow,
+        routeLabel && !controlsRow
           ? h(
               'span',
               {
@@ -868,7 +887,6 @@ function renderTaskCard(
         h('span', { class: ['batch-badge', `batch-badge--${badge.tone}`] }, badge.label),
       ),
     ),
-    controlsRow,
     outcome || verification || files.length > 0
       ? h(
           'div',
@@ -1078,37 +1096,84 @@ export function openBatchModal({
         const editablePlan = isPlan && !state.approved;
         const badge = batchBadgeInfo(t, { isPlan, approved: state.approved });
         const tasks = Array.isArray(t?.tasks) ? t.tasks : [];
-        const doneCount = tasks.filter((x) => DONE_TASK_STATUSES.has(String(x?.status ?? '').toLowerCase())).length;
         const catalog = editablePlan ? normalizeModelsCatalog(state.models, t) : null;
 
         modal.setCategory?.(badge.category);
         modal.setTitle?.(t?.title || (isPlan ? 'Batch Plan' : `Batch #${t?.id ?? ''}`));
         modal.setSubtitle?.(formatBatchSubtitle(t, isPlan, editablePlan ? state.overrides : null));
 
-        metaEl.replaceChildren(
-          ...[
-            h('span', { class: ['batch-badge', `batch-badge--${badge.tone}`] }, badge.label),
-            tasks.length > 0
-              ? h('span', { class: 'batch-badge batch-badge--pending' }, `${doneCount}/${tasks.length} tasks`)
-              : null,
-            t?.riskTier ? h('span', { class: 'batch-badge batch-badge--approval' }, `Risk: ${t.riskTier}`) : null,
-            t?.project ? h('span', { class: 'batch-badge batch-badge--side' }, `@${t.project}`) : null,
-          ].filter(Boolean),
-        );
+        metaEl.replaceChildren();
 
-        const manifestItems = buildBatchManifest(t, { isPlan });
+        const manifestItems = buildBatchManifest(t);
         const showApprovalRow = (isPlan || Boolean(t?.requiresApproval)) && !state.approved;
-        if (manifestItems.length > 0 || showApprovalRow) {
+        const summary = summarizeBatch(t, { overrides: editablePlan ? state.overrides : null });
+        if (manifestItems.length > 0 || showApprovalRow || summary.total > 0) {
+          const pct = summary.total > 0 ? Math.round((summary.done / summary.total) * 100) : 0;
+          const stat = (label, value, extra = null) =>
+            h(
+              'div',
+              { class: 'batch-stat', ...(extra?.title ? { title: extra.title } : {}) },
+              h('span', { class: 'batch-stat-label' }, label),
+              h('span', { class: ['batch-stat-value', extra?.tone ? `batch-stat-value--${extra.tone}` : ''] }, value),
+            );
+          const progressText = isPlan
+            ? `${summary.total} planned`
+            : `${summary.done}/${summary.total} done` +
+              (summary.running > 0 ? ` · ${summary.running} running` : '') +
+              (summary.failed > 0 ? ` · ${summary.failed} failed` : '');
+          const routesText =
+            summary.routes.length === 0
+              ? 'default'
+              : summary.routes.length === 1
+                ? summary.routes[0]
+                : `${summary.routes.length} routes`;
           manifestSlot.replaceChildren(
             h(
               'div',
-              { class: 'batch-manifest' },
-              h('span', { class: 'batch-manifest-label' }, 'Batch Work Manifest'),
+              { class: 'batch-manifest batch-overview' },
+              h(
+                'div',
+                { class: 'batch-overview-head' },
+                h('span', { class: 'batch-manifest-label' }, 'Expected Results'),
+                h(
+                  'div',
+                  { class: 'batch-overview-badges' },
+                  ...[
+                    h('span', { class: ['batch-badge', `batch-badge--${badge.tone}`] }, badge.label),
+                    t?.riskTier ? h('span', { class: 'batch-badge batch-badge--approval' }, `Risk: ${t.riskTier}`) : null,
+                    t?.project ? h('span', { class: 'batch-badge batch-badge--side' }, `@${t.project}`) : null,
+                  ].filter(Boolean),
+                ),
+              ),
               manifestItems.length > 0
                 ? h(
                     'ul',
                     { class: 'batch-manifest-list' },
                     ...manifestItems.map((item) => h('li', null, item)),
+                  )
+                : h('p', { class: 'batch-overview-empty' }, 'No batch-level expected result recorded — see each task’s outcome below.'),
+              summary.total > 0
+                ? h(
+                    'div',
+                    { class: 'batch-stats' },
+                    stat('Progress', progressText, {
+                      tone: summary.failed > 0 ? 'failed' : !isPlan && pct === 100 ? 'done' : summary.running > 0 ? 'running' : '',
+                    }),
+                    stat('Waves', String(summary.waves)),
+                    stat('Files', summary.files.length > 0 ? String(summary.files.length) : '—', {
+                      title: summary.files.join('\n'),
+                    }),
+                    stat('Engine', routesText, { title: summary.routes.join('\n') }),
+                  )
+                : null,
+              summary.total > 0 && !isPlan
+                ? h(
+                    'div',
+                    { class: 'batch-progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(pct) },
+                    h('span', {
+                      class: ['batch-progress-fill', summary.failed > 0 ? 'is-failed' : ''],
+                      style: `width: ${pct}%`,
+                    }),
                   )
                 : null,
               showApprovalRow

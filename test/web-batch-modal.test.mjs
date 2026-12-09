@@ -405,7 +405,11 @@ describe('openBatchModal', () => {
     assert.ok(hasClass(modal.actionsEl, 'modal-actions'));
 
     const text = collectText(modal.dialog);
-    assert.match(text, /Batch Work Manifest/);
+    assert.match(text, /Expected Results/);
+    // Overview must not repeat task titles — they live in the wave cards only.
+    const overviewText = collectText(modal.elements.manifest);
+    for (const t of plan.tasks) assert.doesNotMatch(overviewText, new RegExp(String(t.title).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    assert.match(overviewText, /2 planned/);
     assert.match(text, /Build batch modal component/);
     assert.match(text, /Human approval required to launch attached sessions/);
     assert.match(text, /Approve & Launch Sessions/);
@@ -627,7 +631,14 @@ describe('openBatchModal', () => {
     assert.deepEqual(fetched, ['/api/models']);
 
     // Initial task route badges reflect planned engine/model.
-    const routeBadges = () => findAll(modal.dialog, (n) => hasClass(n, 'batch-task-route')).map((n) => collectText(n).trim());
+    // While editing, each task shows a joined engine│model picker (route on its dataset);
+    // after launch, the read-only route badge takes over.
+    const routeBadges = () =>
+      findAll(modal.dialog, (n) => hasClass(n, 'batch-task-route') || hasClass(n, 'batch-route-picker')).map((n) =>
+        hasClass(n, 'batch-route-picker')
+          ? [n.dataset.engine, n.dataset.model].filter(Boolean).join(':')
+          : collectText(n).trim(),
+      );
     assert.deepEqual(routeBadges(), ['claude:sonnet', 'claude']);
 
     // Batch-default engine select contains engines from /api/models (without metadata keys).
