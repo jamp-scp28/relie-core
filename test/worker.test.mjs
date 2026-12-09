@@ -222,6 +222,113 @@ describe('app/worker', () => {
     }
   });
 
+  it('claims and runs due approved .mjs tool jobs via injected runner and records finishJob without a session', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      const okToolId = addJob(db, {
+        name: 'sync-tool',
+        project: 'relie',
+        kind: 'tool',
+        tool: 'sample/sync.mjs',
+        args: ['--flag', 'val'],
+        everyMin: 15,
+        nextRunAt: 1000,
+      });
+      const failToolId = addJob(db, {
+        name: 'fail-tool',
+        project: 'relie',
+        kind: 'tool',
+        tool: 'sample/fail.mjs',
+        args: ['--strict'],
+        everyMin: 10,
+        nextRunAt: 1100,
+      });
+      const throwToolId = addJob(db, {
+        name: 'throw-tool',
+        project: 'relie',
+        kind: 'tool',
+        tool: 'sample/missing.mjs',
+        everyMin: 10,
+        nextRunAt: 1200,
+      });
+      const unapprovedToolId = addJob(db, {
+        name: 'unapproved-tool',
+        project: 'relie',
+        kind: 'tool',
+        tool: 'sample/unapproved.mjs',
+        everyMin: 10,
+        nextRunAt: 500,
+      });
+      const desktopToolId = addJob(db, {
+        name: 'desktop-tool',
+        project: 'relie',
+        kind: 'tool',
+        tool: 'brief/brief.ps1',
+        everyMin: 10,
+        nextRunAt: 500,
+      });
+      updateJob(db, okToolId, { approved: true });
+      updateJob(db, failToolId, { approved: true });
+      updateJob(db, throwToolId, { approved: true });
+      updateJob(db, desktopToolId, { approved: true });
+
+      const toolCalls = [];
+      const runner = makeFakeRunner();
+      const res = await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        now: () => 2000 * 1000,
+        whenIdleOpts: { pollMs: 2, settleMs: 10 },
+        stdout: { write: () => {} },
+        runPluginToolImpl: async ({ workspace, ref, args }) => {
+          toolCalls.push({ workspace, ref, args });
+          if (ref === 'sample/fail.mjs') {
+            return { ok: false, code: 1, output: 'tool failed output' };
+          }
+          if (ref === 'sample/missing.mjs') {
+            throw new Error('tool missing');
+          }
+          return { ok: true, code: 0, output: 'synced 3 items' };
+        },
+      });
+
+      assert.equal(res.acquired, true);
+      assert.equal(res.jobsRun, 3);
+      assert.equal(runner.sent.length, 0);
+      assert.deepEqual(toolCalls, [
+        { workspace: ws, ref: 'sample/sync.mjs', args: ['--flag', 'val'] },
+        { workspace: ws, ref: 'sample/fail.mjs', args: ['--strict'] },
+        { workspace: ws, ref: 'sample/missing.mjs', args: [] },
+      ]);
+
+      const okJob = getJob(db, okToolId);
+      assert.equal(okJob.lastStatus, 'ok');
+      assert.equal(okJob.lastOutput, 'synced 3 items');
+      assert.equal(okJob.lastSession, null);
+      assert.equal(okJob.nextRunAt, 2000 + 15 * 60);
+
+      const failJob = getJob(db, failToolId);
+      assert.equal(failJob.lastStatus, 'error');
+      assert.equal(failJob.lastOutput, 'tool failed output');
+      assert.equal(failJob.lastSession, null);
+      assert.equal(failJob.nextRunAt, 2000 + 10 * 60);
+
+      const throwJob = getJob(db, throwToolId);
+      assert.equal(throwJob.lastStatus, 'error');
+      assert.equal(throwJob.lastOutput, 'tool missing');
+      assert.equal(throwJob.lastSession, null);
+
+      assert.equal(getJob(db, unapprovedToolId).lastStatus, null);
+      assert.equal(getJob(db, desktopToolId).lastStatus, null);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
   it('skips tick when Desktop is reachable()', async () => {
     const db = createFixture();
     const ws = makeTempWorkspace();
