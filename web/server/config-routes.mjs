@@ -1,11 +1,12 @@
 /**
  * HTTP routes and data loader for workspace configuration (links, projects, notes,
- * reminders, settings, loops, postmortems, memories, and read-only batch plans).
+ * reminders, settings, loops, postmortems, memories, read-only batch plans, and jobs).
  *
  * Mirrors `ui/views/config.mjs` without importing Ink/React, delegating mutations
  * to `ui/config-actions.mjs` and `src/infra/db/*`.
  */
 import { listBatchPlans } from '../../src/app/batch-draft.mjs';
+import { getJob, listJobs } from '../../src/infra/db/jobs.mjs';
 import { ensureLoopsSchema, listLoopTemplates } from '../../src/infra/db/loops.mjs';
 import { ensureMemoriesSchema } from '../../src/infra/db/memories.mjs';
 import { listNotes } from '../../src/infra/db/notes.mjs';
@@ -25,10 +26,18 @@ export const CONFIG_SECTIONS = Object.freeze([
   'postmortems',
   'memories',
   'plans',
+  'jobs',
 ]);
 
 const VALID_SECTIONS = new Set(CONFIG_SECTIONS);
-const NUMERIC_ID_SECTIONS = new Set(['notes', 'reminders', 'loops', 'postmortems', 'memories']);
+const NUMERIC_ID_SECTIONS = new Set([
+  'notes',
+  'reminders',
+  'loops',
+  'postmortems',
+  'memories',
+  'jobs',
+]);
 
 const SINGULAR_NAMES = Object.freeze({
   links: 'link',
@@ -40,6 +49,7 @@ const SINGULAR_NAMES = Object.freeze({
   postmortems: 'postmortem',
   memories: 'memory',
   plans: 'plan',
+  jobs: 'job',
 });
 
 const POSTMORTEM_EVALUATE_RE = /^\/api\/config\/postmortems\/([^/]+)\/evaluate$/;
@@ -206,8 +216,9 @@ export function loadConfigData(db, workspace) {
     : [];
   const memories = loadAllMemories(db);
   const plans = db ? safe(() => listBatchPlans(db), []) : [];
+  const jobs = db ? safe(() => listJobs(db), []) : [];
 
-  return { links, projects, notes, reminders, settings, loops, postmortems, memories, plans };
+  return { links, projects, notes, reminders, settings, loops, postmortems, memories, plans, jobs };
 }
 
 function findLink(db, name) {
@@ -334,6 +345,13 @@ function resolveExistingForPatch(section, rawId, { db, workspace }) {
     const existing = findMemory(db, numId);
     if (!existing) {
       throw httpError(404, `Memory #${numId} not found`);
+    }
+    return existing;
+  }
+  if (section === 'jobs') {
+    const existing = getJob(db, numId);
+    if (!existing) {
+      throw httpError(404, `Job #${numId} not found`);
     }
     return existing;
   }
