@@ -6,6 +6,7 @@ import { createPinsStore, defaultPinsPath } from '../../src/app/pins.mjs';
 import { createSeenStore, defaultSeenPath } from '../../src/app/seen.mjs';
 import { listBatchPlans, openBatchDraft } from '../../src/app/batch-draft.mjs';
 import { clearLoopLedger, getLoopLedger, seedLoopLedger } from '../../src/app/loop-ledger.mjs';
+import { readGoalPause } from '../../src/app/loop-pause.mjs';
 import { batchLaunchRequest } from '../../src/app/views/batch.mjs';
 import { isClosed } from '../../src/domain/goals.mjs';
 import { listBatches } from '../../src/infra/db/batches.mjs';
@@ -65,11 +66,13 @@ export function loadGoalDetail(db, goalId) {
     () => db.prepare("SELECT id, kind, text FROM proposals WHERE goal_id = ?1 AND kind != 'gate' ORDER BY id LIMIT 1").get(goalId) ?? null,
     null,
   );
+  const pause = safe(() => readGoalPause(db, goalId), null);
   let blockedReason = null;
   // A closed goal is not waiting on anyone, whatever its loop last said.
   if (isClosed(goal.status)) blockedReason = null;
-  else if (loop?.state?.paused) blockedReason = loop.state.pauseReason || 'loop is paused';
-  else if (goal.status === 'blocked') {
+  else if (loop?.state?.paused || loop?.state?.pause) {
+    blockedReason = loop.state.pause?.reason || loop.state.pauseReason || 'loop is paused';
+  } else if (goal.status === 'blocked') {
     blockedReason = safe(
       () => db.prepare("SELECT text FROM goal_events WHERE goal_id = ?1 AND kind = 'status' ORDER BY id DESC LIMIT 1").get(goalId)?.text,
       null,
@@ -87,6 +90,7 @@ export function loadGoalDetail(db, goalId) {
     plans,
     batchPlans: plans.length,
     loop,
+    pause,
     pending,
     blockedReason,
   };

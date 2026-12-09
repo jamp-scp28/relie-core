@@ -66,6 +66,8 @@ function makeStubApi(overrides = {}) {
       answerApproval: record('answerApproval', { ok: true }),
       updateGoal: record('updateGoal', { ok: true }),
       reopenGoal: record('reopenGoal', { ok: true }),
+      getGoalPause: record('getGoalPause', { paused: true, reason: 'waiting' }),
+      answerGoalPause: record('answerGoalPause', { ok: true }),
       pauseGoal: record('pauseGoal', { ok: true }),
       resumeGoal: record('resumeGoal', { ok: true }),
       approveProposal: record('approveProposal', { ok: true }),
@@ -203,8 +205,10 @@ describe('web/server/routes', () => {
 
       await client.updateGoal(7, { title: 'Updated' });
       await client.reopenGoal(7, 'retry');
+      assert.deepEqual(await client.getGoalPause(7), { paused: true, reason: 'waiting' });
+      await client.answerGoalPause(7, { answers: { q1: 'yes' }, message: 'go', resumeAfter: true });
       await client.pauseGoal(7, { reason: 'wait' });
-      await client.resumeGoal(7);
+      await client.resumeGoal(7, { instructions: 'proceed', markStepDone: true });
 
       await client.approveProposal(3, { details: 'd', engine: 'claude', fresh: true });
       await client.dismissProposal(3);
@@ -254,6 +258,10 @@ describe('web/server/routes', () => {
       assert.deepEqual(listTasksCall.args[0], { all: true });
       const listBatchesCall = calls.find((c) => c.name === 'listBatches');
       assert.equal(listBatchesCall.args[0], '7');
+      const answerPauseCall = calls.find((c) => c.name === 'answerGoalPause');
+      assert.deepEqual(answerPauseCall.args, ['7', { answers: { q1: 'yes' }, message: 'go', resumeAfter: true }]);
+      const resumeCall = calls.find((c) => c.name === 'resumeGoal');
+      assert.deepEqual(resumeCall.args, ['7', { instructions: 'proceed', markStepDone: true }]);
     } finally {
       db.close();
     }

@@ -208,6 +208,10 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     updateGoal: (id, patch) => call('PATCH', `/goals/${encodeURIComponent(id)}`, patch),
     /** Reopens a finished goal with an optional reason. */
     reopenGoal: (id, reason = '') => call('POST', `/goals/${encodeURIComponent(id)}/reopen`, { reason }),
+    /** Fetches a goal's pause state, parsed questions, and follow-up turns. */
+    getGoalPause: (id) => call('GET', `/goals/${encodeURIComponent(id)}/pause`),
+    /** Sends human answers/message to a paused goal's session and optionally sets resumeAfter. */
+    answerGoalPause: (id, body = {}) => call('POST', `/goals/${encodeURIComponent(id)}/pause/answer`, body ?? {}),
     /** Pauses a goal's loop and stops active sessions for the goal. */
     pauseGoal: (id, { reason = '' } = {}) => call('POST', `/goals/${encodeURIComponent(id)}/pause`, reason ? { reason } : {}),
     /** Resumes a paused or blocked goal so the worker picks it up. */
