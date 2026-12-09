@@ -431,10 +431,36 @@ describe('web/public/lib/goals.mjs', () => {
   it('puts pinned goals under ★ MAIN in pin order, then groups by project with (no project) last', () => {
     const active = filterGoals(goals, { status: 'active' });
     const { rows, order } = goalRows(active, [1, 3]);
-    assert.deepEqual(rows.map((r) => (r.type === 'header' ? `[${r.label}]` : r.goal.id)), ['[★ MAIN]', 1, 3, '[@beta]', 2]);
+    assert.deepEqual(rows.map((r) => (r.type === 'goal' ? r.goal.id : `[${r.label}]`)), ['[★ MAIN]', 1, 3, '[beta]', 2]);
     assert.deepEqual(order.map((g) => g.id), [1, 3, 2]);
     const flat = goalRows(active, [], { grouped: false });
     assert.deepEqual(flat.rows.map((r) => r.goal?.id), [3, 2, 1]);
+  });
+
+  it('nests projects under categories, honours collapse keys and lists empty projects', () => {
+    const active = filterGoals(goals, { status: 'active' });
+    const projects = [
+      { name: 'Alpha', category: 'Engineering', archived: false },
+      { name: 'beta', category: 'Support', archived: false },
+      { name: 'gamma', category: 'Engineering', archived: false },
+      { name: 'old', category: 'Support', archived: true },
+    ];
+    const label = (r) => (r.type === 'goal' ? r.goal.id : `${r.type}:${r.label}${r.type === 'goal' ? '' : `(${r.count})`}`);
+    const { rows } = goalRows(active, [], { projects, includeEmpty: true });
+    assert.deepEqual(rows.map(label), [
+      'category:Engineering(2)', 'project:Alpha(1)', 1, 'project:gamma(0)',
+      'category:Support(1)', 'project:beta(1)', 2,
+      'category:Uncategorized(1)', 'project:(no project)(1)', 3,
+    ]);
+    assert.equal(rows.find((r) => r.type === 'project' && r.label === 'Alpha').project, 'Alpha');
+
+    const collapsed = goalRows(active, [], { projects, collapsed: ['c:Support', 'p:alpha'] });
+    assert.deepEqual(collapsed.rows.map(label), [
+      'category:Engineering(1)', 'project:Alpha(1)',
+      'category:Support(1)',
+      'category:Uncategorized(1)', 'project:(no project)(1)', 3,
+    ]);
+    assert.deepEqual(collapsed.order.map((g) => g.id), [3]);
   });
 
   it('formats status text with glyphs and ages', () => {

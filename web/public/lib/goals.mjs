@@ -108,16 +108,28 @@ export function filterGoals(goals, { project = 'all', status = 'active', query =
   return sortGoalsByLastActive(matched);
 }
 
+export const UNCATEGORIZED = 'Uncategorized';
+export const NO_PROJECT = '(no project)';
+/** Collapse keys for the grouped goal tree: `c:<category>` / `p:<project>` (project key lowercased). */
+export const categoryKey = (name) => `c:${name}`;
+export const projectKey = (name) => `p:${String(name ?? NO_PROJECT).toLowerCase()}`;
+
 /**
- * Rows for the goal list: `★ MAIN` pinned goals first (in pin order), then one group per project
- * (most recently active project first, `(no project)` last). Flat mode keeps pins on top, no headers.
- * @returns {{rows: Array<{type:'header'|'goal', label?:string, count?:number, isMain?:boolean, goal?:any}>, order: any[]}}
+ * Rows for the goal list: `★ MAIN` pinned goals first (in pin order), then a category → project → goal
+ * tree. Categories come from project metadata (`projects: [{name, category, archived}]`), alphabetical with
+ * `Uncategorized` last; category rows are omitted when no project has a category. Projects inside a category
+ * are most-recently-active first, with `(no project)` last. With `includeEmpty`, non-archived known projects
+ * with no visible goals still get a row (so a goal can be added to them). Keys in `collapsed` hide children.
+ * Flat mode keeps pins on top, no headers.
+ * @returns {{rows: Array<{type:'header'|'category'|'project'|'goal', label?:string, count?:number, isMain?:boolean,
+ *   key?:string, collapsed?:boolean, project?:string|null, goal?:any}>, order: any[]}}
  */
-export function goalRows(goals, pinnedIds = [], { grouped = true } = {}) {
+export function goalRows(goals, pinnedIds = [], { grouped = true, projects = [], collapsed = [], includeEmpty = false } = {}) {
   const sorted = sortGoalsByLastActive(goals);
   const pinOrder = new Map((pinnedIds ?? []).map((id, i) => [Number(id), i]));
   const pinned = sorted.filter((g) => pinOrder.has(Number(g.id))).sort((a, b) => pinOrder.get(Number(a.id)) - pinOrder.get(Number(b.id)));
   const rest = sorted.filter((g) => !pinOrder.has(Number(g.id)));
+  const closedKeys = new Set(collapsed ?? []);
   const rows = [];
   if (pinned.length) {
     rows.push({ type: 'header', label: '★ MAIN', count: pinned.length, isMain: true });
@@ -126,23 +138,54 @@ export function goalRows(goals, pinnedIds = [], { grouped = true } = {}) {
   if (!grouped) {
     if (pinned.length && rest.length) rows.push({ type: 'header', label: 'All goals', count: rest.length });
     for (const goal of rest) rows.push({ type: 'goal', goal });
-  } else {
-    const byProject = new Map();
-    for (const goal of rest) {
-      const key = goal.project ? String(goal.project) : '(no project)';
-      if (!byProject.has(key)) byProject.set(key, []);
-      byProject.get(key).push(goal);
+    return { rows, order: rows.filter((r) => r.type === 'goal').map((r) => r.goal) };
+  }
+
+  const meta = new Map();
+  for (const p of projects ?? []) {
+    if (p?.name) meta.set(String(p.name).toLowerCase(), p);
+  }
+  // Project groups keyed case-insensitively; display name prefers the registered casing.
+  const byProject = new Map();
+  const ensure = (name) => {
+    const key = name == null ? null : String(name).toLowerCase();
+    if (!byProject.has(key)) {
+      const m = key == null ? null : meta.get(key);
+      byProject.set(key, { name: name == null ? null : String(m?.name ?? name), category: m?.category?.trim() || UNCATEGORIZED, goals: [] });
     }
-    const names = [...byProject.keys()].sort((a, b) => {
-      if (a === '(no project)') return 1;
-      if (b === '(no project)') return -1;
-      const d = activityKey(byProject.get(b)[0]).localeCompare(activityKey(byProject.get(a)[0]));
-      return d || a.localeCompare(b);
-    });
-    for (const name of names) {
-      const items = byProject.get(name);
-      rows.push({ type: 'header', label: name === '(no project)' ? name : `@${name}`, count: items.length });
-      for (const goal of items) rows.push({ type: 'goal', goal });
+    return byProject.get(key);
+  };
+  for (const goal of rest) ensure(goal.project || null).goals.push(goal);
+  if (includeEmpty) {
+    for (const p of meta.values()) if (!p.archived) ensure(p.name);
+  }
+
+  const byCategory = new Map();
+  for (const group of byProject.values()) {
+    if (!byCategory.has(group.category)) byCategory.set(group.category, []);
+    byCategory.get(group.category).push(group);
+  }
+  const categories = [...byCategory.keys()].sort((a, b) => (a === UNCATEGORIZED ? 1 : b === UNCATEGORIZED ? -1 : a.localeCompare(b)));
+  const showCategories = categories.some((c) => c !== UNCATEGORIZED);
+  const byActivity = (a, b) => {
+    if (a.name == null) return 1;
+    if (b.name == null) return -1;
+    if (!a.goals.length || !b.goals.length) return (b.goals.length ? 1 : 0) - (a.goals.length ? 1 : 0) || a.name.localeCompare(b.name);
+    return activityKey(b.goals[0]).localeCompare(activityKey(a.goals[0])) || a.name.localeCompare(b.name);
+  };
+
+  for (const category of categories) {
+    const groups = byCategory.get(category).sort(byActivity);
+    const cKey = categoryKey(category);
+    const catCollapsed = showCategories && closedKeys.has(cKey);
+    if (showCategories) rows.push({ type: 'category', label: category, key: cKey, count: groups.length, collapsed: catCollapsed });
+    if (catCollapsed) continue;
+    for (const group of groups) {
+      const pKey = projectKey(group.name);
+      const projCollapsed = closedKeys.has(pKey);
+      rows.push({ type: 'project', label: group.name ?? NO_PROJECT, project: group.name, key: pKey, count: group.goals.length, collapsed: projCollapsed });
+      if (projCollapsed) continue;
+      for (const goal of group.goals) rows.push({ type: 'goal', goal, nested: true });
     }
   }
   return { rows, order: rows.filter((r) => r.type === 'goal').map((r) => r.goal) };
