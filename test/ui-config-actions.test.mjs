@@ -6,6 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fieldsFor, saveItem, deleteItem } from '../ui/config-actions.mjs';
 import { listNotes } from '../src/infra/db/notes.mjs';
+import { getJob, listJobs } from '../src/infra/db/jobs.mjs';
 import { listProjectMeta } from '../src/infra/db/projects.mjs';
 import { listTasks } from '../src/infra/db/tasks.mjs';
 import { getConfigurableSettings } from '../src/infra/settings.mjs';
@@ -51,6 +52,26 @@ function createTestDb() {
       project TEXT,
       archived INTEGER NOT NULL DEFAULT 0,
       goal_id INTEGER
+    );
+    CREATE TABLE jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      project TEXT,
+      kind TEXT NOT NULL,
+      tool TEXT,
+      args TEXT NOT NULL DEFAULT '[]',
+      prompt TEXT,
+      every_min INTEGER NOT NULL,
+      out_dir TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      approved INTEGER NOT NULL DEFAULT 0,
+      created_by TEXT NOT NULL DEFAULT 'user',
+      last_run_at TEXT,
+      next_run_at INTEGER,
+      last_status TEXT,
+      last_output TEXT,
+      last_session TEXT,
+      created_at TEXT NOT NULL
     );
   `);
   return db;
@@ -106,6 +127,19 @@ describe('ui/config-actions', () => {
         { key: 'priority', label: 'Priority', value: '2' },
         { key: 'project', label: 'Project', value: '' },
       ]);
+
+      assert.deepStrictEqual(fieldsFor('jobs', null), [
+        { key: 'name', label: 'Name', value: '' },
+        { key: 'project', label: 'Project', value: '' },
+        { key: 'kind', label: 'Kind', value: 'agent' },
+        { key: 'prompt', label: 'Prompt', value: '' },
+        { key: 'tool', label: 'Tool ref', value: '' },
+        { key: 'args', label: 'Args', value: '' },
+        { key: 'everyMin', label: 'Every (min)', value: '' },
+        { key: 'outDir', label: 'Output dir', value: '' },
+        { key: 'enabled', label: 'Enabled', value: 'true' },
+        { key: 'approved', label: 'Approved', value: 'false' },
+      ]);
     });
 
     it('populates values from existing items across all sections', () => {
@@ -152,6 +186,34 @@ describe('ui/config-actions', () => {
       assert.deepStrictEqual(
         fieldsFor('settings', { key: 'permissionMode', label: 'Permission mode', value: 'auto' }),
         [{ key: 'permissionMode', label: 'Permission mode', value: 'auto' }],
+      );
+
+      assert.deepStrictEqual(
+        fieldsFor('jobs', {
+          id: 4,
+          name: 'sync-tool',
+          project: 'relie',
+          kind: 'tool',
+          prompt: null,
+          tool: 'plugins/sync.mjs',
+          args: ['--dry-run', '--limit=10'],
+          everyMin: 30,
+          outDir: '/tmp/out',
+          enabled: false,
+          approved: true,
+        }),
+        [
+          { key: 'name', label: 'Name', value: 'sync-tool' },
+          { key: 'project', label: 'Project', value: 'relie' },
+          { key: 'kind', label: 'Kind', value: 'tool' },
+          { key: 'prompt', label: 'Prompt', value: '' },
+          { key: 'tool', label: 'Tool ref', value: 'plugins/sync.mjs' },
+          { key: 'args', label: 'Args', value: '--dry-run, --limit=10' },
+          { key: 'everyMin', label: 'Every (min)', value: '30' },
+          { key: 'outDir', label: 'Output dir', value: '/tmp/out' },
+          { key: 'enabled', label: 'Enabled', value: 'false' },
+          { key: 'approved', label: 'Approved', value: 'true' },
+        ],
       );
     });
 
@@ -328,6 +390,133 @@ describe('ui/config-actions', () => {
         /not found/,
       );
       assert.throws(() => deleteItem({ db }, 'reminders', { id: 999 }), /not found/);
+    });
+  });
+
+  describe('jobs CRUD', () => {
+    it('adds, updates (including approved/enabled/name/kind), clears optional fields, and deletes a job', () => {
+      const created = saveItem({ db, workspace }, 'jobs', null, {
+        name: 'nightly-audit',
+        project: 'relie-core',
+        kind: 'agent',
+        prompt: 'Check repo health',
+        args: '--fast, --json',
+        everyMin: '60',
+        outDir: 'reports/audit',
+      });
+      assert.ok(Number.isInteger(created.id));
+      assert.equal(created.name, 'nightly-audit');
+      assert.equal(created.project, 'relie-core');
+      assert.equal(created.kind, 'agent');
+      assert.equal(created.prompt, 'Check repo health');
+      assert.deepStrictEqual(created.args, ['--fast', '--json']);
+      assert.equal(created.everyMin, 60);
+      assert.equal(created.outDir, 'reports/audit');
+      assert.equal(created.enabled, true);
+      assert.equal(created.approved, false);
+
+      // Creating with explicit approved=true and enabled=false applies both via updateJob
+      const preApproved = saveItem({ db, workspace }, 'jobs', null, {
+        name: 'sync-script',
+        kind: 'tool',
+        tool: 'plugins/sync.mjs',
+        args: '["--dry-run"]',
+        everyMin: 15,
+        enabled: false,
+        approved: true,
+      });
+      assert.equal(preApproved.kind, 'tool');
+      assert.equal(preApproved.tool, 'plugins/sync.mjs');
+      assert.deepStrictEqual(preApproved.args, ['--dry-run']);
+      assert.equal(preApproved.enabled, false);
+      assert.equal(preApproved.approved, true);
+
+      // Update including approved, enabled, name rename, kind, and clearing optional fields
+      const updated = saveItem({ db, workspace }, 'jobs', created, {
+        name: 'nightly-audit-v2',
+        project: '',
+        kind: 'tool',
+        prompt: '',
+        tool: 'plugins/audit.mjs',
+        args: ['--strict'],
+        everyMin: 120,
+        outDir: '',
+        enabled: false,
+        approved: true,
+      });
+      assert.equal(updated.id, created.id);
+      assert.equal(updated.name, 'nightly-audit-v2');
+      assert.equal(updated.project, null);
+      assert.equal(updated.kind, 'tool');
+      assert.equal(updated.prompt, null);
+      assert.equal(updated.tool, 'plugins/audit.mjs');
+      assert.deepStrictEqual(updated.args, ['--strict']);
+      assert.equal(updated.everyMin, 120);
+      assert.equal(updated.outDir, null);
+      assert.equal(updated.enabled, false);
+      assert.equal(updated.approved, true);
+
+      // Partial toggle back to enabled=true preserves other fields
+      const reEnabled = saveItem({ db, workspace }, 'jobs', updated, { enabled: true });
+      assert.equal(reEnabled.enabled, true);
+      assert.equal(reEnabled.approved, true);
+      assert.equal(reEnabled.everyMin, 120);
+
+      assert.deepStrictEqual(deleteItem({ db }, 'jobs', reEnabled), { id: created.id });
+      assert.equal(getJob(db, created.id), null);
+      assert.equal(listJobs(db).length, 1);
+    });
+
+    it('throws on invalid job inputs, duplicate name, or missing job', () => {
+      saveItem({ db, workspace }, 'jobs', null, { name: 'existing', everyMin: 10, prompt: 'hi' });
+      const second = saveItem({ db, workspace }, 'jobs', null, { name: 'other', everyMin: 10, prompt: 'hi' });
+
+      assert.throws(
+        () => saveItem({ db, workspace }, 'jobs', null, { name: '  ', everyMin: 5 }),
+        /Job name is required/,
+      );
+      assert.throws(
+        () => saveItem({ db, workspace }, 'jobs', null, { name: 'EXISTING', everyMin: 5 }),
+        /already exists/,
+      );
+      assert.throws(
+        () => saveItem({ db, workspace }, 'jobs', second, { name: 'existing' }),
+        /already exists/,
+      );
+      assert.throws(
+        () => saveItem({ db, workspace }, 'jobs', second, { name: '  ' }),
+        /empty/,
+      );
+      assert.throws(
+        () => saveItem({ db, workspace }, 'jobs', null, { name: 'x', everyMin: '' }),
+        /everyMin.*required/i,
+      );
+      assert.throws(
+        () => saveItem({ db, workspace }, 'jobs', null, { name: 'x', everyMin: 0 }),
+        /Invalid job interval/,
+      );
+      assert.throws(
+        () => saveItem({ db, workspace }, 'jobs', second, { everyMin: 'abc' }),
+        /Invalid job interval/,
+      );
+      assert.throws(
+        () => saveItem({ db, workspace }, 'jobs', null, { name: 'x', everyMin: 5, kind: 'cron' }),
+        /Invalid job kind/,
+      );
+      assert.throws(
+        () => saveItem({ db, workspace }, 'jobs', second, { approved: 'maybe' }),
+        /Invalid boolean/,
+      );
+      assert.throws(
+        () => saveItem({ db, workspace }, 'jobs', {}, { everyMin: 5 }),
+        /must have an id/,
+      );
+      assert.throws(
+        () => saveItem({ db, workspace }, 'jobs', { id: 999 }, { everyMin: 5 }),
+        /not found/,
+      );
+      assert.throws(() => deleteItem({ db }, 'jobs', {}), /must have an id/);
+      assert.throws(() => deleteItem({ db }, 'jobs', { id: 999 }), /not found/);
     });
   });
 

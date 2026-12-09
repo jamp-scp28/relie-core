@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { createFixture } from './fixtures/schema.mjs';
+import { addJob } from '../src/infra/db/jobs.mjs';
 import { attachGoalLoop, ensureLoopsSchema } from '../src/infra/db/loops.mjs';
 import { readProviderSecrets } from '../src/infra/settings.mjs';
 import { CONFIG_SECTIONS, createConfigRoutes, loadConfigData } from '../web/server/config-routes.mjs';
@@ -85,7 +86,7 @@ async function startTestServer({ db, workspace }) {
 }
 
 describe('web/server/config-routes', () => {
-  it('loadConfigData loads all 9 sections without Ink and handles null db/workspace', () => {
+  it('loadConfigData loads all 10 sections without Ink and handles null db/workspace', () => {
     assert.deepEqual(CONFIG_SECTIONS, [
       'links',
       'projects',
@@ -96,6 +97,7 @@ describe('web/server/config-routes', () => {
       'postmortems',
       'memories',
       'plans',
+      'jobs',
     ]);
 
     const empty = loadConfigData(null, null);
@@ -109,16 +111,27 @@ describe('web/server/config-routes', () => {
     assert.deepEqual(empty.postmortems, []);
     assert.deepEqual(empty.memories, []);
     assert.deepEqual(empty.plans, []);
+    assert.deepEqual(empty.jobs, []);
 
     const db = createFixture();
     const workspace = mkdtempSync(join(tmpdir(), 'relie-web-config-load-'));
     try {
       seedWavePlan(db);
+      const jobId = addJob(db, {
+        name: 'nightly-audit',
+        project: 'relie-core',
+        kind: 'agent',
+        prompt: 'Check status',
+        everyMin: 60,
+      });
       const loaded = loadConfigData(db, workspace);
       assert.equal(loaded.plans.length, 1);
       assert.equal(loaded.plans[0].sessionId, 'sess-plan-1');
       assert.equal(loaded.plans[0].tasks.length, 2);
       assert.equal(loaded.settings.find((s) => s.key === 'permissionMode')?.value, 'auto');
+      assert.equal(loaded.jobs.length, 1);
+      assert.equal(loaded.jobs[0].id, jobId);
+      assert.equal(loaded.jobs[0].name, 'nightly-audit');
     } finally {
       db.close();
       rmSync(workspace, { recursive: true, force: true });
@@ -496,6 +509,73 @@ describe('web/server/config-routes', () => {
       assert.equal((await call('/api/config/plans', 'POST', { title: 'Nope' })).status, 405);
       assert.equal((await call('/api/config/plans/plan:sess-plan-1', 'PATCH', { title: 'Nope' })).status, 405);
       assert.equal((await call('/api/config/plans/plan:sess-plan-1', 'DELETE')).status, 405);
+
+      // Jobs CRUD (including approved/enabled toggles via PATCH, duplicate 409, and numeric-id DELETE)
+      const jobAdd = await call('/api/config/jobs', 'POST', {
+        name: 'nightly-audit',
+        project: 'relie-core',
+        kind: 'agent',
+        prompt: 'Check repo health',
+        args: '--fast, --json',
+        everyMin: 60,
+      });
+      assert.equal(jobAdd.status, 200);
+      assert.equal(jobAdd.json.ok, true);
+      const jobId = jobAdd.json.item.id;
+      assert.equal(typeof jobId, 'number');
+      assert.equal(jobAdd.json.item.enabled, true);
+      assert.equal(jobAdd.json.item.approved, false);
+      assert.deepEqual(jobAdd.json.item.args, ['--fast', '--json']);
+
+      const jobAdd2 = await call('/api/config/jobs', 'POST', {
+        name: 'sync-plugin',
+        kind: 'tool',
+        tool: 'plugins/sync.mjs',
+        everyMin: 15,
+        enabled: false,
+        approved: true,
+      });
+      assert.equal(jobAdd2.status, 200);
+      assert.equal(jobAdd2.json.item.enabled, false);
+      assert.equal(jobAdd2.json.item.approved, true);
+
+      // Duplicate job name -> 409
+      assert.equal(
+        (await call('/api/config/jobs', 'POST', { name: 'NIGHTLY-AUDIT', everyMin: 10 })).status,
+        409,
+      );
+
+      // Partial PATCH updates approved/enabled/everyMin while preserving other fields
+      const jobPatch = await call(`/api/config/jobs/${jobId}`, 'PATCH', {
+        approved: true,
+        enabled: false,
+        everyMin: 30,
+      });
+      assert.equal(jobPatch.status, 200);
+      assert.equal(jobPatch.json.item.approved, true);
+      assert.equal(jobPatch.json.item.enabled, false);
+      assert.equal(jobPatch.json.item.everyMin, 30);
+      assert.equal(jobPatch.json.item.prompt, 'Check repo health');
+
+      // Rename conflict -> 409
+      assert.equal(
+        (await call(`/api/config/jobs/${jobId}`, 'PATCH', { name: 'sync-plugin' })).status,
+        409,
+      );
+
+      const cfgWithJobs = await call('/api/config');
+      assert.equal(cfgWithJobs.status, 200);
+      assert.equal(cfgWithJobs.json.jobs.length, 2);
+
+      assert.deepEqual(await call(`/api/config/jobs/${jobId}`, 'DELETE'), {
+        status: 200,
+        json: { ok: true, id: jobId },
+      });
+      assert.deepEqual(await call(`/api/config/jobs/${jobAdd2.json.item.id}`, 'DELETE'), {
+        status: 200,
+        json: { ok: true, id: jobAdd2.json.item.id },
+      });
+      assert.equal((await call(`/api/config/jobs/${jobId}`, 'DELETE')).status, 404);
     } finally {
       await server?.close();
       db.close();
@@ -533,6 +613,8 @@ describe('web/server/config-routes', () => {
         assert.equal((await call(`/api/config/postmortems/${badId}/evaluate`, 'POST', {})).status, 400);
         assert.equal((await call(`/api/config/loops/${badId}`, 'DELETE')).status, 400);
         assert.equal((await call(`/api/config/memories/${badId}`, 'PATCH', { content: 'x' })).status, 400);
+        assert.equal((await call(`/api/config/jobs/${badId}`, 'PATCH', { everyMin: 10 })).status, 400);
+        assert.equal((await call(`/api/config/jobs/${badId}`, 'DELETE')).status, 400);
       }
 
       // Missing items -> 404
@@ -552,6 +634,8 @@ describe('web/server/config-routes', () => {
       assert.equal((await call('/api/config/postmortems/999/evaluate', 'POST', {})).status, 404);
       assert.equal((await call('/api/config/memories/999', 'PATCH', { content: 'x' })).status, 404);
       assert.equal((await call('/api/config/memories/999', 'DELETE')).status, 404);
+      assert.equal((await call('/api/config/jobs/999', 'PATCH', { everyMin: 5 })).status, 404);
+      assert.equal((await call('/api/config/jobs/999', 'DELETE')).status, 404);
       assert.equal((await call('/api/config/settings/notASetting', 'PATCH', { value: 'x' })).status, 404);
 
       // Validation errors -> 400
@@ -562,6 +646,10 @@ describe('web/server/config-routes', () => {
       assert.equal((await call('/api/config/loops', 'POST', { name: 'bad-steps', steps: '[broken' })).status, 400);
       assert.equal((await call('/api/config/postmortems', 'POST', { title: 'Bad', kind: 'nope' })).status, 400);
       assert.equal((await call('/api/config/memories', 'POST', { key: '', content: 'x' })).status, 400);
+      assert.equal((await call('/api/config/jobs', 'POST', { name: '', everyMin: 5 })).status, 400);
+      assert.equal((await call('/api/config/jobs', 'POST', { name: 'bad-int', everyMin: 0 })).status, 400);
+      assert.equal((await call('/api/config/jobs', 'POST', { name: 'bad-kind', everyMin: 5, kind: 'cron' })).status, 400);
+      assert.equal((await call('/api/config/jobs', 'POST', { name: 'bad-args', everyMin: 5, args: '[broken' })).status, 400);
       assert.equal((await call('/api/config/settings/permissionMode', 'PATCH', { value: 'invalid' })).status, 400);
       assert.equal(
         (await call('/api/config/settings/workerPermissionMode', 'PATCH', { value: 'bypassPermissions' })).status,
