@@ -7,6 +7,7 @@ import {
   claimJob,
   deleteJob,
   dueAgentJobs,
+  dueRunnableJobs,
   finishJob,
   getJob,
   listJobs,
@@ -153,6 +154,51 @@ describe('infra/db/jobs', () => {
         [nullNextAgent, dueAgent],
       );
       assert.equal(unapprovedAgent > 0, true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('dueRunnableJobs returns due agent jobs plus .mjs tool jobs with the same filters and ordering', () => {
+    const db = createFixture();
+    try {
+      const dueAgent = addJob(db, { name: 'due-agent', kind: 'agent', prompt: 'go', everyMin: 5, nextRunAt: 900 });
+      const dueMjs = addJob(db, { name: 'due-mjs', kind: 'tool', tool: 'scripts/sync.mjs', everyMin: 5, nextRunAt: 800 });
+      const nullNextMjs = addJob(db, { name: 'null-next-mjs', kind: 'tool', tool: 'init.mjs', everyMin: 5, nextRunAt: null });
+      const exactDueMjs = addJob(db, { name: 'exact-due-mjs', kind: 'tool', tool: 'exact.mjs', everyMin: 5, nextRunAt: 1000 });
+      const futureMjs = addJob(db, { name: 'future-mjs', kind: 'tool', tool: 'later.mjs', everyMin: 5, nextRunAt: 1001 });
+      const unapprovedMjs = addJob(db, { name: 'unapproved-mjs', kind: 'tool', tool: 'unapproved.mjs', everyMin: 5, nextRunAt: 500 });
+      const disabledMjs = addJob(db, { name: 'disabled-mjs', kind: 'tool', tool: 'disabled.mjs', everyMin: 5, nextRunAt: 500 });
+      const ps1Tool = addJob(db, { name: 'ps1-tool', kind: 'tool', tool: 'run.ps1', everyMin: 5, nextRunAt: 500 });
+      const bakTool = addJob(db, { name: 'bak-tool', kind: 'tool', tool: 'run.mjs.bak', everyMin: 5, nextRunAt: 500 });
+      const nullTool = addJob(db, { name: 'null-tool', kind: 'tool', tool: null, everyMin: 5, nextRunAt: 500 });
+      const runningMjs = addJob(db, { name: 'running-mjs', kind: 'tool', tool: 'running.mjs', everyMin: 5, nextRunAt: 600 });
+
+      for (const id of [dueAgent, dueMjs, nullNextMjs, exactDueMjs, futureMjs, ps1Tool, bakTool, nullTool, runningMjs]) {
+        updateJob(db, id, { approved: true });
+      }
+      updateJob(db, disabledMjs, { approved: true, enabled: false });
+      assert.equal(unapprovedMjs > 0, true);
+      assert.equal(claimJob(db, runningMjs, 600, 900, '2026-12-01T00:05:00Z'), true);
+
+      // dueAgentJobs must still return only kind='agent'
+      assert.deepEqual(
+        dueAgentJobs(db, 1000).map((j) => j.id),
+        [dueAgent],
+      );
+
+      // dueRunnableJobs orders by next_run_at ASC (nulls first), id ASC
+      assert.deepEqual(
+        dueRunnableJobs(db, 1000).map((j) => j.id),
+        [nullNextMjs, dueMjs, dueAgent, exactDueMjs],
+      );
+
+      // Once finished, the previously running .mjs tool job becomes due again at its new nextRunAt
+      assert.equal(finishJob(db, runningMjs, 'ok', 'done'), true);
+      assert.deepEqual(
+        dueRunnableJobs(db, 1000).map((j) => j.id),
+        [nullNextMjs, dueMjs, dueAgent, runningMjs, exactDueMjs],
+      );
     } finally {
       db.close();
     }
