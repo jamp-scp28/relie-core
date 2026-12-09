@@ -13,6 +13,7 @@ import {
 } from '../lib/live-activity.mjs';
 import { renderApprovalCard } from './approval-card.mjs';
 import { openModal } from './modal.mjs';
+import { renderPauseQuestions } from './pause-review.mjs';
 
 function withDoc(doc, fn) {
   if (!doc || globalThis.document === doc) return fn();
@@ -196,6 +197,38 @@ function buildTurnBubble(turn, doc, isClosed) {
   );
 }
 
+function normalizePauseContext(raw, sessionId) {
+  const val = typeof raw === 'function' ? raw() : raw;
+  if (!val || typeof val !== 'object') return null;
+  const loopState = val.loop?.state;
+  const pauseObj = val.pause && typeof val.pause === 'object' ? val.pause : val;
+  const explicitPaused =
+    val.paused ?? val.isPaused ?? pauseObj.paused ?? pauseObj.isPaused ?? loopState?.paused;
+  if (explicitPaused === false) return null;
+  if (loopState?.lastDecision === 'done' && val.paused !== true && pauseObj.paused !== true) return null;
+  if (val.pause === null && explicitPaused !== true) return null;
+  const reason = pauseObj.reason ?? pauseObj.pauseReason ?? loopState?.pauseReason ?? '';
+  const questions = Array.isArray(pauseObj.questions) ? pauseObj.questions : [];
+  const summary = pauseObj.summary ?? pauseObj.questionsSummary ?? '';
+  const causeSessionId =
+    pauseObj.sessionId ?? val.sessionId ?? val.loop?.coordinatorSessionId ?? loopState?.sessionId ?? null;
+  const goalId = pauseObj.goalId ?? val.goalId ?? null;
+  const hasPauseData = Boolean(
+    explicitPaused === true || reason || summary || questions.length > 0 || causeSessionId || goalId != null,
+  );
+  if (!hasPauseData) return null;
+  return {
+    ...pauseObj,
+    goalId,
+    sessionId: causeSessionId,
+    reason,
+    summary,
+    questions,
+    onAnswer: val.onAnswer ?? pauseObj.onAnswer ?? null,
+    isCauseSession: Boolean(causeSessionId && sessionId === causeSessionId),
+  };
+}
+
 /**
  * Opens a session chat modal that polls `/api/sessions/:id`, renders markdown transcripts,
  * displays pending approval gates, supports `/`/`\` skill and `@` mention completions,
@@ -205,6 +238,7 @@ function buildTurnBubble(turn, doc, isClosed) {
  * @param {string} opts.sessionId
  * @param {(path: string, init?: object) => Promise<any>} [opts.fetchJson]
  * @param {{ slash?: Array<{name: string, hint?: string}>, at?: Array<{name: string, hint?: string}> } | null} [opts.completionSources]
+ * @param {object | Function | null} [opts.pauseContext]
  * @param {(text: string, ctx: { sessionId: string }) => any} [opts.onSend]
  * @param {(sessionId: string) => any} [opts.onStop]
  * @param {(approval: any, allow: boolean, always?: boolean) => any} [opts.onAnswer]
@@ -217,6 +251,7 @@ export function openChatModal({
   sessionId,
   fetchJson = defaultFetchJson,
   completionSources = null,
+  pauseContext = null,
   onSend = null,
   onStop = null,
   onAnswer = null,
@@ -237,9 +272,16 @@ export function openChatModal({
       approvals: [],
       loading: true,
       sending: false,
+      pauseBusy: false,
       error: null,
       activityExpanded: false,
     };
+    let currentPauseSource = pauseContext;
+    let pauseExpanded = true;
+    let pauseBarWrapper = null;
+    let pauseBodyEl = null;
+    let pauseToggleBtn = null;
+    let lastPauseSig = '';
     let sources = completionSources
       ? { slash: completionSources.slash ?? [], at: completionSources.at ?? [] }
       : { slash: [], at: [] };
@@ -305,6 +347,7 @@ export function openChatModal({
 
     const queueEl = h('div', { class: 'chat-modal-queue' });
     const approvalsEl = h('div', { class: 'chat-modal-approvals' });
+    const pauseBarEl = h('div', { class: 'chat-modal-pause' });
     const errorEl = h('div', { class: 'modal-error' });
     const completionsEl = h('div', { class: 'chat-modal-completions', role: 'listbox' });
 
@@ -488,7 +531,7 @@ export function openChatModal({
     const replyRow = h('div', { class: 'chat-modal-reply' }, input, stopSlot, sendBtn);
     const composerEl = h('div', { class: 'chat-modal-composer' }, completionsEl, replyRow);
 
-    const bodyNode = h('div', { class: 'chat-modal-root' }, transcriptEl, activityEl, queueEl, approvalsEl, errorEl, composerEl);
+    const bodyNode = h('div', { class: 'chat-modal-root' }, transcriptEl, activityEl, queueEl, approvalsEl, errorEl, pauseBarEl, composerEl);
 
     const modal = openModal({
       category: 'SESSION',
@@ -849,6 +892,8 @@ export function openChatModal({
           errorEl.replaceChildren?.(...(nextError ? [doc.createTextNode(nextError)] : []));
         }
 
+        renderPauseBar();
+
         const running = Boolean(session && isRunning(session.status));
         if (running !== lastRunning) {
           lastRunning = running;
@@ -1000,6 +1045,119 @@ export function openChatModal({
       }
     };
 
+    const syncPauseExpanded = () => {
+      if (!pauseBarWrapper || !pauseBodyEl || !pauseToggleBtn) return;
+      pauseBarWrapper.className = pauseExpanded ? 'chat-modal-pause-bar' : 'chat-modal-pause-bar is-collapsed';
+      pauseBodyEl.hidden = !pauseExpanded;
+      pauseBodyEl.style.display = pauseExpanded ? '' : 'none';
+      pauseToggleBtn.setAttribute?.('aria-expanded', pauseExpanded ? 'true' : 'false');
+      pauseToggleBtn.replaceChildren?.(doc.createTextNode(pauseExpanded ? 'Collapse' : 'Expand'));
+    };
+
+    const handlePauseAnswer = async ({ answers, message, resumeAfter }) => {
+      const ctx = normalizePauseContext(currentPauseSource, sessionId);
+      if (!ctx || state.pauseBusy || modal.isClosed()) return;
+      state = { ...state, pauseBusy: true, error: null };
+      renderView();
+      try {
+        let res = null;
+        if (typeof ctx.onAnswer === 'function') {
+          res = await ctx.onAnswer({ answers, message, resumeAfter }, { sessionId, pause: ctx });
+        } else if (ctx.goalId != null) {
+          res = await fetchJson(`/api/goals/${encodeURIComponent(ctx.goalId)}/pause/answer`, {
+            method: 'POST',
+            body: JSON.stringify({ answers, message, resumeAfter }),
+          });
+        }
+        if (modal.isClosed()) return;
+        if (res?.resumed === true || res?.close === true || res?.pause?.paused === false) {
+          currentPauseSource = null;
+        } else if (res?.pause && typeof res.pause === 'object' && typeof currentPauseSource !== 'function') {
+          currentPauseSource = {
+            ...(typeof currentPauseSource === 'object' && currentPauseSource ? currentPauseSource : {}),
+            ...res.pause,
+          };
+        }
+        state = { ...state, pauseBusy: false };
+        renderView();
+        await refresh({ force: true });
+      } catch (err) {
+        if (!modal.isClosed()) {
+          state = { ...state, pauseBusy: false, error: err?.message ?? String(err) };
+          renderView();
+        }
+      }
+    };
+
+    const renderPauseBar = () => {
+      if (modal.isClosed()) return;
+      withDoc(doc, () => {
+        const ctx = normalizePauseContext(currentPauseSource, sessionId);
+        const pauseSig = ctx
+          ? JSON.stringify({
+              goalId: ctx.goalId,
+              sessionId: ctx.sessionId,
+              isCauseSession: ctx.isCauseSession,
+              reason: ctx.reason,
+              summary: ctx.summary,
+              questions: ctx.questions,
+              busy: state.pauseBusy,
+            })
+          : '';
+        if (pauseSig === lastPauseSig) return;
+        lastPauseSig = pauseSig;
+        if (!ctx) {
+          pauseBarWrapper = null;
+          pauseBodyEl = null;
+          pauseToggleBtn = null;
+          pauseBarEl.replaceChildren?.();
+          return;
+        }
+        pauseToggleBtn = h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-small chat-modal-pause-toggle',
+            'aria-expanded': pauseExpanded ? 'true' : 'false',
+            onClick: () => {
+              pauseExpanded = !pauseExpanded;
+              syncPauseExpanded();
+            },
+          },
+          pauseExpanded ? 'Collapse' : 'Expand',
+        );
+        const pauseHeadEl = h(
+          'div',
+          { class: 'chat-modal-pause-head' },
+          h(
+            'div',
+            { class: 'chat-modal-pause-title-wrap' },
+            h('span', { class: 'chat-modal-pause-badge' }, 'Loop paused'),
+            ctx.reason ? h('span', { class: 'chat-modal-pause-reason' }, String(ctx.reason)) : null,
+          ),
+          pauseToggleBtn,
+        );
+        pauseBodyEl = h(
+          'div',
+          { class: 'chat-modal-pause-body' },
+          renderPauseQuestions(
+            h,
+            ctx,
+            { onAnswer: handlePauseAnswer, busy: state.pauseBusy },
+            { compact: true, busy: state.pauseBusy },
+          ),
+        );
+        pauseBarWrapper = h('div', { class: 'chat-modal-pause-bar' }, pauseHeadEl, pauseBodyEl);
+        syncPauseExpanded();
+        mount(pauseBarEl, pauseBarWrapper);
+      });
+    };
+
+    const setPauseContext = (nextPauseContext) => {
+      currentPauseSource = nextPauseContext;
+      renderPauseBar();
+    };
+
     if (Number(pollMs) > 0) {
       pollTimer = setInterval(() => {
         void refresh();
@@ -1007,6 +1165,7 @@ export function openChatModal({
       pollTimer.unref?.();
     }
 
+    renderPauseBar();
     const ready = refresh();
     void loadCompletions();
 
@@ -1017,6 +1176,7 @@ export function openChatModal({
       send,
       stop,
       answer,
+      setPauseContext,
       elements: {
         transcript: transcriptEl,
         activity: activityEl,
@@ -1024,6 +1184,7 @@ export function openChatModal({
         activityToggleBtn,
         queue: queueEl,
         approvals: approvalsEl,
+        pauseBar: pauseBarEl,
         error: errorEl,
         completions: completionsEl,
         input,

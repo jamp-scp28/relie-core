@@ -556,6 +556,7 @@ function formatTrigger(trigger) {
  *   notes?: Array<string | Record<string, unknown>>,
  *   recentSessions?: Array<Record<string, unknown>>,
  *   ledger?: Array<Record<string, unknown>> | null,
+ *   followUp?: string | null,
  * }} [input]
  * @returns {string}
  */
@@ -569,6 +570,7 @@ export function buildCoordinatorPrompt({
   notes = [],
   recentSessions = [],
   ledger = null,
+  followUp = null,
 } = {}) {
   const sections = [];
 
@@ -681,6 +683,11 @@ export function buildCoordinatorPrompt({
     );
   }
 
+  const followUpText = typeof followUp === 'string' ? followUp.trim() : '';
+  if (followUpText) {
+    sections.push(`## Human follow-up since pause\n${followUpText.slice(0, 1500)}`);
+  }
+
   // Hard stops section
   const customStops = Array.isArray(template?.hardStops) ? template.hardStops : [];
   const stopLines = ['## Hard Stops (pause and request human approval before proceeding)'];
@@ -735,6 +742,8 @@ export function buildCoordinatorPrompt({
       '  "progress": [{ "step": "key", "status": "done", "summary": "brief outcome", "title": "optional title", "add": false, "notes": ["optional note"], "subtasks": [{ "title": "optional subtask", "status": "pending" }] }]',
       '}',
       '</loop-decision>',
+      'When action is "pause" or "escalate" and human input is needed, also emit a `<loop-questions>` block:',
+      '<loop-questions>{"summary":"brief context","questions":[{"id":"q1","text":"Question for the human?","options":["Option A","Option B"],"allowOther":true}]}</loop-questions>',
     ].join('\n'),
   );
 

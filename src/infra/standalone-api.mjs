@@ -3,11 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { buildBrief } from '../app/brief.mjs';
-import { reconcileLoopLedger, seedLoopLedger } from '../app/loop-ledger.mjs';
+import { reconcileLoopLedger, recordStepFinished, seedLoopLedger } from '../app/loop-ledger.mjs';
+import { isTimestampAtOrBefore, readGoalPause, resolveCurrentStepKey } from '../app/loop-pause.mjs';
 import { buildTurnNote } from '../app/turn-note.mjs';
 import { resolveGrants } from '../domain/grants.mjs';
 import { isDisallowedByEffects } from '../domain/command-policy.mjs';
 import { isClosed, isOpen } from '../domain/goals.mjs';
+import { formatQuestionAnswers } from '../domain/loop-questions.mjs';
 import { clearActivity, readActivity, writeActivity } from './activity.mjs';
 import { buildModelsMap } from '../domain/engines.mjs';
 import { createApi, modelSettingKey, RelieApiError } from './api.mjs';
@@ -84,6 +86,7 @@ import {
 import {
   createSession as createSessionDb,
   getSession,
+  getTurns,
   listGoalSessions,
   setSessionGoal as setSessionGoalDb,
   setStatus,
@@ -1274,6 +1277,74 @@ export function createStandaloneApi({
       return { ok: true, goal: getGoal(db, goal.id), postmortem };
     },
 
+    /** Returns pause metadata, session info, parsed `<loop-questions>`, and follow-up turns for a goal. */
+    getGoalPause: async (id) => {
+      const goal = requireGoal(db, id);
+      return readGoalPause(db, goal.id);
+    },
+
+    /** Formats structured question answers + message and sends them to the paused session, optionally setting `resumeAfter`. */
+    answerGoalPause: async (id, { answers = null, message = '', resumeAfter } = {}) => {
+      const goal = requireGoal(db, id);
+      if (isClosed(goal.status)) {
+        throw new RelieApiError(`Goal #${goal.id} is closed`, 400);
+      }
+      const pause = readGoalPause(db, goal.id);
+      if (!pause?.paused) {
+        throw new RelieApiError(`Goal #${goal.id} is not paused`, 400);
+      }
+      if (!pause.sessionId) {
+        throw new RelieApiError(`Goal #${goal.id} pause has no session to reply to`, 400);
+      }
+
+      const text = formatQuestionAnswers(pause.questions, answers, message);
+      if (!text) {
+        throw new RelieApiError('Answer or message is required', 400);
+      }
+
+      ensureLoopsSchema(db);
+      const loop = getGoalLoop(db, goal.id);
+      let nextState = null;
+      if (loop) {
+        nextState = { ...(loop.state ?? {}) };
+        // The worker resumes the loop once this session's reply finishes (see worker.mjs resumeAfter).
+        if (resumeAfter === true) {
+          nextState.resumeAfter = { sessionId: pause.sessionId, at: new Date().toISOString() };
+        } else if (resumeAfter === false) {
+          delete nextState.resumeAfter;
+        }
+        const pauseObj =
+          nextState.pause && typeof nextState.pause === 'object' && !Array.isArray(nextState.pause)
+            ? nextState.pause
+            : null;
+        if (pauseObj && pauseObj.afterTurnId == null) {
+          const turns = getTurns(db, pause.sessionId);
+          let afterTurnId = 0;
+          for (const t of turns) {
+            if (isTimestampAtOrBefore(t.createdAt, pause.at)) {
+              afterTurnId = t.id;
+            }
+          }
+          nextState.pause = { ...pauseObj, afterTurnId };
+        }
+      }
+
+      await api.sendMessage(pause.sessionId, text);
+
+      if (loop && nextState) {
+        updateGoalLoopState(db, goal.id, { state: nextState });
+      }
+
+      return {
+        ok: true,
+        id: pause.sessionId,
+        sessionId: pause.sessionId,
+        text,
+        resumeAfter: Boolean(nextState?.resumeAfter),
+        pause: readGoalPause(db, goal.id),
+      };
+    },
+
     /** Stops active sessions for a goal and pauses its loop (or turns autopilot off) until resumed. */
     pauseGoal: async (id, { reason = 'paused by user' } = {}) => {
       const goal = requireGoal(db, id);
@@ -1299,8 +1370,28 @@ export function createStandaloneApi({
         }
       }
       if (loop) {
+        const pauseReason = reason || 'paused by user';
+        const now = new Date().toISOString();
+        const pauseSessionId = loop.coordinatorSessionId ?? null;
+        let afterTurnId = null;
+        if (pauseSessionId) {
+          const turns = getTurns(db, pauseSessionId);
+          afterTurnId = turns.length > 0 ? turns[turns.length - 1].id : 0;
+        }
         updateGoalLoopState(db, goal.id, {
-          state: { ...(loop.state ?? {}), paused: true, pauseReason: reason || 'paused by user' },
+          state: {
+            ...(loop.state ?? {}),
+            paused: true,
+            pauseReason,
+            pause: {
+              reason: pauseReason,
+              kind: 'user',
+              sessionId: pauseSessionId,
+              batchId: null,
+              at: now,
+              ...(afterTurnId !== null ? { afterTurnId } : {}),
+            },
+          },
         });
       } else {
         updateGoalDb(db, goal.id, { autopilot: false });
@@ -1309,7 +1400,7 @@ export function createStandaloneApi({
     },
 
     /** Clears a paused loop, resets interrupted running sessions, and unblocks/enables autopilot so the next worker tick picks it up. */
-    resumeGoal: async (id, { instructions = null } = {}) => {
+    resumeGoal: async (id, { instructions = null, markStepDone = false } = {}) => {
       const goal = requireGoal(db, id);
       if (isClosed(goal.status)) {
         throw new RelieApiError(`Goal #${goal.id} is closed; reopen it instead`, 400);
@@ -1336,11 +1427,20 @@ export function createStandaloneApi({
           clearActivity(workspace, sid);
         }
       }
+      const stepKeyToMark =
+        typeof markStepDone === 'string' && markStepDone.trim()
+          ? markStepDone.trim()
+          : markStepDone === true
+            ? resolveCurrentStepKey(db, loop)
+            : null;
       if (loop) {
+        // `pause` stays until the coordinator continues: its next turn reads `pause.at` to hand over the
+        // human follow-up since the pause. Only the pending auto-resume is cleared.
+        const { resumeAfter: _clearedResumeAfter, ...keptState } = loop.state ?? {};
         updateGoalLoopState(db, goal.id, {
           consecutiveFailures: 0,
           state: {
-            ...(loop.state ?? {}),
+            ...keptState,
             paused: false,
             pauseReason: null,
             resumedByUser: true,
@@ -1349,6 +1449,9 @@ export function createStandaloneApi({
             ...(resumeInstructions ? { resumeInstructions } : {}),
           },
         });
+      }
+      if (stepKeyToMark) {
+        recordStepFinished(db, goal.id, stepKeyToMark, { ok: true });
       }
       // Clear pending [Review] proposals so human-resumed loops continue instead of re-pausing on review.
       db.prepare("DELETE FROM proposals WHERE goal_id = ?1 AND kind = 'review'").run(goal.id);

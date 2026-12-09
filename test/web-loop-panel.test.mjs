@@ -101,15 +101,22 @@ describe('web/public/components/loop-panel', () => {
     assert.equal(byClass(el, 'loop-panel-reason').length, 0);
   });
 
-  it('pulses, gives the reason and offers Resume when paused', () => {
+  it('pulses, gives the reason and offers Review pause + Resume when paused', () => {
     const calls = [];
     const loop = { ...LOOP, state: { paused: true, pauseReason: 'needs review' } };
-    const el = renderLoopPanel(h, { loop }, { onResume: () => calls.push('resume') });
+    const el = renderLoopPanel(h, { loop }, { onReviewPause: () => calls.push('review'), onResume: () => calls.push('resume') });
     assert.equal(byClass(el, 'needs-attention')[0], el);
     assert.equal(text(byClass(el, 'loop-panel-reason')[0]), 'Paused: needs review');
+    button(el, 'Review pause').listeners.click();
     button(el, 'Resume…').listeners.click();
-    assert.deepEqual(calls, ['resume']);
+    assert.deepEqual(calls, ['review', 'resume']);
     assert.equal(button(el, 'Pause'), undefined);
+
+    // Falls back to onResume when onReviewPause is not provided
+    const fallbackCalls = [];
+    const elFallback = renderLoopPanel(h, { loop }, { onResume: () => fallbackCalls.push('resume') });
+    button(elFallback, 'Review pause').listeners.click();
+    assert.deepEqual(fallbackCalls, ['resume']);
   });
 
   it('shows a finished loop as finished with Close goal, not as an amber pause', () => {

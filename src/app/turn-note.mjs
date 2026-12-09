@@ -182,6 +182,12 @@ export const WAVE_PLAN_RULE =
   '[{"wave":1,"task":"Short title","repo":"repo-name","role":"search","engine":"agy","model":"gemini-4-hydrogen-medium","ownedFiles":["src/a.mjs"],"expectedOutcome":"What changes","verification":"node --test"}]\n' +
   '</wave-plan>';
 
+export const LOOP_QUESTIONS_RULE =
+  'If you are blocked on a human decision or need clarification before continuing, emit a `<loop-questions>` JSON block:\n' +
+  '<loop-questions>\n' +
+  '{"summary":"Brief context for the human","questions":[{"id":"q1","text":"Question for the human?","options":["Option A","Option B"],"allowOther":true}]}\n' +
+  '</loop-questions>';
+
 export const BACKGROUND_PROCESS_TIMEOUT_RULE =
   'System rule (max 5-minute timeout): Never wait indefinitely on any command, test run, build, or background process. ' +
   'Cap wait time at 5 minutes max (pass explicit timeouts where supported, e.g. `node --test --test-timeout=300000`, and set background notification timeouts <= 300s). ' +
@@ -330,6 +336,7 @@ export function buildTurnNote({
     if (loopLines.length > 0) {
       note += `\n\nLoop context:\n${loopLines.join('\n')}`;
     }
+    note += `\n\n${LOOP_QUESTIONS_RULE}`;
   }
 
   if (postmortemsBlock && String(postmortemsBlock).trim() !== '') {

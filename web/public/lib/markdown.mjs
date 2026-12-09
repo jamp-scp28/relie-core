@@ -155,7 +155,7 @@ function isTableSeparator(line) {
   return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
 }
 
-const HIDDEN_TAG_NAMES = '(?:wave-plan|next-steps|loop-decision|loop-outcome|batch-plan)';
+const HIDDEN_TAG_NAMES = '(?:wave-plan|next-steps|loop-decision|loop-outcome|batch-plan|loop-questions)';
 const HIDDEN_PAIRED_RE = new RegExp(`<(${HIDDEN_TAG_NAMES})(?:\\s[^>]*)?>[\\s\\S]*?<\\/\\1\\s*>`, 'gi');
 const HIDDEN_UNCLOSED_RE = new RegExp(`<(${HIDDEN_TAG_NAMES})(?:\\s[^>]*)?>[\\s\\S]*$`, 'gi');
 const HIDDEN_STRAY_RE = new RegExp(`<\\/?(${HIDDEN_TAG_NAMES})(?:\\s[^>]*)?>`, 'gi');
@@ -176,7 +176,7 @@ function stripTagsOutsideInlineCode(chunk) {
 
 /**
  * Hides internal Relie protocol tags (`<wave-plan>`, `<next-steps>`, `<loop-decision>`,
- * `<loop-outcome>`, `<batch-plan>`, including unclosed streaming blocks or stray closing tags)
+ * `<loop-outcome>`, `<batch-plan>`, `<loop-questions>`, including unclosed streaming blocks or stray closing tags)
  * for display only — never mutating stored transcripts. Preserves tags inside fenced code blocks
  * and inline code spans.
  * @param {string} markdown

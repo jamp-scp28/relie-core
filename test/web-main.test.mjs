@@ -62,6 +62,7 @@ function createDomShim() {
       this.nodeValue = null;
       this._text = '';
       this.value = '';
+      this.checked = false;
       this.disabled = false;
       this.hidden = false;
       this.autofocus = false;
@@ -143,6 +144,7 @@ function createDomShim() {
       if (k === 'id') this.id = str;
       if (k === 'disabled') this.disabled = true;
       if (k === 'hidden') this.hidden = true;
+      if (k === 'checked') this.checked = true;
       if (k === 'autofocus') this.autofocus = true;
       if (k === 'type') this.type = str;
       if (k.startsWith('data-')) {
@@ -161,6 +163,7 @@ function createDomShim() {
       if (k === 'class') this.className = '';
       if (k === 'disabled') this.disabled = false;
       if (k === 'hidden') this.hidden = false;
+      if (k === 'checked') this.checked = false;
     }
     hasAttribute(k) { return k in this.attributes; }
     addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
@@ -955,16 +958,21 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       await flush(40);
       assert.equal(sent('POST', '/api/goals/30/pause').length, 1);
       assert.ok(root.querySelector('.loop-panel-reason'), 'detail reloaded after pause');
+      assert.ok(panelButton('Review pause'), 'Review pause button shown when paused');
 
       panelButton('Resume…').click();
-      await flush(10);
-      assert.equal(sent('POST', '/api/goals/30/resume').length, 0, 'resume asks for optional instructions first');
-      const instructions = shim.doc.querySelector('.confirm-modal-textarea');
-      assert.ok(instructions, 'multi-line instructions field');
+      await flush(20);
+      assert.equal(sent('POST', '/api/goals/30/resume').length, 0, 'resume opens pause review modal first');
+      const instructions = shim.doc.querySelector('.pause-resume-instructions');
+      assert.ok(instructions, 'pause review instructions field');
       instructions.value = '  Skip docs, focus on tests  ';
-      shim.doc.querySelector('.confirm-modal-confirm').click();
+      const resumeBtn = shim.doc.querySelectorAll('.modal-actions button').find((b) => b.textContent === 'Resume loop');
+      assert.ok(resumeBtn, 'Resume loop button rendered');
+      resumeBtn.click();
       await flush(40);
-      assert.deepEqual(sent('POST', '/api/goals/30/resume').map((r) => r.body), [{ instructions: 'Skip docs, focus on tests' }]);
+      assert.deepEqual(sent('POST', '/api/goals/30/resume').map((r) => r.body), [
+        { instructions: 'Skip docs, focus on tests', markStepDone: false },
+      ]);
       assert.equal(root.querySelector('.loop-panel-reason'), null);
 
       panelButton('Detach').click();
@@ -1328,6 +1336,147 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       attachedManageBtn.click();
       await flush(40);
       assert.equal(shim.doc.body.querySelector('.config-main')?.getAttribute('data-section'), 'loops');
+    } finally {
+      destroy();
+      root.remove();
+    }
+  });
+
+  it('opens openPauseReviewModal from Review pause, answers via /pause/answer, resumes with markStepDone, and passes pauseContext to chat modal', async () => {
+    const requests = [];
+    const goal = { id: 80, title: 'Pause Review Flow', project: 'relie', status: 'working', autopilot: true, kind: 'goal' };
+    let loop = {
+      templateId: 1,
+      name: 'Delivery',
+      currentStep: 1,
+      stepsCount: 3,
+      coordinatorSessionId: 'sess-cause',
+      state: { paused: true, pauseReason: 'Waiting on architecture answers' },
+      ledger: [],
+    };
+    const sessions = [
+      { id: 'sess-cause', title: 'Coordinator', status: 'idle', goalId: 80 },
+      { id: 'sess-side', title: 'Side Session', status: 'idle', goalId: 80 },
+    ];
+    let pausePayload = {
+      goalId: 80,
+      goalTitle: 'Pause Review Flow',
+      loopName: 'Delivery',
+      reason: 'Waiting on architecture answers',
+      sessionId: 'sess-cause',
+      summary: 'Need a quick answer to continue.',
+      lastReply: 'Should we use **SQLite**?',
+      followUp: [],
+      questions: [{ id: 'db', question: 'Database?', options: ['SQLite', 'Postgres'] }],
+    };
+
+    const fetchImpl = async (url, init = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url, body });
+      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+
+      if (url === '/api/snapshot') {
+        return respond({ goals: [goal], sessions, approvals: [], pins: [], unseen: [] });
+      }
+      if (url === '/api/goals/80/detail') {
+        return respond({ goal, loop, sessions, batches: [], plans: [], gates: [], tasks: [], notes: [] });
+      }
+      if (url === '/api/goals/80/pause' && method === 'GET') {
+        return respond(pausePayload);
+      }
+      if (url === '/api/goals/80/pause/answer' && method === 'POST') {
+        pausePayload = {
+          ...pausePayload,
+          followUp: [...pausePayload.followUp, { role: 'user', text: body.message || 'Answered' }],
+        };
+        return respond({ ok: true, pause: pausePayload });
+      }
+      if (url === '/api/goals/80/resume' && method === 'POST') {
+        loop = { ...loop, state: {} };
+        return respond({ ok: true });
+      }
+      if (url.startsWith('/api/sessions/') && !url.endsWith('/seen')) {
+        const sid = decodeURIComponent(url.split('/')[3]);
+        return respond({ session: sessions.find((s) => s.id === sid), turns: [], approvals: [] });
+      }
+      return respond({ ok: true });
+    };
+
+    class MockES {
+      close() {}
+    }
+
+    const root = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root);
+    const store = createStore({ fetchImpl, EventSourceImpl: MockES });
+    const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
+    const sent = (method, url) => requests.filter((r) => r.method === method && r.url === url);
+
+    try {
+      await flush(40);
+
+      // 1. Click "Review pause" in loop panel -> loads GET /api/goals/80/pause
+      const reviewBtn = root.querySelectorAll('.loop-panel button').find((b) => b.textContent === 'Review pause');
+      assert.ok(reviewBtn, 'Review pause button rendered');
+      reviewBtn.click();
+      await flush(30);
+
+      assert.equal(sent('GET', '/api/goals/80/pause').length, 1);
+      assert.ok(shim.doc.body.querySelector('.pause-review-root'), 'pause review modal opened');
+      assert.ok(shim.doc.body.querySelector('.pause-questions-summary').textContent.includes('Need a quick answer'));
+
+      // Answer question -> POST /api/goals/80/pause/answer
+      const radio = shim.doc.body.querySelector('.pause-question-radio');
+      radio.checked = true;
+      radio.dispatchEvent(new shim.DomEvent('change'));
+      const discuss = shim.doc.body.querySelector('.pause-discuss-input');
+      discuss.value = 'Keep it simple';
+      shim.doc.body.querySelector('.pause-questions-send').click();
+      await flush(40);
+
+      const answerPost = sent('POST', '/api/goals/80/pause/answer')[0];
+      assert.ok(answerPost, 'POST /api/goals/80/pause/answer called');
+      assert.deepEqual(answerPost.body.answers, { db: 'SQLite' });
+      assert.equal(answerPost.body.message, 'Keep it simple');
+      assert.equal(shim.doc.body.querySelectorAll('.pause-review-turn').length, 1);
+
+      // Close pause review modal, then open chat modal for cause session vs side session
+      shim.doc.body.querySelector('.modal-close').click();
+      await flush(15);
+
+      const sessionRows = root.querySelectorAll('.side-out-item');
+      // Cause session: isCauseSession true -> resume checkbox checked
+      sessionRows.find((r) => r.textContent.includes('Coordinator')).click();
+      await flush(40);
+      const causeCheckbox = shim.doc.body.querySelector('.chat-modal-pause .pause-resume-after-checkbox');
+      assert.ok(causeCheckbox, 'pause bar rendered in cause session chat modal');
+      assert.equal(causeCheckbox.checked, true);
+      shim.doc.body.querySelector('.modal-close').click();
+      await flush(15);
+
+      // Side session: isCauseSession false -> resume checkbox unchecked
+      sessionRows.find((r) => r.textContent.includes('Side Session')).click();
+      await flush(40);
+      const sideCheckbox = shim.doc.body.querySelector('.chat-modal-pause .pause-resume-after-checkbox');
+      assert.ok(sideCheckbox, 'pause bar rendered in side session chat modal');
+      assert.equal(sideCheckbox.checked, false);
+      shim.doc.body.querySelector('.modal-close').click();
+      await flush(15);
+
+      // Reopen Review pause and resume with instructions + markStepDone
+      reviewBtn.click();
+      await flush(30);
+      shim.doc.body.querySelector('.pause-resume-instructions').value = 'Move to step 3';
+      shim.doc.body.querySelector('.pause-resume-mark-done').checked = true;
+      const resumeLoopBtn = shim.doc.body.querySelectorAll('.modal-actions button').find((b) => b.textContent === 'Resume loop');
+      resumeLoopBtn.click();
+      await flush(40);
+
+      assert.deepEqual(sent('POST', '/api/goals/80/resume').map((r) => r.body), [
+        { instructions: 'Move to step 3', markStepDone: true },
+      ]);
+      assert.equal(root.querySelector('.loop-panel-reason'), null);
     } finally {
       destroy();
       root.remove();

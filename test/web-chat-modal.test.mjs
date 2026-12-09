@@ -51,6 +51,7 @@ function createMockDocument() {
       this.className = '';
       this.innerHTML = '';
       this.value = '';
+      this.checked = false;
       this.disabled = false;
       this.hidden = false;
       this.autofocus = false;
@@ -87,6 +88,7 @@ function createMockDocument() {
       this.attributes[k] = String(v);
       if (k === 'disabled') this.disabled = true;
       if (k === 'hidden') this.hidden = true;
+      if (k === 'checked') this.checked = true;
       if (k === 'autofocus') this.autofocus = true;
     }
     getAttribute(k) {
@@ -96,6 +98,7 @@ function createMockDocument() {
       delete this.attributes[k];
       if (k === 'disabled') this.disabled = false;
       if (k === 'hidden') this.hidden = false;
+      if (k === 'checked') this.checked = false;
     }
     addEventListener(type, fn) {
       this.listeners[type] = this.listeners[type] ?? [];
@@ -775,6 +778,133 @@ describe('web/public/components/chat-modal.mjs — openChatModal', () => {
       }
     });
   });
+
+  it('renders pauseContext as a collapsible compact bar above composer with isCauseSession=(sessionId===pause.sessionId)', async () => {
+    await withMockDocument(async (doc) => {
+      const requests = [];
+      const fetchJson = async (url, init = {}) => {
+        const method = (init.method ?? 'GET').toUpperCase();
+        const body = init.body ? JSON.parse(init.body) : null;
+        requests.push({ method, url, body });
+        if (url.startsWith('/api/sessions/')) {
+          const sid = decodeURIComponent(url.split('/')[3]);
+          return { session: { id: sid, title: sid, status: 'idle' }, turns: [], approvals: [] };
+        }
+        if (url === '/api/goals/42/pause/answer' && method === 'POST') {
+          return { ok: true, resumed: Boolean(body?.resumeAfter) };
+        }
+        return {};
+      };
+
+      const basePause = {
+        goalId: 42,
+        paused: true,
+        reason: 'Waiting for schema decision',
+        sessionId: 'sess-cause',
+        isCauseSession: true, // intentionally true on raw input to verify chat-modal enforces sessionId === pause.sessionId
+        summary: 'Pick storage option',
+        questions: [{ id: 'storage', question: 'Storage?', options: ['SQLite', 'Postgres'] }],
+      };
+
+      // 1. Cause session: sessionId === pause.sessionId -> isCauseSession is true (checkbox checked)
+      let causeModal;
+      try {
+        causeModal = openChatModal({
+          sessionId: 'sess-cause',
+          fetchJson,
+          pauseContext: basePause,
+          pollMs: 0,
+          doc,
+        });
+        await causeModal.ready;
+
+        // Positioned right above composer inside .chat-modal-root
+        const rootChildren = causeModal.elements.pauseBar.parentNode.childNodes;
+        const pauseIdx = rootChildren.indexOf(causeModal.elements.pauseBar);
+        assert.ok(pauseIdx >= 0);
+        assert.ok(hasClass(rootChildren[pauseIdx + 1], 'chat-modal-composer'));
+
+        const pauseQuestions = findAll(causeModal.elements.pauseBar, (n) => hasClass(n, 'pause-questions'))[0];
+        assert.ok(pauseQuestions);
+        assert.equal(hasClass(pauseQuestions, 'is-compact'), true);
+
+        const resumeCheckbox = findAll(causeModal.elements.pauseBar, (n) => hasClass(n, 'pause-resume-after-checkbox'))[0];
+        assert.equal(resumeCheckbox.checked, true);
+
+        // Select an option, collapse bar, verify state survives and re-expands cleanly
+        const radios = findAll(causeModal.elements.pauseBar, (n) => hasClass(n, 'pause-question-radio'));
+        radios[0].checked = true;
+        for (const fn of radios[0].listeners.change ?? []) fn({ target: radios[0] });
+
+        const toggleBtn = findAll(causeModal.elements.pauseBar, (n) => hasClass(n, 'chat-modal-pause-toggle'))[0];
+        const bar = findAll(causeModal.elements.pauseBar, (n) => hasClass(n, 'chat-modal-pause-bar'))[0];
+        const barBody = findAll(causeModal.elements.pauseBar, (n) => hasClass(n, 'chat-modal-pause-body'))[0];
+        assert.equal(toggleBtn.getAttribute('aria-expanded'), 'true');
+        toggleBtn.click();
+        assert.equal(toggleBtn.getAttribute('aria-expanded'), 'false');
+        assert.equal(hasClass(bar, 'is-collapsed'), true);
+        assert.equal(barBody.hidden, true);
+        assert.equal(textOf(toggleBtn), 'Expand');
+
+        // Polling while collapsed keeps collapsed state and radio selection
+        await causeModal.refresh();
+        assert.equal(hasClass(bar, 'is-collapsed'), true);
+        toggleBtn.click();
+        assert.equal(hasClass(bar, 'is-collapsed'), false);
+        assert.equal(barBody.hidden, false);
+
+        // Submitting answers calls POST /api/goals/42/pause/answer and hides bar when resumed
+        const discuss = findAll(causeModal.elements.pauseBar, (n) => hasClass(n, 'pause-discuss-input'))[0];
+        discuss.value = 'Proceed with SQLite';
+        const sendPauseBtn = findAll(causeModal.elements.pauseBar, (n) => hasClass(n, 'pause-questions-send'))[0];
+        sendPauseBtn.click();
+        await new Promise((r) => setTimeout(r, 15));
+
+        const post = requests.find((r) => r.method === 'POST' && r.url === '/api/goals/42/pause/answer');
+        assert.deepEqual(post.body, {
+          answers: { storage: 'SQLite' },
+          message: 'Proceed with SQLite',
+          resumeAfter: true,
+        });
+        assert.equal(causeModal.elements.pauseBar.childNodes.length, 0);
+      } finally {
+        causeModal?.close();
+      }
+
+      // 2. Different session on the same paused goal: sessionId !== pause.sessionId -> isCauseSession is false
+      let sideModal;
+      try {
+        sideModal = openChatModal({
+          sessionId: 'sess-side',
+          fetchJson,
+          pauseContext: basePause,
+          pollMs: 0,
+          doc,
+        });
+        await sideModal.ready;
+        const resumeCheckbox = findAll(sideModal.elements.pauseBar, (n) => hasClass(n, 'pause-resume-after-checkbox'))[0];
+        assert.equal(resumeCheckbox.checked, false);
+      } finally {
+        sideModal?.close();
+      }
+
+      // 3. Not paused: no pause bar rendered
+      let unpausedModal;
+      try {
+        unpausedModal = openChatModal({
+          sessionId: 'sess-other',
+          fetchJson,
+          pauseContext: { ...basePause, paused: false },
+          pollMs: 0,
+          doc,
+        });
+        await unpausedModal.ready;
+        assert.equal(unpausedModal.elements.pauseBar.childNodes.length, 0);
+      } finally {
+        unpausedModal?.close();
+      }
+    });
+  });
 });
 
 describe('web/public/components/chat-modal.mjs — openSpawnModal', () => {
@@ -867,5 +997,7 @@ describe('web/public/modal.css & index.html', () => {
     assert.ok(css.includes('.confirm-modal-warning'));
     assert.ok(css.includes('.modal-dialog--danger'));
     assert.ok(css.includes('.spawn-modal-select'));
+    assert.ok(css.includes('.chat-modal-pause-bar'));
+    assert.ok(css.includes('.chat-modal-pause-bar.is-collapsed .chat-modal-pause-body'));
   });
 });

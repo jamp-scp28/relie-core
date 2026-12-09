@@ -245,3 +245,54 @@ test('resumeGoal with instructions saves a goal note and hands them to the next 
     db.close();
   }
 });
+
+test('resumeGoal keeps state.pause, clears state.resumeAfter and marks the current step done when markStepDone is true', async () => {
+  const { updateGoalLoopState, getGoalLoop } = await import('../src/infra/db/loops.mjs');
+  const { seedLoopLedger } = await import('../src/app/loop-ledger.mjs');
+  const db = createFixture();
+  try {
+    ensureLoopsSchema(db);
+    const tpl = createLoopTemplate(db, {
+      name: 'pause-clear',
+      steps: [
+        { id: 'plan', title: 'Plan', prompt: 'Plan' },
+        { id: 'build', title: 'Build', prompt: 'Build' },
+      ],
+    });
+    const goalId = Number(addGoal(db, { title: 'Pause clear test', project: 'Relie' }));
+    attachGoalLoop(db, { goalId, templateId: tpl.id, currentStep: 1 });
+    seedLoopLedger(db, goalId);
+    recordStepStarted(db, goalId, 'build', { sessionId: 's-step' });
+    updateGoalLoopState(db, goalId, {
+      state: {
+        paused: true,
+        pauseReason: 'Need human review',
+        resumeAfter: true,
+        pause: {
+          kind: 'coordinator',
+          reason: 'Need human review',
+          sessionId: 's-step',
+          at: '2026-12-08T10:00:00Z',
+        },
+      },
+    });
+    setGoalStatus(db, goalId, 'blocked', { reason: 'Need human review' });
+
+    const api = createStandaloneApi({ db, runner: {} });
+    await api.resumeGoal(goalId, { markStepDone: true });
+
+    const updatedLoop = getGoalLoop(db, goalId);
+    assert.equal(updatedLoop.state.paused, false);
+    assert.equal(updatedLoop.state.pauseReason, null);
+    // Kept so the coordinator's next turn can read pause.at for the human follow-up.
+    assert.equal(updatedLoop.state.pause.kind, 'coordinator');
+    assert.equal(updatedLoop.state.resumeAfter, undefined);
+    assert.equal(updatedLoop.state.resumedByUser, true);
+
+    const byKey = new Map(getLoopLedger(db, goalId).map((i) => [i.key, i]));
+    assert.equal(byKey.get('build').status, 'done');
+    assert.equal(byKey.get('plan').status, 'pending');
+  } finally {
+    db.close();
+  }
+});
