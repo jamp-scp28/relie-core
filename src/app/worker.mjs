@@ -36,8 +36,16 @@ import {
   settleLoopLedger,
 } from './loop-ledger.mjs';
 import { batchLaunchRequest } from './views/batch.mjs';
+import { workerWakePath } from '../infra/worker-wake.mjs';
 
 const DEFAULT_TICK_MS = 30_000;
+// After a tick that did work (a loop step, batch launch, job or auto-resume), the next one follows
+// almost at once: waiting a full tick between loop steps looked like a hang.
+const BUSY_TICK_MS = 1_000;
+// How often an idle worker checks the wake file (`touchWorkerWake`) while it sleeps.
+const WAKE_POLL_MS = 1_000;
+// While a reply that should auto-resume its loop is still running, check back this often.
+const RESUME_AFTER_POLL_MS = 2_000;
 const DEFAULT_STALE_LOCK_MS = 90_000;
 const DEFAULT_MAX_STEPS_PER_GOAL = 10;
 
@@ -152,6 +160,26 @@ function acquireWorkerLock(workspace, { now, staleLockMs, pid }) {
   }
 
   return { acquired: false, refresh: () => {}, release: () => {} };
+}
+
+function wakeStamp(path) {
+  if (!path) return null;
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+/** Sleeps `ms`, ending early on abort or when the wake file changes (checked every WAKE_POLL_MS). */
+async function sleepUntilWake(ms, signal, wakePath) {
+  if (!wakePath || ms <= WAKE_POLL_MS) return sleepAbortable(ms, signal);
+  const start = wakeStamp(wakePath);
+  const deadline = Date.now() + ms;
+  while (!signal?.aborted && Date.now() < deadline) {
+    await sleepAbortable(Math.min(WAKE_POLL_MS, deadline - Date.now()), signal);
+    if (wakeStamp(wakePath) !== start) return;
+  }
 }
 
 function sleepAbortable(ms, signal) {
@@ -397,7 +425,7 @@ async function launchLoopBatch({ db, api, goalId, planSessionId, stdout }) {
   return res;
 }
 
-async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdleOpts, stdout, signal, now = () => Date.now(), onError = () => {} }) {
+async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdleOpts, stdout, signal, now = () => Date.now(), onError = () => {}, onPhase = () => {} }) {
   const goal = getGoal(db, goalId);
   const { loop, template } = loadLoopForGoal(db, goalId);
   if (!goal || !loop) return;
@@ -444,6 +472,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   });
 
   let coordSessionId = loop.coordinatorSessionId;
+  onPhase('coordinator', coordSessionId ?? null);
   try {
     const existingCoord = coordSessionId ? getSession(db, coordSessionId) : null;
     if (existingCoord && existingCoord.status !== 'closed') {
@@ -590,6 +619,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
         ...(Array.isArray(decision.effects) ? { stepEffects: decision.effects } : {}),
       });
       stepSessionId = started?.id ?? null;
+      onPhase('step', stepSessionId);
       if (stepKey && stepSessionId) {
         openStepKey = stepKey;
         tryLedger(stdout, goal.id, () =>
@@ -765,9 +795,12 @@ export async function runWorker({
   const stopAgents = () => api.stopAll?.();
   signal?.addEventListener?.('abort', stopAgents, { once: true });
 
+  let resumeAfterPending = false;
   const processResumeAfter = async () => {
     const items = listGoalLoopsWithResumeAfter(db);
-    if (items.length === 0) return;
+    resumeAfterPending = false;
+    if (items.length === 0) return 0;
+    let resumed = 0;
 
     const waitingSessions = new Set(
       workspace ? listPendingApprovals(workspace).map((a) => a.sessionId) : [],
@@ -780,6 +813,7 @@ export async function runWorker({
       const session = getSession(db, sid);
 
       if (session?.status === 'running' || liveIds.has(sid) || waitingSessions.has(sid)) {
+        resumeAfterPending = true;
         continue;
       }
 
@@ -813,6 +847,7 @@ export async function runWorker({
       updateGoalLoopState(db, goalId, { state: restState });
       try {
         await api.resumeGoal?.(goalId);
+        resumed += 1;
         writeLog(stdout, `worker: goal #${goalId} resumed after follow-up in ${sid}`);
       } catch (err) {
         const msg = err?.message ?? String(err);
@@ -820,6 +855,7 @@ export async function runWorker({
         writeLog(stdout, `worker: goal #${goalId} auto-resume failed: ${msg}`);
       }
     }
+    return resumed;
   };
 
   const runNextGoalStep = async () => {
@@ -844,7 +880,7 @@ export async function runWorker({
 
       stepsByGoal.set(plan.goalId, count + 1);
       delete errors[plan.goalId];
-      publish({ current: plan.goalId });
+      publish({ current: plan.goalId, phase: plan.type === 'batch' ? 'batch' : plan.proposalId != null ? 'step' : 'coordinator', phaseSessionId: null, phaseSince: new Date(now()).toISOString() });
       if (plan.type === 'batch') {
         try {
           await launchLoopBatch({ db, api, goalId: plan.goalId, planSessionId: plan.planSessionId, stdout });
@@ -902,6 +938,8 @@ export async function runWorker({
         db, api, goalId: plan.goalId, engine: workerEngine,
         whenIdleOpts, stdout, signal, now,
         onError: (msg) => { errors[plan.goalId] = msg; },
+        onPhase: (phase, sessionId) =>
+          publish({ current: plan.goalId, phase, phaseSessionId: sessionId ?? null, phaseSince: new Date(now()).toISOString() }),
       });
       return true;
     }
@@ -955,7 +993,7 @@ export async function runWorker({
   const runTick = async () => {
     if (tickRunning) {
       writeLog(stdout, 'worker: previous tick still running; skipping tick');
-      return;
+      return false;
     }
     tickRunning = true;
     try {
@@ -965,37 +1003,40 @@ export async function runWorker({
       publish({ desktop, current: null });
       if (desktop) {
         writeLog(stdout, 'worker: Desktop is reachable; skipping tick');
-        return;
+        return false;
       }
 
       if (runner?.busy?.()) {
         writeLog(stdout, 'worker: runner is busy; skipping tick');
-        return;
+        return false;
       }
 
       recoverInterruptedSessions();
-      await processResumeAfter();
-      if (signal?.aborted) return;
+      const resumed = (await processResumeAfter()) > 0;
+      if (signal?.aborted) return false;
 
       // Reserve a slot for due jobs after a goal step so neither goals nor jobs can starve the other.
       if (lastTurnKind === 'goal') {
         if (await runDueJobs()) {
           lastTurnKind = 'job';
-          return;
+          return true;
         }
         if (await runNextGoalStep()) {
           lastTurnKind = 'goal';
+          return true;
         }
-        return;
+        return resumed;
       }
 
       if (await runNextGoalStep()) {
         lastTurnKind = 'goal';
-        return;
+        return true;
       }
       if (await runDueJobs()) {
         lastTurnKind = 'job';
+        return true;
       }
+      return resumed;
     } finally {
       tickRunning = false;
     }
@@ -1010,18 +1051,26 @@ export async function runWorker({
       return { acquired: true, stepsByGoal, jobsRun };
     }
 
+    const wakePath = workspace ? workerWakePath(workspace) : null;
     while (!signal?.aborted) {
+      let didWork = false;
       try {
-        await runTick();
+        didWork = (await runTick()) === true;
       } catch (err) {
         // One bad tick must not end the worker for the rest of the session.
         const msg = err?.message ?? String(err);
         if (status.current != null) errors[status.current] = msg;
         writeLog(stdout, `worker: tick failed: ${msg}`);
       }
-      publish({ current: null });
       if (signal?.aborted) break;
-      await sleepAbortable(tickMs, signal);
+      // Work usually leads to more work (the next loop step), so check again almost at once.
+      const waitMs = didWork
+        ? Math.min(BUSY_TICK_MS, tickMs)
+        : resumeAfterPending
+          ? Math.min(RESUME_AFTER_POLL_MS, tickMs)
+          : tickMs;
+      publish({ current: null, phase: null, phaseSessionId: null, phaseSince: null, nextTickAt: new Date(now() + waitMs).toISOString() });
+      await sleepUntilWake(waitMs, signal, wakePath);
     }
     return { acquired: true, stepsByGoal, jobsRun };
   } finally {

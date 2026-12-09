@@ -40,6 +40,29 @@ function pidAlive(pid) {
   }
 }
 
+/**
+ * What the worker is doing right now, for live UIs (relie-web's snapshot): which goal it is on, the
+ * phase (`coordinator` choosing a step, `step` starting, `batch` launching) and when its next tick
+ * is due. `alive: false` when no worker holds a fresh lock.
+ */
+export function readWorkerStatus(workspace, { now = Date.now(), isAlive = pidAlive } = {}) {
+  if (!workspace) return null;
+  const lock = readJson(join(workspace, '.relie-core', 'worker.lock'));
+  if (!lock || now - Number(lock.heartbeatMs) > LOCK_FRESH_MS || !isAlive(lock.pid)) {
+    return { alive: false, current: null, phase: null, phaseSessionId: null, phaseSince: null, nextTickAt: null };
+  }
+  const worker = readJson(join(workspace, '.relie-core', 'worker-state.json'));
+  const state = worker?.pid === lock.pid ? worker : null;
+  return {
+    alive: true,
+    current: state?.current ?? null,
+    phase: state?.current != null ? (state?.phase ?? null) : null,
+    phaseSessionId: state?.current != null ? (state?.phaseSessionId ?? null) : null,
+    phaseSince: state?.current != null ? (state?.phaseSince ?? null) : null,
+    nextTickAt: state?.current == null ? (state?.nextTickAt ?? null) : null,
+  };
+}
+
 /** Returns `{ state: 'running'|'queued'|'stopped', text }`, or `null` when there is nothing to report. */
 export function loopStatus({ db, workspace, goal, now = Date.now(), isAlive = pidAlive }) {
   if (!db || !goal || goal.status === 'done' || goal.status === 'dropped') return null;
@@ -69,7 +92,15 @@ export function loopStatus({ db, workspace, goal, now = Date.now(), isAlive = pi
     const worker = readJson(join(workspace, '.relie-core', 'worker-state.json'));
     const state = worker?.pid === lock.pid ? worker : null;
     if (running) return { state: 'running', text: `Running: session ${running.id.slice(0, 13)}` };
-    if (state?.current === goal.id) return { state: 'running', text: 'Running: orchestrator turn in progress' };
+    if (state?.current === goal.id) {
+      const text =
+        state.phase === 'step'
+          ? 'Running: starting the next loop step'
+          : state.phase === 'batch'
+            ? 'Running: launching the batch'
+            : 'Running: coordinator is choosing the next step';
+      return { state: 'running', text };
+    }
     if (state?.desktop) return stopped('Relie Desktop is open, so this worker is standing by');
 
     const waiting = new Set(listPendingApprovals(workspace).map((a) => a.sessionId));

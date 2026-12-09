@@ -222,7 +222,18 @@ function renderAttach(h, loops, busy, onAttach, onManageLoops) {
  *   onManageLoops?: () => void,   // opens workspace loop template configuration
  * }} [handlers]
  */
-export function renderLoopPanel(h, { loop = null, loops = null, busy = false, closed = false } = {}, handlers = {}) {
+/** Live "what is the loop doing" strip (from `describeLoopActivity`), shown between sessions. */
+export function renderLoopActivity(h, activity, extraClass = '') {
+  if (!activity?.text) return null;
+  return h(
+    'div',
+    { class: ['loop-activity', `is-${activity.state}`, activity.busy ? 'is-busy' : '', extraClass], role: 'status', 'aria-live': 'polite' },
+    h('span', { class: 'loop-activity-dot', 'aria-hidden': 'true' }),
+    h('span', { class: 'loop-activity-text' }, activity.text),
+  );
+}
+
+export function renderLoopPanel(h, { loop = null, loops = null, busy = false, closed = false, activity = null } = {}, handlers = {}) {
   if (!loop) return renderAttach(h, loops, busy, handlers.onAttach, handlers.onManageLoops);
 
   const ledger = list(loop.ledger);
@@ -260,8 +271,11 @@ export function renderLoopPanel(h, { loop = null, loops = null, busy = false, cl
     actions = h(
       'div',
       { class: 'loop-panel-actions' },
-      paused ? button('Review pause', handlers.onReviewPause ?? handlers.onResume, 'btn-primary') : null,
-      paused ? button('Resume…', handlers.onResume) : button('Pause', handlers.onPause),
+      // The Review pause dialog holds the answers and the Resume controls, so a paused loop needs
+      // no separate Resume button here (the header's Resume still resumes in one click).
+      paused
+        ? button('Review pause', handlers.onReviewPause ?? handlers.onResume, 'btn-primary')
+        : button('Pause', handlers.onPause),
       button('Detach', handlers.onDetach, 'btn-danger'),
       manageBtn,
     );
@@ -298,6 +312,7 @@ export function renderLoopPanel(h, { loop = null, loops = null, busy = false, cl
         )
       : null,
     banner,
+    paused || phase === 'finished' || phase === 'closed' ? null : renderLoopActivity(h, activity),
     ledger.length
       ? h('ol', { class: 'loop-panel-steps' }, ledger.map((item, i) => renderStep(h, item, i, phase !== 'closed' && i === active, handlers)))
       : h('div', { class: 'faint' }, 'This loop has no steps yet.'),

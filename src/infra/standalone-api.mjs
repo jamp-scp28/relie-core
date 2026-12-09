@@ -11,6 +11,7 @@ import { isDisallowedByEffects } from '../domain/command-policy.mjs';
 import { isClosed, isOpen } from '../domain/goals.mjs';
 import { formatQuestionAnswers } from '../domain/loop-questions.mjs';
 import { clearActivity, readActivity, writeActivity } from './activity.mjs';
+import { touchWorkerWake } from './worker-wake.mjs';
 import { buildModelsMap } from '../domain/engines.mjs';
 import { createApi, modelSettingKey, RelieApiError } from './api.mjs';
 import {
@@ -1334,6 +1335,7 @@ export function createStandaloneApi({
       if (loop && nextState) {
         updateGoalLoopState(db, goal.id, { state: nextState });
       }
+      if (nextState?.resumeAfter) touchWorkerWake(workspace);
 
       return {
         ok: true,
@@ -1463,6 +1465,7 @@ export function createStandaloneApi({
       }
       const batch = await landWaitingBatch(goal.id);
       reconcileLoopLedger(db, goal.id, { liveSessionIds: liveIds });
+      touchWorkerWake(workspace);
       return { ok: true, goal: getGoal(db, goal.id), ...(batch ? { batch } : {}) };
     },
 

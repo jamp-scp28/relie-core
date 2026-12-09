@@ -1456,6 +1456,62 @@ button.pin:hover { color: var(--color-sun); }
 .loop-panel-name { font-size: var(--text-body-md); font-weight: 600; color: var(--color-ink); overflow-wrap: anywhere; }
 .loop-panel-count { flex: none; color: var(--color-muted); font-family: var(--font-mono); }
 .loop-panel-reason { color: var(--color-apricot); overflow-wrap: anywhere; }
+
+/* Live loop activity between sessions ("Coordinator is choosing the next step…"). */
+.loop-activity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line);
+  background: var(--color-card);
+  color: var(--color-muted);
+  font-size: var(--text-body-sm);
+  line-height: var(--lh-body-sm);
+  min-width: 0;
+}
+.loop-activity-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.loop-activity-dot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-faint);
+}
+.loop-activity.is-busy {
+  color: var(--color-violet-text);
+  border-color: var(--color-violet-soft);
+  background: var(--color-violet-soft);
+}
+.loop-activity.is-busy .loop-activity-dot {
+  width: 10px;
+  height: 10px;
+  background: transparent;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  animation: loop-activity-spin 0.8s linear infinite;
+}
+.loop-activity.is-stopped {
+  color: var(--color-danger);
+  border-color: var(--color-danger-line);
+}
+/* Inline variant in the center header sub-line. */
+.loop-activity.is-inline {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+@keyframes loop-activity-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .loop-activity.is-busy .loop-activity-dot { animation: none; border-right-color: currentColor; }
+}
 .loop-panel-steps { margin: 0; padding: 0; list-style: none; }
 .loop-panel-step { padding: 6px 0; border-top: 1px solid var(--color-line); overflow-wrap: anywhere; }
 .loop-panel-step.is-retired { opacity: 0.55; }

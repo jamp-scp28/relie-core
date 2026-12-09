@@ -101,15 +101,26 @@ describe('web/public/components/loop-panel', () => {
     assert.equal(byClass(el, 'loop-panel-reason').length, 0);
   });
 
-  it('pulses, gives the reason and offers Review pause + Resume when paused', () => {
+  it('shows the live activity strip between sessions, but not while paused', () => {
+    const activity = { state: 'thinking', text: 'Coordinator is choosing the next step…', busy: true };
+    const el = renderLoopPanel(h, { loop: LOOP, activity }, {});
+    const strip = byClass(el, 'loop-activity')[0];
+    assert.ok(strip, 'activity strip rendered');
+    assert.equal(strip.attributes.role, 'status');
+    assert.equal(text(byClass(el, 'loop-activity-text')[0]), 'Coordinator is choosing the next step…');
+    const paused = renderLoopPanel(h, { loop: { ...LOOP, state: { paused: true, pauseReason: 'x' } }, activity }, {});
+    assert.equal(byClass(paused, 'loop-activity').length, 0);
+  });
+
+  it('pulses, gives the reason and offers only Review pause when paused (it holds Resume)', () => {
     const calls = [];
     const loop = { ...LOOP, state: { paused: true, pauseReason: 'needs review' } };
     const el = renderLoopPanel(h, { loop }, { onReviewPause: () => calls.push('review'), onResume: () => calls.push('resume') });
     assert.equal(byClass(el, 'needs-attention')[0], el);
     assert.equal(text(byClass(el, 'loop-panel-reason')[0]), 'Paused: needs review');
     button(el, 'Review pause').listeners.click();
-    button(el, 'Resume…').listeners.click();
-    assert.deepEqual(calls, ['review', 'resume']);
+    assert.deepEqual(calls, ['review']);
+    assert.equal(button(el, 'Resume…'), undefined, 'no duplicate Resume button next to Review pause');
     assert.equal(button(el, 'Pause'), undefined);
 
     // Falls back to onResume when onReviewPause is not provided

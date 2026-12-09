@@ -960,9 +960,10 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       assert.ok(root.querySelector('.loop-panel-reason'), 'detail reloaded after pause');
       assert.ok(panelButton('Review pause'), 'Review pause button shown when paused');
 
-      panelButton('Resume…').click();
+      assert.equal(panelButton('Resume…'), undefined, 'no duplicate Resume button next to Review pause');
+      panelButton('Review pause').click();
       await flush(20);
-      assert.equal(sent('POST', '/api/goals/30/resume').length, 0, 'resume opens pause review modal first');
+      assert.equal(sent('POST', '/api/goals/30/resume').length, 0, 'Review pause opens the modal first');
       const instructions = shim.doc.querySelector('.pause-resume-instructions');
       assert.ok(instructions, 'pause review instructions field');
       instructions.value = '  Skip docs, focus on tests  ';

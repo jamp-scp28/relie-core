@@ -6,7 +6,8 @@ import { buildFlowGraph } from './lib/flow-graph.mjs';
 import { mountFlow } from './components/flow.mjs';
 import { openChatModal, openSpawnModal } from './components/chat-modal.mjs';
 import { renderApprovalCard } from './components/approval-card.mjs';
-import { ledgerCounts, renderLoopPanel, stepLabel } from './components/loop-panel.mjs';
+import { ledgerCounts, renderLoopActivity, renderLoopPanel, stepLabel } from './components/loop-panel.mjs';
+import { describeLoopActivity } from './lib/loop-activity.mjs';
 import { openConfirmModal } from './components/modal.mjs';
 import { openBatchModal, openGateModal } from './components/batch-modal.mjs';
 import { openConfigModal } from './components/config-modal.mjs';
@@ -390,6 +391,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         approvals: snap.approvals ?? [],
         pins: snap.pins ?? [],
         unseen: snap.unseen ?? [],
+        worker: snap.worker ?? null,
         error: null,
       });
     } catch (err) {
@@ -1653,6 +1655,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const goalApprovals = (st.approvals ?? []).filter((a) => !a.sessionId || goalSessionIds.has(a.sessionId));
 
     const closed = g ? isClosed(g.status) : false;
+    const headActivity = g ? describeLoopActivity({ goal: g, detail: d, worker: st.worker }) : null;
     const pinned = g ? (st.pins ?? []).map(Number).includes(Number(g.id)) : false;
     const paused = Boolean(d?.loop?.state?.paused) || g?.status === 'blocked';
     const menuItem = (label, action, extraClass = '') =>
@@ -1688,13 +1691,16 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
                   'div',
                   { class: 'flow-head-sub' },
                   h('span', { class: runningCount > 0 ? 'status-dot' : g.status === 'blocked' ? 'status-dot is-amber' : 'status-dot is-muted' }),
-                  h(
-                    'span',
-                    { class: 'flow-head-status' },
-                    runningCount > 0
-                      ? `${runningCount} running · ${dSessions.length} session${dSessions.length === 1 ? '' : 's'}`
-                      : `${statusLabel(g.status)} · ${dSessions.length} session${dSessions.length === 1 ? '' : 's'}`,
-                  ),
+                  // Between loop sessions, say what the loop is doing instead of a static status.
+                  headActivity?.busy
+                    ? renderLoopActivity(h, headActivity, 'is-inline')
+                    : h(
+                        'span',
+                        { class: 'flow-head-status' },
+                        runningCount > 0
+                          ? `${runningCount} running · ${dSessions.length} session${dSessions.length === 1 ? '' : 's'}`
+                          : `${statusLabel(g.status)} · ${dSessions.length} session${dSessions.length === 1 ? '' : 's'}`,
+                      ),
                   g.project ? h('span', { class: 'flow-head-sep', 'aria-hidden': 'true' }, '·') : null,
                   g.project ? h('span', { class: 'flow-head-project' }, `@${g.project}`) : null,
                   g.autopilot ? h('span', { class: 'chip chip-run chip-tight', title: 'Autopilot on' }, 'autopilot') : null,
@@ -1959,7 +1965,13 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
           ? renderLoopPanel(
               h,
               // Closed goals keep their ledger visible, with the controls disabled.
-              { loop: d.loop, loops: st.loops, busy: st.loopBusy, closed: isClosed(g.status) },
+              {
+                loop: d.loop,
+                loops: st.loops,
+                busy: st.loopBusy,
+                closed: isClosed(g.status),
+                activity: describeLoopActivity({ goal: g, detail: d, worker: st.worker }),
+              },
               {
                 onAttach: (templateId) => void setGoalLoop(g, templateId),
                 onDetach: () => confirmDetachLoop(g, d.loop),
@@ -2368,10 +2380,10 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       renderLeft(st);
     }
     shell.classList?.toggle('right-closed', !st.rightOpen);
-    if (changed('center', st.selectedGoalId, st.goalDetail, st.approvals, activeGoalObj, st.flowExpanded)) {
+    if (changed('center', st.selectedGoalId, st.goalDetail, st.approvals, activeGoalObj, st.flowExpanded, st.worker)) {
       renderCenter(st);
     }
-    if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy, st.editingContextGoalId, st.editingSpecGoalId, st.editingNoteId, st.showAllNotes, st.savingGoalField)) {
+    if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy, st.worker, st.editingContextGoalId, st.editingSpecGoalId, st.editingNoteId, st.showAllNotes, st.savingGoalField)) {
       renderRight(st);
     }
     if (changed('omni', st.omniOpen, st.draft, st.models, st.loops, st.completionSources, st.omniSending, st.omniError, st.omniMatchIndex, st.omniOpen ? st.goals : null, st.selectedGoalId)) {

@@ -1,5 +1,6 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readWorkerStatus } from '../../src/app/loop-status.mjs';
 import { createPinsStore, defaultPinsPath } from '../../src/app/pins.mjs';
 import { defaultSeenPath } from '../../src/app/seen.mjs';
 import { listGoals } from '../../src/infra/db/goals.mjs';
@@ -49,6 +50,8 @@ export async function runWeb({
       approvals,
       pins: createPinsStore({ file: pinsFile }).ids(),
       unseen: unseenSessionIds(sessions, seenFile),
+      // Lets the UI show "coordinator is choosing the next step" between loop sessions.
+      worker: readWorkerStatus(workspace),
     };
   };
 
