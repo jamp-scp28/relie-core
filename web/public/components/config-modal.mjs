@@ -22,7 +22,7 @@ import { openConfirmModal, openModal } from './modal.mjs';
 const SECTION_BY_ID = new Map(CONFIG_SECTIONS.map((sec) => [sec.id, sec]));
 
 const SIDEBAR_GROUPS = Object.freeze([
-  Object.freeze({ label: 'Workspace', ids: Object.freeze(['links', 'projects', 'loops', 'settings']) }),
+  Object.freeze({ label: 'Workspace', ids: Object.freeze(['links', 'projects', 'loops', 'jobs', 'settings']) }),
   Object.freeze({
     label: 'Knowledge & Tasks',
     ids: Object.freeze(['notes', 'reminders', 'postmortems', 'memories']),

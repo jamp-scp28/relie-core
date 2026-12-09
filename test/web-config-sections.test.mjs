@@ -25,13 +25,13 @@ describe('web/public/lib/config-sections.mjs', () => {
           'links',
           'projects',
           'loops',
+          'jobs',
           'settings',
           'notes',
           'reminders',
           'postmortems',
           'memories',
           'plans',
-          'jobs',
         ],
       );
 
