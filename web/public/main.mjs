@@ -11,6 +11,7 @@ import { openConfirmModal } from './components/modal.mjs';
 import { openBatchModal, openGateModal } from './components/batch-modal.mjs';
 import { openConfigModal } from './components/config-modal.mjs';
 import { buildRequest, createOmnibar, loadDraft, saveDraft } from './components/omnibar.mjs';
+import { openPauseReviewModal } from './components/pause-review.mjs';
 import { buildCompletionSources } from './lib/completions.mjs';
 import {
   GOAL_STATUS_FILTERS,
@@ -442,14 +443,79 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
   };
 
+  const mergePauseData = (base, incoming) => {
+    const raw = incoming?.pause && typeof incoming.pause === 'object' ? incoming.pause : incoming;
+    if (!raw || typeof raw !== 'object') return base;
+    const merged = { ...base };
+    for (const [k, v] of Object.entries(raw)) {
+      if (v !== undefined) merged[k] = v;
+    }
+    return merged;
+  };
+
+  const buildPauseContextForSession = (goal, detail, pauseData = null) => {
+    const loop = detail?.loop;
+    const closed = isClosed(goal?.status);
+    if (closed) return null;
+    const loopPaused = Boolean(loop?.state?.paused) && loop?.state?.lastDecision !== 'done';
+    const raw = pauseData?.pause && typeof pauseData.pause === 'object' ? pauseData.pause : pauseData;
+    if (raw && typeof raw === 'object' && raw.paused === false) return null;
+    const dataPaused =
+      raw &&
+      typeof raw === 'object' &&
+      Boolean(
+        raw.paused === true ||
+          raw.reason ||
+          raw.pauseReason ||
+          (Array.isArray(raw.questions) && raw.questions.length > 0),
+      );
+    if (!loopPaused && !dataPaused) return null;
+    const goalId = goal?.id ?? detail?.goal?.id ?? raw?.goalId ?? null;
+    return {
+      ...(raw ?? {}),
+      goalId,
+      goalTitle: goal ? goalTitle(goal) : (raw?.goalTitle ?? ''),
+      loopName: loop?.name ?? raw?.loopName ?? '',
+      reason: raw?.reason ?? raw?.pauseReason ?? loop?.state?.pauseReason ?? '',
+      sessionId: raw?.sessionId ?? loop?.coordinatorSessionId ?? loop?.state?.sessionId ?? null,
+      summary: raw?.summary ?? raw?.questionsSummary ?? '',
+      questions: Array.isArray(raw?.questions) ? raw.questions : [],
+      followUp: Array.isArray(raw?.followUp) ? raw.followUp : [],
+      paused: true,
+      onAnswer: async ({ answers, message, resumeAfter }) => {
+        if (goalId == null) return null;
+        const res = await call(`/api/goals/${goalId}/pause/answer`, { answers, message, resumeAfter });
+        toast(resumeAfter ? `#${goalId} reply sent (will resume)` : `#${goalId} reply sent`);
+        await Promise.all([loadSnapshot(), loadGoal()]);
+        return res;
+      },
+    };
+  };
+
   const openChatModalForSession = (sessionId) => {
     if (!sessionId) return;
     closeActiveModal();
+    const st = store.getState();
+    const sess =
+      (st.sessions ?? []).find((x) => x.id === sessionId) ??
+      st.goalDetail?.sessions?.find((x) => x.id === sessionId);
+    const goalId =
+      sess?.goalId ??
+      (st.goalDetail?.sessions?.some((x) => x.id === sessionId) ? st.goalDetail?.goal?.id : null);
+    const goalObj =
+      goalId != null
+        ? ((st.goals ?? []).find((g) => g.id === goalId) ??
+            (st.goalDetail?.goal?.id === goalId ? st.goalDetail.goal : null))
+        : null;
+    const detail = goalId != null && st.goalDetail?.goal?.id === goalId ? st.goalDetail : null;
+    const initialPauseContext = buildPauseContextForSession(goalObj, detail);
+
     store.setState({ selectedSessionId: sessionId, paletteOpen: false });
     void call(`/api/sessions/${encodeURIComponent(sessionId)}/seen`).catch(() => {});
     const modal = openChatModal({
       sessionId,
       fetchJson: store.fetchJson,
+      pauseContext: initialPauseContext,
       pollMs: POLL_MS,
       doc,
       onSend: async (prompt) => {
@@ -471,6 +537,17 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       },
     });
     activeModal = modal;
+    if (goalId != null && (initialPauseContext || !detail) && !isClosed(goalObj?.status)) {
+      void store
+        .fetchJson(`/api/goals/${goalId}/pause`)
+        .then((res) => {
+          if (modal.isClosed()) return;
+          const nextCtx = buildPauseContextForSession(goalObj, detail, res);
+          if (nextCtx) modal.setPauseContext?.(nextCtx);
+          else if (res?.paused === false) modal.setPauseContext?.(null);
+        })
+        .catch(() => {});
+    }
     return modal;
   };
 
@@ -722,28 +799,52 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     store.setState({ loopBusy: false });
   };
 
-  /** Resume with optional extra instructions the coordinator (or next step) sees on its next turn. */
-  const openResumeModal = (goal, detail = null) => {
+  /** Review loop/goal pause details, answer structured pause questions, or resume with instructions. */
+  const openPauseReviewModalFor = (goal, detail = null) => {
+    if (!goal) return null;
     closeActiveModal();
-    const loopName = detail?.loop?.name;
-    const modal = openConfirmModal({
-      category: loopName ? 'RESUME LOOP' : 'RESUME GOAL',
-      title: `Resume goal #${goal.id}?`,
-      subtitle: goalTitle(goal),
-      message: loopName
-        ? `The "${loopName}" loop picks up from its next step. Anything you add below is handed to the coordinator on its next turn and saved as a goal note.`
-        : 'Autopilot picks this goal up again. Anything you add below is saved as a goal note for the next session.',
-      warning: detail?.blockedReason ? `Paused because: ${String(detail.blockedReason).slice(0, 240)}` : '',
-      confirmLabel: 'Resume',
-      confirmingLabel: 'Resuming…',
-      showReason: true,
-      reasonLabel: 'Extra instructions (optional) — Ctrl+Enter to resume',
-      reasonMultiline: true,
-      reasonPlaceholder: 'e.g., Skip the docs step, the merge is approved, focus on the failing web tests first…',
+    const initialPause = {
+      goalId: goal.id,
+      goalTitle: goalTitle(goal),
+      loopName: detail?.loop?.name ?? null,
+      reason: detail?.loop?.state?.pauseReason ?? detail?.blockedReason ?? '',
+      sessionId: detail?.loop?.coordinatorSessionId ?? detail?.loop?.state?.sessionId ?? null,
+      isCauseSession: false,
+      questions: [],
+      followUp: [],
+    };
+    let latestPause = initialPause;
+    const modal = openPauseReviewModal({
+      pause: latestPause,
       doc,
-      onConfirm: async ({ reason }) => {
-        const instructions = String(reason ?? '').trim();
-        await call(`/api/goals/${goal.id}/resume`, instructions ? { instructions } : {});
+      onOpenSession: (sid) => openChatModalForSession(sid),
+      onAnswer: async ({ answers, message, resumeAfter }) => {
+        const res = await call(`/api/goals/${goal.id}/pause/answer`, { answers, message, resumeAfter });
+        toast(resumeAfter ? `#${goal.id} reply sent (will resume)` : `#${goal.id} reply sent`);
+        await Promise.all([loadSnapshot(), loadGoal()]);
+        if (res?.close === true || res?.resumed === true) {
+          return { close: true };
+        }
+        if (res?.pause && typeof res.pause === 'object') {
+          latestPause = mergePauseData(latestPause, res.pause);
+          return { pause: latestPause };
+        }
+        if (Array.isArray(res?.followUp)) {
+          latestPause = { ...latestPause, followUp: res.followUp };
+          return { followUp: res.followUp };
+        }
+        const refreshed = await store.fetchJson(`/api/goals/${goal.id}/pause`).catch(() => null);
+        if (refreshed && typeof refreshed === 'object') {
+          latestPause = mergePauseData(latestPause, refreshed);
+          return { pause: latestPause };
+        }
+        return res;
+      },
+      onResume: async ({ instructions, markStepDone }) => {
+        await call(`/api/goals/${goal.id}/resume`, {
+          instructions: String(instructions ?? '').trim(),
+          markStepDone: Boolean(markStepDone),
+        });
         toast(`#${goal.id} resumed${instructions ? ' with instructions' : ''}`);
         await Promise.all([loadSnapshot(), loadGoal()]);
       },
@@ -752,6 +853,17 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       },
     });
     activeModal = modal;
+    void store
+      .fetchJson(`/api/goals/${goal.id}/pause`)
+      .then((res) => {
+        if (modal.isClosed()) return;
+        latestPause = mergePauseData(latestPause, res);
+        modal.setPause(latestPause);
+      })
+      .catch(() => {
+        // Keep fallback pause summary if /pause endpoint is unavailable.
+      });
+    return modal;
   };
 
   /** Detaching drops the loop's checklist, so it asks first. */
@@ -1795,7 +1907,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
                 onAttach: (templateId) => void setGoalLoop(g, templateId),
                 onDetach: () => confirmDetachLoop(g, d.loop),
                 onPause: () => void goalAction('pause', g),
-                onResume: () => openResumeModal(g, d),
+                onReviewPause: () => openPauseReviewModalFor(g, d),
+                onResume: () => openPauseReviewModalFor(g, d),
                 onComplete: () => void goalAction('done', g),
                 onOpenSession: openSession,
                 onOpenBatch: (id) => openBatchModalFor({ batch: batches.find((b) => b.id === id) ?? { id } }),
@@ -1828,7 +1941,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
               h('strong', null, '◐ Paused: '),
               d.blockedReason,
               d.pending ? h('div', { class: 'banner-sub' }, `Pending ${d.pending.kind}: ${String(d.pending.text ?? '').slice(0, 160)}`) : null,
-              h('div', null, h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => openResumeModal(g, d) }, 'Resume…', h('kbd', null, 'u'))),
+              h('div', null, h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => openPauseReviewModalFor(g, d) }, 'Resume…', h('kbd', null, 'u'))),
             )
           : null,
         batches.length
