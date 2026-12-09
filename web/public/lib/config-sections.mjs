@@ -3,13 +3,14 @@
  * and form value serialization for relie-web.
  *
  * Covers: links, projects, loops (with structured steps: optional id + prompt),
- * settings, notes, reminders, postmortems, memories, and read-only plans.
+ * settings, notes, reminders, postmortems, memories, read-only plans, and jobs.
  *
  * Pure browser-safe ESM: no DOM, no fetch, no Node built-ins.
  */
 
 const POSTMORTEM_KINDS = Object.freeze(['postmortem', 'gotcha', 'lesson']);
 const POSTMORTEM_STATUSES = Object.freeze(['active', 'evaluated', 'archived']);
+const JOB_KINDS = Object.freeze(['agent', 'tool']);
 
 const POSTMORTEM_KIND_OPTIONS = Object.freeze([
   Object.freeze({ value: 'postmortem', label: 'Postmortem' }),
@@ -21,6 +22,11 @@ const POSTMORTEM_STATUS_OPTIONS = Object.freeze([
   Object.freeze({ value: 'active', label: 'Active' }),
   Object.freeze({ value: 'evaluated', label: 'Evaluated' }),
   Object.freeze({ value: 'archived', label: 'Archived' }),
+]);
+
+const JOB_KIND_OPTIONS = Object.freeze([
+  Object.freeze({ value: 'agent', label: 'Agent' }),
+  Object.freeze({ value: 'tool', label: 'Tool (Desktop-only)' }),
 ]);
 
 export const CONFIG_SECTIONS = Object.freeze([
@@ -139,6 +145,19 @@ export const CONFIG_SECTIONS = Object.freeze([
     canDelete: false,
     readOnly: true,
     canToggle: false,
+    canEvaluate: false,
+  }),
+  Object.freeze({
+    id: 'jobs',
+    label: 'Jobs',
+    singular: 'Job',
+    description: 'Scheduled background jobs that run agent prompts or desktop tools on an interval.',
+    emptyText: 'No scheduled jobs yet.',
+    canAdd: true,
+    canEdit: true,
+    canDelete: true,
+    readOnly: false,
+    canToggle: true,
     canEvaluate: false,
   }),
 ]);
@@ -369,6 +388,9 @@ export function itemKeyFor(section, item) {
     case 'plans':
       if (item.id != null) return String(item.id);
       return item.sessionId ? `plan:${String(item.sessionId)}` : '';
+    case 'jobs':
+      if (item.id != null) return String(item.id);
+      return item.name != null ? String(item.name).trim() : '';
     default:
       return item.id != null
         ? String(item.id)
@@ -523,6 +545,52 @@ export function sectionRowSummary(section, item) {
       const badges = ['read-only', taskLabel];
       if (item.autonomy) badges.push(String(item.autonomy));
       return { title, subtitle: subParts.join(' · '), meta: taskLabel, badges };
+    }
+
+    case 'jobs': {
+      const title = item.name ? String(item.name) : '(unnamed)';
+      const kind = item.kind ? String(item.kind) : 'agent';
+      const everyNum =
+        item.everyMin != null && item.everyMin !== '' && Number.isFinite(Number(item.everyMin))
+          ? Number(item.everyMin)
+          : null;
+      const everyLabel = everyNum != null ? `every ${everyNum} min` : '';
+      const isEnabled = item.enabled !== false;
+      const isApproved = Boolean(item.approved);
+      const approvalLabel = isApproved ? 'approved' : 'unapproved';
+      const stateLabel = isEnabled ? 'enabled' : 'paused';
+      const lastStatus =
+        item.lastStatus != null && String(item.lastStatus).trim() !== ''
+          ? String(item.lastStatus).trim()
+          : '';
+      const previewSource =
+        kind === 'tool' ? item.tool || item.prompt || '' : item.prompt || item.tool || '';
+      const preview = clip(previewSource, 80);
+
+      const subParts = [];
+      if (everyLabel) subParts.push(everyLabel);
+      if (item.project) subParts.push(`@${item.project}`);
+      if (lastStatus) subParts.push(`last: ${lastStatus}`);
+      if (preview) subParts.push(preview);
+
+      const badges = [kind];
+      if (everyLabel) badges.push(everyLabel);
+      badges.push(approvalLabel, stateLabel);
+      if (lastStatus) badges.push(`last: ${lastStatus}`);
+      if (item.project) badges.push(`@${item.project}`);
+
+      const metaParts = [kind];
+      if (everyLabel) metaParts.push(everyLabel);
+      metaParts.push(approvalLabel);
+      if (!isEnabled) metaParts.push('paused');
+      if (lastStatus) metaParts.push(`last: ${lastStatus}`);
+
+      return {
+        title,
+        subtitle: subParts.join(' · '),
+        meta: metaParts.join(' · '),
+        badges,
+      };
     }
 
     default: {
@@ -934,6 +1002,93 @@ export function sectionFormFields(section, item = null) {
 
     case 'plans':
       return [];
+
+    case 'jobs':
+      return [
+        {
+          key: 'name',
+          label: 'Name',
+          type: 'text',
+          required: true,
+          value: item?.name ? String(item.name) : '',
+          placeholder: 'e.g. nightly-audit',
+        },
+        {
+          key: 'project',
+          label: 'Project',
+          type: 'text',
+          required: false,
+          value: item?.project ? String(item.project) : '',
+          placeholder: 'Optional project name',
+        },
+        {
+          key: 'kind',
+          label: 'Kind',
+          type: 'select',
+          required: true,
+          value: item?.kind ? String(item.kind) : 'agent',
+          options: JOB_KIND_OPTIONS.map((o) => ({ ...o })),
+        },
+        {
+          key: 'prompt',
+          label: 'Prompt',
+          type: 'textarea',
+          required: false,
+          value: item?.prompt != null ? String(item.prompt) : '',
+          placeholder: 'Prompt to run when kind is agent',
+        },
+        {
+          key: 'tool',
+          label: 'Tool ref',
+          type: 'text',
+          required: false,
+          value: item?.tool ? String(item.tool) : '',
+          placeholder: 'Desktop-only tool reference when kind is tool',
+        },
+        {
+          key: 'args',
+          label: 'Args',
+          type: 'text',
+          required: false,
+          value: Array.isArray(item?.args)
+            ? item.args.join(', ')
+            : item?.args != null
+              ? String(item.args)
+              : '',
+          placeholder: 'Comma-separated or JSON array, e.g. --dry-run, --limit=10',
+        },
+        {
+          key: 'everyMin',
+          label: 'Every (min)',
+          type: 'number',
+          required: true,
+          min: 1,
+          value: item?.everyMin != null ? String(item.everyMin) : '',
+          placeholder: 'Interval in minutes (e.g. 60)',
+        },
+        {
+          key: 'outDir',
+          label: 'Output dir',
+          type: 'text',
+          required: false,
+          value: item?.outDir ? String(item.outDir) : '',
+          placeholder: 'Optional output directory path',
+        },
+        {
+          key: 'enabled',
+          label: 'Enabled',
+          type: 'checkbox',
+          required: false,
+          value: item?.enabled !== false,
+        },
+        {
+          key: 'approved',
+          label: 'Approved',
+          type: 'checkbox',
+          required: false,
+          value: Boolean(item?.approved),
+        },
+      ];
   }
 }
 
@@ -1078,6 +1233,37 @@ export function serializeFormValues(section, values, item = null) {
       const project = parseOptionalString(values.project);
       const repo = parseOptionalString(values.repo);
       return { key, content, kind, project, repo };
+    }
+
+    case 'jobs': {
+      const name = typeof values.name === 'string' ? values.name.trim() : '';
+      if (!name) throw new Error('Job name is required');
+      const project = parseOptionalString(values.project);
+      const kind = parseOptionalString(values.kind) ?? 'agent';
+      if (!JOB_KINDS.includes(kind)) {
+        throw new Error(
+          `Invalid job kind "${kind}": expected one of ${JOB_KINDS.join(', ')}`,
+        );
+      }
+      const prompt = parseOptionalString(values.prompt);
+      const tool = parseOptionalString(values.tool);
+      const args = parseStringList(values.args, 'args');
+      const everyMin = parseOptionalPositiveInt(values.everyMin, 'Job interval (everyMin)');
+      if (everyMin == null) {
+        throw new Error('Job interval (everyMin) is required');
+      }
+      const outDir = parseOptionalString(values.outDir);
+      const enabled =
+        values.enabled !== undefined
+          ? parseBool(values.enabled, 'enabled')
+          : item
+            ? item.enabled !== false
+            : true;
+      const approved =
+        values.approved !== undefined
+          ? parseBool(values.approved, 'approved')
+          : Boolean(item?.approved);
+      return { name, project, kind, prompt, tool, args, everyMin, outDir, enabled, approved };
     }
   }
 }
