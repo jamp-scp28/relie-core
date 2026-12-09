@@ -17,7 +17,7 @@ function valuesFromFields(fields) {
 
 describe('web/public/lib/config-sections.mjs', () => {
   describe('CONFIG_SECTIONS', () => {
-    it('exports all nine frozen section descriptors with expected capabilities', () => {
+    it('exports all ten frozen section descriptors with expected capabilities', () => {
       assert.ok(Object.isFrozen(CONFIG_SECTIONS));
       assert.deepStrictEqual(
         CONFIG_SECTIONS.map((s) => s.id),
@@ -31,6 +31,7 @@ describe('web/public/lib/config-sections.mjs', () => {
           'postmortems',
           'memories',
           'plans',
+          'jobs',
         ],
       );
 
@@ -60,11 +61,12 @@ describe('web/public/lib/config-sections.mjs', () => {
       // Postmortems support evaluate
       assert.equal(byId.postmortems.canEvaluate, true);
 
-      // Reminders support toggle
+      // Reminders and jobs support toggle
       assert.equal(byId.reminders.canToggle, true);
+      assert.equal(byId.jobs.canToggle, true);
 
       // Full CRUD sections
-      for (const id of ['links', 'projects', 'loops', 'notes', 'reminders', 'postmortems', 'memories']) {
+      for (const id of ['links', 'projects', 'loops', 'notes', 'reminders', 'postmortems', 'memories', 'jobs']) {
         assert.equal(byId[id].canAdd, true, `${id} should be addable`);
         assert.equal(byId[id].canEdit, true, `${id} should be editable`);
         assert.equal(byId[id].canDelete, true, `${id} should be deletable`);
@@ -82,7 +84,7 @@ describe('web/public/lib/config-sections.mjs', () => {
   });
 
   describe('itemKeyFor', () => {
-    it('extracts stable keys for all nine sections and handles fallbacks', () => {
+    it('extracts stable keys for all ten sections and handles fallbacks', () => {
       assert.equal(itemKeyFor('links', { name: '@relie-core', path: '/repos/relie-core' }), 'relie-core');
       assert.equal(itemKeyFor(CONFIG_SECTIONS[0], { name: 'docs' }), 'docs');
       assert.equal(itemKeyFor('projects', { name: 'Core' }), 'Core');
@@ -99,6 +101,8 @@ describe('web/public/lib/config-sections.mjs', () => {
       );
       assert.equal(itemKeyFor('plans', { id: 'plan:sess-1', sessionId: 'sess-1' }), 'plan:sess-1');
       assert.equal(itemKeyFor('plans', { sessionId: 'sess-2' }), 'plan:sess-2');
+      assert.equal(itemKeyFor('jobs', { id: 14, name: 'nightly-audit' }), '14');
+      assert.equal(itemKeyFor('jobs', { name: 'nightly-audit' }), 'nightly-audit');
       assert.equal(itemKeyFor('links', null), '');
       assert.equal(itemKeyFor('links', undefined), '');
     });
@@ -310,6 +314,51 @@ describe('web/public/lib/config-sections.mjs', () => {
         badges: [],
       });
     });
+
+    it('summarizes jobs showing kind, every N min, approved/paused, and lastStatus', () => {
+      assert.deepStrictEqual(
+        sectionRowSummary('jobs', {
+          id: 1,
+          name: 'nightly-audit',
+          project: 'relie',
+          kind: 'agent',
+          prompt: 'Check repo health',
+          everyMin: 60,
+          enabled: true,
+          approved: true,
+          lastStatus: 'ok',
+        }),
+        {
+          title: 'nightly-audit',
+          subtitle: 'every 60 min · @relie · last: ok · Check repo health',
+          meta: 'agent · every 60 min · approved · last: ok',
+          badges: ['agent', 'every 60 min', 'approved', 'enabled', 'last: ok', '@relie'],
+        },
+      );
+
+      assert.deepStrictEqual(
+        sectionRowSummary('jobs', {
+          id: 2,
+          name: 'sync-plugin',
+          kind: 'tool',
+          tool: 'sync.ps1',
+          everyMin: 15,
+          enabled: false,
+          approved: false,
+          lastStatus: 'error',
+        }),
+        {
+          title: 'sync-plugin',
+          subtitle: 'every 15 min · last: error · sync.ps1',
+          meta: 'tool · every 15 min · unapproved · paused · last: error',
+          badges: ['tool', 'every 15 min', 'unapproved', 'paused', 'last: error'],
+        },
+      );
+
+      const minimal = sectionRowSummary('jobs', { id: 3, name: 'ping', everyMin: 5 });
+      assert.equal(minimal.title, 'ping');
+      assert.deepStrictEqual(minimal.badges, ['agent', 'every 5 min', 'unapproved', 'enabled']);
+    });
   });
 
   describe('sectionFormFields', () => {
@@ -418,6 +467,59 @@ describe('web/public/lib/config-sections.mjs', () => {
           ['project', 'text', ''],
           ['repo', 'text', ''],
         ],
+      );
+
+      // Jobs
+      const jobCreateFields = sectionFormFields('jobs', null);
+      assert.deepStrictEqual(
+        jobCreateFields.map((f) => [f.key, f.type, f.required, f.value]),
+        [
+          ['name', 'text', true, ''],
+          ['project', 'text', false, ''],
+          ['kind', 'select', true, 'agent'],
+          ['prompt', 'textarea', false, ''],
+          ['tool', 'text', false, ''],
+          ['args', 'text', false, ''],
+          ['everyMin', 'number', true, ''],
+          ['outDir', 'text', false, ''],
+          ['enabled', 'checkbox', false, true],
+          ['approved', 'checkbox', false, false],
+        ],
+      );
+      assert.deepStrictEqual(
+        jobCreateFields.find((f) => f.key === 'kind').options.map((o) => o.value),
+        ['agent', 'tool'],
+      );
+      assert.equal(jobCreateFields.find((f) => f.key === 'everyMin').min, 1);
+
+      assert.deepStrictEqual(
+        valuesFromFields(
+          sectionFormFields('jobs', {
+            id: 4,
+            name: 'sync-tool',
+            project: 'relie',
+            kind: 'tool',
+            prompt: null,
+            tool: 'sync.ps1',
+            args: ['--dry-run', '--limit=10'],
+            everyMin: 30,
+            outDir: '/tmp/out',
+            enabled: false,
+            approved: true,
+          }),
+        ),
+        {
+          name: 'sync-tool',
+          project: 'relie',
+          kind: 'tool',
+          prompt: '',
+          tool: 'sync.ps1',
+          args: '--dry-run, --limit=10',
+          everyMin: '30',
+          outDir: '/tmp/out',
+          enabled: false,
+          approved: true,
+        },
       );
     });
 
@@ -632,6 +734,87 @@ describe('web/public/lib/config-sections.mjs', () => {
       );
       assert.throws(() => serializeFormValues('memories', { key: '', content: 'x' }), /Memory key is required/);
       assert.throws(() => serializeFormValues('memories', { key: 'k', content: '' }), /Memory content is required/);
+    });
+
+    it('serializes and validates jobs with agent|tool kind, args, everyMin, and booleans', () => {
+      assert.deepStrictEqual(
+        serializeFormValues('jobs', {
+          name: ' nightly-audit ',
+          project: ' relie ',
+          kind: 'agent',
+          prompt: ' Check repo health ',
+          tool: '',
+          args: '--fast, --json',
+          everyMin: '60',
+          outDir: '  ',
+          enabled: true,
+          approved: 'true',
+        }),
+        {
+          name: 'nightly-audit',
+          project: 'relie',
+          kind: 'agent',
+          prompt: 'Check repo health',
+          tool: null,
+          args: ['--fast', '--json'],
+          everyMin: 60,
+          outDir: null,
+          enabled: true,
+          approved: true,
+        },
+      );
+
+      assert.deepStrictEqual(
+        serializeFormValues('jobs', {
+          name: 'sync-tool',
+          kind: 'tool',
+          tool: ' sync.ps1 ',
+          args: '["--dry-run","--limit=5"]',
+          everyMin: 15,
+          enabled: false,
+          approved: false,
+        }),
+        {
+          name: 'sync-tool',
+          project: null,
+          kind: 'tool',
+          prompt: null,
+          tool: 'sync.ps1',
+          args: ['--dry-run', '--limit=5'],
+          everyMin: 15,
+          outDir: null,
+          enabled: false,
+          approved: false,
+        },
+      );
+
+      // Defaults enabled=true and approved=false when omitted on create
+      assert.deepStrictEqual(
+        serializeFormValues('jobs', { name: 'ping', everyMin: '5' }),
+        {
+          name: 'ping',
+          project: null,
+          kind: 'agent',
+          prompt: null,
+          tool: null,
+          args: [],
+          everyMin: 5,
+          outDir: null,
+          enabled: true,
+          approved: false,
+        },
+      );
+
+      assert.throws(() => serializeFormValues('jobs', { name: '  ', everyMin: '5' }), /Job name is required/);
+      assert.throws(() => serializeFormValues('jobs', { name: 'x', everyMin: '' }), /everyMin.*required/i);
+      assert.throws(
+        () => serializeFormValues('jobs', { name: 'x', everyMin: '0' }),
+        /everyMin.*positive integer/i,
+      );
+      assert.throws(
+        () => serializeFormValues('jobs', { name: 'x', everyMin: '5', kind: 'cron' }),
+        /Invalid job kind/,
+      );
     });
 
     it('serializes loops with structured steps (optional id + prompt) and round-trips cleanly', () => {
