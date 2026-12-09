@@ -330,4 +330,81 @@ describe('relie-web config end to end', () => {
       rmSync(workspace, { recursive: true, force: true });
     }
   });
+
+  it('supports live HTTP CRUD for jobs (including approved/enabled) through runWeb', async () => {
+    const db = createFixture();
+    const workspace = mkdtempSync(join(tmpdir(), 'relie-web-config-e2e-jobs-'));
+    let web;
+    try {
+      web = await runWeb({
+        db,
+        workspace,
+        api: fakeApi,
+        token: 'tok',
+        pollMs: 50,
+        pinsFile: null,
+        seenFile: null,
+      });
+      const call = makeCaller(web.url);
+
+      const created = await call('/api/config/jobs', 'POST', {
+        name: 'nightly-audit',
+        project: 'relie-core',
+        kind: 'agent',
+        prompt: 'Check repo health',
+        args: '--fast, --json',
+        everyMin: 60,
+      });
+      assert.equal(created.status, 200);
+      assert.equal(created.json.ok, true);
+      const jobId = created.json.item.id;
+      assert.equal(typeof jobId, 'number');
+      assert.equal(created.json.item.enabled, true);
+      assert.equal(created.json.item.approved, false);
+
+      assert.equal(
+        (await call('/api/config/jobs', 'POST', { name: 'nightly-audit', everyMin: 15 })).status,
+        409,
+      );
+
+      const patched = await call(`/api/config/jobs/${jobId}`, 'PATCH', {
+        name: 'nightly-audit-v2',
+        approved: true,
+        enabled: false,
+        everyMin: 30,
+        kind: 'tool',
+        tool: 'plugins/audit.mjs',
+        args: '["--strict"]',
+      });
+      assert.equal(patched.status, 200);
+      assert.equal(patched.json.item.name, 'nightly-audit-v2');
+      assert.equal(patched.json.item.approved, true);
+      assert.equal(patched.json.item.enabled, false);
+      assert.equal(patched.json.item.everyMin, 30);
+      assert.equal(patched.json.item.kind, 'tool');
+      assert.equal(patched.json.item.tool, 'plugins/audit.mjs');
+      assert.deepEqual(patched.json.item.args, ['--strict']);
+
+      const cfg = await call('/api/config');
+      assert.equal(cfg.status, 200);
+      assert.equal(cfg.json.jobs.length, 1);
+      assert.equal(cfg.json.jobs[0].id, jobId);
+      assert.equal(cfg.json.jobs[0].approved, true);
+      assert.equal(cfg.json.jobs[0].enabled, false);
+
+      assert.deepEqual(await call(`/api/config/jobs/${jobId}`, 'DELETE'), {
+        status: 200,
+        json: { ok: true, id: jobId },
+      });
+
+      const after = await call('/api/config');
+      assert.equal(after.json.jobs.length, 0);
+      assert.equal((await call(`/api/config/jobs/${jobId}`, 'PATCH', { enabled: true })).status, 404);
+      assert.equal((await call(`/api/config/jobs/${jobId}`, 'DELETE')).status, 404);
+    } finally {
+      await web?.close();
+      db.close();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
 });

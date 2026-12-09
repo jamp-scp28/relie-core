@@ -1,5 +1,6 @@
 import { writeProviderSecrets } from '../src/infra/settings.mjs';
 import { executeCommand } from '../src/api/cli/config-commands.mjs';
+import { addJob, deleteJob, getJob, updateJob } from '../src/infra/db/jobs.mjs';
 import {
   createLoopTemplate,
   deleteLoopTemplate,
@@ -26,6 +27,7 @@ const VALID_SECTIONS = new Set([
   'postmortems',
   'memories',
   'plans',
+  'jobs',
 ]);
 const EDITABLE_SETTINGS = new Set([
   'permissionMode',
@@ -83,9 +85,64 @@ function parsePriority(raw, fallback = 2) {
 
 function parseOptionalBool(raw) {
   if (typeof raw === 'boolean') return raw;
-  if (raw === 'true' || raw === '1') return true;
-  if (raw === 'false' || raw === '0') return false;
+  if (raw === 1 || raw === 'true' || raw === '1') return true;
+  if (raw === 0 || raw === 'false' || raw === '0') return false;
   throw new Error(`Invalid boolean value: ${String(raw)}`);
+}
+
+function parseOptionalTrimmed(raw) {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = String(raw).trim();
+  return trimmed === '' ? null : trimmed;
+}
+
+function parseJobEveryMin(raw, { required = false } = {}) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    if (required) {
+      throw new Error('Job interval (everyMin) is required');
+    }
+    throw new Error('Job interval (everyMin) cannot be empty');
+  }
+  const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isInteger(num) || num < 1) {
+    throw new Error(`Invalid job interval (everyMin): ${String(raw)}`);
+  }
+  return num;
+}
+
+function parseJobKind(raw, fallback) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return fallback;
+  }
+  const kind = String(raw).trim();
+  if (kind !== 'agent' && kind !== 'tool') {
+    throw new Error(`Invalid job kind "${kind}": expected agent or tool`);
+  }
+  return kind;
+}
+
+function parseJobArgs(raw) {
+  if (raw === undefined || raw === null) return [];
+  if (Array.isArray(raw)) {
+    return raw.map((entry) => String(entry ?? '').trim()).filter(Boolean);
+  }
+  if (typeof raw !== 'string') {
+    throw new Error('Job args must be an array or string');
+  }
+  return parseListInput(raw, 'args')
+    .map((entry) => String(entry ?? '').trim())
+    .filter(Boolean);
+}
+
+function parseOptionalNextRunAt(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return null;
+  }
+  const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isSafeInteger(num) || num < 0) {
+    throw new Error(`Invalid nextRunAt: ${String(raw)}`);
+  }
+  return num;
 }
 
 function formatListField(list) {
@@ -239,6 +296,32 @@ export function fieldsFor(section, item = null) {
 
     case 'plans':
       throw new Error('Plans are read-only');
+
+    case 'jobs':
+      return [
+        { key: 'name', label: 'Name', value: item?.name ? String(item.name) : '' },
+        { key: 'project', label: 'Project', value: item?.project ? String(item.project) : '' },
+        { key: 'kind', label: 'Kind', value: item?.kind ? String(item.kind) : 'agent' },
+        { key: 'prompt', label: 'Prompt', value: item?.prompt != null ? String(item.prompt) : '' },
+        { key: 'tool', label: 'Tool ref', value: item?.tool ? String(item.tool) : '' },
+        { key: 'args', label: 'Args', value: formatListField(item?.args) },
+        {
+          key: 'everyMin',
+          label: 'Every (min)',
+          value: item?.everyMin != null ? String(item.everyMin) : '',
+        },
+        { key: 'outDir', label: 'Output dir', value: item?.outDir ? String(item.outDir) : '' },
+        {
+          key: 'enabled',
+          label: 'Enabled',
+          value: item?.enabled === false ? 'false' : 'true',
+        },
+        {
+          key: 'approved',
+          label: 'Approved',
+          value: item?.approved ? 'true' : 'false',
+        },
+      ];
   }
 }
 
@@ -669,6 +752,125 @@ export function saveItem(ctx, section, item, values) {
 
     case 'plans':
       throw new Error('Plans are read-only');
+
+    case 'jobs': {
+      assertDb(db);
+      if (!item) {
+        const name = typeof values.name === 'string' ? values.name.trim() : '';
+        if (!name) {
+          throw new Error('Job name is required');
+        }
+        if (getJob(db, name)) {
+          throw new Error(`Job "${name}" already exists`);
+        }
+        const project = parseOptionalTrimmed(values.project);
+        const tool = parseOptionalTrimmed(values.tool);
+        const kind = parseJobKind(values.kind, tool ? 'tool' : 'agent');
+        const prompt = parseOptionalTrimmed(values.prompt);
+        const args = values.args !== undefined ? parseJobArgs(values.args) : [];
+        const everyMin = parseJobEveryMin(values.everyMin, { required: true });
+        const outDir = parseOptionalTrimmed(values.outDir);
+        const enabled =
+          values.enabled !== undefined ? parseOptionalBool(values.enabled) : undefined;
+        const approved =
+          values.approved !== undefined ? parseOptionalBool(values.approved) : undefined;
+        const nextRunAt =
+          values.nextRunAt !== undefined ? parseOptionalNextRunAt(values.nextRunAt) : undefined;
+        const createdBy =
+          values.createdBy != null && String(values.createdBy).trim() !== ''
+            ? String(values.createdBy).trim()
+            : undefined;
+
+        const id = addJob(db, {
+          name,
+          project,
+          kind,
+          tool,
+          args,
+          prompt,
+          everyMin,
+          outDir,
+          ...(createdBy !== undefined ? { createdBy } : {}),
+          ...(nextRunAt !== undefined ? { nextRunAt } : {}),
+        });
+
+        const postCreatePatch = {};
+        if (enabled === false) postCreatePatch.enabled = false;
+        if (approved === true) postCreatePatch.approved = true;
+        if (Object.keys(postCreatePatch).length > 0) {
+          updateJob(db, id, postCreatePatch);
+        }
+        return getJob(db, id);
+      }
+
+      if (item.id == null) {
+        throw new Error('Existing job item must have an id');
+      }
+      const jobId = Number(item.id);
+      const existing = getJob(db, jobId);
+      if (!existing) {
+        throw new Error(`Job #${item.id} not found`);
+      }
+
+      const patch = {};
+      let nextName;
+      if (values.name !== undefined) {
+        nextName = typeof values.name === 'string' ? values.name.trim() : '';
+        if (!nextName) {
+          throw new Error('Job name cannot be empty');
+        }
+        const collision = getJob(db, nextName);
+        if (collision && collision.id !== jobId) {
+          throw new Error(`Job "${nextName}" already exists`);
+        }
+      }
+      let nextKind;
+      if (values.kind !== undefined) {
+        nextKind = parseJobKind(values.kind);
+        if (!nextKind) {
+          throw new Error('Job kind cannot be empty');
+        }
+      }
+      if (values.project !== undefined) {
+        patch.project = parseOptionalTrimmed(values.project);
+      }
+      if (values.prompt !== undefined) {
+        patch.prompt = parseOptionalTrimmed(values.prompt);
+      }
+      if (values.tool !== undefined) {
+        patch.tool = parseOptionalTrimmed(values.tool);
+      }
+      if (values.args !== undefined) {
+        patch.args = parseJobArgs(values.args);
+      }
+      if (values.everyMin !== undefined) {
+        patch.everyMin = parseJobEveryMin(values.everyMin);
+      }
+      if (values.outDir !== undefined) {
+        patch.outDir = parseOptionalTrimmed(values.outDir);
+      }
+      if (values.enabled !== undefined) {
+        patch.enabled = parseOptionalBool(values.enabled);
+      }
+      if (values.approved !== undefined) {
+        patch.approved = parseOptionalBool(values.approved);
+      }
+      if (values.nextRunAt !== undefined) {
+        patch.nextRunAt = parseOptionalNextRunAt(values.nextRunAt);
+      }
+
+      const ok = updateJob(db, jobId, patch);
+      if (!ok) {
+        throw new Error(`Job #${item.id} not found`);
+      }
+      if (nextName !== undefined && nextName !== existing.name) {
+        db.prepare('UPDATE jobs SET name = ?2 WHERE id = ?1').run(jobId, nextName);
+      }
+      if (nextKind !== undefined && nextKind !== existing.kind) {
+        db.prepare('UPDATE jobs SET kind = ?2 WHERE id = ?1').run(jobId, nextKind);
+      }
+      return getJob(db, jobId);
+    }
   }
 }
 
@@ -816,6 +1018,17 @@ export function deleteItem(ctx, section, item) {
         throw new Error('Memory not found');
       }
       return { id: item.id ?? null, key: item.key ?? null };
+    }
+
+    case 'jobs': {
+      if (item.id == null) {
+        throw new Error('Job item must have an id');
+      }
+      const ok = deleteJob(ctx.db, item.id);
+      if (!ok) {
+        throw new Error(`Job #${item.id} not found`);
+      }
+      return { id: item.id };
     }
   }
 }

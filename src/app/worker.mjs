@@ -16,13 +16,14 @@ import { clearActivity } from '../infra/activity.mjs';
 import { createApi } from '../infra/api.mjs';
 import { listPendingApprovals } from '../infra/approvals-store.mjs';
 import { getGoal, recentUserNotes, setGoalStatus } from '../infra/db/goals.mjs';
-import { claimJob, dueAgentJobs, finishJob } from '../infra/db/jobs.mjs';
+import { claimJob, dueRunnableJobs, finishJob } from '../infra/db/jobs.mjs';
 import { ensureLoopProgressSchema } from '../infra/db/loop-progress.mjs';
 import { getGoalLoop, getLoopTemplate, updateGoalLoopState } from '../infra/db/loops.mjs';
 import { ensureMemoriesSchema, listMemories } from '../infra/db/memories.mjs';
 import { ensurePostmortemsSchema, listPostmortems } from '../infra/db/postmortems.mjs';
 import { getSession, getTurns, listGoalSessions, setStatus as setSessionStatus } from '../infra/db/sessions.mjs';
 import { readWorkspaceSettings } from '../infra/settings.mjs';
+import { runPluginTool } from '../infra/plugin-tools.mjs';
 import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import { planGoals } from './autopilot.mjs';
 import { listBatchPlans, openBatchDraft } from './batch-draft.mjs';
@@ -675,7 +676,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
 
 /**
  * Runs the unattended background worker loop (or a single tick when `once: true`).
- * Processes one session at a time across `planGoals` and `dueAgentJobs`,
+ * Processes one session at a time across `planGoals` and `dueRunnableJobs`,
  * reserving a slot for due jobs after each goal step so neither goals nor jobs
  * can starve the other, and skipping ticks whenever Relie Desktop is `reachable()`.
  */
@@ -695,6 +696,7 @@ export async function runWorker({
   pid = process.pid,
   createApiImpl = createApi,
   createStandaloneApiImpl = createStandaloneApi,
+  runPluginToolImpl = runPluginTool,
 } = {}) {
   if (signal?.aborted) {
     return { acquired: false, stepsByGoal: new Map(), jobsRun: 0 };
@@ -948,7 +950,7 @@ export async function runWorker({
   };
 
   const runDueJobs = async () => {
-    const dueJobs = dueAgentJobs(db, Math.floor(now() / 1000));
+    const dueJobs = dueRunnableJobs(db, Math.floor(now() / 1000));
     let ran = 0;
 
     for (const job of dueJobs) {
@@ -961,6 +963,24 @@ export async function runWorker({
 
       ran += 1;
       jobsRun += 1;
+      if (job.kind === 'tool') {
+        writeLog(stdout, `worker: running tool job #${job.id} (${job.name})`);
+        try {
+          const result = await runPluginToolImpl({
+            workspace,
+            ref: job.tool,
+            args: job.args,
+          });
+          const jobStatus = result?.ok ? 'ok' : 'error';
+          finishJob(db, job.id, jobStatus, result?.output ?? '', null);
+        } catch (err) {
+          const msg = err?.message ?? String(err);
+          writeLog(stdout, `worker: tool job #${job.id} (${job.name}) failed: ${msg}`);
+          finishJob(db, job.id, 'error', msg, null);
+        }
+        continue;
+      }
+
       writeLog(stdout, `worker: running agent job #${job.id} (${job.name})`);
       if (typeof job.prompt !== 'string' || job.prompt.trim() === '') {
         finishJob(db, job.id, 'error', 'Job prompt is empty', null);
