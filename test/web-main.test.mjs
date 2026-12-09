@@ -646,7 +646,7 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       await flush(15);
 
       // 5. Toolbar '+ Attach Side Session' -> openSpawnModal -> POST /api/goals/75/start with parentId
-      const attachBtn = root.querySelectorAll('.flow-toolbar-actions button').find((b) => b.textContent.includes('Attach Side Session'));
+      const attachBtn = root.querySelectorAll('.flow-toolbar-actions button').find((b) => b.getAttribute('aria-label') === 'Attach Side Session');
       attachBtn.click();
       await flush(20);
       const spawnSelect = shim.doc.body.querySelector('.spawn-modal-select');
@@ -711,16 +711,35 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/approvals/app-1' && r.body.allow === true));
 
       // 8. Toolbar 'Auto layout' & 'Expand Diagram'
-      const autoLayoutBtn = root.querySelectorAll('.flow-toolbar-actions button').find((b) => b.textContent.includes('Auto layout'));
+      const autoLayoutBtn = root.querySelectorAll('.flow-toolbar-actions button').find((b) => b.getAttribute('aria-label') === 'Auto layout');
       autoLayoutBtn.click();
       await flush(20);
-      const expandBtn = root.querySelectorAll('.flow-toolbar-actions button').find((b) => b.textContent.includes('Expand Diagram'));
+      const expandBtn = root.querySelectorAll('.flow-toolbar-actions button').find((b) => b.getAttribute('aria-label') === 'Expand Diagram');
       expandBtn.click();
       await flush(25);
       assert.ok(root.querySelector('.flow-expanded-backdrop'));
       root.querySelector('[data-flow-close="true"]').click();
       await flush(20);
       assert.equal(root.querySelector('.flow-expanded-backdrop'), null);
+
+      // 8b. Compact header: secondary goal actions live in the overflow menu
+      const headBtnLabels = root
+        .querySelectorAll('.flow-head-actions button')
+        .filter((b) => !String(b.className).includes('flow-menu-item'))
+        .map((b) => b.textContent);
+      assert.ok(headBtnLabels.some((t) => t.includes('New Session')));
+      assert.equal(headBtnLabels.some((t) => t === 'Drop' || t === 'Pin'), false, 'Drop/Pin moved into overflow menu');
+      const menuTrigger = root.querySelector('.flow-menu-trigger');
+      assert.ok(menuTrigger);
+      menuTrigger.click();
+      assert.equal(root.querySelector('.flow-menu').className, 'flow-menu is-open');
+      const pinItem = root.querySelectorAll('.flow-menu-item').find((b) => b.textContent === 'Unpin');
+      assert.ok(pinItem, 'Unpin item in overflow menu (goal 75 is pinned)');
+      assert.ok(root.querySelectorAll('.flow-menu-item').some((b) => b.textContent === 'Drop goal'));
+      pinItem.click();
+      await flush(20);
+      assert.ok(requests.some((r) => r.url === '/api/pins/75'), 'menu Pin calls /api/pins');
+      assert.equal(root.querySelector('.flow-menu').className, 'flow-menu', 'menu closes after selecting');
 
       // 9. Ctrl+K opens omnibar, Ctrl+P opens palette, Ctrl+B toggles left sidebar
       shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'k', ctrlKey: true }));

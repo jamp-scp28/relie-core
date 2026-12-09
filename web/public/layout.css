@@ -593,22 +593,27 @@ button.pin:hover { color: var(--color-sun); }
   background: var(--color-sheet);
   border: 1px solid var(--color-line);
   border-radius: var(--radius-lg);
-  padding: var(--space-xl);
+  padding: var(--space-lg) var(--space-xl) var(--space-xl);
   display: flex;
   flex-direction: column;
-  gap: var(--space-lg);
+  gap: var(--space-md);
   min-height: 0;
   overflow: hidden;
   box-shadow: var(--glow-panel);
 }
 .flow-head {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-md);
   padding-bottom: var(--space-md);
   border-bottom: 1px solid var(--color-line);
+  min-width: 0;
+  position: relative;
+  z-index: 5;
+}
+.flow-head > .header-row {
+  min-width: 0;
 }
 .flow-head-title {
   margin: 0;
@@ -617,13 +622,39 @@ button.pin:hover { color: var(--color-sun); }
   letter-spacing: -0.1px;
   font-weight: 600;
   color: var(--color-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.flow-head-id {
+  color: var(--color-faint);
+  font-weight: 500;
 }
 .flow-head-sub {
   display: flex;
   align-items: center;
-  gap: var(--space-sm);
+  gap: 6px;
   font-size: var(--text-body-sm);
+  line-height: var(--lh-body-sm);
   color: var(--color-muted);
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+}
+.flow-head-status,
+.flow-head-project {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.flow-head-sep {
+  color: var(--color-faint);
+}
+.chip-tight {
+  padding: 0 6px;
+  font-size: 10.5px;
+  line-height: 16px;
+  margin-left: 2px;
+  flex-shrink: 0;
 }
 .flow-toolbar {
   display: flex;
@@ -641,14 +672,6 @@ button.pin:hover { color: var(--color-sun); }
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-md);
-}
-.flow-toolbar-label {
-  font-size: var(--text-label-sm);
-  line-height: var(--lh-label-sm);
-  letter-spacing: 0.8px;
-  font-weight: 600;
-  text-transform: uppercase;
-  color: var(--color-muted);
 }
 .flow-legend {
   display: flex;
@@ -675,6 +698,22 @@ button.pin:hover { color: var(--color-sun); }
   align-items: center;
   gap: var(--space-xs);
 }
+.flow-toolbar .flow-legend-item {
+  font-size: var(--text-label-sm);
+  line-height: var(--lh-label-sm);
+}
+.flow-toolbar-divider {
+  width: 1px;
+  height: 16px;
+  margin: 0 2px;
+  background: var(--color-line);
+}
+.btn.btn-icon {
+  padding: 4px;
+  width: 26px;
+  height: 26px;
+  gap: 0;
+}
 .flow-pane .flow-expand-btn {
   display: none;
 }
@@ -685,8 +724,8 @@ button.pin:hover { color: var(--color-sun); }
   min-width: 0;
 }
 .flow-head-icon {
-  width: 36px;
-  height: 36px;
+  width: 32px;
+  height: 32px;
   border-radius: var(--radius-sm);
   background: var(--color-card);
   border: 1px solid var(--color-line);
@@ -699,14 +738,72 @@ button.pin:hover { color: var(--color-sun); }
 .flow-head-meta {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   min-width: 0;
 }
 .flow-head-actions {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-sm);
+  gap: var(--space-xs);
+  flex-shrink: 0;
+}
+.flow-head-actions .btn kbd {
+  padding: 0 4px;
+  margin-left: 2px;
+  font-size: 10px;
+}
+.flow-menu {
+  position: relative;
+}
+.flow-menu-list {
+  display: none;
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 40;
+  min-width: 160px;
+  padding: var(--space-xs);
+  background: var(--color-surface-highest);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  box-shadow: 0 10px 28px -8px rgba(0, 0, 0, 0.45);
+  flex-direction: column;
+}
+.flow-menu.is-open .flow-menu-list {
+  display: flex;
+}
+.flow-menu.is-open .flow-menu-trigger {
+  border-color: var(--color-azure-line);
+  color: var(--color-ink);
+}
+.flow-menu-item {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--color-ink);
+  font: inherit;
+  font-size: var(--text-body-sm);
+  text-align: left;
+  padding: 6px var(--space-sm);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.flow-menu-item:hover,
+.flow-menu-item:focus-visible {
+  background: var(--color-azure-soft);
+  outline: none;
+}
+.flow-menu-item.is-danger {
+  color: var(--color-danger);
+}
+.flow-menu-item.is-danger:hover,
+.flow-menu-item.is-danger:focus-visible {
+  background: var(--color-danger-soft);
+}
+.flow-menu-sep {
+  height: 1px;
+  margin: var(--space-xs) 0;
+  background: var(--color-line);
 }
 .flow-quick-bar {
   display: flex;

@@ -71,6 +71,11 @@ const ICONS = {
   chat: [
     ['path', { d: 'M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z' }],
   ],
+  more: [
+    ['circle', { cx: 5, cy: 12, r: 1 }],
+    ['circle', { cx: 12, cy: 12, r: 1 }],
+    ['circle', { cx: 19, cy: 12, r: 1 }],
+  ],
 };
 
 function svgIcon(name, size = 14) {
@@ -1001,6 +1006,19 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     toast: h('div', { class: 'toast-host' }),
   };
 
+  // Goal overflow menu (Pin / Autopilot / Done / Drop). Open state lives here so re-renders keep it.
+  let goalMenuOpen = false;
+  const setGoalMenuOpen = (open) => {
+    goalMenuOpen = open;
+    const menu = regions.flowHead.querySelector?.('.flow-menu');
+    if (!menu) return;
+    menu.className = open ? 'flow-menu is-open' : 'flow-menu';
+    menu.querySelector?.('.flow-menu-trigger')?.setAttribute?.('aria-expanded', String(open));
+  };
+  const onDocPointerDown = (e) => {
+    if (goalMenuOpen && !e.target?.closest?.('.flow-menu')) setGoalMenuOpen(false);
+  };
+
   const leftScroll = h('div', { class: 'left-scroll' }, regions.leftList);
   const leftPane = h('nav', { class: 'pane-left', 'aria-label': 'Goals and sessions' }, regions.leftHead, searchInput, leftScroll, regions.leftFoot);
   const centerPane = h('section', { class: 'flow-pane', 'aria-label': 'Orchestration pipeline' }, regions.flowHead, regions.flowToolbar, regions.flowQuickBar, regions.flowEmpty, regions.flowHost);
@@ -1522,6 +1540,24 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const goalSessionIds = new Set(dSessions.map((s) => s.id));
     const goalApprovals = (st.approvals ?? []).filter((a) => !a.sessionId || goalSessionIds.has(a.sessionId));
 
+    const closed = g ? isClosed(g.status) : false;
+    const pinned = g ? (st.pins ?? []).map(Number).includes(Number(g.id)) : false;
+    const paused = Boolean(d?.loop?.state?.paused) || g?.status === 'blocked';
+    const menuItem = (label, action, extraClass = '') =>
+      h(
+        'button',
+        {
+          type: 'button',
+          role: 'menuitem',
+          class: `flow-menu-item${extraClass ? ` ${extraClass}` : ''}`,
+          onClick: () => {
+            setGoalMenuOpen(false);
+            void goalAction(action, g);
+          },
+        },
+        label,
+      );
+
     mount(
       regions.flowHead,
       g
@@ -1531,44 +1567,61 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
             h(
               'div',
               { class: 'flow-head-left' },
-              h('div', { class: 'flow-head-icon' }, svgIcon('memory', 18)),
+              h('div', { class: 'flow-head-icon' }, svgIcon('memory', 15)),
               h(
                 'div',
                 { class: 'flow-head-meta' },
-                h('h1', { class: 'flow-head-title' }, `#${g.id} ${goalTitle(g)}`),
+                h('h1', { class: 'flow-head-title', title: `#${g.id} ${goalTitle(g)}` }, h('span', { class: 'flow-head-id' }, `#${g.id}`), ` ${goalTitle(g)}`),
                 h(
                   'div',
                   { class: 'flow-head-sub' },
                   h('span', { class: runningCount > 0 ? 'status-dot' : g.status === 'blocked' ? 'status-dot is-amber' : 'status-dot is-muted' }),
-                  h('span', null, runningCount > 0 ? `Multi-Agent Coordination Active (${runningCount} running)` : `${statusLabel(g.status)} • ${dSessions.length} session${dSessions.length === 1 ? '' : 's'}`),
-                  g.project ? h('span', { class: 'chip' }, `@${g.project}`) : null,
-                  g.autopilot ? h('span', { class: 'chip chip-run' }, 'autopilot on') : null,
+                  h(
+                    'span',
+                    { class: 'flow-head-status' },
+                    runningCount > 0
+                      ? `${runningCount} running · ${dSessions.length} session${dSessions.length === 1 ? '' : 's'}`
+                      : `${statusLabel(g.status)} · ${dSessions.length} session${dSessions.length === 1 ? '' : 's'}`,
+                  ),
+                  g.project ? h('span', { class: 'flow-head-sep', 'aria-hidden': 'true' }, '·') : null,
+                  g.project ? h('span', { class: 'flow-head-project' }, `@${g.project}`) : null,
+                  g.autopilot ? h('span', { class: 'chip chip-run chip-tight', title: 'Autopilot on' }, 'autopilot') : null,
                 ),
               ),
             ),
             h(
               'div',
               { class: 'flow-head-actions' },
-              h(
-                'span',
-                { class: runningCount > 0 ? 'badge badge-emerald' : goalApprovals.length || dGates.length ? 'badge badge-apricot' : 'badge' },
-                runningCount > 0 ? 'Active Session' : goalApprovals.length ? `${goalApprovals.length} Need You` : statusLabel(g.status),
-              ),
-              h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction('pin', g) }, (st.pins ?? []).map(Number).includes(Number(g.id)) ? 'Unpin' : 'Pin'),
-              !isClosed(g.status)
-                ? h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction('autopilot', g) }, g.autopilot ? 'Auto off' : 'Auto on')
-                : null,
-              !isClosed(g.status)
-                ? h(
-                    'button',
-                    { type: 'button', class: 'btn btn-small', onClick: () => void goalAction(Boolean(d?.loop?.state?.paused) || g.status === 'blocked' ? 'resume' : 'pause', g) },
-                    Boolean(d?.loop?.state?.paused) || g.status === 'blocked' ? 'Resume' : 'Pause',
-                  )
-                : null,
-              !isClosed(g.status) ? h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction('done', g) }, 'Done') : null,
-              !isClosed(g.status) ? h('button', { type: 'button', class: 'btn btn-small btn-danger', onClick: () => void goalAction('drop', g) }, 'Drop') : null,
-              isClosed(g.status) ? h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction('reopen', g) }, 'Reopen') : null,
+              !closed
+                ? h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction(paused ? 'resume' : 'pause', g) }, paused ? 'Resume' : 'Pause')
+                : h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction('reopen', g) }, 'Reopen'),
               h('button', { type: 'button', class: 'btn btn-primary btn-small', onClick: () => openOmnibar({ goalId: g.id }) }, '+ New Session', h('kbd', null, 'n')),
+              h(
+                'div',
+                { class: goalMenuOpen ? 'flow-menu is-open' : 'flow-menu' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn btn-small btn-icon flow-menu-trigger',
+                    title: 'More goal actions',
+                    'aria-label': 'More goal actions',
+                    'aria-haspopup': 'menu',
+                    'aria-expanded': String(goalMenuOpen),
+                    onClick: () => setGoalMenuOpen(!goalMenuOpen),
+                  },
+                  svgIcon('more', 15),
+                ),
+                h(
+                  'div',
+                  { class: 'flow-menu-list', role: 'menu' },
+                  menuItem(pinned ? 'Unpin' : 'Pin', 'pin'),
+                  !closed ? menuItem(g.autopilot ? 'Autopilot off' : 'Autopilot on', 'autopilot') : null,
+                  !closed ? menuItem('Mark done', 'done') : null,
+                  !closed ? h('div', { class: 'flow-menu-sep', role: 'separator' }) : null,
+                  !closed ? menuItem('Drop goal', 'drop', 'is-danger') : null,
+                ),
+              ),
             ),
           )
         : h(
@@ -1589,7 +1642,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         h(
           'div',
           { class: 'flow-toolbar-left' },
-          h('span', { class: 'flow-toolbar-label' }, 'ORCHESTRATION PIPELINE'),
           h(
             'div',
             { class: 'flow-legend' },
@@ -1607,11 +1659,13 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
             {
               type: 'button',
               class: 'btn btn-small btn-violet',
+              title: 'Attach a side Q&A session to this goal',
+              'aria-label': 'Attach Side Session',
               disabled: !g,
               onClick: () => g && openSpawnForGoal(g, d),
             },
             svgIcon('add_comment', 13),
-            '+ Attach Side Session',
+            'Side session',
           ),
           dPlans.length > 0
             ? h(
@@ -1625,11 +1679,14 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
                 `Launch Plan${dPlans.length > 1 ? ` (${dPlans.length})` : ''}`,
               )
             : null,
+          h('span', { class: 'flow-toolbar-divider', 'aria-hidden': 'true' }),
           h(
             'button',
             {
               type: 'button',
-              class: 'btn btn-small',
+              class: 'btn btn-small btn-icon',
+              title: 'Auto layout',
+              'aria-label': 'Auto layout',
               disabled: !g,
               onClick: () => {
                 if (!g) return;
@@ -1637,19 +1694,19 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
                 toast('Layout reset');
               },
             },
-            svgIcon('account_tree', 13),
-            'Auto layout',
+            svgIcon('account_tree', 14),
           ),
           h(
             'button',
             {
               type: 'button',
-              class: 'btn btn-small',
+              class: 'btn btn-small btn-icon',
+              title: 'Expand diagram',
+              'aria-label': 'Expand Diagram',
               disabled: !g,
               onClick: () => regions.flowHost.querySelector?.('[data-flow-expand="true"]')?.click?.(),
             },
-            svgIcon('open_in_full', 13),
-            'Expand Diagram',
+            svgIcon('open_in_full', 14),
           ),
         ),
       ),
@@ -2238,6 +2295,10 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   };
 
   const onKeyDown = (e) => {
+    if (goalMenuOpen && e.key === 'Escape') {
+      setGoalMenuOpen(false);
+      return;
+    }
     if (doc?.querySelector?.('.modal-backdrop')) return;
     const st = store.getState();
     const ctrl = e.ctrlKey || e.metaKey;
@@ -2369,6 +2430,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
   };
   win?.addEventListener?.('keydown', onKeyDown);
+  doc?.addEventListener?.('pointerdown', onDocPointerDown);
 
   // ---------- live data ----------
   try {
@@ -2417,6 +2479,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     flowInstance?.destroy?.();
     flowInstance = null;
     win?.removeEventListener?.('keydown', onKeyDown);
+    doc?.removeEventListener?.('pointerdown', onDocPointerDown);
     store.disconnect();
   };
 }
