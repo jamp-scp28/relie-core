@@ -5,10 +5,12 @@ import {
   buildBatchDraft,
   buildBatchWakePrompt,
   isWaveStep,
+  layerBranchName,
   parseReviewResult,
   parseWaveTag,
   REVIEW_RESULT_RULE,
   shouldOfferBatchRun,
+  stackLayout,
   stepSummary,
   summarizeBatch,
 } from '../src/domain/batches.mjs';
@@ -290,5 +292,46 @@ describe('domain/batches: REVIEW_RESULT_RULE & parseReviewResult', () => {
       verdict: 'needs_fix',
       pass: false,
     });
+  });
+});
+
+describe('domain/batches: layerBranchName & stackLayout', () => {
+  it('formats per-wave layer branch names', () => {
+    assert.equal(layerBranchName('feature/stack-test', 1), 'feature/stack-test-w1');
+    assert.equal(layerBranchName('feature/stack-test', 3), 'feature/stack-test-w3');
+    assert.equal(layerBranchName('', 1), '');
+  });
+
+  it('builds stacked wave layers chaining each wave onto the previous wave branch', () => {
+    assert.deepEqual(
+      stackLayout({
+        baseBranch: 'main',
+        integrationBranch: 'feature/relie-stack',
+        tasks: [
+          { id: 1, wave: 2, status: 'done' },
+          { id: 2, wave: 1, status: 'done' },
+          { id: 3, wave: 1, status: 'merged' },
+          { id: 4, wave: 3, status: 'skipped' },
+          { id: 5, wave: 4, status: 'queued' },
+        ],
+      }),
+      [
+        { wave: 1, branch: 'feature/relie-stack-w1', base: 'main' },
+        { wave: 2, branch: 'feature/relie-stack-w2', base: 'feature/relie-stack-w1' },
+        { wave: 4, branch: 'feature/relie-stack-w4', base: 'feature/relie-stack-w2' },
+      ],
+    );
+
+    assert.deepEqual(
+      stackLayout({
+        base_branch: 'develop',
+        integration_branch: 'fix/bug',
+        tasks: [{ wave: 1 }],
+      }),
+      [{ wave: 1, branch: 'fix/bug-w1', base: 'develop' }],
+    );
+
+    assert.deepEqual(stackLayout({ baseBranch: 'main', integrationBranch: '', tasks: [{ wave: 1 }] }), []);
+    assert.deepEqual(stackLayout({ baseBranch: 'main', integrationBranch: 'feature/x', tasks: [] }), []);
   });
 });

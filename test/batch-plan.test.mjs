@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { applyPlanToTasks, extractExpectedResult, extractTargetRepo, extractWavePlan, planFromTurns } from '../src/domain/batch-plan.mjs';
+import { applyPlanToTasks, extractExpectedResult, extractLanding, extractTargetRepo, extractWavePlan, planFromTurns } from '../src/domain/batch-plan.mjs';
 
 describe('extractTargetRepo', () => {
   it('reads the **Target Repository:** line in its common shapes', () => {
@@ -24,7 +24,33 @@ describe('extractTargetRepo', () => {
     ].join('\n');
     const plan = planFromTurns([{ role: 'assistant', text }]);
     assert.equal(plan.targetRepo, 'relie-core');
+    assert.equal(plan.landing, '');
     assert.equal(plan.rows[0].repo, 'relie-core');
+  });
+});
+
+describe('extractLanding', () => {
+  it('reads **Landing:** stacked|pr|merge in common markdown shapes', () => {
+    assert.equal(extractLanding('**Landing:** stacked'), 'stack');
+    assert.equal(extractLanding('- **Landing:** `stacked` (1 PR per wave)'), 'stack');
+    assert.equal(extractLanding('**Landing:** stack'), 'stack');
+    assert.equal(extractLanding('**Landing:** pr'), 'pr');
+    assert.equal(extractLanding('Landing: PR'), 'pr');
+    assert.equal(extractLanding('**Landing:** merge'), 'merge');
+    assert.equal(extractLanding('**Landing:** unknown'), '');
+    assert.equal(extractLanding('no landing line'), '');
+  });
+
+  it('planFromTurns returns landing from the selected plan turn', () => {
+    const text = [
+      '**Target Repository:** `relie-core`',
+      '**Landing:** stacked',
+      '<wave-plan>',
+      '[{"wave":1,"task":"Do it","ownedFiles":["a.mjs"]}]',
+      '</wave-plan>',
+    ].join('\n');
+    const plan = planFromTurns([{ role: 'assistant', text }]);
+    assert.equal(plan.landing, 'stack');
   });
 });
 

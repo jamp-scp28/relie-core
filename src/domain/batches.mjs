@@ -372,6 +372,50 @@ export function proposeBranchName({ branch = '', title = '', goalId = null, type
   return ticket ? `${branchType}/${ticket}-${slug}` : `${branchType}/${slug}`;
 }
 
+/**
+ * Returns the stacked PR branch name for a given wave: `${intBranch}-w${wave}`.
+ * @param {string} intBranch
+ * @param {number} wave
+ * @returns {string}
+ */
+export function layerBranchName(intBranch, wave) {
+  const branch = String(intBranch ?? '').trim();
+  if (!branch) return '';
+  const w = Number.isFinite(Number(wave)) ? Math.max(1, Math.trunc(Number(wave))) : 1;
+  return `${branch}-w${w}`;
+}
+
+/**
+ * Computes the stacked PR layout for a batch's active (non-skipped) waves:
+ * each wave gets `branch = layerBranchName(intBranch, wave)` stacked onto the previous wave's
+ * branch (or `baseBranch` for the first wave).
+ * @param {{ baseBranch?: string, base_branch?: string, integrationBranch?: string, integration_branch?: string, tasks?: Array<{ wave?: number, status?: string }> }} batch
+ * @returns {Array<{ wave: number, branch: string, base: string }>}
+ */
+export function stackLayout(batch) {
+  const intBranch = String(batch?.integrationBranch ?? batch?.integration_branch ?? '').trim();
+  if (!intBranch) return [];
+  const baseBranch = String(batch?.baseBranch ?? batch?.base_branch ?? '').trim();
+  const tasks = Array.isArray(batch?.tasks) ? batch.tasks : [];
+
+  const waveSet = new Set();
+  for (const t of tasks) {
+    const st = String(t?.status ?? '').trim().toLowerCase();
+    if (st === 'skipped') continue;
+    const wave = Number.isFinite(Number(t?.wave)) ? Math.max(1, Math.trunc(Number(t.wave))) : 1;
+    waveSet.add(wave);
+  }
+
+  const waves = Array.from(waveSet).sort((a, b) => a - b);
+  let prevBase = baseBranch;
+  return waves.map((wave) => {
+    const branch = layerBranchName(intBranch, wave);
+    const layer = { wave, branch, base: prevBase };
+    prevBase = branch;
+    return layer;
+  });
+}
+
 /** Formats a task commit message using repo conventions without `relie(batch):` prefix. */
 export function formatTaskCommitMessage({ title = '', integrationBranch = '' } = {}) {
   const cleanTitle = String(title ?? '').trim() || 'apply batch task changes';

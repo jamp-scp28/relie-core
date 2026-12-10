@@ -44,14 +44,17 @@ export function ensureBatchAutonomyColumn(db) {
 
 /**
  * How a finished batch lands: `merge` merges the integration branch into the base branch locally;
- * `pr` pushes the integration branch and opens a GitHub pull request with `gh` instead.
+ * `pr` pushes the integration branch and opens a GitHub pull request with `gh` instead;
+ * `stack` pushes one branch per wave and opens a stacked pull request for each wave.
  */
-export const BATCH_FINISH = Object.freeze(['merge', 'pr']);
+export const BATCH_FINISH = Object.freeze(['merge', 'pr', 'stack']);
 
 /** `value` as a valid finish mode (anything unknown is `merge`, the original behaviour). */
 export function normalizeFinish(value) {
   const v = String(value ?? '').trim().toLowerCase();
-  return v === 'pr' ? 'pr' : 'merge';
+  if (v === 'pr') return 'pr';
+  if (v === 'stack' || v === 'stacked') return 'stack';
+  return 'merge';
 }
 
 const finishColumns = new WeakMap();
@@ -79,10 +82,35 @@ export function ensureBatchFinishColumns(db) {
   return ok;
 }
 
+const layersColumn = new WeakMap();
+
+/**
+ * Ensures `batches.layers_json` exists (older/shared databases lack it) without touching
+ * `user_version`. A read-only connection that can't add it reads every batch with `layers: []`.
+ */
+export function ensureBatchLayersColumn(db) {
+  if (!db) return false;
+  if (layersColumn.has(db)) return layersColumn.get(db);
+  let ok = false;
+  try {
+    const cols = db.prepare('PRAGMA table_info(batches)').all();
+    ok = cols.some((c) => c.name === 'layers_json');
+    if (!ok && cols.length > 0) {
+      db.exec("ALTER TABLE batches ADD COLUMN layers_json TEXT NOT NULL DEFAULT '[]'");
+      ok = true;
+    }
+  } catch {
+    ok = false;
+  }
+  layersColumn.set(db, ok);
+  return ok;
+}
+
 function batchCols(db) {
   const autonomy = ensureBatchAutonomyColumn(db) ? 'autonomy' : "'manual' AS autonomy";
   const finish = ensureBatchFinishColumns(db) ? 'finish_mode, pr_url' : "'merge' AS finish_mode, '' AS pr_url";
-  return `${BATCH_COLS}, ${autonomy}, ${finish}`;
+  const layers = ensureBatchLayersColumn(db) ? 'layers_json' : "'[]' AS layers_json";
+  return `${BATCH_COLS}, ${autonomy}, ${finish}, ${layers}`;
 }
 
 const TASK_COLS = `id, batch_id, ord, wave, title, prompt, extra_context,
@@ -109,6 +137,24 @@ function parseJsonArray(raw) {
   } catch {
     return [];
   }
+}
+
+function normalizeLayer(layer) {
+  if (!layer || typeof layer !== 'object') return null;
+  const wave = Number(layer.wave);
+  if (!Number.isFinite(wave)) return null;
+  return {
+    wave: Math.max(1, Math.trunc(wave)),
+    branch: String(layer.branch ?? ''),
+    base: String(layer.base ?? ''),
+    prUrl: String(layer.prUrl ?? ''),
+    prState: String(layer.prState ?? ''),
+  };
+}
+
+function normalizeLayers(layers) {
+  if (!Array.isArray(layers)) return [];
+  return layers.map(normalizeLayer).filter(Boolean);
 }
 
 function taskToJson(row) {
@@ -192,6 +238,7 @@ function batchToJson(db, row) {
     autonomy: normalizeAutonomy(row.autonomy),
     finish: normalizeFinish(row.finish_mode),
     prUrl: row.pr_url ?? '',
+    layers: normalizeLayers(parseJsonArray(row.layers_json)),
     preflight: parseJsonOrNull(row.preflight_json),
     reviews,
     tasks,
@@ -255,7 +302,7 @@ export function createBatchRecord(
   return id;
 }
 
-/** Switches how a batch lands (`merge` or `pr`). Returns true when the row changed. */
+/** Switches how a batch lands (`merge`, `pr`, or `stack`). Returns true when the row changed. */
 export function setBatchFinish(db, batchId, finish, now = new Date().toISOString()) {
   if (!ensureBatchFinishColumns(db)) return false;
   const res = db
@@ -269,6 +316,15 @@ export function setBatchPrUrl(db, batchId, url, now = new Date().toISOString()) 
   if (!ensureBatchFinishColumns(db)) return false;
   db.prepare('UPDATE batches SET pr_url = ?1, updated_at = ?2 WHERE id = ?3').run(String(url ?? ''), now, batchId);
   return true;
+}
+
+/** Records the stacked PR layers (`[{wave, branch, base, prUrl, prState}]`) for a batch. */
+export function setBatchLayers(db, batchId, layers, now = new Date().toISOString()) {
+  if (!ensureBatchLayersColumn(db)) return false;
+  const res = db
+    .prepare('UPDATE batches SET layers_json = ?1, updated_at = ?2 WHERE id = ?3')
+    .run(JSON.stringify(normalizeLayers(layers)), now, batchId);
+  return res.changes === 1;
 }
 
 /** Switches a batch between `manual` and `auto`. Returns true when the row changed. */
