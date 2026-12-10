@@ -341,18 +341,78 @@ function customStopToEffect(stop) {
   return null;
 }
 
+/** Key under which a matched failure-count stop is reported. It can never be approved away. */
+export const FAILURE_STOP_KEY = 'consecutive_failures';
+
+const DEFAULT_STOP_KEYS = Object.freeze({
+  merge: 'merge',
+  prod_release: 'promote',
+  coursework_submit_post: 'coursework_submit',
+  delete: 'delete',
+  goal_close: 'goal_close',
+  consecutive_failures_2: FAILURE_STOP_KEY,
+});
+
 /**
- * Returns `true` if `action` matches any default hard stop or any entry in `customStops`.
+ * Stable key for a hard stop, used to record which stop paused the loop and which the human
+ * approved on resume: the effect name when the stop maps to one (`commit`, `git push` -> `push`),
+ * otherwise its label in snake_case (`production write` -> `production_write`).
+ */
+export function hardStopKey(stop) {
+  if (stop && typeof stop === 'object' && typeof stop.id === 'string' && DEFAULT_STOP_KEYS[stop.id]) {
+    return DEFAULT_STOP_KEYS[stop.id];
+  }
+  const eff = customStopToEffect(stop);
+  if (eff) return eff;
+  const raw =
+    typeof stop === 'string'
+      ? stop
+      : stop instanceof RegExp
+        ? stop.source
+        : stop && typeof stop === 'object'
+          ? String(stop.id ?? stop.label ?? '')
+          : '';
+  if (typeof stop === 'string' && CONSECUTIVE_FAILURE_EXPR_RE.test(stop.trim())) return FAILURE_STOP_KEY;
+  const key = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return key || null;
+}
+
+/** Normalizes a list of approved stop keys (as saved in `loop.state.approvedStops`). */
+export function normalizeStopKeys(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    const key = hardStopKey(typeof item === 'string' ? item : null);
+    if (key && key !== FAILURE_STOP_KEY && !out.includes(key)) out.push(key);
+  }
+  return out;
+}
+
+/**
+ * Returns the keys of every hard stop `action` matches (see `hardStopKey`), minus those in
+ * `approved`. The failure-count stop is never skipped by an approval.
  * When `action.effects` is declared, only effect-based stops (and failure count) are checked;
  * text-phrase scanning is used only as a fallback when `effects` is omitted.
  * @param {string | Record<string, unknown> | null | undefined} action
  * @param {Array<string | RegExp | Record<string, unknown> | ((action: unknown) => boolean)>} [customStops]
- * @returns {boolean}
+ * @param {{ approved?: string[] | null }} [opts]
+ * @returns {string[]}
  */
-export function matchesHardStop(action, customStops = []) {
+export function matchedHardStops(action, customStops = [], { approved = null } = {}) {
   if (action == null || action === '') {
-    return false;
+    return [];
   }
+  const approvedSet = new Set(normalizeStopKeys(approved ?? []));
+  const hits = [];
+  const add = (key) => {
+    const k = key || 'custom';
+    if (k !== FAILURE_STOP_KEY && approvedSet.has(k)) return;
+    if (!hits.includes(k)) hits.push(k);
+  };
   const { text, consecutiveFailures } = extractActionDetails(action);
   const declaredEffects =
     action && typeof action === 'object' && action.effects !== undefined
@@ -360,43 +420,58 @@ export function matchesHardStop(action, customStops = []) {
       : null;
 
   if (!text && consecutiveFailures === null && declaredEffects === null && typeof action !== 'object') {
-    return false;
+    return [];
   }
 
   if (consecutiveFailures !== null && consecutiveFailures >= 2) {
-    return true;
+    add(FAILURE_STOP_KEY);
   }
 
   if (declaredEffects !== null) {
     const effectSet = new Set(declaredEffects);
     for (const eff of effectSet) {
-      if (DEFAULT_STOP_EFFECTS.has(eff)) return true;
+      if (DEFAULT_STOP_EFFECTS.has(eff)) add(eff);
     }
     if (Array.isArray(customStops)) {
       for (const custom of customStops) {
-        if (typeof custom === 'function' && custom(action)) return true;
+        if (typeof custom === 'function') {
+          if (custom(action)) add('custom');
+          continue;
+        }
         const stopEff = customStopToEffect(custom);
-        if (stopEff && effectSet.has(stopEff)) return true;
+        if (stopEff && effectSet.has(stopEff)) add(stopEff);
       }
     }
-    return false;
+    return hits;
   }
 
   for (const stop of DEFAULT_HARD_STOPS) {
     if (text && stop.patterns.some((re) => mentions(text, re))) {
-      return true;
+      add(hardStopKey(stop));
     }
   }
 
   if (Array.isArray(customStops)) {
     for (const custom of customStops) {
       if (matchesCustomStop(custom, action, text, consecutiveFailures)) {
-        return true;
+        add(typeof custom === 'function' ? 'custom' : hardStopKey(custom));
       }
     }
   }
 
-  return false;
+  return hits;
+}
+
+/**
+ * Returns `true` if `action` matches any default hard stop or any entry in `customStops`
+ * that is not listed in `opts.approved`.
+ * @param {string | Record<string, unknown> | null | undefined} action
+ * @param {Array<string | RegExp | Record<string, unknown> | ((action: unknown) => boolean)>} [customStops]
+ * @param {{ approved?: string[] | null }} [opts]
+ * @returns {boolean}
+ */
+export function matchesHardStop(action, customStops = [], opts = {}) {
+  return matchedHardStops(action, customStops, opts).length > 0;
 }
 
 const FINISHED_LEDGER_STATUSES = new Set([
@@ -679,6 +754,17 @@ export function buildCoordinatorPrompt({
         '## Instructions From the Human (given on resume)',
         'Follow these when deciding this turn and carry them into "nextPrompt" for the step you launch; they override the template where they conflict (hard stops still apply).',
         resumeInstructions,
+      ].join('\n'),
+    );
+  }
+
+  const approvedStops = normalizeStopKeys(loop?.state?.approvedStops);
+  if (approvedStops.length > 0) {
+    sections.push(
+      [
+        '## Hard Stops Approved on Resume',
+        `The human approved: ${approvedStops.join(', ')}. Run the step that performs it now (action "continue"), declaring it in "effects" so the step is allowed to do it; do not pause to ask again.`,
+        'The approval covers the next step you launch only; later steps with the same effect stop again.',
       ].join('\n'),
     );
   }

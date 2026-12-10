@@ -4,7 +4,7 @@
  */
 import { isWaveStep } from '../domain/batches.mjs';
 import { listBatchPlans } from './batch-draft.mjs';
-import { matchesHardStop } from '../domain/coordinator.mjs';
+import { matchedHardStops } from '../domain/coordinator.mjs';
 import { getGoalLoop, getLoopTemplate } from '../infra/db/loops.mjs';
 import { getSession } from '../infra/db/sessions.mjs';
 
@@ -250,19 +250,22 @@ export function planGoal(db, goalId, status, { live = () => false, waiting = () 
     };
   }
 
-  if (
-    loop &&
-    matchesHardStop(
+  if (loop) {
+    // Stops the human approved on resume let this step run once (the worker clears them after).
+    const stops = matchedHardStops(
       { text: nextStep.text, consecutiveFailures: loop.consecutiveFailures ?? 0 },
       template?.hardStops ?? [],
-    )
-  ) {
-    return {
-      goalId,
-      type: 'pause',
-      proposalId: null,
-      reason: `hard stop matched: ${clip(nextStep.text, 120)}`,
-    };
+      { approved: loop.state?.approvedStops ?? [] },
+    );
+    if (stops.length > 0) {
+      return {
+        goalId,
+        type: 'pause',
+        proposalId: null,
+        reason: `hard stop matched: ${clip(nextStep.text, 120)}`,
+        stops,
+      };
+    }
   }
 
   return { goalId, type: 'run', proposalId: nextStep.id, reason: null };

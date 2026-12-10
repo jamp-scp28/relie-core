@@ -4,8 +4,10 @@ import { dirname, join } from 'node:path';
 import { isRoutineCommand } from '../domain/command-policy.mjs';
 import {
   buildCoordinatorPrompt,
-  matchesHardStop,
+  FAILURE_STOP_KEY,
+  matchedHardStops,
   matchesOutcomeStop,
+  normalizeStopKeys,
   parseLoopDecision,
   parseLoopOutcomes,
 } from '../domain/coordinator.mjs';
@@ -550,16 +552,18 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
 
   const nextFailures = decision.action === 'retry' ? (loop.consecutiveFailures ?? 0) + 1 : 0;
   const nextStep = decision.step ?? loop.currentStep;
-  const hitHardStop = matchesHardStop(
-    {
-      action: decision.action,
-      effects: decision.effects ?? undefined,
-      nextPrompt: decision.nextPrompt,
-      reason: decision.reason,
-      consecutiveFailures: nextFailures,
-    },
-    template?.hardStops ?? [],
-  );
+  const decisionAction = {
+    action: decision.action,
+    effects: decision.effects ?? undefined,
+    nextPrompt: decision.nextPrompt,
+    reason: decision.reason,
+    consecutiveFailures: nextFailures,
+  };
+  // Stops the human cleared on resume let the step that does that action run once; the approval
+  // text the coordinator echoes into nextPrompt ("Jorge approved the commit") must not re-fire it.
+  const approvedStops = normalizeStopKeys(loop.state?.approvedStops);
+  const stopHits = matchedHardStops(decisionAction, template?.hardStops ?? [], { approved: approvedStops });
+  const hitHardStop = stopHits.length > 0;
 
   if (
     hitHardStop ||
@@ -576,6 +580,15 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
         : hitHardStop
           ? `hard stop matched: ${decision.nextPrompt || decision.reason || decision.action}`
           : decision.reason || `coordinator requested ${decision.action}`;
+    // The stops this pause asks the human about; resuming approves exactly these for one step.
+    // A coordinator that pauses on its own ("ready to commit Task 1") names them in its decision too.
+    const pendingStops = hitHardStop
+      ? stopHits
+      : matchedHardStops(decisionAction, template?.hardStops ?? [], { approved: approvedStops });
+    loop.state = {
+      ...(loop.state ?? {}),
+      pendingStops: pendingStops.filter((k) => k !== FAILURE_STOP_KEY),
+    };
     pauseGoalLoop(db, goal, loop, pauseReason, {
       consecutiveFailures: nextFailures,
       currentStep: nextStep,
@@ -588,8 +601,13 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
     return;
   }
 
-  const { pause: _clearedPause, ...stateWithoutPause } =
-    loop.state && typeof loop.state === 'object' ? loop.state : {};
+  // A launched step uses up the approvals; a turn that launches nothing keeps them for the next one.
+  const {
+    pause: _clearedPause,
+    pendingStops: _clearedPending,
+    ...stateWithoutPause
+  } = loop.state && typeof loop.state === 'object' ? loop.state : {};
+  if (decision.nextPrompt) delete stateWithoutPause.approvedStops;
   updateGoalLoopState(db, goal.id, {
     currentStep: nextStep,
     consecutiveFailures: nextFailures,
@@ -860,6 +878,21 @@ export async function runWorker({
     return resumed;
   };
 
+  // A proposal held by a hard stop names the stops a resume will approve for it.
+  const notePlannerStops = (goalId, stops) => {
+    const pending = stops.filter((k) => k !== FAILURE_STOP_KEY);
+    if (pending.length === 0) return;
+    try {
+      const { loop } = loadLoopForGoal(db, goalId);
+      if (!loop) return;
+      const current = Array.isArray(loop.state?.pendingStops) ? loop.state.pendingStops : [];
+      if (current.length === pending.length && pending.every((k) => current.includes(k))) return;
+      updateGoalLoopState(db, goalId, { state: { ...(loop.state ?? {}), pendingStops: pending } });
+    } catch {
+      // Best effort: without it the human just approves on the coordinator's next pause.
+    }
+  };
+
   const runNextGoalStep = async () => {
     const waitingSessions = new Set(
       workspace ? listPendingApprovals(workspace).map((a) => a.sessionId) : [],
@@ -868,6 +901,9 @@ export async function runWorker({
 
     for (const plan of plans) {
       if (signal?.aborted) return false;
+      if (plan.type === 'pause' && Array.isArray(plan.stops)) {
+        notePlannerStops(plan.goalId, plan.stops);
+      }
       if (plan.type !== 'run' && plan.type !== 'batch') continue;
       noteResume(plan.goalId);
       const count = stepsByGoal.get(plan.goalId) ?? 0;
@@ -929,7 +965,12 @@ export async function runWorker({
               });
             }
           } else {
-            updateGoalLoopState(db, plan.goalId, { consecutiveFailures: 0 });
+            // The resume that let this proposal past a hard stop is used up now that it ran.
+            const { approvedStops: _used, ...keptState } = loop.state ?? {};
+            updateGoalLoopState(db, plan.goalId, {
+              consecutiveFailures: 0,
+              state: { ...keptState, resumedByUser: false },
+            });
           }
         }
         return true;

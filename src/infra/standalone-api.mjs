@@ -8,6 +8,7 @@ import { isTimestampAtOrBefore, readGoalPause, resolveCurrentStepKey } from '../
 import { buildTurnNote } from '../app/turn-note.mjs';
 import { resolveGrants } from '../domain/grants.mjs';
 import { isDisallowedByEffects } from '../domain/command-policy.mjs';
+import { normalizeStopKeys } from '../domain/coordinator.mjs';
 import { isClosed, isOpen } from '../domain/goals.mjs';
 import { formatQuestionAnswers } from '../domain/loop-questions.mjs';
 import { clearActivity, readActivity, writeActivity } from './activity.mjs';
@@ -1438,11 +1439,22 @@ export function createStandaloneApi({
       if (loop) {
         // `pause` stays until the coordinator continues: its next turn reads `pause.at` to hand over the
         // human follow-up since the pause. Only the pending auto-resume is cleared.
-        const { resumeAfter: _clearedResumeAfter, ...keptState } = loop.state ?? {};
+        const {
+          resumeAfter: _clearedResumeAfter,
+          pendingStops: _approvedNow,
+          ...keptState
+        } = loop.state ?? {};
+        // Resuming approves the hard stops this pause asked about, for the next step only.
+        const approvedStops = normalizeStopKeys([
+          ...(Array.isArray(loop.state?.approvedStops) ? loop.state.approvedStops : []),
+          ...(Array.isArray(loop.state?.pendingStops) ? loop.state.pendingStops : []),
+        ]);
+        delete keptState.approvedStops;
         updateGoalLoopState(db, goal.id, {
           consecutiveFailures: 0,
           state: {
             ...keptState,
+            ...(approvedStops.length ? { approvedStops } : {}),
             paused: false,
             pauseReason: null,
             resumedByUser: true,

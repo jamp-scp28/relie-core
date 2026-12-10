@@ -2,6 +2,7 @@ import nodeFs from 'node:fs';
 import readline from 'node:readline';
 import { modelSettingKey } from '../infra/api.mjs';
 import { summarizeBatch } from '../domain/batches.mjs';
+import { normalizeStopKeys } from '../domain/coordinator.mjs';
 import { getBatch, listBatches } from '../infra/db/batches.mjs';
 import { listProposals } from '../infra/db/board.mjs';
 import { getDataVersion } from '../infra/db/mod.mjs';
@@ -2223,9 +2224,20 @@ export async function runCockpit({
             } else {
               const loop = safe(() => getGoalLoop(db, intent.goal.id), null);
               if (loop) {
+                const { pendingStops = [], approvedStops = [], ...kept } = loop.state ?? {};
+                const approved = normalizeStopKeys([
+                  ...(Array.isArray(approvedStops) ? approvedStops : []),
+                  ...(Array.isArray(pendingStops) ? pendingStops : []),
+                ]);
                 updateGoalLoopState(db, intent.goal.id, {
                   consecutiveFailures: 0,
-                  state: { ...(loop.state ?? {}), paused: false, pauseReason: null, resumedByUser: true },
+                  state: {
+                    ...kept,
+                    ...(approved.length ? { approvedStops: approved } : {}),
+                    paused: false,
+                    pauseReason: null,
+                    resumedByUser: true,
+                  },
                 });
               }
               updateGoal(db, intent.goal.id, { autopilot: true });
