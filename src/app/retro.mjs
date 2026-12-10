@@ -39,20 +39,16 @@ import { skillBody } from './turn-note.mjs';
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DEFAULT_SKILL_PATH = join(PACKAGE_ROOT, 'skills', 'loop-retro', 'SKILL.md');
 
-const RULE_KIND_ALIASES = new Set([
-  'rule',
-  'rules',
-  'lesson',
-  'lessons',
+const RULE_KIND_ALIASES = new Set(['rule', 'rules', 'lesson', 'lessons']);
+
+const DECISION_KIND_ALIASES = new Set([
   'decision',
   'decisions',
   'standing_decision',
   'standing_decisions',
-  'reference',
-  'references',
-  'ref',
-  'refs',
 ]);
+
+const REFERENCE_KIND_ALIASES = new Set(['reference', 'references', 'ref', 'refs']);
 
 const PITFALL_KIND_ALIASES = new Set([
   'pitfall',
@@ -679,6 +675,8 @@ function mapPlaybookKind(rawKind, fallback = 'rule') {
   const norm = rawKind.trim().toLowerCase().replace(/[\s-]+/g, '_');
   if (RULE_KIND_ALIASES.has(norm)) return 'rule';
   if (PITFALL_KIND_ALIASES.has(norm)) return 'pitfall';
+  if (DECISION_KIND_ALIASES.has(norm)) return 'decision';
+  if (REFERENCE_KIND_ALIASES.has(norm)) return 'reference';
   return fallback;
 }
 

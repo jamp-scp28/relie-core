@@ -8,13 +8,15 @@
  * Pure browser-safe ESM: no DOM, no fetch, no Node built-ins.
  */
 
-const PLAYBOOK_KINDS = Object.freeze(['rule', 'pitfall']);
+const PLAYBOOK_KINDS = Object.freeze(['rule', 'pitfall', 'decision', 'reference']);
 const PLAYBOOK_STATUSES = Object.freeze(['active', 'retired']);
 const JOB_KINDS = Object.freeze(['agent', 'tool']);
 
 const PLAYBOOK_KIND_OPTIONS = Object.freeze([
   Object.freeze({ value: 'rule', label: 'Rule' }),
   Object.freeze({ value: 'pitfall', label: 'Pitfall' }),
+  Object.freeze({ value: 'decision', label: 'Standing decision' }),
+  Object.freeze({ value: 'reference', label: 'Reference' }),
 ]);
 
 const PLAYBOOK_STATUS_OPTIONS = Object.freeze([

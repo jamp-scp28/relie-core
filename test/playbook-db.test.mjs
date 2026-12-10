@@ -97,7 +97,7 @@ describe('infra/db/playbook', () => {
     try {
       ensurePlaybookSchema(db);
 
-      assert.deepEqual(PLAYBOOK_KINDS, ['rule', 'pitfall']);
+      assert.deepEqual(PLAYBOOK_KINDS, ['rule', 'pitfall', 'decision', 'reference']);
       assert.deepEqual(PLAYBOOK_STATUSES, ['active', 'retired']);
 
       assert.throws(() => addEntry(db, { title: '   ' }), /title is required/);

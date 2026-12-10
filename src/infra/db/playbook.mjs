@@ -3,7 +3,7 @@
  * plus one-time migration from legacy `postmortems`.
  */
 
-export const PLAYBOOK_KINDS = Object.freeze(['rule', 'pitfall']);
+export const PLAYBOOK_KINDS = Object.freeze(['rule', 'pitfall', 'decision', 'reference']);
 export const PLAYBOOK_STATUSES = Object.freeze(['active', 'retired']);
 
 const VALID_KINDS = new Set(PLAYBOOK_KINDS);
@@ -135,14 +135,7 @@ function mapLegacyStatus(status) {
   return status === 'archived' ? 'retired' : 'active';
 }
 
-/**
- * Ensure `playbook_entries` and `playbook_meta` tables and indexes exist without
- * modifying `PRAGMA user_version` (keeping `user_version = 1`).
- * Idempotent: safe to call repeatedly on fresh or existing databases.
- * @param {import('node:sqlite').DatabaseSync} db
- */
-export function ensurePlaybookSchema(db) {
-  db.exec(`
+const PLAYBOOK_ENTRIES_TABLE_SQL = `
     CREATE TABLE IF NOT EXISTS playbook_entries (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       goal_id INTEGER,
@@ -150,7 +143,7 @@ export function ensurePlaybookSchema(db) {
       project TEXT,
       repo TEXT,
       step_key TEXT,
-      kind TEXT NOT NULL DEFAULT 'rule' CHECK (kind IN ('rule', 'pitfall')),
+      kind TEXT NOT NULL DEFAULT 'rule' CHECK (kind IN ('rule', 'pitfall', 'decision', 'reference')),
       title TEXT NOT NULL,
       body TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'retired')),
@@ -161,6 +154,49 @@ export function ensurePlaybookSchema(db) {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+`;
+
+const PLAYBOOK_ENTRY_COLUMNS =
+  'id, goal_id, loop_id, project, repo, step_key, kind, title, body, status, source_retro_id, ' +
+  'source_postmortem_id, retired_at, retired_reason, created_at, updated_at';
+
+/**
+ * Tables created before `decision`/`reference` existed only allow `rule`/`pitfall`, and SQLite
+ * cannot alter a CHECK in place: rebuild the table once, keeping every row and id.
+ * @param {import('node:sqlite').DatabaseSync} db
+ */
+function widenLegacyKindCheck(db) {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'playbook_entries'")
+    .get();
+  if (!row?.sql || !/CHECK\s*\(\s*kind\s+IN\s*\(\s*'rule'\s*,\s*'pitfall'\s*\)\s*\)/i.test(row.sql)) return;
+  db.exec('SAVEPOINT playbook_widen_kinds');
+  try {
+    db.exec('ALTER TABLE playbook_entries RENAME TO playbook_entries_legacy');
+    db.exec(PLAYBOOK_ENTRIES_TABLE_SQL);
+    db.exec(
+      `INSERT INTO playbook_entries (${PLAYBOOK_ENTRY_COLUMNS}) SELECT ${PLAYBOOK_ENTRY_COLUMNS} FROM playbook_entries_legacy`,
+    );
+    // Its indexes go with it; ensurePlaybookSchema recreates them on the new table.
+    db.exec('DROP TABLE playbook_entries_legacy');
+    db.exec('RELEASE playbook_widen_kinds');
+  } catch (err) {
+    db.exec('ROLLBACK TO playbook_widen_kinds');
+    db.exec('RELEASE playbook_widen_kinds');
+    throw err;
+  }
+}
+
+/**
+ * Ensure `playbook_entries` and `playbook_meta` tables and indexes exist without
+ * modifying `PRAGMA user_version` (keeping `user_version = 1`).
+ * Idempotent: safe to call repeatedly on fresh or existing databases.
+ * @param {import('node:sqlite').DatabaseSync} db
+ */
+export function ensurePlaybookSchema(db) {
+  widenLegacyKindCheck(db);
+  db.exec(`
+${PLAYBOOK_ENTRIES_TABLE_SQL}
 
     CREATE INDEX IF NOT EXISTS playbook_entries_status_updated
       ON playbook_entries(status, updated_at DESC);
@@ -182,7 +218,7 @@ export function ensurePlaybookSchema(db) {
 }
 
 /**
- * Add a new playbook entry (`rule` or `pitfall`).
+ * Add a new playbook entry (`rule`, `pitfall`, `decision` or `reference`).
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{
  *   goalId?: number | null,
@@ -190,7 +226,7 @@ export function ensurePlaybookSchema(db) {
  *   project?: string | null,
  *   repo?: string | null,
  *   stepKey?: string | null,
- *   kind?: 'rule' | 'pitfall',
+ *   kind?: 'rule' | 'pitfall' | 'decision' | 'reference',
  *   title: string,
  *   body?: string,
  *   content?: string,
@@ -293,7 +329,7 @@ export function getEntry(db, id) {
  *   project?: string | null,
  *   repo?: string | null,
  *   stepKey?: string | null,
- *   kind?: 'rule' | 'pitfall',
+ *   kind?: 'rule' | 'pitfall' | 'decision' | 'reference',
  *   title?: string,
  *   body?: string,
  *   content?: string,

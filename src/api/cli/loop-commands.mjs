@@ -59,6 +59,10 @@ const LEGACY_KIND_MAP = new Map([
   ['pitfall', 'pitfall'],
   ['gotcha', 'pitfall'],
   ['postmortem', 'pitfall'],
+  ['decision', 'decision'],
+  ['standing_decision', 'decision'],
+  ['reference', 'reference'],
+  ['ref', 'reference'],
 ]);
 
 const LEGACY_STATUS_MAP = new Map([
@@ -438,6 +442,8 @@ function mapRetroEntryKind(raw) {
   if (raw === undefined || raw === null || raw === '') return 'rule';
   const key = String(raw).trim().toLowerCase();
   if (key === 'pitfall' || key === 'gotcha' || key === 'postmortem') return 'pitfall';
+  if (key === 'decision' || key === 'standing_decision' || key === 'standing decision') return 'decision';
+  if (key === 'reference' || key === 'ref') return 'reference';
   return 'rule';
 }
 

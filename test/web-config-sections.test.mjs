@@ -455,7 +455,7 @@ describe('web/public/lib/config-sections.mjs', () => {
       );
       assert.deepStrictEqual(
         pbFields.find((f) => f.key === 'kind').options.map((o) => o.value),
-        ['rule', 'pitfall'],
+        ['rule', 'pitfall', 'decision', 'reference'],
       );
       assert.deepStrictEqual(
         pbFields.find((f) => f.key === 'status').options.map((o) => o.value),
