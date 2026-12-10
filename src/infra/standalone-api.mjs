@@ -3,14 +3,20 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { buildBrief } from '../app/brief.mjs';
-import { reconcileLoopLedger, recordStepFinished, seedLoopLedger } from '../app/loop-ledger.mjs';
+import {
+  getLoopLedger,
+  reconcileLoopLedger,
+  recordStepFinished,
+  seedLoopLedger,
+} from '../app/loop-ledger.mjs';
 import { isTimestampAtOrBefore, readGoalPause, resolveCurrentStepKey } from '../app/loop-pause.mjs';
-import { buildTurnNote } from '../app/turn-note.mjs';
+import { buildTurnNote, selectTurnPlaybookEntries } from '../app/turn-note.mjs';
 import { resolveGrants } from '../domain/grants.mjs';
 import { isDisallowedByEffects } from '../domain/command-policy.mjs';
-import { normalizeStopKeys } from '../domain/coordinator.mjs';
+import { normalizeStopKeys, resolveLoopStepKey } from '../domain/coordinator.mjs';
 import { isClosed, isOpen } from '../domain/goals.mjs';
 import { formatQuestionAnswers } from '../domain/loop-questions.mjs';
+import { formatPlaybookBlock } from '../domain/playbook.mjs';
 import { clearActivity, readActivity, writeActivity } from './activity.mjs';
 import { touchWorkerWake } from './worker-wake.mjs';
 import { buildModelsMap } from '../domain/engines.mjs';
@@ -75,10 +81,13 @@ import {
   getLoopTemplate,
 } from './db/loops.mjs';
 import {
+  ensurePlaybookSchema,
+  listEntries as listPlaybookEntriesDb,
+  migratePostmortemsToPlaybook,
+} from './db/playbook.mjs';
+import {
   createPostmortem as createPostmortemDb,
   ensurePostmortemsSchema,
-  formatPostmortemsBlock,
-  listPostmortems as listPostmortemsDb,
 } from './db/postmortems.mjs';
 import {
   addTask as addTaskDb,
@@ -555,6 +564,11 @@ export function createStandaloneApi({
   } catch {
     // Ignore recovery errors on read-only or partial DBs.
   }
+  try {
+    migratePostmortemsToPlaybook(db);
+  } catch {
+    // Ignore migration errors on read-only or partial DBs.
+  }
 
   /**
    * Resuming a goal means "carry on", but autopilot keeps pausing while the goal's newest batch is
@@ -691,7 +705,7 @@ export function createStandaloneApi({
 
     let loop = null;
     let loopTemplate = null;
-    let postmortemsBlock = '';
+    let ledger = null;
     if (goal && includeGoalContext) {
       try {
         ensureLoopsSchema(db);
@@ -703,48 +717,65 @@ export function createStandaloneApi({
         loop = null;
         loopTemplate = null;
       }
-
-      try {
-        ensurePostmortemsSchema(db);
-        const seenIds = new Set();
-        const combined = [];
-        const addRows = (rows) => {
-          for (const row of rows) {
-            if (!seenIds.has(row.id)) {
-              seenIds.add(row.id);
-              combined.push(row);
-            }
-          }
-        };
-        addRows(
-          listPostmortemsDb(db, {
-            goalId: goal.id,
-            status: ['active', 'evaluated'],
-            limit: 10,
-          }),
-        );
-        for (const repo of repos) {
-          addRows(
-            listPostmortemsDb(db, {
-              repo,
-              status: ['active', 'evaluated'],
-              limit: 5,
-            }),
-          );
+      if (loop) {
+        try {
+          ledger = getLoopLedger(db, goal.id);
+        } catch {
+          ledger = null;
         }
-        if (project) {
-          addRows(
-            listPostmortemsDb(db, {
-              project,
-              status: ['active', 'evaluated'],
-              limit: 5,
-            }),
-          );
-        }
-        postmortemsBlock = formatPostmortemsBlock(combined);
-      } catch {
-        postmortemsBlock = '';
       }
+    }
+
+    let playbookBlock = '';
+    try {
+      ensurePlaybookSchema(db);
+      const seenIds = new Set();
+      const combined = [];
+      const addRows = (rows) => {
+        for (const row of rows) {
+          if (!seenIds.has(row.id)) {
+            seenIds.add(row.id);
+            combined.push(row);
+          }
+        }
+      };
+
+      const resolvedProject = project ?? (includeGoalContext ? goal?.project : null) ?? null;
+      const allRepos = [
+        ...repos,
+        ...(includeGoalContext && goal?.repo ? [goal.repo] : []),
+      ];
+
+      if (goal && includeGoalContext) {
+        addRows(listPlaybookEntriesDb(db, { goalId: goal.id, status: 'active' }));
+        if (loop) {
+          addRows(listPlaybookEntriesDb(db, { loopId: loop.templateId, status: 'active' }));
+          const stepKey = resolveLoopStepKey({ loop, template: loopTemplate, ledger });
+          if (stepKey) {
+            addRows(listPlaybookEntriesDb(db, { stepKey, status: 'active' }));
+          }
+        }
+      }
+      for (const repo of new Set(allRepos)) {
+        addRows(listPlaybookEntriesDb(db, { repo, status: 'active' }));
+      }
+      if (resolvedProject) {
+        addRows(listPlaybookEntriesDb(db, { project: resolvedProject, status: 'active' }));
+      }
+
+      const selectedPlaybook = selectTurnPlaybookEntries({
+        entries: combined,
+        goal: includeGoalContext ? goal : null,
+        project: resolvedProject,
+        linked,
+        repos: allRepos,
+        loop,
+        loopTemplate,
+        ledger,
+      });
+      playbookBlock = formatPlaybookBlock(selectedPlaybook);
+    } catch {
+      playbookBlock = '';
     }
 
     let goalNotes = [];
@@ -766,7 +797,7 @@ export function createStandaloneApi({
       goalNotes,
       priorSessions,
       memoriesBlock,
-      postmortemsBlock,
+      playbookBlock,
       loop,
       loopTemplate,
       includeNextSteps: true,

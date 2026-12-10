@@ -89,14 +89,25 @@ function resolveScopeName(raw) {
 }
 
 function extractRawText(raw) {
-  const candidates = [raw.text, raw.content, raw.body, raw.value];
+  const direct = cleanString(raw.text);
+  if (direct) return direct;
+
+  const title = cleanString(raw.title);
+  const candidates = [raw.content, raw.body, raw.value];
+  let body = null;
   for (const c of candidates) {
     if (typeof c === 'string') {
       const cleaned = cleanString(c);
-      if (cleaned) return cleaned;
+      if (cleaned) {
+        body = cleaned;
+        break;
+      }
     }
   }
-  return null;
+  if (title && body) {
+    return title === body ? title : `${title}: ${body}`;
+  }
+  return body || title || null;
 }
 
 function scopeBucketKey(entry) {
@@ -109,7 +120,14 @@ function scopeBucketKey(entry) {
 }
 
 function isInactive(raw) {
-  return raw?.active === false || raw?.enabled === false || raw?.archived === true;
+  const status = typeof raw?.status === 'string' ? raw.status.trim().toLowerCase() : '';
+  return (
+    raw?.active === false ||
+    raw?.enabled === false ||
+    raw?.archived === true ||
+    status === 'retired' ||
+    status === 'archived'
+  );
 }
 
 /**
@@ -200,8 +218,16 @@ export function normalizeEntry(raw) {
   if (goalId != null) entry.goalId = goalId;
   if (project != null) entry.project = project;
   if (repo != null) entry.repo = repo;
+  const status = typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : '';
   if (typeof raw.active === 'boolean') entry.active = raw.active;
-  else if (raw.enabled === false || raw.archived === true) entry.active = false;
+  else if (
+    raw.enabled === false ||
+    raw.archived === true ||
+    status === 'retired' ||
+    status === 'archived'
+  ) {
+    entry.active = false;
+  }
   const createdAt = cleanString(raw.createdAt ?? raw.created_at);
   if (createdAt) entry.createdAt = createdAt;
   const updatedAt = cleanString(raw.updatedAt ?? raw.updated_at);
@@ -291,14 +317,16 @@ export function checkCaps(entries) {
   };
 }
 
-function matchesOptionalScopeFilter(entryValue, filterValue) {
+function matchesOptionalScopeFilter(entryValue, filterValue, { caseInsensitive = false } = {}) {
   if (filterValue === undefined || filterValue === null || filterValue === '') {
     return true;
   }
   if (entryValue === undefined || entryValue === null) {
     return true;
   }
-  return String(entryValue).trim() === String(filterValue).trim();
+  const a = String(entryValue).trim();
+  const b = String(filterValue).trim();
+  return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 /**
@@ -337,7 +365,7 @@ export function selectForPrompt(input = {}) {
 
     if (!matchesOptionalScopeFilter(entry.loopId, opts.loopId)) continue;
     if (!matchesOptionalScopeFilter(entry.goalId, opts.goalId)) continue;
-    if (!matchesOptionalScopeFilter(entry.project, opts.project)) continue;
+    if (!matchesOptionalScopeFilter(entry.project, opts.project, { caseInsensitive: true })) continue;
     if (!matchesOptionalScopeFilter(entry.repo, opts.repo)) continue;
 
     candidates.push(entry);
