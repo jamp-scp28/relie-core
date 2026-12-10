@@ -144,4 +144,46 @@ describe('buildTurnNote', () => {
     assert.ok(withLoop.includes(LOOP_QUESTIONS_RULE));
     assert.match(withLoop, /<loop-questions>/);
   });
+
+  it('appends playbookBlock or formats goal, project, repo, and loop-step playbook entries with formatPlaybookBlock', () => {
+    assert.equal(buildTurnNote({ playbookBlock: '   ', playbook: [] }), '');
+
+    const withBlock = buildTurnNote({
+      brief: 'project: Core',
+      playbookBlock: '## Playbook\n\n### Rules (must follow)\n- Always verify',
+    });
+    assert.match(withBlock, /## Playbook\n\n### Rules \(must follow\)\n- Always verify$/);
+
+    const withEntries = buildTurnNote({
+      project: 'Engineering',
+      linked: [{ name: 'relie-core', path: 'C:\\repos\\relie-core' }],
+      goal: { id: 10, status: 'working', title: 'Add playbook', project: 'Engineering' },
+      loop: { templateId: 3, currentStep: 1 },
+      loopTemplate: {
+        id: 3,
+        name: 'delivery',
+        steps: [{ id: 'plan' }, { id: 'verify' }],
+      },
+      playbook: [
+        { kind: 'rule', goalId: 10, title: 'Goal rule', body: 'Check all scopes' },
+        { kind: 'rule', project: 'Engineering', title: 'Project rule', body: 'Use ESM' },
+        { kind: 'pitfall', repo: 'relie-core', title: 'Repo pitfall', body: 'Strip ANSI codes' },
+        { kind: 'pitfall', repo: 'other-repo', title: 'Wrong repo', body: 'Skip me' },
+        { kind: 'pitfall', loopId: 3, stepKey: 'verify', title: 'Verify pitfall', body: 'Pass timeout flag' },
+        { kind: 'pitfall', loopId: 3, stepKey: 'plan', title: 'Plan pitfall', body: 'Skip other step' },
+        { kind: 'rule', goalId: 10, title: 'Retired rule', body: 'Skip retired', status: 'retired' },
+      ],
+    });
+
+    assert.match(withEntries, /## Playbook/);
+    assert.match(withEntries, /### Rules \(must follow\)/);
+    assert.match(withEntries, /- Goal rule: Check all scopes/);
+    assert.match(withEntries, /- Project rule: Use ESM/);
+    assert.match(withEntries, /### Pitfalls/);
+    assert.match(withEntries, /- Verify pitfall: Pass timeout flag/);
+    assert.match(withEntries, /- Repo pitfall: Strip ANSI codes/);
+    assert.doesNotMatch(withEntries, /Wrong repo/);
+    assert.doesNotMatch(withEntries, /Plan pitfall/);
+    assert.doesNotMatch(withEntries, /Retired rule/);
+  });
 });

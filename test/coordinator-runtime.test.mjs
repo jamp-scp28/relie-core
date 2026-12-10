@@ -24,6 +24,11 @@ import {
   updateGoalLoopState,
 } from '../src/infra/db/loops.mjs';
 import {
+  addEntry as addPlaybookEntry,
+  ensurePlaybookSchema,
+  listEntries as listPlaybookEntries,
+} from '../src/infra/db/playbook.mjs';
+import {
   createPostmortem,
   ensurePostmortemsSchema,
   listPostmortems,
@@ -101,7 +106,7 @@ function seedLoopGoal(
 }
 
 describe('coordinator runtime wiring', () => {
-  it('buildTurnNote renders loop context and postmortemsBlock when provided', () => {
+  it('buildTurnNote renders loop context and playbookBlock when provided', () => {
     const note = buildTurnNote({
       goal: { id: 7, status: 'working', title: 'Stabilize worker' },
       loop: {
@@ -119,7 +124,7 @@ describe('coordinator runtime wiring', () => {
         steps: [{ id: 'scan' }, { id: 'fix', prompt: 'Apply minimal fix' }],
         doneWhen: 'Green suite',
       },
-      postmortemsBlock: '## Postmortems\n- (project:relie) [postmortem] Flaky lock: Reclaim stale lock',
+      playbookBlock: '## Playbook\n\n### Pitfalls\n- Flaky lock: Reclaim stale lock',
     });
 
     assert.match(note, /Loop context:/);
@@ -129,14 +134,20 @@ describe('coordinator runtime wiring', () => {
     assert.match(note, /Loop done when: Green suite/);
     assert.match(note, /Coordinator session: sess-coord-1/);
     assert.match(note, /Loop state: \{"attempt":2\}/);
-    assert.match(note, /## Postmortems\n- \(project:relie\) \[postmortem\] Flaky lock/);
+    assert.match(note, /## Playbook\n\n### Pitfalls\n- Flaky lock: Reclaim stale lock/);
   });
 
-  it('standalone-api injects loop context + DB postmortems into goal turns and records postmortem on reopenGoal', async () => {
+  it('standalone-api migrates postmortems at startup, injects Playbook into goal turns, and records postmortem on reopenGoal', async () => {
     const db = createFixture();
     const runner = makeFakeRunner();
     try {
       const { goalId, template } = seedLoopGoal(db, { project: 'Engineering' });
+      ensurePlaybookSchema(db);
+      db.prepare('INSERT INTO links (name, path, created_at) VALUES (?1, ?2, ?3)').run(
+        'relie-core',
+        'C:\\repos\\relie-core',
+        '2026-12-10T00:00:00Z',
+      );
       createPostmortem(db, {
         goalId,
         loopId: template.id,
@@ -146,16 +157,45 @@ describe('coordinator runtime wiring', () => {
         summary: 'Always check worker.lock age',
         status: 'active',
       });
+      addPlaybookEntry(db, {
+        repo: 'relie-core',
+        kind: 'rule',
+        title: 'Timeout rule',
+        body: 'Pass --test-timeout=300000',
+      });
+      addPlaybookEntry(db, {
+        loopId: template.id,
+        stepKey: 'plan',
+        kind: 'pitfall',
+        title: 'Plan step note',
+        body: 'Check dependencies first',
+      });
+      addPlaybookEntry(db, {
+        loopId: template.id,
+        stepKey: 'verify',
+        kind: 'pitfall',
+        title: 'Verify step only',
+        body: 'Should not appear on plan step',
+      });
 
       const api = createStandaloneApi({ db, runner });
-      await api.startForGoal(goalId, { prompt: 'Run verification step' });
+      // Postmortems migrated at API startup
+      assert.ok(
+        listPlaybookEntries(db, { goalId }).some((e) => e.title === 'Watch out for stale locks'),
+      );
+
+      await api.startForGoal(goalId, { prompt: 'Run verification step on @relie-core' });
 
       assert.equal(runner.sent.length, 1);
       const sentNote = runner.sent[0].opts.note;
       assert.match(sentNote, /Loop context:/);
       assert.match(sentNote, /Current step: 0 \(plan\)/);
-      assert.match(sentNote, /## Postmortems/);
-      assert.match(sentNote, /Watch out for stale locks/);
+      assert.match(sentNote, /## Playbook/);
+      assert.doesNotMatch(sentNote, /## Postmortems/);
+      assert.match(sentNote, /Watch out for stale locks: Always check worker\.lock age/);
+      assert.match(sentNote, /Timeout rule: Pass --test-timeout=300000/);
+      assert.match(sentNote, /Plan step note: Check dependencies first/);
+      assert.doesNotMatch(sentNote, /Verify step only/);
 
       // Close and reopen the goal -> should record a postmortem in DB
       await api.updateGoal(goalId, { status: 'done' });
@@ -203,11 +243,11 @@ describe('coordinator runtime wiring', () => {
     }
   });
 
-  it('worker reuses lasting coordinator_session_id across turns and injects loop + postmortem context into spawned goal turn', async () => {
+  it('worker reuses lasting coordinator_session_id across turns and injects loop + playbook context into spawned goal turn', async () => {
     const db = createFixture();
     const ws = makeTempWorkspace();
     try {
-      const { goalId } = seedLoopGoal(db, { project: 'relie' });
+      const { goalId, template } = seedLoopGoal(db, { project: 'relie' });
       createPostmortem(db, {
         goalId,
         project: 'relie',
@@ -215,6 +255,27 @@ describe('coordinator runtime wiring', () => {
         title: 'Keep tests deterministic',
         summary: 'Use in-memory fixture',
         status: 'active',
+      });
+      ensurePlaybookSchema(db);
+      addPlaybookEntry(db, {
+        loopId: template.id,
+        kind: 'rule',
+        title: 'Loop entry',
+        body: 'Always inspect ledger first',
+      });
+      addPlaybookEntry(db, {
+        loopId: template.id,
+        stepKey: 'plan',
+        kind: 'pitfall',
+        title: 'Plan step entry',
+        body: 'Do not skip plan scope',
+      });
+      addPlaybookEntry(db, {
+        loopId: template.id,
+        stepKey: 'verify',
+        kind: 'pitfall',
+        title: 'Verify step entry',
+        body: 'Run full test command',
       });
 
       let turnCount = 0;
@@ -258,11 +319,19 @@ describe('coordinator runtime wiring', () => {
       assert.equal(loopAfterTick1.consecutiveFailures, 0);
       assert.equal(runner.sent.length, 2);
       assert.equal(runner.sent[0].id, loopAfterTick1.coordinatorSessionId);
-      assert.match(runner.sent[0].prompt, /Keep tests deterministic/);
+      assert.match(runner.sent[0].prompt, /## Playbook/);
+      assert.doesNotMatch(runner.sent[0].prompt, /## Postmortems/);
+      assert.match(runner.sent[0].prompt, /Keep tests deterministic: Use in-memory fixture/);
+      assert.match(runner.sent[0].prompt, /Loop entry: Always inspect ledger first/);
+      assert.match(runner.sent[0].prompt, /Plan step entry: Do not skip plan scope/);
+      assert.doesNotMatch(runner.sent[0].prompt, /Verify step entry/);
       assert.equal(runner.sent[1].prompt, 'Run unit tests');
       assert.match(runner.sent[1].opts.note, /Loop context:/);
       assert.match(runner.sent[1].opts.note, /Coordinator session:/);
-      assert.match(runner.sent[1].opts.note, /Keep tests deterministic/);
+      assert.match(runner.sent[1].opts.note, /## Playbook/);
+      assert.match(runner.sent[1].opts.note, /Keep tests deterministic: Use in-memory fixture/);
+      assert.match(runner.sent[1].opts.note, /Verify step entry: Run full test command/);
+      assert.doesNotMatch(runner.sent[1].opts.note, /Plan step entry/);
 
       // Tick 2: reuses the exact same coordinator_session_id via sendMessage
       await runWorker({
@@ -278,6 +347,8 @@ describe('coordinator runtime wiring', () => {
       assert.equal(loopAfterTick2.coordinatorSessionId, loopAfterTick1.coordinatorSessionId);
       assert.equal(runner.sent.length, 3);
       assert.equal(runner.sent[2].id, loopAfterTick1.coordinatorSessionId);
+      assert.match(runner.sent[2].prompt, /Verify step entry: Run full test command/);
+      assert.doesNotMatch(runner.sent[2].prompt, /Plan step entry/);
     } finally {
       db.close();
       rmSync(ws, { recursive: true, force: true });

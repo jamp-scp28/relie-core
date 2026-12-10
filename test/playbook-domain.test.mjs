@@ -105,6 +105,28 @@ describe('domain/playbook: normalizeEntry', () => {
     assert.equal(projectEntry.scope, 'project');
     assert.equal(projectEntry.scopeId, 'relie');
     assert.equal(projectEntry.project, 'relie');
+
+    const dbRowWithBody = normalizeEntry({
+      id: 10,
+      kind: 'pitfall',
+      title: 'Stale lock',
+      body: 'Check worker.lock age',
+      status: 'active',
+      loopId: 2,
+    });
+    assert.equal(dbRowWithBody.text, 'Stale lock: Check worker.lock age');
+    assert.equal(dbRowWithBody.scope, 'loop');
+
+    const dbRowTitleOnly = normalizeEntry({
+      id: 11,
+      kind: 'rule',
+      title: 'Keep tests deterministic',
+      body: '',
+      status: 'retired',
+      project: 'Relie',
+    });
+    assert.equal(dbRowTitleOnly.text, 'Keep tests deterministic');
+    assert.equal(dbRowTitleOnly.active, false);
   });
 });
 
@@ -204,9 +226,10 @@ describe('domain/playbook: selectForPrompt', () => {
         { kind: 'rule', text: 'Goal 6', goalId: 6 },
         { kind: 'rule', text: 'Proj A', project: 'a' },
         { kind: 'rule', text: 'Proj B', project: 'b' },
+        { kind: 'rule', title: 'Retired DB rule', body: 'Skip me', status: 'retired', project: 'a' },
       ],
       goalId: 5,
-      project: 'a',
+      project: 'A',
     });
     assert.deepEqual(
       filtered.map((e) => e.text),
