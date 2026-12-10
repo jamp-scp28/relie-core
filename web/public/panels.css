@@ -288,6 +288,16 @@
   background: var(--color-azure-soft);
   border-color: var(--color-azure-line);
 }
+.loop-panel-phase.is-resuming .loop-panel-phase-icon {
+  display: inline-block;
+  animation: loop-phase-spin 1.2s linear infinite;
+}
+@keyframes loop-phase-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .loop-panel-phase.is-resuming .loop-panel-phase-icon { animation: none; }
+}
 .loop-panel-phase.is-closed {
   color: var(--color-faint);
   background: var(--color-card);

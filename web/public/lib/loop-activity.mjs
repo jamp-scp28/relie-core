@@ -7,6 +7,12 @@
  */
 import { isClosed, isRunning } from './goals.mjs';
 
+/** The loop is paused only until a session's reply finishes (`state.resumeAfter`), then resumes itself. */
+export function isResumeAfterPending(loop) {
+  const ra = loop?.state?.resumeAfter;
+  return Boolean(loop?.state?.paused && ra && typeof ra === 'object' && String(ra.sessionId ?? '').trim());
+}
+
 /**
  * @param {{
  *   goal?: object | null,
@@ -16,11 +22,22 @@ import { isClosed, isRunning } from './goals.mjs';
  * }} input
  * @returns {{ state: 'thinking' | 'starting' | 'waiting' | 'stopped', text: string, busy: boolean } | null}
  */
-export function describeLoopActivity({ goal = null, detail = null, worker = null, now = Date.now() } = {}) {
+export function describeLoopActivity({ goal = null, detail = null, worker = null, resuming = false, now = Date.now() } = {}) {
   if (!goal || isClosed(goal.status)) return null;
   const loop = detail?.loop ?? null;
-  if (!loop || !goal.autopilot) return null;
-  if (loop.state?.paused || goal.status === 'blocked' || goal.status === 'waiting') return null;
+  if (!loop) return null;
+  const paused = Boolean(loop.state?.paused) || goal.status === 'blocked' || goal.status === 'waiting';
+  // You answered with "resume when the reply finishes": the loop is still paused on paper, but it is
+  // no longer waiting on you.
+  if (paused && isResumeAfterPending(loop)) {
+    return { state: 'waiting', text: 'Answer sent. The loop resumes when the session finishes its reply…', busy: true };
+  }
+  // Clicked Resume and the server has not reported the unpause yet.
+  if (paused && resuming) {
+    return { state: 'starting', text: 'Resuming…', busy: true };
+  }
+  if (!goal.autopilot) return null;
+  if (paused) return null;
   if ((detail?.sessions ?? []).some((s) => isRunning(s.status))) return null;
   if (!worker) return null;
 

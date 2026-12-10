@@ -4,6 +4,7 @@
  * reason and loop controls, or an attach list when the goal has no loop.
  * Render-only: data comes in as arguments and every action goes out through a callback.
  */
+import { isResumeAfterPending } from '../lib/loop-activity.mjs';
 
 const list = (value) => (Array.isArray(value) ? value : []);
 
@@ -39,9 +40,11 @@ export function activeStepIndex(ledger) {
  * `closed` (goal closed), `finished` (coordinator said done, waiting for you to close the goal),
  * `paused` (waiting on you for another reason) or `running`.
  */
-export function loopPhase(loop, closed = false) {
+export function loopPhase(loop, closed = false, { resuming = false } = {}) {
   if (closed) return 'closed';
   if (!loop?.state?.paused) return 'running';
+  // Answered with "resume when the reply finishes", or Resume was just clicked: not waiting on you.
+  if (resuming || isResumeAfterPending(loop)) return 'resuming';
   return loop.state.lastDecision === 'done' ? 'finished' : 'paused';
 }
 
@@ -241,6 +244,7 @@ export function renderLoopActivity(h, activity, extraClass = '') {
 
 const PHASE_PILL = {
   running: { icon: '●', label: 'Running' },
+  resuming: { icon: '↻', label: 'Resuming' },
   paused: { icon: 'Ⅱ', label: 'Awaiting input' },
   finished: { icon: '✓', label: 'Finished' },
   closed: { icon: '■', label: 'Closed' },
@@ -265,11 +269,15 @@ function renderSegments(h, ledger, active, pct) {
   );
 }
 
-export function renderLoopPanel(h, { loop = null, loops = null, busy = false, closed = false, activity = null } = {}, handlers = {}) {
+export function renderLoopPanel(
+  h,
+  { loop = null, loops = null, busy = false, closed = false, activity = null, resuming = false } = {},
+  handlers = {},
+) {
   if (!loop) return renderAttach(h, loops, busy, handlers.onAttach, handlers.onManageLoops);
 
   const ledger = list(loop.ledger);
-  const phase = loopPhase(loop, closed);
+  const phase = loopPhase(loop, closed, { resuming });
   const paused = phase === 'paused';
   const step = stepLabel(loop, ledger);
   const active = activeStepIndex(ledger);
@@ -318,13 +326,19 @@ export function renderLoopPanel(h, { loop = null, loops = null, busy = false, cl
       detachBtn(),
     );
   } else {
+    const resumingBtn = () =>
+      h('button', { type: 'button', class: ['btn', 'btn-small', 'is-busy'], disabled: true, 'aria-busy': 'true' }, 'Resuming…');
     actions = h(
       'div',
       { class: 'loop-panel-actions' },
       h(
         'div',
         { class: 'loop-panel-actions-main' },
-        paused ? (inlineCheckpoint ? null : button('Review pause', reviewHandler, 'btn-primary')) : button('Pause', handlers.onPause),
+        phase === 'resuming'
+          ? resumingBtn()
+          : paused
+            ? (inlineCheckpoint ? null : button('Review pause', reviewHandler, 'btn-primary'))
+            : button('Pause', handlers.onPause),
         manageBtn,
       ),
       detachBtn(),
@@ -332,7 +346,7 @@ export function renderLoopPanel(h, { loop = null, loops = null, busy = false, cl
   }
 
   const pill = PHASE_PILL[phase] ?? PHASE_PILL.running;
-  const progressHint = paused ? 'checkpoint active' : phase === 'finished' ? 'all steps reached' : phase === 'closed' ? 'history' : activity?.busy ? 'working' : 'in progress';
+  const progressHint = paused ? 'checkpoint active' : phase === 'resuming' ? 'resuming' : phase === 'finished' ? 'all steps reached' : phase === 'closed' ? 'history' : activity?.busy ? 'working' : 'in progress';
 
   return h(
     'section',

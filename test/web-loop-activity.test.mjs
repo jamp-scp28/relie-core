@@ -39,4 +39,37 @@ describe('describeLoopActivity', () => {
     assert.equal(describeLoopActivity({ goal, detail: { ...detail, loop: null }, worker, now: NOW }), null);
     assert.equal(describeLoopActivity({ goal, detail, worker: null, now: NOW }), null);
   });
+
+  it('says the loop is resuming instead of leaving a paused look after you resume or answer', () => {
+    const blocked = { ...goal, status: 'blocked' };
+    const pausedDetail = { ...detail, loop: { state: { paused: true } } };
+    assert.deepEqual(
+      describeLoopActivity({ goal: blocked, detail: pausedDetail, worker: alive, resuming: true, now: NOW }),
+      { state: 'starting', text: 'Resuming…', busy: true },
+    );
+    const answered = {
+      loop: { state: { paused: true, resumeAfter: { sessionId: 's1', at: '2026-12-09T01:59:00Z' } } },
+      sessions: [{ id: 's1', status: 'running' }],
+    };
+    const a = describeLoopActivity({ goal: blocked, detail: answered, worker: alive, now: NOW });
+    assert.equal(a.busy, true);
+    assert.match(a.text, /resumes when the session finishes its reply/);
+  });
+});
+
+describe('loop panel resuming phase', () => {
+  it('replaces the Review pause controls with a disabled "Resuming…" button', async () => {
+    const { loopPhase, renderLoopPanel } = await import('../web/public/components/loop-panel.mjs');
+    const paused = { name: 'ticket-to-prod', ledger: [{ key: 'implement', status: 'in_progress' }], state: { paused: true, pauseReason: 'hard stop' } };
+    assert.equal(loopPhase(paused), 'paused');
+    assert.equal(loopPhase(paused, false, { resuming: true }), 'resuming');
+    assert.equal(loopPhase({ ...paused, state: { ...paused.state, resumeAfter: { sessionId: 's1' } } }), 'resuming');
+    assert.equal(loopPhase({ state: { paused: false } }, false, { resuming: true }), 'running');
+
+    const h = (tag, props, ...children) => ({ tag, props: props ?? {}, children: children.flat(Infinity).filter((c) => c != null && c !== false) });
+    const text = (node) => (node == null ? '' : typeof node === 'string' ? node : node.children.map(text).join(' '));
+    const out = text(renderLoopPanel(h, { loop: paused, resuming: true, activity: { state: 'starting', text: 'Resuming…', busy: true } }));
+    assert.doesNotMatch(out, /Review pause/);
+    assert.match(out, /Resuming…/);
+  });
 });

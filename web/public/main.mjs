@@ -7,7 +7,7 @@ import { mountFlow } from './components/flow.mjs';
 import { openChatModal, openSpawnModal } from './components/chat-modal.mjs';
 import { renderApprovalCard } from './components/approval-card.mjs';
 import { activeStepIndex, ledgerCounts, renderLoopActivity, renderLoopPanel, stepLabel } from './components/loop-panel.mjs';
-import { describeLoopActivity } from './lib/loop-activity.mjs';
+import { describeLoopActivity, isResumeAfterPending } from './lib/loop-activity.mjs';
 import { openConfirmModal } from './components/modal.mjs';
 import { openBatchModal, openGateModal } from './components/batch-modal.mjs';
 import { openConfigModal } from './components/config-modal.mjs';
@@ -349,6 +349,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     omniMatchIndex: -1,
     loops: null,
     loopBusy: false,
+    // goalId -> ms when Resume was clicked; shows "Resuming…" until the server reports the unpause.
+    resuming: {},
     models: null,
     completionSources: null,
     paletteOpen: false,
@@ -407,7 +409,14 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     try {
       const detail = await store.fetchJson(`/api/goals/${id}/detail`);
       if (store.getState().selectedGoalId !== id) return;
-      store.setState({ goalDetail: detail });
+      const resuming = store.getState().resuming ?? {};
+      const stillPaused = Boolean(detail?.loop?.state?.paused) || detail?.goal?.status === 'blocked';
+      if (resuming[id] != null && !stillPaused) {
+        const { [id]: _done, ...rest } = resuming;
+        store.setState({ goalDetail: detail, resuming: rest });
+      } else {
+        store.setState({ goalDetail: detail });
+      }
       // The attach picker needs the templates.
       if (!detail?.loop && !store.getState().loops) void loadLoops();
     } catch (err) {
@@ -493,8 +502,15 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       paused: true,
       onAnswer: async ({ answers, message, resumeAfter }) => {
         if (goalId == null) return null;
-        const res = await call(`/api/goals/${goalId}/pause/answer`, { answers, message, resumeAfter });
-        toast(resumeAfter ? `#${goalId} reply sent (will resume)` : `#${goalId} reply sent`);
+        if (resumeAfter) setResuming(goalId, true);
+        let res;
+        try {
+          res = await call(`/api/goals/${goalId}/pause/answer`, { answers, message, resumeAfter });
+        } catch (err) {
+          if (resumeAfter) setResuming(goalId, false);
+          throw err;
+        }
+        toast(resumeAfter ? `#${goalId} answer sent; the loop resumes when the reply finishes` : `#${goalId} reply sent`);
         await Promise.all([loadSnapshot(), loadGoal()]);
         return res;
       },
@@ -718,6 +734,24 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     omnibar.focus();
   };
 
+  const RESUMING_TTL_MS = 60_000;
+  /** Marks (or clears) a goal as resuming, so its Resume controls turn into "Resuming…" at once. */
+  const setResuming = (goalId, on) => {
+    const { [goalId]: _prev, ...rest } = store.getState().resuming ?? {};
+    store.setState({ resuming: on ? { ...rest, [goalId]: Date.now() } : rest });
+    if (on) {
+      // Re-render when the optimistic flag expires, in case no update arrives.
+      const t = setTimeout(() => {
+        if ((store.getState().resuming ?? {})[goalId] != null) setResuming(goalId, false);
+      }, RESUMING_TTL_MS);
+      t.unref?.();
+    }
+  };
+  const isResuming = (goalId) => {
+    const at = (store.getState().resuming ?? {})[goalId];
+    return at != null && Date.now() - at < RESUMING_TTL_MS;
+  };
+
   const currentGoal = () => {
     const st = store.getState();
     return st.goalDetail?.goal?.id === st.selectedGoalId
@@ -741,7 +775,14 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         await call(`/api/goals/${goal.id}/pause`, { reason: 'paused from relie-web' });
         toast(`#${goal.id} paused`);
       } else if (action === 'resume') {
-        await call(`/api/goals/${goal.id}/resume`);
+        if (isResuming(goal.id)) return;
+        setResuming(goal.id, true);
+        try {
+          await call(`/api/goals/${goal.id}/resume`);
+        } catch (err) {
+          setResuming(goal.id, false);
+          throw err;
+        }
         toast(`#${goal.id} resumed`);
       } else if (action === 'done' || action === 'drop') {
         const isDone = action === 'done';
@@ -837,12 +878,21 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       doc,
       onOpenSession: (sid) => openChatModalForSession(sid),
       onAnswer: async ({ answers, message, resumeAfter }) => {
-        const res = await call(`/api/goals/${goal.id}/pause/answer`, { answers, message, resumeAfter });
-        toast(resumeAfter ? `#${goal.id} reply sent (will resume)` : `#${goal.id} reply sent`);
-        await Promise.all([loadSnapshot(), loadGoal()]);
-        if (res?.close === true || res?.resumed === true) {
+        if (resumeAfter) setResuming(goal.id, true);
+        let res;
+        try {
+          res = await call(`/api/goals/${goal.id}/pause/answer`, { answers, message, resumeAfter });
+        } catch (err) {
+          if (resumeAfter) setResuming(goal.id, false);
+          throw err;
+        }
+        toast(resumeAfter ? `#${goal.id} answer sent; the loop resumes when the reply finishes` : `#${goal.id} reply sent`);
+        if (resumeAfter || res?.close === true || res?.resumed === true) {
+          // Close now; the goal view shows "Resuming…" while the reply and the reloads finish.
+          void Promise.all([loadSnapshot(), loadGoal()]);
           return { close: true };
         }
+        await Promise.all([loadSnapshot(), loadGoal()]);
         if (res?.pause && typeof res.pause === 'object') {
           latestPause = mergePauseData(latestPause, res.pause);
           return { pause: latestPause };
@@ -859,12 +909,19 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         return res;
       },
       onResume: async ({ instructions, markStepDone }) => {
-        await call(`/api/goals/${goal.id}/resume`, {
-          instructions: String(instructions ?? '').trim(),
-          markStepDone: Boolean(markStepDone),
-        });
+        setResuming(goal.id, true);
+        try {
+          await call(`/api/goals/${goal.id}/resume`, {
+            instructions: String(instructions ?? '').trim(),
+            markStepDone: Boolean(markStepDone),
+          });
+        } catch (err) {
+          setResuming(goal.id, false);
+          throw err;
+        }
         toast(`#${goal.id} resumed${instructions ? ' with instructions' : ''}`);
-        await Promise.all([loadSnapshot(), loadGoal()]);
+        // Close now; the goal view shows "Resuming…" until the reloads report the unpause.
+        void Promise.all([loadSnapshot(), loadGoal()]);
       },
       onClose: () => {
         if (activeModal === modal) activeModal = null;
@@ -1774,7 +1831,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const goalApprovals = (st.approvals ?? []).filter((a) => !a.sessionId || goalSessionIds.has(a.sessionId));
 
     const closed = g ? isClosed(g.status) : false;
-    const headActivity = g ? describeLoopActivity({ goal: g, detail: d, worker: st.worker }) : null;
+    const resumingNow = g ? isResuming(g.id) : false;
+    const headActivity = g ? describeLoopActivity({ goal: g, detail: d, worker: st.worker, resuming: resumingNow }) : null;
     const pinned = g ? (st.pins ?? []).map(Number).includes(Number(g.id)) : false;
     const paused = Boolean(d?.loop?.state?.paused) || g?.status === 'blocked';
     const menuItem = (label, action, extraClass = '') =>
@@ -1858,7 +1916,9 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
                   )
                 : null,
               !closed
-                ? h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction(paused ? 'resume' : 'pause', g) }, paused ? 'Resume' : 'Pause')
+                ? paused && (resumingNow || isResumeAfterPending(d?.loop))
+                  ? h('button', { type: 'button', class: 'btn btn-small is-busy', disabled: true, 'aria-busy': 'true' }, 'Resuming…')
+                  : h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction(paused ? 'resume' : 'pause', g) }, paused ? 'Resume' : 'Pause')
                 : h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction('reopen', g) }, 'Reopen'),
               h('button', { type: 'button', class: 'btn btn-primary btn-small', onClick: () => openOmnibar({ goalId: g.id }) }, '+ New Session', h('kbd', null, 'n')),
               h(
@@ -2075,7 +2135,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
                 loops: st.loops,
                 busy: st.loopBusy,
                 closed: isClosed(g.status),
-                activity: describeLoopActivity({ goal: g, detail: d, worker: st.worker }),
+                activity: describeLoopActivity({ goal: g, detail: d, worker: st.worker, resuming: isResuming(g.id) }),
+                resuming: isResuming(g.id),
               },
               {
                 onAttach: (templateId) => void setGoalLoop(g, templateId),
@@ -2486,10 +2547,10 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       renderLeft(st);
     }
     shell.classList?.toggle('right-closed', !st.rightOpen);
-    if (changed('center', st.selectedGoalId, st.goalDetail, st.approvals, activeGoalObj, st.flowExpanded, st.worker)) {
+    if (changed('center', st.selectedGoalId, st.goalDetail, st.approvals, activeGoalObj, st.flowExpanded, st.worker, st.resuming)) {
       renderCenter(st);
     }
-    if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy, st.worker, st.editingContextGoalId, st.editingSpecGoalId, st.editingNoteId, st.showAllNotes, st.savingGoalField)) {
+    if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy, st.worker, st.resuming, st.editingContextGoalId, st.editingSpecGoalId, st.editingNoteId, st.showAllNotes, st.savingGoalField)) {
       renderRight(st);
     }
     if (changed('omni', st.omniOpen, st.draft, st.models, st.loops, st.completionSources, st.omniSending, st.omniError, st.omniMatchIndex, st.omniOpen ? st.goals : null, st.omniOpen ? st.projects : null, st.selectedGoalId)) {
