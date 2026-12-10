@@ -42,10 +42,12 @@ export function planAutonomy(db, sessionId) {
 export function withPlan(target, plan) {
   if (!target || !plan) return target;
   const own = String(target.expectedResult ?? '').trim();
+  const ownFinish = String(target.finish ?? '').trim();
   return {
     ...target,
     repo: String(target.repo ?? '').trim() || plan.targetRepo || '',
     expectedResult: own || plan.expectedResult || '',
+    ...(!ownFinish && plan.landing === 'stacked' ? { finish: 'stack' } : {}),
     tasks: applyPlanToTasks(Array.isArray(target.tasks) ? target.tasks : [], plan.rows),
   };
 }
@@ -94,6 +96,7 @@ export function listBatchPlans(db, { goalId = null, sessionId = null } = {}) {
     return {
       id: `plan:${first.session}`,
       ...(sourcePlan?.targetRepo ? { repo: sourcePlan.targetRepo } : {}),
+      ...(sourcePlan?.landing === 'stacked' ? { finish: 'stack' } : {}),
       sessionId: first.session,
       status: 'draft',
       autonomy: planAutonomy(db, first.session),

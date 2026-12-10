@@ -261,10 +261,24 @@ export function resolveUnattendedClaudePermissionMode(workspace, override = null
 }
 
 /**
+ * Reads stacked-PR settings from `<workspace>/settings.json`.
+ * Returns `{ enabled, maxFiles }` with defaults `{ enabled: false, maxFiles: 30 }`.
+ */
+export function readStackSettings(workspace) {
+  const settings = readWorkspaceSettings(workspace);
+  const rawMax = Number(settings.stackMaxFiles);
+  return {
+    enabled: settings.stackedPrs === true,
+    maxFiles: Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 30,
+  };
+}
+
+/**
  * Returns the configurable runner settings for display in the Config TUI and CLI.
  */
 export function getConfigurableSettings(workspace) {
   const raw = readWorkspaceSettings(workspace);
+  const stack = readStackSettings(workspace);
   const permissionMode =
     typeof raw.permissionMode === 'string' && raw.permissionMode.trim().length > 0
       ? raw.permissionMode.trim()
@@ -291,6 +305,8 @@ export function getConfigurableSettings(workspace) {
     claudeModel: typeof raw.claudeModel === 'string' ? raw.claudeModel : '',
     agyModel: typeof raw.agyModel === 'string' ? raw.agyModel : '',
     deepseekModel: typeof raw.deepseekModel === 'string' ? raw.deepseekModel : '',
+    stackedPrs: stack.enabled,
+    stackMaxFiles: stack.maxFiles,
   };
 }
 
@@ -299,6 +315,7 @@ export function getConfigurableSettings(workspace) {
  */
 export function buildSettingsItems(workspace) {
   const s = getConfigurableSettings(workspace);
+  const secrets = readProviderSecrets(workspace);
   return [
     {
       key: 'permissionMode',
@@ -369,7 +386,28 @@ export function buildSettingsItems(workspace) {
       key: 'deepseekApiKey',
       label: 'DeepSeek API key',
       kind: 'secret',
-      value: maskSecret(readProviderSecrets(workspace).deepseekApiKey),
+      value: maskSecret(secrets.deepseekApiKey),
+      hint: 'encrypted in secrets/providers.enc.json (AES-256-GCM)',
+    },
+    {
+      key: 'stackedPrs',
+      label: 'Stacked PRs',
+      kind: 'boolean',
+      value: s.stackedPrs,
+      hint: 'split large batch plans into sequential stacked PR waves',
+    },
+    {
+      key: 'stackMaxFiles',
+      label: 'Stack max files',
+      kind: 'number',
+      value: s.stackMaxFiles,
+      hint: 'max files per wave when stacked PRs is enabled (default 30)',
+    },
+    {
+      key: 'azureDevOpsPat',
+      label: 'Azure DevOps PAT',
+      kind: 'secret',
+      value: maskSecret(secrets.azureDevOpsPat),
       hint: 'encrypted in secrets/providers.enc.json (AES-256-GCM)',
     },
   ];

@@ -8,6 +8,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { resolveLoopStepKey } from '../domain/coordinator.mjs';
 import { formatPlaybookBlock, selectForPrompt } from '../domain/playbook.mjs';
+import { readStackSettings } from '../infra/settings.mjs';
 
 const RESERVED_SLASH = new Set([
   'help',
@@ -183,6 +184,17 @@ export const WAVE_PLAN_RULE =
   '<wave-plan>\n' +
   '[{"wave":1,"task":"Short title","repo":"repo-name","role":"search","engine":"agy","model":"gemini-4-hydrogen-medium","ownedFiles":["src/a.mjs"],"expectedOutcome":"What changes","verification":"node --test"}]\n' +
   '</wave-plan>';
+
+export function formatStackPlanRule(maxFiles = 30) {
+  const limit = Number.isFinite(Number(maxFiles)) && Number(maxFiles) > 0 ? Number(maxFiles) : 30;
+  return (
+    `Stacked PR rule: if the change touches more than ${limit} files, ` +
+    `split it into sequential waves (implementation, then tests, then wiring) ` +
+    `with each wave under the ${limit}-file limit, and write \`**Landing:** stacked\`.`
+  );
+}
+
+export const STACK_PLAN_RULE = formatStackPlanRule(30);
 
 export const LOOP_QUESTIONS_RULE =
   'If you are blocked on a human decision or need clarification before continuing, emit a `<loop-questions>` JSON block:\n' +
@@ -404,7 +416,13 @@ export function buildTurnNote({
   if (includeNextSteps) {
     note += `\n\n${BACKGROUND_PROCESS_TIMEOUT_RULE}`;
     note += `\n\nRelie CLI command (use full command when relie is not on PATH):\n${relieCliCommand()}`;
-    if (isBatchPlanPrompt(prompt)) note += `\n\n${NEXT_STEPS_RULE}\n\n${WAVE_PLAN_RULE}`;
+    if (isBatchPlanPrompt(prompt)) {
+      note += `\n\n${NEXT_STEPS_RULE}\n\n${WAVE_PLAN_RULE}`;
+      const stack = readStackSettings(workspace);
+      if (stack.enabled) {
+        note += `\n\n${formatStackPlanRule(stack.maxFiles)}`;
+      }
+    }
   }
   return note;
 }

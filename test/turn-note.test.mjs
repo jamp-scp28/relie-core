@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildTurnNote, LOOP_QUESTIONS_RULE, skillBody, skillNote, skillRefs } from '../src/app/turn-note.mjs';
+import {
+  buildTurnNote,
+  LOOP_QUESTIONS_RULE,
+  skillBody,
+  skillNote,
+  skillRefs,
+  STACK_PLAN_RULE,
+} from '../src/app/turn-note.mjs';
 
 describe('skillRefs and skillBody', () => {
   it('parses /skill references and skips paths and reserved commands', () => {
@@ -185,5 +192,38 @@ describe('buildTurnNote', () => {
     assert.doesNotMatch(withEntries, /Wrong repo/);
     assert.doesNotMatch(withEntries, /Plan pitfall/);
     assert.doesNotMatch(withEntries, /Retired rule/);
+  });
+
+  it('appends STACK_PLAN_RULE on /batch-plan turns only when stackedPrs is enabled and reflects stackMaxFiles', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'relie-turn-note-stack-'));
+    try {
+      // Off by default
+      const offNote = buildTurnNote({ workspace: ws, prompt: '/batch-plan ship it', includeNextSteps: true });
+      assert.equal(offNote.includes(STACK_PLAN_RULE), false);
+      assert.doesNotMatch(offNote, /\*\*Landing:\*\* stacked/);
+
+      // Enabled with default maxFiles (30) matches STACK_PLAN_RULE
+      writeFileSync(join(ws, 'settings.json'), JSON.stringify({ stackedPrs: true }));
+      const defaultNote = buildTurnNote({ workspace: ws, prompt: '/batch-plan ship it', includeNextSteps: true });
+      assert.ok(defaultNote.includes(STACK_PLAN_RULE));
+      assert.match(defaultNote, /more than 30 files/);
+      assert.match(defaultNote, /sequential waves \(implementation, then tests, then wiring\)/);
+      assert.match(defaultNote, /\*\*Landing:\*\* stacked/);
+
+      // Non-/batch-plan turns do not get STACK_PLAN_RULE even when enabled
+      const ordinary = buildTurnNote({ workspace: ws, prompt: 'Just fix a bug', includeNextSteps: true });
+      assert.equal(ordinary.includes(STACK_PLAN_RULE), false);
+      assert.doesNotMatch(ordinary, /\*\*Landing:\*\* stacked/);
+
+      // Custom stackMaxFiles updates the limit in the rule
+      writeFileSync(join(ws, 'settings.json'), JSON.stringify({ stackedPrs: true, stackMaxFiles: 12 }));
+      const customNote = buildTurnNote({ workspace: ws, prompt: '/batch-plan --auto big refactor', includeNextSteps: true });
+      assert.match(customNote, /more than 12 files/);
+      assert.match(customNote, /12-file limit/);
+      assert.match(customNote, /sequential waves \(implementation, then tests, then wiring\)/);
+      assert.match(customNote, /\*\*Landing:\*\* stacked/);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
   });
 });
