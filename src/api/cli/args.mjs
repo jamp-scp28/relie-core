@@ -46,9 +46,10 @@ Commands:
   delegate [--role <search|plan|execute>] [--goal <id>] "<question>"
   acp install
   job list|add|approve|pause|resume|rm   Manage scheduled background jobs
-  loop list|show|add|edit|rm|attach <goalId> <loop>
-                                         Manage loop templates and goal loops
-  postmortem list|add|edit|evaluate|rm   Manage postmortems, gotchas, and lessons
+  loop list|show|add|edit|rm|attach <goalId> <loop>|retro <loop> [--limit N]|retro-apply <retroId> [--all]|revisions <loop>|restore <loop> <rev>
+                                         Manage loop templates, retros, revisions, and goal loops
+  playbook list|add|edit|retire          Manage playbook rules and pitfalls
+  postmortem list|add|edit|evaluate|rm   Alias for playbook (writes to Playbook)
   worker [--once]                        Run unattended autopilot and scheduled jobs
   brief [--project <p>] [--goal <id>]    Print the agent brief
         [--only <list>] [--since <days>] [--all] [--tldr]
@@ -102,9 +103,13 @@ const CLI_OPTIONS = {
   name: { type: 'string' },
   loop: { type: 'string' },
   repo: { type: 'string' },
+  step: { type: 'string' },
   kind: { type: 'string' },
   status: { type: 'string' },
   title: { type: 'string' },
+  body: { type: 'string' },
+  content: { type: 'string' },
+  text: { type: 'string' },
   summary: { type: 'string' },
   lesson: { type: 'string' },
   plan: { type: 'string' },
