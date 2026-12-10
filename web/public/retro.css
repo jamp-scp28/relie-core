@@ -1,0 +1,653 @@
+/* ==========================================================================
+   Loop retrospective review modal (openRetroModal)
+   Scoped to .retro-dialog and .retro-* following pause-review.css patterns.
+   ========================================================================== */
+
+.retro-dialog {
+  width: min(820px, 94vw);
+  max-width: 820px;
+  padding: 0;
+  gap: 0;
+  border-radius: 14px;
+}
+
+.retro-dialog .modal-header {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--color-line);
+  align-items: flex-start;
+}
+
+.retro-dialog .modal-header-text {
+  gap: 4px;
+}
+
+.retro-dialog .modal-category {
+  color: inherit;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.retro-category {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.retro-kicker {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--color-faint);
+}
+
+.retro-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  background: var(--color-azure-soft);
+  border: 1px solid var(--color-azure-line);
+  color: var(--color-azure-text);
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 500;
+}
+
+.retro-pill.is-danger {
+  background: var(--color-danger-soft);
+  border-color: var(--color-danger-line);
+  color: var(--color-danger);
+}
+
+.retro-dialog .modal-title {
+  font-size: 17px;
+  line-height: 22px;
+}
+
+.retro-dialog .modal-subtitle {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-muted);
+}
+
+.retro-dialog .modal-body {
+  padding: 16px 20px;
+  gap: 16px;
+}
+
+.retro-root {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.retro-icon {
+  flex: none;
+  display: block;
+}
+
+/* Context strip */
+.retro-reason {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-paper) 70%, transparent);
+  border: 1px solid var(--color-line);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.retro-reason.is-danger {
+  background: color-mix(in srgb, var(--color-danger-soft) 55%, var(--color-paper));
+  border-color: var(--color-danger-line);
+}
+
+.retro-reason-icon {
+  display: inline-flex;
+  color: var(--color-azure-text);
+}
+
+.retro-reason-icon.is-danger {
+  color: var(--color-danger);
+}
+
+.retro-reason-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.retro-reason-lead,
+.retro-reason-sub {
+  margin: 0;
+}
+
+.retro-reason-lead {
+  color: var(--color-muted);
+}
+
+.retro-reason-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--color-faint);
+}
+
+.retro-reason-sub.is-danger {
+  color: var(--color-danger);
+  font-weight: 500;
+}
+
+.retro-reason-count {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--color-faint);
+}
+
+/* Sections */
+.retro-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-line);
+  background: color-mix(in srgb, var(--color-paper) 70%, transparent);
+}
+
+.retro-section.is-danger {
+  border-color: var(--color-danger-line);
+  background: color-mix(in srgb, var(--color-danger-soft) 45%, var(--color-paper));
+}
+
+.retro-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.retro-section-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.retro-section-title {
+  margin: 0;
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.retro-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-full);
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 600;
+  border: 1px solid var(--color-line);
+  color: var(--color-muted);
+  background: var(--color-card);
+}
+
+.retro-badge.is-changed {
+  background: var(--color-azure-soft);
+  border-color: var(--color-azure-line);
+  color: var(--color-azure-text);
+}
+
+.retro-badge.is-danger {
+  background: var(--color-danger-soft);
+  border-color: var(--color-danger-line);
+  color: var(--color-danger);
+}
+
+.retro-badge.is-muted {
+  color: var(--color-faint);
+}
+
+.retro-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-muted);
+  user-select: none;
+}
+
+.retro-section-toggle,
+.retro-item-checkbox {
+  margin: 0;
+  accent-color: var(--color-azure);
+  cursor: pointer;
+}
+
+.retro-section.is-danger .retro-section-toggle {
+  accent-color: var(--color-danger);
+}
+
+.retro-section-reason {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-muted);
+}
+
+/* Before / after diff grid */
+.retro-diff-cols {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.retro-diff-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.retro-diff-col-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-faint);
+}
+
+.retro-step-list,
+.retro-stop-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.retro-step-item,
+.retro-stop-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line);
+  background: var(--color-paper);
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--color-ink);
+}
+
+.retro-step-index {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-faint);
+}
+
+.retro-step-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.retro-step-label {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.retro-step-detail {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+
+.retro-step-item.is-added {
+  border-color: var(--color-ok-line);
+  background: var(--color-ok-soft);
+}
+
+.retro-step-item.is-removed {
+  border-color: var(--color-apricot-line);
+  background: var(--color-apricot-soft);
+  text-decoration: line-through;
+  color: var(--color-muted);
+}
+
+.retro-step-item.is-modified {
+  border-color: var(--color-azure-line);
+  background: var(--color-azure-soft);
+}
+
+/* Hard stop items — changes flagged in red */
+.retro-stop-item {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.retro-stop-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.retro-stop-item.is-danger {
+  border-color: var(--color-danger-line);
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+  font-weight: 500;
+}
+
+.retro-stop-item.is-removed.is-danger {
+  text-decoration: line-through;
+}
+
+.retro-diff-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs, 4px);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  line-height: 13px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.retro-diff-tag.is-added {
+  background: var(--color-ok-soft);
+  color: var(--color-emerald);
+}
+
+.retro-diff-tag.is-removed {
+  background: var(--color-apricot-soft);
+  color: var(--color-apricot);
+}
+
+.retro-diff-tag.is-modified {
+  background: var(--color-azure-soft);
+  color: var(--color-azure-text);
+}
+
+.retro-diff-tag.is-danger {
+  background: color-mix(in srgb, var(--color-danger) 18%, transparent);
+  color: var(--color-danger);
+}
+
+/* doneWhen text box */
+.retro-text-box {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line);
+  background: var(--color-paper);
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--color-ink);
+  overflow-wrap: anywhere;
+}
+
+.retro-text-box.is-before {
+  border-color: var(--color-apricot-line);
+  background: color-mix(in srgb, var(--color-apricot-soft) 50%, var(--color-paper));
+}
+
+.retro-text-box.is-after {
+  border-color: var(--color-ok-line);
+  background: color-mix(in srgb, var(--color-ok-soft) 50%, var(--color-paper));
+}
+
+.retro-text-box.is-empty,
+.retro-empty {
+  font-size: 11px;
+  color: var(--color-faint);
+  font-style: italic;
+}
+
+/* Playbook adds, edits, retires */
+.retro-playbook-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.retro-playbook-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.retro-playbook-group-title {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-faint);
+}
+
+.retro-playbook-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.retro-playbook-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line);
+  background: var(--color-paper);
+  cursor: pointer;
+  transition: border-color 120ms ease-out, background-color 120ms ease-out;
+}
+
+.retro-playbook-item:hover {
+  border-color: color-mix(in srgb, var(--color-faint) 60%, transparent);
+}
+
+.retro-playbook-item .retro-item-checkbox {
+  margin-top: 2px;
+  flex: none;
+}
+
+.retro-playbook-item-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.retro-playbook-item-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.retro-playbook-op {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs, 4px);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  line-height: 13px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.retro-playbook-op.is-add {
+  background: var(--color-ok-soft);
+  color: var(--color-emerald);
+}
+
+.retro-playbook-op.is-edit {
+  background: var(--color-azure-soft);
+  color: var(--color-azure-text);
+}
+
+.retro-playbook-op.is-retire {
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+.retro-playbook-title {
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.retro-playbook-id,
+.retro-playbook-scope {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--color-faint);
+}
+
+.retro-playbook-content {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--color-ink);
+  overflow-wrap: anywhere;
+}
+
+.retro-playbook-content.is-retired {
+  text-decoration: line-through;
+  color: var(--color-muted);
+}
+
+.retro-playbook-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.retro-playbook-before {
+  padding: 4px 8px;
+  border-radius: var(--radius-xs, 4px);
+  background: color-mix(in srgb, var(--color-apricot-soft) 50%, var(--color-paper));
+  border: 1px solid var(--color-apricot-line);
+  color: var(--color-muted);
+  text-decoration: line-through;
+}
+
+.retro-playbook-after {
+  padding: 4px 8px;
+  border-radius: var(--radius-xs, 4px);
+  background: color-mix(in srgb, var(--color-ok-soft) 50%, var(--color-paper));
+  border: 1px solid var(--color-ok-line);
+  color: var(--color-ink);
+}
+
+.retro-item-reason {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-muted);
+}
+
+.retro-reason-label {
+  font-weight: 600;
+  color: var(--color-faint);
+}
+
+/* Footer: live selection summary + Discard / Apply */
+.retro-dialog .modal-actions {
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--color-line);
+  background: color-mix(in srgb, var(--color-paper) 50%, transparent);
+}
+
+.retro-decision {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.retro-decision-label {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-faint);
+}
+
+.retro-decision-value {
+  min-width: 0;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--color-card);
+  border: 1px solid var(--color-line);
+  color: var(--color-azure-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.retro-decision-value.is-empty {
+  color: var(--color-faint);
+}
+
+.retro-footer-buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.retro-dialog .modal-actions .retro-primary:not(:disabled) {
+  background: var(--color-azure);
+  border-color: var(--color-azure);
+}
+
+.retro-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.retro-dialog .modal-error:not(:empty) {
+  color: var(--color-danger);
+}
+
+@media (max-width: 640px) {
+  .retro-diff-cols {
+    grid-template-columns: 1fr;
+  }
+  .retro-dialog .modal-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
