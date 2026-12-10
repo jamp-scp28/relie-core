@@ -1,5 +1,6 @@
 import { listGoals } from '../../src/infra/db/goals.mjs';
 import { getSession, getTurns, listSessions } from '../../src/infra/db/sessions.mjs';
+import { RETRO_ROUTES } from './retro-routes.mjs';
 
 function sendJson(res, status, data) {
   const payload = JSON.stringify(data === undefined ? null : data);
@@ -123,6 +124,8 @@ const ROUTES = [
   ['GET', '/api/limits', ({ api }) => api.limits()],
   ['POST', '/api/attachments/clipboard', ({ api }) => api.attachFromClipboard()],
   ['POST', '/api/attachments', ({ api, url, body }) => api.attach(url.searchParams.get('name') ?? '', body)],
+
+  ...RETRO_ROUTES,
 ];
 
 function matchRoute(method, pathname) {

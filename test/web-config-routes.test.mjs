@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { createFixture } from './fixtures/schema.mjs';
 import { addJob } from '../src/infra/db/jobs.mjs';
 import { attachGoalLoop, ensureLoopsSchema } from '../src/infra/db/loops.mjs';
+import { createPostmortem, ensurePostmortemsSchema } from '../src/infra/db/postmortems.mjs';
 import { readProviderSecrets } from '../src/infra/settings.mjs';
 import { CONFIG_SECTIONS, createConfigRoutes, loadConfigData } from '../web/server/config-routes.mjs';
 import { startWebServer } from '../web/server/http.mjs';
@@ -94,7 +95,7 @@ describe('web/server/config-routes', () => {
       'reminders',
       'settings',
       'loops',
-      'postmortems',
+      'playbook',
       'memories',
       'plans',
       'jobs',
@@ -108,7 +109,7 @@ describe('web/server/config-routes', () => {
     assert.deepEqual(empty.reminders, []);
     assert.equal(empty.settings.length, 8);
     assert.deepEqual(empty.loops, []);
-    assert.deepEqual(empty.postmortems, []);
+    assert.deepEqual(empty.playbook, []);
     assert.deepEqual(empty.memories, []);
     assert.deepEqual(empty.plans, []);
     assert.deepEqual(empty.jobs, []);
@@ -117,6 +118,8 @@ describe('web/server/config-routes', () => {
     const workspace = mkdtempSync(join(tmpdir(), 'relie-web-config-load-'));
     try {
       seedWavePlan(db);
+      ensurePostmortemsSchema(db);
+      createPostmortem(db, { title: 'Legacy pitfall', kind: 'gotcha', lesson: 'Keep clean' });
       const jobId = addJob(db, {
         name: 'nightly-audit',
         project: 'relie-core',
@@ -129,6 +132,9 @@ describe('web/server/config-routes', () => {
       assert.equal(loaded.plans[0].sessionId, 'sess-plan-1');
       assert.equal(loaded.plans[0].tasks.length, 2);
       assert.equal(loaded.settings.find((s) => s.key === 'permissionMode')?.value, 'auto');
+      assert.equal(loaded.playbook.length, 1);
+      assert.equal(loaded.playbook[0].title, 'Legacy pitfall');
+      assert.equal(loaded.playbook[0].kind, 'pitfall');
       assert.equal(loaded.jobs.length, 1);
       assert.equal(loaded.jobs[0].id, jobId);
       assert.equal(loaded.jobs[0].name, 'nightly-audit');
@@ -349,7 +355,7 @@ describe('web/server/config-routes', () => {
     }
   });
 
-  it('supports loops, postmortems (+ evaluate), memories, settings (with secret masking), and read-only plans', async () => {
+  it('supports loops, playbook (+ retire), memories, settings (with secret masking), and read-only plans', async () => {
     const db = createFixture();
     const workspace = mkdtempSync(join(tmpdir(), 'relie-web-config-ext-'));
     let server;
@@ -392,39 +398,42 @@ describe('web/server/config-routes', () => {
       db.prepare('DELETE FROM goal_loops WHERE goal_id = 1').run();
       assert.equal((await call(`/api/config/loops/${loopId}`, 'DELETE')).status, 200);
 
-      // Postmortems CRUD + evaluate
-      const pmAdd = await call('/api/config/postmortems', 'POST', {
+      // Playbook CRUD + retire
+      const pbAdd = await call('/api/config/playbook', 'POST', {
         title: 'Hung test runner',
-        kind: 'gotcha',
-        summary: 'Interval timer leaked after assertion failure',
+        kind: 'pitfall',
+        body: 'Interval timer leaked after assertion failure',
         project: 'relie-core',
+        stepKey: 'verify',
       });
-      assert.equal(pmAdd.status, 200);
-      const pmId = pmAdd.json.item.id;
-      assert.equal(pmAdd.json.item.status, 'active');
+      assert.equal(pbAdd.status, 200);
+      const pbId = pbAdd.json.item.id;
+      assert.equal(pbAdd.json.item.status, 'active');
+      assert.equal(pbAdd.json.item.kind, 'pitfall');
+      assert.equal(pbAdd.json.item.stepKey, 'verify');
 
-      const pmPatch = await call(`/api/config/postmortems/${pmId}`, 'PATCH', {
-        summary: 'Ink interval timer leaked when test threw',
+      const pbPatch = await call(`/api/config/playbook/${pbId}`, 'PATCH', {
+        body: 'Ink interval timer leaked when test threw',
       });
-      assert.equal(pmPatch.status, 200);
-      assert.equal(pmPatch.json.item.summary, 'Ink interval timer leaked when test threw');
-      assert.equal(pmPatch.json.item.status, 'active');
+      assert.equal(pbPatch.status, 200);
+      assert.equal(pbPatch.json.item.body, 'Ink interval timer leaked when test threw');
+      assert.equal(pbPatch.json.item.status, 'active');
 
-      const pmEval = await call(`/api/config/postmortems/${pmId}/evaluate`, 'POST', {
-        lesson: 'Always close handles in finally',
+      const pbRetire = await call(`/api/config/playbook/${pbId}/retire`, 'POST', {
+        reason: 'Always close handles in finally',
       });
-      assert.equal(pmEval.status, 200);
-      assert.equal(pmEval.json.item.status, 'evaluated');
-      assert.equal(pmEval.json.item.lesson, 'Always close handles in finally');
+      assert.equal(pbRetire.status, 200);
+      assert.equal(pbRetire.json.item.status, 'retired');
+      assert.equal(pbRetire.json.item.retiredReason, 'Always close handles in finally');
 
-      // Evaluate with empty body also succeeds
-      const pmAdd2 = await call('/api/config/postmortems', 'POST', { title: 'Second PM' });
-      const pmEval2 = await call(`/api/config/postmortems/${pmAdd2.json.item.id}/evaluate`, 'POST');
-      assert.equal(pmEval2.status, 200);
-      assert.equal(pmEval2.json.item.status, 'evaluated');
+      // Retire with empty body also succeeds
+      const pbAdd2 = await call('/api/config/playbook', 'POST', { title: 'Second rule' });
+      const pbRetire2 = await call(`/api/config/playbook/${pbAdd2.json.item.id}/retire`, 'POST');
+      assert.equal(pbRetire2.status, 200);
+      assert.equal(pbRetire2.json.item.status, 'retired');
 
-      assert.equal((await call(`/api/config/postmortems/${pmId}`, 'DELETE')).status, 200);
-      assert.equal((await call(`/api/config/postmortems/${pmAdd2.json.item.id}`, 'DELETE')).status, 200);
+      assert.equal((await call(`/api/config/playbook/${pbId}`, 'DELETE')).status, 200);
+      assert.equal((await call(`/api/config/playbook/${pbAdd2.json.item.id}`, 'DELETE')).status, 200);
 
       // Memories CRUD (partial PATCH preserves untouched fields!)
       const memAdd = await call('/api/config/memories', 'POST', {
@@ -599,18 +608,18 @@ describe('web/server/config-routes', () => {
 
       // Malformed URI encoding -> 400
       assert.equal((await call('/api/config/links/%ZZ', 'DELETE')).status, 400);
-      assert.equal((await call('/api/config/postmortems/%ZZ/evaluate', 'POST', {})).status, 400);
+      assert.equal((await call('/api/config/playbook/%ZZ/retire', 'POST', {})).status, 400);
       assert.equal((await call('/api/config/reminders/%ZZ/toggle', 'POST')).status, 400);
 
       // Non-object JSON body -> 400
       assert.equal((await call('/api/config/notes', 'POST', ['not-an-object'])).status, 400);
-      assert.equal((await call('/api/config/postmortems/1/evaluate', 'POST', ['bad'])).status, 400);
+      assert.equal((await call('/api/config/playbook/1/retire', 'POST', ['bad'])).status, 400);
 
       // Invalid numeric IDs -> 400
       for (const badId of ['abc', '0', '-5', '1.5']) {
         assert.equal((await call(`/api/config/notes/${badId}`, 'PATCH', { text: 'x' })).status, 400);
         assert.equal((await call(`/api/config/reminders/${badId}/toggle`, 'POST')).status, 400);
-        assert.equal((await call(`/api/config/postmortems/${badId}/evaluate`, 'POST', {})).status, 400);
+        assert.equal((await call(`/api/config/playbook/${badId}/retire`, 'POST', {})).status, 400);
         assert.equal((await call(`/api/config/loops/${badId}`, 'DELETE')).status, 400);
         assert.equal((await call(`/api/config/memories/${badId}`, 'PATCH', { content: 'x' })).status, 400);
         assert.equal((await call(`/api/config/jobs/${badId}`, 'PATCH', { everyMin: 10 })).status, 400);
@@ -629,9 +638,9 @@ describe('web/server/config-routes', () => {
       assert.equal((await call('/api/config/reminders/999/toggle', 'POST')).status, 404);
       assert.equal((await call('/api/config/loops/999', 'PATCH', { name: 'x' })).status, 404);
       assert.equal((await call('/api/config/loops/999', 'DELETE')).status, 404);
-      assert.equal((await call('/api/config/postmortems/999', 'PATCH', { title: 'x' })).status, 404);
-      assert.equal((await call('/api/config/postmortems/999', 'DELETE')).status, 404);
-      assert.equal((await call('/api/config/postmortems/999/evaluate', 'POST', {})).status, 404);
+      assert.equal((await call('/api/config/playbook/999', 'PATCH', { title: 'x' })).status, 404);
+      assert.equal((await call('/api/config/playbook/999', 'DELETE')).status, 404);
+      assert.equal((await call('/api/config/playbook/999/retire', 'POST', {})).status, 404);
       assert.equal((await call('/api/config/memories/999', 'PATCH', { content: 'x' })).status, 404);
       assert.equal((await call('/api/config/memories/999', 'DELETE')).status, 404);
       assert.equal((await call('/api/config/jobs/999', 'PATCH', { everyMin: 5 })).status, 404);
@@ -644,7 +653,7 @@ describe('web/server/config-routes', () => {
       assert.equal((await call('/api/config/notes', 'POST', { text: '   ' })).status, 400);
       assert.equal((await call('/api/config/reminders', 'POST', { title: 'Ok', priority: 'high' })).status, 400);
       assert.equal((await call('/api/config/loops', 'POST', { name: 'bad-steps', steps: '[broken' })).status, 400);
-      assert.equal((await call('/api/config/postmortems', 'POST', { title: 'Bad', kind: 'nope' })).status, 400);
+      assert.equal((await call('/api/config/playbook', 'POST', { title: 'Bad', kind: 'nope' })).status, 400);
       assert.equal((await call('/api/config/memories', 'POST', { key: '', content: 'x' })).status, 400);
       assert.equal((await call('/api/config/jobs', 'POST', { name: '', everyMin: 5 })).status, 400);
       assert.equal((await call('/api/config/jobs', 'POST', { name: 'bad-int', everyMin: 0 })).status, 400);

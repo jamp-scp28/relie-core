@@ -22,7 +22,7 @@ import { claimJob, dueRunnableJobs, finishJob } from '../infra/db/jobs.mjs';
 import { ensureLoopProgressSchema } from '../infra/db/loop-progress.mjs';
 import { getGoalLoop, getLoopTemplate, updateGoalLoopState } from '../infra/db/loops.mjs';
 import { ensureMemoriesSchema, listMemories } from '../infra/db/memories.mjs';
-import { ensurePostmortemsSchema, listPostmortems } from '../infra/db/postmortems.mjs';
+import { ensurePlaybookSchema, listEntries } from '../infra/db/playbook.mjs';
 import { getSession, getTurns, listGoalSessions, setStatus as setSessionStatus } from '../infra/db/sessions.mjs';
 import { readWorkspaceSettings } from '../infra/settings.mjs';
 import { runPluginTool } from '../infra/plugin-tools.mjs';
@@ -358,36 +358,45 @@ function tryLedger(stdout, goalId, fn, fallback = null) {
   }
 }
 
-function loadCoordinatorContext(db, goal) {
+function loadCoordinatorContext(db, goal, loop = null) {
   let memories = [];
   try {
     ensureMemoriesSchema(db);
-    memories = listMemories(db, { project: goal.project ?? null });
+    memories = listMemories(db, { project: goal?.project ?? null });
   } catch {
     memories = [];
   }
 
-  let postmortems = [];
+  let playbook = [];
   try {
-    ensurePostmortemsSchema(db);
+    ensurePlaybookSchema(db);
     const seen = new Set();
     const add = (rows) => {
       for (const row of rows) {
         if (!seen.has(row.id)) {
           seen.add(row.id);
-          postmortems.push(row);
+          playbook.push(row);
         }
       }
     };
-    add(listPostmortems(db, { goalId: goal.id, status: ['active', 'evaluated'], limit: 10 }));
-    if (goal.project) {
-      add(listPostmortems(db, { project: goal.project, status: ['active', 'evaluated'], limit: 5 }));
+    const loopId =
+      loop?.templateId ??
+      (goal?.id != null ? loadLoopForGoal(db, goal.id).loop?.templateId : null) ??
+      null;
+    if (loopId != null) {
+      add(listEntries(db, { loopId, status: 'active' }));
+    }
+    if (goal?.id != null) {
+      add(listEntries(db, { goalId: goal.id, status: 'active' }));
+    }
+    if (goal?.project) {
+      add(listEntries(db, { project: goal.project, status: 'active' }));
     }
   } catch {
-    postmortems = [];
+    playbook = [];
   }
 
-  return { memories, postmortems };
+  return { memories, playbook };
 }
 
 /** The ledger key a batch belongs to: the plan's own, else the loop's current step. */
@@ -451,7 +460,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
     return;
   }
 
-  const { memories, postmortems } = loadCoordinatorContext(db, goal);
+  const { memories, playbook } = loadCoordinatorContext(db, goal, loop);
   let notes = [];
   try {
     notes = recentUserNotes(db, goal.id, 10);
@@ -467,7 +476,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
     template,
     trigger,
     memories,
-    postmortems,
+    playbook,
     notes,
     recentSessions,
     ledger: tryLedger(stdout, goal.id, () => getLoopLedger(db, goal.id)),

@@ -3,6 +3,9 @@
  * coordinator prompt construction, and fail-safe `<loop-decision>` parsing.
  */
 
+import { normalizeTemplateSteps } from './loop-ledger.mjs';
+import { formatPlaybookBlock, selectForPrompt } from './playbook.mjs';
+
 const CONSECUTIVE_FAILURE_EXPR_RE =
   /^consecutive[_\s-]*failures\s*(>=|>|=)\s*(\d+)$/i;
 
@@ -595,12 +598,64 @@ function formatMemory(item) {
   return content ? `- ${kind}${key}: ${content}` : `- ${kind}${key}`;
 }
 
-function formatPostmortem(item) {
-  if (typeof item === 'string') return `- ${item}`;
-  if (!item || typeof item !== 'object') return null;
-  const title = item.title ?? item.key ?? 'postmortem';
-  const body = item.summary ?? item.rootCause ?? item.lesson ?? item.content ?? '';
-  return body ? `- ${title}: ${body}` : `- ${title}`;
+/**
+ * Resolves the step key for the current loop step from ledger, loop state, or template steps.
+ * @param {{
+ *   loop?: Record<string, unknown> | null,
+ *   template?: Record<string, unknown> | null,
+ *   ledger?: Array<Record<string, unknown>> | null,
+ * }} [input]
+ * @returns {string | null}
+ */
+export function resolveLoopStepKey({ loop = null, template = null, ledger = null } = {}) {
+  const activeLedger = Array.isArray(ledger) ? ledger : [];
+  if (activeLedger.length > 0) {
+    const nextItem = activeLedger.find((item) => {
+      if (!item || typeof item !== 'object' || item.retired) return false;
+      const status =
+        typeof item.status === 'string'
+          ? item.status.trim().toLowerCase().replace(/[\s-]+/g, '_')
+          : 'pending';
+      return !FINISHED_LEDGER_STATUSES.has(status);
+    });
+    if (typeof nextItem?.key === 'string' && nextItem.key.trim()) {
+      return nextItem.key.trim();
+    }
+  }
+
+  const pauseStepKey =
+    typeof loop?.state?.pause?.stepKey === 'string' ? loop.state.pause.stepKey.trim() : '';
+  if (pauseStepKey) return pauseStepKey;
+
+  const stateStepKey =
+    typeof loop?.state?.stepKey === 'string' ? loop.state.stepKey.trim() : '';
+  if (stateStepKey) return stateStepKey;
+
+  const steps = Array.isArray(template?.steps) ? template.steps : [];
+  const currentStep = loop?.currentStep;
+  if (typeof currentStep === 'string' && currentStep.trim()) {
+    const target = currentStep.trim();
+    const normalized = normalizeTemplateSteps(steps);
+    const match = normalized.find((s) => s.key === target);
+    if (match) return match.key;
+    const named = steps.find(
+      (s) => s && typeof s === 'object' && String(s.name ?? '').trim() === target,
+    );
+    return named ? String(named.id ?? named.key ?? named.name).trim() : target;
+  }
+
+  const stepIdx = typeof currentStep === 'number' && Number.isFinite(currentStep) ? currentStep : 0;
+  if (steps.length > 0) {
+    const rawStep = steps[stepIdx];
+    if (rawStep && typeof rawStep === 'object' && !Array.isArray(rawStep)) {
+      const explicit = rawStep.id ?? rawStep.key ?? rawStep.name;
+      if (typeof explicit === 'string' && explicit.trim()) return explicit.trim();
+    }
+    const normalized = normalizeTemplateSteps(steps);
+    if (normalized[stepIdx]?.key) return normalized[stepIdx].key;
+  }
+
+  return loop ? `step-${stepIdx}` : null;
 }
 
 function formatTrigger(trigger) {
@@ -627,7 +682,7 @@ function formatTrigger(trigger) {
  *   template?: Record<string, unknown> | null,
  *   trigger?: string | Record<string, unknown> | null,
  *   memories?: Array<string | Record<string, unknown>>,
- *   postmortems?: Array<string | Record<string, unknown>>,
+ *   playbook?: Array<Record<string, unknown>>,
  *   notes?: Array<string | Record<string, unknown>>,
  *   recentSessions?: Array<Record<string, unknown>>,
  *   ledger?: Array<Record<string, unknown>> | null,
@@ -641,7 +696,7 @@ export function buildCoordinatorPrompt({
   template = null,
   trigger = null,
   memories = [],
-  postmortems = [],
+  playbook = [],
   notes = [],
   recentSessions = [],
   ledger = null,
@@ -795,12 +850,18 @@ export function buildCoordinatorPrompt({
     sections.push(`## Memories\n${memoryLines.join('\n')}`);
   }
 
-  // Postmortems section
-  const postmortemLines = (Array.isArray(postmortems) ? postmortems : [])
-    .map(formatPostmortem)
-    .filter(Boolean);
-  if (postmortemLines.length > 0) {
-    sections.push(`## Postmortems\n${postmortemLines.join('\n')}`);
+  // Playbook section (loop entries + current step + matching goal/project entries)
+  const currentStepKey = resolveLoopStepKey({ loop, template, ledger: activeLedger });
+  const playbookEntries = selectForPrompt({
+    entries: Array.isArray(playbook) ? playbook : [],
+    stepKey: currentStepKey,
+    loopId: loop?.templateId ?? loop?.loopId ?? template?.id ?? null,
+    goalId: goal?.id ?? null,
+    project: goal?.project ?? null,
+  });
+  const playbookBlock = formatPlaybookBlock(playbookEntries, { heading: '## Playbook' });
+  if (playbookBlock) {
+    sections.push(playbookBlock);
   }
 
   // Output contract

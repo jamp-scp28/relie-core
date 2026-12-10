@@ -12,15 +12,19 @@ import {
   ensureLoopsSchema,
   getGoalLoop,
   listLoopTemplates,
+  updateLoopTemplate,
 } from '../src/infra/db/loops.mjs';
-import {
-  createPostmortem,
-  ensurePostmortemsSchema,
-  getPostmortem,
-  listPostmortems,
-} from '../src/infra/db/postmortems.mjs';
+import { addEntry, ensurePlaybookSchema, getEntry, listEntries } from '../src/infra/db/playbook.mjs';
+import { createPostmortem, ensurePostmortemsSchema } from '../src/infra/db/postmortems.mjs';
 import { ensureMemoriesSchema, upsertMemory } from '../src/infra/db/memories.mjs';
-import { deleteItem, evaluateItem, fieldsFor, saveItem } from '../ui/config-actions.mjs';
+import {
+  deleteItem,
+  fieldsFor,
+  listRevisions,
+  restoreRevision,
+  retireItem,
+  saveItem,
+} from '../ui/config-actions.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
@@ -82,7 +86,7 @@ function seedWavePlan(db, { sessionId = 'sess-plan-1', goalId = 1, title = 'Ship
   ).run(sessionId, '| Wave | Task |\n|---|---|\n| 1 | Build schema |\n| 2 | Wire UI |', now);
 }
 
-describe('ui/config-actions (loops, postmortems, memories, plans)', () => {
+describe('ui/config-actions (loops, playbook, memories, plans)', () => {
   let db;
   let workspace;
 
@@ -96,7 +100,7 @@ describe('ui/config-actions (loops, postmortems, memories, plans)', () => {
     rmSync(workspace, { recursive: true, force: true });
   });
 
-  it('fieldsFor supports loops, postmortems, memories and rejects plans', () => {
+  it('fieldsFor supports loops, playbook, memories and rejects plans', () => {
     assert.deepStrictEqual(fieldsFor('loops', null), [
       { key: 'name', label: 'Name', value: '' },
       { key: 'description', label: 'Description', value: '' },
@@ -122,14 +126,14 @@ describe('ui/config-actions (loops, postmortems, memories, plans)', () => {
       ],
     );
 
-    assert.deepStrictEqual(fieldsFor('postmortems', null), [
+    assert.deepStrictEqual(fieldsFor('playbook', null), [
       { key: 'title', label: 'Title', value: '' },
-      { key: 'kind', label: 'Kind', value: 'postmortem' },
+      { key: 'kind', label: 'Kind', value: 'rule' },
       { key: 'status', label: 'Status', value: 'active' },
-      { key: 'summary', label: 'Summary', value: '' },
-      { key: 'lesson', label: 'Lesson', value: '' },
+      { key: 'body', label: 'Body', value: '' },
       { key: 'project', label: 'Project', value: '' },
       { key: 'repo', label: 'Repo', value: '' },
+      { key: 'stepKey', label: 'Step key', value: '' },
       { key: 'goalId', label: 'Goal ID', value: '' },
       { key: 'loopId', label: 'Loop ID', value: '' },
     ]);
@@ -181,34 +185,52 @@ describe('ui/config-actions (loops, postmortems, memories, plans)', () => {
     assert.equal(listLoopTemplates(db).length, 0);
   });
 
-  it('postmortems CRUD + evaluate: creates, edits, evaluates, and deletes', () => {
-    const created = saveItem({ db, workspace }, 'postmortems', null, {
+  it('playbook CRUD + retire: creates, edits, retires, and deletes', () => {
+    const created = saveItem({ db, workspace }, 'playbook', null, {
       title: 'Cache stampede',
-      kind: 'gotcha',
-      summary: 'Concurrent misses hit DB',
+      kind: 'pitfall',
+      body: 'Concurrent misses hit DB',
       project: 'core',
+      stepKey: 'verify',
     });
     assert.equal(created.status, 'active');
-    assert.equal(created.kind, 'gotcha');
+    assert.equal(created.kind, 'pitfall');
     assert.equal(created.project, 'core');
+    assert.equal(created.stepKey, 'verify');
 
-    const edited = saveItem({ db, workspace }, 'postmortems', created, {
-      lesson: 'Add singleflight lock',
+    const edited = saveItem({ db, workspace }, 'playbook', created, {
+      body: 'Add singleflight lock',
     });
-    assert.equal(edited.lesson, 'Add singleflight lock');
+    assert.equal(edited.body, 'Add singleflight lock');
     assert.equal(edited.status, 'active');
 
-    const evaluated = evaluateItem({ db, workspace }, 'postmortems', edited, {
-      lesson: 'Use singleflight + jitter',
+    const retired = retireItem({ db, workspace }, 'playbook', edited, {
+      reason: 'Fixed in cache layer',
     });
-    assert.equal(evaluated.status, 'evaluated');
-    assert.equal(evaluated.lesson, 'Use singleflight + jitter');
-    assert.equal(getPostmortem(db, created.id).status, 'evaluated');
+    assert.equal(retired.status, 'retired');
+    assert.equal(retired.retiredReason, 'Fixed in cache layer');
+    assert.equal(getEntry(db, created.id).status, 'retired');
 
-    assert.throws(() => evaluateItem({ db, workspace }, 'loops', {}), /only supported for postmortems/i);
+    assert.throws(() => retireItem({ db, workspace }, 'loops', {}), /only supported for playbook/i);
 
-    deleteItem({ db, workspace }, 'postmortems', evaluated);
-    assert.equal(listPostmortems(db).length, 0);
+    deleteItem({ db, workspace }, 'playbook', retired);
+    assert.equal(listEntries(db).length, 0);
+  });
+
+  it('lists and restores loop revisions via config-actions', () => {
+    ensureLoopsSchema(db);
+    const tpl = createLoopTemplate(db, { name: 'ship', steps: ['plan', 'test'] });
+    updateLoopTemplate(db, tpl.id, { steps: ['plan', 'lint', 'test'], summary: 'Added lint' });
+
+    const revs = listRevisions({ db, workspace }, tpl);
+    assert.deepStrictEqual(
+      revs.map((r) => r.revision),
+      [2, 1],
+    );
+
+    const restored = restoreRevision({ db, workspace }, tpl, 1);
+    assert.equal(restored.revision, 3);
+    assert.deepStrictEqual(restored.steps, ['plan', 'test']);
   });
 
   it('memories CRUD: creates, edits scope/key in place, and deletes', () => {
@@ -248,7 +270,7 @@ describe('ui/config-actions (loops, postmortems, memories, plans)', () => {
 });
 
 describe('ui/views/config (CONFIG_SECTIONS, loadConfigData, ConfigView)', () => {
-  it('exports extended CONFIG_SECTIONS and loads loops, postmortems, memories, and plans', async (t) => {
+  it('exports extended CONFIG_SECTIONS and loads loops, playbook (migrating legacy postmortems), memories, and plans', async (t) => {
     if (!existsSync(INK_MARKER)) {
       t.skip('ui/node_modules/ink not installed');
       return;
@@ -264,7 +286,7 @@ describe('ui/views/config (CONFIG_SECTIONS, loadConfigData, ConfigView)', () => 
       'reminders',
       'settings',
       'loops',
-      'postmortems',
+      'playbook',
       'memories',
       'plans',
     ]);
@@ -274,6 +296,7 @@ describe('ui/views/config (CONFIG_SECTIONS, loadConfigData, ConfigView)', () => 
     try {
       ensureLoopsSchema(db);
       ensurePostmortemsSchema(db);
+      ensurePlaybookSchema(db);
       ensureMemoriesSchema(db);
       createLoopTemplate(db, { name: 'verify-loop', steps: ['lint', 'test'] });
       createPostmortem(db, { title: 'Flaky timer', kind: 'lesson' });
@@ -283,8 +306,9 @@ describe('ui/views/config (CONFIG_SECTIONS, loadConfigData, ConfigView)', () => 
       const loaded = loadConfigData(db, workspace);
       assert.equal(loaded.loops.length, 1);
       assert.equal(loaded.loops[0].name, 'verify-loop');
-      assert.equal(loaded.postmortems.length, 1);
-      assert.equal(loaded.postmortems[0].title, 'Flaky timer');
+      assert.equal(loaded.playbook.length, 1);
+      assert.equal(loaded.playbook[0].title, 'Flaky timer');
+      assert.equal(loaded.playbook[0].kind, 'rule');
       assert.equal(loaded.memories.length, 1);
       assert.equal(loaded.memories[0].key, 'repo-mem');
       assert.equal(loaded.plans.length, 1);
@@ -295,7 +319,7 @@ describe('ui/views/config (CONFIG_SECTIONS, loadConfigData, ConfigView)', () => 
     }
   });
 
-  it('ConfigView supports adding a loop, evaluating a postmortem with v, and read-only plans', async (t) => {
+  it('ConfigView supports adding a loop, retiring a playbook entry with v, loop revisions/restore, and read-only plans', async (t) => {
     if (!existsSync(INK_MARKER)) {
       t.skip('ui/node_modules/ink not installed');
       return;
@@ -306,21 +330,27 @@ describe('ui/views/config (CONFIG_SECTIONS, loadConfigData, ConfigView)', () => 
     const workspace = mkdtempSync(join(tmpdir(), 'relie-config-view-loops-'));
 
     try {
-      ensurePostmortemsSchema(db);
-      const pm = createPostmortem(db, { title: 'Sandbox port bind', kind: 'gotcha' });
+      ensureLoopsSchema(db);
+      ensurePlaybookSchema(db);
+      const entry = addEntry(db, { title: 'Sandbox port bind', kind: 'pitfall' });
+      const loopTpl = createLoopTemplate(db, { name: 'base-loop', steps: ['plan', 'test'] });
+      updateLoopTemplate(db, loopTpl.id, { steps: ['plan', 'lint', 'test'], summary: 'Added lint' });
       seedWavePlan(db);
 
       const { stdout, stdin, getOutput } = makeInkStreams(110, 28);
       const runPromise = runInkCockpit({ db, workspace, tab: 'config', stdout, stdin });
 
-      // Sections: links(0) -> h wraps to plans(8) -> h memories(7) -> h postmortems(6) -> h loops(5)
+      // Sections: links(0) -> h wraps to plans(8) -> h memories(7) -> h playbook(6) -> h loops(5)
       sendKeys(stdin, [
         'h', // links -> plans (read-only)
         'a', // blocked: Plans are read-only
         'h', // plans -> memories
-        'h', // memories -> postmortems
-        'v', // evaluate postmortem
-        'h', // postmortems -> loops
+        'h', // memories -> playbook
+        'v', // retire playbook entry
+        'h', // playbook -> loops
+        'v', // open Revisions pane for base-loop (cursor on r2)
+        'j', // move cursor to r1
+        '\r', // restore r1 -> creates r3
         'a', // open Add Loop form
         'c',
         'i',
@@ -330,12 +360,15 @@ describe('ui/views/config (CONFIG_SECTIONS, loadConfigData, ConfigView)', () => 
 
       await runPromise;
 
-      const updatedPm = getPostmortem(db, pm.id);
-      assert.equal(updatedPm.status, 'evaluated');
+      const updatedEntry = getEntry(db, entry.id);
+      assert.equal(updatedEntry.status, 'retired');
 
       const loops = listLoopTemplates(db);
-      assert.equal(loops.length, 1);
-      assert.equal(loops[0].name, 'ci');
+      assert.equal(loops.length, 2);
+      const restoredBase = loops.find((l) => l.name === 'base-loop');
+      assert.equal(restoredBase.revision, 3);
+      assert.deepStrictEqual(restoredBase.steps, ['plan', 'test']);
+      assert.ok(loops.some((l) => l.name === 'ci'));
 
       const out = getOutput();
       assert.match(out, /Ship v2/);

@@ -6,15 +6,18 @@ import {
   deleteLoopTemplate,
   ensureLoopsSchema,
   getLoopTemplate,
+  listLoopRevisions,
+  restoreLoopRevision,
   updateLoopTemplate,
 } from '../src/infra/db/loops.mjs';
 import { deleteMemory, ensureMemoriesSchema, upsertMemory } from '../src/infra/db/memories.mjs';
 import {
-  createPostmortem,
-  deletePostmortem,
-  ensurePostmortemsSchema,
-  updatePostmortem,
-} from '../src/infra/db/postmortems.mjs';
+  addEntry,
+  ensurePlaybookSchema,
+  migratePostmortemsToPlaybook,
+  retireEntry,
+  updateEntry,
+} from '../src/infra/db/playbook.mjs';
 import { addTask, deleteTask, updateTask } from '../src/infra/db/tasks.mjs';
 
 const VALID_SECTIONS = new Set([
@@ -24,7 +27,7 @@ const VALID_SECTIONS = new Set([
   'reminders',
   'settings',
   'loops',
-  'postmortems',
+  'playbook',
   'memories',
   'plans',
   'jobs',
@@ -260,15 +263,24 @@ export function fieldsFor(section, item = null) {
         { key: 'hardStops', label: 'Hard stops', value: formatListField(item?.hardStops) },
       ];
 
-    case 'postmortems':
+    case 'playbook':
       return [
         { key: 'title', label: 'Title', value: item?.title ? String(item.title) : '' },
-        { key: 'kind', label: 'Kind', value: item?.kind ? String(item.kind) : 'postmortem' },
+        { key: 'kind', label: 'Kind', value: item?.kind ? String(item.kind) : 'rule' },
         { key: 'status', label: 'Status', value: item?.status ? String(item.status) : 'active' },
-        { key: 'summary', label: 'Summary', value: item?.summary ? String(item.summary) : '' },
-        { key: 'lesson', label: 'Lesson', value: item?.lesson ? String(item.lesson) : '' },
+        {
+          key: 'body',
+          label: 'Body',
+          value:
+            item?.body != null
+              ? String(item.body)
+              : item?.content != null
+                ? String(item.content)
+                : '',
+        },
         { key: 'project', label: 'Project', value: item?.project ? String(item.project) : '' },
         { key: 'repo', label: 'Repo', value: item?.repo ? String(item.repo) : '' },
+        { key: 'stepKey', label: 'Step key', value: item?.stepKey ? String(item.stepKey) : '' },
         {
           key: 'goalId',
           label: 'Goal ID',
@@ -652,39 +664,45 @@ export function saveItem(ctx, section, item, values) {
       return updated;
     }
 
-    case 'postmortems': {
+    case 'playbook': {
       assertDb(db);
-      ensurePostmortemsSchema(db);
+      ensurePlaybookSchema(db);
+      migratePostmortemsToPlaybook(db);
       if (!item) {
-        return createPostmortem(db, {
+        return addEntry(db, {
           title: values.title,
-          kind: values.kind != null && String(values.kind).trim() !== '' ? values.kind : 'postmortem',
+          kind: values.kind != null && String(values.kind).trim() !== '' ? values.kind : 'rule',
           status: values.status != null && String(values.status).trim() !== '' ? values.status : 'active',
-          summary: values.summary ?? '',
-          lesson: values.lesson ?? '',
+          body: values.body ?? values.content ?? values.text ?? '',
           project: values.project ?? null,
           repo: values.repo ?? null,
+          stepKey: values.stepKey ?? values.step_key ?? null,
           goalId: values.goalId ?? null,
           loopId: values.loopId ?? null,
+          retiredReason: values.retiredReason ?? null,
         });
       }
 
       if (item.id == null) {
-        throw new Error('Existing postmortem item must have an id');
+        throw new Error('Existing playbook item must have an id');
       }
       const patch = {};
       if (values.title !== undefined) patch.title = values.title;
       if (values.kind !== undefined) patch.kind = values.kind;
       if (values.status !== undefined) patch.status = values.status;
-      if (values.summary !== undefined) patch.summary = values.summary;
-      if (values.lesson !== undefined) patch.lesson = values.lesson;
+      if (values.body !== undefined) patch.body = values.body;
+      else if (values.content !== undefined) patch.body = values.content;
+      else if (values.text !== undefined) patch.body = values.text;
       if (values.project !== undefined) patch.project = values.project;
       if (values.repo !== undefined) patch.repo = values.repo;
+      if (values.stepKey !== undefined) patch.stepKey = values.stepKey;
+      else if (values.step_key !== undefined) patch.stepKey = values.step_key;
       if (values.goalId !== undefined) patch.goalId = values.goalId;
       if (values.loopId !== undefined) patch.loopId = values.loopId;
-      const updated = updatePostmortem(db, item.id, patch);
+      if (values.retiredReason !== undefined) patch.retiredReason = values.retiredReason;
+      const updated = updateEntry(db, item.id, patch);
       if (!updated) {
-        throw new Error(`Postmortem #${item.id} not found`);
+        throw new Error(`Playbook entry #${item.id} not found`);
       }
       return updated;
     }
@@ -875,18 +893,18 @@ export function saveItem(ctx, section, item, values) {
 }
 
 /**
- * Evaluates a postmortem item, transitioning its status to `'evaluated'` and
- * optionally updating `lesson` or `summary`.
+ * Retires a playbook item, transitioning its status to `'retired'` and
+ * optionally recording `reason` (`retiredReason`).
  *
  * @param {{ db?: import('node:sqlite').DatabaseSync }} ctx
- * @param {'postmortems'} section
+ * @param {'playbook'} section
  * @param {Record<string, any>} item
- * @param {{ lesson?: string, summary?: string }} [values]
+ * @param {{ reason?: string, retiredReason?: string }} [values]
  */
-export function evaluateItem(ctx, section, item, values = {}) {
+export function retireItem(ctx, section, item, values = {}) {
   assertSection(section);
-  if (section !== 'postmortems') {
-    throw new Error(`Evaluate is only supported for postmortems (got: ${section})`);
+  if (section !== 'playbook') {
+    throw new Error(`Retire is only supported for playbook (got: ${section})`);
   }
   if (!ctx || typeof ctx !== 'object') {
     throw new Error('Context { db } is required');
@@ -894,17 +912,75 @@ export function evaluateItem(ctx, section, item, values = {}) {
   assertDb(ctx.db);
   assertItemObject(item, 'Item');
   if (item.id == null) {
-    throw new Error('Postmortem item must have an id');
+    throw new Error('Playbook item must have an id');
   }
-  ensurePostmortemsSchema(ctx.db);
-  const patch = { status: 'evaluated' };
-  if (values?.lesson !== undefined) patch.lesson = values.lesson;
-  if (values?.summary !== undefined) patch.summary = values.summary;
-  const updated = updatePostmortem(ctx.db, item.id, patch);
+  ensurePlaybookSchema(ctx.db);
+  const reason =
+    values?.reason !== undefined
+      ? values.reason
+      : values?.retiredReason !== undefined
+        ? values.retiredReason
+        : undefined;
+  const updated = retireEntry(ctx.db, item.id, reason !== undefined ? { reason } : undefined);
   if (!updated) {
-    throw new Error(`Postmortem #${item.id} not found`);
+    throw new Error(`Playbook entry #${item.id} not found`);
   }
   return updated;
+}
+
+/**
+ * Lists saved revisions for a loop template.
+ *
+ * @param {{ db?: import('node:sqlite').DatabaseSync }} ctx
+ * @param {Record<string, any> | number | string} loop
+ * @param {{ limit?: number }} [opts]
+ */
+export function listRevisions(ctx, loop, opts = {}) {
+  if (!ctx || typeof ctx !== 'object') {
+    throw new Error('Context { db } is required');
+  }
+  assertDb(ctx.db);
+  ensureLoopsSchema(ctx.db);
+  const key =
+    loop && typeof loop === 'object' ? (loop.id ?? loop.name) : loop;
+  if (key == null || String(key).trim() === '') {
+    throw new Error('Loop item must have an id or name');
+  }
+  const tpl = getLoopTemplate(ctx.db, key);
+  if (!tpl) {
+    throw new Error(`Loop "${key}" not found`);
+  }
+  return listLoopRevisions(ctx.db, tpl.id, opts);
+}
+
+/**
+ * Restores a loop template to an earlier saved revision.
+ *
+ * @param {{ db?: import('node:sqlite').DatabaseSync }} ctx
+ * @param {Record<string, any> | number | string} loop
+ * @param {number | string} revision
+ * @param {{ summary?: string }} [opts]
+ */
+export function restoreRevision(ctx, loop, revision, opts = {}) {
+  if (!ctx || typeof ctx !== 'object') {
+    throw new Error('Context { db } is required');
+  }
+  assertDb(ctx.db);
+  ensureLoopsSchema(ctx.db);
+  const key =
+    loop && typeof loop === 'object' ? (loop.id ?? loop.name) : loop;
+  if (key == null || String(key).trim() === '') {
+    throw new Error('Loop item must have an id or name');
+  }
+  const tpl = getLoopTemplate(ctx.db, key);
+  if (!tpl) {
+    throw new Error(`Loop "${key}" not found`);
+  }
+  const restored = restoreLoopRevision(ctx.db, tpl.id, revision, opts);
+  if (!restored) {
+    throw new Error(`Revision ${revision} not found for loop "${tpl.name}"`);
+  }
+  return restored;
 }
 
 /**
@@ -988,14 +1064,14 @@ export function deleteItem(ctx, section, item) {
       return { id: item.id };
     }
 
-    case 'postmortems': {
+    case 'playbook': {
       if (item.id == null) {
-        throw new Error('Postmortem item must have an id');
+        throw new Error('Playbook item must have an id');
       }
-      ensurePostmortemsSchema(ctx.db);
-      const ok = deletePostmortem(ctx.db, item.id);
-      if (!ok) {
-        throw new Error(`Postmortem #${item.id} not found`);
+      ensurePlaybookSchema(ctx.db);
+      const info = ctx.db.prepare('DELETE FROM playbook_entries WHERE id = ?1').run(Number(item.id));
+      if (info.changes !== 1) {
+        throw new Error(`Playbook entry #${item.id} not found`);
       }
       return { id: item.id };
     }

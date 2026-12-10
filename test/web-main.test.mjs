@@ -1154,7 +1154,7 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
           settings: [],
           notes: [],
           reminders: [],
-          postmortems: [],
+          playbook: [],
           memories: [],
           plans: [],
         });
@@ -1267,7 +1267,7 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
           settings: [],
           notes: [],
           reminders: [],
-          postmortems: [],
+          playbook: [],
           memories: [],
           plans: [],
         });

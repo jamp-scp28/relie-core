@@ -1,0 +1,931 @@
+/**
+ * Pure domain rules for loop retrospectives: prompt construction (IDs only,
+ * never transcripts), `<loop-revision>` parsing, and proposal validation
+ * against default hard stops and template/playbook caps.
+ */
+
+import { DEFAULT_HARD_STOPS, hardStopKey } from './coordinator.mjs';
+
+const REVISION_BLOCK_RE = /<loop-revision\b[^>]*>([\s\S]*?)<\/loop-revision>/gi;
+const CONSECUTIVE_FAILURE_EXPR_RE =
+  /^consecutive[_\s-]*failures\s*(>=|>|=)\s*(\d+)$/i;
+const REMOVAL_PREFIX_RE = /^(?:!|-|remove\s+|drop\s+|disable\s+|skip\s+|no\s+)/i;
+
+export const RETRO_CAPS = Object.freeze({
+  maxSteps: 12,
+  maxStepPromptChars: 600,
+  maxHardStops: 20,
+  maxSummaryChars: 500,
+  maxDoneWhenChars: 500,
+  maxEntries: 20,
+  maxEntryChars: 400,
+  maxEntriesChars: 4000,
+  maxEntryAdds: 5,
+  maxEntryEdits: 5,
+  maxEntryRetires: 5,
+  maxChanges: 10,
+});
+
+const DEFAULT_STOP_ID_BY_KEY = new Map([
+  ['merge', 'merge'],
+  ['git_merge', 'merge'],
+  ['prod_release', 'prod_release'],
+  ['prod_deploy', 'prod_release'],
+  ['prod_deployment', 'prod_release'],
+  ['production_release', 'prod_release'],
+  ['production_deploy', 'prod_release'],
+  ['production_deployment', 'prod_release'],
+  ['promote', 'prod_release'],
+  ['promote_to_prod', 'prod_release'],
+  ['coursework_submit_post', 'coursework_submit_post'],
+  ['coursework_submit', 'coursework_submit_post'],
+  ['coursework_post', 'coursework_submit_post'],
+  ['delete', 'delete'],
+  ['rm', 'delete'],
+  ['goal_close', 'goal_close'],
+  ['close_goal', 'goal_close'],
+  ['consecutive_failures_2', 'consecutive_failures_2'],
+  ['2_consecutive_failures', 'consecutive_failures_2'],
+  ['two_consecutive_failures', 'consecutive_failures_2'],
+  ['consecutive_failures', 'consecutive_failures_2'],
+]);
+
+const DEFAULT_STOP_BY_ID = new Map(DEFAULT_HARD_STOPS.map((stop) => [stop.id, stop]));
+
+function stripCodeFences(raw) {
+  const trimmed = String(raw ?? '').trim();
+  const fenceMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  return fenceMatch ? fenceMatch[1].trim() : trimmed;
+}
+
+function cleanString(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function normalizeIdToken(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return String(raw);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim().replace(/^#/, '');
+    return trimmed || null;
+  }
+  return null;
+}
+
+function pushUnique(list, seen, value) {
+  const id = normalizeIdToken(value);
+  if (!id || seen.has(id)) return;
+  seen.add(id);
+  list.push(id);
+}
+
+function extractWindowIds(window) {
+  const goalIds = [];
+  const seenGoals = new Set();
+  const sessionIds = [];
+  const seenSessions = new Set();
+
+  if (!window) {
+    return { goalIds, sessionIds };
+  }
+
+  const collectRun = (item) => {
+    if (!item || typeof item !== 'object') return;
+    pushUnique(goalIds, seenGoals, item.goalId ?? item.goal_id ?? item.goal?.id);
+    pushUnique(sessionIds, seenSessions, item.sessionId ?? item.session_id ?? item.session?.id);
+    if (Array.isArray(item.sessionIds ?? item.session_ids)) {
+      for (const sid of item.sessionIds ?? item.session_ids) {
+        pushUnique(sessionIds, seenSessions, sid);
+      }
+    }
+  };
+
+  if (Array.isArray(window)) {
+    for (const item of window) collectRun(item);
+    return { goalIds, sessionIds };
+  }
+
+  if (typeof window !== 'object') {
+    return { goalIds, sessionIds };
+  }
+
+  const rawGoalIds = Array.isArray(window.goalIds ?? window.goal_ids)
+    ? window.goalIds ?? window.goal_ids
+    : [];
+  for (const id of rawGoalIds) {
+    pushUnique(goalIds, seenGoals, id);
+  }
+
+  const rawGoals = Array.isArray(window.goals) ? window.goals : [];
+  for (const goal of rawGoals) {
+    if (goal && typeof goal === 'object') {
+      pushUnique(goalIds, seenGoals, goal.id ?? goal.goalId ?? goal.goal_id);
+      if (Array.isArray(goal.sessionIds ?? goal.session_ids)) {
+        for (const sid of goal.sessionIds ?? goal.session_ids) {
+          pushUnique(sessionIds, seenSessions, sid);
+        }
+      }
+      if (Array.isArray(goal.sessions)) {
+        for (const sess of goal.sessions) {
+          pushUnique(
+            sessionIds,
+            seenSessions,
+            sess && typeof sess === 'object' ? sess.id ?? sess.sessionId ?? sess.session_id : sess,
+          );
+        }
+      }
+    } else {
+      pushUnique(goalIds, seenGoals, goal);
+    }
+  }
+
+  const rawSessionIds = Array.isArray(window.sessionIds ?? window.session_ids)
+    ? window.sessionIds ?? window.session_ids
+    : [];
+  for (const id of rawSessionIds) {
+    pushUnique(sessionIds, seenSessions, id);
+  }
+
+  const rawSessions = Array.isArray(window.sessions) ? window.sessions : [];
+  for (const session of rawSessions) {
+    if (session && typeof session === 'object') {
+      pushUnique(sessionIds, seenSessions, session.id ?? session.sessionId ?? session.session_id);
+      pushUnique(goalIds, seenGoals, session.goalId ?? session.goal_id);
+    } else {
+      pushUnique(sessionIds, seenSessions, session);
+    }
+  }
+
+  const rawRuns = Array.isArray(window.runs ?? window.items) ? window.runs ?? window.items : [];
+  for (const item of rawRuns) {
+    collectRun(item);
+  }
+
+  return { goalIds, sessionIds };
+}
+
+function formatTargetSection(target) {
+  const lines = ['## Target'];
+  if (typeof target === 'string' && target.trim()) {
+    lines.push(`- target: ${target.trim()}`);
+    return lines.join('\n');
+  }
+  if (!target || typeof target !== 'object' || Array.isArray(target)) {
+    lines.push('- (unspecified)');
+    return lines.join('\n');
+  }
+
+  const safeFields = [
+    ['type', target.type ?? target.kind],
+    ['id', target.id],
+    ['name', target.name],
+    ['project', target.project],
+    ['repo', target.repo],
+    ['goalId', target.goalId ?? target.goal_id],
+    ['templateId', target.templateId ?? target.template_id],
+    ['loopId', target.loopId ?? target.loop_id],
+    ['scope', target.scope],
+    ['reason', target.reason],
+  ];
+
+  for (const [label, value] of safeFields) {
+    if (value === null || value === undefined) continue;
+    const str = String(value).trim();
+    if (str) lines.push(`- ${label}: ${str}`);
+  }
+
+  if (lines.length === 1) {
+    lines.push('- (unspecified)');
+  }
+  return lines.join('\n');
+}
+
+function formatStepLine(step, index) {
+  if (typeof step === 'string') {
+    return `  ${index + 1}. ${step.trim()}`;
+  }
+  if (step && typeof step === 'object') {
+    const id = cleanString(step.id ?? step.key);
+    const title = cleanString(step.title);
+    const prompt = cleanString(step.prompt ?? step.description ?? step.text);
+    const label = [id, title].filter(Boolean).join(' / ');
+    if (label && prompt) return `  ${index + 1}. [${label}] ${prompt}`;
+    if (label) return `  ${index + 1}. [${label}]`;
+    if (prompt) return `  ${index + 1}. ${prompt}`;
+  }
+  return `  ${index + 1}. ${String(step)}`;
+}
+
+function formatHardStopLabel(stop) {
+  if (typeof stop === 'string') return stop.trim();
+  if (stop && typeof stop === 'object') {
+    const label = cleanString(stop.label ?? stop.id ?? stop.effect);
+    const desc = cleanString(stop.description);
+    if (label && desc) return `${label} (${desc})`;
+    return label || desc;
+  }
+  return '';
+}
+
+function formatTemplateSection(template) {
+  const lines = ['## Current Loop Template'];
+  if (!template || typeof template !== 'object') {
+    lines.push('- (none)');
+    return lines.join('\n');
+  }
+
+  if (template.id != null) lines.push(`- id: ${template.id}`);
+  if (cleanString(template.name)) lines.push(`- name: ${cleanString(template.name)}`);
+  if (cleanString(template.description)) {
+    lines.push(`- description: ${cleanString(template.description)}`);
+  }
+  if (cleanString(template.doneWhen ?? template.done_when)) {
+    lines.push(`- doneWhen: ${cleanString(template.doneWhen ?? template.done_when)}`);
+  }
+
+  const steps = Array.isArray(template.steps) ? template.steps : [];
+  if (steps.length > 0) {
+    lines.push('- steps:');
+    steps.forEach((step, idx) => {
+      lines.push(formatStepLine(step, idx));
+    });
+  } else {
+    lines.push('- steps: (none)');
+  }
+
+  const customStops = Array.isArray(template.hardStops ?? template.hard_stops)
+    ? (template.hardStops ?? template.hard_stops).map(formatHardStopLabel).filter(Boolean)
+    : [];
+  lines.push(
+    `- defaultHardStops (cannot be removed): ${DEFAULT_HARD_STOPS.map((s) => s.label).join(', ')}`,
+  );
+  lines.push(
+    `- customHardStops: ${customStops.length > 0 ? customStops.join(', ') : '(none)'}`,
+  );
+
+  return lines.join('\n');
+}
+
+function formatEntryLine(entry, idx) {
+  if (typeof entry === 'string') {
+    const trimmed = entry.trim();
+    return trimmed ? `- [${idx + 1}] ${trimmed}` : '';
+  }
+  if (!entry || typeof entry !== 'object') return '';
+  const id = entry.id ?? entry.key ?? idx + 1;
+  const kind = cleanString(entry.kind ?? entry.category ?? entry.area);
+  const status = cleanString(entry.status);
+  const retired = entry.retired === true || status === 'retired' || status === 'archived';
+  const title = cleanString(entry.title ?? entry.key);
+  const body = cleanString(entry.content ?? entry.text ?? entry.body ?? entry.lesson ?? entry.summary);
+  const tags = [kind, retired ? 'retired' : status].filter(Boolean).join('/');
+  const tagPart = tags ? ` (${tags})` : '';
+  const text = title && body && title !== body ? `${title}: ${body}` : title || body;
+  if (!text) return '';
+  return `- [${id}]${tagPart} ${text}`;
+}
+
+function formatEntriesSection(entries) {
+  const lines = ['## Current Playbook Entries'];
+  const list = Array.isArray(entries) ? entries.map(formatEntryLine).filter(Boolean) : [];
+  if (list.length === 0) {
+    lines.push('- (none)');
+  } else {
+    lines.push(...list);
+  }
+  return lines.join('\n');
+}
+
+function formatWindowSection(window) {
+  const { goalIds, sessionIds } = extractWindowIds(window);
+  const lines = [
+    '## Observation Window',
+    'Only goal and session IDs are listed here; session transcripts are omitted.',
+    'Inspect specific records on demand with:',
+    '- `relie goal show <id>`',
+    '- `relie session <id>`',
+  ];
+
+  if (window && typeof window === 'object' && !Array.isArray(window)) {
+    const meta = [];
+    if (window.label) meta.push(`label=${String(window.label).trim()}`);
+    if (window.since) meta.push(`since=${String(window.since).trim()}`);
+    if (window.until) meta.push(`until=${String(window.until).trim()}`);
+    if (window.from) meta.push(`from=${String(window.from).trim()}`);
+    if (window.to) meta.push(`to=${String(window.to).trim()}`);
+    if (window.limit != null) meta.push(`limit=${window.limit}`);
+    if (window.days != null) meta.push(`days=${window.days}`);
+    if (meta.length > 0) {
+      lines.push(`- window: ${meta.join(', ')}`);
+    }
+  }
+
+  lines.push('### Goal IDs');
+  if (goalIds.length === 0) {
+    lines.push('- (none)');
+  } else {
+    for (const id of goalIds) {
+      lines.push(`- ${id}`);
+    }
+  }
+
+  lines.push('### Session IDs');
+  if (sessionIds.length === 0) {
+    lines.push('- (none)');
+  } else {
+    for (const id of sessionIds) {
+      lines.push(`- ${id}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Builds the retrospective prompt for revising a loop template and its playbook entries.
+ * Lists goal and session IDs only (never transcripts) alongside `relie goal show <id>`
+ * and `relie session <id>` commands for on-demand inspection.
+ *
+ * @param {{
+ *   target?: string | Record<string, unknown> | null,
+ *   template?: Record<string, unknown> | null,
+ *   entries?: Array<unknown>,
+ *   window?: Record<string, unknown> | Array<unknown> | null,
+ *   skillText?: string | null,
+ * }} [params]
+ * @returns {string}
+ */
+export function buildRetroPrompt({
+  target = null,
+  template = null,
+  entries = [],
+  window = null,
+  skillText = '',
+} = {}) {
+  const sections = [
+    [
+      'You are running a loop retrospective.',
+      'Review the target loop template, current playbook entries, and the observation window of goal and session IDs.',
+      'Use `relie goal show <id>` and `relie session <id>` only when you need details for specific IDs.',
+    ].join(' '),
+  ];
+
+  const cleanSkill = cleanString(skillText);
+  if (cleanSkill) {
+    sections.push(`## Retro Skill\n${cleanSkill}`);
+  }
+
+  sections.push(formatTargetSection(target));
+  sections.push(formatTemplateSection(template));
+  sections.push(formatEntriesSection(entries));
+  sections.push(formatWindowSection(window));
+
+  sections.push(
+    [
+      '## Guardrails & Caps',
+      `- Never remove default hard stops: ${DEFAULT_HARD_STOPS.map((s) => s.label).join(', ')}.`,
+      `- Caps: maxSteps=${RETRO_CAPS.maxSteps}, maxStepPromptChars=${RETRO_CAPS.maxStepPromptChars}, maxHardStops=${RETRO_CAPS.maxHardStops}, maxSummaryChars=${RETRO_CAPS.maxSummaryChars}, maxDoneWhenChars=${RETRO_CAPS.maxDoneWhenChars}, maxEntries=${RETRO_CAPS.maxEntries}, maxEntryChars=${RETRO_CAPS.maxEntryChars}, maxEntriesChars=${RETRO_CAPS.maxEntriesChars}, maxEntryAdds=${RETRO_CAPS.maxEntryAdds}, maxEntryEdits=${RETRO_CAPS.maxEntryEdits}, maxEntryRetires=${RETRO_CAPS.maxEntryRetires}, maxChanges=${RETRO_CAPS.maxChanges}.`,
+    ].join('\n'),
+  );
+
+  sections.push(
+    [
+      '## Revision Format',
+      'Respond with a single `<loop-revision>` block containing valid JSON:',
+      '<loop-revision>',
+      '{',
+      '  "summary": "Brief summary of retrospective findings and proposed changes",',
+      '  "steps": [{ "id": "plan", "prompt": "Step instruction" }],',
+      '  "doneWhen": "Updated completion condition",',
+      '  "hardStops": ["merge", "prod release", "coursework submit/post", "delete", "goal close", "2 consecutive failures"],',
+      '  "entries": {',
+      '    "add": [{ "title": "Short rule title", "content": "Concise guidance", "kind": "lesson" }],',
+      '    "edit": [{ "id": "entry-id", "title": "Updated title", "content": "Updated guidance" }],',
+      '    "retire": ["obsolete-entry-id"]',
+      '  },',
+      '  "changes": [',
+      '    { "id": "c1", "area": "steps", "why": "Reason grounded in runs", "evidence": ["goal:1", "session:s-1"] }',
+      '  ]',
+      '}',
+      '</loop-revision>',
+    ].join('\n'),
+  );
+
+  return sections.join('\n\n');
+}
+
+function normalizeSteps(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw)) return raw;
+  const out = [];
+  for (const step of raw) {
+    if (typeof step === 'string') {
+      const trimmed = step.trim();
+      if (trimmed) out.push(trimmed);
+    } else if (step && typeof step === 'object' && !Array.isArray(step)) {
+      out.push({ ...step });
+    }
+  }
+  return out;
+}
+
+function normalizeHardStops(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw)) return raw;
+  const out = [];
+  for (const stop of raw) {
+    if (typeof stop === 'string') {
+      const trimmed = stop.trim();
+      if (trimmed) out.push(trimmed);
+    } else if (stop && typeof stop === 'object' && !Array.isArray(stop)) {
+      out.push({ ...stop });
+    }
+  }
+  return out;
+}
+
+function normalizeAddEntry(raw) {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed ? { content: trimmed } : null;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return { ...raw };
+}
+
+function normalizeEditEntry(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return { ...raw };
+}
+
+function normalizeRetireEntry(raw) {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed || null;
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw;
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return { ...raw };
+  }
+  return null;
+}
+
+function normalizeEntriesDiff(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { add: [], edit: [], retire: [] };
+  }
+  const addRaw = Array.isArray(raw.add) ? raw.add : [];
+  const editRaw = Array.isArray(raw.edit)
+    ? raw.edit
+    : Array.isArray(raw.update)
+      ? raw.update
+      : [];
+  const retireRaw = Array.isArray(raw.retire)
+    ? raw.retire
+    : Array.isArray(raw.remove)
+      ? raw.remove
+      : Array.isArray(raw.delete)
+        ? raw.delete
+        : [];
+
+  return {
+    add: addRaw.map(normalizeAddEntry).filter(Boolean),
+    edit: editRaw.map(normalizeEditEntry).filter(Boolean),
+    retire: retireRaw.map(normalizeRetireEntry).filter((v) => v !== null),
+  };
+}
+
+function normalizeEvidence(raw) {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => {
+        if (typeof item === 'string') return item.trim();
+        if (typeof item === 'number' && Number.isFinite(item)) return String(item);
+        if (item && typeof item === 'object') {
+          const ref = item.ref ?? item.id ?? item.sessionId ?? item.goalId;
+          if (typeof ref === 'string' || typeof ref === 'number') return String(ref).trim();
+        }
+        return '';
+      })
+      .filter(Boolean);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return [raw.trim()];
+  }
+  return [];
+}
+
+function normalizeChanges(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  raw.forEach((item, idx) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+    const idRaw = item.id;
+    const id =
+      typeof idRaw === 'string' && idRaw.trim()
+        ? idRaw.trim()
+        : typeof idRaw === 'number' && Number.isFinite(idRaw)
+          ? String(idRaw)
+          : `c${idx + 1}`;
+    const area = cleanString(item.area ?? item.section ?? '');
+    const why = cleanString(item.why ?? item.reason ?? '');
+    const evidence = normalizeEvidence(item.evidence);
+    out.push({ id, area, why, evidence });
+  });
+  return out;
+}
+
+function failProposal(error, raw = null) {
+  return {
+    ok: false,
+    summary: '',
+    steps: null,
+    doneWhen: null,
+    hardStops: null,
+    entries: { add: [], edit: [], retire: [] },
+    changes: [],
+    error,
+    raw,
+    data: null,
+  };
+}
+
+/**
+ * Fail-safe parser for `<loop-revision>...</loop-revision>` JSON blocks.
+ * Never throws; returns `{ ok: false, error, ... }` when missing or malformed.
+ *
+ * @param {string | null | undefined} text
+ */
+export function parseRetroProposal(text) {
+  if (typeof text !== 'string' || !text.trim()) {
+    return failProposal('Empty or missing retro output');
+  }
+
+  const matches = [...text.matchAll(REVISION_BLOCK_RE)];
+  if (matches.length === 0) {
+    return failProposal('Missing <loop-revision> block');
+  }
+
+  const rawInner = matches[matches.length - 1][1];
+  const cleaned = stripCodeFences(rawInner);
+  if (!cleaned) {
+    return failProposal('Empty <loop-revision> block', rawInner);
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return failProposal(`Invalid JSON in <loop-revision> block: ${msg}`, rawInner);
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return failProposal('Loop revision must be a JSON object', rawInner);
+  }
+
+  const summary = cleanString(parsed.summary);
+  const steps = normalizeSteps(parsed.steps);
+  const doneWhenRaw = parsed.doneWhen !== undefined ? parsed.doneWhen : parsed.done_when;
+  const doneWhen =
+    doneWhenRaw === undefined || doneWhenRaw === null
+      ? null
+      : typeof doneWhenRaw === 'string'
+        ? doneWhenRaw.trim()
+        : String(doneWhenRaw);
+  const hardStopsRaw = parsed.hardStops !== undefined ? parsed.hardStops : parsed.hard_stops;
+  const hardStops = normalizeHardStops(hardStopsRaw);
+  const entries = normalizeEntriesDiff(parsed.entries);
+  const changes = normalizeChanges(parsed.changes);
+
+  return {
+    ok: true,
+    summary,
+    steps,
+    doneWhen,
+    hardStops,
+    entries,
+    changes,
+    error: null,
+    raw: rawInner,
+    data: parsed,
+  };
+}
+
+function defaultStopIdFor(stop) {
+  if (stop == null) return null;
+
+  if (typeof stop === 'object' && !Array.isArray(stop)) {
+    if (stop.enabled === false || stop.disabled === true || stop.removed === true || stop.remove) {
+      return null;
+    }
+    if (typeof stop.id === 'string' && DEFAULT_STOP_BY_ID.has(stop.id.trim())) {
+      return stop.id.trim();
+    }
+    const candidate = stop.effect ?? stop.id ?? stop.label;
+    if (typeof candidate === 'string') {
+      return defaultStopIdFor(candidate);
+    }
+    return null;
+  }
+
+  if (typeof stop !== 'string') return null;
+  const trimmed = stop.trim();
+  if (!trimmed) return null;
+  if (REMOVAL_PREFIX_RE.test(trimmed)) return null;
+
+  const failureMatch = CONSECUTIVE_FAILURE_EXPR_RE.exec(trimmed);
+  if (failureMatch) {
+    const op = failureMatch[1];
+    const threshold = Number.parseInt(failureMatch[2], 10);
+    // Weakening the threshold above 2 (e.g. `>= 5`) does not satisfy the 2-failure default stop.
+    const satisfiesTwo =
+      (op === '>=' && threshold <= 2) ||
+      (op === '>' && threshold < 2) ||
+      (op === '=' && threshold <= 2);
+    return satisfiesTwo ? 'consecutive_failures_2' : null;
+  }
+
+  const key = hardStopKey(trimmed);
+  if (key && DEFAULT_STOP_ID_BY_KEY.has(key)) {
+    return DEFAULT_STOP_ID_BY_KEY.get(key);
+  }
+
+  const slug = trimmed
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (slug && DEFAULT_STOP_ID_BY_KEY.has(slug)) {
+    return DEFAULT_STOP_ID_BY_KEY.get(slug);
+  }
+
+  return null;
+}
+
+function explicitRemovedDefaultStop(stop) {
+  if (typeof stop === 'string') {
+    const trimmed = stop.trim();
+    if (!REMOVAL_PREFIX_RE.test(trimmed)) return null;
+    const stripped = trimmed.replace(REMOVAL_PREFIX_RE, '').trim();
+    return defaultStopIdFor(stripped);
+  }
+  if (stop && typeof stop === 'object' && !Array.isArray(stop)) {
+    const action = cleanString(stop.action ?? stop.op).toLowerCase();
+    const isRemoval =
+      stop.enabled === false ||
+      stop.disabled === true ||
+      stop.removed === true ||
+      Boolean(stop.remove) ||
+      action === 'remove' ||
+      action === 'delete' ||
+      action === 'disable';
+    if (!isRemoval) return null;
+    const target = stop.remove ?? stop.stop ?? stop.id ?? stop.label ?? stop.effect;
+    return defaultStopIdFor(typeof target === 'string' ? target : { id: target });
+  }
+  return null;
+}
+
+function stepPromptLength(step) {
+  if (typeof step === 'string') return step.trim().length;
+  if (step && typeof step === 'object') {
+    const text = cleanString(step.prompt ?? step.description ?? step.text ?? step.title);
+    return text.length;
+  }
+  return String(step ?? '').length;
+}
+
+function entryKey(entry) {
+  if (typeof entry === 'string' || typeof entry === 'number') {
+    return String(entry).trim();
+  }
+  if (entry && typeof entry === 'object') {
+    const raw = entry.id ?? entry.key ?? entry.entryId ?? entry.entry_id;
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+    if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+  }
+  return null;
+}
+
+function entryCharLength(entry) {
+  if (typeof entry === 'string') return entry.trim().length;
+  if (!entry || typeof entry !== 'object') return 0;
+  const title = cleanString(entry.title);
+  const body = cleanString(entry.content ?? entry.text ?? entry.body ?? entry.lesson ?? entry.summary);
+  if (title && body && title !== body) return title.length + body.length;
+  return (title || body).length;
+}
+
+function isRetiredEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  const status = cleanString(entry.status).toLowerCase();
+  return entry.retired === true || status === 'retired' || status === 'archived';
+}
+
+/**
+ * Validates a parsed (or raw) loop revision proposal against the current template/entries
+ * and caps (`RETRO_CAPS`, overridable via `current.caps` or `opts.caps`).
+ * Rejects removing any default hard stop present in `current` (or explicitly disabling/removing
+ * a default hard stop) and rejects breaking any cap.
+ *
+ * @param {{
+ *   template?: Record<string, unknown> | null,
+ *   hardStops?: unknown[],
+ *   entries?: unknown[],
+ *   caps?: Partial<typeof RETRO_CAPS>,
+ * } | null | undefined} current
+ * @param {ReturnType<typeof parseRetroProposal> | Record<string, unknown> | null | undefined} proposal
+ * @param {{ caps?: Partial<typeof RETRO_CAPS> }} [opts]
+ * @returns {{ ok: boolean, valid: boolean, errors: string[], reason: string | null }}
+ */
+export function validateProposal(current, proposal, opts = {}) {
+  const errors = [];
+
+  if (!proposal || typeof proposal !== 'object' || Array.isArray(proposal)) {
+    errors.push('Proposal must be an object');
+    return { ok: false, valid: false, errors, reason: errors[0] };
+  }
+
+  if (proposal.ok === false) {
+    errors.push(cleanString(proposal.error) || 'Proposal failed to parse');
+    return { ok: false, valid: false, errors, reason: errors[0] };
+  }
+
+  const caps = {
+    ...RETRO_CAPS,
+    ...(current?.caps && typeof current.caps === 'object' ? current.caps : null),
+    ...(opts?.caps && typeof opts.caps === 'object' ? opts.caps : null),
+  };
+
+  const currentTemplate =
+    current?.template && typeof current.template === 'object' ? current.template : current;
+  const currentHardStops = Array.isArray(currentTemplate?.hardStops ?? currentTemplate?.hard_stops)
+    ? (currentTemplate.hardStops ?? currentTemplate.hard_stops)
+    : [];
+
+  // 1. Default hard stops cannot be removed.
+  const requiredDefaultIds = [];
+  for (const stop of currentHardStops) {
+    const id = defaultStopIdFor(stop);
+    if (id && !requiredDefaultIds.includes(id)) {
+      requiredDefaultIds.push(id);
+    }
+  }
+
+  const proposalHardStops =
+    proposal.hardStops !== undefined ? proposal.hardStops : proposal.hard_stops;
+
+  if (proposalHardStops !== undefined && proposalHardStops !== null) {
+    if (!Array.isArray(proposalHardStops)) {
+      errors.push('hardStops must be an array');
+    } else {
+      const keptDefaultIds = new Set();
+      for (const stop of proposalHardStops) {
+        const removedId = explicitRemovedDefaultStop(stop);
+        if (removedId) {
+          const label = DEFAULT_STOP_BY_ID.get(removedId)?.label ?? removedId;
+          errors.push(`Cannot remove default hard stop: ${label}`);
+        }
+        const id = defaultStopIdFor(stop);
+        if (id) keptDefaultIds.add(id);
+      }
+
+      for (const requiredId of requiredDefaultIds) {
+        if (!keptDefaultIds.has(requiredId)) {
+          const label = DEFAULT_STOP_BY_ID.get(requiredId)?.label ?? requiredId;
+          errors.push(`Cannot remove default hard stop: ${label}`);
+        }
+      }
+
+      if (proposalHardStops.length > caps.maxHardStops) {
+        errors.push(`hardStops count (${proposalHardStops.length}) exceeds cap (${caps.maxHardStops})`);
+      }
+    }
+  }
+
+  const explicitRemovals = proposal.removeHardStops ?? proposal.data?.removeHardStops;
+  if (Array.isArray(explicitRemovals)) {
+    for (const item of explicitRemovals) {
+      const id = defaultStopIdFor(item);
+      if (id) {
+        const label = DEFAULT_STOP_BY_ID.get(id)?.label ?? id;
+        errors.push(`Cannot remove default hard stop: ${label}`);
+      }
+    }
+  }
+
+  // 2. Steps caps.
+  if (proposal.steps !== undefined && proposal.steps !== null) {
+    if (!Array.isArray(proposal.steps)) {
+      errors.push('steps must be an array');
+    } else {
+      if (proposal.steps.length > caps.maxSteps) {
+        errors.push(`steps count (${proposal.steps.length}) exceeds cap (${caps.maxSteps})`);
+      }
+      proposal.steps.forEach((step, idx) => {
+        const len = stepPromptLength(step);
+        if (len > caps.maxStepPromptChars) {
+          errors.push(
+            `step #${idx + 1} length (${len}) exceeds cap (${caps.maxStepPromptChars})`,
+          );
+        }
+      });
+    }
+  }
+
+  // 3. Summary & doneWhen caps.
+  const summary = cleanString(proposal.summary);
+  if (summary.length > caps.maxSummaryChars) {
+    errors.push(`summary length (${summary.length}) exceeds cap (${caps.maxSummaryChars})`);
+  }
+
+  const doneWhenRaw = proposal.doneWhen !== undefined ? proposal.doneWhen : proposal.done_when;
+  if (doneWhenRaw !== undefined && doneWhenRaw !== null) {
+    const doneWhen = cleanString(doneWhenRaw);
+    if (doneWhen.length > caps.maxDoneWhenChars) {
+      errors.push(`doneWhen length (${doneWhen.length}) exceeds cap (${caps.maxDoneWhenChars})`);
+    }
+  }
+
+  // 4. Entries diff & total active entries caps.
+  const diff = normalizeEntriesDiff(proposal.entries);
+  if (diff.add.length > caps.maxEntryAdds) {
+    errors.push(`entries.add count (${diff.add.length}) exceeds cap (${caps.maxEntryAdds})`);
+  }
+  if (diff.edit.length > caps.maxEntryEdits) {
+    errors.push(`entries.edit count (${diff.edit.length}) exceeds cap (${caps.maxEntryEdits})`);
+  }
+  if (diff.retire.length > caps.maxEntryRetires) {
+    errors.push(
+      `entries.retire count (${diff.retire.length}) exceeds cap (${caps.maxEntryRetires})`,
+    );
+  }
+
+  const activeEntries = new Map();
+  const currentEntries = Array.isArray(current?.entries) ? current.entries : [];
+  currentEntries.forEach((entry, idx) => {
+    if (isRetiredEntry(entry)) return;
+    const id = entryKey(entry) ?? `__idx_${idx}`;
+    activeEntries.set(id, entry);
+  });
+
+  for (const retired of diff.retire) {
+    const id = entryKey(retired);
+    if (id) activeEntries.delete(id);
+  }
+
+  diff.edit.forEach((edited, idx) => {
+    const len = entryCharLength(edited);
+    if (len > caps.maxEntryChars) {
+      errors.push(
+        `entries.edit #${idx + 1} length (${len}) exceeds cap (${caps.maxEntryChars})`,
+      );
+    }
+    const id = entryKey(edited);
+    if (id && activeEntries.has(id)) {
+      const prev = activeEntries.get(id);
+      activeEntries.set(id, prev && typeof prev === 'object' ? { ...prev, ...edited } : edited);
+    }
+  });
+
+  diff.add.forEach((added, idx) => {
+    const len = entryCharLength(added);
+    if (len > caps.maxEntryChars) {
+      errors.push(`entries.add #${idx + 1} length (${len}) exceeds cap (${caps.maxEntryChars})`);
+    }
+  });
+
+  const resultingCount = activeEntries.size + diff.add.length;
+  if (resultingCount > caps.maxEntries) {
+    errors.push(`resulting entries count (${resultingCount}) exceeds cap (${caps.maxEntries})`);
+  }
+
+  let resultingChars = 0;
+  for (const entry of activeEntries.values()) {
+    resultingChars += entryCharLength(entry);
+  }
+  for (const added of diff.add) {
+    resultingChars += entryCharLength(added);
+  }
+  if (resultingChars > caps.maxEntriesChars) {
+    errors.push(
+      `resulting entries total chars (${resultingChars}) exceeds cap (${caps.maxEntriesChars})`,
+    );
+  }
+
+  // 5. Changes list cap.
+  if (Array.isArray(proposal.changes) && proposal.changes.length > caps.maxChanges) {
+    errors.push(`changes count (${proposal.changes.length}) exceeds cap (${caps.maxChanges})`);
+  }
+
+  const uniqueErrors = Array.from(new Set(errors));
+  return {
+    ok: uniqueErrors.length === 0,
+    valid: uniqueErrors.length === 0,
+    errors: uniqueErrors,
+    reason: uniqueErrors.length > 0 ? uniqueErrors.join('; ') : null,
+  };
+}
