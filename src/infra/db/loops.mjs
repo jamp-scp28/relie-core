@@ -3,7 +3,10 @@
  */
 
 const TEMPLATE_COLS =
-  'id, name, description, steps_json, done_when, hard_stops_json, created_at, updated_at';
+  'id, name, description, steps_json, done_when, hard_stops_json, revision, reviewed_until, created_at, updated_at';
+
+const REVISION_COLS =
+  'id, loop_id, revision, name, description, steps_json, done_when, hard_stops_json, summary, origin, retro_id, entries_json, created_at';
 
 const GOAL_LOOP_COLS =
   'goal_id, template_id, coordinator_session_id, current_step, state_json, consecutive_failures, created_at, updated_at';
@@ -60,6 +63,66 @@ function encodeJsonObject(value, fallbackJson) {
   return '{}';
 }
 
+function normalizeOptionalTimestamp(value) {
+  if (value === null || value === undefined) return null;
+  const trimmed = String(value).trim();
+  return trimmed ? trimmed : null;
+}
+
+function normalizeOptionalRetroId(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value)) {
+      throw new Error('Loop revision retroId must be an integer');
+    }
+    return value;
+  }
+  const trimmed = String(value).trim();
+  if (!trimmed) return null;
+  if (/^-?\d+$/.test(trimmed)) return Number(trimmed);
+  return trimmed;
+}
+
+function normalizeOrigin(value, fallback) {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed) return trimmed;
+  }
+  return fallback;
+}
+
+function isNumericId(key) {
+  return (
+    (typeof key === 'number' && Number.isInteger(key)) ||
+    (typeof key === 'string' && /^-?\d+$/.test(key))
+  );
+}
+
+function templateColsSql(db) {
+  const cols = db.prepare('PRAGMA table_info(loop_templates)').all();
+  if (cols.length === 0) return TEMPLATE_COLS;
+  const names = new Set(cols.map((c) => c.name));
+  const rev = names.has('revision') ? 'revision' : '1 AS revision';
+  const revUntil = names.has('reviewed_until') ? 'reviewed_until' : 'NULL AS reviewed_until';
+  return `id, name, description, steps_json, done_when, hard_stops_json, ${rev}, ${revUntil}, created_at, updated_at`;
+}
+
+function withSavepoint(db, name, fn) {
+  db.exec(`SAVEPOINT ${name}`);
+  try {
+    const result = fn();
+    db.exec(`RELEASE SAVEPOINT ${name}`);
+    return result;
+  } catch (err) {
+    try {
+      db.exec(`ROLLBACK TO SAVEPOINT ${name}; RELEASE SAVEPOINT ${name}`);
+    } catch {
+      // Ignore rollback errors if savepoint is no longer active.
+    }
+    throw err;
+  }
+}
+
 function templateFromRow(row) {
   return {
     id: Number(row.id),
@@ -68,9 +131,103 @@ function templateFromRow(row) {
     steps: parseJsonArray(row.steps_json),
     doneWhen: row.done_when ?? '',
     hardStops: parseJsonArray(row.hard_stops_json),
+    revision: Number(row.revision ?? 1),
+    reviewedUntil: row.reviewed_until ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function revisionFromRow(row) {
+  let retroId = null;
+  if (row.retro_id !== null && row.retro_id !== undefined) {
+    if (typeof row.retro_id === 'number') {
+      retroId = row.retro_id;
+    } else if (/^-?\d+$/.test(String(row.retro_id))) {
+      retroId = Number(row.retro_id);
+    } else {
+      retroId = String(row.retro_id);
+    }
+  }
+  return {
+    id: Number(row.id),
+    loopId: Number(row.loop_id),
+    revision: Number(row.revision),
+    name: row.name,
+    description: row.description ?? '',
+    steps: parseJsonArray(row.steps_json),
+    doneWhen: row.done_when ?? '',
+    hardStops: parseJsonArray(row.hard_stops_json),
+    summary: row.summary ?? '',
+    origin: row.origin ?? 'edit',
+    retroId,
+    entries: parseJsonArray(row.entries_json),
+    createdAt: row.created_at,
+  };
+}
+
+function insertRevisionRow(
+  db,
+  {
+    loopId,
+    revision,
+    name,
+    description,
+    stepsJson,
+    doneWhen,
+    hardStopsJson,
+    summary = '',
+    origin = 'manual',
+    retroId = null,
+    entriesJson = '[]',
+    createdAt,
+  },
+) {
+  return db
+    .prepare(
+      `INSERT INTO loop_revisions (
+         loop_id, revision, name, description, steps_json, done_when, hard_stops_json,
+         summary, origin, retro_id, entries_json, created_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+       RETURNING ${REVISION_COLS}`,
+    )
+    .get(
+      Number(loopId),
+      Number(revision),
+      name,
+      String(description ?? ''),
+      stepsJson,
+      String(doneWhen ?? ''),
+      hardStopsJson,
+      String(summary ?? ''),
+      normalizeOrigin(origin, 'manual'),
+      retroId,
+      entriesJson,
+      createdAt,
+    );
+}
+
+function ensureBaselineRevision(db, templateRow, fallbackNow) {
+  const rev = Number(templateRow.revision ?? 1);
+  const exists = db
+    .prepare('SELECT 1 FROM loop_revisions WHERE loop_id = ?1 AND revision = ?2')
+    .get(Number(templateRow.id), rev);
+  if (exists) return;
+
+  insertRevisionRow(db, {
+    loopId: templateRow.id,
+    revision: rev,
+    name: templateRow.name,
+    description: templateRow.description,
+    stepsJson: templateRow.steps_json,
+    doneWhen: templateRow.done_when,
+    hardStopsJson: templateRow.hard_stops_json,
+    summary: '',
+    origin: 'initial',
+    retroId: null,
+    entriesJson: '[]',
+    createdAt: templateRow.updated_at || templateRow.created_at || fallbackNow,
+  });
 }
 
 function goalLoopFromRow(row) {
@@ -87,8 +244,9 @@ function goalLoopFromRow(row) {
 }
 
 /**
- * Ensure `loop_templates` and `goal_loops` tables exist without modifying
+ * Ensure `loop_templates`, `goal_loops`, and `loop_revisions` tables exist without modifying
  * `PRAGMA user_version` (keeping `user_version = 1`).
+ * Adds missing `revision` and `reviewed_until` columns to `loop_templates` via ALTER TABLE.
  * Idempotent: safe to call repeatedly on fresh or existing databases.
  * @param {import('node:sqlite').DatabaseSync} db
  */
@@ -101,6 +259,8 @@ export function ensureLoopsSchema(db) {
       steps_json TEXT NOT NULL DEFAULT '[]',
       done_when TEXT NOT NULL DEFAULT '',
       hard_stops_json TEXT NOT NULL DEFAULT '[]',
+      revision INTEGER NOT NULL DEFAULT 1,
+      reviewed_until TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -118,7 +278,36 @@ export function ensureLoopsSchema(db) {
 
     CREATE INDEX IF NOT EXISTS goal_loops_template
       ON goal_loops(template_id);
+
+    CREATE TABLE IF NOT EXISTS loop_revisions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      loop_id INTEGER NOT NULL REFERENCES loop_templates(id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      steps_json TEXT NOT NULL DEFAULT '[]',
+      done_when TEXT NOT NULL DEFAULT '',
+      hard_stops_json TEXT NOT NULL DEFAULT '[]',
+      summary TEXT NOT NULL DEFAULT '',
+      origin TEXT NOT NULL DEFAULT 'edit',
+      retro_id INTEGER,
+      entries_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      UNIQUE (loop_id, revision)
+    );
+
+    CREATE INDEX IF NOT EXISTS loop_revisions_loop
+      ON loop_revisions(loop_id, revision DESC, id DESC);
   `);
+
+  const cols = db.prepare('PRAGMA table_info(loop_templates)').all();
+  const names = new Set(cols.map((c) => c.name));
+  if (!names.has('revision')) {
+    db.exec('ALTER TABLE loop_templates ADD COLUMN revision INTEGER NOT NULL DEFAULT 1');
+  }
+  if (!names.has('reviewed_until')) {
+    db.exec('ALTER TABLE loop_templates ADD COLUMN reviewed_until TEXT');
+  }
 }
 
 /**
@@ -132,6 +321,7 @@ export function ensureLoopsSchema(db) {
  *   doneWhen?: string,
  *   hardStops?: unknown[],
  *   hardStopsJson?: string,
+ *   reviewedUntil?: string | null,
  *   now?: string,
  * }} input
  */
@@ -145,18 +335,20 @@ export function createLoopTemplate(
     doneWhen = '',
     hardStops,
     hardStopsJson,
+    reviewedUntil = null,
     now = new Date().toISOString(),
   },
 ) {
   const cleanName = requireNonEmpty(name, 'name');
   const encodedSteps = encodeJsonArray(steps, stepsJson);
   const encodedHardStops = encodeJsonArray(hardStops, hardStopsJson);
+  const cleanReviewedUntil = normalizeOptionalTimestamp(reviewedUntil);
 
   const row = db
     .prepare(
       `INSERT INTO loop_templates (
-         name, description, steps_json, done_when, hard_stops_json, created_at, updated_at
-       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+         name, description, steps_json, done_when, hard_stops_json, revision, reviewed_until, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?7)
        RETURNING ${TEMPLATE_COLS}`,
     )
     .get(
@@ -165,6 +357,7 @@ export function createLoopTemplate(
       encodedSteps,
       String(doneWhen ?? ''),
       encodedHardStops,
+      cleanReviewedUntil,
       now,
     );
 
@@ -178,13 +371,11 @@ export function createLoopTemplate(
  * @param {number | string} key
  */
 export function getLoopTemplate(db, key) {
-  const isId =
-    (typeof key === 'number' && Number.isInteger(key)) ||
-    (typeof key === 'string' && /^-?\d+$/.test(key));
-  const row = isId
-    ? db.prepare(`SELECT ${TEMPLATE_COLS} FROM loop_templates WHERE id = ?1`).get(Number(key))
+  const cols = templateColsSql(db);
+  const row = isNumericId(key)
+    ? db.prepare(`SELECT ${cols} FROM loop_templates WHERE id = ?1`).get(Number(key))
     : db
-        .prepare(`SELECT ${TEMPLATE_COLS} FROM loop_templates WHERE name = ?1 COLLATE NOCASE`)
+        .prepare(`SELECT ${cols} FROM loop_templates WHERE name = ?1 COLLATE NOCASE`)
         .get(String(key));
   return row ? templateFromRow(row) : null;
 }
@@ -194,14 +385,16 @@ export function getLoopTemplate(db, key) {
  * @param {import('node:sqlite').DatabaseSync} db
  */
 export function listLoopTemplates(db) {
+  const cols = templateColsSql(db);
   return db
-    .prepare(`SELECT ${TEMPLATE_COLS} FROM loop_templates ORDER BY name COLLATE NOCASE ASC, id ASC`)
+    .prepare(`SELECT ${cols} FROM loop_templates ORDER BY name COLLATE NOCASE ASC, id ASC`)
     .all()
     .map(templateFromRow);
 }
 
 /**
- * Partially update a loop template by id. Returns the updated template or `null` if not found.
+ * Partially update a loop template by id, bumping `revision` and saving a snapshot
+ * in `loop_revisions`. Returns the updated template or `null` if not found.
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id
  * @param {{
@@ -212,47 +405,273 @@ export function listLoopTemplates(db) {
  *   doneWhen?: string,
  *   hardStops?: unknown[],
  *   hardStopsJson?: string,
+ *   reviewedUntil?: string | null,
+ *   summary?: string,
+ *   origin?: string,
+ *   retroId?: number | string | null,
+ *   entries?: unknown[],
  * }} [patch]
  * @param {string} [now]
  */
 export function updateLoopTemplate(db, id, patch = {}, now = new Date().toISOString()) {
-  const existing = getLoopTemplate(db, id);
-  if (!existing) return null;
+  if (!isNumericId(id)) return null;
 
-  const setClauses = ['updated_at = ?2'];
-  const params = [Number(id), now];
+  return withSavepoint(db, 'loop_template_update', () => {
+    const existingRow = db
+      .prepare(`SELECT ${TEMPLATE_COLS} FROM loop_templates WHERE id = ?1`)
+      .get(Number(id));
+    if (!existingRow) return null;
 
-  const addSet = (col, value) => {
-    params.push(value);
-    setClauses.push(`${col} = ?${params.length}`);
-  };
+    ensureBaselineRevision(db, existingRow, now);
 
-  if (patch.name !== undefined) {
-    addSet('name', requireNonEmpty(patch.name, 'name'));
-  }
-  if (patch.description !== undefined) {
-    addSet('description', String(patch.description ?? ''));
-  }
-  if (patch.steps !== undefined || patch.stepsJson !== undefined) {
-    addSet('steps_json', encodeJsonArray(patch.steps, patch.stepsJson));
-  }
-  if (patch.doneWhen !== undefined) {
-    addSet('done_when', String(patch.doneWhen ?? ''));
-  }
-  if (patch.hardStops !== undefined || patch.hardStopsJson !== undefined) {
-    addSet('hard_stops_json', encodeJsonArray(patch.hardStops, patch.hardStopsJson));
+    const nextRevision = Number(existingRow.revision ?? 1) + 1;
+    const setClauses = ['updated_at = ?2', 'revision = ?3'];
+    const params = [Number(id), now, nextRevision];
+
+    const addSet = (col, value) => {
+      params.push(value);
+      setClauses.push(`${col} = ?${params.length}`);
+    };
+
+    if (patch.name !== undefined) {
+      addSet('name', requireNonEmpty(patch.name, 'name'));
+    }
+    if (patch.description !== undefined) {
+      addSet('description', String(patch.description ?? ''));
+    }
+    if (patch.steps !== undefined || patch.stepsJson !== undefined) {
+      addSet('steps_json', encodeJsonArray(patch.steps, patch.stepsJson));
+    }
+    if (patch.doneWhen !== undefined) {
+      addSet('done_when', String(patch.doneWhen ?? ''));
+    }
+    if (patch.hardStops !== undefined || patch.hardStopsJson !== undefined) {
+      addSet('hard_stops_json', encodeJsonArray(patch.hardStops, patch.hardStopsJson));
+    }
+    if (patch.reviewedUntil !== undefined) {
+      addSet('reviewed_until', normalizeOptionalTimestamp(patch.reviewedUntil));
+    }
+
+    const updatedRow = db
+      .prepare(
+        `UPDATE loop_templates
+         SET ${setClauses.join(', ')}
+         WHERE id = ?1
+         RETURNING ${TEMPLATE_COLS}`,
+      )
+      .get(...params);
+
+    if (!updatedRow) return null;
+
+    insertRevisionRow(db, {
+      loopId: updatedRow.id,
+      revision: updatedRow.revision,
+      name: updatedRow.name,
+      description: updatedRow.description,
+      stepsJson: updatedRow.steps_json,
+      doneWhen: updatedRow.done_when,
+      hardStopsJson: updatedRow.hard_stops_json,
+      summary: patch.summary ?? '',
+      origin: normalizeOrigin(patch.origin, 'edit'),
+      retroId: normalizeOptionalRetroId(patch.retroId),
+      entriesJson: encodeJsonArray(patch.entries),
+      createdAt: now,
+    });
+
+    return templateFromRow(updatedRow);
+  });
+}
+
+/**
+ * Save a snapshot of the loop template in `loop_revisions`.
+ * If the template's current `revision` does not yet have a snapshot, records it at that revision;
+ * otherwise bumps `loop_templates.revision` and records the new revision.
+ * Returns `null` if the loop template does not exist.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number | string} loopId
+ * @param {{
+ *   summary?: string,
+ *   origin?: string,
+ *   retroId?: number | string | null,
+ *   entries?: unknown[],
+ *   now?: string,
+ * }} [options]
+ * @param {string} [nowArg]
+ */
+export function snapshotLoopRevision(db, loopId, options = {}, nowArg) {
+  const opts = options ?? {};
+  const {
+    summary = '',
+    origin = 'manual',
+    retroId = null,
+    entries = [],
+    now = nowArg ?? new Date().toISOString(),
+  } = opts;
+
+  return withSavepoint(db, 'loop_snapshot_revision', () => {
+    const existingRow = isNumericId(loopId)
+      ? db.prepare(`SELECT ${TEMPLATE_COLS} FROM loop_templates WHERE id = ?1`).get(Number(loopId))
+      : db
+          .prepare(`SELECT ${TEMPLATE_COLS} FROM loop_templates WHERE name = ?1 COLLATE NOCASE`)
+          .get(String(loopId));
+    if (!existingRow) return null;
+
+    const currentRev = Number(existingRow.revision ?? 1);
+    const hasCurrent = db
+      .prepare('SELECT 1 FROM loop_revisions WHERE loop_id = ?1 AND revision = ?2')
+      .get(Number(existingRow.id), currentRev);
+
+    let targetRev = currentRev;
+    if (hasCurrent) {
+      targetRev = currentRev + 1;
+      db.prepare('UPDATE loop_templates SET revision = ?2, updated_at = ?3 WHERE id = ?1').run(
+        Number(existingRow.id),
+        targetRev,
+        now,
+      );
+    }
+
+    const row = insertRevisionRow(db, {
+      loopId: existingRow.id,
+      revision: targetRev,
+      name: existingRow.name,
+      description: existingRow.description,
+      stepsJson: existingRow.steps_json,
+      doneWhen: existingRow.done_when,
+      hardStopsJson: existingRow.hard_stops_json,
+      summary,
+      origin: normalizeOrigin(origin, 'manual'),
+      retroId: normalizeOptionalRetroId(retroId),
+      entriesJson: encodeJsonArray(entries),
+      createdAt: now,
+    });
+
+    return revisionFromRow(row);
+  });
+}
+
+/**
+ * List saved revisions for a loop template, ordered newest revision first.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number | string} loopId
+ * @param {{ limit?: number }} [options]
+ */
+export function listLoopRevisions(db, loopId, options = {}) {
+  let resolvedId = isNumericId(loopId) ? Number(loopId) : null;
+  if (resolvedId === null) {
+    const tpl = getLoopTemplate(db, loopId);
+    if (!tpl) return [];
+    resolvedId = tpl.id;
   }
 
-  const row = db
+  const { limit } = options ?? {};
+  if (limit !== undefined && limit !== null) {
+    const numLimit = Number(limit);
+    if (!Number.isInteger(numLimit) || numLimit < 0) {
+      throw new Error('Loop revision limit must be a non-negative integer');
+    }
+    return db
+      .prepare(
+        `SELECT ${REVISION_COLS}
+         FROM loop_revisions
+         WHERE loop_id = ?1
+         ORDER BY revision DESC, id DESC
+         LIMIT ?2`,
+      )
+      .all(resolvedId, numLimit)
+      .map(revisionFromRow);
+  }
+
+  return db
     .prepare(
-      `UPDATE loop_templates
-       SET ${setClauses.join(', ')}
-       WHERE id = ?1
-       RETURNING ${TEMPLATE_COLS}`,
+      `SELECT ${REVISION_COLS}
+       FROM loop_revisions
+       WHERE loop_id = ?1
+       ORDER BY revision DESC, id DESC`,
     )
-    .get(...params);
+    .all(resolvedId)
+    .map(revisionFromRow);
+}
 
-  return row ? templateFromRow(row) : null;
+/**
+ * Restore a loop template to an earlier saved `revision`, bumping `revision`
+ * and saving a snapshot with `origin: 'restore'`.
+ * Returns the updated loop template, or `null` if the loop or revision is not found.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number | string} loopId
+ * @param {number | string} revision
+ * @param {string | { summary?: string, retroId?: number | string | null, entries?: unknown[], now?: string }} [optionsOrNow]
+ */
+export function restoreLoopRevision(db, loopId, revision, optionsOrNow) {
+  if (!isNumericId(revision)) return null;
+  const revNum = Number(revision);
+  const opts =
+    typeof optionsOrNow === 'string'
+      ? { now: optionsOrNow }
+      : optionsOrNow && typeof optionsOrNow === 'object'
+        ? optionsOrNow
+        : {};
+  const now = opts.now ?? new Date().toISOString();
+
+  return withSavepoint(db, 'loop_restore_revision', () => {
+    const existingRow = isNumericId(loopId)
+      ? db.prepare(`SELECT ${TEMPLATE_COLS} FROM loop_templates WHERE id = ?1`).get(Number(loopId))
+      : db
+          .prepare(`SELECT ${TEMPLATE_COLS} FROM loop_templates WHERE name = ?1 COLLATE NOCASE`)
+          .get(String(loopId));
+    if (!existingRow) return null;
+
+    const targetRow = db
+      .prepare(`SELECT ${REVISION_COLS} FROM loop_revisions WHERE loop_id = ?1 AND revision = ?2`)
+      .get(Number(existingRow.id), revNum);
+    if (!targetRow) return null;
+
+    ensureBaselineRevision(db, existingRow, now);
+
+    const nextRevision = Number(existingRow.revision ?? 1) + 1;
+    const updatedRow = db
+      .prepare(
+        `UPDATE loop_templates
+         SET name = ?2,
+             description = ?3,
+             steps_json = ?4,
+             done_when = ?5,
+             hard_stops_json = ?6,
+             revision = ?7,
+             updated_at = ?8
+         WHERE id = ?1
+         RETURNING ${TEMPLATE_COLS}`,
+      )
+      .get(
+        Number(existingRow.id),
+        targetRow.name,
+        targetRow.description ?? '',
+        targetRow.steps_json ?? '[]',
+        targetRow.done_when ?? '',
+        targetRow.hard_stops_json ?? '[]',
+        nextRevision,
+        now,
+      );
+
+    if (!updatedRow) return null;
+
+    insertRevisionRow(db, {
+      loopId: updatedRow.id,
+      revision: updatedRow.revision,
+      name: updatedRow.name,
+      description: updatedRow.description,
+      stepsJson: updatedRow.steps_json,
+      doneWhen: updatedRow.done_when,
+      hardStopsJson: updatedRow.hard_stops_json,
+      summary: opts.summary !== undefined ? String(opts.summary ?? '') : `Restored revision ${revNum}`,
+      origin: 'restore',
+      retroId: normalizeOptionalRetroId(opts.retroId),
+      entriesJson: encodeJsonArray(opts.entries),
+      createdAt: now,
+    });
+
+    return templateFromRow(updatedRow);
+  });
 }
 
 /**
