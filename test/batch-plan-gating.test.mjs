@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 
-import { listBatchPlans, openBatchDraft, planAutonomy } from '../src/app/batch-draft.mjs';
+import { listBatchPlans, openBatchDraft, planAutonomy, withPlan } from '../src/app/batch-draft.mjs';
 import { batchLaunchRequest } from '../src/app/views/batch.mjs';
 import { saveTurnProposals } from '../src/infra/db/board.mjs';
 import { createBatchRecord, ensureBatchAutonomyColumn, getBatch, setBatchAutonomy } from '../src/infra/db/batches.mjs';
@@ -94,5 +94,27 @@ describe('batches.autonomy column', () => {
     ro.exec('PRAGMA query_only = ON');
     assert.equal(ensureBatchAutonomyColumn(ro), false);
     assert.equal(getBatch(ro, 1).autonomy, 'manual');
+  });
+});
+
+describe('withPlan finish from plan.landing', () => {
+  it('sets finish: stack when plan.landing is stacked and handles missing or other values', () => {
+    const base = { title: 'B', tasks: [{ id: 1, wave: 1, title: 'A', prompt: 'a.mjs' }] };
+
+    const stacked = withPlan(base, { expectedResult: 'Done', rows: [], landing: 'stacked' });
+    assert.equal(stacked.finish, 'stack');
+
+    // Explicit target.finish is preserved
+    const explicit = withPlan({ ...base, finish: 'pr' }, { expectedResult: 'Done', rows: [], landing: 'stacked' });
+    assert.equal(explicit.finish, 'pr');
+
+    // Missing or non-stacked landing does not set finish: 'stack'
+    const missing = withPlan(base, { expectedResult: 'Done', rows: [] });
+    assert.equal(missing.finish, undefined);
+
+    const merge = withPlan(base, { expectedResult: 'Done', rows: [], landing: 'merge' });
+    assert.equal(merge.finish, undefined);
+
+    assert.equal(withPlan(base, null), base);
   });
 });
