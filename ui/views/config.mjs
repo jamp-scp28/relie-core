@@ -1,15 +1,27 @@
-import React, { createElement as h, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { createElement as h, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { listBatchPlans } from '../../src/app/batch-draft.mjs';
+import { startRetro } from '../../src/app/retro.mjs';
 import { buildSettingsItems, writeWorkspaceSettings } from '../../src/infra/settings.mjs';
 import { ensureLoopsSchema, listLoopTemplates } from '../../src/infra/db/loops.mjs';
 import { ensureMemoriesSchema } from '../../src/infra/db/memories.mjs';
 import { listNotes } from '../../src/infra/db/notes.mjs';
-import { ensurePostmortemsSchema, listPostmortems } from '../../src/infra/db/postmortems.mjs';
+import {
+  ensurePlaybookSchema,
+  listEntries,
+  migratePostmortemsToPlaybook,
+} from '../../src/infra/db/playbook.mjs';
 import { listProjectMeta } from '../../src/infra/db/projects.mjs';
 import { listTasks, updateTask } from '../../src/infra/db/tasks.mjs';
 import { BORDERS, THEME } from '../theme.mjs';
-import { deleteItem, evaluateItem, fieldsFor, saveItem } from '../config-actions.mjs';
+import {
+  deleteItem,
+  fieldsFor,
+  listRevisions,
+  restoreRevision,
+  retireItem,
+  saveItem,
+} from '../config-actions.mjs';
 import { useTextField } from '../text-field.mjs';
 
 export const CONFIG_SECTIONS = Object.freeze([
@@ -19,7 +31,7 @@ export const CONFIG_SECTIONS = Object.freeze([
   'reminders',
   'settings',
   'loops',
-  'postmortems',
+  'playbook',
   'memories',
   'plans',
 ]);
@@ -31,7 +43,7 @@ const SECTION_LABELS = Object.freeze({
   reminders: 'Reminders',
   settings: 'Settings',
   loops: 'Loops',
-  postmortems: 'Postmortems',
+  playbook: 'Playbook',
   memories: 'Memories',
   plans: 'Plans',
 });
@@ -43,7 +55,7 @@ const SINGULAR_LABELS = Object.freeze({
   reminders: 'Reminder',
   settings: 'Setting',
   loops: 'Loop',
-  postmortems: 'Postmortem',
+  playbook: 'Playbook entry',
   memories: 'Memory',
   plans: 'Plan',
 });
@@ -121,19 +133,20 @@ export function loadConfigData(db, workspace) {
         safe(() => listLoopTemplates(db), []),
       )
     : [];
-  const postmortems = db
+  const playbook = db
     ? safe(
         () => {
-          ensurePostmortemsSchema(db);
-          return listPostmortems(db);
+          ensurePlaybookSchema(db);
+          migratePostmortemsToPlaybook(db);
+          return listEntries(db);
         },
-        safe(() => listPostmortems(db), []),
+        safe(() => listEntries(db), []),
       )
     : [];
   const memories = loadAllMemories(db);
   const plans = db ? safe(() => listBatchPlans(db), []) : [];
 
-  return { links, projects, notes, reminders, settings, loops, postmortems, memories, plans };
+  return { links, projects, notes, reminders, settings, loops, playbook, memories, plans };
 }
 
 function formatRowLabel(section, item) {
@@ -177,10 +190,11 @@ function formatRowLabel(section, item) {
     case 'loops': {
       const name = item.name ?? '(unnamed)';
       const count = Array.isArray(item.steps) ? item.steps.length : 0;
-      return `${name} (${count} steps)`;
+      const rev = item.revision != null ? ` r${item.revision}` : '';
+      return `${name} (${count} steps${rev})`;
     }
-    case 'postmortems': {
-      const kind = item.kind ?? 'postmortem';
+    case 'playbook': {
+      const kind = item.kind ?? 'rule';
       const status = item.status ?? 'active';
       const title = item.title ?? '(untitled)';
       return `[${kind}/${status}] ${title}`;
@@ -329,22 +343,19 @@ function SectionDetail({ section, item }) {
             : h(Text, { color: THEME.textDim }, '  (none)'),
         ),
         item.doneWhen ? h(Text, { color: THEME.text, wrap: 'wrap' }, `Done when: ${item.doneWhen}`) : null,
-        hardStops.length > 0
+        item.hardStops?.length > 0
           ? h(Text, { color: THEME.warning, wrap: 'wrap' }, `Hard stops: ${hardStops.join(', ')}`)
           : null,
+        h(Text, { color: THEME.textDim }, `Revision: r${item.revision ?? 1}`),
         item.updatedAt ? h(Text, { color: THEME.textDim }, `Updated: ${item.updatedAt}`) : null,
       );
     }
-    case 'postmortems': {
-      const statusColor =
-        item.status === 'evaluated'
-          ? THEME.success
-          : item.status === 'archived'
-            ? THEME.textDim
-            : THEME.warning;
+    case 'playbook': {
+      const statusColor = item.status === 'retired' ? THEME.textDim : THEME.success;
       const scopeParts = [];
       if (item.project) scopeParts.push(`Project: ${item.project}`);
       if (item.repo) scopeParts.push(`Repo: ${item.repo}`);
+      if (item.stepKey) scopeParts.push(`Step: ${item.stepKey}`);
       if (item.goalId != null) scopeParts.push(`Goal: #${item.goalId}`);
       if (item.loopId != null) scopeParts.push(`Loop: #${item.loopId}`);
       return h(
@@ -354,12 +365,14 @@ function SectionDetail({ section, item }) {
           Box,
           { gap: 1 },
           h(Text, { bold: true, color: THEME.accent }, `#${item.id}`),
-          h(Text, { color: statusColor }, `[${item.kind ?? 'postmortem'}/${item.status ?? 'active'}]`),
+          h(Text, { color: statusColor }, `[${item.kind ?? 'rule'}/${item.status ?? 'active'}]`),
         ),
         h(Text, { bold: true, color: THEME.text, wrap: 'wrap' }, item.title ?? '(untitled)'),
         scopeParts.length > 0 ? h(Text, { color: THEME.textDim }, scopeParts.join(' · ')) : null,
-        item.summary ? h(Text, { color: THEME.text, wrap: 'wrap' }, `Summary: ${item.summary}`) : null,
-        item.lesson ? h(Text, { color: THEME.success, wrap: 'wrap' }, `Lesson: ${item.lesson}`) : null,
+        item.body ? h(Text, { color: THEME.text, wrap: 'wrap' }, item.body) : null,
+        item.retiredReason
+          ? h(Text, { color: THEME.warning, wrap: 'wrap' }, `Retired: ${item.retiredReason}`)
+          : null,
         item.updatedAt ? h(Text, { color: THEME.textDim }, `Updated: ${item.updatedAt}`) : null,
       );
     }
@@ -469,11 +482,55 @@ function ConfirmDeletePane({ section, item }) {
   );
 }
 
+function RevisionsPane({ revisionsState, width }) {
+  const { loop, revisions, cursor } = revisionsState;
+  const innerWidth = Math.max(16, width - 4);
+  return h(
+    Box,
+    { flexDirection: 'column', gap: 1 },
+    h(
+      Text,
+      { bold: true, color: THEME.accent },
+      `Revisions for ${loop.name ?? `#${loop.id}`} (current r${loop.revision ?? 1})`,
+    ),
+    revisions.length === 0
+      ? h(Text, { color: THEME.textDim }, '(no revisions recorded)')
+      : revisions.map((rev, idx) => {
+          const selected = idx === cursor;
+          const stepCount = Array.isArray(rev.steps) ? rev.steps.length : 0;
+          const summary = rev.summary ? ` · ${rev.summary}` : '';
+          const line = `r${rev.revision} [${rev.origin}] ${stepCount} steps${summary}`;
+          return h(
+            Text,
+            {
+              key: rev.id ?? rev.revision,
+              bold: selected,
+              color: selected ? THEME.activeText : THEME.text,
+              backgroundColor: selected ? THEME.activeFill : undefined,
+              wrap: 'truncate-end',
+            },
+            selected ? '▸ ' : '  ',
+            truncateText(line, innerWidth - 2),
+          );
+        }),
+    h(Text, { color: THEME.textDim }, 'j/k: select · Enter: restore · Esc: back'),
+  );
+}
+
 /**
  * Ink ConfigView component with h/l section switching and CRUD forms across
- * links, projects, notes, reminders, settings, loops, postmortems, memories, and plans.
+ * links, projects, notes, reminders, settings, loops, playbook, memories, and plans.
  */
-export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 96, height = 24 }) {
+export function ConfigView({
+  db,
+  workspace,
+  api = null,
+  onRefresh,
+  onInputCapture,
+  onRunRetro = null,
+  width = 96,
+  height = 24,
+}) {
   const [section, setSection] = useState(CONFIG_SECTIONS[0]);
   const [cursors, setCursors] = useState({
     links: 0,
@@ -482,7 +539,7 @@ export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 9
     reminders: 0,
     settings: 0,
     loops: 0,
-    postmortems: 0,
+    playbook: 0,
     memories: 0,
     plans: 0,
   });
@@ -491,6 +548,15 @@ export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 9
   const [form, setForm] = useState(null);
   const [formError, setFormError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(null);
+  const [revisionsState, setRevisionsState] = useState(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const reload = useCallback(() => {
     setData(loadConfigData(db, workspace));
@@ -502,9 +568,9 @@ export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 9
   }, [db, workspace]);
 
   useEffect(() => {
-    onInputCapture?.(Boolean(form || confirmDelete));
+    onInputCapture?.(Boolean(form || confirmDelete || revisionsState));
     return () => onInputCapture?.(false);
-  }, [form, confirmDelete, onInputCapture]);
+  }, [form, confirmDelete, revisionsState, onInputCapture]);
 
   const items = useMemo(() => (Array.isArray(data[section]) ? data[section] : []), [data, section]);
   const currentIdx = items.length === 0 ? 0 : Math.min(cursors[section] ?? 0, items.length - 1);
@@ -557,7 +623,71 @@ export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 9
     }
   };
 
+  const triggerRetro = async (targetSection, targetItem) => {
+    if (!targetItem) return;
+    const target =
+      targetSection === 'loops' ? { loopId: targetItem.id } : { project: targetItem.name };
+    try {
+      let retro;
+      if (typeof onRunRetro === 'function') {
+        retro = await onRunRetro({ section: targetSection, item: targetItem, target });
+      } else {
+        if (!api || typeof api.createSession !== 'function') {
+          setStatusMessage('Retro requires an active API runner');
+          return;
+        }
+        retro = await startRetro({ db, api, target, workspace });
+      }
+      if (!mountedRef.current) return;
+      const idLabel = retro?.id != null ? ` #${retro.id}` : '';
+      setStatusMessage(`Started retro${idLabel}`);
+      reload();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setStatusMessage(err?.message || String(err));
+    }
+  };
+
   useInput((input, key) => {
+    if (revisionsState) {
+      if (key.escape || input === 'q' || input === 'n' || input === 'N') {
+        setRevisionsState(null);
+        setStatusMessage('Cancelled');
+        return;
+      }
+      const list = revisionsState.revisions;
+      if (input === 'j' || key.downArrow) {
+        setRevisionsState((prev) =>
+          prev && prev.revisions.length > 0
+            ? { ...prev, cursor: Math.min(prev.revisions.length - 1, prev.cursor + 1) }
+            : prev,
+        );
+        return;
+      }
+      if (input === 'k' || key.upArrow) {
+        setRevisionsState((prev) =>
+          prev ? { ...prev, cursor: Math.max(0, prev.cursor - 1) } : prev,
+        );
+        return;
+      }
+      if ((key.return || input === ' ' || input === 'y' || input === 'Y') && list.length > 0) {
+        const rev = list[revisionsState.cursor];
+        if (!rev) return;
+        try {
+          const restored = restoreRevision({ db, workspace }, revisionsState.loop, rev.revision);
+          setStatusMessage(
+            `Restored ${restored.name} to r${rev.revision} (now r${restored.revision})`,
+          );
+          setRevisionsState(null);
+          reload();
+        } catch (err) {
+          setStatusMessage(err?.message || String(err));
+        }
+        return;
+      }
+      return;
+    }
+
     if (confirmDelete) {
       if (key.escape || input === 'n' || input === 'N') {
         setConfirmDelete(null);
@@ -676,16 +806,30 @@ export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 9
       openForm('edit', section, currentItem);
       return;
     }
-    if (input === 'v') {
-      if (section === 'postmortems' && currentItem) {
+    if (input === 'v' || input === 'x') {
+      if (section === 'playbook' && currentItem) {
         try {
-          evaluateItem({ db, workspace }, 'postmortems', currentItem);
-          setStatusMessage(`Evaluated #${currentItem.id}`);
+          retireItem({ db, workspace }, 'playbook', currentItem);
+          setStatusMessage(`Retired #${currentItem.id}`);
           reload();
         } catch (err) {
           setStatusMessage(err?.message || String(err));
         }
+        return;
       }
+      if (section === 'loops' && currentItem) {
+        try {
+          const revisions = listRevisions({ db, workspace }, currentItem);
+          setRevisionsState({ loop: currentItem, revisions, cursor: 0 });
+          setStatusMessage('');
+        } catch (err) {
+          setStatusMessage(err?.message || String(err));
+        }
+      }
+      return;
+    }
+    if (input === 'R' && (section === 'loops' || section === 'projects') && currentItem) {
+      void triggerRetro(section, currentItem);
       return;
     }
     if (input === 'd') {
@@ -734,7 +878,7 @@ export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 9
   const visibleCount = Math.max(3, bodyHeight - 2);
   const start = Math.max(0, Math.min(currentIdx - Math.floor(visibleCount / 2), items.length - visibleCount));
   const slice = items.slice(start, start + visibleCount);
-  const rightFocused = Boolean(form || confirmDelete);
+  const rightFocused = Boolean(form || confirmDelete || revisionsState);
 
   return h(
     Box,
@@ -785,7 +929,9 @@ export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 9
           ? h(FormPane, { form, formError, textField, width: rightWidth })
           : confirmDelete
             ? h(ConfirmDeletePane, { section: confirmDelete.section, item: confirmDelete.item })
-            : h(SectionDetail, { section, item: currentItem }),
+            : revisionsState
+              ? h(RevisionsPane, { revisionsState, width: rightWidth })
+              : h(SectionDetail, { section, item: currentItem }),
       ),
     ),
     h(
@@ -798,11 +944,15 @@ export function ConfigView({ db, workspace, onRefresh, onInputCapture, width = 9
           ? 'h/l: section · j/k: move · e: edit · Space/Enter: toggle · r: refresh'
           : section === 'reminders'
             ? 'h/l: section · j/k: move · a: add · e: edit · d: del · Space/Enter: toggle'
-            : section === 'postmortems'
-              ? 'h/l: section · j/k: move · a: add · e: edit · v: evaluate · d: del · r: refresh'
-              : section === 'plans'
-                ? 'h/l: section · j/k: move · r: refresh · (read-only)'
-                : 'h/l: section · j/k: move · a: add · e: edit · d: del · r: refresh',
+            : section === 'playbook'
+              ? 'h/l: section · j/k: move · a: add · e: edit · v: retire · d: del · r: refresh'
+              : section === 'loops'
+                ? 'h/l: section · j/k: move · a: add · e: edit · R: retro · v: revisions · d: del'
+                : section === 'projects'
+                  ? 'h/l: section · j/k: move · a: add · e: edit · R: retro · d: del · r: refresh'
+                  : section === 'plans'
+                    ? 'h/l: section · j/k: move · r: refresh · (read-only)'
+                    : 'h/l: section · j/k: move · a: add · e: edit · d: del · r: refresh',
       ),
       statusMessage ? h(Text, { color: THEME.success }, truncateText(statusMessage, 36)) : null,
     ),

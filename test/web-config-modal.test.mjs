@@ -6,6 +6,7 @@ import { join } from 'node:path';
 
 import { createFixture } from './fixtures/schema.mjs';
 import { createConfigRoutes } from '../web/server/config-routes.mjs';
+import { createRetroRoutes } from '../web/server/retro-routes.mjs';
 import { CONFIG_SECTIONS } from '../web/public/lib/config-sections.mjs';
 import { openConfigModal } from '../web/public/components/config-modal.mjs';
 
@@ -221,16 +222,16 @@ function sampleConfigData() {
         archived: false,
       },
     ],
-    postmortems: [
+    playbook: [
       {
         id: 31,
         title: 'Hung test runner',
-        kind: 'postmortem',
+        kind: 'pitfall',
         status: 'active',
-        summary: 'Interval leaked after assertion failure',
-        lesson: 'Clean up timers in finally',
+        body: 'Clean up timers in finally',
         project: 'relie',
         repo: 'relie-core',
+        stepKey: 'verify',
         goalId: 7,
         loopId: 1,
       },
@@ -692,7 +693,7 @@ describe('web/public/components/config-modal.mjs', () => {
     modal.close();
   });
 
-  it('evaluates postmortems via openConfirmModal with optional lesson payload', async () => {
+  it('retires playbook entries via openConfirmModal with optional reason payload', async () => {
     const doc = createMockDocument();
     const state = sampleConfigData();
     const calls = [];
@@ -700,14 +701,14 @@ describe('web/public/components/config-modal.mjs', () => {
 
     const modal = openConfigModal({
       doc,
-      initialSection: 'postmortems',
+      initialSection: 'playbook',
       fetchJson: async () => structuredClone(state),
       call: async (path, body, method = 'POST') => {
         calls.push({ method, path, body });
-        if (method === 'POST' && path === '/api/config/postmortems/31/evaluate') {
-          state.postmortems[0].status = 'evaluated';
-          if (body?.lesson !== undefined) state.postmortems[0].lesson = body.lesson;
-          return { ok: true, item: { ...state.postmortems[0] } };
+        if (method === 'POST' && path === '/api/config/playbook/31/retire') {
+          state.playbook[0].status = 'retired';
+          if (body?.reason !== undefined) state.playbook[0].retiredReason = body.reason;
+          return { ok: true, item: { ...state.playbook[0] } };
         }
         throw new Error(`Unexpected: ${method} ${path}`);
       },
@@ -716,37 +717,190 @@ describe('web/public/components/config-modal.mjs', () => {
 
     await modal.ready;
 
-    // 1. Evaluate with empty reason -> sends {} so existing lesson is preserved
     findOne(
       modal.elements.paneBody,
-      (n) => n.getAttribute('data-action') === 'evaluate' && n.getAttribute('data-item-key') === '31',
+      (n) => n.getAttribute('data-action') === 'retire' && n.getAttribute('data-item-key') === '31',
     ).click();
     assert.equal(doc.body.childNodes.length, 2);
-    const confirmBackdrop1 = doc.body.childNodes[1];
-    findOne(confirmBackdrop1, (n) => hasClass(n, 'confirm-modal-confirm')).click();
+    const confirmBackdrop = doc.body.childNodes[1];
+    const reasonEl = findOne(confirmBackdrop, (n) => n.getAttribute('name') === 'reason');
+    reasonEl.value = 'Superseded by global timeout rule';
+    findOne(confirmBackdrop, (n) => hasClass(n, 'confirm-modal-confirm')).click();
     await flush();
 
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].path, '/api/config/postmortems/31/evaluate');
-    assert.deepEqual(calls[0].body, {});
-    assert.equal(mutations[0].action, 'evaluate');
+    assert.equal(calls[0].path, '/api/config/playbook/31/retire');
+    assert.deepEqual(calls[0].body, { reason: 'Superseded by global timeout rule' });
+    assert.equal(mutations[0].action, 'retire');
 
-    // Button flips to Re-evaluate and badge shows evaluated
     const row = findOne(modal.elements.paneBody, (n) => n.getAttribute('data-item-key') === '31');
-    assert.match(collectText(row), /evaluated/);
-    const reEvalBtn = findOne(row, (n) => n.getAttribute('data-action') === 'evaluate');
-    assert.equal(collectText(reEvalBtn).trim(), 'Re-evaluate');
+    assert.match(collectText(row), /retired/);
+    assert.equal(findOne(row, (n) => n.getAttribute('data-action') === 'retire'), null);
 
-    // 2. Re-evaluate with an updated lesson
-    reEvalBtn.click();
-    const confirmBackdrop2 = doc.body.childNodes[1];
-    const reasonEl = findOne(confirmBackdrop2, (n) => n.getAttribute('name') === 'reason');
-    reasonEl.value = 'Always close SQLite handles in finally';
-    findOne(confirmBackdrop2, (n) => hasClass(n, 'confirm-modal-confirm')).click();
+    modal.close();
+  });
+
+  it('supports Run retro on Loops and Projects rows and Revisions list/restore on Loops rows', async () => {
+    const doc = createMockDocument();
+    const state = sampleConfigData();
+    state.loops[0].revision = 2;
+    const revisions = [
+      { id: 2, loopId: 1, revision: 2, origin: 'edit', steps: state.loops[0].steps, summary: 'Added test step', createdAt: '2026-12-10T10:00:00Z' },
+      { id: 1, loopId: 1, revision: 1, origin: 'initial', steps: [{ id: 'plan', prompt: 'Draft release plan' }], summary: '', createdAt: '2026-12-09T10:00:00Z' },
+    ];
+    const requests = [];
+    const mutations = [];
+    let pollCount = 0;
+
+    const modal = openConfigModal({
+      doc,
+      initialSection: 'loops',
+      retroPollMs: 0,
+      fetchJson: async (path, opts = {}) => {
+        const method = opts.method || 'GET';
+        requests.push({ method, path });
+        if (path === '/api/config') return structuredClone(state);
+        if (path === '/api/retros/99') {
+          pollCount += 1;
+          if (pollCount === 1) {
+            return { retro: { id: 99, status: 'running', sessionId: 'sess-retro-99' }, idle: false };
+          }
+          return {
+            retro: { id: 99, status: 'ready', loopId: 1, sessionId: 'sess-retro-99' },
+            idle: true,
+            loop: structuredClone(state.loops[0]),
+            playbook: structuredClone(state.playbook),
+            proposal: {
+              summary: 'Tighten verification step',
+              steps: [
+                { id: 'plan', prompt: 'Draft release plan' },
+                { id: 'test', prompt: 'Run full test suite with timeout' },
+              ],
+              doneWhen: 'Tag pushed and CI green',
+              hardStops: ['Do not force push'],
+              entries: {
+                add: [{ kind: 'rule', title: 'Always pass timeout', content: 'Use --test-timeout=300000', reason: 'Prevent hangs' }],
+                edit: [],
+                retire: [],
+              },
+            },
+          };
+        }
+        if (path === '/api/retros/100') {
+          return {
+            retro: { id: 100, status: 'ready', project: 'relie', sessionId: 'sess-retro-100' },
+            idle: true,
+            loop: null,
+            playbook: structuredClone(state.playbook),
+            proposal: {
+              summary: 'Project retro findings',
+              entries: { add: [{ kind: 'pitfall', title: 'Keep docs synced', content: 'Update README', reason: 'Stale docs' }], edit: [], retire: [] },
+            },
+          };
+        }
+        if (path === '/api/loops/1/revisions') {
+          return { loop: structuredClone(state.loops[0]), revisions: structuredClone(revisions) };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      call: async (path, body, method = 'POST') => {
+        requests.push({ method, path, body });
+        if (method === 'POST' && path === '/api/retros') {
+          if (body.loopId === 1) return { ok: true, retro: { id: 99, status: 'running' } };
+          if (body.project === 'relie') return { ok: true, retro: { id: 100, status: 'running' } };
+        }
+        if (method === 'POST' && path === '/api/retros/99/apply') {
+          state.loops[0].revision = 3;
+          state.loops[0].steps = body.steps;
+          state.loops[0].doneWhen = body.doneWhen;
+          return { ok: true, retro: { id: 99, status: 'applied' }, loop: structuredClone(state.loops[0]) };
+        }
+        if (method === 'POST' && path === '/api/loops/1/restore') {
+          state.loops[0].revision = 4;
+          state.loops[0].steps = revisions[1].steps;
+          revisions.unshift({
+            id: 3,
+            loopId: 1,
+            revision: 4,
+            origin: 'restore',
+            steps: revisions[1].steps,
+            summary: `Restored revision ${body.revision}`,
+            createdAt: '2026-12-10T11:00:00Z',
+          });
+          return { ok: true, loop: structuredClone(state.loops[0]) };
+        }
+        throw new Error(`Unexpected call: ${method} ${path}`);
+      },
+      onMutate: (info) => mutations.push(info),
+    });
+
+    await modal.ready;
+
+    // 1. Run retro on Loop #1 (polls until idle, opens RetroModal, applies changes)
+    const loopRetroBtn = findOne(
+      modal.elements.paneBody,
+      (n) => n.getAttribute('data-action') === 'run-retro' && n.getAttribute('data-item-key') === '1',
+    );
+    assert.ok(loopRetroBtn);
+    loopRetroBtn.click();
     await flush();
 
-    assert.equal(calls.length, 2);
-    assert.deepEqual(calls[1].body, { lesson: 'Always close SQLite handles in finally' });
+    assert.equal(doc.body.childNodes.length, 2, 'retro modal should open over config modal');
+    const retroBackdrop = doc.body.childNodes[1];
+    assert.match(collectText(retroBackdrop), /Tighten verification step/);
+    assert.match(collectText(retroBackdrop), /Always pass timeout/);
+    findOne(retroBackdrop, (n) => hasClass(n, 'retro-primary')).click();
+    await flush();
+
+    assert.equal(doc.body.childNodes.length, 1);
+    const applyCall = requests.find((r) => r.path === '/api/retros/99/apply');
+    assert.ok(applyCall);
+    assert.deepEqual(applyCall.body.add, [0]);
+    assert.equal(modal.getData().loops[0].revision, 3);
+    assert.equal(mutations.some((m) => m.action === 'retro-apply' && m.section === 'loops'), true);
+
+    // 2. Open Revisions on Loop #1, list revisions, and restore r1
+    findOne(
+      modal.elements.paneBody,
+      (n) => n.getAttribute('data-action') === 'revisions' && n.getAttribute('data-item-key') === '1',
+    ).click();
+    await flush();
+
+    const revRows = findAll(modal.elements.paneBody, (n) => n.getAttribute('data-revision') != null && n.tagName === 'LI');
+    assert.equal(revRows.length, 2);
+    const restoreR1Btn = findOne(
+      modal.elements.paneBody,
+      (n) => n.getAttribute('data-action') === 'restore-revision' && n.getAttribute('data-revision') === '1',
+    );
+    assert.ok(restoreR1Btn);
+    restoreR1Btn.click();
+    await flush();
+
+    const restoreCall = requests.find((r) => r.path === '/api/loops/1/restore');
+    assert.deepEqual(restoreCall.body, { revision: 1 });
+    assert.equal(modal.getData().loops[0].revision, 4);
+    assert.equal(mutations.some((m) => m.action === 'restore' && m.section === 'loops'), true);
+
+    // Back to list
+    findOne(modal.elements.paneHeader, (n) => n.getAttribute('data-action') === 'back').click();
+    assert.ok(findOne(modal.elements.paneBody, (n) => hasClass(n, 'config-list')));
+
+    // 3. Switch to Projects and click Run retro -> discard
+    modal.selectSection('projects');
+    const projRetroBtn = findOne(
+      modal.elements.paneBody,
+      (n) => n.getAttribute('data-action') === 'run-retro' && n.getAttribute('data-item-key') === 'relie',
+    );
+    assert.ok(projRetroBtn);
+    projRetroBtn.click();
+    await flush();
+
+    assert.equal(doc.body.childNodes.length, 2);
+    const projRetroBackdrop = doc.body.childNodes[1];
+    assert.match(collectText(projRetroBackdrop), /Project retro findings/);
+    findOne(projRetroBackdrop, (n) => hasClass(n, 'retro-discard')).click();
+    await flush();
+    assert.equal(doc.body.childNodes.length, 1);
 
     modal.close();
   });
@@ -901,32 +1055,32 @@ describe('web/public/components/config-modal.mjs', () => {
       await flush();
       assert.equal(modal.getData().reminders[0].enabled, false);
 
-      // 3. Create a postmortem and evaluate it
-      modal.selectSection('postmortems');
+      // 3. Create a playbook entry and retire it
+      modal.selectSection('playbook');
       findOne(modal.elements.paneHeader, (n) => n.getAttribute('data-action') === 'add').click();
       findOne(modal.elements.paneBody, (n) => n.getAttribute('name') === 'title').value = 'Missing timeout';
       findOne(modal.elements.paneBody, (n) => n.getAttribute('data-action') === 'submit').click();
       await flush();
 
-      assert.equal(modal.getData().postmortems.length, 1);
-      assert.equal(modal.getData().postmortems[0].status, 'active');
+      assert.equal(modal.getData().playbook.length, 1);
+      assert.equal(modal.getData().playbook[0].status, 'active');
 
-      findOne(modal.elements.paneBody, (n) => n.getAttribute('data-action') === 'evaluate').click();
+      findOne(modal.elements.paneBody, (n) => n.getAttribute('data-action') === 'retire').click();
       const confirmBackdrop = doc.body.childNodes[1];
       findOne(confirmBackdrop, (n) => n.getAttribute('name') === 'reason').value = 'Cap waits at 5m';
       findOne(confirmBackdrop, (n) => hasClass(n, 'confirm-modal-confirm')).click();
       await flush();
 
-      assert.equal(modal.getData().postmortems[0].status, 'evaluated');
-      assert.equal(modal.getData().postmortems[0].lesson, 'Cap waits at 5m');
+      assert.equal(modal.getData().playbook[0].status, 'retired');
+      assert.equal(modal.getData().playbook[0].retiredReason, 'Cap waits at 5m');
 
-      // 4. Delete the postmortem via confirm modal
+      // 4. Delete the playbook entry via confirm modal
       findOne(modal.elements.paneBody, (n) => n.getAttribute('data-action') === 'delete').click();
       const delBackdrop = doc.body.childNodes[1];
       findOne(delBackdrop, (n) => hasClass(n, 'confirm-modal-confirm')).click();
       await flush();
 
-      assert.equal(modal.getData().postmortems.length, 0);
+      assert.equal(modal.getData().playbook.length, 0);
       assert.ok(mutations.length >= 6);
     } finally {
       modal?.close();

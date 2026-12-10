@@ -3,25 +3,23 @@
  * and form value serialization for relie-web.
  *
  * Covers: links, projects, loops (with structured steps: optional id + prompt),
- * settings, notes, reminders, postmortems, memories, read-only plans, and jobs.
+ * settings, notes, reminders, playbook, memories, read-only plans, and jobs.
  *
  * Pure browser-safe ESM: no DOM, no fetch, no Node built-ins.
  */
 
-const POSTMORTEM_KINDS = Object.freeze(['postmortem', 'gotcha', 'lesson']);
-const POSTMORTEM_STATUSES = Object.freeze(['active', 'evaluated', 'archived']);
+const PLAYBOOK_KINDS = Object.freeze(['rule', 'pitfall']);
+const PLAYBOOK_STATUSES = Object.freeze(['active', 'retired']);
 const JOB_KINDS = Object.freeze(['agent', 'tool']);
 
-const POSTMORTEM_KIND_OPTIONS = Object.freeze([
-  Object.freeze({ value: 'postmortem', label: 'Postmortem' }),
-  Object.freeze({ value: 'gotcha', label: 'Gotcha' }),
-  Object.freeze({ value: 'lesson', label: 'Lesson' }),
+const PLAYBOOK_KIND_OPTIONS = Object.freeze([
+  Object.freeze({ value: 'rule', label: 'Rule' }),
+  Object.freeze({ value: 'pitfall', label: 'Pitfall' }),
 ]);
 
-const POSTMORTEM_STATUS_OPTIONS = Object.freeze([
+const PLAYBOOK_STATUS_OPTIONS = Object.freeze([
   Object.freeze({ value: 'active', label: 'Active' }),
-  Object.freeze({ value: 'evaluated', label: 'Evaluated' }),
-  Object.freeze({ value: 'archived', label: 'Archived' }),
+  Object.freeze({ value: 'retired', label: 'Retired' }),
 ]);
 
 const JOB_KIND_OPTIONS = Object.freeze([
@@ -54,7 +52,7 @@ export const CONFIG_SECTIONS = Object.freeze([
     canDelete: true,
     readOnly: false,
     canToggle: false,
-    canEvaluate: false,
+    canRetro: true,
   }),
   Object.freeze({
     id: 'loops',
@@ -67,7 +65,8 @@ export const CONFIG_SECTIONS = Object.freeze([
     canDelete: true,
     readOnly: false,
     canToggle: false,
-    canEvaluate: false,
+    canRetro: true,
+    canRevisions: true,
   }),
   Object.freeze({
     id: 'jobs',
@@ -122,17 +121,17 @@ export const CONFIG_SECTIONS = Object.freeze([
     canEvaluate: false,
   }),
   Object.freeze({
-    id: 'postmortems',
-    label: 'Postmortems',
-    singular: 'Postmortem',
-    description: 'Postmortems, gotchas, and lessons learned fed back into future runs.',
-    emptyText: 'No postmortems recorded yet.',
+    id: 'playbook',
+    label: 'Playbook',
+    singular: 'Playbook entry',
+    description: 'Scoped rules and pitfalls fed back into future runs.',
+    emptyText: 'No playbook entries recorded yet.',
     canAdd: true,
     canEdit: true,
     canDelete: true,
     readOnly: false,
     canToggle: false,
-    canEvaluate: true,
+    canRetire: true,
   }),
   Object.freeze({
     id: 'memories',
@@ -378,7 +377,7 @@ export function itemKeyFor(section, item) {
       return item.key != null ? String(item.key) : '';
     case 'notes':
     case 'reminders':
-    case 'postmortems':
+    case 'playbook':
       return item.id != null ? String(item.id) : '';
     case 'memories':
       if (item.id != null) return String(item.id);
@@ -465,6 +464,9 @@ export function sectionRowSummary(section, item) {
       if (hardStops.length > 0) {
         badges.push(plural(hardStops.length, 'hard stop', 'hard stops'));
       }
+      if (item.revision != null) {
+        badges.push(`r${item.revision}`);
+      }
       return { title, subtitle, meta: stepLabel, badges };
     }
 
@@ -505,19 +507,21 @@ export function sectionRowSummary(section, item) {
       return { title: String(title), subtitle: subParts.join(' · '), meta, badges };
     }
 
-    case 'postmortems': {
-      const kind = item.kind ? String(item.kind) : 'postmortem';
+    case 'playbook': {
+      const kind = item.kind ? String(item.kind) : 'rule';
       const status = item.status ? String(item.status) : 'active';
       const title = item.title ? String(item.title) : '(untitled)';
       const scopeParts = [];
       if (item.repo) scopeParts.push(`repo:${item.repo}`);
       else if (item.project) scopeParts.push(`project:${item.project}`);
+      if (item.stepKey) scopeParts.push(`step:${item.stepKey}`);
       if (item.goalId != null) scopeParts.push(`goal #${item.goalId}`);
       if (item.loopId != null) scopeParts.push(`loop #${item.loopId}`);
-      const subtitle = clip(item.lesson || item.summary || scopeParts.join(' · '), 120);
+      const subtitle = clip(item.body || item.retiredReason || scopeParts.join(' · '), 120);
       const badges = [kind, status];
       if (item.repo) badges.push(`repo:${item.repo}`);
       else if (item.project) badges.push(`project:${item.project}`);
+      if (item.stepKey) badges.push(`step:${item.stepKey}`);
       return { title, subtitle, meta: `${kind}/${status}`, badges };
     }
 
@@ -878,7 +882,7 @@ export function sectionFormFields(section, item = null) {
       return fields;
     }
 
-    case 'postmortems':
+    case 'playbook':
       return [
         {
           key: 'title',
@@ -886,15 +890,15 @@ export function sectionFormFields(section, item = null) {
           type: 'text',
           required: true,
           value: item?.title ? String(item.title) : '',
-          placeholder: 'Short title for the incident or lesson',
+          placeholder: 'Short rule or pitfall title',
         },
         {
           key: 'kind',
           label: 'Kind',
           type: 'select',
           required: true,
-          value: item?.kind ? String(item.kind) : 'postmortem',
-          options: POSTMORTEM_KIND_OPTIONS.map((o) => ({ ...o })),
+          value: item?.kind ? String(item.kind) : 'rule',
+          options: PLAYBOOK_KIND_OPTIONS.map((o) => ({ ...o })),
         },
         {
           key: 'status',
@@ -902,23 +906,20 @@ export function sectionFormFields(section, item = null) {
           type: 'select',
           required: true,
           value: item?.status ? String(item.status) : 'active',
-          options: POSTMORTEM_STATUS_OPTIONS.map((o) => ({ ...o })),
+          options: PLAYBOOK_STATUS_OPTIONS.map((o) => ({ ...o })),
         },
         {
-          key: 'summary',
-          label: 'Summary',
+          key: 'body',
+          label: 'Body',
           type: 'textarea',
           required: false,
-          value: item?.summary ? String(item.summary) : '',
-          placeholder: 'What happened',
-        },
-        {
-          key: 'lesson',
-          label: 'Lesson',
-          type: 'textarea',
-          required: false,
-          value: item?.lesson ? String(item.lesson) : '',
-          placeholder: 'Rule or takeaway to apply next time',
+          value:
+            item?.body != null
+              ? String(item.body)
+              : item?.content != null
+                ? String(item.content)
+                : '',
+          placeholder: 'Guidance, rule, or pitfall details',
         },
         {
           key: 'project',
@@ -935,6 +936,14 @@ export function sectionFormFields(section, item = null) {
           required: false,
           value: item?.repo ? String(item.repo) : '',
           placeholder: 'Optional repo scope',
+        },
+        {
+          key: 'stepKey',
+          label: 'Step key',
+          type: 'text',
+          required: false,
+          value: item?.stepKey ? String(item.stepKey) : '',
+          placeholder: 'Optional loop step key',
         },
         {
           key: 'goalId',
@@ -1200,28 +1209,34 @@ export function serializeFormValues(section, values, item = null) {
       return out;
     }
 
-    case 'postmortems': {
+    case 'playbook': {
       const title = typeof values.title === 'string' ? values.title.trim() : '';
-      if (!title) throw new Error('Postmortem title is required');
-      const kind = parseOptionalString(values.kind) ?? 'postmortem';
-      if (!POSTMORTEM_KINDS.includes(kind)) {
+      if (!title) throw new Error('Playbook title is required');
+      const kind = parseOptionalString(values.kind) ?? 'rule';
+      if (!PLAYBOOK_KINDS.includes(kind)) {
         throw new Error(
-          `Invalid postmortem kind "${kind}": expected one of ${POSTMORTEM_KINDS.join(', ')}`,
+          `Invalid playbook kind "${kind}": expected one of ${PLAYBOOK_KINDS.join(', ')}`,
         );
       }
       const status = parseOptionalString(values.status) ?? 'active';
-      if (!POSTMORTEM_STATUSES.includes(status)) {
+      if (!PLAYBOOK_STATUSES.includes(status)) {
         throw new Error(
-          `Invalid postmortem status "${status}": expected one of ${POSTMORTEM_STATUSES.join(', ')}`,
+          `Invalid playbook status "${status}": expected one of ${PLAYBOOK_STATUSES.join(', ')}`,
         );
       }
-      const summary = values.summary != null ? String(values.summary).trim() : '';
-      const lesson = values.lesson != null ? String(values.lesson).trim() : '';
+      const rawBody =
+        values.body !== undefined
+          ? values.body
+          : values.content !== undefined
+            ? values.content
+            : '';
+      const body = rawBody != null ? String(rawBody).trim() : '';
       const project = parseOptionalString(values.project);
       const repo = parseOptionalString(values.repo);
+      const stepKey = parseOptionalString(values.stepKey);
       const goalId = parseOptionalPositiveInt(values.goalId, 'Goal ID');
       const loopId = parseOptionalPositiveInt(values.loopId, 'Loop ID');
-      return { title, kind, status, summary, lesson, project, repo, goalId, loopId };
+      return { title, kind, status, body, project, repo, stepKey, goalId, loopId };
     }
 
     case 'memories': {

@@ -29,7 +29,7 @@ describe('web/public/lib/config-sections.mjs', () => {
           'settings',
           'notes',
           'reminders',
-          'postmortems',
+          'playbook',
           'memories',
           'plans',
         ],
@@ -58,15 +58,20 @@ describe('web/public/lib/config-sections.mjs', () => {
       assert.equal(byId.settings.canDelete, false);
       assert.equal(byId.settings.canToggle, true);
 
-      // Postmortems support evaluate
-      assert.equal(byId.postmortems.canEvaluate, true);
+      // Playbook supports retire
+      assert.equal(byId.playbook.canRetire, true);
+
+      // Loops and projects support retro; loops support revisions
+      assert.equal(byId.projects.canRetro, true);
+      assert.equal(byId.loops.canRetro, true);
+      assert.equal(byId.loops.canRevisions, true);
 
       // Reminders and jobs support toggle
       assert.equal(byId.reminders.canToggle, true);
       assert.equal(byId.jobs.canToggle, true);
 
       // Full CRUD sections
-      for (const id of ['links', 'projects', 'loops', 'notes', 'reminders', 'postmortems', 'memories', 'jobs']) {
+      for (const id of ['links', 'projects', 'loops', 'notes', 'reminders', 'playbook', 'memories', 'jobs']) {
         assert.equal(byId[id].canAdd, true, `${id} should be addable`);
         assert.equal(byId[id].canEdit, true, `${id} should be editable`);
         assert.equal(byId[id].canDelete, true, `${id} should be deletable`);
@@ -93,7 +98,7 @@ describe('web/public/lib/config-sections.mjs', () => {
       assert.equal(itemKeyFor('settings', { key: 'permissionMode', value: 'auto' }), 'permissionMode');
       assert.equal(itemKeyFor('notes', { id: 12, text: 'Hello' }), '12');
       assert.equal(itemKeyFor('reminders', { id: 5, title: 'Standup' }), '5');
-      assert.equal(itemKeyFor('postmortems', { id: 9, title: 'Timeout' }), '9');
+      assert.equal(itemKeyFor('playbook', { id: 9, title: 'Timeout' }), '9');
       assert.equal(itemKeyFor('memories', { id: 3, key: 'test-cmd' }), '3');
       assert.equal(
         itemKeyFor('memories', { key: 'test-cmd', project: 'relie', repo: 'relie-core' }),
@@ -216,7 +221,7 @@ describe('web/public/lib/config-sections.mjs', () => {
       );
     });
 
-    it('summarizes notes, reminders, postmortems, memories, plans, and null items', () => {
+    it('summarizes notes, reminders, playbook, memories, plans, and null items', () => {
       assert.deepStrictEqual(
         sectionRowSummary('notes', { id: 4, text: 'Release notes\nCheck migrations\nRun smoke test' }),
         {
@@ -251,20 +256,20 @@ describe('web/public/lib/config-sections.mjs', () => {
       );
 
       assert.deepStrictEqual(
-        sectionRowSummary('postmortems', {
+        sectionRowSummary('playbook', {
           id: 2,
-          kind: 'gotcha',
-          status: 'evaluated',
+          kind: 'pitfall',
+          status: 'retired',
           title: 'Cache stampede',
-          summary: 'Concurrent misses hit DB',
-          lesson: 'Add singleflight lock',
+          body: 'Add singleflight lock',
           repo: 'relie-core',
+          stepKey: 'verify',
         }),
         {
           title: 'Cache stampede',
           subtitle: 'Add singleflight lock',
-          meta: 'gotcha/evaluated',
-          badges: ['gotcha', 'evaluated', 'repo:relie-core'],
+          meta: 'pitfall/retired',
+          badges: ['pitfall', 'retired', 'repo:relie-core', 'step:verify'],
         },
       );
 
@@ -362,7 +367,7 @@ describe('web/public/lib/config-sections.mjs', () => {
   });
 
   describe('sectionFormFields', () => {
-    it('builds create and edit field descriptors for links, projects, notes, reminders, postmortems, and memories', () => {
+    it('builds create and edit field descriptors for links, projects, notes, reminders, playbook, and memories', () => {
       assert.deepStrictEqual(
         sectionFormFields('links', null).map((f) => [f.key, f.type, f.required, f.value]),
         [
@@ -432,29 +437,29 @@ describe('web/public/lib/config-sections.mjs', () => {
         },
       );
 
-      // Postmortems
-      const pmFields = sectionFormFields('postmortems', null);
+      // Playbook
+      const pbFields = sectionFormFields('playbook', null);
       assert.deepStrictEqual(
-        pmFields.map((f) => [f.key, f.type, f.value]),
+        pbFields.map((f) => [f.key, f.type, f.value]),
         [
           ['title', 'text', ''],
-          ['kind', 'select', 'postmortem'],
+          ['kind', 'select', 'rule'],
           ['status', 'select', 'active'],
-          ['summary', 'textarea', ''],
-          ['lesson', 'textarea', ''],
+          ['body', 'textarea', ''],
           ['project', 'text', ''],
           ['repo', 'text', ''],
+          ['stepKey', 'text', ''],
           ['goalId', 'number', ''],
           ['loopId', 'number', ''],
         ],
       );
       assert.deepStrictEqual(
-        pmFields.find((f) => f.key === 'kind').options.map((o) => o.value),
-        ['postmortem', 'gotcha', 'lesson'],
+        pbFields.find((f) => f.key === 'kind').options.map((o) => o.value),
+        ['rule', 'pitfall'],
       );
       assert.deepStrictEqual(
-        pmFields.find((f) => f.key === 'status').options.map((o) => o.value),
-        ['active', 'evaluated', 'archived'],
+        pbFields.find((f) => f.key === 'status').options.map((o) => o.value),
+        ['active', 'retired'],
       );
 
       // Memories
@@ -625,7 +630,7 @@ describe('web/public/lib/config-sections.mjs', () => {
   });
 
   describe('serializeFormValues', () => {
-    it('serializes and validates links, projects, notes, reminders, postmortems, and memories', () => {
+    it('serializes and validates links, projects, notes, reminders, playbook, and memories', () => {
       assert.deepStrictEqual(
         serializeFormValues('links', { name: ' @relie-core ', path: ' /repos/relie-core ', project: '  ' }),
         { name: 'relie-core', path: '/repos/relie-core', project: null },
@@ -675,44 +680,44 @@ describe('web/public/lib/config-sections.mjs', () => {
       );
 
       assert.deepStrictEqual(
-        serializeFormValues('postmortems', {
+        serializeFormValues('playbook', {
           title: ' Hung timer ',
-          kind: 'gotcha',
-          status: 'evaluated',
-          summary: ' Ink timer leaked ',
-          lesson: ' Close in finally ',
+          kind: 'pitfall',
+          status: 'retired',
+          body: ' Close in finally ',
           project: 'relie',
           repo: '',
+          stepKey: ' verify ',
           goalId: '161',
           loopId: '',
         }),
         {
           title: 'Hung timer',
-          kind: 'gotcha',
-          status: 'evaluated',
-          summary: 'Ink timer leaked',
-          lesson: 'Close in finally',
+          kind: 'pitfall',
+          status: 'retired',
+          body: 'Close in finally',
           project: 'relie',
           repo: null,
+          stepKey: 'verify',
           goalId: 161,
           loopId: null,
         },
       );
-      assert.throws(() => serializeFormValues('postmortems', { title: '' }), /Postmortem title is required/);
+      assert.throws(() => serializeFormValues('playbook', { title: '' }), /Playbook title is required/);
       assert.throws(
-        () => serializeFormValues('postmortems', { title: 'X', kind: 'bug' }),
-        /Invalid postmortem kind/,
+        () => serializeFormValues('playbook', { title: 'X', kind: 'bug' }),
+        /Invalid playbook kind/,
       );
       assert.throws(
-        () => serializeFormValues('postmortems', { title: 'X', status: 'closed' }),
-        /Invalid postmortem status/,
+        () => serializeFormValues('playbook', { title: 'X', status: 'closed' }),
+        /Invalid playbook status/,
       );
       assert.throws(
-        () => serializeFormValues('postmortems', { title: 'X', goalId: '0' }),
+        () => serializeFormValues('playbook', { title: 'X', goalId: '0' }),
         /Goal ID must be a positive integer/,
       );
       assert.throws(
-        () => serializeFormValues('postmortems', { title: 'X', loopId: 'abc' }),
+        () => serializeFormValues('playbook', { title: 'X', loopId: 'abc' }),
         /Loop ID must be a positive integer/,
       );
 

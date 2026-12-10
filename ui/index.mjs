@@ -979,6 +979,7 @@ function CockpitApp({
     body = h(ConfigView, {
       db,
       workspace,
+      api,
       onRefresh: refresh,
       onInputCapture: setInputCaptured,
       width: cols,

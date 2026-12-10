@@ -1,11 +1,12 @@
 /**
  * Workspace Configuration modal component for relie-web.
  *
- * Provides a left sidebar switcher across all 9 configuration sections
- * (links, projects, loops, settings, notes, reminders, postmortems, memories,
+ * Provides a left sidebar switcher across all 10 configuration sections
+ * (links, projects, loops, jobs, settings, notes, reminders, playbook, memories,
  * and read-only plans), full CRUD via `/api/config*`, inline settings controls,
  * a structured loop-step editor (add/remove/reorder steps with optional id + prompt),
- * reminder completion toggle, and postmortem evaluation confirmation.
+ * reminder completion toggle, playbook retirement confirmation, loop/project
+ * retrospectives (`openRetroModal`), and loop revision history/restore.
  *
  * Pure browser-safe ESM: no Node built-ins.
  */
@@ -18,6 +19,7 @@ import {
   serializeFormValues,
 } from '../lib/config-sections.mjs';
 import { openConfirmModal, openModal } from './modal.mjs';
+import { openRetroModal } from './retro-modal.mjs';
 
 const SECTION_BY_ID = new Map(CONFIG_SECTIONS.map((sec) => [sec.id, sec]));
 
@@ -25,7 +27,7 @@ const SIDEBAR_GROUPS = Object.freeze([
   Object.freeze({ label: 'Workspace', ids: Object.freeze(['links', 'projects', 'loops', 'jobs', 'settings']) }),
   Object.freeze({
     label: 'Knowledge & Tasks',
-    ids: Object.freeze(['notes', 'reminders', 'postmortems', 'memories']),
+    ids: Object.freeze(['notes', 'reminders', 'playbook', 'memories']),
   }),
   Object.freeze({ label: 'Read-Only', ids: Object.freeze(['plans']) }),
 ]);
@@ -133,19 +135,31 @@ function badgeToneClass(badge) {
   if (lower === 'done' || lower === 'evaluated' || lower === 'enabled' || lower === 'on') {
     return 'config-badge--done';
   }
-  if (lower === 'open' || lower === 'active' || lower === 'postmortem') {
+  if (lower === 'open' || lower === 'active' || lower === 'rule' || lower === 'retro') {
     return 'config-badge--active';
   }
-  if (lower === 'archived' || lower === 'read-only' || lower === 'disabled' || lower === 'global' || lower === 'off') {
+  if (
+    lower === 'archived' ||
+    lower === 'retired' ||
+    lower === 'read-only' ||
+    lower === 'disabled' ||
+    lower === 'global' ||
+    lower === 'off'
+  ) {
     return 'config-badge--readonly';
   }
   if (lower === 'p0') {
     return 'config-badge--danger';
   }
-  if (lower === 'secret' || lower === 'p1' || lower === 'gotcha') {
+  if (lower === 'secret' || lower === 'p1' || lower === 'pitfall' || lower === 'restore') {
     return 'config-badge--warn';
   }
-  if (text.startsWith('@') || lower.startsWith('project:') || lower.startsWith('repo:') || lower === 'lesson') {
+  if (
+    text.startsWith('@') ||
+    lower.startsWith('project:') ||
+    lower.startsWith('repo:') ||
+    lower.startsWith('step:')
+  ) {
     return 'config-badge--project';
   }
   return '';
@@ -213,8 +227,9 @@ function matchesSearchQuery(sectionId, item, summary, query) {
     item?.description,
     item?.text,
     item?.content,
-    item?.summary,
-    item?.lesson,
+    item?.body,
+    item?.stepKey,
+    item?.retiredReason,
     item?.project,
     item?.repo,
     item?.key,
@@ -257,6 +272,8 @@ export function openConfigModal({
   onMutate = null,
   onClose = null,
   container = null,
+  retroPollMs = 1000,
+  retroPollLimit = 120,
 } = {}) {
   if (!doc) throw new Error('openConfigModal requires a document');
 
@@ -271,12 +288,30 @@ export function openConfigModal({
     let bannerError = '';
     let bannerNotice = '';
     let searchQuery = '';
-    let mode = 'list'; // 'list' | 'add' | 'edit'
+    let mode = 'list'; // 'list' | 'add' | 'edit' | 'revisions'
     let editingItem = null;
+    let revisionsLoop = null;
+    let revisionsList = [];
+    let revisionsLoading = false;
+    let revisionsError = '';
+    let restoringRevision = null;
     let saving = false;
     let closed = false;
-    let activeConfirmModal = null;
+    let activeChildModal = null;
     const busyKeys = new Set();
+    const retroBusyKeys = new Set();
+    const pollTimers = new Set();
+
+    const sleepPoll = (ms) => {
+      if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
+      return new Promise((resolve) => {
+        const id = setTimeout(() => {
+          pollTimers.delete(id);
+          resolve();
+        }, ms);
+        pollTimers.add(id);
+      });
+    };
 
     const sidebarEl = h('aside', {
       class: 'config-sidebar',
@@ -311,10 +346,14 @@ export function openConfigModal({
       doc,
       onClose: () => {
         closed = true;
-        if (activeConfirmModal && !activeConfirmModal.isClosed?.()) {
-          activeConfirmModal.close();
+        for (const timerId of pollTimers) {
+          clearTimeout(timerId);
         }
-        activeConfirmModal = null;
+        pollTimers.clear();
+        if (activeChildModal && !activeChildModal.isClosed?.()) {
+          activeChildModal.close();
+        }
+        activeChildModal = null;
         onClose?.();
       },
     });
@@ -530,49 +569,241 @@ export function openConfigModal({
       }
     }
 
-    function openEvaluateConfirm(item) {
-      const id = itemKeyFor('postmortems', item);
+    function openRetireConfirm(item) {
+      const id = itemKeyFor('playbook', item);
       if (!id) return;
-      const summary = sectionRowSummary('postmortems', item);
-      const placeholder = item.lesson
-        ? `Current: ${item.lesson} (leave blank to keep)`
-        : 'Optional lesson or takeaway to record…';
+      const summary = sectionRowSummary('playbook', item);
+      const placeholder = item.retiredReason
+        ? `Current: ${item.retiredReason} (leave blank to keep)`
+        : 'Optional reason for retiring this entry…';
 
-      activeConfirmModal = openConfirmModal({
-        category: 'EVALUATE POSTMORTEM',
-        title: 'Evaluate postmortem',
+      const confirmModal = openConfirmModal({
+        category: 'RETIRE PLAYBOOK ENTRY',
+        title: 'Retire playbook entry',
         subtitle: summary.title,
-        message: `Mark "${summary.title}" as evaluated so its takeaway is promoted for future runs.`,
-        confirmLabel: 'Evaluate',
-        confirmingLabel: 'Evaluating…',
+        message: `Retire "${summary.title}" so it is no longer injected into future prompts.`,
+        confirmLabel: 'Retire',
+        confirmingLabel: 'Retiring…',
         variant: 'primary',
         showReason: true,
-        reasonLabel: 'Lesson / takeaway (optional)',
+        reasonLabel: 'Retirement reason (optional)',
         reasonPlaceholder: placeholder,
         reasonMultiline: true,
         container,
         doc,
         onConfirm: async ({ reason }) => {
-          const payload = reason ? { lesson: reason } : {};
+          const payload = reason ? { reason } : {};
           const res = await requester.post(
-            `/api/config/postmortems/${encodeURIComponent(id)}/evaluate`,
+            `/api/config/playbook/${encodeURIComponent(id)}/retire`,
             payload,
           );
           if (closed || modal.isClosed()) return;
           bannerError = '';
-          bannerNotice = `Evaluated "${summary.title}"`;
+          bannerNotice = `Retired "${summary.title}"`;
           await loadAll({ silent: true });
           await notifyMutate({
-            section: 'postmortems',
-            action: 'evaluate',
+            section: 'playbook',
+            action: 'retire',
             id,
             item: res?.item ?? item,
           });
         },
         onClose: () => {
-          activeConfirmModal = null;
+          if (activeChildModal === confirmModal) activeChildModal = null;
         },
       });
+      activeChildModal = confirmModal;
+    }
+
+    async function runRetroFor(secId, item) {
+      const key = itemKeyFor(secId, item);
+      const busyId = `${secId}:${key}`;
+      if (!key || busyKeys.has(busyId)) return;
+
+      busyKeys.add(busyId);
+      retroBusyKeys.add(busyId);
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+
+      try {
+        const startBody =
+          secId === 'loops'
+            ? item?.id != null
+              ? { loopId: item.id }
+              : { loop: item.name }
+            : { project: item.name };
+        const startRes = await requester.post('/api/retros', startBody);
+        if (closed || modal.isClosed()) return;
+
+        const startedRetro = startRes?.retro ?? startRes;
+        const retroId = startedRetro?.id;
+        if (retroId == null) {
+          throw new Error('Retro session did not return a retro id');
+        }
+
+        let retroRes = null;
+        let attempts = 0;
+        while (!closed && !modal.isClosed()) {
+          retroRes = await requester.get(`/api/retros/${encodeURIComponent(String(retroId))}`);
+          if (closed || modal.isClosed()) return;
+          const status = retroRes?.retro?.status;
+          const isIdle = retroRes?.idle !== false && status !== 'running';
+          if (isIdle) break;
+          attempts += 1;
+          if (attempts >= retroPollLimit) {
+            throw new Error(`Retro #${retroId} timed out waiting for session to finish`);
+          }
+          await sleepPoll(retroPollMs);
+        }
+
+        if (closed || modal.isClosed()) return;
+
+        const finalRetro = retroRes?.retro ?? startedRetro;
+        if (finalRetro?.status === 'failed') {
+          bannerError =
+            finalRetro?.metrics?.error || finalRetro?.summary || `Retro #${retroId} failed`;
+          return;
+        }
+
+        const rawProposal = retroRes?.proposal ?? finalRetro?.metrics?.proposal ?? {};
+        const currentLoop = retroRes?.loop ?? (secId === 'loops' ? item : {});
+        const currentPlaybook = Array.isArray(retroRes?.playbook)
+          ? retroRes.playbook
+          : Array.isArray(data.playbook)
+            ? data.playbook
+            : [];
+        const modalCurrent = {
+          ...currentLoop,
+          loopName: currentLoop?.name ?? (secId === 'loops' ? item?.name : ''),
+          playbook: currentPlaybook,
+        };
+        const modalProposal = {
+          ...rawProposal,
+          loopName: currentLoop?.name ?? rawProposal.loopName ?? '',
+          sessionId: finalRetro?.sessionId ?? rawProposal.sessionId ?? '',
+          playbook:
+            rawProposal.playbook ??
+            rawProposal.entries ?? { add: [], edit: [], retire: [] },
+        };
+
+        const retroModal = openRetroModal({
+          current: modalCurrent,
+          proposal: modalProposal,
+          container,
+          doc,
+          onApply: async (applyPayload) => {
+            const applyRes = await requester.post(
+              `/api/retros/${encodeURIComponent(String(retroId))}/apply`,
+              applyPayload,
+            );
+            if (closed || modal.isClosed()) return;
+            bannerError = '';
+            bannerNotice = `Applied retrospective #${retroId}`;
+            await loadAll({ silent: true });
+            await notifyMutate({
+              section: secId,
+              action: 'retro-apply',
+              id: key,
+              item: applyRes?.loop ?? item,
+              retro: applyRes?.retro ?? null,
+            });
+          },
+          onDiscard: () => {
+            if (closed || modal.isClosed()) return;
+            bannerNotice = `Discarded retrospective #${retroId}`;
+            renderPaneBody();
+          },
+          onClose: () => {
+            if (activeChildModal === retroModal) activeChildModal = null;
+          },
+        });
+        activeChildModal = retroModal;
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        bannerError = err?.message ?? String(err);
+      } finally {
+        busyKeys.delete(busyId);
+        retroBusyKeys.delete(busyId);
+        if (!closed && !modal.isClosed()) {
+          renderSidebar();
+          renderPaneBody();
+        }
+      }
+    }
+
+    async function loadRevisionsFor(loopItem) {
+      const id = itemKeyFor('loops', loopItem);
+      if (!id) return;
+      revisionsLoading = true;
+      revisionsError = '';
+      renderPaneBody();
+
+      try {
+        const res = await requester.get(`/api/loops/${encodeURIComponent(id)}/revisions`);
+        if (closed || modal.isClosed() || mode !== 'revisions') return;
+        revisionsList = Array.isArray(res?.revisions) ? res.revisions : [];
+        if (res?.loop) revisionsLoop = res.loop;
+      } catch (err) {
+        if (closed || modal.isClosed() || mode !== 'revisions') return;
+        revisionsError = err?.message ?? String(err);
+      } finally {
+        if (!closed && !modal.isClosed() && mode === 'revisions') {
+          revisionsLoading = false;
+          renderPaneBody();
+        }
+      }
+    }
+
+    function openRevisions(loopItem) {
+      if (!loopItem) return;
+      mode = 'revisions';
+      revisionsLoop = loopItem;
+      revisionsList = [];
+      revisionsError = '';
+      restoringRevision = null;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneHeader();
+      void loadRevisionsFor(loopItem);
+    }
+
+    async function restoreRevisionForLoop(rev) {
+      if (!revisionsLoop || rev?.revision == null || restoringRevision != null) return;
+      const id = itemKeyFor('loops', revisionsLoop);
+      if (!id) return;
+
+      restoringRevision = rev.revision;
+      revisionsError = '';
+      bannerError = '';
+      renderPaneBody();
+
+      try {
+        const res = await requester.post(`/api/loops/${encodeURIComponent(id)}/restore`, {
+          revision: rev.revision,
+        });
+        if (closed || modal.isClosed()) return;
+        const restoredLoop = res?.loop ?? res?.item ?? revisionsLoop;
+        revisionsLoop = restoredLoop;
+        bannerNotice = `Restored "${restoredLoop.name ?? revisionsLoop.name}" to r${rev.revision} (now r${restoredLoop.revision ?? rev.revision})`;
+        await loadAll({ silent: true });
+        await loadRevisionsFor(restoredLoop);
+        await notifyMutate({
+          section: 'loops',
+          action: 'restore',
+          id,
+          item: restoredLoop,
+        });
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        revisionsError = err?.message ?? String(err);
+      } finally {
+        restoringRevision = null;
+        if (!closed && !modal.isClosed()) {
+          renderSidebar();
+          renderPaneBody();
+        }
+      }
     }
 
     function openDeleteConfirm(sec, item) {
@@ -580,7 +811,7 @@ export function openConfigModal({
       if (!id) return;
       const summary = sectionRowSummary(sec.id, item);
 
-      activeConfirmModal = openConfirmModal({
+      const confirmModal = openConfirmModal({
         category: 'DELETE CONFIG',
         title: `Delete ${sec.singular}`,
         subtitle: summary.title,
@@ -609,9 +840,10 @@ export function openConfigModal({
           });
         },
         onClose: () => {
-          activeConfirmModal = null;
+          if (activeChildModal === confirmModal) activeChildModal = null;
         },
       });
+      activeChildModal = confirmModal;
     }
 
     function renderSettingsList(items) {
@@ -788,20 +1020,54 @@ export function openConfigModal({
         );
       }
 
-      if (sec.id === 'postmortems' && sec.canEvaluate) {
-        const isEvaluated = String(item?.status ?? '').toLowerCase() === 'evaluated';
+      if (sec.id === 'playbook' && sec.canRetire && String(item?.status ?? '').toLowerCase() !== 'retired') {
         actionButtons.push(
           h(
             'button',
             {
               type: 'button',
-              class: ['btn', 'btn-small', isEvaluated ? '' : 'btn-primary'],
-              'data-action': 'evaluate',
+              class: 'btn btn-small btn-primary',
+              'data-action': 'retire',
               'data-item-key': key,
               disabled: isBusy,
-              onClick: () => openEvaluateConfirm(item),
+              onClick: () => openRetireConfirm(item),
             },
-            isEvaluated ? 'Re-evaluate' : 'Evaluate',
+            'Retire',
+          ),
+        );
+      }
+
+      if ((sec.id === 'loops' || sec.id === 'projects') && sec.canRetro) {
+        const isRetroBusy = retroBusyKeys.has(`${sec.id}:${key}`);
+        actionButtons.push(
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-small',
+              'data-action': 'run-retro',
+              'data-item-key': key,
+              disabled: isBusy,
+              onClick: () => void runRetroFor(sec.id, item),
+            },
+            isRetroBusy ? 'Running retro…' : 'Run retro',
+          ),
+        );
+      }
+
+      if (sec.id === 'loops' && sec.canRevisions) {
+        actionButtons.push(
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-small',
+              'data-action': 'revisions',
+              'data-item-key': key,
+              disabled: isBusy,
+              onClick: () => openRevisions(item),
+            },
+            'Revisions',
           ),
         );
       }
@@ -1377,6 +1643,83 @@ export function openConfigModal({
       );
     }
 
+    function renderRevisionsPane() {
+      const loopName = revisionsLoop?.name ?? (revisionsLoop?.id != null ? `#${revisionsLoop.id}` : 'Loop');
+      const currentRev = revisionsLoop?.revision ?? 1;
+      const nodes = [
+        h(
+          'div',
+          { class: 'config-editor-header' },
+          h(
+            'h5',
+            { class: 'config-editor-title' },
+            `Revisions: ${loopName} (current r${currentRev})`,
+          ),
+        ),
+      ];
+
+      if (revisionsError) {
+        nodes.push(h('div', { class: 'config-error', role: 'alert' }, revisionsError));
+      }
+
+      if (revisionsLoading) {
+        nodes.push(h('div', { class: 'config-loading' }, 'Loading revisions…'));
+      } else if (revisionsList.length === 0) {
+        nodes.push(h('div', { class: 'config-empty' }, 'No saved revisions yet.'));
+      } else {
+        const rows = revisionsList.map((rev) => {
+          const isCurrent = Number(rev.revision) === Number(currentRev);
+          const isRestoring = restoringRevision === rev.revision;
+          const stepCount = Array.isArray(rev.steps) ? rev.steps.length : 0;
+          const stepText = `${stepCount} ${stepCount === 1 ? 'step' : 'steps'}`;
+          const subParts = [];
+          if (rev.summary) subParts.push(String(rev.summary));
+          if (rev.createdAt) subParts.push(String(rev.createdAt));
+
+          return h(
+            'li',
+            { class: 'config-item', 'data-revision': String(rev.revision) },
+            h(
+              'div',
+              { class: 'config-item-head' },
+              h(
+                'div',
+                { class: 'config-item-main' },
+                h(
+                  'div',
+                  { class: 'config-item-title-row' },
+                  h('h5', { class: 'config-item-title' }, `r${rev.revision}`),
+                  h('span', { class: ['config-badge', badgeToneClass(rev.origin)] }, rev.origin || 'edit'),
+                  h('span', { class: 'config-badge' }, stepText),
+                  isCurrent ? h('span', { class: 'config-badge config-badge--done' }, 'current') : null,
+                ),
+                subParts.length > 0 ? h('div', { class: 'config-item-sub' }, subParts.join(' · ')) : null,
+              ),
+              h(
+                'div',
+                { class: 'config-item-actions' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: ['btn', 'btn-small', isCurrent ? '' : 'btn-primary'],
+                    'data-action': 'restore-revision',
+                    'data-revision': String(rev.revision),
+                    disabled: isCurrent || restoringRevision != null,
+                    onClick: () => void restoreRevisionForLoop(rev),
+                  },
+                  isRestoring ? 'Restoring…' : isCurrent ? 'Current' : 'Restore',
+                ),
+              ),
+            ),
+          );
+        });
+        nodes.push(h('ul', { class: 'config-list config-revisions-list' }, ...rows));
+      }
+
+      return h('div', { class: 'config-editor config-revisions', 'data-view': 'revisions' }, ...nodes);
+    }
+
     function renderPaneBody() {
       withDoc(doc, () => {
         const sec = currentSection();
@@ -1441,6 +1784,12 @@ export function openConfigModal({
           return;
         }
 
+        if (mode === 'revisions') {
+          children.push(renderRevisionsPane());
+          paneBodyEl.replaceChildren(...children);
+          return;
+        }
+
         if (mode === 'add' || mode === 'edit') {
           children.push(renderEditor());
           paneBodyEl.replaceChildren(...children);
@@ -1491,6 +1840,11 @@ export function openConfigModal({
       activeSectionId = resolved;
       mode = 'list';
       editingItem = null;
+      revisionsLoop = null;
+      revisionsList = [];
+      revisionsLoading = false;
+      revisionsError = '';
+      restoringRevision = null;
       saving = false;
       searchQuery = '';
       bannerError = '';
@@ -1503,6 +1857,8 @@ export function openConfigModal({
       if (!sec.canAdd || sec.readOnly) return;
       mode = 'add';
       editingItem = null;
+      revisionsLoop = null;
+      revisionsList = [];
       bannerError = '';
       bannerNotice = '';
       renderPaneHeader();
@@ -1514,6 +1870,8 @@ export function openConfigModal({
       if (!sec.canEdit || sec.readOnly || !item) return;
       mode = 'edit';
       editingItem = item;
+      revisionsLoop = null;
+      revisionsList = [];
       bannerError = '';
       bannerNotice = '';
       renderPaneHeader();
@@ -1523,6 +1881,11 @@ export function openConfigModal({
     function cancelEdit() {
       mode = 'list';
       editingItem = null;
+      revisionsLoop = null;
+      revisionsList = [];
+      revisionsLoading = false;
+      revisionsError = '';
+      restoringRevision = null;
       saving = false;
       renderPaneHeader();
       renderPaneBody();

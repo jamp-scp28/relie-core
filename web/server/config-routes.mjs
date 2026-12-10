@@ -1,6 +1,6 @@
 /**
  * HTTP routes and data loader for workspace configuration (links, projects, notes,
- * reminders, settings, loops, postmortems, memories, read-only batch plans, and jobs).
+ * reminders, settings, loops, playbook, memories, read-only batch plans, and jobs).
  *
  * Mirrors `ui/views/config.mjs` without importing Ink/React, delegating mutations
  * to `ui/config-actions.mjs` and `src/infra/db/*`.
@@ -10,11 +10,15 @@ import { getJob, listJobs } from '../../src/infra/db/jobs.mjs';
 import { ensureLoopsSchema, listLoopTemplates } from '../../src/infra/db/loops.mjs';
 import { ensureMemoriesSchema } from '../../src/infra/db/memories.mjs';
 import { listNotes } from '../../src/infra/db/notes.mjs';
-import { ensurePostmortemsSchema, listPostmortems } from '../../src/infra/db/postmortems.mjs';
+import {
+  ensurePlaybookSchema,
+  listEntries,
+  migratePostmortemsToPlaybook,
+} from '../../src/infra/db/playbook.mjs';
 import { listProjectMeta } from '../../src/infra/db/projects.mjs';
 import { listTasks, updateTask } from '../../src/infra/db/tasks.mjs';
 import { buildSettingsItems } from '../../src/infra/settings.mjs';
-import { deleteItem, evaluateItem, saveItem } from '../../ui/config-actions.mjs';
+import { deleteItem, retireItem, saveItem } from '../../ui/config-actions.mjs';
 
 export const CONFIG_SECTIONS = Object.freeze([
   'links',
@@ -23,7 +27,7 @@ export const CONFIG_SECTIONS = Object.freeze([
   'reminders',
   'settings',
   'loops',
-  'postmortems',
+  'playbook',
   'memories',
   'plans',
   'jobs',
@@ -34,7 +38,7 @@ const NUMERIC_ID_SECTIONS = new Set([
   'notes',
   'reminders',
   'loops',
-  'postmortems',
+  'playbook',
   'memories',
   'jobs',
 ]);
@@ -46,13 +50,13 @@ const SINGULAR_NAMES = Object.freeze({
   reminders: 'reminder',
   settings: 'setting',
   loops: 'loop',
-  postmortems: 'postmortem',
+  playbook: 'playbook',
   memories: 'memory',
   plans: 'plan',
   jobs: 'job',
 });
 
-const POSTMORTEM_EVALUATE_RE = /^\/api\/config\/postmortems\/([^/]+)\/evaluate$/;
+const PLAYBOOK_RETIRE_RE = /^\/api\/config\/playbook\/([^/]+)\/retire$/;
 const REMINDER_TOGGLE_RE = /^\/api\/config\/reminders\/([^/]+)\/toggle$/;
 const SECTION_RE = /^\/api\/config\/([^/]+)$/;
 const ITEM_RE = /^\/api\/config\/([^/]+)\/([^/]+)$/;
@@ -205,20 +209,21 @@ export function loadConfigData(db, workspace) {
         safe(() => listLoopTemplates(db), []),
       )
     : [];
-  const postmortems = db
+  const playbook = db
     ? safe(
         () => {
-          ensurePostmortemsSchema(db);
-          return listPostmortems(db);
+          ensurePlaybookSchema(db);
+          migratePostmortemsToPlaybook(db);
+          return listEntries(db);
         },
-        safe(() => listPostmortems(db), []),
+        safe(() => listEntries(db), []),
       )
     : [];
   const memories = loadAllMemories(db);
   const plans = db ? safe(() => listBatchPlans(db), []) : [];
   const jobs = db ? safe(() => listJobs(db), []) : [];
 
-  return { links, projects, notes, reminders, settings, loops, postmortems, memories, plans, jobs };
+  return { links, projects, notes, reminders, settings, loops, playbook, memories, plans, jobs };
 }
 
 function findLink(db, name) {
@@ -397,12 +402,12 @@ export function createConfigRoutes({ db, workspace } = {}) {
         return loadConfigData(db, workspace);
       }
 
-      // POST /api/config/postmortems/:id/evaluate
-      let m = POSTMORTEM_EVALUATE_RE.exec(path);
+      // POST /api/config/playbook/:id/retire
+      let m = PLAYBOOK_RETIRE_RE.exec(path);
       if (m && verb === 'POST') {
-        const numId = parsePositiveInt(decodeSegment(m[1]), 'postmortem');
+        const numId = parsePositiveInt(decodeSegment(m[1]), 'playbook');
         const values = normalizeBodyObject(body);
-        const item = evaluateItem(ctx, 'postmortems', { id: numId }, values);
+        const item = retireItem(ctx, 'playbook', { id: numId }, values);
         return { ok: true, item };
       }
 
