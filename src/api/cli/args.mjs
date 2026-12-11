@@ -38,7 +38,8 @@ Commands:
                                          Start a batch from a goal's batch plan (--auto: resolve conflicts and land without stopping;
                                          --pr: land by pushing the branch and opening a GitHub PR instead of merging into base)
   batch auto <id> on|off                 Switch a batch between auto (resolves and lands itself) and manual
-  batch finish <id> merge|pr             Choose how a batch lands: merge into base, or push + open a PR (gh)
+  batch finish <id> merge|pr|stack       Choose how a batch lands: merge into base, push + open one PR, or open stacked PRs per wave
+  batch restack <id>                     Rebase and update stacked wave branches / PRs
   batch merge|pr|cancel|resolve <id>     Merge, open a PR for, cancel, or resolve a batch
   batch review <id> [--profile <name>]   Start a review on a batch
   batch fix <id> [--review <id>]         Spawn a fix wave for a batch

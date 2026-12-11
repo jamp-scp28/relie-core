@@ -718,6 +718,14 @@ describe('CLI batch and step commands', () => {
         calls.push({ op: 'resolveBatch', id });
         return { ok: true, id };
       },
+      setBatchFinish: async (id, finish) => {
+        calls.push({ op: 'setBatchFinish', id, finish });
+        return { ok: true, id, finish };
+      },
+      restackBatch: async (id) => {
+        calls.push({ op: 'restackBatch', id });
+        return { ok: true, id, layers: [{ wave: 1, branch: 'feat-w1', base: 'main', prUrl: 'https://example/pr/1', prState: 'OPEN' }] };
+      },
       startReview: async (id, opts) => {
         calls.push({ op: 'startReview', id, opts });
         return { ok: true, reviewId: 201 };
@@ -783,6 +791,34 @@ describe('CLI batch and step commands', () => {
     const resolveRes = await invoke(db, ['batch', 'resolve', '10'], { api });
     assert.equal(resolveRes.code, 0);
     assert.ok(resolveRes.stdout.includes('Launched resolver for batch #10'));
+
+    // batch finish <id> merge|pr|stack
+    const finishStack = await invoke(db, ['batch', 'finish', '10', 'stack'], { api });
+    assert.equal(finishStack.code, 0);
+    assert.match(finishStack.stdout, /stacked pull requests/i);
+    assert.deepEqual(calls.at(-1), { op: 'setBatchFinish', id: 10, finish: 'stack' });
+
+    const finishPr = await invoke(db, ['batch', 'finish', '10', 'pr', '--json'], { api });
+    assert.equal(finishPr.code, 0);
+    assert.equal(JSON.parse(finishPr.stdout).finish, 'pr');
+
+    const finishBad = await invoke(db, ['batch', 'finish', '10', 'bogus'], { api });
+    assert.equal(finishBad.code, 1);
+    assert.match(finishBad.stderr, /merge\|pr\|stack/);
+
+    // batch restack <id>
+    const restackText = await invoke(db, ['batch', 'restack', '10'], { api });
+    assert.equal(restackText.code, 0);
+    assert.match(restackText.stdout, /Restacked batch #10 \(1 layer\(s\)\)/);
+    assert.deepEqual(calls.at(-1), { op: 'restackBatch', id: 10 });
+
+    const restackJson = await invoke(db, ['batch', 'restack', '10', '--json'], { api });
+    assert.equal(restackJson.code, 0);
+    assert.equal(JSON.parse(restackJson.stdout).layers.length, 1);
+
+    const restackMissing = await invoke(db, ['batch', 'restack'], { api });
+    assert.equal(restackMissing.code, 1);
+    assert.match(restackMissing.stderr, /batch restack <id>/);
 
     // batch review <id> [--profile]
     const revRes = await invoke(db, ['batch', 'review', '10', '--profile', 'security'], { api });

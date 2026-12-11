@@ -28,6 +28,22 @@ function cleanStr(val) {
   return typeof val === 'string' ? val.trim() : '';
 }
 
+function normalizeFinish(value) {
+  const v = cleanStr(value).toLowerCase();
+  if (v === 'pr') return 'pr';
+  if (v === 'stack' || v === 'stacked') return 'stack';
+  return 'merge';
+}
+
+function layerStateTone(prState) {
+  const s = cleanStr(prState).toLowerCase();
+  if (!s) return 'pending';
+  if (s === 'merged') return 'approved';
+  if (s === 'open' || s === 'active') return 'running';
+  if (s === 'closed' || s === 'abandoned' || s === 'failed' || s === 'conflict') return 'failed';
+  return 'pending';
+}
+
 function taskKeyFor(task, origIdx = 0) {
   if (task?.id != null && String(task.id).trim() !== '') return String(task.id).trim();
   if (task?.proposalId != null && String(task.proposalId).trim() !== '') return `proposal:${task.proposalId}`;
@@ -462,7 +478,7 @@ export function buildLaunchPayload(plan, overrides = null) {
   const sourceSessionId = plan?.sourceSessionId ?? plan?.source_session_id ?? plan?.sessionId ?? null;
 
   const effectiveAutonomy = (overrides?.autonomy ?? plan?.autonomy) === 'auto' ? 'auto' : 'manual';
-  const effectiveFinish = (overrides?.finish ?? plan?.finish) === 'pr' ? 'pr' : 'merge';
+  const effectiveFinish = normalizeFinish(cleanStr(overrides?.finish) || cleanStr(plan?.finish) || plan?.landing);
   const routeOverrides = {
     engine: overrides && overrides.engine !== undefined ? overrides.engine : plan?.engine,
     model: overrides && overrides.model !== undefined ? overrides.model : plan?.model,
@@ -480,7 +496,7 @@ export function buildLaunchPayload(plan, overrides = null) {
     ...(repo ? { repo } : {}),
     maxConcurrency: Math.max(1, Number(overrides?.concurrency ?? overrides?.maxConcurrency ?? plan?.concurrency ?? plan?.maxConcurrency ?? plan?.max_concurrency) || 3),
     autonomy: effectiveAutonomy,
-    ...(effectiveFinish === 'pr' ? { finish: 'pr' } : {}),
+    ...(effectiveFinish !== 'merge' ? { finish: effectiveFinish } : {}),
     ...(plan?.project ? { project: plan.project } : {}),
     ...(expectedResult ? { expectedResult } : {}),
     ...(proposalIdsToConsume.length > 0 ? { proposalIdsToConsume } : {}),
@@ -588,9 +604,12 @@ function formatBatchSubtitle(target, isPlan, overrides = null) {
   const conc = Number(target?.concurrency ?? target?.maxConcurrency ?? target?.max_concurrency);
   if (conc > 0) parts.push(`${conc} concurrent`);
   const autonomy = isPlan && overrides ? overrides.autonomy : target?.autonomy;
-  const finish = isPlan && overrides ? overrides.finish : target?.finish;
+  const finish = normalizeFinish(
+    isPlan && overrides ? overrides.finish : (cleanStr(target?.finish) || target?.landing),
+  );
   if (autonomy) parts.push(autonomy === 'auto' ? 'auto' : 'manual');
   if (finish === 'pr') parts.push('PR finish');
+  else if (finish === 'stack') parts.push('Stacked PRs');
   return parts.join(' • ');
 }
 
@@ -613,6 +632,11 @@ function canPerformBatchAction(batch, action) {
   }
   if (action === 'cancel') {
     return !isFinal && status !== 'completed' && status !== 'done';
+  }
+  if (action === 'restack') {
+    const hasStack =
+      (Array.isArray(batch?.layers) && batch.layers.length > 0) || normalizeFinish(batch?.finish) === 'stack';
+    return hasStack && !hasRunning && (status === 'pr_open' || status === 'blocked');
   }
   return false;
 }
@@ -684,7 +708,12 @@ function renderPlanControls({
     batchModel,
   );
 
-  const landDesc = overrides.finish === 'pr' ? 'push & open PR' : 'merge locally';
+  const landDesc =
+    overrides.finish === 'stack'
+      ? 'push & open stacked PRs per wave'
+      : overrides.finish === 'pr'
+        ? 'push & open PR'
+        : 'merge locally';
   const modeHint = modelsLoading
     ? 'Loading models…'
     : overrides.autonomy === 'auto'
@@ -751,16 +780,16 @@ function renderPlanControls({
       h(
         'div',
         { class: 'batch-control-field' },
-        h('span', { class: 'batch-control-label' }, 'Finish'),
+        h('span', { class: 'batch-control-label' }, 'Landing'),
         h(
           'div',
-          { class: 'batch-toggle-group', role: 'group', 'aria-label': 'Finish', dataset: { control: 'finish' } },
+          { class: 'batch-toggle-group', role: 'group', 'aria-label': 'Landing', dataset: { control: 'finish' } },
           h(
             'button',
             {
               type: 'button',
-              class: ['batch-toggle-btn', overrides.finish !== 'pr' ? 'is-active' : ''],
-              'aria-pressed': overrides.finish !== 'pr' ? 'true' : 'false',
+              class: ['batch-toggle-btn', overrides.finish === 'merge' ? 'is-active' : ''],
+              'aria-pressed': overrides.finish === 'merge' ? 'true' : 'false',
               dataset: { control: 'finish', value: 'merge' },
               disabled: busy,
               onClick: () => onFinishChange('merge'),
@@ -777,7 +806,19 @@ function renderPlanControls({
               disabled: busy,
               onClick: () => onFinishChange('pr'),
             },
-            'PR',
+            'One PR',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: ['batch-toggle-btn', overrides.finish === 'stack' ? 'is-active' : ''],
+              'aria-pressed': overrides.finish === 'stack' ? 'true' : 'false',
+              dataset: { control: 'finish', value: 'stack' },
+              disabled: busy,
+              onClick: () => onFinishChange('stack'),
+            },
+            'Stacked',
           ),
         ),
       ),
@@ -1121,7 +1162,7 @@ export function openBatchModal({
         engine: cleanStr(initialTarget?.engine),
         model: cleanStr(initialTarget?.model),
         autonomy: initialTarget?.autonomy === 'auto' ? 'auto' : 'manual',
-        finish: initialTarget?.finish === 'pr' ? 'pr' : 'merge',
+        finish: normalizeFinish(cleanStr(initialTarget?.finish) || initialTarget?.landing),
         taskOverrides: {},
       },
     };
@@ -1130,10 +1171,11 @@ export function openBatchModal({
     const manifestSlot = h('div', { class: 'batch-manifest-slot' });
     const controlsSlot = h('div', { class: 'batch-controls-slot' });
     const summarySlot = h('div', { class: 'batch-summary-slot' });
+    const stackSlot = h('div', { class: 'batch-stack-slot' });
     const statusEl = h('div', { class: 'batch-status-note' });
     const wavesEl = h('div', { class: 'batch-waves' });
     const errorEl = h('div', { class: 'modal-error' });
-    const bodyNode = h('div', { class: 'batch-modal-root' }, metaEl, manifestSlot, controlsSlot, summarySlot, statusEl, wavesEl, errorEl);
+    const bodyNode = h('div', { class: 'batch-modal-root' }, metaEl, manifestSlot, controlsSlot, summarySlot, stackSlot, statusEl, wavesEl, errorEl);
 
     const initialBadge = batchBadgeInfo(state.target, { isPlan: state.isPlan, approved: state.approved });
     const modal = openModalImpl({
@@ -1181,7 +1223,7 @@ export function openBatchModal({
     };
 
     const setFinish = (nextFinish) => {
-      updateOverrides({ finish: nextFinish === 'pr' ? 'pr' : 'merge' });
+      updateOverrides({ finish: normalizeFinish(nextFinish) });
     };
 
     const setTaskEngine = (key, nextEngine) => {
@@ -1421,6 +1463,65 @@ export function openBatchModal({
           summarySlot.replaceChildren();
         }
 
+        const rawLayers = Array.isArray(t?.layers) ? t.layers : [];
+        const sortedLayers = [...rawLayers].sort((a, b) => (Number(a?.wave) || 0) - (Number(b?.wave) || 0));
+        if (sortedLayers.length > 0 || (!isPlan && normalizeFinish(t?.finish) === 'stack')) {
+          stackSlot.replaceChildren(
+            h(
+              'section',
+              { class: 'batch-stack', 'aria-label': 'Stack' },
+              h(
+                'div',
+                { class: 'batch-stack-head' },
+                h('span', { class: 'batch-manifest-label' }, 'Stack'),
+                sortedLayers.length > 0
+                  ? h(
+                      'span',
+                      { class: 'batch-badge batch-badge--pending' },
+                      `${sortedLayers.length} layer${sortedLayers.length === 1 ? '' : 's'}`,
+                    )
+                  : null,
+              ),
+              sortedLayers.length > 0
+                ? h(
+                    'div',
+                    { class: 'batch-stack-list' },
+                    ...sortedLayers.map((layer) => {
+                      const wave = Math.max(1, Number(layer?.wave) || 1);
+                      const branch = cleanStr(layer?.branch) || '—';
+                      const prUrl = cleanStr(layer?.prUrl);
+                      const prState = cleanStr(layer?.prState);
+                      return h(
+                        'div',
+                        { class: 'batch-stack-layer', dataset: { wave: String(wave), branch } },
+                        h('span', { class: 'batch-stack-wave' }, `Wave ${wave}`),
+                        h('span', { class: 'batch-stack-arrow', 'aria-hidden': 'true' }, '→'),
+                        h('code', { class: 'batch-stack-branch' }, branch),
+                        h('span', { class: 'batch-stack-arrow', 'aria-hidden': 'true' }, '→'),
+                        prUrl
+                          ? h(
+                              'a',
+                              { class: 'batch-pr-link batch-stack-pr', href: prUrl, target: '_blank', rel: 'noreferrer' },
+                              prUrl,
+                            )
+                          : h('span', { class: 'batch-stack-no-pr' }, 'No PR'),
+                        prState
+                          ? h(
+                              'span',
+                              { class: ['batch-badge', `batch-badge--${layerStateTone(prState)}`, 'batch-stack-state'] },
+                              prState,
+                            )
+                          : null,
+                      );
+                    }),
+                  )
+                : h('p', { class: 'batch-overview-empty' }, 'Stacked PR layers will appear here once pushed.'),
+            ),
+          );
+        } else {
+          stackSlot.replaceChildren();
+        }
+
         statusEl.replaceChildren(...(state.statusMessage ? [doc.createTextNode(state.statusMessage)] : []));
         errorEl.replaceChildren(...(state.error ? [doc.createTextNode(state.error)] : []));
 
@@ -1483,6 +1584,7 @@ export function openBatchModal({
           const canPr = canPerformBatchAction(t, 'pr');
           const canResolve = canPerformBatchAction(t, 'resolve');
           const canCancel = canPerformBatchAction(t, 'cancel');
+          const canRestack = canPerformBatchAction(t, 'restack');
           modal.setActions?.([
             closeBtn,
             {
@@ -1496,6 +1598,15 @@ export function openBatchModal({
               disabled: state.busy || !canCancel,
               onClick: () => void runAction('cancel'),
             },
+            ...(canRestack
+              ? [
+                  {
+                    label: state.busy ? 'Updating stack…' : 'Update stack',
+                    disabled: state.busy,
+                    onClick: () => void runAction('restack'),
+                  },
+                ]
+              : []),
             {
               label: 'PR',
               disabled: state.busy || !canPr,
@@ -1623,6 +1734,7 @@ export function openBatchModal({
         pr: `/api/batches/${id}/pr`,
         cancel: `/api/batches/${id}/cancel`,
         resolve: `/api/batches/${id}/resolve`,
+        restack: `/api/batches/${id}/restack`,
       };
       const path = endpointByAction[action];
       if (!path) throw new Error(`Unknown batch action: ${action}`);
@@ -1645,9 +1757,16 @@ export function openBatchModal({
             msg = 'Batch cancelled';
           } else if (action === 'resolve') {
             msg = 'Resolver agent queued';
+          } else if (action === 'restack') {
+            if (Array.isArray(res?.layers)) {
+              nextTarget = { ...nextTarget, layers: res.layers };
+            }
+            msg = 'Stack updated';
           }
         } else if (action === 'pr' && res.batch.prUrl) {
           msg = `Opened PR: ${res.batch.prUrl}`;
+        } else if (action === 'restack') {
+          msg = 'Stack updated';
         } else {
           msg = `Batch ${action} completed`;
         }
@@ -1708,6 +1827,7 @@ export function openBatchModal({
         manifest: manifestSlot,
         controls: controlsSlot,
         summary: summarySlot,
+        stack: stackSlot,
         status: statusEl,
         waves: wavesEl,
         error: errorEl,
