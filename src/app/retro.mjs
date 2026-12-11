@@ -1,16 +1,16 @@
 /**
  * Loop retrospective application service:
  * - `retroWindow`: finds goals updated after `reviewed_until`, with their session IDs
- * - `startRetro`: reads the `/loop-retro` skill, launches a retro session, and saves it as `running`
+ * - `startRetro`: reads the retro instructions (`LOOP_RETRO_INSTRUCTIONS` or a workspace override), launches a retro session, and saves it as `running`
  * - `collectRetro`: parses the session's last assistant turn, validates the proposal, and marks `ready` or `failed`
  * - `applyRetro`: applies only accepted template/playbook parts, sets `reviewed_until`, and snapshots with origin `'retro'`
  */
 
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 
 import {
+  LOOP_RETRO_INSTRUCTIONS,
   buildRetroPrompt,
   parseRetroProposal,
   validateProposal,
@@ -36,10 +36,8 @@ import {
 import { getSession, getTurns } from '../infra/db/sessions.mjs';
 import { skillBody } from './turn-note.mjs';
 
-const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-/** Where the `loop-retro` skill lives inside a plugins root (workspace or this package). */
-const RETRO_SKILL_REL = join('plugins', 'loops', 'skills', 'loop-retro', 'SKILL.md');
-const DEFAULT_SKILL_PATH = join(PACKAGE_ROOT, RETRO_SKILL_REL);
+/** Optional workspace override for the built-in retro instructions. */
+const WORKSPACE_RETRO_SKILL_REL = join('plugins', 'loops', 'skills', 'loop-retro', 'SKILL.md');
 
 const RULE_KIND_ALIASES = new Set(['rule', 'rules', 'lesson', 'lessons']);
 
@@ -322,22 +320,21 @@ export function retroWindow(db, { loopId = null, project = null, limit = 5, revi
 }
 
 /**
- * Resolves the `/loop-retro` SKILL.md: an explicit `skillPath`, then the workspace plugin
- * (`<workspace>/plugins/loops/skills/loop-retro/SKILL.md`), then the copy bundled with relie-core.
+ * Returns the retro instructions: an explicit `skillPath`, then a workspace override at
+ * `<workspace>/plugins/loops/skills/loop-retro/SKILL.md`, then the built-in `LOOP_RETRO_INSTRUCTIONS`.
  */
-export function resolveRetroSkillPath({ skillPath, workspace } = {}) {
-  if (skillPath && existsSync(skillPath)) return skillPath;
-  if (workspace) {
-    const wsSkill = join(workspace, RETRO_SKILL_REL);
-    if (existsSync(wsSkill)) return wsSkill;
+export function readRetroSkillText({ skillPath, workspace } = {}) {
+  const candidates = [skillPath, workspace ? join(workspace, WORKSPACE_RETRO_SKILL_REL) : null];
+  for (const file of candidates) {
+    if (!file || !existsSync(file)) continue;
+    try {
+      const text = skillBody(readFileSync(file, 'utf8')).trim();
+      if (text) return text;
+    } catch {
+      // Unreadable override: fall through to the built-in instructions.
+    }
   }
-  return DEFAULT_SKILL_PATH;
-}
-
-export function readRetroSkillText(opts = {}) {
-  const path = resolveRetroSkillPath(opts);
-  const raw = readFileSync(path, 'utf8');
-  return skillBody(raw).trim();
+  return LOOP_RETRO_INSTRUCTIONS;
 }
 
 function parseTarget(db, target) {

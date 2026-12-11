@@ -1,19 +1,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { DEFAULT_HARD_STOPS } from '../src/domain/coordinator.mjs';
 import {
+  LOOP_RETRO_INSTRUCTIONS,
   RETRO_CAPS,
   buildRetroPrompt,
   parseRetroProposal,
   validateProposal,
 } from '../src/domain/retro.mjs';
-import { skillBody, skillNote } from '../src/app/turn-note.mjs';
-
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 describe('domain/retro', () => {
   describe('buildRetroPrompt', () => {
@@ -408,19 +403,14 @@ describe('domain/retro', () => {
     });
   });
 
-  describe('plugins/loops/skills/loop-retro/SKILL.md', () => {
-    it('exists, parses via skillNote, and documents ID-only inspection and <loop-revision>', () => {
-      const skillPath = join(REPO_ROOT, 'plugins', 'loops', 'skills', 'loop-retro', 'SKILL.md');
-      const raw = readFileSync(skillPath, 'utf8');
-      const body = skillBody(raw);
+  describe('LOOP_RETRO_INSTRUCTIONS', () => {
+    it('documents ID-only inspection and <loop-revision>, and has no frontmatter', () => {
+      const body = LOOP_RETRO_INSTRUCTIONS;
 
-      assert.match(raw, /^---\r?\nname:\s*loop-retro\b/);
+      assert.doesNotMatch(body, /^---/);
       assert.ok(body.includes('relie goal show <id>'));
       assert.ok(body.includes('relie session <id>'));
       assert.ok(body.includes('<loop-revision>'));
-
-      const expanded = skillNote(REPO_ROOT, 'Run /loop-retro');
-      assert.match(expanded, /### Skill \/loop-retro/);
 
       const prompt = buildRetroPrompt({
         target: { id: 1, name: 'delivery' },
