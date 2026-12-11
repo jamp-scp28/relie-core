@@ -222,6 +222,39 @@ describe('app/worker', () => {
     }
   });
 
+  it('opens Claude in Chrome only for approved jobs whose prompt mentions it', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      for (const [name, prompt, nextRunAt] of [
+        ['browse', 'Use claude-in-chrome to list apartments', 500],
+        ['plain', 'Audit repo status', 600],
+      ]) {
+        const id = addJob(db, { name, kind: 'agent', prompt, everyMin: 15, nextRunAt });
+        updateJob(db, id, { approved: true });
+      }
+      const runner = makeFakeRunner({ onSend: async ({ id }) => setStatus(db, id, 'idle') });
+
+      await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        now: () => 2000 * 1000,
+        whenIdleOpts: { pollMs: 2, settleMs: 10 },
+        stdout: { write: () => {} },
+      });
+
+      assert.deepEqual(
+        runner.sent.map((s) => s.opts.chrome === true),
+        [true, false],
+      );
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
   it('claims and runs due approved .mjs tool jobs via injected runner and records finishJob without a session', async () => {
     const db = createFixture();
     const ws = makeTempWorkspace();

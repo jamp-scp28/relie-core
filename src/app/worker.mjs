@@ -1039,7 +1039,9 @@ export async function runWorker({
 
       let sessionId = null;
       try {
-        const created = await api.createSession({ prompt: job.prompt, project: job.project ?? null });
+        // Due jobs are user-approved, so their prompt may ask for the browser.
+        const chrome = /claude-in-chrome/i.test(job.prompt);
+        const created = await api.createSession({ prompt: job.prompt, project: job.project ?? null, chrome });
         sessionId = created?.id ?? null;
         await api.whenIdle(whenIdleOpts);
         const session = sessionId ? getSession(db, sessionId) : null;

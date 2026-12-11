@@ -177,7 +177,8 @@ export function createAcpClient({
     newSession({ cwd: sessionCwd = cwd, mcpServers = [], dirs = [], chrome = false } = {}) {
       const meta = {};
       if (Array.isArray(dirs) && dirs.length > 0) meta.dirs = dirs;
-      if (chrome) meta.chrome = true;
+      // The adapter only reads claudeCode.options; a null extraArgs value is a bare `--chrome`.
+      if (chrome) meta.claudeCode = { options: { extraArgs: { chrome: null } } };
       return request('session/new', {
         ...(sessionCwd ? { cwd: sessionCwd } : {}),
         mcpServers,

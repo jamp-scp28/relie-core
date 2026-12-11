@@ -550,6 +550,7 @@ export function createStandaloneApi({
       ? { ...opts, permissionMode: unattendedMode, onPermissionRequest }
       : { onPermissionRequest, ...opts };
     // Only the user's own message opens their browser: not the context note, nor unattended turns.
+    // The exception is an approved job, for which the worker passes `chrome` explicitly.
     if (!isUnattended && /claude-in-chrome/i.test(prompt)) turnOpts.chrome = true;
     const p = activeRunner.send(id, prompt, turnOpts);
     if (p && typeof p.catch === 'function') {
@@ -1105,7 +1106,7 @@ export function createStandaloneApi({
       };
     },
 
-    createSession: async ({ prompt, engine = null, project = null, model = null, dirs = null, loopId = null } = {}) => {
+    createSession: async ({ prompt, engine = null, project = null, model = null, dirs = null, loopId = null, chrome = false } = {}) => {
       if (typeof prompt !== 'string' || prompt.trim() === '') {
         throw new RelieApiError('Prompt must be a non-empty string', 400);
       }
@@ -1150,6 +1151,7 @@ export function createStandaloneApi({
       const sendOpts = { dirs: resolved.dirs };
       if (resolvedModel) sendOpts.model = resolvedModel;
       if (resolved.note) sendOpts.note = resolved.note;
+      if (chrome === true) sendOpts.chrome = true;
       dispatchTurn(id, prompt, sendOpts);
 
       const session = getSession(db, id);
