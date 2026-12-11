@@ -17,6 +17,7 @@ import {
   writeActivity,
 } from './activity.mjs';
 import { saveTurnProposals, splitNextSteps } from './db/board.mjs';
+import { recordTurnAuthor } from './db/provenance.mjs';
 import { addTurn, getSession, setCliId, setStatus } from './db/sessions.mjs';
 import {
   DEFAULT_PERMISSION_MODE,
@@ -328,12 +329,20 @@ export function createRunner({
     }
   }
 
+  function appendTurn(id, role, text, author = null) {
+    const turnId = addTurn(db, { session: id, role, text });
+    if (author) {
+      recordTurnAuthor(db, { turnId, author });
+    }
+    return turnId;
+  }
+
   function recordAcpAssistantTurn(id, rawText) {
     const trimmed = String(rawText ?? '').trim();
     if (!trimmed) return;
     const { cleanReply, steps } = splitNextSteps(trimmed);
     const textToSave = cleanReply.trim() !== '' ? cleanReply.trim() : trimmed;
-    addTurn(db, { session: id, role: 'assistant', text: textToSave });
+    appendTurn(id, 'assistant', textToSave, 'agent');
     if (steps.length > 0) {
       saveTurnProposals(db, { sessionId: id, steps });
     }
@@ -809,7 +818,7 @@ export function createRunner({
 
     setStatus(db, id, 'running');
     if (!opts._skipUserTurn) {
-      addTurn(db, { session: id, role: 'user', text: prompt });
+      appendTurn(id, 'user', prompt, opts.author ?? null);
     }
 
     const { cmd, args } = buildRunnerCommand(engine, { transport: 'acp', env, autoInstall: false, permissionMode });
@@ -847,10 +856,13 @@ export function createRunner({
         : null;
 
     const providerSecrets = readProviderSecrets(workspace);
-    let acpEnv =
-      providerSecrets.deepseekApiKey && !env?.DEEPSEEK_API_KEY
-        ? { ...env, DEEPSEEK_API_KEY: providerSecrets.deepseekApiKey }
-        : env;
+    let acpEnv = {
+      ...(env || {}),
+      RELIE_SESSION_ID: id,
+      ...(providerSecrets.deepseekApiKey && !env?.DEEPSEEK_API_KEY
+        ? { DEEPSEEK_API_KEY: providerSecrets.deepseekApiKey }
+        : {}),
+    };
     if (engine === 'deepseek') {
       const deepseekKey = acpEnv?.DEEPSEEK_API_KEY || providerSecrets.deepseekApiKey || '';
       acpEnv = {
@@ -935,7 +947,7 @@ export function createRunner({
         });
       } catch (err) {
         clearActivity(workspace, id);
-        addTurn(db, { session: id, role: 'assistant', text: `[error] Failed to start ${cmd}: ${err?.message ?? err}` });
+        appendTurn(id, 'assistant', `[error] Failed to start ${cmd}: ${err?.message ?? err}`, 'system');
         setStatus(db, id, 'error');
         reject(err);
         drainNext(id);
@@ -965,7 +977,7 @@ export function createRunner({
               if (current && current.status !== 'closed') setStatus(db, id, 'idle');
             } else {
               const msg = error?.message || bgState.stderrBuf.trim() || `${cmd} exited with code ${code ?? 1}`;
-              addTurn(db, { session: id, role: 'assistant', text: `[error] ${msg}` });
+              appendTurn(id, 'assistant', `[error] ${msg}`, 'system');
               const current = getSession(db, id);
               if (current && current.status !== 'closed') setStatus(db, id, 'error');
             }
@@ -1052,7 +1064,7 @@ export function createRunner({
 
       if (status === 'error') {
         const msg = errorText || turnRef.stderrBuf.trim() || `${cmd} exited with code ${code}`;
-        addTurn(db, { session: id, role: 'assistant', text: `[error] ${msg}` });
+        appendTurn(id, 'assistant', `[error] ${msg}`, 'system');
         if (current && current.status !== 'closed') setStatus(db, id, 'error');
         resolve({ cliId: acpSessionId, status: 'error', code, stopped: false, backgroundAgents: 0 });
         drainNext(id);
@@ -1279,10 +1291,11 @@ export function createRunner({
 
     setStatus(db, id, 'running');
     if (!opts._skipUserTurn) {
-      addTurn(db, { session: id, role: 'user', text: prompt });
+      appendTurn(id, 'user', prompt, opts.author ?? null);
     }
 
     const childEnv = cleanChildEnv(env);
+    childEnv.RELIE_SESSION_ID = id;
     if (engine === 'agy') {
       childEnv.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
     }
@@ -1301,7 +1314,7 @@ export function createRunner({
       child = spawn(cmd, args, spawnOpts);
     } catch (err) {
       clearActivity(workspace, id);
-      addTurn(db, { session: id, role: 'assistant', text: `[error] Failed to start ${cmd}: ${err?.message ?? err}` });
+      appendTurn(id, 'assistant', `[error] Failed to start ${cmd}: ${err?.message ?? err}`, 'system');
       setStatus(db, id, 'error');
       reject(err);
       drainNext(id);
@@ -1451,7 +1464,7 @@ export function createRunner({
       const textToSave = cleanReply.trim() !== '' ? cleanReply : String(rawText ?? '');
       if (textToSave.trim() !== '') {
         hasAssistantTurn = true;
-        addTurn(db, { session: id, role: 'assistant', text: textToSave });
+        appendTurn(id, 'assistant', textToSave, 'agent');
       }
       if (steps.length > 0) {
         saveTurnProposals(db, { sessionId: id, steps });
@@ -1555,11 +1568,7 @@ export function createRunner({
             })
             .join(', ');
           hasAssistantTurn = true;
-          addTurn(db, {
-            session: id,
-            role: 'assistant',
-            text: `[permission denied] ${details}`,
-          });
+          appendTurn(id, 'assistant', `[permission denied] ${details}`, 'system');
         }
       } else if (event.event === 'step_update' && event.step_update && typeof event.step_update === 'object') {
         const su = event.step_update;
@@ -1664,7 +1673,7 @@ export function createRunner({
         if (!hasAssistantTurn) {
           const detail = stderrBuf.trim();
           const msg = detail ? `[error] ${err.message ?? err}\n${detail}` : `[error] ${err.message ?? err}`;
-          addTurn(db, { session: id, role: 'assistant', text: msg });
+          appendTurn(id, 'assistant', msg, 'system');
         }
         setStatus(db, id, 'error');
         reject(err);
@@ -1713,11 +1722,7 @@ export function createRunner({
         ]
           .filter(Boolean)
           .join(': ');
-        addTurn(db, {
-          session: id,
-          role: 'assistant',
-          text: `[error] ${cmd} stopped unexpectedly${why ? ` (${why})` : ''}`,
-        });
+        appendTurn(id, 'assistant', `[error] ${cmd} stopped unexpectedly${why ? ` (${why})` : ''}`, 'system');
       }
 
       const finalStatus = state.stopped

@@ -488,12 +488,14 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   try {
     const existingCoord = coordSessionId ? getSession(db, coordSessionId) : null;
     if (existingCoord && existingCoord.status !== 'closed') {
-      await api.sendMessage(coordSessionId, coordinatorPrompt);
+      await api.sendMessage(coordSessionId, coordinatorPrompt, { author: 'system' });
     } else {
       const created = await api.createSession({
         prompt: coordinatorPrompt,
         project: goal.project ?? null,
         engine,
+        origin: 'coordinator',
+        author: 'system',
       });
       coordSessionId = created?.id ?? null;
       if (coordSessionId) {
@@ -645,6 +647,9 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
         prompt: decision.nextPrompt,
         engine,
         ...(Array.isArray(decision.effects) ? { stepEffects: decision.effects } : {}),
+        origin: 'loop_step',
+        ...(stepKey ? { stepKey } : {}),
+        author: 'system',
       });
       stepSessionId = started?.id ?? null;
       onPhase('step', stepSessionId);
@@ -1041,7 +1046,13 @@ export async function runWorker({
       try {
         // Due jobs are user-approved, so their prompt may ask for the browser.
         const chrome = /claude-in-chrome/i.test(job.prompt);
-        const created = await api.createSession({ prompt: job.prompt, project: job.project ?? null, chrome });
+        const created = await api.createSession({
+          prompt: job.prompt,
+          project: job.project ?? null,
+          chrome,
+          origin: 'job',
+          author: 'system',
+        });
         sessionId = created?.id ?? null;
         await api.whenIdle(whenIdleOpts);
         const session = sessionId ? getSession(db, sessionId) : null;
