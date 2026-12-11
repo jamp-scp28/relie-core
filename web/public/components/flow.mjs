@@ -210,6 +210,46 @@ export function normalizeNodes(nodes = []) {
   }));
 }
 
+/**
+ * Content signature of a node/edge list. React Flow 11 hides a node (`visibility: hidden`) until its
+ * width is measured, so replacing the node state with fresh objects on every update made every card
+ * blink. Callers rebuild the state only when this signature changes.
+ */
+export function flowGraphSignature(items) {
+  try {
+    return JSON.stringify(items ?? []);
+  } catch {
+    return null; // unserialisable data: treat as always changed
+  }
+}
+
+/**
+ * Next node state for a changed graph: the new content, but with each surviving node keeping what
+ * React Flow measured or the user did to it (width, height, selection, and a dragged position while
+ * the layout itself did not move that node). `reset` (Auto layout) takes the laid-out positions.
+ *
+ * @param {Array<object>} prev current React Flow node state
+ * @param {Array<object>} next normalized nodes for the new graph
+ * @param {{ prevRaw?: Map<string, {x:number,y:number}>, reset?: boolean }} [opts] `prevRaw`: laid-out positions of the previous graph
+ */
+export function mergeFlowNodes(prev, next, { prevRaw = new Map(), reset = false } = {}) {
+  const current = new Map((Array.isArray(prev) ? prev : []).map((n) => [n.id, n]));
+  return (Array.isArray(next) ? next : []).map((node) => {
+    const old = current.get(node.id);
+    if (!old) return node;
+    const merged = { ...node };
+    if (old.width != null) merged.width = old.width;
+    if (old.height != null) merged.height = old.height;
+    if (old.selected !== undefined) merged.selected = old.selected;
+    if (!reset && old.position) {
+      const before = prevRaw.get(node.id);
+      const layoutMoved = !before || before.x !== node.position?.x || before.y !== node.position?.y;
+      if (!layoutMoved) merged.position = old.position;
+    }
+    return merged;
+  });
+}
+
 /** Edge-label chip text colour: the edge colour, except neutral grey edges get the muted ink. */
 function labelInk(stroke) {
   return !stroke || stroke === '#64748B' ? 'var(--color-muted, #94A3B8)' : stroke;
@@ -536,7 +576,7 @@ function createFlowApp({ React, rawRF, ReactFlow }) {
     ]);
   }
 
-  return function FlowApp({ nodes: rawNodes, edges: rawEdges, onNodeClick, onAction }) {
+  return function FlowApp({ nodes: rawNodes, edges: rawEdges, onNodeClick, onAction, resetKey = 0 }) {
     const initialNodes = useMemo(() => normalizeNodes(rawNodes), []);
     const initialEdges = useMemo(() => normalizeEdges(rawEdges, MarkerType), []);
     const [nodes, setNodes, onNodesChange] = useNodesState(initialNodes);
@@ -565,13 +605,36 @@ function createFlowApp({ React, rawRF, ReactFlow }) {
     const cardCount = nodes.length;
     const nodeSig = useMemo(() => normalizeNodes(rawNodes).map((n) => n.id).join('|'), [rawNodes]);
 
-    useEffect(() => {
-      setNodes(normalizeNodes(rawNodes));
-    }, [rawNodes, setNodes]);
+    // Only rebuild React Flow's state when the graph content (or an explicit layout reset) changed;
+    // an identical graph must not replace the nodes, or every card is re-measured and flickers.
+    const nodesSig = useMemo(() => flowGraphSignature(normalizeNodes(rawNodes)), [rawNodes]);
+    const edgesSig = useMemo(() => flowGraphSignature(rawEdges), [rawEdges]);
+    const appliedNodesSig = useRef(nodesSig);
+    const appliedEdgesSig = useRef(edgesSig);
+    const appliedResetKey = useRef(resetKey);
+    const laidOutPositions = useRef(null);
+    if (laidOutPositions.current === null) {
+      laidOutPositions.current = new Map(
+        initialNodes.map((n) => [n.id, { x: n.position?.x, y: n.position?.y }]),
+      );
+    }
 
     useEffect(() => {
+      const reset = resetKey !== appliedResetKey.current;
+      appliedResetKey.current = resetKey;
+      if (!reset && nodesSig !== null && nodesSig === appliedNodesSig.current) return;
+      appliedNodesSig.current = nodesSig;
+      const next = normalizeNodes(rawNodes);
+      const prevRaw = laidOutPositions.current;
+      laidOutPositions.current = new Map(next.map((n) => [n.id, { x: n.position?.x, y: n.position?.y }]));
+      setNodes((prev) => mergeFlowNodes(prev, next, { prevRaw, reset }));
+    }, [nodesSig, resetKey, rawNodes, setNodes]);
+
+    useEffect(() => {
+      if (edgesSig !== null && edgesSig === appliedEdgesSig.current) return;
+      appliedEdgesSig.current = edgesSig;
       setEdges(normalizeEdges(rawEdges, MarkerType));
-    }, [rawEdges, setEdges]);
+    }, [edgesSig, rawEdges, setEdges]);
 
     useEffect(() => {
       if (!expanded) return undefined;
@@ -702,7 +765,7 @@ function createFlowApp({ React, rawRF, ReactFlow }) {
  * @param {{ nodes?: any[], edges?: any[], onNodeClick?: Function, onAction?: (ref: any, id: any) => void }} [opts]
  * @returns {{ update: (next?: object) => void, destroy: () => void }}
  */
-export function mountFlow(host, { nodes = [], edges = [], onNodeClick, onAction } = {}) {
+export function mountFlow(host, { nodes = [], edges = [], onNodeClick, onAction, resetKey = 0 } = {}) {
   if (!host) {
     throw new TypeError('mountFlow requires a host element');
   }
@@ -714,7 +777,7 @@ export function mountFlow(host, { nodes = [], edges = [], onNodeClick, onAction 
   }
 
   const FlowApp = createFlowApp(runtime);
-  let state = { nodes, edges, onNodeClick, onAction };
+  let state = { nodes, edges, onNodeClick, onAction, resetKey };
   let destroyed = false;
 
   const root = typeof ReactDOM.createRoot === 'function' ? ReactDOM.createRoot(host) : null;

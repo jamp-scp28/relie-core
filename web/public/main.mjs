@@ -1785,6 +1785,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
   };
 
+  let flowResetSeq = 0;
   const syncFlow = (graph, force = false) => {
     lastGraph = graph;
     const nodes = normalizeGraphNodes(graph.nodes);
@@ -1805,6 +1806,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       });
     } else if (force) {
       flowInstance.update({
+        resetKey: (flowResetSeq += 1),
         nodes: nodes.map((n) => ({ ...n, position: { ...n.position } })),
         edges: edges.map((e) => ({ ...e })),
         onNodeClick: handleFlowNodeClick,
