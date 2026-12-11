@@ -293,6 +293,24 @@ describe('createStandaloneApi', () => {
     }
   });
 
+  it('backgroundAgents delegates to activeRunner.backgroundAgents?.(id) ?? 0', () => {
+    const db = createFixture();
+    try {
+      const runnerWithBg = {
+        ...makeFakeRunner(),
+        backgroundAgents: (id) => (id === 's-bg' ? 3 : undefined),
+      };
+      const apiWithBg = createStandaloneApi({ db, runner: runnerWithBg });
+      assert.equal(apiWithBg.backgroundAgents('s-bg'), 3);
+      assert.equal(apiWithBg.backgroundAgents('s-other'), 0);
+
+      const apiWithoutBg = createStandaloneApi({ db, runner: makeFakeRunner() });
+      assert.equal(apiWithoutBg.backgroundAgents('s-bg'), 0);
+    } finally {
+      db.close();
+    }
+  });
+
   it('approveProposal and dismissProposal take steps and dispatch on goal or session', async () => {
     const db = createFixture();
     const runner = makeFakeRunner();

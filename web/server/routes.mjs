@@ -26,6 +26,15 @@ function parseSessionsQuery(url) {
   return { open, q, limit };
 }
 
+async function readBackgroundAgents(api, id) {
+  if (typeof api?.backgroundAgents !== 'function') return 0;
+  try {
+    return (await api.backgroundAgents(id)) ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
 const ROUTES = [
   ['GET', '/api/models', ({ api }) => api.models()],
   ['GET', '/api/skills', async ({ api }) => ({ skills: await api.skills() })],
@@ -50,7 +59,20 @@ const ROUTES = [
   ['GET', '/api/settings', ({ api }) => api.getSettings()],
   ['PATCH', '/api/settings', ({ api, body }) => api.patchSettings(body ?? {})],
 
-  ['GET', '/api/sessions', ({ db, url }) => ({ sessions: listSessions(db, parseSessionsQuery(url)) })],
+  [
+    'GET',
+    '/api/sessions',
+    async ({ api, db, url }) => {
+      const rows = listSessions(db, parseSessionsQuery(url));
+      const sessions = await Promise.all(
+        rows.map(async (session) => ({
+          ...session,
+          backgroundAgents: await readBackgroundAgents(api, session.id),
+        })),
+      );
+      return { sessions };
+    },
+  ],
   ['POST', '/api/sessions', ({ api, body }) => api.createSession(body ?? {})],
   [
     'GET',
@@ -61,7 +83,8 @@ const ROUTES = [
       const turns = getTurns(db, id);
       const activity = await api.getActivity(id);
       const queue = typeof api.getQueue === 'function' ? await api.getQueue(id).catch(() => []) : [];
-      return { session, turns, activity, queue };
+      const backgroundAgents = await readBackgroundAgents(api, id);
+      return { session: { ...session, backgroundAgents }, turns, activity, queue };
     },
   ],
   [
