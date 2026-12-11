@@ -35,6 +35,15 @@ async function readBackgroundAgents(api, id) {
   }
 }
 
+async function readBackgroundCommands(api, id) {
+  if (typeof api?.backgroundCommands !== 'function') return 0;
+  try {
+    return (await api.backgroundCommands(id)) ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
 const ROUTES = [
   ['GET', '/api/models', ({ api }) => api.models()],
   ['GET', '/api/skills', async ({ api }) => ({ skills: await api.skills() })],
@@ -68,6 +77,7 @@ const ROUTES = [
         rows.map(async (session) => ({
           ...session,
           backgroundAgents: await readBackgroundAgents(api, session.id),
+          backgroundCommands: await readBackgroundCommands(api, session.id),
         })),
       );
       return { sessions };
@@ -93,7 +103,8 @@ const ROUTES = [
       const activity = await api.getActivity(id);
       const queue = typeof api.getQueue === 'function' ? await api.getQueue(id).catch(() => []) : [];
       const backgroundAgents = await readBackgroundAgents(api, id);
-      return { session: { ...session, backgroundAgents }, turns, activity, queue };
+      const backgroundCommands = await readBackgroundCommands(api, id);
+      return { session: { ...session, backgroundAgents, backgroundCommands }, turns, activity, queue };
     },
   ],
   [

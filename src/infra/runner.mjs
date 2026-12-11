@@ -52,6 +52,14 @@ export const ACP_HANDSHAKE_TIMEOUT_MS = 30_000;
 export const ACP_IDLE_TTL_MS = 5 * 60 * 1000;
 export const ACP_AUTONOMOUS_QUIET_MS = 10_000;
 export const ACP_BACKGROUND_MAX_MS = 60 * 60 * 1000;
+/** An autonomous turn with a tool call still open is not "quiet" for longer than this. */
+export const ACP_AUTONOMOUS_OPEN_TOOL_MAX_MS = 10 * 60 * 1000;
+/**
+ * Client capabilities sent to ACP adapters. `terminal_output` (Zed-style, not AIR) makes the Claude adapter
+ * describe shell commands as terminals and report `terminal_exit` when a backgrounded command ends, which is
+ * the only end signal a plain ACP client gets for background commands.
+ */
+export const ACP_CLIENT_CAPABILITIES = Object.freeze({ subagents: {}, _meta: { terminal_output: true } });
 const ACP_MAX_BULLETS = 20;
 const ACP_MUTATING_KINDS = new Set(['edit', 'delete', 'move', 'write', 'create']);
 const ACP_FILE_INPUT_KEYS = ['file_path', 'path', 'notebook_path', 'target_file', 'TargetFile', 'AbsolutePath', 'destination', 'new_path'];
@@ -493,7 +501,8 @@ export function createRunner({
       }
 
       if (toolCallId) {
-        stateRef.toolCalls.set(toolCallId, { title, kind, bulletIndex });
+        const status = typeof update.status === 'string' && update.status ? update.status : prev?.status || 'pending';
+        stateRef.toolCalls.set(toolCallId, { title, kind, bulletIndex, status });
       }
 
       const isMutating = kind
@@ -637,14 +646,34 @@ export function createRunner({
     }
   }
 
+  /** True while the autonomous turn has a tool call that has not finished (a long command is not "quiet"). */
+  function hasOpenToolCall(bgState) {
+    for (const call of bgState?.toolCalls?.values?.() ?? []) {
+      const status = String(call?.status ?? '').toLowerCase();
+      if (status !== 'completed' && status !== 'failed' && status !== 'cancelled' && status !== 'canceled') {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function resetAcpBgQuietTimer(id, entry) {
     clearAcpBgQuietTimer(entry);
     if (!entry?.bgState || entry.closed) return;
-    entry.bgState.quietTimer = setTimeout(() => {
-      if (entry.closed || !entry.bgState || entry.turnHandlers) return;
-      finishAutonomousTurn(id, entry);
-    }, resolvedAcpAutonomousQuietMs);
-    entry.bgState.quietTimer.unref?.();
+    const bgState = entry.bgState;
+    bgState.lastUpdateAt = Date.now();
+    const arm = () => {
+      bgState.quietTimer = setTimeout(() => {
+        if (entry.closed || entry.bgState !== bgState || entry.turnHandlers) return;
+        if (hasOpenToolCall(bgState) && Date.now() - bgState.lastUpdateAt < ACP_AUTONOMOUS_OPEN_TOOL_MAX_MS) {
+          arm();
+          return;
+        }
+        finishAutonomousTurn(id, entry);
+      }, resolvedAcpAutonomousQuietMs);
+      bgState.quietTimer.unref?.();
+    };
+    arm();
   }
 
   function startAutonomousTurn(id, entry) {
@@ -703,12 +732,7 @@ export function createRunner({
     }
 
     const kind = update.sessionUpdate;
-    if (
-      kind === 'subagent_update' ||
-      kind === 'subagent_spawned' ||
-      kind === 'subagent_state_update' ||
-      kind === 'user_message_chunk'
-    ) {
+    if (obs.bookkeeping || kind === 'user_message_chunk') {
       if (entry.bgState) {
         if (obs.agentsChanged && entry.bgState.currentActivity) {
           entry.bgState.controller.persistActivity(entry.bgState.currentActivity);
@@ -1103,7 +1127,7 @@ export function createRunner({
             logText: 'Initializing ACP…',
           }),
         );
-        await withHandshakeTimeout(acp.initialize({ subagents: {} }), 'initialize');
+        await withHandshakeTimeout(acp.initialize(ACP_CLIENT_CAPABILITIES), 'initialize');
         let sessionRes = null;
         if (acpSessionId) {
           entry.tracker.setRootSessionId(acpSessionId);
@@ -1862,6 +1886,13 @@ export function createRunner({
     return entry.tracker.count();
   }
 
+  /** Number of those background items that are shell commands (not subagents). */
+  function backgroundCommands(id) {
+    const entry = acpPool.get(id);
+    if (!entry || entry.closed) return 0;
+    return entry.tracker.agents().filter((a) => a.kind === 'command').length;
+  }
+
   /** True while any turn, queue, or ACP background work is active in this process. */
   function busy() {
     return active.size > 0 || queues.size > 0 || acpBackgroundSessionIds().length > 0;
@@ -1879,6 +1910,7 @@ export function createRunner({
     sessionIds,
     busy,
     backgroundAgents,
+    backgroundCommands,
     getQueue,
     removeQueueItem,
   };

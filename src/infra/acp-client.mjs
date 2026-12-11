@@ -167,7 +167,7 @@ export function createAcpClient({
   return {
     child,
     exitPromise,
-    initialize(clientCapabilities = { subagents: {} }) {
+    initialize(clientCapabilities = { subagents: {}, _meta: { terminal_output: true } }) {
       return request('initialize', {
         protocolVersion: 1,
         clientCapabilities,

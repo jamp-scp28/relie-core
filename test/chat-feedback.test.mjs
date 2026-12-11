@@ -366,6 +366,41 @@ describe('chat immediate running feedback', () => {
     }
   });
 
+  it('renderChat shows background commands that outlive the turn, even when the session is idle', () => {
+    const idle = stripAnsi(
+      renderChat({
+        session: { id: 's-bg', title: 'BG Chat', engine: 'claude', project: 'Relie', status: 'idle' },
+        activity: { backgroundAgents: [{ id: 'cmd:t1', title: 'npm run build', kind: 'command' }] },
+        width: 80,
+        height: 16,
+      }),
+    );
+    const lines = idle.split('\n');
+    assert.match(lines[0], /BG Chat/);
+    assert.match(lines[1], /^◌ 1 background task running: npm run build$/);
+    assert.match(lines[2], /^─+/);
+
+    const agents = stripAnsi(
+      renderChat({
+        session: { id: 's-bg', title: 'BG Chat', engine: 'claude', project: 'Relie', status: 'idle' },
+        activity: { backgroundAgents: [{ id: 'a', title: 'Explore' }, { id: 'b', title: 'Review' }] },
+        width: 80,
+        height: 16,
+      }),
+    );
+    assert.match(agents.split('\n')[1], /^◌ 2 agents running: Explore \+1$/);
+
+    const none = stripAnsi(
+      renderChat({
+        session: { id: 's-bg', title: 'BG Chat', engine: 'claude', project: 'Relie', status: 'idle' },
+        activity: { backgroundAgents: [] },
+        width: 80,
+        height: 16,
+      }),
+    );
+    assert.match(none.split('\n')[1], /^─+/);
+  });
+
   it('renderChat and runChat show ↳ activeStep under the header while running', async () => {
     const runningFrame = stripAnsi(
       renderChat({

@@ -16,7 +16,7 @@ import { escapeHtml, renderInline, renderMarkdown } from '../web/public/lib/mark
 import { createStore } from '../web/public/lib/store.mjs';
 import { paletteItems } from '../web/public/main.mjs';
 import { flattenBranches } from '../web/public/components/canvas.mjs';
-import { filterGoals, goalRows, projectOptions, sessionRows, statusText } from '../web/public/lib/goals.mjs';
+import { backgroundLabel, filterGoals, goalRows, projectOptions, sessionRows, statusText } from '../web/public/lib/goals.mjs';
 import { buildRequest, createOmnibar, cycle, emptyDraft, loadDraft, resolveOmnibarKey, saveDraft, typeChoices } from '../web/public/components/omnibar.mjs';
 
 function createMockDocument() {
@@ -468,6 +468,10 @@ describe('web/public/lib/goals.mjs', () => {
     assert.equal(statusText('working', '2026-12-08T11:59:48Z', { now }), '● running 12s');
     assert.equal(statusText('done', '2026-12-08T11:58:00Z', { now }), '◆ done 2m ago');
     assert.equal(statusText('idle', '2026-12-08T11:00:00Z', { now }), '◦ idle');
+    assert.equal(statusText('idle', '2026-12-08T11:00:00Z', { now, backgroundAgents: 1, backgroundCommands: 1 }), '◦ idle · 1 background task running');
+    assert.equal(statusText('idle', '2026-12-08T11:00:00Z', { now, backgroundAgents: 3, backgroundCommands: 1 }), '◦ idle · 3 background tasks running');
+    assert.equal(backgroundLabel(2, 0), '2 agents');
+    assert.equal(backgroundLabel(1, 1), '1 background task');
     assert.equal(statusText('idle', '2026-12-08T11:00:00Z', { now, unseen: true }), '✦ done 1h ago');
     assert.equal(statusText('idle', '2026-12-08T11:00:00Z', { now, backgroundAgents: 2 }), '◦ idle · 2 agents running');
     assert.equal(statusText('idle', '2026-12-08T11:00:00Z', { now, backgroundAgents: 1 }), '◦ idle · 1 agent running');

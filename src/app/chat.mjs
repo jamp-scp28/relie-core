@@ -173,6 +173,18 @@ function isEscapeKey(str, key) {
   return key?.name === 'escape' || str === '\x1b' || key?.sequence === '\x1b';
 }
 
+/** Background subagents / shell commands still running after the turn ended, from the activity sidecar. */
+function backgroundSummary(activity) {
+  const list = Array.isArray(activity?.backgroundAgents) ? activity.backgroundAgents : [];
+  if (list.length === 0) return null;
+  const commands = list.filter((a) => a && typeof a === 'object' && a.kind === 'command').length;
+  const noun = commands > 0 ? 'background task' : 'agent';
+  const first = list[0];
+  const firstTitle = String((typeof first === 'string' ? first : first?.title) ?? '').replace(/s+/g, ' ').trim();
+  const more = list.length > 1 ? ` +${list.length - 1}` : '';
+  return `${list.length} ${noun}${list.length === 1 ? '' : 's'} running${firstTitle ? `: ${firstTitle}` : ''}${more}`;
+}
+
 function normalizeActivity(activity) {
   if (!activity || typeof activity !== 'object') return null;
   const step = String(activity.activeStep ?? activity.step ?? '').trim().replace(/\s+/g, ' ');
@@ -191,7 +203,8 @@ function normalizeActivity(activity) {
 
 function activitySignature(activity) {
   const norm = normalizeActivity(activity);
-  return norm ? JSON.stringify([norm.step, norm.bullets, norm.files]) : '';
+  const bg = backgroundSummary(activity);
+  return norm || bg ? JSON.stringify([norm?.step, norm?.bullets, norm?.files, bg]) : '';
 }
 
 const PREVIEW_MODES = ['auto', 'raw', 'rendered'];
@@ -383,8 +396,10 @@ export function renderChat({
   const act = running ? normalizeActivity(activity) : null;
   const filesBadge = act && act.files.length > 0 ? ` (+${act.files.length} ${act.files.length === 1 ? 'file' : 'files'})` : '';
   const activityLine = act?.step ? `${ANSI.dim}${clip(`↳ ${act.step}${filesBadge}`, w)}${ANSI.reset}` : null;
+  const bgText = backgroundSummary(activity);
+  const bgLine = bgText ? `${ANSI.dim}${clip(`◌ ${bgText}`, w)}${ANSI.reset}` : null;
   const rule = `${ANSI.dim}${'─'.repeat(w)}${ANSI.reset}`;
-  const header = activityLine ? [head, activityLine, rule] : [head, rule];
+  const header = [head, ...(activityLine ? [activityLine] : []), ...(bgLine ? [bgLine] : []), rule];
 
   if (palette) {
     return renderPalette(palette, { width: w, height: h });
@@ -740,12 +755,26 @@ export async function runChat({
   };
 
   const syncActivity = async () => {
-    if (!isActive()) {
+    if (!api?.available?.() || typeof api.getActivity !== 'function') {
+      if (isActive()) return false;
       const had = activity !== null;
       activity = null;
       return had;
     }
-    if (!api?.available?.() || typeof api.getActivity !== 'function') return false;
+    if (!isActive()) {
+      // Idle: the only activity worth showing is background work that outlived the turn.
+      try {
+        const next = await api.getActivity(id);
+        const keep = backgroundSummary(next) ? next : null;
+        const changed = activitySignature(activity) !== activitySignature(keep);
+        activity = keep;
+        return changed;
+      } catch {
+        const had = activity !== null;
+        activity = null;
+        return had;
+      }
+    }
     try {
       const next = await api.getActivity(id);
       const prevSig = activitySignature(activity);
@@ -891,11 +920,12 @@ export async function runChat({
       }
 
       const nowActive = isActive();
-      const hadActivity = !nowActive && activity !== null;
+      const hadActivity = !nowActive && activity !== null && !backgroundSummary(activity);
       if (nowActive) ensureSpinner();
       else {
         stopSpinner();
-        activity = null;
+        // Idle activity is only kept (by syncActivity) while background work is running.
+        if (!backgroundSummary(activity)) activity = null;
       }
 
       return (

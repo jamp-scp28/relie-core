@@ -18,7 +18,7 @@ describe('infra/acp-background', () => {
         title: 'Explore codebase',
       },
     });
-    assert.deepEqual(r1, { scope: 'root', agentsChanged: true, autonomousEnd: false });
+    assert.deepEqual(r1, { scope: 'root', agentsChanged: true, autonomousEnd: false, bookkeeping: true });
     assert.equal(tracker.count(), 1);
     const list1 = tracker.agents();
     assert.equal(list1.length, 1);
@@ -37,7 +37,7 @@ describe('infra/acp-background', () => {
         title: 'Explore codebase',
       },
     });
-    assert.deepEqual(r2, { scope: 'root', agentsChanged: false, autonomousEnd: false });
+    assert.deepEqual(r2, { scope: 'root', agentsChanged: false, autonomousEnd: false, bookkeeping: true });
     assert.equal(tracker.agents()[0].startedAt, initialStartedAt);
 
     // Updating title on running subagent reports agentsChanged while preserving startedAt.
@@ -50,7 +50,7 @@ describe('infra/acp-background', () => {
         title: 'Run tests',
       },
     });
-    assert.deepEqual(r3, { scope: 'root', agentsChanged: true, autonomousEnd: false });
+    assert.deepEqual(r3, { scope: 'root', agentsChanged: true, autonomousEnd: false, bookkeeping: true });
     assert.equal(tracker.agents()[0].title, 'Run tests');
     assert.equal(tracker.agents()[0].startedAt, initialStartedAt);
 
@@ -81,7 +81,7 @@ describe('infra/acp-background', () => {
         state: 'idle',
       },
     });
-    assert.deepEqual(idleRes, { scope: 'root', agentsChanged: true, autonomousEnd: false });
+    assert.deepEqual(idleRes, { scope: 'root', agentsChanged: true, autonomousEnd: false, bookkeeping: true });
     assert.equal(tracker.count(), 1);
     assert.equal(tracker.agents()[0].id, 'child-2');
 
@@ -93,7 +93,7 @@ describe('infra/acp-background', () => {
         state: 'unknown',
       },
     });
-    assert.deepEqual(unknownRes, { scope: 'root', agentsChanged: true, autonomousEnd: false });
+    assert.deepEqual(unknownRes, { scope: 'root', agentsChanged: true, autonomousEnd: false, bookkeeping: true });
     assert.equal(tracker.count(), 0);
     assert.deepEqual(tracker.agents(), []);
 
@@ -106,7 +106,7 @@ describe('infra/acp-background', () => {
         state: 'unknown',
       },
     });
-    assert.deepEqual(noopRes, { scope: 'root', agentsChanged: false, autonomousEnd: false });
+    assert.deepEqual(noopRes, { scope: 'root', agentsChanged: false, autonomousEnd: false, bookkeeping: true });
   });
 
   it('tracks AIR subagent_spawned and subagent_state_update', () => {
@@ -121,9 +121,9 @@ describe('infra/acp-background', () => {
         title: 'Code Reviewer',
       },
     });
-    assert.deepEqual(spawned, { scope: 'root', agentsChanged: true, autonomousEnd: false });
+    assert.deepEqual(spawned, { scope: 'root', agentsChanged: true, autonomousEnd: false, bookkeeping: true });
     assert.deepEqual(tracker.agents(), [
-      { id: 'air-child-1', title: 'Code Reviewer', startedAt: '2026-12-10T12:00:00.000Z' },
+      { id: 'air-child-1', title: 'Code Reviewer', startedAt: '2026-12-10T12:00:00.000Z', kind: 'subagent' },
     ]);
 
     // State update keeping it running with a new title.
@@ -136,7 +136,7 @@ describe('infra/acp-background', () => {
         title: 'Security Reviewer',
       },
     });
-    assert.deepEqual(runningUpdate, { scope: 'root', agentsChanged: true, autonomousEnd: false });
+    assert.deepEqual(runningUpdate, { scope: 'root', agentsChanged: true, autonomousEnd: false, bookkeeping: true });
     assert.equal(tracker.agents()[0].title, 'Security Reviewer');
 
     // Completed status removes it.
@@ -148,7 +148,7 @@ describe('infra/acp-background', () => {
         status: 'completed',
       },
     });
-    assert.deepEqual(completed, { scope: 'root', agentsChanged: true, autonomousEnd: false });
+    assert.deepEqual(completed, { scope: 'root', agentsChanged: true, autonomousEnd: false, bookkeeping: true });
     assert.equal(tracker.count(), 0);
   });
 
@@ -185,10 +185,15 @@ describe('infra/acp-background', () => {
     assert.deepEqual(childNested, { scope: 'child', agentsChanged: false, autonomousEnd: false });
     assert.equal(tracker.count(), 1);
 
-    // Root usage_update sets autonomousEnd true.
-    const rootUsage = tracker.observe({
+    // An intermediate usage_update (no cost) does not end an autonomous turn; the final one (with cost) does.
+    const stepUsage = tracker.observe({
       sessionId: 'root-1',
       update: { sessionUpdate: 'usage_update', used: 5000, size: 200000 },
+    });
+    assert.deepEqual(stepUsage, { scope: 'root', agentsChanged: false, autonomousEnd: false });
+    const rootUsage = tracker.observe({
+      sessionId: 'root-1',
+      update: { sessionUpdate: 'usage_update', used: 5000, size: 200000, cost: { amount: 0.01, currency: 'USD' } },
     });
     assert.deepEqual(rootUsage, { scope: 'root', agentsChanged: false, autonomousEnd: true });
 
@@ -319,7 +324,7 @@ describe('infra/acp-background', () => {
         title: 'Real worker',
       },
     });
-    assert.deepEqual(firstStructured, { scope: 'root', agentsChanged: true, autonomousEnd: false });
+    assert.deepEqual(firstStructured, { scope: 'root', agentsChanged: true, autonomousEnd: false, bookkeeping: true });
     assert.equal(tracker.count(), 1);
     assert.equal(tracker.agents()[0].id, 'real-child-1');
 
@@ -370,7 +375,7 @@ describe('infra/acp-background', () => {
         sessionId: 'root-safe',
         update: { sessionUpdate: 'subagent_update', sessionId: 'root-safe', state: 'running' },
       }),
-      { scope: 'root', agentsChanged: false, autonomousEnd: false },
+      { scope: 'root', agentsChanged: false, autonomousEnd: false, bookkeeping: true },
     );
     assert.equal(tracker.count(), 0);
   });

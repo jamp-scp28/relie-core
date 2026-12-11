@@ -55,15 +55,26 @@ export function elapsedLabel(value, { now = Date.now(), ago = false } = {}) {
   return ago ? `${text} ago` : text;
 }
 
+/** `2 agents`, or `1 background task` when any of them is a shell command (a command is not an agent). */
+export function backgroundLabel(count, commands = 0) {
+  const n = Math.max(0, Number(count) || 0);
+  const noun = Number(commands) > 0 ? 'background task' : 'agent';
+  return `${n} ${noun}${n === 1 ? '' : 's'}`;
+}
+
 /** `● running 12s`, `◆ done 2m ago`, `◦ idle`, `◦ idle · 2 agents running`. */
-export function statusText(status, timestamp, { now = Date.now(), unseen = false, backgroundAgents = 0 } = {}) {
+export function statusText(
+  status,
+  timestamp,
+  { now = Date.now(), unseen = false, backgroundAgents = 0, backgroundCommands = 0 } = {},
+) {
   const key = unseen ? 'done' : String(status ?? '').toLowerCase();
   const glyph = unseen ? '✦' : statusGlyph(key);
   const label = unseen ? 'done' : statusLabel(key);
   const stamp = TIMELESS.has(key) ? '' : elapsedLabel(timestamp, { now, ago: !RUNNING.has(key) });
   const base = stamp ? `${glyph} ${label} ${stamp}` : `${glyph} ${label}`;
   const bgCount = Array.isArray(backgroundAgents) ? backgroundAgents.length : Math.max(0, Number(backgroundAgents) || 0);
-  return bgCount > 0 ? `${base} · ${bgCount} agent${bgCount === 1 ? '' : 's'} running` : base;
+  return bgCount > 0 ? `${base} · ${backgroundLabel(bgCount, backgroundCommands)} running` : base;
 }
 
 const activityKey = (g) => String(g?.lastActiveAt || g?.lastEventAt || g?.closedAt || g?.createdAt || '');

@@ -45,6 +45,18 @@ function extractChildId(update, { preferSessionId = false } = {}) {
   return pickString(update?.subagent, ['sessionId', 'id']);
 }
 
+/** `state` is a string in some shapes and `{ state, stopReason }` in the adapter's real RFD `subagent_update`. */
+function readState(update) {
+  const raw = update?.state ?? update?.status;
+  const inner = raw && typeof raw === 'object' ? (raw.state ?? raw.status) : raw;
+  return String(inner ?? '').trim().toLowerCase();
+}
+
+function clip(text, max) {
+  const t = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+}
+
 function extractTitle(update) {
   const direct = pickString(update, ['title', 'name', 'role', 'label', 'description']);
   if (direct) return direct;
@@ -93,7 +105,11 @@ function extractFallbackText(update) {
  * Processes ACP `session/update` params on root and child sessions:
  * - RFD `subagent_update` on root (`update.sessionId` = child; `running` adds, `idle`/`unknown` removes)
  * - AIR `subagent_spawned` / `subagent_state_update` on root
- * - Root `usage_update` sets `autonomousEnd: true`
+ * - Background shell commands: a shell tool result carrying `_meta.claudeCode.toolResponse.backgroundTaskId`
+ *   starts one, and `_meta.terminal_exit` for the same tool call ends it. This needs the client to declare
+ *   `_meta.terminal_output`; without the adapter's `terminal_info` there is no end signal, so nothing is tracked.
+ * - Root `usage_update` that carries `cost` (the turn's final usage) sets `autonomousEnd: true`;
+ *   the intermediate `usage_update`s of a multi-step turn do not.
  * - Fallback `"Async agent launched"` / `<task-notification>` text tracking until the first `subagent_update`
  */
 export function createAcpBackgroundTracker({ now = () => new Date().toISOString() } = {}) {
@@ -103,6 +119,10 @@ export function createAcpBackgroundTracker({ now = () => new Date().toISOString(
   let seenSubagentUpdate = false;
   let fallbackSeq = 0;
   let streamTextBuf = '';
+  /** Tool calls the adapter described with `terminal_info`: only these report a `terminal_exit`. */
+  const terminalAware = new Set();
+  /** Command text per tool call, filled as `rawInput` streams in. */
+  const toolInfo = new Map();
   const seenFallbackLaunchToolCalls = new Set();
   const seenFallbackEndToolCalls = new Set();
 
@@ -122,7 +142,7 @@ export function createAcpBackgroundTracker({ now = () => new Date().toISOString(
     return 'root';
   };
 
-  const upsertAgent = (id, title, { fallback = false } = {}) => {
+  const upsertAgent = (id, title, { fallback = false, kind = 'subagent', extra = null } = {}) => {
     if (!id || (rootSessionId != null && id === rootSessionId)) return false;
     const existing = activeAgents.get(id);
     if (existing) {
@@ -141,8 +161,54 @@ export function createAcpBackgroundTracker({ now = () => new Date().toISOString(
       title: title || '',
       startedAt: currentTimestamp(),
       fallback,
+      kind,
+      ...(extra ?? {}),
     });
     return true;
+  };
+
+  /** Records command text and detects background commands starting (task id) and ending (terminal exit). */
+  const trackCommands = (update) => {
+    const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
+    const meta = update._meta && typeof update._meta === 'object' ? update._meta : null;
+    let changed = false;
+
+    if (toolCallId) {
+      if (meta?.terminal_info?.terminal_id) terminalAware.add(toolCallId);
+
+      const raw = update.rawInput && typeof update.rawInput === 'object' ? update.rawInput : null;
+      const toolName = meta?.claudeCode?.toolName;
+      if (raw || toolName) {
+        const prev = toolInfo.get(toolCallId) ?? {};
+        toolInfo.set(toolCallId, {
+          toolName: typeof toolName === 'string' ? toolName : prev.toolName,
+          command: typeof raw?.command === 'string' && raw.command ? raw.command : prev.command,
+          description: typeof raw?.description === 'string' && raw.description ? raw.description : prev.description,
+        });
+        if (toolInfo.size > 200) toolInfo.delete(toolInfo.keys().next().value);
+      }
+
+      const taskId = meta?.claudeCode?.toolResponse?.backgroundTaskId;
+      if (typeof taskId === 'string' && taskId && terminalAware.has(toolCallId)) {
+        const info = toolInfo.get(toolCallId) ?? {};
+        const title = clip(info.description || info.command || 'Background command', 120);
+        const id = `cmd:${toolCallId}`;
+        if (
+          upsertAgent(id, title, {
+            kind: 'command',
+            extra: { taskId, toolCallId, ...(info.command ? { command: clip(info.command, 300) } : {}) },
+          })
+        ) {
+          changed = true;
+        }
+      }
+    }
+
+    const exitId = meta?.terminal_exit?.terminal_id;
+    if (typeof exitId === 'string' && exitId && removeAgent(`cmd:${exitId}`)) {
+      changed = true;
+    }
+    return changed;
   };
 
   const removeAgent = (id) => {
@@ -224,7 +290,7 @@ export function createAcpBackgroundTracker({ now = () => new Date().toISOString(
     streamTextBuf = '';
     let changed = clearFallbackAgents();
     const childId = extractChildId(update, { preferSessionId });
-    const state = String(update?.state ?? update?.status ?? '').trim().toLowerCase();
+    const state = readState(update);
     const title = extractTitle(update);
 
     if (INACTIVE_STATES.has(state)) {
@@ -252,6 +318,7 @@ export function createAcpBackgroundTracker({ now = () => new Date().toISOString(
         scope: 'root',
         agentsChanged: handleSubagentState(update, { preferSessionId: true }),
         autonomousEnd: false,
+        bookkeeping: true,
       };
     }
 
@@ -260,6 +327,7 @@ export function createAcpBackgroundTracker({ now = () => new Date().toISOString(
         scope: 'root',
         agentsChanged: handleSubagentState(update, { preferSessionId: false, defaultToRunning: true }),
         autonomousEnd: false,
+        bookkeeping: true,
       };
     }
 
@@ -268,18 +336,30 @@ export function createAcpBackgroundTracker({ now = () => new Date().toISOString(
         scope: 'root',
         agentsChanged: handleSubagentState(update, { preferSessionId: false }),
         autonomousEnd: false,
+        bookkeeping: true,
       };
     }
 
     if (kind === 'usage_update') {
+      // Only the turn's final usage carries `cost`; a multi-step turn emits plain usage_updates between steps.
       return {
         scope: 'root',
         agentsChanged: false,
-        autonomousEnd: true,
+        autonomousEnd: update.cost != null,
       };
     }
 
     let agentsChanged = false;
+    let bookkeeping = false;
+    if (kind === 'tool_call' || kind === 'tool_call_update') {
+      if (trackCommands(update)) agentsChanged = true;
+      // A bare `terminal_exit` is a notification, not activity: it must not open an autonomous turn.
+      bookkeeping =
+        Boolean(update._meta?.terminal_exit) &&
+        update.status === undefined &&
+        update.content === undefined &&
+        update.title === undefined;
+    }
     if (!seenSubagentUpdate) {
       const { isChunk, text } = extractFallbackText(update);
       if (text) {
@@ -292,7 +372,7 @@ export function createAcpBackgroundTracker({ now = () => new Date().toISOString(
           const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
           const title = typeof update.title === 'string' ? update.title.trim() : '';
           const res = scanFallbackText(text, { title, toolCallId });
-          agentsChanged = res.changed;
+          agentsChanged = agentsChanged || res.changed;
         }
       }
     }
@@ -301,14 +381,17 @@ export function createAcpBackgroundTracker({ now = () => new Date().toISOString(
       scope: 'root',
       agentsChanged,
       autonomousEnd: false,
+      ...(bookkeeping ? { bookkeeping: true } : {}),
     };
   };
 
   const agents = () =>
-    Array.from(activeAgents.values(), ({ id, title, startedAt }) => ({
+    Array.from(activeAgents.values(), ({ id, title, startedAt, kind, command }) => ({
       id,
       title,
       startedAt,
+      kind: kind || 'subagent',
+      ...(command ? { command } : {}),
     }));
 
   const count = () => activeAgents.size;

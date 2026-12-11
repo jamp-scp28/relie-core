@@ -2,7 +2,7 @@
  * Session detail (chat + approvals + live polling) modal and side-session spawn modal.
  */
 import { h, mount } from '../lib/h.mjs';
-import { isRunning, statusLabel } from '../lib/goals.mjs';
+import { backgroundLabel, isRunning, statusLabel } from '../lib/goals.mjs';
 import { renderMarkdown } from '../lib/markdown.mjs';
 import { applyCompletion, buildCompletionSources, getSuggestions } from '../lib/completions.mjs';
 import { handleImagePasteEvent } from '../lib/paste-image.mjs';
@@ -597,13 +597,17 @@ export function openChatModal({
         lastAgentsSpinner = nextSpinner;
         agentsSpinnerEl.replaceChildren?.(doc.createTextNode(nextSpinner));
       }
-      const titles = list.map((a) =>
-        (typeof a === 'string' ? a : String(a?.title ?? a?.name ?? a?.description ?? 'Background agent')).trim() || 'Background agent',
-      );
+      const commandCount = list.filter((a) => a && typeof a === 'object' && a.kind === 'command').length;
+      const titles = list.map((a) => {
+        const fallback = a && typeof a === 'object' && a.kind === 'command' ? 'Background command' : 'Background agent';
+        const title =
+          (typeof a === 'string' ? a : String(a?.title ?? a?.name ?? a?.description ?? fallback)).trim() || fallback;
+        return a && typeof a === 'object' && a.kind === 'command' ? `⚙ ${title}` : title;
+      });
       const sig = JSON.stringify(titles);
       if (sig !== lastAgentsSig) {
         lastAgentsSig = sig;
-        const countLabel = `${titles.length} agent${titles.length === 1 ? '' : 's'} running`;
+        const countLabel = `${backgroundLabel(titles.length, commandCount)} running`;
         agentsLabelEl.replaceChildren?.(doc.createTextNode(countLabel));
         agentsListEl.replaceChildren?.(...titles.map((title) => h('span', { class: 'chat-modal-agent-chip' }, title)));
       }

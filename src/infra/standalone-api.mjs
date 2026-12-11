@@ -1295,6 +1295,8 @@ export function createStandaloneApi({
 
     backgroundAgents: (id) => activeRunner.backgroundAgents?.(id) ?? 0,
 
+    backgroundCommands: (id) => activeRunner.backgroundCommands?.(id) ?? 0,
+
     removeQueueItem: async (id, index) => {
       requireSession(db, id);
       const idx = Number(index);

@@ -247,7 +247,7 @@ export function buildMilestones(goal, detail) {
       items.push({
         id: `sess-${s.id}`,
         title: sessionTitle(s),
-        meta: statusText(s.status, s.updatedAt, { backgroundAgents: s.backgroundAgents }),
+        meta: statusText(s.status, s.updatedAt, { backgroundAgents: s.backgroundAgents, backgroundCommands: s.backgroundCommands }),
         state: isDone ? 'done' : running ? 'active' : 'pending',
         ref: { type: 'session', id: s.id },
       });
@@ -1626,7 +1626,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
             h(
               'div',
               { class: 'goal-meta' },
-              statusChip(s.status, s.updatedAt, { unseen: unseen.has(s.id), backgroundAgents: s.backgroundAgents }),
+              statusChip(s.status, s.updatedAt, { unseen: unseen.has(s.id), backgroundAgents: s.backgroundAgents, backgroundCommands: s.backgroundCommands }),
               needsYou.has(s.id) ? h('span', { class: 'chip chip-wait' }, 'needs you') : null,
               s.model || s.engine ? h('span', { class: 'chip' }, s.model || s.engine) : null,
               s.goalId != null ? h('span', { class: 'chip' }, `#${s.goalId}`) : null,
@@ -2239,7 +2239,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
                       h(
                         'span',
                         { class: 'side-out-item-sub' },
-                        `${statusText(s.status, s.updatedAt, { backgroundAgents: s.backgroundAgents })}${s.model || s.engine ? ` • ${s.model || s.engine}` : ''}${needsYou ? ' • needs you' : ''}`,
+                        `${statusText(s.status, s.updatedAt, { backgroundAgents: s.backgroundAgents, backgroundCommands: s.backgroundCommands })}${s.model || s.engine ? ` • ${s.model || s.engine}` : ''}${needsYou ? ' • needs you' : ''}`,
                       ),
                     ),
                   ),

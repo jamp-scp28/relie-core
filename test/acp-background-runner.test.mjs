@@ -240,7 +240,7 @@ describe('runner ACP background subagent timeline', () => {
       // Root usage_update triggers autonomousEnd
       calls[0].sendUpdate({
         sessionId: 'acp-root-1',
-        update: { sessionUpdate: 'usage_update', used: 2000, size: 100000 },
+        update: { sessionUpdate: 'usage_update', used: 2000, size: 100000, cost: { amount: 0.01, currency: 'USD' } },
       });
       await wait(10);
 
@@ -265,7 +265,7 @@ describe('runner ACP background subagent timeline', () => {
       });
       calls[0].sendUpdate({
         sessionId: 'acp-root-1',
-        update: { sessionUpdate: 'usage_update', used: 3000, size: 100000 },
+        update: { sessionUpdate: 'usage_update', used: 3000, size: 100000, cost: { amount: 0.01, currency: 'USD' } },
       });
       await wait(10);
 
@@ -281,7 +281,7 @@ describe('runner ACP background subagent timeline', () => {
       assert.equal(calls[0].isClosed(), false);
       calls[0].sendUpdate({
         sessionId: 'acp-root-1',
-        update: { sessionUpdate: 'usage_update', used: 3100, size: 100000 },
+        update: { sessionUpdate: 'usage_update', used: 3100, size: 100000, cost: { amount: 0.01, currency: 'USD' } },
       });
       await wait(35);
       // 70ms since last turn, but only 35ms since update -> still alive because re-armed!

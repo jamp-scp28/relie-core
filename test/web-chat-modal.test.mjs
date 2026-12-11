@@ -979,6 +979,38 @@ describe('web/public/components/chat-modal.mjs — openChatModal', () => {
   });
 });
 
+describe('web/public/components/chat-modal.mjs — background commands', () => {
+  it('labels a running background shell command as a background task and marks its chip', async () => {
+    await withMockDocument(async (doc) => {
+      const fetchJson = async (url) => {
+        if (url === '/api/sessions/s-cmd') {
+          return {
+            session: { id: 's-cmd', title: 'Cmd Host', status: 'idle' },
+            turns: [{ id: 1, role: 'assistant', text: 'launched' }],
+            activity: {
+              backgroundAgents: [{ id: 'cmd:t1', title: 'Sleep then echo', kind: 'command' }],
+            },
+            approvals: [],
+          };
+        }
+        return {};
+      };
+      let modal;
+      try {
+        modal = openChatModal({ sessionId: 's-cmd', fetchJson, pollMs: 25, doc });
+        await modal.ready;
+        const text = textOf(modal.elements.agents);
+        assert.ok(text.includes('1 background task running'), text);
+        assert.ok(!text.includes('agent running'));
+        const chips = findAll(modal.elements.agents, (n) => hasClass(n, 'chat-modal-agent-chip'));
+        assert.deepEqual(chips.map((c) => textOf(c)), ['⚙ Sleep then echo']);
+      } finally {
+        modal?.close();
+      }
+    });
+  });
+});
+
 describe('web/public/components/chat-modal.mjs — openSpawnModal', () => {
   it('populates parent options, validates empty prompt, and invokes onSpawn({parentId, prompt, parent})', async () => {
     await withMockDocument(async () => {
