@@ -905,6 +905,78 @@ describe('web/public/components/chat-modal.mjs — openChatModal', () => {
       }
     });
   });
+
+  it('shows an agent strip from activity.backgroundAgents when idle and keeps live polling while non-empty', async () => {
+    await withMockDocument(async (doc) => {
+      let pollCount = 0;
+      let status = 'idle';
+      let backgroundAgents = [{ title: 'Explore codebase' }, { title: 'Run unit tests' }];
+
+      const fetchJson = async (url) => {
+        if (url === '/api/sessions/s-bg') {
+          pollCount++;
+          return {
+            session: { id: 's-bg', title: 'BG Host', status },
+            turns: [{ id: 1, role: 'assistant', text: 'Main turn done.' }],
+            activity: {
+              activeStep: status === 'running' ? 'Working' : '',
+              backgroundAgents,
+            },
+            approvals: [],
+          };
+        }
+        return {};
+      };
+
+      let modal;
+      try {
+        modal = openChatModal({
+          sessionId: 's-bg',
+          fetchJson,
+          pollMs: 25,
+          doc,
+        });
+        await modal.ready;
+
+        // When session isn't running, activity box is hidden and agent strip shows titles
+        assert.equal(modal.elements.activity.childNodes.length, 0);
+        const bar = findAll(modal.elements.agents, (n) => hasClass(n, 'chat-modal-agents-bar'))[0];
+        assert.ok(bar, 'agent strip rendered');
+        assert.ok(textOf(bar).includes('2 agents running'));
+        const chips = findAll(modal.elements.agents, (n) => hasClass(n, 'chat-modal-agent-chip'));
+        assert.deepEqual(chips.map((c) => textOf(c)), ['Explore codebase', 'Run unit tests']);
+
+        // Live polling and spinner keep running while backgroundAgents is non-empty
+        const spinnerEl = findAll(modal.elements.agents, (n) => hasClass(n, 'chat-modal-agents-spinner'))[0];
+        const initialSpinner = textOf(spinnerEl);
+        const pollsBefore = pollCount;
+        backgroundAgents = [{ title: 'Finalizing checks' }];
+        await new Promise((r) => setTimeout(r, 240));
+        assert.ok(pollCount > pollsBefore, 'pollTimer continues polling while idle with backgroundAgents');
+        assert.notEqual(textOf(spinnerEl), initialSpinner, 'liveTimer advances spinner while backgroundAgents is non-empty');
+        assert.ok(textOf(modal.elements.agents).includes('1 agent running'));
+        assert.deepEqual(
+          findAll(modal.elements.agents, (n) => hasClass(n, 'chat-modal-agent-chip')).map((c) => textOf(c)),
+          ['Finalizing checks'],
+        );
+
+        // When session IS running, agent strip is hidden and live activity box takes over
+        status = 'running';
+        await modal.refresh();
+        assert.equal(modal.elements.agents.childNodes.length, 0);
+        assert.ok(modal.elements.activity.childNodes.length > 0);
+
+        // When idle again with empty backgroundAgents, agent strip clears
+        status = 'idle';
+        backgroundAgents = [];
+        await modal.refresh();
+        assert.equal(modal.elements.agents.childNodes.length, 0);
+        assert.equal(modal.elements.activity.childNodes.length, 0);
+      } finally {
+        modal?.close();
+      }
+    });
+  });
 });
 
 describe('web/public/components/chat-modal.mjs — openSpawnModal', () => {
@@ -993,6 +1065,8 @@ describe('web/public/modal.css & index.html', () => {
     assert.ok(css.includes('.chat-bubble--user'));
     assert.ok(css.includes('.chat-bubble--agent'));
     assert.ok(css.includes('.chat-modal-activity-logs'));
+    assert.ok(css.includes('.chat-modal-agents'));
+    assert.ok(css.includes('.chat-modal-agent-chip'));
     assert.ok(css.includes('.chat-modal-completions'));
     assert.ok(css.includes('.confirm-modal-warning'));
     assert.ok(css.includes('.modal-dialog--danger'));

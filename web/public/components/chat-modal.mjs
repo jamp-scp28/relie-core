@@ -313,6 +313,8 @@ export function openChatModal({
     let lastActivityExpanded = null;
     let lastActivityThought = null;
     let lastActivityLogsSig = null;
+    let lastAgentsSpinner = null;
+    let lastAgentsSig = '';
 
     const turnsListEl = h('div', { class: 'chat-modal-turns' });
     const liveTurnsEl = h('div', { class: 'chat-modal-turns chat-modal-live-turns' });
@@ -344,6 +346,11 @@ export function openChatModal({
     const activityLogsEl = h('div', { class: 'chat-modal-activity-logs' });
     const activityBoxEl = h('div', { class: 'chat-modal-activity-box' }, activityHeadEl, activityThoughtEl, activityLogsEl);
     const activityEl = h('div', { class: 'chat-modal-activity' });
+    const agentsSpinnerEl = h('span', { class: 'chat-modal-agents-spinner', 'aria-hidden': 'true' }, SPINNER_FRAMES[0]);
+    const agentsLabelEl = h('span', { class: 'chat-modal-agents-label' });
+    const agentsListEl = h('div', { class: 'chat-modal-agents-list' });
+    const agentsBarEl = h('div', { class: 'chat-modal-agents-bar' }, agentsSpinnerEl, agentsLabelEl, agentsListEl);
+    const agentsEl = h('div', { class: 'chat-modal-agents' });
 
     const queueEl = h('div', { class: 'chat-modal-queue' });
     const approvalsEl = h('div', { class: 'chat-modal-approvals' });
@@ -531,7 +538,7 @@ export function openChatModal({
     const replyRow = h('div', { class: 'chat-modal-reply' }, input, stopSlot, sendBtn);
     const composerEl = h('div', { class: 'chat-modal-composer' }, completionsEl, replyRow);
 
-    const bodyNode = h('div', { class: 'chat-modal-root' }, transcriptEl, activityEl, queueEl, approvalsEl, errorEl, pauseBarEl, composerEl);
+    const bodyNode = h('div', { class: 'chat-modal-root' }, transcriptEl, activityEl, agentsEl, queueEl, approvalsEl, errorEl, pauseBarEl, composerEl);
 
     const modal = openModal({
       category: 'SESSION',
@@ -553,15 +560,15 @@ export function openChatModal({
       },
     });
 
-    const syncLiveTimer = (running) => {
-      if (running && Number(pollMs) > 0 && liveTimer === null && !modal.isClosed()) {
+    const syncLiveTimer = (active) => {
+      if (active && Number(pollMs) > 0 && liveTimer === null && !modal.isClosed()) {
         liveTimer = setInterval(() => {
           if (modal.isClosed()) return;
           spinnerFrame = (spinnerFrame + 1) % SPINNER_FRAMES.length;
           renderActivity();
         }, 200);
         liveTimer.unref?.();
-      } else if ((!running || modal.isClosed()) && liveTimer !== null) {
+      } else if ((!active || modal.isClosed()) && liveTimer !== null) {
         clearInterval(liveTimer);
         liveTimer = null;
       }
@@ -576,12 +583,44 @@ export function openChatModal({
       });
     };
 
+    const renderAgents = (list) => {
+      if (!list.length) {
+        if (agentsEl.childNodes?.length) {
+          agentsEl.replaceChildren?.();
+        }
+        lastAgentsSpinner = null;
+        lastAgentsSig = '';
+        return;
+      }
+      const nextSpinner = SPINNER_FRAMES[spinnerFrame];
+      if (lastAgentsSpinner !== nextSpinner) {
+        lastAgentsSpinner = nextSpinner;
+        agentsSpinnerEl.replaceChildren?.(doc.createTextNode(nextSpinner));
+      }
+      const titles = list.map((a) =>
+        (typeof a === 'string' ? a : String(a?.title ?? a?.name ?? a?.description ?? 'Background agent')).trim() || 'Background agent',
+      );
+      const sig = JSON.stringify(titles);
+      if (sig !== lastAgentsSig) {
+        lastAgentsSig = sig;
+        const countLabel = `${titles.length} agent${titles.length === 1 ? '' : 's'} running`;
+        agentsLabelEl.replaceChildren?.(doc.createTextNode(countLabel));
+        agentsListEl.replaceChildren?.(...titles.map((title) => h('span', { class: 'chat-modal-agent-chip' }, title)));
+      }
+      if (agentsEl.childNodes?.[0] !== agentsBarEl) {
+        mount(agentsEl, agentsBarEl);
+      }
+    };
+
     const renderActivity = (precomputedModel = null) => {
       if (modal.isClosed()) return;
       withDoc(doc, () => {
         const model = precomputedModel ?? currentLiveModel();
+        const bgAgents =
+          !model && Array.isArray(state.activity?.backgroundAgents)
+            ? state.activity.backgroundAgents
+            : [];
         if (!model) {
-          syncLiveTimer(false);
           activityInitialScroll = true;
           if (activityEl.childNodes?.length) {
             activityEl.className = 'chat-modal-activity';
@@ -595,8 +634,11 @@ export function openChatModal({
           lastActivityExpanded = null;
           lastActivityThought = null;
           lastActivityLogsSig = null;
+          renderAgents(bgAgents);
+          syncLiveTimer(bgAgents.length > 0);
           return;
         }
+        renderAgents([]);
         syncLiveTimer(true);
         const { activityExpanded } = state;
         const { health, statusText, thoughtText, logs, hiddenCount } = model;
@@ -1180,6 +1222,7 @@ export function openChatModal({
       elements: {
         transcript: transcriptEl,
         activity: activityEl,
+        agents: agentsEl,
         activityLogs: activityLogsEl,
         activityToggleBtn,
         queue: queueEl,
