@@ -1,12 +1,13 @@
 /**
  * HTTP routes for loop/project retrospectives and loop template revisions:
+ * - GET /api/retros (collects pending retros first)
  * - POST /api/retros
  * - GET /api/retros/:id (collects when the session is idle)
  * - POST /api/retros/:id/apply
  * - GET /api/loops/:id/revisions
  * - POST /api/loops/:id/restore
  */
-import { applyRetro, collectRetro, startRetro } from '../../src/app/retro.mjs';
+import { applyRetro, collectPendingRetros, collectRetro, startRetro } from '../../src/app/retro.mjs';
 import {
   ensureLoopsSchema,
   getLoopTemplate,
@@ -14,7 +15,8 @@ import {
   restoreLoopRevision,
 } from '../../src/infra/db/loops.mjs';
 import { ensurePlaybookSchema, listEntries } from '../../src/infra/db/playbook.mjs';
-import { ensureRetrosSchema, getRetro } from '../../src/infra/db/retros.mjs';
+import { listRetroDigests } from '../../src/infra/db/retro-evidence.mjs';
+import { ensureRetrosSchema, getRetro, listRetros } from '../../src/infra/db/retros.mjs';
 import { getSession } from '../../src/infra/db/sessions.mjs';
 
 function httpError(status, message) {
@@ -102,25 +104,85 @@ function loadContextPlaybook(db, retro) {
   return Array.from(byId.values());
 }
 
+async function handleListRetros({ db, url }) {
+  requireDb(db);
+  ensureRetrosSchema(db);
+  collectPendingRetros(db);
+
+  const filters = {};
+  const params = url?.searchParams;
+  if (params) {
+    const rawLoopId = params.get('loopId');
+    if (rawLoopId !== null && rawLoopId !== '') {
+      filters.loopId = parsePositiveInt(rawLoopId, 'loop');
+    }
+    const rawGoalId = params.get('goalId');
+    if (rawGoalId !== null && rawGoalId !== '') {
+      filters.goalId = parsePositiveInt(rawGoalId, 'goal');
+    }
+    const rawProject = params.get('project');
+    if (rawProject !== null && rawProject.trim() !== '') {
+      filters.project = rawProject.trim();
+    }
+    const rawStatus = params.get('status');
+    if (rawStatus !== null && rawStatus.trim() !== '') {
+      filters.status = rawStatus.trim();
+    }
+    const rawLimit = params.get('limit');
+    if (rawLimit !== null && rawLimit !== '') {
+      const num = Number(rawLimit);
+      if (!Number.isInteger(num) || num < 0) {
+        throw httpError(400, 'Retro limit must be a non-negative integer');
+      }
+      filters.limit = num;
+    }
+  }
+
+  const retros = listRetros(db, filters);
+  return { retros };
+}
+
 async function handleStartRetro({ api, db, workspace, body }) {
   requireDb(db);
   if (!api || typeof api.createSession !== 'function') {
     throw httpError(503, 'Session API unavailable');
   }
   const payload = normalizeBodyObject(body);
-  let limit = 5;
-  if (payload.limit !== undefined && payload.limit !== null) {
-    const parsed = Number(payload.limit);
+  let limit;
+  const rawLimit =
+    payload.goals !== undefined && payload.goals !== null ? payload.goals : payload.limit;
+  if (rawLimit !== undefined && rawLimit !== null && rawLimit !== '') {
+    const parsed = Number(rawLimit);
     if (!Number.isInteger(parsed) || parsed < 0) {
       throw httpError(400, 'Retro limit must be a non-negative integer');
     }
     limit = parsed;
   }
 
+  let maxSessions;
+  if (
+    payload.maxSessions !== undefined &&
+    payload.maxSessions !== null &&
+    payload.maxSessions !== ''
+  ) {
+    const parsed = Number(payload.maxSessions);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      throw httpError(400, 'Retro maxSessions must be a positive integer');
+    }
+    maxSessions = parsed;
+  }
+
+  const rawGoalId = payload.goalId ?? payload.goal_id;
+  if (rawGoalId !== undefined && rawGoalId !== null && rawGoalId !== '') {
+    parsePositiveInt(rawGoalId, 'goal');
+  }
+
   let target = payload.target;
   if (target === undefined) {
     const next = { ...payload };
     delete next.limit;
+    delete next.goals;
+    delete next.maxSessions;
     if (next.loopId === undefined && next.loop_id === undefined && next.loop !== undefined) {
       next.loopId = next.loop;
     }
@@ -128,13 +190,17 @@ async function handleStartRetro({ api, db, workspace, body }) {
   }
 
   try {
-    const retro = await startRetro({ db, api, target, limit, workspace });
+    const retro = await startRetro({ db, api, target, limit, maxSessions, workspace });
     return { ok: true, retro };
   } catch (err) {
-    if (/Loop template not found/i.test(err?.message)) {
+    if (/Loop template not found|Goal not found/i.test(err?.message)) {
       throw httpError(404, err.message);
     }
-    if (/non-negative integer|did not return a session id/i.test(err?.message)) {
+    if (
+      /Invalid goalId|non-negative integer|positive integer|did not return a session id/i.test(
+        err?.message,
+      )
+    ) {
       throw httpError(400, err.message);
     }
     throw err;
@@ -171,11 +237,14 @@ async function handleGetRetro({ api, db }, [rawId]) {
 
   const loop = retro.loopId != null ? safe(() => getLoopTemplate(db, retro.loopId), null) : null;
   const playbook = safe(() => loadContextPlaybook(db, retro), []);
+  const digests = safe(() => listRetroDigests(db, retro.id), []);
 
   return {
     retro,
     idle,
     proposal: retro.metrics?.proposal ?? null,
+    analysis: retro.metrics?.analysis ?? null,
+    digests,
     loop,
     playbook,
   };
@@ -271,6 +340,7 @@ async function handleRestoreLoopRevision({ db, body }, [rawId]) {
 }
 
 export const RETRO_ROUTES = [
+  ['GET', '/api/retros', handleListRetros],
   ['POST', '/api/retros', handleStartRetro],
   ['GET', /^\/api\/retros\/([^/]+)$/, handleGetRetro],
   ['POST', /^\/api\/retros\/([^/]+)\/apply$/, handleApplyRetro],

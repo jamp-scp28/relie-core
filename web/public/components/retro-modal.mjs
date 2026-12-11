@@ -24,6 +24,28 @@ function cleanStr(val) {
   return typeof val === 'string' ? val.trim() : '';
 }
 
+function normalizeAnalysisList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (trimmed) out.push({ summary: trimmed, evidence: [] });
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const summary = cleanStr(
+      item.summary ?? item.description ?? item.title ?? item.text ?? item.message,
+    );
+    if (!summary) continue;
+    const evidence = Array.isArray(item.evidence)
+      ? item.evidence.map((e) => cleanStr(String(e ?? ''))).filter(Boolean)
+      : [];
+    out.push({ summary, evidence });
+  }
+  return out;
+}
+
 function normalizeStringList(raw) {
   if (!Array.isArray(raw)) {
     const s = cleanStr(raw);
@@ -325,6 +347,8 @@ function syncCheckboxAttr(cb, checked) {
 export function openRetroModal({
   current = {},
   proposal = {},
+  analysis = null,
+  readOnly = false,
   onApply = null,
   onDiscard = null,
   onClose = null,
@@ -368,6 +392,15 @@ export function openRetroModal({
     const hardStopsDiff = diffHardStops(beforeHardStops, afterHardStops);
 
     const playbook = normalizePlaybookChanges(cur, prop);
+
+    const rawAnalysis =
+      (analysis && typeof analysis === 'object' ? analysis : null) ??
+      (prop.analysis && typeof prop.analysis === 'object' ? prop.analysis : null) ??
+      (cur.analysis && typeof cur.analysis === 'object' ? cur.analysis : null) ??
+      prop;
+    const gaps = normalizeAnalysisList(rawAnalysis?.gaps);
+    const bugs = normalizeAnalysisList(rawAnalysis?.bugs);
+    const interventions = normalizeAnalysisList(rawAnalysis?.interventions);
 
     let state = { busy: false, busyAction: null, error: null };
     const sectionState = {
@@ -458,6 +491,46 @@ export function openRetroModal({
         ),
         toggleNode,
       );
+
+    const renderAnalysisSection = (cls, title, emptyText, items) =>
+      h(
+        'section',
+        { class: ['retro-section', 'retro-analysis', cls] },
+        renderSectionHead(
+          title,
+          items.length > 0 ? `${items.length}` : 'None',
+          items.length > 0 ? 'is-changed' : 'is-muted',
+        ),
+        items.length === 0
+          ? h('div', { class: 'retro-empty' }, emptyText)
+          : h(
+              'ul',
+              { class: 'retro-analysis-list' },
+              items.map((item) =>
+                h(
+                  'li',
+                  { class: 'retro-analysis-item' },
+                  h('div', { class: 'retro-analysis-summary' }, item.summary),
+                  item.evidence.length > 0
+                    ? h(
+                        'div',
+                        { class: 'retro-analysis-evidence' },
+                        ...item.evidence.map((ev) => h('span', { class: 'retro-evidence-chip' }, ev)),
+                      )
+                    : null,
+                ),
+              ),
+            ),
+      );
+
+    const gapsSection = renderAnalysisSection('retro-gaps', 'Gaps', 'No gaps reported.', gaps);
+    const bugsSection = renderAnalysisSection('retro-bugs', 'Bugs', 'No bugs reported.', bugs);
+    const interventionsSection = renderAnalysisSection(
+      'retro-interventions',
+      'Interventions',
+      'No human interventions reported.',
+      interventions,
+    );
 
     // 2. Steps before/after
     const stepsReason = cleanStr(prop.stepsReason ?? prop.reasons?.steps);
@@ -734,6 +807,9 @@ export function openRetroModal({
       'div',
       { class: 'retro-root' },
       reasonEl,
+      gapsSection,
+      bugsSection,
+      interventionsSection,
       stepsSection,
       doneWhenSection,
       hardStopsSection,
@@ -828,12 +904,18 @@ export function openRetroModal({
 
     function syncControls() {
       if (modal.isClosed()) return;
-      for (const cb of allCheckboxes) cb.disabled = state.busy;
-      primaryBtn.disabled = state.busy;
+      for (const cb of allCheckboxes) cb.disabled = state.busy || Boolean(readOnly);
+      primaryBtn.disabled = state.busy || Boolean(readOnly);
       discardBtn.disabled = state.busy;
       modal.closeButton.disabled = state.busy;
-      setText(primaryLabel, state.busy && state.busyAction === 'apply' ? 'Applying…' : 'Apply');
-      setText(discardBtn, state.busy && state.busyAction === 'discard' ? 'Discarding…' : 'Discard');
+      setText(
+        primaryLabel,
+        readOnly ? 'Applied' : state.busy && state.busyAction === 'apply' ? 'Applying…' : 'Apply',
+      );
+      setText(
+        discardBtn,
+        readOnly ? 'Close' : state.busy && state.busyAction === 'discard' ? 'Discarding…' : 'Discard',
+      );
       errorEl.replaceChildren(...(state.error ? [doc.createTextNode(state.error)] : []));
       updateDecision();
     }
@@ -884,6 +966,9 @@ export function openRetroModal({
       elements: {
         root: bodyNode,
         reason: reasonEl,
+        gaps: gapsSection,
+        bugs: bugsSection,
+        interventions: interventionsSection,
         steps: stepsSection,
         doneWhen: doneWhenSection,
         hardStops: hardStopsSection,

@@ -2,7 +2,7 @@ import React, { createElement as h, useCallback, useEffect, useMemo, useRef, use
 import { Box, Text, useInput } from 'ink';
 import { listBatchPlans } from '../../src/app/batch-draft.mjs';
 import { startRetro } from '../../src/app/retro.mjs';
-import { buildSettingsItems, writeWorkspaceSettings } from '../../src/infra/settings.mjs';
+import { buildSettingsItems, readRetroSettings, writeWorkspaceSettings } from '../../src/infra/settings.mjs';
 import { ensureLoopsSchema, listLoopTemplates } from '../../src/infra/db/loops.mjs';
 import { ensureMemoriesSchema } from '../../src/infra/db/memories.mjs';
 import { listNotes } from '../../src/infra/db/notes.mjs';
@@ -627,16 +627,26 @@ export function ConfigView({
     if (!targetItem) return;
     const target =
       targetSection === 'loops' ? { loopId: targetItem.id } : { project: targetItem.name };
+    const retroSettings = readRetroSettings(workspace);
     try {
       let retro;
       if (typeof onRunRetro === 'function') {
-        retro = await onRunRetro({ section: targetSection, item: targetItem, target });
+        retro = await onRunRetro({ section: targetSection, item: targetItem, target, retroSettings });
       } else {
         if (!api || typeof api.createSession !== 'function') {
           setStatusMessage('Retro requires an active API runner');
           return;
         }
-        retro = await startRetro({ db, api, target, workspace });
+        retro = await startRetro({
+          db,
+          api,
+          target,
+          limit: retroSettings.retroGoals,
+          maxSessions: retroSettings.retroMaxSessions,
+          maxChars: retroSettings.retroMaxChars,
+          includeRelated: retroSettings.retroIncludeRelated,
+          workspace,
+        });
       }
       if (!mountedRef.current) return;
       const idLabel = retro?.id != null ? ` #${retro.id}` : '';

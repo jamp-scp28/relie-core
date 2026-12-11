@@ -246,6 +246,50 @@
   color: var(--color-muted);
 }
 
+/* Analysis sections (Gaps / Bugs / Interventions) */
+.retro-analysis-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.retro-analysis-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line);
+  background: var(--color-paper);
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--color-ink);
+}
+
+.retro-analysis-summary {
+  overflow-wrap: anywhere;
+}
+
+.retro-analysis-evidence {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.retro-evidence-chip {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs, 4px);
+  border: 1px solid var(--color-line);
+  background: var(--color-card);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--color-muted);
+}
+
 /* Before / after diff grid */
 .retro-diff-cols {
   display: grid;

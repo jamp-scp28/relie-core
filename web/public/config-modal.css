@@ -1229,3 +1229,52 @@
     justify-content: flex-end;
   }
 }
+
+/* Retro controls & past retrospectives list */
+.config-retro-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-line);
+  background: var(--color-paper);
+}
+
+.config-retro-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.config-retro-field-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-muted);
+}
+
+.config-retro-count-input {
+  width: 72px;
+}
+
+.config-retros-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.config-retros-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.config-retros-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-muted);
+}
