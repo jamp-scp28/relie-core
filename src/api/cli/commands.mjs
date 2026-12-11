@@ -27,10 +27,11 @@ import {
   updateGoal,
 } from '../../infra/db/goals.mjs';
 import { projectTree } from '../../infra/db/projects.mjs';
-import { getSession, getTurns, listSessions } from '../../infra/db/sessions.mjs';
+import { getSessionOrigins, getTurnAuthors } from '../../infra/db/provenance.mjs';
+import { getSession, getTurns, listGoalSessions, listSessions } from '../../infra/db/sessions.mjs';
 import { CliError } from './args.mjs';
 import { handleJob } from './job-commands.mjs';
-import { handleLoop, handlePlaybook, handlePostmortem } from './loop-commands.mjs';
+import { handleLoop, handlePlaybook, handlePostmortem, handleRetro } from './loop-commands.mjs';
 import {
   formatBatch,
   formatBatches,
@@ -62,6 +63,7 @@ export function isReadOnlyCommand(positionals, values = {}) {
   if (cmd === 'batch') return sub === 'list' || sub === 'show';
   if (cmd === 'job') return sub === 'list';
   if (cmd === 'loop') return sub === 'list' || sub === 'show' || sub === 'revisions';
+  if (cmd === 'retro') return false;
   if (cmd === 'playbook') return sub === 'list';
   if (cmd === 'postmortem') return sub === 'list';
   if (cmd === 'worker' || cmd === 'delegate' || cmd === 'acp') return false;
@@ -89,15 +91,20 @@ function handleSessions(db, _positionals, values, json) {
   return json ? JSON.stringify(sessions, null, 2) + '\n' : formatSessions(sessions);
 }
 
-function handleSession(db, positionals, _values, json) {
+function handleSession(db, positionals, values, json) {
   const id = positionals[1];
-  if (!id) throw new CliError('Usage: relie session <id>');
+  if (!id) throw new CliError('Usage: relie session <id> [--full]');
   const session = getSession(db, id);
   if (!session) throw new CliError(`Session not found: ${id}`);
-  const turns = getTurns(db, id);
+  const rawTurns = getTurns(db, id);
+  const turnAuthors = getTurnAuthors(db, rawTurns.map((t) => t.id));
+  const turns = rawTurns.map((t) => ({
+    ...t,
+    author: turnAuthors.get(Number(t.id)) ?? null,
+  }));
   return json
     ? JSON.stringify({ ...session, turns }, null, 2) + '\n'
-    : formatSession(session, turns);
+    : formatSession(session, turns, { full: Boolean(values.full) });
 }
 
 async function handleGoal(db, positionals, values, json, ctx = {}) {
@@ -117,9 +124,15 @@ async function handleGoal(db, positionals, values, json, ctx = {}) {
     const goal = getGoal(db, id);
     if (!goal) throw new CliError(`Goal #${id} not found`);
     const events = goalEvents(db, id, { limit: 20 });
+    const rawSessions = listGoalSessions(db, id, { includeClosed: true });
+    const origins = getSessionOrigins(db, rawSessions.map((s) => s.id));
+    const sessions = rawSessions.map((s) => ({
+      ...s,
+      origin: origins.get(s.id)?.origin ?? 'unknown',
+    }));
     return json
-      ? JSON.stringify({ ...goal, events }, null, 2) + '\n'
-      : formatGoal(goal, events);
+      ? JSON.stringify({ ...goal, events, sessions }, null, 2) + '\n'
+      : formatGoal(goal, events, sessions);
   }
 
   if (sub === 'add') {
@@ -659,6 +672,7 @@ const HANDLERS = {
   step: handleStep,
   job: handleJob,
   loop: handleLoop,
+  retro: handleRetro,
   playbook: handlePlaybook,
   postmortem: handlePostmortem,
   worker: handleWorker,
