@@ -241,6 +241,7 @@ function normalizePauseContext(raw, sessionId) {
  * @param {object | Function | null} [opts.pauseContext]
  * @param {(text: string, ctx: { sessionId: string }) => any} [opts.onSend]
  * @param {(sessionId: string) => any} [opts.onStop]
+ * @param {(sessionId: string) => any} [opts.onStopAgents]
  * @param {(approval: any, allow: boolean, always?: boolean) => any} [opts.onAnswer]
  * @param {() => void} [opts.onClose]
  * @param {number} [opts.pollMs=1500]
@@ -254,6 +255,7 @@ export function openChatModal({
   pauseContext = null,
   onSend = null,
   onStop = null,
+  onStopAgents = null,
   onAnswer = null,
   onClose = null,
   pollMs = 1500,
@@ -349,7 +351,12 @@ export function openChatModal({
     const agentsSpinnerEl = h('span', { class: 'chat-modal-agents-spinner', 'aria-hidden': 'true' }, SPINNER_FRAMES[0]);
     const agentsLabelEl = h('span', { class: 'chat-modal-agents-label' });
     const agentsListEl = h('div', { class: 'chat-modal-agents-list' });
-    const agentsBarEl = h('div', { class: 'chat-modal-agents-bar' }, agentsSpinnerEl, agentsLabelEl, agentsListEl);
+    const agentsStopBtn = h(
+      'button',
+      { type: 'button', class: 'btn btn-danger chat-modal-agents-stop', onClick: () => void stopAgents() },
+      'Stop agents',
+    );
+    const agentsBarEl = h('div', { class: 'chat-modal-agents-bar' }, agentsSpinnerEl, agentsLabelEl, agentsListEl, agentsStopBtn);
     const agentsEl = h('div', { class: 'chat-modal-agents' });
 
     const queueEl = h('div', { class: 'chat-modal-queue' });
@@ -1073,6 +1080,24 @@ export function openChatModal({
       }
     };
 
+    const stopAgents = async () => {
+      if (modal.isClosed()) return;
+      try {
+        if (typeof onStopAgents === 'function') {
+          await onStopAgents(sessionId);
+        } else {
+          await fetchJson(`/api/sessions/${encodeURIComponent(sessionId)}/agents/stop`, {
+            method: 'POST',
+            body: '{}',
+          });
+        }
+        await refresh({ force: true });
+      } catch (err) {
+        state = { ...state, error: err?.message ?? String(err) };
+        renderView();
+      }
+    };
+
     const answer = async (approval, allow, always = false) => {
       if (modal.isClosed()) return;
       try {
@@ -1221,6 +1246,7 @@ export function openChatModal({
       refresh,
       send,
       stop,
+      stopAgents,
       answer,
       setPauseContext,
       elements: {
@@ -1238,6 +1264,7 @@ export function openChatModal({
         sendBtn,
         stopBtn,
         replyRow,
+        agentsStopBtn,
       },
     };
   });

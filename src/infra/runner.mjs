@@ -1893,6 +1893,34 @@ export function createRunner({
     return entry.tracker.agents().filter((a) => a.kind === 'command').length;
   }
 
+  /**
+   * Cancels a session's tracked ACP background subagents (best effort) and clears the tracker,
+   * without stopping the whole session. Background shell commands can only be untracked, not
+   * cancelled (the ACP adapter owns their lifecycle).
+   */
+  function stopBackgroundAgents(id, { cancel = true } = {}) {
+    const entry = acpPool.get(id);
+    if (!entry || entry.closed) return { cancelled: 0, cleared: 0 };
+    const agents = entry.tracker.agents();
+    let cancelled = 0;
+    if (cancel) {
+      for (const agent of agents) {
+        if (agent.kind === 'command') continue;
+        if (!agent.id || agent.id === entry.acpSessionId) continue;
+        try {
+          entry.acp.cancel({ sessionId: agent.id });
+          cancelled += 1;
+        } catch {
+          // Ignore cancel errors if the ACP client already closed.
+        }
+      }
+    }
+    const cleared = entry.tracker.clear();
+    syncIdleAcpSidecar(id, entry);
+    syncAcpTimers(id, entry);
+    return { cancelled, cleared };
+  }
+
   /** True while any turn, queue, or ACP background work is active in this process. */
   function busy() {
     return active.size > 0 || queues.size > 0 || acpBackgroundSessionIds().length > 0;
@@ -1911,6 +1939,7 @@ export function createRunner({
     busy,
     backgroundAgents,
     backgroundCommands,
+    stopBackgroundAgents,
     getQueue,
     removeQueueItem,
   };

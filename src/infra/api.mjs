@@ -207,6 +207,8 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
         ...(author ? { author } : {}),
       }),
     stopSession: (id) => call('POST', `/sessions/${encodeURIComponent(id)}/stop`, {}),
+    /** Cancels a session's tracked background subagents and clears the stale "N agents running" count. */
+    stopBackgroundAgents: (id) => call('POST', `/sessions/${encodeURIComponent(id)}/agents/stop`, {}),
     /** Terminates any running turn and archives the session. */
     closeSession: (id) => call('POST', `/sessions/${encodeURIComponent(id)}/close`, {}),
     /** Lists queued prompts for a session. */

@@ -57,6 +57,7 @@ function makeStubApi(overrides = {}) {
       startForGoal: record('startForGoal', { id: 's-goal', project: 'core' }),
       sendMessage: record('sendMessage', { ok: true }),
       stopSession: record('stopSession', { ok: true }),
+      stopBackgroundAgents: record('stopBackgroundAgents', { ok: true }),
       closeSession: record('closeSession', { ok: true }),
       getQueue: record('getQueue', ['q1', 'q2']),
       getActivity: record('getActivity', { activeStep: 'Running tests' }),
@@ -196,6 +197,7 @@ describe('web/server/routes', () => {
       assert.equal(goalSess.id, 's-goal');
       await client.sendMessage('s1', 'follow up', { queue: true });
       await client.stopSession('s1');
+      await client.stopBackgroundAgents('s1');
       await client.closeSession('s1');
       assert.deepEqual(await client.getQueue('s1'), ['q1', 'q2']);
       assert.deepEqual(await client.getActivity('s1'), { activeStep: 'Running tests' });

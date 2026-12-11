@@ -396,10 +396,19 @@ export function createAcpBackgroundTracker({ now = () => new Date().toISOString(
 
   const count = () => activeAgents.size;
 
+  /** Removes every tracked agent (subagents and background commands). Returns how many were removed. */
+  const clear = () => {
+    const removed = activeAgents.size;
+    activeAgents.clear();
+    return removed;
+  };
+
   return {
     setRootSessionId,
     observe,
     agents,
     count,
+    remove: removeAgent,
+    clear,
   };
 }

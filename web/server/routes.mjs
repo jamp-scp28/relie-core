@@ -117,6 +117,7 @@ const ROUTES = [
       }),
   ],
   ['POST', /^\/api\/sessions\/([^/]+)\/stop$/, ({ api }, [id]) => api.stopSession(id)],
+  ['POST', /^\/api\/sessions\/([^/]+)\/agents\/stop$/, ({ api }, [id]) => api.stopBackgroundAgents(id)],
   ['POST', /^\/api\/sessions\/([^/]+)\/close$/, ({ api }, [id]) => api.closeSession(id)],
   ['GET', /^\/api\/sessions\/([^/]+)\/queue$/, async ({ api }, [id]) => ({ queue: await api.getQueue(id) })],
   [

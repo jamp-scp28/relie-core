@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import {
   activityPath,
   clearActivity,
+  clearActivityBackgroundAgents,
   createInitialActivity,
   parseAcpActivityUpdate,
   parseActivityEvent,
@@ -269,6 +270,48 @@ describe('readActivity / writeActivity / clearActivity', () => {
       writeActivity(ws, 'sess-1', payload);
       assert.equal(clearActivity(ws, 'sess-1'), true);
       assert.equal(existsSync(expectedPath), false);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('clearActivityBackgroundAgents', () => {
+  it('strips persisted backgroundAgents but keeps the rest of the sidecar', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'relie-activity-bg-'));
+    try {
+      writeActivity(ws, 'sess-bg', {
+        activeStep: '',
+        partialText: '',
+        backgroundAgents: [{ id: 'child-1', title: 'Explore' }],
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      });
+      assert.equal(clearActivityBackgroundAgents(ws, 'sess-bg'), true);
+      assert.deepEqual(readActivity(ws, 'sess-bg'), {
+        activeStep: '',
+        partialText: '',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      });
+
+      // Drops the file entirely when backgroundAgents was the only field.
+      writeActivity(ws, 'sess-bg', { backgroundAgents: [{ id: 'child-1' }] });
+      assert.equal(clearActivityBackgroundAgents(ws, 'sess-bg'), true);
+      assert.equal(existsSync(activityPath(ws, 'sess-bg')), false);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('is a no-op when there is no persisted backgroundAgents list', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'relie-activity-nobg-'));
+    try {
+      assert.equal(clearActivityBackgroundAgents(ws, 'missing'), false);
+      writeActivity(ws, 'sess-no-bg', { activeStep: 'Working', updatedAt: '2026-12-01T00:00:00.000Z' });
+      assert.equal(clearActivityBackgroundAgents(ws, 'sess-no-bg'), false);
+      assert.deepEqual(readActivity(ws, 'sess-no-bg'), {
+        activeStep: 'Working',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      });
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }

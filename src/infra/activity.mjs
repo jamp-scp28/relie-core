@@ -627,3 +627,26 @@ export function writeActivity(workspace, id, activity) {
   writeFileSync(filePath, JSON.stringify(activity), 'utf8');
   return true;
 }
+
+/**
+ * Removes the persisted `backgroundAgents` list from the sidecar activity JSON for `id`,
+ * dropping the file entirely when that was its only field. Returns true when it changed anything.
+ */
+export function clearActivityBackgroundAgents(workspace, id) {
+  const filePath = activityPath(workspace, id);
+  if (!filePath) return false;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== 'object' || !('backgroundAgents' in parsed)) return false;
+  delete parsed.backgroundAgents;
+  if (Object.keys(parsed).length === 0) {
+    rmSync(filePath, { force: true });
+  } else {
+    writeFileSync(filePath, JSON.stringify(parsed), 'utf8');
+  }
+  return true;
+}

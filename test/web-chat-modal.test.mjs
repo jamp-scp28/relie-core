@@ -977,6 +977,44 @@ describe('web/public/components/chat-modal.mjs — openChatModal', () => {
       }
     });
   });
+
+  it('Stop agents button cancels background agents via POST /api/sessions/:id/agents/stop and refreshes', async () => {
+    await withMockDocument(async (doc) => {
+      const requests = [];
+      let backgroundAgents = [{ id: 'child-1', title: 'Explore codebase' }];
+
+      const fetchJson = async (url, init = {}) => {
+        requests.push({ url, method: init.method ?? 'GET' });
+        if (url === '/api/sessions/s-bg') {
+          return {
+            session: { id: 's-bg', title: 'BG Host', status: 'idle' },
+            turns: [{ id: 1, role: 'assistant', text: 'Main turn done.' }],
+            activity: { backgroundAgents },
+            approvals: [],
+          };
+        }
+        return {};
+      };
+
+      let modal;
+      try {
+        modal = openChatModal({ sessionId: 's-bg', fetchJson, pollMs: 25, doc });
+        await modal.ready;
+        assert.ok(textOf(modal.elements.agents).includes('1 agent running'));
+
+        backgroundAgents = [];
+        modal.elements.agentsStopBtn.click();
+        await new Promise((r) => setTimeout(r, 15));
+
+        const stopReq = requests.find((r) => r.url === '/api/sessions/s-bg/agents/stop');
+        assert.ok(stopReq, 'issues agents/stop request');
+        assert.equal(stopReq.method, 'POST');
+        assert.equal(modal.elements.agents.childNodes.length, 0, 'strip clears after refresh');
+      } finally {
+        modal?.close();
+      }
+    });
+  });
 });
 
 describe('web/public/components/chat-modal.mjs — background commands', () => {

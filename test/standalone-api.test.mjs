@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 
 import { createApi, isPortOpen, RelieApiError } from '../src/infra/api.mjs';
-import { clearActivity, writeActivity } from '../src/infra/activity.mjs';
+import { clearActivity, readActivity, writeActivity } from '../src/infra/activity.mjs';
 import { addParked, listParked, listProposals } from '../src/infra/db/board.mjs';
 import { addGoal, closeGoal, getGoal } from '../src/infra/db/goals.mjs';
 import { createSession as createSessionDb, getSession } from '../src/infra/db/sessions.mjs';
@@ -308,6 +308,47 @@ describe('createStandaloneApi', () => {
       assert.equal(apiWithoutBg.backgroundAgents('s-bg'), 0);
     } finally {
       db.close();
+    }
+  });
+
+  it('stopBackgroundAgents cancels live agents and scrubs the persisted sidecar', async () => {
+    const db = createFixture();
+    const ws = mkdtempSync(join(tmpdir(), 'relie-stopbg-'));
+    try {
+      createSessionDb(db, { id: 's-bg', title: 'BG', engine: 'claude' });
+      writeActivity(ws, 's-bg', {
+        activeStep: '',
+        backgroundAgents: [{ id: 'child-1', title: 'Explore' }],
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      });
+
+      const stops = [];
+      const api = createStandaloneApi({
+        db,
+        workspace: ws,
+        runner: {
+          ...makeFakeRunner(),
+          stopBackgroundAgents: (id) => {
+            stops.push(id);
+            return { cancelled: 1, cleared: 1 };
+          },
+        },
+      });
+
+      const res = await api.stopBackgroundAgents('s-bg');
+      assert.deepEqual(res, { ok: true, cancelled: 1, cleared: 1, scrubbed: true });
+      assert.deepEqual(stops, ['s-bg']);
+      assert.equal(readActivity(ws, 's-bg').backgroundAgents, undefined);
+
+      // Without an in-memory runner method, still scrubs the persisted count.
+      writeActivity(ws, 's-bg', { backgroundAgents: [{ id: 'child-2' }] });
+      const apiNoRunner = createStandaloneApi({ db, workspace: ws, runner: makeFakeRunner() });
+      const resNoRunner = await apiNoRunner.stopBackgroundAgents('s-bg');
+      assert.deepEqual(resNoRunner, { ok: true, cancelled: 0, cleared: 0, scrubbed: true });
+      assert.equal(readActivity(ws, 's-bg'), null, 'sidecar removed when backgroundAgents was its only field');
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
     }
   });
 

@@ -17,7 +17,7 @@ import { normalizeStopKeys, resolveLoopStepKey } from '../domain/coordinator.mjs
 import { isClosed, isOpen } from '../domain/goals.mjs';
 import { formatQuestionAnswers } from '../domain/loop-questions.mjs';
 import { formatPlaybookBlock } from '../domain/playbook.mjs';
-import { clearActivity, readActivity, writeActivity } from './activity.mjs';
+import { clearActivity, clearActivityBackgroundAgents, readActivity, writeActivity } from './activity.mjs';
 import { touchWorkerWake } from './worker-wake.mjs';
 import { buildModelsMap } from '../domain/engines.mjs';
 import { createApi, modelSettingKey, RelieApiError } from './api.mjs';
@@ -1271,6 +1271,18 @@ export function createStandaloneApi({
         setStatus(db, id, 'idle');
       }
       return { ok: true, stopped };
+    },
+
+    stopBackgroundAgents: async (id) => {
+      requireSession(db, id);
+      const live =
+        typeof activeRunner.stopBackgroundAgents === 'function'
+          ? activeRunner.stopBackgroundAgents(id)
+          : { cancelled: 0, cleared: 0 };
+      // Scrub any stale `backgroundAgents` persisted on disk (covers a restarted worker that
+      // no longer has an in-memory tracker for this session).
+      const scrubbed = workspace ? clearActivityBackgroundAgents(workspace, id) : false;
+      return { ok: true, ...live, scrubbed };
     },
 
     closeSession: async (id) => {

@@ -506,6 +506,13 @@
   white-space: nowrap;
 }
 
+.chat-modal-agents-stop {
+  margin-left: auto;
+  padding: 1px 10px;
+  font-size: 11px;
+  line-height: 16px;
+}
+
 .chat-modal-queue {
   flex: 0 0 auto;
 }

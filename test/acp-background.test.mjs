@@ -379,4 +379,29 @@ describe('infra/acp-background', () => {
     );
     assert.equal(tracker.count(), 0);
   });
+
+  it('remove(id) drops one agent and clear() drops every tracked agent', () => {
+    const tracker = createAcpBackgroundTracker();
+    tracker.setRootSessionId('root-clear');
+
+    tracker.observe({
+      sessionId: 'root-clear',
+      update: { sessionUpdate: 'subagent_update', sessionId: 'child-a', state: 'running', title: 'A' },
+    });
+    tracker.observe({
+      sessionId: 'root-clear',
+      update: { sessionUpdate: 'subagent_update', sessionId: 'child-b', state: 'running', title: 'B' },
+    });
+    assert.equal(tracker.count(), 2);
+
+    assert.equal(tracker.remove('child-a'), true);
+    assert.equal(tracker.count(), 1);
+    assert.deepEqual(tracker.agents().map((a) => a.id), ['child-b']);
+    assert.equal(tracker.remove('child-a'), false, 'removing an unknown id is a no-op');
+
+    assert.equal(tracker.clear(), 1);
+    assert.equal(tracker.count(), 0);
+    assert.deepEqual(tracker.agents(), []);
+    assert.equal(tracker.clear(), 0, 'clearing an empty tracker is a no-op');
+  });
 });

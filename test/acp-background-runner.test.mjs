@@ -491,4 +491,66 @@ describe('runner ACP background subagent timeline', () => {
       rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  it('stopBackgroundAgents cancels tracked subagents and clears them without stopping the session', async () => {
+    const db = createFixture();
+    const ws = mkdtempSync(join(tmpdir(), 'relie-acp-bg-stopagents-'));
+    let runner;
+    try {
+      createSession(db, { id: 's-bg-cancel', title: 'BG Cancel', engine: 'agy' });
+      const { spawn, calls } = makeControllableAcpSpawn((msg, ctrl) => {
+        const text = msg.params?.prompt?.[0]?.text ?? '';
+        if (text === 'Start workers') {
+          ctrl.sendUpdate({
+            sessionId: 'acp-root-1',
+            update: { sessionUpdate: 'subagent_update', sessionId: 'child-1', state: 'running', title: 'Explore repo' },
+          });
+          ctrl.sendUpdate({
+            sessionId: 'acp-root-1',
+            update: { sessionUpdate: 'subagent_spawned', subagentSessionId: 'child-2', title: 'Run tests' },
+          });
+          ctrl.sendUpdate({
+            sessionId: 'acp-root-1',
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Spawned workers.' } },
+          });
+          ctrl.endTurn();
+        }
+      });
+
+      runner = createRunner({
+        db,
+        workspace: ws,
+        spawn,
+        env: {},
+        acpIdleTtlMs: 60_000,
+        acpAutonomousQuietMs: 500,
+      });
+
+      const res = await runner.send('s-bg-cancel', 'Start workers', { transport: 'acp' });
+      assert.equal(res.backgroundAgents, 2);
+      assert.equal(runner.backgroundAgents('s-bg-cancel'), 2);
+
+      const result = runner.stopBackgroundAgents('s-bg-cancel');
+      assert.equal(result.cancelled, 2);
+      assert.equal(result.cleared, 2);
+      assert.equal(runner.backgroundAgents('s-bg-cancel'), 0);
+      assert.equal(runner.backgroundCommands('s-bg-cancel'), 0);
+
+      // Each tracked subagent got a session/cancel notification.
+      const cancels = calls[0].sent.filter((m) => m.method === 'session/cancel').map((m) => m.params?.sessionId);
+      assert.deepEqual(cancels.sort(), ['child-1', 'child-2']);
+
+      // Sidecar no longer advertises background agents; the session itself stays idle and warm.
+      assert.equal(readActivity(ws, 's-bg-cancel'), null);
+      assert.equal(getSession(db, 's-bg-cancel').status, 'idle');
+      assert.equal(calls[0].isClosed(), false);
+
+      // Idempotent when nothing is tracked.
+      assert.deepEqual(runner.stopBackgroundAgents('s-bg-cancel'), { cancelled: 0, cleared: 0 });
+    } finally {
+      runner?.shutdown();
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });
