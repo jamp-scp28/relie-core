@@ -1,7 +1,10 @@
-import { readRetroSkillText } from '../../app/retro.mjs';
-import { buildRetroPrompt, parseRetroProposal, validateProposal } from '../../domain/retro.mjs';
-import { createApi } from '../../infra/api.mjs';
-import { createStandaloneApi } from '../../infra/standalone-api.mjs';
+import {
+  applyRetro,
+  collectPendingRetros,
+  collectRetro,
+  startRetro,
+} from '../../app/retro.mjs';
+import { connectApi, createStandaloneApi } from '../../infra/standalone-api.mjs';
 import { getGoal } from '../../infra/db/goals.mjs';
 import {
   attachGoalLoop,
@@ -23,23 +26,20 @@ import {
   retireEntry,
   updateEntry,
 } from '../../infra/db/playbook.mjs';
-import {
-  createRetro,
-  ensureRetrosSchema,
-  getRetro,
-  updateRetro,
-} from '../../infra/db/retros.mjs';
-import { getTurns } from '../../infra/db/sessions.mjs';
+import { listRetroDigests } from '../../infra/db/retro-evidence.mjs';
+import { getRetro, listRetros } from '../../infra/db/retros.mjs';
+import { getSession } from '../../infra/db/sessions.mjs';
 import { CliError } from './args.mjs';
+import { formatRetro, formatRetroEvidence, formatRetros } from './format.mjs';
 
 const LOOP_USAGE =
-  'Usage: relie loop list|show <id|name>|add <name>|edit <id|name>|rm <id|name>|attach <goalId> <loop>|retro <loop> [--limit N]|retro-apply <retroId> [--all]|revisions <loop>|restore <loop> <rev>';
+  'Usage: relie loop list|show <id|name>|add <name>|edit <id|name>|rm <id|name>|attach <goalId> <loop>|retro <loop> [--goals N] [--sessions N] [--limit N]|retro-apply <retroId> [--all]|revisions <loop>|restore <loop> <rev>';
+const RETRO_USAGE =
+  'Usage: relie retro list|show <id>|evidence <id>|goal <goalId>';
 const PLAYBOOK_USAGE =
   'Usage: relie playbook list|add <title>|edit <id>|retire <id>';
 const POSTMORTEM_USAGE =
   'Usage: relie postmortem list|add <title>|edit <id>|evaluate <id>|rm <id>';
-
-const DEFAULT_RETRO_LIMIT = 10;
 
 const LEGACY_KIND_MAP = new Map([
   ['rule', 'rule'],
@@ -175,22 +175,6 @@ function combinePostmortemBody(summary, lesson) {
   return l || s || '';
 }
 
-function withSavepoint(db, name, fn) {
-  db.exec(`SAVEPOINT ${name}`);
-  try {
-    const result = fn();
-    db.exec(`RELEASE SAVEPOINT ${name}`);
-    return result;
-  } catch (err) {
-    try {
-      db.exec(`ROLLBACK TO SAVEPOINT ${name}; RELEASE SAVEPOINT ${name}`);
-    } catch {
-      // Ignore rollback errors if savepoint is no longer active.
-    }
-    throw err;
-  }
-}
-
 function formatStepSummary(step) {
   if (typeof step === 'string') return step;
   if (step && typeof step === 'object') {
@@ -260,420 +244,40 @@ function formatPlaybookEntries(rows, emptyText = '(no playbook entries)\n') {
   return `${lines.join('\n')}\n`;
 }
 
-function loadRetroSkillText(workspace) {
-  try {
-    return readRetroSkillText({ workspace });
-  } catch {
-    return '';
-  }
-}
-
-function collectLoopWindow(db, loop, { limit, includeAll = false } = {}) {
-  const rows = db
-    .prepare(
-      `SELECT gl.goal_id,
-              COALESCE(
-                NULLIF(MAX(s.updated_at), ''),
-                NULLIF(g.closed_at, ''),
-                gl.updated_at,
-                g.created_at
-              ) AS last_activity_at
-       FROM goal_loops gl
-       JOIN goals g ON g.id = gl.goal_id
-       LEFT JOIN sessions s ON s.goal_id = g.id
-       WHERE gl.template_id = ?1
-       GROUP BY gl.goal_id
-       ORDER BY last_activity_at DESC, gl.goal_id DESC`,
-    )
-    .all(loop.id);
-
-  const filtered =
-    loop.reviewedUntil && !includeAll
-      ? rows.filter((r) => (r.last_activity_at || '') > loop.reviewedUntil)
-      : rows;
-
-  const goalIds = filtered.slice(0, limit).map((r) => Number(r.goal_id));
-  let sessionIds = [];
-  if (goalIds.length > 0) {
-    const placeholders = goalIds.map((_, idx) => `?${idx + 1}`).join(', ');
-    sessionIds = db
-      .prepare(
-        `SELECT id FROM sessions
-         WHERE goal_id IN (${placeholders})
-         ORDER BY updated_at DESC, id DESC`,
-      )
-      .all(...goalIds)
-      .map((r) => r.id);
-  }
-
-  return {
-    goalIds,
-    sessionIds,
-    limit,
-    ...(loop.reviewedUntil && !includeAll ? { since: loop.reviewedUntil } : {}),
-  };
-}
-
-function extractAssistantText(db, result) {
-  const direct = result?.output ?? result?.raw?.output ?? result?.text;
-  if (typeof direct === 'string' && direct.trim()) return direct;
-  const sessionId = result?.id ?? result?.sessionId ?? null;
-  if (sessionId && hasTable(db, 'turns')) {
-    const assistantTurns = getTurns(db, sessionId)
-      .filter((t) => t.role !== 'user' && typeof t.text === 'string' && t.text.trim())
-      .map((t) => t.text);
-    if (assistantTurns.length > 0) {
-      return assistantTurns[assistantTurns.length - 1];
-    }
-  }
-  return '';
-}
-
-function normalizeProposalObject(raw) {
-  if (typeof raw === 'string') {
-    return parseRetroProposal(raw);
-  }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return null;
-  }
-  const rawEntries =
-    raw.entries && typeof raw.entries === 'object' && !Array.isArray(raw.entries)
-      ? raw.entries
-      : raw.playbook && typeof raw.playbook === 'object' && !Array.isArray(raw.playbook)
-        ? raw.playbook
-        : null;
-  const add = Array.isArray(rawEntries?.add)
-    ? rawEntries.add
-    : Array.isArray(raw.add)
-      ? raw.add
-      : [];
-  const edit = Array.isArray(rawEntries?.edit)
-    ? rawEntries.edit
-    : Array.isArray(raw.edit)
-      ? raw.edit
-      : [];
-  const retire = Array.isArray(rawEntries?.retire)
-    ? rawEntries.retire
-    : Array.isArray(raw.retire)
-      ? raw.retire
-      : [];
-
-  return {
-    ok: raw.ok !== false,
-    summary: typeof raw.summary === 'string' ? raw.summary.trim() : '',
-    steps: raw.steps !== undefined ? raw.steps : null,
-    doneWhen:
-      raw.doneWhen !== undefined
-        ? raw.doneWhen
-        : raw.done_when !== undefined
-          ? raw.done_when
-          : null,
-    hardStops:
-      raw.hardStops !== undefined
-        ? raw.hardStops
-        : raw.hard_stops !== undefined
-          ? raw.hard_stops
-          : null,
-    entries: { add, edit, retire },
-    changes: Array.isArray(raw.changes) ? raw.changes : [],
-    error: raw.error ?? null,
-    data: raw.data ?? raw,
-  };
-}
-
-function extractProposalFromRetro(db, retro) {
-  if (retro.metrics?.proposal) {
-    return normalizeProposalObject(retro.metrics.proposal);
-  }
-  if (typeof retro.metrics?.raw === 'string') {
-    return parseRetroProposal(retro.metrics.raw);
-  }
-  if (typeof retro.summary === 'string' && /<loop-revision\b/i.test(retro.summary)) {
-    return parseRetroProposal(retro.summary);
-  }
-  if (
-    retro.metrics &&
-    (retro.metrics.steps !== undefined ||
-      retro.metrics.doneWhen !== undefined ||
-      retro.metrics.done_when !== undefined ||
-      retro.metrics.hardStops !== undefined ||
-      retro.metrics.hard_stops !== undefined ||
-      retro.metrics.entries !== undefined ||
-      retro.metrics.playbook !== undefined ||
-      retro.metrics.add !== undefined ||
-      retro.metrics.edit !== undefined ||
-      retro.metrics.retire !== undefined)
-  ) {
-    return normalizeProposalObject(retro.metrics);
-  }
-  if (retro.sessionId && hasTable(db, 'turns')) {
-    const turns = getTurns(db, retro.sessionId).filter((t) => t.role !== 'user');
-    for (let i = turns.length - 1; i >= 0; i -= 1) {
-      if (/<loop-revision\b/i.test(turns[i].text)) {
-        return parseRetroProposal(turns[i].text);
-      }
-    }
-  }
-  return null;
-}
-
-function mapRetroEntryKind(raw) {
-  if (raw === undefined || raw === null || raw === '') return 'rule';
-  const key = String(raw).trim().toLowerCase();
-  if (key === 'pitfall' || key === 'gotcha' || key === 'postmortem') return 'pitfall';
-  if (key === 'decision' || key === 'standing_decision' || key === 'standing decision') return 'decision';
-  if (key === 'reference' || key === 'ref') return 'reference';
-  return 'rule';
-}
-
-function deriveEntryTitle(item) {
-  if (typeof item === 'string') {
-    const line = item.trim().split(/\r?\n/)[0] ?? '';
-    return line.length > 80 ? `${line.slice(0, 77)}...` : line;
-  }
-  const explicit = item.title ?? item.key ?? item.name;
-  if (typeof explicit === 'string' && explicit.trim()) return explicit.trim();
-  const body = item.content ?? item.body ?? item.text ?? item.lesson ?? item.summary ?? '';
-  const firstLine = String(body).trim().split(/\r?\n/)[0] ?? '';
-  if (!firstLine) return 'Retro rule';
-  return firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine;
-}
-
-function parseEntryIdToken(raw) {
-  if (typeof raw === 'number' && Number.isInteger(raw)) return raw;
-  if (typeof raw === 'string') {
-    const cleaned = raw.trim().replace(/^#/, '');
-    if (/^\d+$/.test(cleaned)) return Number.parseInt(cleaned, 10);
-  }
-  return null;
-}
-
-async function runRetroSession({ db, loop, prompt, entries, window, limit, values, ctx }) {
-  if (typeof ctx.runRetro === 'function') {
-    return await ctx.runRetro({
-      db,
-      loop,
-      prompt,
-      entries,
-      window,
-      limit,
-      engine: values.engine ?? null,
-      model: values.model ?? null,
-    });
-  }
-
-  let api = ctx.api ?? null;
-  if (!api && ctx.runner) {
+async function resolveRetroApi(db, values, ctx = {}) {
+  let api = ctx.api;
+  if (api === undefined && ctx.runner) {
     api = createStandaloneApi({ db, workspace: ctx.workspace ?? null, runner: ctx.runner });
   }
-  if (!api && ctx.workspace) {
-    const httpApi = createApi({ workspace: ctx.workspace });
-    if (await httpApi.reachable()) {
-      api = httpApi;
-    }
+  if (api === undefined && ctx.workspace) {
+    api = await connectApi({ db, workspace: ctx.workspace });
   }
-  if (!api) {
-    return null;
+  if (!api || typeof api.createSession !== 'function') {
+    throw new CliError('No API or runner available to start retro');
   }
 
-  if (typeof api.runLoopRetro === 'function') {
-    return await api.runLoopRetro({
-      loopId: loop.id,
-      loop: loop.name,
-      limit,
-      prompt,
-      window,
-    });
-  }
+  const engine = values.engine ? String(values.engine).trim() : '';
+  const model = values.model ? String(values.model).trim() : '';
+  if (!engine && !model) return api;
 
-  if (typeof api.createSession === 'function') {
-    const created = await api.createSession({
-      prompt,
-      ...(values.engine ? { engine: String(values.engine) } : {}),
-      ...(values.model ? { model: String(values.model) } : {}),
-    });
-    if (api.isStandalone && typeof api.whenIdle === 'function') {
-      await api.whenIdle();
-    }
-    const output = extractAssistantText(db, created);
-    return {
-      sessionId: created?.id ?? null,
-      output,
-    };
-  }
-
-  return null;
+  return {
+    ...api,
+    createSession: (opts) =>
+      api.createSession({
+        ...opts,
+        ...(engine ? { engine } : {}),
+        ...(model ? { model } : {}),
+      }),
+  };
 }
 
-function applyRetroToDb(db, { retro, loop, proposal, applyAll, now = new Date().toISOString() }) {
-  if (!proposal) {
-    throw new CliError(`Retro #${retro.id} has no revision proposal to apply`);
-  }
-  if (proposal.ok === false) {
-    throw new CliError(proposal.error || `Retro #${retro.id} has an invalid proposal`);
-  }
-
-  const currentEntries = hasTable(db, 'playbook_entries')
-    ? listEntries(db, { loopId: loop.id, status: 'active' })
-    : [];
-
-  const validation = validateProposal({ template: loop, entries: currentEntries }, proposal);
-  if (!validation.ok) {
-    throw new CliError(validation.reason || 'Retro proposal failed validation');
-  }
-
-  const rawEntries = proposal.entries ?? { add: [], edit: [], retire: [] };
-  const addItems = (rawEntries.add ?? []).filter((item) => applyAll || item?.checked !== false);
-  const editItems = (rawEntries.edit ?? []).filter((item) => applyAll || item?.checked !== false);
-  const retireItems = (rawEntries.retire ?? []).filter((item) => applyAll || item?.checked !== false);
-
-  const stepsChanged =
-    Array.isArray(proposal.steps) &&
-    JSON.stringify(proposal.steps) !== JSON.stringify(loop.steps);
-  const doneWhenChanged =
-    proposal.doneWhen !== null &&
-    proposal.doneWhen !== undefined &&
-    String(proposal.doneWhen) !== String(loop.doneWhen ?? '');
-  const hardStopsChanged =
-    Array.isArray(proposal.hardStops) &&
-    JSON.stringify(proposal.hardStops) !== JSON.stringify(loop.hardStops);
-
-  const hardStopsApplied = hardStopsChanged && applyAll;
-  const hardStopsSkipped = hardStopsChanged && !applyAll;
-
-  return withSavepoint(db, 'cli_retro_apply', () => {
-    ensureLoopsSchema(db);
-    ensurePlaybookSchema(db);
-    ensureRetrosSchema(db);
-
-    const added = [];
-    const edited = [];
-    const retired = [];
-    const skipped = [];
-
-    for (const item of addItems) {
-      const obj = typeof item === 'string' ? { content: item } : item;
-      const title = deriveEntryTitle(obj);
-      const body = String(
-        obj.body ?? obj.content ?? obj.text ?? obj.lesson ?? obj.summary ?? '',
-      ).trim();
-      const entry = addEntry(db, {
-        goalId: obj.goalId ?? retro.goalId ?? null,
-        loopId: obj.loopId ?? loop.id,
-        project: obj.project ?? retro.project ?? null,
-        repo: obj.repo ?? retro.repo ?? null,
-        stepKey: obj.stepKey ?? obj.step ?? null,
-        kind: mapRetroEntryKind(obj.kind ?? obj.type),
-        title,
-        body,
-        sourceRetroId: retro.id,
-        now,
-      });
-      added.push(entry);
-    }
-
-    for (const item of editItems) {
-      const id = parseEntryIdToken(item.id ?? item.entryId ?? item.entry_id);
-      if (id === null) {
-        skipped.push({ op: 'edit', id: item.id ?? null, reason: 'invalid id' });
-        continue;
-      }
-      const patch = {};
-      if (item.title !== undefined) patch.title = String(item.title);
-      const nextBody = item.after ?? item.body ?? item.content ?? item.text;
-      if (nextBody !== undefined) patch.body = String(nextBody);
-      if (item.kind !== undefined) patch.kind = mapRetroEntryKind(item.kind);
-      if (item.stepKey !== undefined || item.step !== undefined) {
-        patch.stepKey = item.stepKey ?? item.step;
-      }
-      const updated = Object.keys(patch).length > 0 ? updateEntry(db, id, patch, now) : getEntry(db, id);
-      if (!updated) {
-        skipped.push({ op: 'edit', id, reason: 'not found' });
-      } else {
-        edited.push(updated);
-      }
-    }
-
-    for (const item of retireItems) {
-      const rawId = item && typeof item === 'object' ? (item.id ?? item.entryId ?? item.entry_id) : item;
-      const id = parseEntryIdToken(rawId);
-      if (id === null) {
-        skipped.push({ op: 'retire', id: rawId ?? null, reason: 'invalid id' });
-        continue;
-      }
-      const reason =
-        (item && typeof item === 'object' ? item.reason : null) ||
-        proposal.summary ||
-        retro.summary ||
-        `Retired by retro #${retro.id}`;
-      const res = retireEntry(db, id, { reason, now });
-      if (!res) {
-        skipped.push({ op: 'retire', id, reason: 'not found' });
-      } else {
-        retired.push(res);
-      }
-    }
-
-    const revEntries = [
-      ...added.map((e) => ({ op: 'add', id: e.id, kind: e.kind, title: e.title })),
-      ...edited.map((e) => ({ op: 'edit', id: e.id, kind: e.kind, title: e.title })),
-      ...retired.map((e) => ({ op: 'retire', id: e.id, kind: e.kind, title: e.title })),
-    ];
-
-    const updatedLoop = updateLoopTemplate(
-      db,
-      loop.id,
-      {
-        ...(stepsChanged ? { steps: proposal.steps } : {}),
-        ...(doneWhenChanged ? { doneWhen: String(proposal.doneWhen) } : {}),
-        ...(hardStopsApplied ? { hardStops: proposal.hardStops } : {}),
-        reviewedUntil: now,
-        summary: proposal.summary || retro.summary || `Applied retro #${retro.id}`,
-        origin: 'retro',
-        retroId: retro.id,
-        entries: revEntries,
-      },
-      now,
-    );
-
-    const updatedRetro = updateRetro(
-      db,
-      retro.id,
-      {
-        status: 'applied',
-        metrics: {
-          ...(retro.metrics ?? {}),
-          appliedAt: now,
-          appliedRevision: updatedLoop.revision,
-          hardStopsSkipped,
-        },
-      },
-      now,
-    );
-
-    return {
-      retro: updatedRetro,
-      loop: updatedLoop,
-      applied: {
-        steps: stepsChanged,
-        doneWhen: doneWhenChanged,
-        hardStops: hardStopsApplied,
-        hardStopsSkipped,
-        entries: {
-          added,
-          edited,
-          retired,
-          skipped,
-        },
-      },
-    };
-  });
-}
-
-function formatRetroResult({ retro, proposal, window, hasRunner }) {
+function formatRetroResult({ retro, loop }) {
+  const window = retro.metrics?.window ?? { goalIds: [], sessionIds: [] };
+  const proposal = retro.metrics?.proposal ?? null;
+  const scopeLabel = loop ? `for loop #${loop.id} "${loop.name}"` : '';
   const lines = [
-    `Retro #${retro.id} for loop #${retro.loopId} [${retro.status}]`,
-    `window: ${window.goalIds.length} goal(s), ${window.sessionIds.length} session(s) (limit ${window.limit})`,
+    `Retro #${retro.id} ${scopeLabel ? `${scopeLabel} ` : ''}[${retro.status}]`,
+    `window: ${(window.goalIds ?? []).length} goal(s), ${(window.sessionIds ?? []).length} session(s)`,
   ];
   if (retro.sessionId) lines.push(`session: ${retro.sessionId}`);
   if (retro.summary) lines.push(`summary: ${retro.summary}`);
@@ -683,26 +287,28 @@ function formatRetroResult({ retro, proposal, window, hasRunner }) {
     const retires = proposal.entries?.retire?.length ?? 0;
     lines.push(`playbook_diff: +${adds} add, ${edits} edit, ${retires} retire`);
     lines.push(`next: relie loop retro-apply ${retro.id}${proposal.hardStops ? ' [--all]' : ''}`);
-  } else if (!hasRunner) {
-    lines.push('status_note: recorded observation window (no agent runner configured)');
   }
   return `${lines.join('\n')}\n`;
 }
 
-function formatRetroApplyResult({ retro, loop, applied }) {
-  const { added, edited, retired } = applied.entries;
+function formatRetroApplyResult({ retro, loop, applied, hardStopsSkipped }) {
+  const addedCount = applied?.addedIds?.length ?? 0;
+  const editedCount = applied?.editedIds?.length ?? 0;
+  const retiredCount = applied?.retiredIds?.length ?? 0;
   const lines = [
-    `Applied retro #${retro.id} to loop #${loop.id} "${loop.name}" (now r${loop.revision})`,
+    loop
+      ? `Applied retro #${retro.id} to loop #${loop.id} "${loop.name}" (now r${loop.revision})`
+      : `Applied retro #${retro.id}`,
   ];
   const changes = [];
-  if (applied.steps) changes.push('steps');
-  if (applied.doneWhen) changes.push('doneWhen');
-  if (applied.hardStops) changes.push('hardStops');
-  if (added.length) changes.push(`+${added.length} playbook add`);
-  if (edited.length) changes.push(`${edited.length} playbook edit`);
-  if (retired.length) changes.push(`${retired.length} playbook retire`);
+  if (applied?.steps) changes.push('steps');
+  if (applied?.doneWhen) changes.push('doneWhen');
+  if (applied?.hardStops) changes.push('hardStops');
+  if (addedCount) changes.push(`+${addedCount} playbook add`);
+  if (editedCount) changes.push(`${editedCount} playbook edit`);
+  if (retiredCount) changes.push(`${retiredCount} playbook retire`);
   lines.push(`changes: ${changes.length > 0 ? changes.join(', ') : '(metadata/reviewed_until only)'}`);
-  if (applied.hardStopsSkipped) {
+  if (hardStopsSkipped) {
     lines.push('note: hard_stops changes skipped (pass --all to apply)');
   }
   return `${lines.join('\n')}\n`;
@@ -862,101 +468,57 @@ export async function handleLoop(db, positionals, values = {}, json = false, ctx
   }
 
   if (sub === 'retro') {
-    const loop = requireLoop(db, positionals[2], 'Usage: relie loop retro <loop> [--limit N]');
-    const limit =
-      values.limit !== undefined
-        ? parsePositiveInt(values.limit, 'limit')
-        : DEFAULT_RETRO_LIMIT;
-
-    ensureLoopsSchema(db);
-    ensurePlaybookSchema(db);
-    ensureRetrosSchema(db);
-
-    const window = collectLoopWindow(db, loop, { limit, includeAll: Boolean(values.all) });
-    const entries = listEntries(db, { loopId: loop.id, status: 'active' });
-    const skillText = loadRetroSkillText(ctx.workspace);
-    const prompt = buildRetroPrompt({
-      target: { type: 'loop', id: loop.id, name: loop.name },
-      template: loop,
-      entries,
-      window,
-      skillText,
-    });
-
-    const runnerResult = await runRetroSession({
+    const loop = requireLoop(
       db,
-      loop,
-      prompt,
-      entries,
-      window,
-      limit,
-      values,
-      ctx,
-    });
+      positionals[2],
+      'Usage: relie loop retro <loop> [--goals N] [--sessions N] [--limit N]',
+    );
+    const limit =
+      values.goals !== undefined
+        ? parsePositiveInt(values.goals, 'goals')
+        : values.limit !== undefined
+          ? parsePositiveInt(values.limit, 'limit')
+          : undefined;
+    const maxSessions =
+      values.sessions !== undefined ? parsePositiveInt(values.sessions, 'sessions') : undefined;
 
-    if (runnerResult && typeof runnerResult === 'object' && runnerResult.retro?.id) {
-      const result = {
-        retro: runnerResult.retro,
-        proposal: runnerResult.proposal ?? runnerResult.retro.metrics?.proposal ?? null,
-        window,
-        prompt,
-      };
-      return json
-        ? JSON.stringify(result, null, 2) + '\n'
-        : formatRetroResult({ ...result, hasRunner: true });
+    const api = await resolveRetroApi(db, values, ctx);
+    let retro;
+    try {
+      retro = await startRetro({
+        db,
+        api,
+        target: {
+          loopId: loop.id,
+          ...(values.project !== undefined ? { project: String(values.project) } : {}),
+        },
+        limit,
+        maxSessions,
+        workspace: ctx.workspace,
+      });
+    } catch (err) {
+      throw new CliError(err.message);
     }
 
-    let proposal = null;
-    let validation = null;
-    let sessionId = null;
+    if (api.isStandalone && typeof api.whenIdle === 'function') {
+      await api.whenIdle();
+    }
 
-    if (typeof runnerResult === 'string') {
-      proposal = parseRetroProposal(runnerResult);
-    } else if (runnerResult && typeof runnerResult === 'object') {
-      sessionId = runnerResult.sessionId ?? runnerResult.id ?? null;
-      if (runnerResult.proposal) {
-        proposal = normalizeProposalObject(runnerResult.proposal);
-      } else if (typeof (runnerResult.output ?? runnerResult.text) === 'string') {
-        const text = String(runnerResult.output ?? runnerResult.text);
-        if (text.trim()) {
-          proposal = parseRetroProposal(text);
-        }
+    if (retro.sessionId) {
+      const session = getSession(db, retro.sessionId);
+      if (!session || session.status !== 'running') {
+        retro = collectRetro(db, retro.id) ?? retro;
       }
     }
 
-    if (proposal) {
-      if (proposal.ok === false) {
-        throw new CliError(proposal.error || 'Failed to parse <loop-revision> proposal');
-      }
-      validation = validateProposal({ template: loop, entries }, proposal);
-      if (!validation.ok) {
-        throw new CliError(validation.reason || 'Retro proposal failed validation');
-      }
-    }
-
-    const retro = createRetro(db, {
-      goalId: window.goalIds[0] ?? null,
-      loopId: loop.id,
-      sessionId,
-      title: `Retro: ${loop.name}`,
-      outcome: proposal ? 'proposed' : 'open',
-      summary:
-        proposal?.summary ||
-        `Collected ${window.goalIds.length} goal(s) and ${window.sessionIds.length} session(s) for ${loop.name}`,
-      actionItems: proposal?.changes ?? [],
-      metrics: {
-        window,
-        prompt,
-        ...(proposal ? { proposal } : {}),
-        ...(validation ? { validation } : {}),
-      },
-      status: 'open',
-    });
-
-    const payload = { retro, proposal, validation, window, prompt };
+    const payload = {
+      retro,
+      proposal: retro.metrics?.proposal ?? null,
+      window: retro.metrics?.window ?? null,
+    };
     return json
       ? JSON.stringify(payload, null, 2) + '\n'
-      : formatRetroResult({ ...payload, hasRunner: Boolean(runnerResult) });
+      : formatRetroResult({ retro, loop });
   }
 
   if (sub === 'retro-apply') {
@@ -965,29 +527,117 @@ export async function handleLoop(db, positionals, values = {}, json = false, ctx
       throw new CliError('Usage: relie loop retro-apply <retroId> [--all]');
     }
     const retroId = parsePositiveInt(rawRetroId, 'retro id');
-    const retro = hasTable(db, 'retros') ? getRetro(db, retroId) : null;
-    if (!retro) {
+    collectPendingRetros(db);
+
+    const existing = hasTable(db, 'retros') ? getRetro(db, retroId) : null;
+    if (!existing) {
       throw new CliError(`Retro #${retroId} not found`);
     }
-    const loopKey = retro.loopId ?? (values.loop !== undefined ? resolveRequiredLoopId(db, values.loop) : null);
-    if (loopKey === null || loopKey === undefined) {
-      throw new CliError(`Retro #${retro.id} is not associated with a loop`);
-    }
-    const loop = requireLoop(db, String(loopKey), 'Usage: relie loop retro-apply <retroId> [--all]');
-    const proposal = extractProposalFromRetro(db, retro);
-    const result = applyRetroToDb(db, {
-      retro,
-      loop,
-      proposal,
-      applyAll: Boolean(values.all),
-    });
 
+    const accept = values.all
+      ? true
+      : {
+          steps: true,
+          doneWhen: true,
+          hardStops: false,
+          entries: true,
+        };
+
+    let updatedRetro;
+    try {
+      updatedRetro = applyRetro(db, retroId, accept);
+    } catch (err) {
+      throw new CliError(err.message);
+    }
+    if (!updatedRetro) {
+      throw new CliError(`Retro #${retroId} not found`);
+    }
+
+    const loop = updatedRetro.loopId != null ? getLoopTemplate(db, updatedRetro.loopId) : null;
+    const applied = updatedRetro.metrics?.applied ?? {};
+    const proposal = updatedRetro.metrics?.proposal ?? null;
+    const hardStopsSkipped = Boolean(
+      !values.all &&
+        proposal?.hardStops != null &&
+        !applied.hardStops &&
+        (!loop || JSON.stringify(proposal.hardStops) !== JSON.stringify(loop.hardStops)),
+    );
+
+    const result = {
+      retro: updatedRetro,
+      loop,
+      applied: {
+        ...applied,
+        hardStopsSkipped,
+      },
+    };
     return json
       ? JSON.stringify(result, null, 2) + '\n'
-      : formatRetroApplyResult(result);
+      : formatRetroApplyResult({ retro: updatedRetro, loop, applied, hardStopsSkipped });
   }
 
   throw new CliError(`Unknown loop subcommand: ${sub}`);
+}
+
+/**
+ * Handles `relie retro <subcommand>` CLI commands.
+ * Always calls `collectPendingRetros(db)` first.
+ */
+export function handleRetro(db, positionals, values = {}, json = false) {
+  const sub = positionals[1];
+  if (!sub) {
+    throw new CliError(RETRO_USAGE);
+  }
+
+  collectPendingRetros(db);
+
+  if (sub === 'list') {
+    const filters = {};
+    if (values.goal !== undefined) filters.goalId = parsePositiveInt(values.goal, 'goal id');
+    if (values.loop !== undefined) {
+      const loopId = resolveOptionalLoopId(db, values.loop);
+      if (loopId === null) return json ? '[]\n' : '(no retros)\n';
+      filters.loopId = loopId;
+    }
+    if (values.project !== undefined) filters.project = String(values.project);
+    if (values.status !== undefined) filters.status = String(values.status);
+    if (values.limit !== undefined) filters.limit = parsePositiveInt(values.limit, 'limit');
+
+    const retros = listRetros(db, filters);
+    return json ? JSON.stringify(retros, null, 2) + '\n' : formatRetros(retros);
+  }
+
+  if (sub === 'show') {
+    if (!positionals[2]) throw new CliError('Usage: relie retro show <id>');
+    const id = parsePositiveInt(positionals[2], 'retro id');
+    const retro = getRetro(db, id);
+    if (!retro) throw new CliError(`Retro #${id} not found`);
+    return json ? JSON.stringify(retro, null, 2) + '\n' : formatRetro(retro);
+  }
+
+  if (sub === 'evidence') {
+    if (!positionals[2]) throw new CliError('Usage: relie retro evidence <id>');
+    const id = parsePositiveInt(positionals[2], 'retro id');
+    const retro = getRetro(db, id);
+    if (!retro) throw new CliError(`Retro #${id} not found`);
+    const digests = listRetroDigests(db, retro.id);
+    return json
+      ? JSON.stringify(digests, null, 2) + '\n'
+      : formatRetroEvidence(digests, retro.id);
+  }
+
+  if (sub === 'goal') {
+    if (!positionals[2]) throw new CliError('Usage: relie retro goal <goalId>');
+    const goalId = parsePositiveInt(positionals[2], 'goal id');
+    const goal = getGoal(db, goalId);
+    if (!goal) throw new CliError(`Goal #${goalId} not found`);
+    const retros = listRetros(db, { goalId });
+    return json
+      ? JSON.stringify(retros, null, 2) + '\n'
+      : formatRetros(retros, `(no retros for goal #${goalId})\n`);
+  }
+
+  throw new CliError(`Unknown retro subcommand: ${sub}`);
 }
 
 function buildPlaybookListFilters(db, values, { legacy = false } = {}) {
