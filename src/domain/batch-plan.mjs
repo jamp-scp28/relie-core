@@ -176,6 +176,7 @@ export function extractWavePlan(text) {
 }
 
 const TARGET_REPO_RE = /^\s*(?:[-*]\s*)?\**\s*target\s+repo(?:sitory)?\s*:?\s*\**\s*:?\s*(.+)$/im;
+const LANDING_RE = /^\s*(?:[-*]\s*)?\**\s*landing\s*:?\s*\**\s*:?\s*(.+)$/im;
 
 /**
  * The repo a plan says it targets: its `**Target Repository:** \`name\`` line, else the repo most
@@ -199,8 +200,24 @@ export function extractTargetRepo(text, rows = []) {
 }
 
 /**
+ * The landing mode a plan requests via its `**Landing:** stacked|pr|merge` line, normalized to
+ * `'stack'`, `'pr'`, or `'merge'`. Returns `''` when the plan doesn't specify a known landing mode.
+ * @param {string} text
+ * @returns {'stack' | 'pr' | 'merge' | ''}
+ */
+export function extractLanding(text) {
+  const m = LANDING_RE.exec(String(text ?? ''));
+  if (!m) return '';
+  const rest = m[1].replace(/\*\*/g, '').trim();
+  const token = (/`([^`]+)`/.exec(rest)?.[1] ?? rest.split(/[\s,(—–]+/)[0]).trim().toLowerCase();
+  if (token === 'stacked' || token === 'stack') return 'stack';
+  if (token === 'pr' || token === 'merge') return token;
+  return '';
+}
+
+/**
  * Finds the newest assistant turn that holds a batch plan and returns
- * `{ expectedResult, rows, targetRepo }`, or `null` when no turn looks like a plan.
+ * `{ expectedResult, rows, targetRepo, landing }`, or `null` when no turn looks like a plan.
  * @param {Array<{ role?: string, text?: string }>} turns chronological
  */
 export function planFromTurns(turns) {
@@ -210,7 +227,14 @@ export function planFromTurns(turns) {
     if (!t || t.role === 'user' || typeof t.text !== 'string') continue;
     const expectedResult = extractExpectedResult(t.text);
     const rows = extractWavePlan(t.text);
-    if (expectedResult || rows.length > 0) return { expectedResult, rows, targetRepo: extractTargetRepo(t.text, rows) };
+    if (expectedResult || rows.length > 0) {
+      return {
+        expectedResult,
+        rows,
+        targetRepo: extractTargetRepo(t.text, rows),
+        landing: extractLanding(t.text),
+      };
+    }
   }
   return null;
 }

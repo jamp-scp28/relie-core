@@ -348,13 +348,14 @@ const BATCH_ACTIONS = {
   pr: { fn: 'openBatchPr', past: 'Opened a pull request for' },
   cancel: { fn: 'cancelBatch', past: 'Cancelled' },
   resolve: { fn: 'resolveBatch', past: 'Launched resolver for' },
+  restack: { fn: 'restackBatch', past: 'Restacked' },
 };
 
 async function handleBatch(db, positionals, values, json, ctx = {}) {
   const sub = positionals[1];
   if (!sub) {
     throw new CliError(
-      'Usage: relie batch list [--goal <id>]|show <id>|start --goal <id> [--concurrency 3] [--auto] [--pr]|auto <id> on|off|finish <id> merge|pr|merge|pr|cancel|resolve <id>|review <id> [--profile <name>]|fix <id> [--review <id>]',
+      'Usage: relie batch list [--goal <id>]|show <id>|start --goal <id> [--concurrency 3] [--auto] [--pr]|auto <id> on|off|finish <id> merge|pr|stack|restack <id>|merge|pr|cancel|resolve <id>|review <id> [--profile <name>]|fix <id> [--review <id>]',
     );
   }
 
@@ -464,16 +465,21 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
   }
 
   if (sub === 'finish') {
-    const mode = String(positionals[3] ?? '').trim().toLowerCase();
-    if (!positionals[2] || !['merge', 'pr'].includes(mode)) throw new CliError('Usage: relie batch finish <id> merge|pr');
+    const rawMode = String(positionals[3] ?? '').trim().toLowerCase();
+    const mode = rawMode === 'stacked' ? 'stack' : rawMode;
+    if (!positionals[2] || !['merge', 'pr', 'stack'].includes(mode)) {
+      throw new CliError('Usage: relie batch finish <id> merge|pr|stack');
+    }
     const id = parsePositiveInt(positionals[2], 'batch id');
     const api = await resolveApi(db, ctx);
     const res = await api.setBatchFinish(id, mode);
     const out = json
       ? JSON.stringify(res ?? { id, finish: mode, ok: true }, null, 2) + '\n'
-      : mode === 'pr'
-        ? `Batch #${id} now finishes by pushing its branch and opening a pull request\n`
-        : `Batch #${id} now finishes by merging into its base branch\n`;
+      : mode === 'stack'
+        ? `Batch #${id} now finishes by pushing wave branches and opening stacked pull requests\n`
+        : mode === 'pr'
+          ? `Batch #${id} now finishes by pushing its branch and opening a pull request\n`
+          : `Batch #${id} now finishes by merging into its base branch\n`;
     // An auto batch that is already complete lands right away.
     return finishLocalWork(api, ctx, json, out);
   }
@@ -482,11 +488,18 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
     if (!positionals[2]) throw new CliError(`Usage: relie batch ${sub} <id>`);
     const id = parsePositiveInt(positionals[2], 'batch id');
     const api = await resolveApi(db, ctx);
-    const res = await api[BATCH_ACTIONS[sub].fn](id);
+    const fnName = BATCH_ACTIONS[sub].fn;
+    if (typeof api?.[fnName] !== 'function') {
+      throw new CliError(`Batch ${sub} is not supported by this API`);
+    }
+    const res = await api[fnName](id);
+    const layers = res?.layers ?? res?.batch?.layers;
+    const layerNote =
+      sub === 'restack' && Array.isArray(layers) && layers.length > 0 ? ` (${layers.length} layer(s))` : '';
     const out = json
       ? JSON.stringify(res ?? { id, action: sub, ok: true }, null, 2) + '\n'
-      : `${BATCH_ACTIONS[sub].past} batch #${id}${res?.prUrl ? `: ${res.prUrl}` : ''}\n`;
-    // Resolve launches an agent; merge and cancel are done when they return.
+      : `${BATCH_ACTIONS[sub].past} batch #${id}${layerNote}${res?.prUrl ? `: ${res.prUrl}` : ''}\n`;
+    // Resolve launches an agent; merge, pr, cancel, and restack are done when they return.
     return sub === 'resolve' ? finishLocalWork(api, ctx, json, out) : out;
   }
 

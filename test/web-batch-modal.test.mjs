@@ -330,6 +330,14 @@ describe('batch-modal pure helpers', () => {
     // Overriding finish back to merge omits finish: 'pr'.
     const mergedPayload = buildLaunchPayload({ ...plan, finish: 'pr' }, { finish: 'merge' });
     assert.equal('finish' in mergedPayload, false);
+
+    // Defaults to plan.landing when finish is absent and sends finish: 'stack' for stacked.
+    const stackedFromLanding = buildLaunchPayload({ ...plan, finish: undefined, landing: 'stacked' });
+    assert.equal(stackedFromLanding.finish, 'stack');
+    const prFromLanding = buildLaunchPayload({ ...plan, finish: undefined, landing: 'pr' });
+    assert.equal(prFromLanding.finish, 'pr');
+    const stackOverride = buildLaunchPayload({ ...plan, finish: 'merge' }, { finish: 'stack' });
+    assert.equal(stackOverride.finish, 'stack');
   });
 
   it('classifies push gates and unified diff lines', () => {
@@ -703,9 +711,14 @@ describe('openBatchModal', () => {
     t2Mod.listeners.change[0]({ target: t2Mod });
     assert.deepEqual(routeBadges(), ['agy:gemini-2.5-pro', 'claude:opus']);
 
-    // Toggle Autonomy to Auto and Finish to PR.
+    // Toggle Autonomy to Auto and Landing to One PR / Stacked.
     const findToggle = (control, value) =>
       findAll(modal.dialog, (n) => hasClass(n, 'batch-toggle-btn') && n.dataset.control === control && n.dataset.value === value)[0];
+
+    assert.match(collectText(modal.dialog), /Landing/);
+    assert.equal(collectText(findToggle('finish', 'merge')).trim(), 'Merge');
+    assert.equal(collectText(findToggle('finish', 'pr')).trim(), 'One PR');
+    assert.equal(collectText(findToggle('finish', 'stack')).trim(), 'Stacked');
 
     const autoBtn = findToggle('autonomy', 'auto');
     const prBtn = findToggle('finish', 'pr');
@@ -717,7 +730,17 @@ describe('openBatchModal', () => {
     assert.equal(findToggle('autonomy', 'manual').getAttribute('aria-pressed'), 'false');
     assert.equal(findToggle('finish', 'pr').getAttribute('aria-pressed'), 'true');
     assert.equal(findToggle('finish', 'merge').getAttribute('aria-pressed'), 'false');
+    assert.equal(findToggle('finish', 'stack').getAttribute('aria-pressed'), 'false');
     assert.match(collectText(modal.header), /auto/);
+    assert.match(collectText(modal.header), /PR finish/);
+
+    const stackBtn = findToggle('finish', 'stack');
+    stackBtn.listeners.click[0]();
+    assert.equal(findToggle('finish', 'stack').getAttribute('aria-pressed'), 'true');
+    assert.match(collectText(modal.header), /Stacked PRs/);
+
+    prBtn.listeners.click[0]();
+    assert.equal(findToggle('finish', 'pr').getAttribute('aria-pressed'), 'true');
     assert.match(collectText(modal.header), /PR finish/);
 
     // Submit plan and verify POST /api/batches payload carries all overrides.
@@ -765,6 +788,125 @@ describe('openBatchModal', () => {
     assert.deepEqual((engSel?.childNodes ?? []).map((o) => o.value), ['', 'claude', 'agy', 'deepseek']);
     assert.deepEqual((modSel?.childNodes ?? []).map((o) => o.value), ['', 'sonnet', 'opus', 'haiku']);
     modal.close();
+  });
+
+  it('defaults Landing toggle to plan.landing=stacked and submits finish: stack', async () => {
+    const doc = createMockDocument();
+    const posts = [];
+    const modal = openBatchModal({
+      plan: {
+        id: 'plan:sess-stack',
+        status: 'draft',
+        title: 'Stacked Plan',
+        landing: 'stacked',
+        tasks: [{ id: 'pt-1', proposalId: 301, wave: 1, title: 'Wave 1 task', status: 'planned' }],
+      },
+      doc,
+      call: async (path, body) => {
+        if (path === '/api/batches/preview-repo') {
+          return { name: 'relie-core', repoRoot: 'C:/repos/relie-core', baseBranch: 'main', source: 'plan', candidates: [] };
+        }
+        posts.push({ path, body });
+        return { id: 95 };
+      },
+    });
+    await modal.ready;
+    const findToggle = (control, value) =>
+      findAll(modal.dialog, (n) => hasClass(n, 'batch-toggle-btn') && n.dataset.control === control && n.dataset.value === value)[0];
+    assert.equal(findToggle('finish', 'stack').getAttribute('aria-pressed'), 'true');
+    assert.equal(findToggle('finish', 'merge').getAttribute('aria-pressed'), 'false');
+    assert.equal(findToggle('finish', 'pr').getAttribute('aria-pressed'), 'false');
+    assert.match(collectText(modal.header), /Stacked PRs/);
+
+    findButton(modal.actionsEl, 'Launch Plan').listeners.click[0]();
+    await flush();
+    assert.equal(posts[0].path, '/api/batches');
+    assert.equal(posts[0].body.finish, 'stack');
+    modal.close();
+  });
+
+  it('renders Stack layers (wave -> branch -> PR link and state) and Update stack button when pr_open or blocked', async () => {
+    const doc = createMockDocument();
+    const calls = [];
+    const stackedBatch = {
+      id: 105,
+      title: 'Stacked Batch',
+      status: 'pr_open',
+      finish: 'stack',
+      layers: [
+        { wave: 2, branch: 'feature/stack-w2', base: 'feature/stack-w1', prUrl: 'https://github.com/org/repo/pull/22', prState: 'OPEN' },
+        { wave: 1, branch: 'feature/stack-w1', base: 'main', prUrl: 'https://github.com/org/repo/pull/21', prState: 'MERGED' },
+      ],
+      tasks: [
+        { id: 1, wave: 1, title: 'Layer 1', status: 'done' },
+        { id: 2, wave: 2, title: 'Layer 2', status: 'done' },
+      ],
+    };
+
+    const m1 = openBatchModal({
+      batch: stackedBatch,
+      doc,
+      call: async (path, body, method) => {
+        calls.push({ path, body, method });
+        return {
+          ok: true,
+          batch: {
+            ...stackedBatch,
+            layers: [
+              { wave: 1, branch: 'feature/stack-w1', base: 'main', prUrl: 'https://github.com/org/repo/pull/21', prState: 'MERGED' },
+              { wave: 2, branch: 'feature/stack-w2', base: 'main', prUrl: 'https://github.com/org/repo/pull/22', prState: 'OPEN' },
+            ],
+          },
+        };
+      },
+    });
+
+    const stackText = collectText(m1.elements.stack);
+    assert.match(stackText, /Stack/);
+    assert.match(stackText, /Wave 1/);
+    assert.match(stackText, /feature\/stack-w1/);
+    assert.match(stackText, /https:\/\/github\.com\/org\/repo\/pull\/21/);
+    assert.match(stackText, /MERGED/);
+    assert.match(stackText, /Wave 2/);
+    assert.match(stackText, /feature\/stack-w2/);
+    assert.match(stackText, /https:\/\/github\.com\/org\/repo\/pull\/22/);
+    assert.match(stackText, /OPEN/);
+    // Layers are ordered ascending by wave (Wave 1 before Wave 2).
+    assert.ok(stackText.indexOf('Wave 1') < stackText.indexOf('Wave 2'));
+
+    const updateBtn = findButton(m1.actionsEl, 'Update stack');
+    assert.ok(updateBtn, 'Update stack button should render on pr_open stacked batch');
+    assert.equal(updateBtn.disabled, false);
+    updateBtn.listeners.click[0]();
+    await flush();
+
+    assert.deepEqual(calls, [{ path: '/api/batches/105/restack', body: {}, method: 'POST' }]);
+    assert.match(collectText(m1.elements.status), /Stack updated/);
+    m1.close();
+
+    // Also renders and enables Update stack when blocked.
+    const blockedStack = { ...stackedBatch, id: 106, status: 'blocked' };
+    const m2 = openBatchModal({
+      batch: blockedStack,
+      doc,
+      call: async (path) => {
+        calls.push({ path });
+        return { ok: true };
+      },
+    });
+    const blockedBtn = findButton(m2.actionsEl, 'Update stack');
+    assert.ok(blockedBtn);
+    assert.equal(blockedBtn.disabled, false);
+    blockedBtn.listeners.click[0]();
+    await flush();
+    assert.equal(calls.at(-1).path, '/api/batches/106/restack');
+    m2.close();
+
+    // Does not render Update stack when batch is merged.
+    const mergedStack = { ...stackedBatch, id: 107, status: 'merged' };
+    const m3 = openBatchModal({ batch: mergedStack, doc });
+    assert.equal(findButton(m3.actionsEl, 'Update stack'), null);
+    m3.close();
   });
 });
 
@@ -857,6 +999,10 @@ describe('batch-modal.css', () => {
       '.batch-select',
       '.batch-toggle-group',
       '.batch-toggle-btn',
+      '.batch-stack',
+      '.batch-stack-layer',
+      '.batch-stack-branch',
+      '.batch-stack-state',
       '.batch-task-controls',
       '.batch-task-route',
       '.batch-badge--approved',

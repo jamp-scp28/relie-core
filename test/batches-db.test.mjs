@@ -1,8 +1,22 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createFixture } from './fixtures/schema.mjs';
-import { getBatch, listBatches } from '../src/infra/db/batches.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { createFixture, SCHEMA_SQL, SCHEMA_VERSION } from './fixtures/schema.mjs';
+import {
+  BATCH_FINISH,
+  createBatchRecord,
+  ensureBatchLayersColumn,
+  getBatch,
+  listBatches,
+  normalizeFinish,
+  setBatchFinish,
+  setBatchLayers,
+} from '../src/infra/db/batches.mjs';
 
 function insertBatch(db, overrides = {}) {
   const {
@@ -212,6 +226,7 @@ describe('infra/db/batches', () => {
         autonomy: 'manual',
         finish: 'merge',
         prUrl: '',
+        layers: [],
         preflight: { riskTier: 'medium', filesChanged: 4 },
         reviews: [
           {
@@ -342,6 +357,72 @@ describe('infra/db/batches', () => {
       assert.deepEqual(listBatches(db, 9999), []);
     } finally {
       db.close();
+    }
+  });
+
+  it('BATCH_FINISH and normalizeFinish support merge, pr, and stack', () => {
+    assert.deepEqual(BATCH_FINISH, ['merge', 'pr', 'stack']);
+    assert.equal(normalizeFinish('merge'), 'merge');
+    assert.equal(normalizeFinish('pr'), 'pr');
+    assert.equal(normalizeFinish('PR'), 'pr');
+    assert.equal(normalizeFinish('stack'), 'stack');
+    assert.equal(normalizeFinish('stacked'), 'stack');
+    assert.equal(normalizeFinish('  STACKED '), 'stack');
+    assert.equal(normalizeFinish('unknown'), 'merge');
+    assert.equal(normalizeFinish(null), 'merge');
+  });
+
+  it('setBatchLayers stores and exposes normalized layers via ALTER-if-missing', () => {
+    const db = createFixture();
+    try {
+      const id = createBatchRecord(db, { title: 'Stacked batch', finish: 'stack', baseBranch: 'main' });
+      assert.equal(getBatch(db, id).finish, 'stack');
+      assert.deepEqual(getBatch(db, id).layers, []);
+
+      const ok = setBatchLayers(
+        db,
+        id,
+        [
+          { wave: 1, branch: 'feature/x-w1', base: 'main', prUrl: 'https://github.com/acme/repo/pull/10', prState: 'OPEN' },
+          { wave: 2, branch: 'feature/x-w2', base: 'feature/x-w1' },
+        ],
+        '2026-12-10T12:00:00Z',
+      );
+      assert.equal(ok, true);
+      assert.deepEqual(getBatch(db, id).layers, [
+        { wave: 1, branch: 'feature/x-w1', base: 'main', prUrl: 'https://github.com/acme/repo/pull/10', prState: 'OPEN' },
+        { wave: 2, branch: 'feature/x-w2', base: 'feature/x-w1', prUrl: '', prState: '' },
+      ]);
+
+      assert.equal(setBatchLayers(db, 9999, [{ wave: 1, branch: 'b', base: 'main' }]), false);
+      assert.equal(setBatchFinish(db, id, 'pr'), true);
+      assert.equal(getBatch(db, id).finish, 'pr');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('falls back to empty layers on a read-only database missing layers_json', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relie-batches-ro-'));
+    const dbPath = join(dir, 'test.db');
+    let rw;
+    let ro;
+    try {
+      rw = new DatabaseSync(dbPath);
+      rw.exec(SCHEMA_SQL);
+      rw.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      const id = insertBatch(rw, { title: 'RO batch' });
+      rw.close();
+      rw = null;
+
+      ro = new DatabaseSync(dbPath, { readOnly: true });
+      assert.equal(ensureBatchLayersColumn(ro), false);
+      assert.deepEqual(getBatch(ro, id).layers, []);
+      assert.equal(setBatchLayers(ro, id, [{ wave: 1, branch: 'a', base: 'main' }]), false);
+    } finally {
+      ro?.close();
+      rw?.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

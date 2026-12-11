@@ -107,7 +107,7 @@ describe('web/server/config-routes', () => {
     assert.deepEqual(empty.projects, []);
     assert.deepEqual(empty.notes, []);
     assert.deepEqual(empty.reminders, []);
-    assert.equal(empty.settings.length, 8);
+    assert.equal(empty.settings.length, 11);
     assert.deepEqual(empty.loops, []);
     assert.deepEqual(empty.playbook, []);
     assert.deepEqual(empty.memories, []);
