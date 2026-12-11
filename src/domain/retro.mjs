@@ -6,6 +6,7 @@
 
 import { DEFAULT_HARD_STOPS, hardStopKey } from './coordinator.mjs';
 
+const ANALYSIS_BLOCK_RE = /<loop-analysis\b[^>]*>([\s\S]*?)<\/loop-analysis>/gi;
 const REVISION_BLOCK_RE = /<loop-revision\b[^>]*>([\s\S]*?)<\/loop-revision>/gi;
 const CONSECUTIVE_FAILURE_EXPR_RE =
   /^consecutive[_\s-]*failures\s*(>=|>|=)\s*(\d+)$/i;
@@ -25,13 +26,14 @@ The retrospective prompt provides **goal IDs and session IDs only**—session tr
 
 When you need to verify what happened in a run:
 - Inspect a goal and its events: \`relie goal show <id>\` (or \`relie goal show <id> --json\`)
-- Inspect a session and its turns: \`relie session <id>\` (or \`relie session <id> --json\`)
+- Inspect a session and its turns: \`relie session <id> --full\` (or \`relie session <id> --full --json\`)
 
 Focus on sessions that failed, paused on unexpected hard stops, retried repeatedly, or drifted from \`doneWhen\`.
 
 ## 2. Hard-Stop & Cap Guardrails
 
 - **Default hard stops are immutable:** Never remove or weaken \`merge\`, \`prod release\`, \`coursework submit/post\`, \`delete\`, \`goal close\`, or \`2 consecutive failures\`.
+- **Loopless targets:** When no loop template is present, propose playbook \`entries\` only (do not propose template edits).
 - **Stay within caps:**
   - \`steps\`: max 12 steps, max 600 chars per step prompt
   - \`hardStops\`: max 20 stops
@@ -41,9 +43,9 @@ Focus on sessions that failed, paused on unexpected hard stops, retried repeated
 - **Prefer pruning over bloat:** Retire or edit stale/redundant entries before adding new ones.
 - **No evidence, no change:** Every entry in \`changes\` must cite specific goal/session IDs observed in the window. If no revision is warranted, leave fields unchanged and emit empty \`entries\` diffs and \`changes: []\`.
 
-## 3. Output Format (\`<loop-revision>\`)
+## 3. Output Format (\`<loop-analysis>\` then \`<loop-revision>\`)
 
-End your response with a single \`<loop-revision>\` block containing valid JSON:
+First emit a \`<loop-analysis>\` block containing valid JSON with \`gaps\`, \`bugs\`, \`interventions\`, and \`wentWell\` (each item grounded with session/turn evidence), then end your response with a single \`<loop-revision>\` block containing valid JSON:
 
 \`\`\`xml
 <loop-revision>
@@ -368,14 +370,15 @@ function formatEntriesSection(entries) {
   return lines.join('\n');
 }
 
-function formatWindowSection(window) {
+function formatWindowSection(window, cliCommand = 'relie') {
+  const cli = cleanString(cliCommand) || 'relie';
   const { goalIds, sessionIds } = extractWindowIds(window);
   const lines = [
     '## Observation Window',
     'Only goal and session IDs are listed here; session transcripts are omitted.',
     'Inspect specific records on demand with:',
-    '- `relie goal show <id>`',
-    '- `relie session <id>`',
+    `- \`${cli} goal show <id>\``,
+    `- \`${cli} session <id> --full\``,
   ];
 
   if (window && typeof window === 'object' && !Array.isArray(window)) {
@@ -413,16 +416,26 @@ function formatWindowSection(window) {
   return lines.join('\n');
 }
 
+function formatDigestsSection(digests) {
+  const list = Array.isArray(digests)
+    ? digests.map((d) => cleanString(d)).filter(Boolean)
+    : [];
+  if (list.length === 0) return '';
+  return ['## Session Digests', ...list].join('\n');
+}
+
 /**
- * Builds the retrospective prompt for revising a loop template and its playbook entries.
- * Lists goal and session IDs only (never transcripts) alongside `relie goal show <id>`
- * and `relie session <id>` commands for on-demand inspection.
+ * Builds the retrospective prompt for revising a loop template and/or its playbook entries.
+ * Lists goal and session IDs only (never transcripts) alongside `<cliCommand> goal show <id>`
+ * and `<cliCommand> session <id> --full` commands for on-demand inspection.
  *
  * @param {{
  *   target?: string | Record<string, unknown> | null,
  *   template?: Record<string, unknown> | null,
  *   entries?: Array<unknown>,
  *   window?: Record<string, unknown> | Array<unknown> | null,
+ *   digests?: string[],
+ *   cliCommand?: string,
  *   skillText?: string | null,
  * }} [params]
  * @returns {string}
@@ -432,15 +445,22 @@ export function buildRetroPrompt({
   template = null,
   entries = [],
   window = null,
+  digests = [],
+  cliCommand = 'relie',
   skillText = '',
 } = {}) {
-  const sections = [
-    [
-      'You are running a loop retrospective.',
-      'Review the target loop template, current playbook entries, and the observation window of goal and session IDs.',
-      'Use `relie goal show <id>` and `relie session <id>` only when you need details for specific IDs.',
-    ].join(' '),
+  const cli = cleanString(cliCommand) || 'relie';
+  const hasTemplate = Boolean(template && typeof template === 'object');
+
+  const introLines = [
+    'You are running a loop retrospective.',
+    hasTemplate
+      ? 'Review the target loop template, current playbook entries, and the observation window of goal and session IDs.'
+      : 'Review the target, current playbook entries, and the observation window of goal and session IDs. Because this is a loopless target (no loop template), propose playbook entries only.',
+    `Use \`${cli} goal show <id>\` and \`${cli} session <id> --full\` to read full turns when you need details for specific IDs.`,
   ];
+
+  const sections = [introLines.join(' ')];
 
   const cleanSkill = cleanString(skillText);
   if (cleanSkill) {
@@ -450,38 +470,77 @@ export function buildRetroPrompt({
   sections.push(formatTargetSection(target));
   sections.push(formatTemplateSection(template));
   sections.push(formatEntriesSection(entries));
-  sections.push(formatWindowSection(window));
+  sections.push(formatWindowSection(window, cli));
+
+  const digestsSection = formatDigestsSection(digests);
+  if (digestsSection) {
+    sections.push(digestsSection);
+  }
+
+  const guardrailLines = [
+    '## Guardrails & Caps',
+    `- Never remove default hard stops: ${DEFAULT_HARD_STOPS.map((s) => s.label).join(', ')}.`,
+    `- Caps: maxSteps=${RETRO_CAPS.maxSteps}, maxStepPromptChars=${RETRO_CAPS.maxStepPromptChars}, maxHardStops=${RETRO_CAPS.maxHardStops}, maxSummaryChars=${RETRO_CAPS.maxSummaryChars}, maxDoneWhenChars=${RETRO_CAPS.maxDoneWhenChars}, maxEntries=${RETRO_CAPS.maxEntries}, maxEntryChars=${RETRO_CAPS.maxEntryChars}, maxEntriesChars=${RETRO_CAPS.maxEntriesChars}, maxEntryAdds=${RETRO_CAPS.maxEntryAdds}, maxEntryEdits=${RETRO_CAPS.maxEntryEdits}, maxEntryRetires=${RETRO_CAPS.maxEntryRetires}, maxChanges=${RETRO_CAPS.maxChanges}.`,
+  ];
+  if (!hasTemplate) {
+    guardrailLines.push(
+      '- Loopless target: propose playbook `entries` only (do not propose template `steps`, `doneWhen`, or `hardStops`).',
+    );
+  }
+  sections.push(guardrailLines.join('\n'));
 
   sections.push(
     [
-      '## Guardrails & Caps',
-      `- Never remove default hard stops: ${DEFAULT_HARD_STOPS.map((s) => s.label).join(', ')}.`,
-      `- Caps: maxSteps=${RETRO_CAPS.maxSteps}, maxStepPromptChars=${RETRO_CAPS.maxStepPromptChars}, maxHardStops=${RETRO_CAPS.maxHardStops}, maxSummaryChars=${RETRO_CAPS.maxSummaryChars}, maxDoneWhenChars=${RETRO_CAPS.maxDoneWhenChars}, maxEntries=${RETRO_CAPS.maxEntries}, maxEntryChars=${RETRO_CAPS.maxEntryChars}, maxEntriesChars=${RETRO_CAPS.maxEntriesChars}, maxEntryAdds=${RETRO_CAPS.maxEntryAdds}, maxEntryEdits=${RETRO_CAPS.maxEntryEdits}, maxEntryRetires=${RETRO_CAPS.maxEntryRetires}, maxChanges=${RETRO_CAPS.maxChanges}.`,
+      '## Analysis Format',
+      'First, emit a `<loop-analysis>` JSON block before `<loop-revision>` covering `gaps`, `bugs`, `interventions`, and `wentWell`, with each item grounded in session/turn evidence:',
+      '<loop-analysis>',
+      '{',
+      '  "gaps": [',
+      '    { "summary": "Missing or unclear instruction", "evidence": [{ "sessionId": "s-1", "turn": 3 }] }',
+      '  ],',
+      '  "bugs": [',
+      '    { "summary": "Observed tool or code bug", "evidence": [{ "sessionId": "s-1", "turn": 5 }] }',
+      '  ],',
+      '  "interventions": [',
+      '    { "summary": "Human intervention or hard-stop pause", "evidence": [{ "sessionId": "s-2", "turn": 2 }] }',
+      '  ],',
+      '  "wentWell": [',
+      '    { "summary": "Effective pattern to preserve", "evidence": [{ "sessionId": "s-3", "turn": 4 }] }',
+      '  ]',
+      '}',
+      '</loop-analysis>',
     ].join('\n'),
   );
 
-  sections.push(
-    [
-      '## Revision Format',
-      'Respond with a single `<loop-revision>` block containing valid JSON:',
-      '<loop-revision>',
-      '{',
-      '  "summary": "Brief summary of retrospective findings and proposed changes",',
+  const revisionLines = [
+    '## Revision Format',
+    hasTemplate
+      ? 'After `<loop-analysis>`, respond with a single `<loop-revision>` block containing valid JSON:'
+      : 'After `<loop-analysis>`, respond with a single `<loop-revision>` block containing valid JSON proposing playbook `entries` only (omit `steps`, `doneWhen`, and `hardStops`):',
+    '<loop-revision>',
+    '{',
+    '  "summary": "Brief summary of retrospective findings and proposed changes",',
+  ];
+  if (hasTemplate) {
+    revisionLines.push(
       '  "steps": [{ "id": "plan", "prompt": "Step instruction" }],',
       '  "doneWhen": "Updated completion condition",',
       '  "hardStops": ["merge", "prod release", "coursework submit/post", "delete", "goal close", "2 consecutive failures"],',
-      '  "entries": {',
-      '    "add": [{ "title": "Short rule title", "content": "Concise guidance", "kind": "lesson" }],',
-      '    "edit": [{ "id": "entry-id", "title": "Updated title", "content": "Updated guidance" }],',
-      '    "retire": ["obsolete-entry-id"]',
-      '  },',
-      '  "changes": [',
-      '    { "id": "c1", "area": "steps", "why": "Reason grounded in runs", "evidence": ["goal:1", "session:s-1"] }',
-      '  ]',
-      '}',
-      '</loop-revision>',
-    ].join('\n'),
+    );
+  }
+  revisionLines.push(
+    '  "entries": {',
+    '    "add": [{ "title": "Short rule title", "content": "Concise guidance", "kind": "lesson" }],',
+    '    "edit": [{ "id": "entry-id", "title": "Updated title", "content": "Updated guidance" }],',
+    '    "retire": ["obsolete-entry-id"]',
+    '  },',
+    '  "changes": [',
+    '    { "id": "c1", "area": "entries", "why": "Reason grounded in runs", "evidence": ["goal:1", "session:s-1"] }',
+    '  ]',
+    '}',
+    '</loop-revision>',
   );
+  sections.push(revisionLines.join('\n'));
 
   return sections.join('\n\n');
 }
@@ -609,6 +668,158 @@ function normalizeChanges(raw) {
   return out;
 }
 
+function parseJsonTagBlock(text, blockRe, tagName) {
+  if (typeof text !== 'string' || !text.trim()) {
+    return { ok: false, error: 'Empty or missing retro output', raw: null, parsed: null };
+  }
+
+  const matches = [...text.matchAll(blockRe)];
+  if (matches.length === 0) {
+    return { ok: false, error: `Missing <${tagName}> block`, raw: null, parsed: null };
+  }
+
+  const rawInner = matches[matches.length - 1][1];
+  const cleaned = stripCodeFences(rawInner);
+  if (!cleaned) {
+    return { ok: false, error: `Empty <${tagName}> block`, raw: rawInner, parsed: null };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      error: `Invalid JSON in <${tagName}> block: ${msg}`,
+      raw: rawInner,
+      parsed: null,
+    };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      error: `<${tagName}> must be a JSON object`,
+      raw: rawInner,
+      parsed: null,
+    };
+  }
+
+  return { ok: true, error: null, raw: rawInner, parsed };
+}
+
+function normalizeAnalysisEvidenceEntry(entry) {
+  if (typeof entry === 'string') {
+    const trimmed = entry.trim();
+    return trimmed || null;
+  }
+  if (typeof entry === 'number' && Number.isFinite(entry)) {
+    return String(entry);
+  }
+  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+    const sessionId = cleanString(entry.sessionId ?? entry.session_id ?? entry.session ?? '');
+    const turnRaw =
+      entry.turn ?? entry.turnIndex ?? entry.turn_index ?? entry.turnNumber ?? entry.turn_number;
+    const turn =
+      typeof turnRaw === 'number' && Number.isFinite(turnRaw)
+        ? turnRaw
+        : typeof turnRaw === 'string' && turnRaw.trim()
+          ? turnRaw.trim()
+          : null;
+    if (sessionId || turn !== null) {
+      return {
+        ...(sessionId ? { sessionId } : {}),
+        ...(turn !== null ? { turn } : {}),
+      };
+    }
+    const ref = entry.ref ?? entry.id ?? entry.goalId ?? entry.goal_id;
+    if (typeof ref === 'string' || (typeof ref === 'number' && Number.isFinite(ref))) {
+      const str = String(ref).trim();
+      return str || null;
+    }
+  }
+  return null;
+}
+
+function normalizeAnalysisEvidence(raw, item = null) {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw !== undefined && raw !== null
+      ? [raw]
+      : [];
+  const out = list.map(normalizeAnalysisEvidenceEntry).filter((v) => v !== null);
+  if (out.length > 0 || !item || typeof item !== 'object') {
+    return out;
+  }
+  const fallback = normalizeAnalysisEvidenceEntry(item);
+  return fallback !== null ? [fallback] : [];
+}
+
+function normalizeAnalysisItems(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (trimmed) out.push({ summary: trimmed, evidence: [] });
+      continue;
+    }
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const summary = cleanString(
+      item.summary ?? item.description ?? item.title ?? item.text ?? item.message ?? '',
+    );
+    const evidence = normalizeAnalysisEvidence(item.evidence, item);
+    out.push({ summary, evidence });
+  }
+  return out;
+}
+
+function failAnalysis(error, raw = null) {
+  return {
+    ok: false,
+    gaps: [],
+    bugs: [],
+    interventions: [],
+    wentWell: [],
+    error,
+    raw,
+    data: null,
+  };
+}
+
+/**
+ * Fail-safe parser for `<loop-analysis>...</loop-analysis>` JSON blocks.
+ * Never throws; returns `{ ok: false, error, ... }` when missing or malformed.
+ *
+ * @param {string | null | undefined} text
+ */
+export function parseRetroAnalysis(text) {
+  const block = parseJsonTagBlock(text, ANALYSIS_BLOCK_RE, 'loop-analysis');
+  if (!block.ok) {
+    return failAnalysis(block.error, block.raw);
+  }
+
+  const { parsed, raw } = block;
+  const gaps = normalizeAnalysisItems(parsed.gaps);
+  const bugs = normalizeAnalysisItems(parsed.bugs);
+  const interventions = normalizeAnalysisItems(parsed.interventions);
+  const wentWell = normalizeAnalysisItems(
+    parsed.wentWell !== undefined ? parsed.wentWell : parsed.went_well,
+  );
+
+  return {
+    ok: true,
+    gaps,
+    bugs,
+    interventions,
+    wentWell,
+    error: null,
+    raw,
+    data: parsed,
+  };
+}
+
 function failProposal(error, raw = null) {
   return {
     ok: false,
@@ -631,33 +842,12 @@ function failProposal(error, raw = null) {
  * @param {string | null | undefined} text
  */
 export function parseRetroProposal(text) {
-  if (typeof text !== 'string' || !text.trim()) {
-    return failProposal('Empty or missing retro output');
+  const block = parseJsonTagBlock(text, REVISION_BLOCK_RE, 'loop-revision');
+  if (!block.ok) {
+    return failProposal(block.error, block.raw);
   }
 
-  const matches = [...text.matchAll(REVISION_BLOCK_RE)];
-  if (matches.length === 0) {
-    return failProposal('Missing <loop-revision> block');
-  }
-
-  const rawInner = matches[matches.length - 1][1];
-  const cleaned = stripCodeFences(rawInner);
-  if (!cleaned) {
-    return failProposal('Empty <loop-revision> block', rawInner);
-  }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(cleaned);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return failProposal(`Invalid JSON in <loop-revision> block: ${msg}`, rawInner);
-  }
-
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return failProposal('Loop revision must be a JSON object', rawInner);
-  }
-
+  const { parsed, raw } = block;
   const summary = cleanString(parsed.summary);
   const steps = normalizeSteps(parsed.steps);
   const doneWhenRaw = parsed.doneWhen !== undefined ? parsed.doneWhen : parsed.done_when;
@@ -681,7 +871,7 @@ export function parseRetroProposal(text) {
     entries,
     changes,
     error: null,
-    raw: rawInner,
+    raw,
     data: parsed,
   };
 }

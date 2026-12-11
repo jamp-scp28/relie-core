@@ -157,30 +157,55 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     getSettings: () => call('GET', '/settings'),
     patchSettings: (patch) => call('PATCH', '/settings', patch),
     /** Starts a new agent chat; `goal:` lines in the prompt create a goal. Returns { id, project }. */
-    createSession: async ({ prompt, engine = null, project = null, model = null }) => {
+    createSession: async ({
+      prompt,
+      engine = null,
+      project = null,
+      model = null,
+      goalId = null,
+      permissionMode = null,
+      parentId = null,
+      origin = null,
+      author = null,
+    }) => {
       const v = await call('POST', '/sessions', {
         prompt,
         engine,
         project,
         ...(model ? { model } : {}),
+        ...(goalId != null ? { goalId } : {}),
+        ...(permissionMode ? { permissionMode } : {}),
+        ...(parentId ? { parentId } : {}),
+        ...(origin ? { origin } : {}),
+        ...(author ? { author } : {}),
       });
       const s = v?.session ?? v ?? {};
       return { id: s.id ?? null, project: s.project ?? null, raw: v };
     },
     /** Starts a new agent chat working toward an existing open goal. Returns { id, project }. */
-    startForGoal: async (goalId, { prompt = '', engine = null, model = null, parentId = null } = {}) => {
+    startForGoal: async (
+      goalId,
+      { prompt = '', engine = null, model = null, parentId = null, origin = null, stepKey = null, author = null } = {},
+    ) => {
       const v = await call('POST', `/goals/${encodeURIComponent(goalId)}/start`, {
         prompt,
         ...(engine ? { engine } : {}),
         ...(model ? { model } : {}),
         ...(parentId ? { parentId } : {}),
+        ...(origin ? { origin } : {}),
+        ...(stepKey ? { stepKey } : {}),
+        ...(author ? { author } : {}),
       });
       const s = v?.session ?? v ?? {};
       return { id: s.id ?? null, project: s.project ?? null, raw: v };
     },
     /** Sends another message to an existing chat (queues if it's busy). */
-    sendMessage: (id, prompt, { queue = null } = {}) =>
-      call('POST', `/sessions/${encodeURIComponent(id)}/messages`, { prompt, ...(queue != null ? { queue } : {}) }),
+    sendMessage: (id, prompt, { queue = null, author = null } = {}) =>
+      call('POST', `/sessions/${encodeURIComponent(id)}/messages`, {
+        prompt,
+        ...(queue != null ? { queue } : {}),
+        ...(author ? { author } : {}),
+      }),
     stopSession: (id) => call('POST', `/sessions/${encodeURIComponent(id)}/stop`, {}),
     /** Terminates any running turn and archives the session. */
     closeSession: (id) => call('POST', `/sessions/${encodeURIComponent(id)}/close`, {}),

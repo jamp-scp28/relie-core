@@ -300,7 +300,13 @@ export function openConfigModal({
     let activeChildModal = null;
     const busyKeys = new Set();
     const retroBusyKeys = new Set();
+    const openingRetroIds = new Set();
     const pollTimers = new Set();
+    let retroGoalsValue = '';
+    let retroMaxSessionsValue = '';
+    let retroDefaultsInitialized = false;
+    let pastRetros = [];
+    let pastRetrosLoading = false;
 
     const sleepPoll = (ms) => {
       if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
@@ -615,6 +621,153 @@ export function openConfigModal({
       activeChildModal = confirmModal;
     }
 
+    function parsePositiveCount(raw) {
+      const str = String(raw ?? '').trim();
+      if (!str) return null;
+      const num = Number(str);
+      return Number.isInteger(num) && num > 0 ? num : null;
+    }
+
+    function syncRetroDefaultsFromSettings(settingsList) {
+      if (retroDefaultsInitialized || !Array.isArray(settingsList)) return;
+      retroDefaultsInitialized = true;
+      const goalsItem = settingsList.find((s) => s?.key === 'retroGoals');
+      const maxSessItem = settingsList.find((s) => s?.key === 'retroMaxSessions');
+      if (retroGoalsValue === '' && goalsItem) {
+        const val = goalsItem.value !== '' && goalsItem.value != null ? goalsItem.value : goalsItem.effective;
+        if (val !== undefined && val !== null && val !== '') retroGoalsValue = String(val);
+      }
+      if (retroMaxSessionsValue === '' && maxSessItem) {
+        const val = maxSessItem.value !== '' && maxSessItem.value != null ? maxSessItem.value : maxSessItem.effective;
+        if (val !== undefined && val !== null && val !== '') retroMaxSessionsValue = String(val);
+      }
+    }
+
+    async function loadPastRetros({ silent = true } = {}) {
+      if (closed || modal.isClosed()) return pastRetros;
+      pastRetrosLoading = true;
+      if (!silent) renderPaneBody();
+      try {
+        const res = await requester.get('/api/retros?limit=20');
+        if (closed || modal.isClosed()) return pastRetros;
+        pastRetros = Array.isArray(res?.retros) ? res.retros : [];
+      } catch (err) {
+        if (!silent && !closed && !modal.isClosed()) {
+          bannerError = `Failed to load retrospectives: ${err?.message ?? String(err)}`;
+        }
+      } finally {
+        pastRetrosLoading = false;
+        if (!closed && !modal.isClosed()) {
+          renderPaneBody();
+        }
+      }
+      return pastRetros;
+    }
+
+    function openRetroReviewModal(retroRes, { secId = null, item = null } = {}) {
+      const finalRetro = retroRes?.retro ?? retroRes;
+      const retroId = finalRetro?.id;
+      const key = item && secId ? itemKeyFor(secId, item) : retroId != null ? String(retroId) : '';
+      const resolvedSecId = secId ?? (finalRetro?.loopId != null ? 'loops' : 'projects');
+      const rawProposal = retroRes?.proposal ?? finalRetro?.metrics?.proposal ?? {};
+      const currentLoop =
+        retroRes?.loop ??
+        (resolvedSecId === 'loops'
+          ? item ?? (Array.isArray(data.loops) ? data.loops.find((l) => l.id === finalRetro?.loopId) : null)
+          : {}) ??
+        {};
+      const currentPlaybook = Array.isArray(retroRes?.playbook)
+        ? retroRes.playbook
+        : Array.isArray(data.playbook)
+          ? data.playbook
+          : [];
+      const modalCurrent = {
+        ...currentLoop,
+        loopName: currentLoop?.name ?? (resolvedSecId === 'loops' ? item?.name : ''),
+        playbook: currentPlaybook,
+      };
+      const modalProposal = {
+        ...rawProposal,
+        loopName: currentLoop?.name ?? rawProposal.loopName ?? '',
+        sessionId: finalRetro?.sessionId ?? rawProposal.sessionId ?? '',
+        playbook:
+          rawProposal.playbook ??
+          rawProposal.entries ?? { add: [], edit: [], retire: [] },
+      };
+      const analysis = retroRes?.analysis ?? finalRetro?.metrics?.analysis ?? null;
+      const isReadOnly = finalRetro?.status === 'applied';
+
+      const retroModal = openRetroModal({
+        current: modalCurrent,
+        proposal: modalProposal,
+        analysis,
+        readOnly: isReadOnly,
+        container,
+        doc,
+        onApply: isReadOnly
+          ? null
+          : async (applyPayload) => {
+              const applyRes = await requester.post(
+                `/api/retros/${encodeURIComponent(String(retroId))}/apply`,
+                applyPayload,
+              );
+              if (closed || modal.isClosed()) return;
+              bannerError = '';
+              bannerNotice = `Applied retrospective #${retroId}`;
+              await loadAll({ silent: true });
+              await loadPastRetros({ silent: true });
+              await notifyMutate({
+                section: resolvedSecId,
+                action: 'retro-apply',
+                id: key,
+                item: applyRes?.loop ?? item,
+                retro: applyRes?.retro ?? null,
+              });
+            },
+        onDiscard: () => {
+          if (closed || modal.isClosed()) return;
+          if (!isReadOnly) {
+            bannerNotice = `Discarded retrospective #${retroId}`;
+            renderPaneBody();
+          }
+        },
+        onClose: () => {
+          if (activeChildModal === retroModal) activeChildModal = null;
+        },
+      });
+      activeChildModal = retroModal;
+      return retroModal;
+    }
+
+    async function openPastRetro(retroItem) {
+      const retroId = retroItem?.id;
+      if (retroId == null || openingRetroIds.has(retroId)) return;
+      openingRetroIds.add(retroId);
+      bannerError = '';
+      renderPaneBody();
+
+      try {
+        const retroRes = await requester.get(`/api/retros/${encodeURIComponent(String(retroId))}`);
+        if (closed || modal.isClosed()) return;
+        const finalRetro = retroRes?.retro ?? retroItem;
+        if (finalRetro?.status === 'failed') {
+          bannerError =
+            finalRetro?.metrics?.error || finalRetro?.summary || `Retro #${retroId} failed`;
+          await loadPastRetros({ silent: true });
+          return;
+        }
+        openRetroReviewModal(retroRes);
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        bannerError = err?.message ?? String(err);
+      } finally {
+        openingRetroIds.delete(retroId);
+        if (!closed && !modal.isClosed()) {
+          renderPaneBody();
+        }
+      }
+    }
+
     async function runRetroFor(secId, item) {
       const key = itemKeyFor(secId, item);
       const busyId = `${secId}:${key}`;
@@ -633,6 +786,11 @@ export function openConfigModal({
               ? { loopId: item.id }
               : { loop: item.name }
             : { project: item.name };
+        const goalsCount = parsePositiveCount(retroGoalsValue);
+        const maxSessionsCount = parsePositiveCount(retroMaxSessionsValue);
+        if (goalsCount != null) startBody.goals = goalsCount;
+        if (maxSessionsCount != null) startBody.maxSessions = maxSessionsCount;
+
         const startRes = await requester.post('/api/retros', startBody);
         if (closed || modal.isClosed()) return;
 
@@ -663,62 +821,12 @@ export function openConfigModal({
         if (finalRetro?.status === 'failed') {
           bannerError =
             finalRetro?.metrics?.error || finalRetro?.summary || `Retro #${retroId} failed`;
+          void loadPastRetros({ silent: true });
           return;
         }
 
-        const rawProposal = retroRes?.proposal ?? finalRetro?.metrics?.proposal ?? {};
-        const currentLoop = retroRes?.loop ?? (secId === 'loops' ? item : {});
-        const currentPlaybook = Array.isArray(retroRes?.playbook)
-          ? retroRes.playbook
-          : Array.isArray(data.playbook)
-            ? data.playbook
-            : [];
-        const modalCurrent = {
-          ...currentLoop,
-          loopName: currentLoop?.name ?? (secId === 'loops' ? item?.name : ''),
-          playbook: currentPlaybook,
-        };
-        const modalProposal = {
-          ...rawProposal,
-          loopName: currentLoop?.name ?? rawProposal.loopName ?? '',
-          sessionId: finalRetro?.sessionId ?? rawProposal.sessionId ?? '',
-          playbook:
-            rawProposal.playbook ??
-            rawProposal.entries ?? { add: [], edit: [], retire: [] },
-        };
-
-        const retroModal = openRetroModal({
-          current: modalCurrent,
-          proposal: modalProposal,
-          container,
-          doc,
-          onApply: async (applyPayload) => {
-            const applyRes = await requester.post(
-              `/api/retros/${encodeURIComponent(String(retroId))}/apply`,
-              applyPayload,
-            );
-            if (closed || modal.isClosed()) return;
-            bannerError = '';
-            bannerNotice = `Applied retrospective #${retroId}`;
-            await loadAll({ silent: true });
-            await notifyMutate({
-              section: secId,
-              action: 'retro-apply',
-              id: key,
-              item: applyRes?.loop ?? item,
-              retro: applyRes?.retro ?? null,
-            });
-          },
-          onDiscard: () => {
-            if (closed || modal.isClosed()) return;
-            bannerNotice = `Discarded retrospective #${retroId}`;
-            renderPaneBody();
-          },
-          onClose: () => {
-            if (activeChildModal === retroModal) activeChildModal = null;
-          },
-        });
-        activeChildModal = retroModal;
+        void loadPastRetros({ silent: true });
+        openRetroReviewModal(retroRes, { secId, item });
       } catch (err) {
         if (closed || modal.isClosed()) return;
         bannerError = err?.message ?? String(err);
@@ -1812,6 +1920,55 @@ export function openConfigModal({
           ? allItems.filter((item) => matchesSearchQuery(sec.id, item, sectionRowSummary(sec.id, item), query))
           : allItems;
 
+        if (sec.id === 'loops' || sec.id === 'projects') {
+          const goalsInput = h('input', {
+            type: 'number',
+            min: '1',
+            class: 'config-input config-retro-count-input',
+            'data-retro-field': 'goals',
+            'aria-label': 'Retro goals',
+            placeholder: '5',
+            value: retroGoalsValue,
+            onInput: (ev) => {
+              retroGoalsValue = String(ev?.target?.value ?? goalsInput.value ?? '');
+            },
+          });
+          goalsInput.value = retroGoalsValue;
+
+          const maxSessionsInput = h('input', {
+            type: 'number',
+            min: '1',
+            class: 'config-input config-retro-count-input',
+            'data-retro-field': 'maxSessions',
+            'aria-label': 'Retro max sessions',
+            placeholder: '10',
+            value: retroMaxSessionsValue,
+            onInput: (ev) => {
+              retroMaxSessionsValue = String(ev?.target?.value ?? maxSessionsInput.value ?? '');
+            },
+          });
+          maxSessionsInput.value = retroMaxSessionsValue;
+
+          children.push(
+            h(
+              'div',
+              { class: 'config-retro-controls' },
+              h(
+                'label',
+                { class: 'config-retro-field' },
+                h('span', { class: 'config-retro-field-label' }, 'Goals'),
+                goalsInput,
+              ),
+              h(
+                'label',
+                { class: 'config-retro-field' },
+                h('span', { class: 'config-retro-field-label' }, 'Max sessions'),
+                maxSessionsInput,
+              ),
+            ),
+          );
+        }
+
         if (filtered.length === 0) {
           const emptyMsg =
             allItems.length > 0 && query
@@ -1822,6 +1979,78 @@ export function openConfigModal({
           children.push(renderSettingsList(filtered));
         } else {
           children.push(h('ul', { class: 'config-list' }, ...filtered.map((item) => renderItemRow(sec, item))));
+        }
+
+        if (sec.id === 'loops' || sec.id === 'projects') {
+          const retroRows = pastRetros.map((r) => {
+            const isOpening = openingRetroIds.has(r.id);
+            const badges = [r.status || 'open'];
+            if (r.project) badges.push(`project:${r.project}`);
+            if (r.loopId != null) badges.push(`loop #${r.loopId}`);
+            return h(
+              'li',
+              { class: 'config-item', 'data-retro-id': String(r.id) },
+              h(
+                'div',
+                { class: 'config-item-head' },
+                h(
+                  'div',
+                  { class: 'config-item-main' },
+                  h(
+                    'div',
+                    { class: 'config-item-title-row' },
+                    h('h5', { class: 'config-item-title' }, r.title || `Retro #${r.id}`),
+                    ...badges.map((b) => h('span', { class: ['config-badge', badgeToneClass(b)] }, b)),
+                  ),
+                  r.summary || r.createdAt
+                    ? h('div', { class: 'config-item-sub' }, r.summary || r.createdAt)
+                    : null,
+                ),
+                h(
+                  'div',
+                  { class: 'config-item-actions' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      class: 'btn btn-small',
+                      'data-action': 'open-retro',
+                      'data-retro-id': String(r.id),
+                      disabled: isOpening,
+                      onClick: () => void openPastRetro(r),
+                    },
+                    isOpening ? 'Opening…' : r.status === 'applied' ? 'View' : 'Open',
+                  ),
+                ),
+              ),
+            );
+          });
+
+          children.push(
+            h(
+              'div',
+              { class: 'config-retros-section' },
+              h(
+                'div',
+                { class: 'config-retros-head' },
+                h('h5', { class: 'config-retros-title' }, 'Past retrospectives'),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn btn-small',
+                    'data-action': 'refresh-retros',
+                    disabled: pastRetrosLoading,
+                    onClick: () => void loadPastRetros({ silent: false }),
+                  },
+                  pastRetrosLoading ? 'Refreshing…' : 'Refresh',
+                ),
+              ),
+              pastRetros.length === 0
+                ? h('div', { class: 'config-empty' }, 'No retrospectives recorded yet.')
+                : h('ul', { class: 'config-list config-retros-list' }, ...retroRows),
+            ),
+          );
         }
 
         paneBodyEl.replaceChildren(...children);
@@ -1850,6 +2079,9 @@ export function openConfigModal({
       bannerError = '';
       bannerNotice = '';
       renderAll();
+      if (resolved === 'loops' || resolved === 'projects') {
+        void loadPastRetros({ silent: true });
+      }
     }
 
     function startAdd() {
@@ -1903,9 +2135,13 @@ export function openConfigModal({
         const res = await requester.get('/api/config');
         if (closed || modal.isClosed()) return data;
         data = normalizeConfigData(res);
+        syncRetroDefaultsFromSettings(data.settings);
         loading = false;
         loadError = '';
         renderAll();
+        if (activeSectionId === 'loops' || activeSectionId === 'projects') {
+          void loadPastRetros({ silent: true });
+        }
         return data;
       } catch (err) {
         if (closed || modal.isClosed()) return data;

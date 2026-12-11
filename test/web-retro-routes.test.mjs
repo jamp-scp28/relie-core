@@ -325,4 +325,96 @@ describe('web/server/retro-routes & web/server/routes retro/revision endpoints',
       rmSync(workspace, { recursive: true, force: true });
     }
   });
+
+  it('runs collectPendingRetros on GET /api/retros, accepts goals/maxSessions/goalId on POST, and returns analysis/digests on GET /:id', async () => {
+    const db = createFixture();
+    const workspace = mkdtempSync(join(tmpdir(), 'relie-web-retro-list-'));
+    try {
+      ensureLoopsSchema(db);
+      const goal1 = addGoal(db, { title: 'Goal one', project: 'relie-core' });
+      const goal2 = addGoal(db, { title: 'Goal two', project: 'relie-core' });
+      createSession(db, { id: 'sess-g1', title: 'G1 work', engine: 'claude', project: 'relie-core', goalId: goal1 });
+      setStatus(db, 'sess-g1', 'idle');
+
+      let seq = 0;
+      const api = {
+        getActivity: async () => null,
+        createSession: async ({ project }) => {
+          seq += 1;
+          const sid = `sess-retro-list-${seq}`;
+          createSession(db, { id: sid, title: 'Retro', engine: 'claude', project });
+          addTurn(db, {
+            session: sid,
+            role: 'assistant',
+            text: [
+              '<loop-analysis>',
+              JSON.stringify({
+                gaps: [{ summary: 'Missing retry check', evidence: ['session:sess-g1'] }],
+                bugs: [{ summary: 'Flaky timeout', evidence: ['goal:' + goal1] }],
+                interventions: [{ summary: 'User aborted stall', evidence: ['turn:1'] }],
+                wentWell: ['Fast build'],
+              }),
+              '</loop-analysis>',
+              '<loop-revision>',
+              JSON.stringify({ summary: 'Tighten retries', entries: { add: [], edit: [], retire: [] }, changes: [] }),
+              '</loop-revision>',
+            ].join('\n'),
+          });
+          setStatus(db, sid, 'idle');
+          return { id: sid, project };
+        },
+      };
+
+      const handle = createRetroRoutes({ db, api, workspace });
+      const call = async (method, path, body) => {
+        const res = makeMockRes();
+        const handled = await handle({ method }, res, new URL(`http://localhost${path}`), body);
+        assert.equal(handled, true);
+        return { status: res.status, json: res.json };
+      };
+
+      // Invalid goals / maxSessions / goalId return 400; missing goal returns 404
+      assert.equal((await call('POST', '/api/retros', { goals: -1 })).status, 400);
+      assert.equal((await call('POST', '/api/retros', { maxSessions: 0 })).status, 400);
+      assert.equal((await call('POST', '/api/retros', { goalId: 'abc' })).status, 400);
+      assert.equal((await call('POST', '/api/retros', { goalId: 99999 })).status, 404);
+
+      // POST /api/retros with goals, maxSessions, goalId
+      const postRes = await call('POST', '/api/retros', {
+        project: 'relie-core',
+        goals: 3,
+        maxSessions: 4,
+        goalId: goal1,
+      });
+      assert.equal(postRes.status, 200);
+      assert.equal(postRes.json.retro.status, 'running');
+      assert.equal(postRes.json.retro.goalId, goal1);
+      assert.equal(postRes.json.retro.metrics.settings.retroGoals, 3);
+      assert.equal(postRes.json.retro.metrics.settings.retroMaxSessions, 4);
+
+      // GET /api/retros runs collectPendingRetros first -> running retro becomes ready
+      const listRes = await call('GET', `/api/retros?goalId=${goal1}&limit=10`);
+      assert.equal(listRes.status, 200);
+      assert.equal(listRes.json.retros.length, 1);
+      assert.equal(listRes.json.retros[0].id, postRes.json.retro.id);
+      assert.equal(listRes.json.retros[0].status, 'ready');
+
+      // Filtering by another goalId returns empty
+      const otherList = await call('GET', `/api/retros?goalId=${goal2}`);
+      assert.equal(otherList.status, 200);
+      assert.equal(otherList.json.retros.length, 0);
+
+      // GET /api/retros/:id includes parsed analysis and saved digests
+      const detailRes = await call('GET', `/api/retros/${postRes.json.retro.id}`);
+      assert.equal(detailRes.status, 200);
+      assert.equal(detailRes.json.analysis.gaps.length, 1);
+      assert.equal(detailRes.json.analysis.bugs.length, 1);
+      assert.equal(detailRes.json.analysis.interventions.length, 1);
+      assert.equal(detailRes.json.digests.length, 1);
+      assert.equal(detailRes.json.digests[0].goalId, goal1);
+    } finally {
+      db.close();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
 });

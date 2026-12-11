@@ -36,7 +36,7 @@ export function formatSessions(sessions) {
   return `${lines.join('\n')}\n`;
 }
 
-export function formatSession(session, turns) {
+export function formatSession(session, turns, { full = false } = {}) {
   const lines = [
     `id: ${session.id}`,
     `title: ${session.title}`,
@@ -51,7 +51,14 @@ export function formatSession(session, turns) {
   if (turns.length > 0) {
     lines.push('turns:');
     for (const t of turns) {
-      lines.push(`  [${t.role}] ${clip(t.text, 120)}`);
+      if (full) {
+        const idPart = t.id != null ? `#${t.id} ` : '';
+        const authorPart = t.author ? ` (${t.author})` : '';
+        lines.push(`  ${idPart}[${t.role}]${authorPart}:`);
+        lines.push(String(t.text ?? ''));
+      } else {
+        lines.push(`  [${t.role}] ${clip(t.text, 120)}`);
+      }
     }
   }
   return `${lines.join('\n')}\n`;
@@ -67,7 +74,7 @@ export function formatGoals(goals) {
   return `${lines.join('\n')}\n`;
 }
 
-export function formatGoal(goal, events) {
+export function formatGoal(goal, events, sessions = []) {
   const lines = [
     `id: #${goal.id}`,
     `kind: ${goal.kind}`,
@@ -82,6 +89,14 @@ export function formatGoal(goal, events) {
   if (goal.reopenCount > 0) lines.push(`reopenCount: ${goal.reopenCount}`);
   lines.push(`createdAt: ${goal.createdAt}`);
   if (goal.closedAt) lines.push(`closedAt: ${goal.closedAt}`);
+  if (sessions.length > 0) {
+    lines.push('sessions:');
+    for (const s of sessions) {
+      const origin = s.origin ?? 'unknown';
+      const title = clip(s.shortTitle || s.title, 70);
+      lines.push(`  ${s.id}  [${s.status}]  (${origin})  ${s.engine}  ${title}`);
+    }
+  }
   if (events.length > 0) {
     lines.push('events:');
     for (const e of events) {
@@ -89,6 +104,64 @@ export function formatGoal(goal, events) {
     }
   }
   return `${lines.join('\n')}\n`;
+}
+
+export function formatRetros(retros, emptyText = '(no retros)\n') {
+  if (!Array.isArray(retros) || retros.length === 0) return emptyText;
+  const lines = retros.map((r) => {
+    const scope = [];
+    if (r.loopId != null) scope.push(`loop:#${r.loopId}`);
+    if (r.goalId != null) scope.push(`goal:#${r.goalId}`);
+    if (r.project) scope.push(`project:${r.project}`);
+    const scopePart = scope.length > 0 ? ` (${scope.join(', ')})` : '';
+    const summary = r.summary ? ` — ${clip(r.summary, 80)}` : '';
+    return `#${r.id} [${r.status}] ${r.title || 'Retro'}${scopePart}${summary}`;
+  });
+  return `${lines.join('\n')}\n`;
+}
+
+export function formatRetro(retro) {
+  const lines = [
+    `id: #${retro.id}`,
+    `status: ${retro.status}`,
+  ];
+  if (retro.outcome) lines.push(`outcome: ${retro.outcome}`);
+  if (retro.title) lines.push(`title: ${retro.title}`);
+  if (retro.loopId != null) lines.push(`loop: #${retro.loopId}`);
+  if (retro.goalId != null) lines.push(`goal: #${retro.goalId}`);
+  if (retro.project) lines.push(`project: ${retro.project}`);
+  if (retro.sessionId) lines.push(`session: ${retro.sessionId}`);
+  if (retro.summary) lines.push(`summary: ${retro.summary}`);
+
+  const analysis = retro.metrics?.analysis;
+  if (analysis && typeof analysis === 'object') {
+    const counts = [
+      `gaps=${analysis.gaps?.length ?? 0}`,
+      `bugs=${analysis.bugs?.length ?? 0}`,
+      `interventions=${analysis.interventions?.length ?? 0}`,
+      `wentWell=${analysis.wentWell?.length ?? 0}`,
+    ];
+    lines.push(`analysis: ${counts.join(', ')}`);
+  }
+
+  const proposal = retro.metrics?.proposal;
+  if (proposal && typeof proposal === 'object') {
+    const adds = proposal.entries?.add?.length ?? 0;
+    const edits = proposal.entries?.edit?.length ?? 0;
+    const retires = proposal.entries?.retire?.length ?? 0;
+    lines.push(`proposal: +${adds} add, ${edits} edit, ${retires} retire`);
+  }
+
+  lines.push(`createdAt: ${retro.createdAt}`);
+  lines.push(`updatedAt: ${retro.updatedAt}`);
+  return `${lines.join('\n')}\n`;
+}
+
+export function formatRetroEvidence(digests, retroId) {
+  if (!Array.isArray(digests) || digests.length === 0) {
+    return `(no evidence digests for retro #${retroId})\n`;
+  }
+  return `${digests.map((d) => d.digestText || JSON.stringify(d.digest)).join('\n\n')}\n`;
 }
 
 export function formatBoard({ proposals, parked }) {

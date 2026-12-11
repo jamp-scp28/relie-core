@@ -11,8 +11,9 @@ import { addGoal } from '../src/infra/db/goals.mjs';
 import { attachGoalLoop, getGoalLoop, getLoopTemplate } from '../src/infra/db/loops.mjs';
 import { openDb } from '../src/infra/db/mod.mjs';
 import { addEntry, getEntry, listEntries } from '../src/infra/db/playbook.mjs';
+import { recordSessionOrigin, recordTurnAuthor } from '../src/infra/db/provenance.mjs';
 import { createRetro, getRetro } from '../src/infra/db/retros.mjs';
-import { addTurn, createSession } from '../src/infra/db/sessions.mjs';
+import { addTurn, createSession, setStatus } from '../src/infra/db/sessions.mjs';
 import { createFixture, SCHEMA_SQL, SCHEMA_VERSION } from './fixtures/schema.mjs';
 
 function makeStream() {
@@ -36,9 +37,11 @@ async function invoke(db, argv, extra = {}) {
 
 describe('CLI loop and postmortem args & readonly classification', () => {
   it('registers loop, playbook, and postmortem in HELP_TEXT, parseCliArgs, and isReadOnlyCommand', () => {
+    assert.match(HELP_TEXT, /session <id> \[--full\]/);
     assert.match(HELP_TEXT, /loop list\|show\|add\|edit\|rm\|attach <goalId> <loop>/);
     assert.match(HELP_TEXT, /retro <loop>/);
     assert.match(HELP_TEXT, /retro-apply <retroId>/);
+    assert.match(HELP_TEXT, /retro list\|show <id>\|evidence <id>\|goal <goalId>/);
     assert.match(HELP_TEXT, /revisions <loop>/);
     assert.match(HELP_TEXT, /restore <loop> <rev>/);
     assert.match(HELP_TEXT, /playbook list\|add\|edit\|retire/);
@@ -54,6 +57,10 @@ describe('CLI loop and postmortem args & readonly classification', () => {
     assert.equal(isReadOnlyCommand(['loop', 'retro']), false);
     assert.equal(isReadOnlyCommand(['loop', 'retro-apply']), false);
     assert.equal(isReadOnlyCommand(['loop', 'restore']), false);
+    assert.equal(isReadOnlyCommand(['retro', 'list']), false);
+    assert.equal(isReadOnlyCommand(['retro', 'show']), false);
+    assert.equal(isReadOnlyCommand(['retro', 'evidence']), false);
+    assert.equal(isReadOnlyCommand(['retro', 'goal']), false);
 
     assert.equal(isReadOnlyCommand(['postmortem', 'list']), true);
     assert.equal(isReadOnlyCommand(['postmortem', 'add']), false);
@@ -82,10 +89,15 @@ describe('CLI loop and postmortem args & readonly classification', () => {
     assert.equal(loopAdd.values['hard-stops'], '["failures>=3"]');
     assert.equal(loopAdd.values.json, true);
 
-    const retroArgs = parseCliArgs(['loop', 'retro', 'triage', '--limit', '5', '--json']);
+    const retroArgs = parseCliArgs(['loop', 'retro', 'triage', '--goals', '5', '--sessions', '12', '--json']);
     assert.deepEqual(retroArgs.positionals, ['loop', 'retro', 'triage']);
-    assert.equal(retroArgs.values.limit, '5');
+    assert.equal(retroArgs.values.goals, '5');
+    assert.equal(retroArgs.values.sessions, '12');
     assert.equal(retroArgs.values.json, true);
+
+    const sessionFullArgs = parseCliArgs(['session', 's-1', '--full']);
+    assert.deepEqual(sessionFullArgs.positionals, ['session', 's-1']);
+    assert.equal(sessionFullArgs.values.full, true);
 
     const retroApplyArgs = parseCliArgs(['loop', 'retro-apply', '12', '--all']);
     assert.deepEqual(retroApplyArgs.positionals, ['loop', 'retro-apply', '12']);
@@ -266,7 +278,7 @@ describe('CLI loop commands', () => {
     }
   });
 
-  it('supports loop retro [--limit N] (IDs-only prompt) and retro-apply [--all] with hard-stop guardrails', async () => {
+  it('supports loop retro [--goals N] [--sessions N] (startRetro) and retro-apply [--all] (applyRetro) with hard-stop guardrails', async () => {
     const db = createFixture();
     try {
       const defaultLabels = DEFAULT_HARD_STOPS.map((s) => s.label);
@@ -287,21 +299,20 @@ describe('CLI loop commands', () => {
       assert.equal(addRes.code, 0, addRes.stderr);
       const loop = JSON.parse(addRes.stdout);
 
-      // Seed 3 goals attached to the loop with sessions & secret transcripts that must NOT leak into prompt
-      const g1 = addGoal(db, { project: 'relie', title: 'SECRET_GOAL_1', now: '2026-12-01T10:00:00Z' });
-      const g2 = addGoal(db, { project: 'relie', title: 'SECRET_GOAL_2', now: '2026-12-02T10:00:00Z' });
-      const g3 = addGoal(db, { project: 'relie', title: 'SECRET_GOAL_3', now: '2026-12-03T10:00:00Z' });
+      const g1 = addGoal(db, { project: 'relie', title: 'GOAL_1', now: '2026-12-01T10:00:00Z' });
+      const g2 = addGoal(db, { project: 'relie', title: 'GOAL_2', now: '2026-12-02T10:00:00Z' });
+      const g3 = addGoal(db, { project: 'relie', title: 'GOAL_3', now: '2026-12-03T10:00:00Z' });
 
       attachGoalLoop(db, { goalId: g1, templateId: loop.id, now: '2026-12-01T10:00:00Z' });
       attachGoalLoop(db, { goalId: g2, templateId: loop.id, now: '2026-12-02T10:00:00Z' });
       attachGoalLoop(db, { goalId: g3, templateId: loop.id, now: '2026-12-03T10:00:00Z' });
 
-      createSession(db, { id: 's-1', title: 'SECRET_SESS_1', engine: 'claude', goalId: g1, now: '2026-12-01T11:00:00Z' });
-      addTurn(db, { session: 's-1', role: 'assistant', text: 'SECRET_TRANSCRIPT_1', now: '2026-12-01T11:01:00Z' });
-      createSession(db, { id: 's-2', title: 'SECRET_SESS_2', engine: 'claude', goalId: g2, now: '2026-12-02T11:00:00Z' });
-      addTurn(db, { session: 's-2', role: 'assistant', text: 'SECRET_TRANSCRIPT_2', now: '2026-12-02T11:01:00Z' });
-      createSession(db, { id: 's-3', title: 'SECRET_SESS_3', engine: 'claude', goalId: g3, now: '2026-12-03T11:00:00Z' });
-      addTurn(db, { session: 's-3', role: 'assistant', text: 'SECRET_TRANSCRIPT_3', now: '2026-12-03T11:01:00Z' });
+      createSession(db, { id: 's-1', title: 'SESS_1', engine: 'claude', goalId: g1, now: '2026-12-01T11:00:00Z' });
+      addTurn(db, { session: 's-1', role: 'assistant', text: 'TRANSCRIPT_1', now: '2026-12-01T11:01:00Z' });
+      createSession(db, { id: 's-2', title: 'SESS_2', engine: 'claude', goalId: g2, now: '2026-12-02T11:00:00Z' });
+      addTurn(db, { session: 's-2', role: 'assistant', text: 'TRANSCRIPT_2', now: '2026-12-02T11:01:00Z' });
+      createSession(db, { id: 's-3', title: 'SESS_3', engine: 'claude', goalId: g3, now: '2026-12-03T11:00:00Z' });
+      addTurn(db, { session: 's-3', role: 'assistant', text: 'TRANSCRIPT_3', now: '2026-12-03T11:01:00Z' });
 
       const existingRule = addEntry(db, {
         loopId: loop.id,
@@ -317,18 +328,27 @@ describe('CLI loop commands', () => {
       });
 
       let capturedPrompt = '';
-      let capturedWindow = null;
       const retroRes = await invoke(
         db,
-        ['loop', 'retro', 'delivery', '--limit', '2', '--json'],
+        ['loop', 'retro', 'delivery', '--goals', '2', '--sessions', '10', '--json'],
         {
           api: {
-            runLoopRetro: async ({ prompt, window }) => {
+            isStandalone: true,
+            createSession: async ({ prompt }) => {
               capturedPrompt = prompt;
-              capturedWindow = window;
-              return {
-                output: [
-                  'Retro summary.',
+              createSession(db, { id: 'sess-retro-1', title: 'Retro 1', engine: 'claude' });
+              addTurn(db, {
+                session: 'sess-retro-1',
+                role: 'assistant',
+                text: [
+                  '<loop-analysis>',
+                  JSON.stringify({
+                    gaps: [{ summary: 'Missing lint step', evidence: [{ sessionId: 's-3', turn: 1 }] }],
+                    bugs: [],
+                    interventions: [],
+                    wentWell: [],
+                  }),
+                  '</loop-analysis>',
                   '<loop-revision>',
                   JSON.stringify({
                     summary: 'Add lint step and refine playbook',
@@ -362,8 +382,10 @@ describe('CLI loop commands', () => {
                   }),
                   '</loop-revision>',
                 ].join('\n'),
-              };
+              });
+              return { id: 'sess-retro-1' };
             },
+            whenIdle: async () => {},
           },
         },
       );
@@ -371,15 +393,15 @@ describe('CLI loop commands', () => {
       const retroPayload = JSON.parse(retroRes.stdout);
 
       // Window limited to 2 newest goals (g3, g2) and their sessions (s-3, s-2)
-      assert.deepEqual(capturedWindow.goalIds, [g3, g2]);
-      assert.deepEqual(capturedWindow.sessionIds, ['s-3', 's-2']);
-      assert.equal(capturedPrompt.includes('SECRET_TRANSCRIPT_3'), false);
-      assert.equal(capturedPrompt.includes('SECRET_GOAL_3'), false);
+      assert.deepEqual(retroPayload.window.goalIds, [g3, g2]);
+      assert.deepEqual(retroPayload.window.sessionIds, ['s-3', 's-2']);
+      assert.equal(retroPayload.retro.metrics.settings.retroGoals, 2);
+      assert.equal(retroPayload.retro.metrics.settings.retroMaxSessions, 10);
       assert.ok(capturedPrompt.includes('relie goal show <id>'));
-      assert.ok(capturedPrompt.includes('relie session <id>'));
+      assert.ok(capturedPrompt.includes('relie session <id> --full'));
 
       const retroId = retroPayload.retro.id;
-      assert.equal(getRetro(db, retroId).status, 'open');
+      assert.equal(getRetro(db, retroId).status, 'ready');
       // Not applied yet
       assert.equal(getLoopTemplate(db, loop.id).revision, 1);
 
@@ -455,6 +477,7 @@ describe('CLI loop commands', () => {
       const badRetro = createRetro(db, {
         loopId: loop.id,
         title: 'Bad retro',
+        status: 'ready',
         metrics: {
           proposal: {
             summary: 'Drop merge stop',
@@ -467,10 +490,129 @@ describe('CLI loop commands', () => {
       assert.equal(badApply.code, 1);
       assert.match(badApply.stderr, /default hard stop/i);
 
-      // Running retro without runner/api records observation window cleanly without hanging
-      const noRunnerRetro = await invoke(db, ['loop', 'retro', 'delivery', '--limit', '1']);
-      assert.equal(noRunnerRetro.code, 0, noRunnerRetro.stderr);
-      assert.match(noRunnerRetro.stdout, /Retro #\d+ for loop #\d+/);
+      // Running retro without runner/api fails cleanly
+      const noRunnerRetro = await invoke(db, ['loop', 'retro', 'delivery', '--goals', '1'], { api: null });
+      assert.equal(noRunnerRetro.code, 1);
+      assert.match(noRunnerRetro.stderr, /No API or runner/i);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('supports retro list|show|evidence|goal (collectPendingRetros first), session --full, and goal show sessions', async () => {
+    const db = createFixture();
+    try {
+      const addRes = await invoke(db, ['loop', 'add', 'inspect-loop', '--json']);
+      assert.equal(addRes.code, 0, addRes.stderr);
+      const loop = JSON.parse(addRes.stdout);
+
+      const g1 = addGoal(db, { project: 'relie', title: 'Inspect goal', now: '2026-12-01T10:00:00Z' });
+      attachGoalLoop(db, { goalId: g1, templateId: loop.id, now: '2026-12-01T10:00:00Z' });
+
+      createSession(db, {
+        id: 'sess-goal-1',
+        title: 'Worker step',
+        engine: 'claude',
+        goalId: g1,
+        now: '2026-12-01T11:00:00Z',
+      });
+      recordSessionOrigin(db, { sessionId: 'sess-goal-1', origin: 'loop_step', now: '2026-12-01T11:00:00Z' });
+      const longText = `${'A'.repeat(160)}\nSECOND_LINE_UNTRUNCATED`;
+      const t1 = addTurn(db, {
+        session: 'sess-goal-1',
+        role: 'user',
+        text: longText,
+        now: '2026-12-01T11:01:00Z',
+      });
+      recordTurnAuthor(db, { turnId: t1, author: 'human', now: '2026-12-01T11:01:00Z' });
+
+      // goal show lists sessions with origin and status
+      const goalShowText = await invoke(db, ['goal', 'show', String(g1)]);
+      assert.equal(goalShowText.code, 0, goalShowText.stderr);
+      assert.match(goalShowText.stdout, /sessions:/);
+      assert.match(goalShowText.stdout, /sess-goal-1\s+\[idle\]\s+\(loop_step\)/);
+
+      const goalShowJson = await invoke(db, ['goal', 'show', String(g1), '--json']);
+      assert.equal(goalShowJson.code, 0, goalShowJson.stderr);
+      const goalJson = JSON.parse(goalShowJson.stdout);
+      assert.equal(goalJson.sessions.length, 1);
+      assert.equal(goalJson.sessions[0].id, 'sess-goal-1');
+      assert.equal(goalJson.sessions[0].origin, 'loop_step');
+      assert.equal(goalJson.sessions[0].status, 'idle');
+
+      // session --full prints untruncated turns with ids and authors
+      const sessDefault = await invoke(db, ['session', 'sess-goal-1']);
+      assert.equal(sessDefault.code, 0, sessDefault.stderr);
+      assert.equal(sessDefault.stdout.includes('SECOND_LINE_UNTRUNCATED'), false);
+
+      const sessFull = await invoke(db, ['session', 'sess-goal-1', '--full']);
+      assert.equal(sessFull.code, 0, sessFull.stderr);
+      assert.match(sessFull.stdout, new RegExp(`#${t1} \\[user\\] \\(human\\)`));
+      assert.ok(sessFull.stdout.includes('SECOND_LINE_UNTRUNCATED'));
+      assert.ok(sessFull.stdout.includes('A'.repeat(160)));
+
+      // Start a retro whose session is initially running, then finishes before `retro list`
+      const startRes = await invoke(
+        db,
+        ['loop', 'retro', 'inspect-loop', '--goals', '1', '--json'],
+        {
+          api: {
+            createSession: async () => {
+              createSession(db, { id: 'sess-retro-pending', title: 'Pending retro', engine: 'claude' });
+              setStatus(db, 'sess-retro-pending', 'running');
+              return { id: 'sess-retro-pending' };
+            },
+          },
+        },
+      );
+      assert.equal(startRes.code, 0, startRes.stderr);
+      const startedRetro = JSON.parse(startRes.stdout).retro;
+      assert.equal(startedRetro.status, 'running');
+
+      // Complete the retro session asynchronously
+      addTurn(db, {
+        session: 'sess-retro-pending',
+        role: 'assistant',
+        text: `<loop-revision>${JSON.stringify({
+          summary: 'Collected on demand',
+          entries: { add: [], edit: [], retire: [] },
+          changes: [],
+        })}</loop-revision>`,
+      });
+      setStatus(db, 'sess-retro-pending', 'idle');
+
+      // retro list collects pending retros first
+      const listRes = await invoke(db, ['retro', 'list']);
+      assert.equal(listRes.code, 0, listRes.stderr);
+      assert.match(listRes.stdout, new RegExp(`#${startedRetro.id} \\[ready\\]`));
+      assert.match(listRes.stdout, /Collected on demand/);
+
+      // retro show <id>
+      const showRes = await invoke(db, ['retro', 'show', String(startedRetro.id)]);
+      assert.equal(showRes.code, 0, showRes.stderr);
+      assert.match(showRes.stdout, /status: ready/);
+      assert.match(showRes.stdout, /summary: Collected on demand/);
+
+      // retro evidence <id>
+      const evidenceRes = await invoke(db, ['retro', 'evidence', String(startedRetro.id)]);
+      assert.equal(evidenceRes.code, 0, evidenceRes.stderr);
+      assert.match(evidenceRes.stdout, new RegExp(`Goal #${g1}`));
+
+      const evidenceJson = await invoke(db, ['retro', 'evidence', String(startedRetro.id), '--json']);
+      assert.equal(evidenceJson.code, 0, evidenceJson.stderr);
+      const digests = JSON.parse(evidenceJson.stdout);
+      assert.equal(digests.length, 1);
+      assert.equal(digests[0].goalId, g1);
+
+      // retro goal <goalId>
+      const goalRetro = createRetro(db, {
+        goalId: g1,
+        title: 'Goal-specific retro',
+        status: 'ready',
+      });
+      const retroGoalRes = await invoke(db, ['retro', 'goal', String(g1)]);
+      assert.equal(retroGoalRes.code, 0, retroGoalRes.stderr);
+      assert.match(retroGoalRes.stdout, new RegExp(`#${goalRetro.id} \\[ready\\] Goal-specific retro`));
     } finally {
       db.close();
     }

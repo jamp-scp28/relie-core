@@ -18,7 +18,7 @@ export const HELP_TEXT = `Usage: relie <command> [options]
 Commands:
   ls                                     Show category -> project -> session tree
   sessions [--open|--closed] [-q <text>] List sessions
-  session <id>                           Show session details and turns
+  session <id> [--full]                  Show session details and turns
   cockpit [--snapshot] [--tab <t>]      Open interactive cockpit (goals|sessions|config|files); ? lists its keys
   chat <id>                              Chat window for a session (live transcript + send box)
   resume <id>                            Resume a Claude session in this terminal
@@ -47,8 +47,10 @@ Commands:
   delegate [--role <search|plan|execute>] [--goal <id>] "<question>"
   acp install
   job list|add|approve|pause|resume|rm   Manage scheduled background jobs
-  loop list|show|add|edit|rm|attach <goalId> <loop>|retro <loop> [--limit N]|retro-apply <retroId> [--all]|revisions <loop>|restore <loop> <rev>
+  loop list|show|add|edit|rm|attach <goalId> <loop>|retro <loop> [--goals N] [--sessions N] [--limit N]|retro-apply <retroId> [--all]|revisions <loop>|restore <loop> <rev>
                                          Manage loop templates, retros, revisions, and goal loops
+  retro list|show <id>|evidence <id>|goal <goalId>
+                                         Inspect loop retrospectives and evidence digests
   playbook list|add|edit|retire          Manage playbook rules and pitfalls
   postmortem list|add|edit|evaluate|rm   Alias for playbook (writes to Playbook)
   worker [--once]                        Run unattended autopilot and scheduled jobs
@@ -76,8 +78,11 @@ const CLI_OPTIONS = {
   help: { type: 'boolean', short: 'h', default: false },
   open: { type: 'boolean', default: false },
   closed: { type: 'boolean', default: false },
+  full: { type: 'boolean', default: false },
   q: { type: 'string', short: 'q' },
   limit: { type: 'string' },
+  goals: { type: 'string' },
+  sessions: { type: 'string' },
   project: { type: 'string', short: 'p' },
   'done-when': { type: 'string' },
   'non-goals': { type: 'string' },

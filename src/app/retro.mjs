@@ -12,9 +12,12 @@ import { join } from 'node:path';
 import {
   LOOP_RETRO_INSTRUCTIONS,
   buildRetroPrompt,
+  parseRetroAnalysis,
   parseRetroProposal,
   validateProposal,
 } from '../domain/retro.mjs';
+import { buildGoalDigest, formatDigest } from '../domain/retro-digest.mjs';
+import { readRetroSettings } from '../infra/settings.mjs';
 import {
   ensureLoopsSchema,
   getLoopTemplate,
@@ -23,14 +26,22 @@ import {
 import {
   addEntry,
   ensurePlaybookSchema,
+  getEntry,
   listEntries,
   retireEntry,
   updateEntry,
 } from '../infra/db/playbook.mjs';
+import { recordSessionOrigin } from '../infra/db/provenance.mjs';
+import {
+  ensureRetroEvidenceSchema,
+  loadGoalEvidence,
+  saveRetroDigests,
+} from '../infra/db/retro-evidence.mjs';
 import {
   createRetro,
   ensureRetrosSchema,
   getRetro,
+  listRetros,
   updateRetro,
 } from '../infra/db/retros.mjs';
 import { getSession, getTurns } from '../infra/db/sessions.mjs';
@@ -98,6 +109,7 @@ function ensureAllSchemas(db) {
   ensureLoopsSchema(db);
   ensurePlaybookSchema(db);
   ensureRetrosSchema(db);
+  ensureRetroEvidenceSchema(db);
 }
 
 function withSavepoint(db, name, fn) {
@@ -189,7 +201,10 @@ function loadGoalSessionIds(db, goalId, coordinatorSessionId = null) {
  *   reviewedUntil?: string | null,
  * }} [options]
  */
-export function retroWindow(db, { loopId = null, project = null, limit = 5, reviewedUntil } = {}) {
+export function retroWindow(
+  db,
+  { loopId = null, project = null, goalId = null, limit = 5, reviewedUntil, includeReviewed = false } = {},
+) {
   if (!db) throw new Error('retroWindow requires a database handle');
   const maxGoals = normalizeLimit(limit);
   const cleanProject = cleanOptional(project);
@@ -227,7 +242,27 @@ export function retroWindow(db, { loopId = null, project = null, limit = 5, revi
   }
 
   let candidateRows = [];
-  if (resolvedLoopId !== null) {
+  if (goalId !== null && goalId !== undefined && String(goalId).trim() !== '') {
+    const numGoalId = Number(goalId);
+    if (!Number.isInteger(numGoalId)) {
+      throw new Error(`Invalid goalId: ${goalId}`);
+    }
+    candidateRows = db
+      .prepare(
+        `SELECT g.id, g.project, g.status,
+                (SELECT gl.coordinator_session_id FROM goal_loops gl WHERE gl.goal_id = g.id) AS coordinator_session_id,
+                MAX(
+                  COALESCE(g.closed_at, ''),
+                  COALESCE(g.created_at, ''),
+                  COALESCE((SELECT gl.updated_at FROM goal_loops gl WHERE gl.goal_id = g.id), ''),
+                  COALESCE((SELECT MAX(e.at) FROM goal_events e WHERE e.goal_id = g.id), ''),
+                  COALESCE((SELECT MAX(s.updated_at) FROM sessions s WHERE s.goal_id = g.id), '')
+                ) AS updated_at
+         FROM goals g
+         WHERE g.id = ?1`,
+      )
+      .all(numGoalId);
+  } else if (resolvedLoopId !== null) {
     const clauses = ['gl.template_id = ?1', "g.kind = 'goal'"];
     const params = [resolvedLoopId];
     if (cleanProject !== null) {
@@ -276,7 +311,7 @@ export function retroWindow(db, { loopId = null, project = null, limit = 5, revi
   }
 
   const filtered = candidateRows
-    .filter((row) => isTimestampAfter(row.updated_at, baselineReviewedUntil))
+    .filter((row) => includeReviewed || isTimestampAfter(row.updated_at, baselineReviewedUntil))
     .sort((a, b) => {
       const cmp = compareTimestampsDesc(a.updated_at, b.updated_at);
       return cmp !== 0 ? cmp : Number(b.id) - Number(a.id);
@@ -286,20 +321,25 @@ export function retroWindow(db, { loopId = null, project = null, limit = 5, revi
   const seenSessions = new Set();
   const allSessionIds = [];
   const goals = filtered.map((row) => {
-    const goalId = Number(row.id);
-    const sessionIds = loadGoalSessionIds(db, goalId, row.coordinator_session_id ?? null);
+    const id = Number(row.id);
+    const sessionIds = loadGoalSessionIds(db, id, row.coordinator_session_id ?? null);
     for (const sid of sessionIds) {
       if (!seenSessions.has(sid)) {
         seenSessions.add(sid);
         allSessionIds.push(sid);
       }
     }
+    const alreadyReviewed = baselineReviewedUntil
+      ? !isTimestampAfter(row.updated_at, baselineReviewedUntil)
+      : false;
     return {
-      id: goalId,
-      goalId,
+      id,
+      goalId: id,
       project: row.project ?? null,
       status: row.status,
       updatedAt: row.updated_at || null,
+      alreadyReviewed,
+      coordinatorSessionId: cleanOptional(row.coordinator_session_id),
       sessionIds,
     };
   });
@@ -443,7 +483,11 @@ export async function startRetro({
   db,
   api,
   target = {},
-  limit = 5,
+  limit,
+  maxSessions: maxSessionsOpt,
+  maxChars: maxCharsOpt,
+  includeRelated: includeRelatedOpt,
+  cliCommand = 'relie',
   skillPath,
   workspace,
   now = new Date().toISOString(),
@@ -454,6 +498,18 @@ export async function startRetro({
   }
 
   ensureAllSchemas(db);
+
+  const retroSettings = readRetroSettings(workspace);
+  const effectiveLimit =
+    limit !== undefined && limit !== null
+      ? normalizeLimit(limit)
+      : retroSettings.retroGoals;
+  const maxSessions = maxSessionsOpt ?? retroSettings.retroMaxSessions;
+  const maxChars = maxCharsOpt ?? retroSettings.retroMaxChars;
+  const includeRelated =
+    typeof includeRelatedOpt === 'boolean'
+      ? includeRelatedOpt
+      : retroSettings.retroIncludeRelated;
 
   const parsedTarget = parseTarget(db, target);
   let template = null;
@@ -488,23 +544,67 @@ export async function startRetro({
     repo: parsedTarget.repo,
     goalId: parsedTarget.goalId,
   });
-  const window = retroWindow(db, {
-    loopId: resolvedLoopId,
-    project: parsedTarget.project,
-    limit,
-  });
+
+  const hasExplicitGoal =
+    parsedTarget.goalId !== null &&
+    parsedTarget.goalId !== undefined &&
+    String(parsedTarget.goalId).trim() !== '';
+
+  const window = hasExplicitGoal
+    ? retroWindow(db, {
+        loopId: resolvedLoopId,
+        project: parsedTarget.project,
+        goalId: parsedTarget.goalId,
+        limit: 1,
+        includeReviewed: true,
+      })
+    : retroWindow(db, {
+        loopId: resolvedLoopId,
+        project: parsedTarget.project,
+        limit: effectiveLimit,
+        includeReviewed: true,
+      });
+
+  if (hasExplicitGoal && window.goals.length === 0) {
+    throw new Error(`Goal not found: ${parsedTarget.goalId}`);
+  }
+
+  const digestEntries = [];
+  for (const g of window.goals) {
+    const evidence = loadGoalEvidence(db, g.id, {
+      includeRelated,
+      coordinatorSessionId: g.coordinatorSessionId ?? null,
+      until: now,
+    });
+    if (!evidence) continue;
+    const digest = buildGoalDigest(evidence, { maxSessions, maxChars });
+    let digestText = formatDigest(digest, { maxChars });
+    if (g.alreadyReviewed && !digestText.includes('[already reviewed]')) {
+      digestText = digestText.replace(/^(# Goal [^\n]*)/, '$1 [already reviewed]');
+    }
+    digestEntries.push({
+      goalId: g.id,
+      alreadyReviewed: Boolean(g.alreadyReviewed),
+      digest,
+      digestText,
+    });
+  }
 
   const prompt = buildRetroPrompt({
     target: promptTarget,
     template,
     entries,
     window,
+    digests: digestEntries.map((d) => d.digestText),
+    cliCommand,
     skillText,
   });
 
   const created = await api.createSession({
     prompt,
     project: parsedTarget.project,
+    origin: 'retro',
+    author: 'system',
   });
 
   const sessionId =
@@ -515,11 +615,18 @@ export async function startRetro({
     throw new Error('api.createSession did not return a session id');
   }
 
+  recordSessionOrigin(db, {
+    sessionId,
+    origin: 'retro',
+    batchId: parsedTarget.batchId,
+    now,
+  });
+
   const title =
     cleanOptional(parsedTarget.targetObj?.title) ??
     (template ? `Retro: ${template.name}` : parsedTarget.project ? `Retro: ${parsedTarget.project}` : 'Loop retrospective');
 
-  return createRetro(db, {
+  const retro = createRetro(db, {
     goalId: parsedTarget.goalId,
     loopId: resolvedLoopId,
     batchId: parsedTarget.batchId,
@@ -536,10 +643,20 @@ export async function startRetro({
       window,
       target: promptTarget,
       templateRevision: template?.revision ?? null,
+      settings: {
+        retroGoals: effectiveLimit,
+        retroMaxSessions: maxSessions,
+        retroMaxChars: maxChars,
+        retroIncludeRelated: includeRelated,
+      },
     },
     status: 'running',
     now,
   });
+
+  saveRetroDigests(db, retro.id, digestEntries, { now });
+
+  return retro;
 }
 
 function serializeProposal(parsed) {
@@ -553,9 +670,20 @@ function serializeProposal(parsed) {
   };
 }
 
+function serializeAnalysis(parsed) {
+  if (!parsed || !parsed.ok) return null;
+  return {
+    gaps: parsed.gaps,
+    bugs: parsed.bugs,
+    interventions: parsed.interventions,
+    wentWell: parsed.wentWell,
+  };
+}
+
 /**
- * Collects the last assistant turn of a retro session, parses `<loop-revision>`,
- * validates it against default hard stops and caps, and marks the retro `ready` or `failed`.
+ * Collects the last assistant turn of a retro session, parses `<loop-analysis>` and `<loop-revision>`,
+ * validates the proposal against default hard stops and caps, and marks the retro `ready` or `failed`.
+ * Note: a proposal with no changes (`changes: []`, empty `entries` diffs) is valid and marks `ready`.
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number | string} retroId
@@ -599,6 +727,10 @@ export function collectRetro(db, retroId, { now = new Date().toISOString() } = {
   }
 
   const rawText = lastAssistant?.text ?? session?.last ?? '';
+  const parsedAnalysis = parseRetroAnalysis(rawText);
+  const analysis = serializeAnalysis(parsedAnalysis);
+  const wentWell = parsedAnalysis.ok ? parsedAnalysis.wentWell : retro.wentWell;
+
   const parsed = parseRetroProposal(rawText);
   if (!parsed.ok) {
     const errMsg = parsed.error || 'Failed to parse retro proposal';
@@ -609,10 +741,12 @@ export function collectRetro(db, retroId, { now = new Date().toISOString() } = {
         status: 'failed',
         outcome: 'failed',
         summary: errMsg,
+        wentWell,
         metrics: {
           ...retro.metrics,
           turnId: lastAssistant?.id ?? null,
           error: errMsg,
+          analysis,
           proposal: null,
           validation: { ok: false, valid: false, errors: [errMsg], reason: errMsg },
         },
@@ -640,11 +774,13 @@ export function collectRetro(db, retroId, { now = new Date().toISOString() } = {
         status: 'failed',
         outcome: 'failed',
         summary: parsed.summary || errMsg,
+        wentWell,
         actionItems: parsed.changes,
         metrics: {
           ...retro.metrics,
           turnId: lastAssistant?.id ?? null,
           error: errMsg,
+          analysis,
           proposal,
           validation,
         },
@@ -660,17 +796,44 @@ export function collectRetro(db, retroId, { now = new Date().toISOString() } = {
       status: 'ready',
       outcome: 'ready',
       summary: parsed.summary,
+      wentWell,
       actionItems: parsed.changes,
       metrics: {
         ...retro.metrics,
         turnId: lastAssistant?.id ?? null,
         error: null,
+        analysis,
         proposal,
         validation,
       },
     },
     now,
   );
+}
+
+/**
+ * Collects all `running` retros whose underlying session is no longer `running`.
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{ now?: string }} [options]
+ */
+export function collectPendingRetros(db, { now = new Date().toISOString() } = {}) {
+  if (!db) throw new Error('collectPendingRetros requires a database handle');
+  ensureAllSchemas(db);
+
+  const pending = listRetros(db, { status: 'running' });
+  const collected = [];
+  for (const retro of pending) {
+    if (retro.sessionId) {
+      const session = getSession(db, retro.sessionId);
+      if (session && session.status === 'running') {
+        continue;
+      }
+    }
+    const res = collectRetro(db, retro.id, { now });
+    if (res) collected.push(res);
+  }
+  return collected;
 }
 
 function mapPlaybookKind(rawKind, fallback = 'rule') {
@@ -848,6 +1011,19 @@ function buildEditPatch(item, retro) {
   return patch;
 }
 
+function snapshotPlaybookEntry(entry) {
+  if (!entry) return null;
+  return {
+    id: entry.id,
+    kind: entry.kind,
+    title: entry.title,
+    body: entry.body,
+    status: entry.status,
+    stepKey: entry.stepKey ?? null,
+    retiredReason: entry.retiredReason ?? null,
+  };
+}
+
 function jsonEqual(a, b) {
   return JSON.stringify(a) === JSON.stringify(b);
 }
@@ -989,10 +1165,12 @@ export function applyRetro(db, retroId, accept = {}) {
     const editedIds = [];
     const retiredIds = [];
     const revisionEntries = [];
+    const playbookChanges = [];
 
     for (const item of selectedRetires) {
       const id = extractEntryId(item);
       if (id === null) continue;
+      const before = getEntry(db, id);
       const reason =
         (item && typeof item === 'object'
           ? cleanOptional(item.reason ?? item.why ?? item.retiredReason)
@@ -1001,13 +1179,23 @@ export function applyRetro(db, retroId, accept = {}) {
         `Retired by retro #${retro.id}`;
       const retired = retireEntry(db, id, { reason, now });
       if (retired) {
+        const beforeSnap = snapshotPlaybookEntry(before);
+        const afterSnap = snapshotPlaybookEntry(retired);
         retiredIds.push(retired.id);
+        playbookChanges.push({
+          op: 'retire',
+          id: retired.id,
+          before: beforeSnap,
+          after: afterSnap,
+        });
         revisionEntries.push({
           op: 'retire',
           id: retired.id,
           kind: retired.kind,
           title: retired.title,
           applied: true,
+          before: beforeSnap,
+          after: afterSnap,
         });
       }
     }
@@ -1015,28 +1203,48 @@ export function applyRetro(db, retroId, accept = {}) {
     for (const item of selectedEdits) {
       const id = extractEntryId(item);
       if (id === null) continue;
+      const before = getEntry(db, id);
       const updated = updateEntry(db, id, buildEditPatch(item, retro), now);
       if (updated) {
+        const beforeSnap = snapshotPlaybookEntry(before);
+        const afterSnap = snapshotPlaybookEntry(updated);
         editedIds.push(updated.id);
+        playbookChanges.push({
+          op: 'edit',
+          id: updated.id,
+          before: beforeSnap,
+          after: afterSnap,
+        });
         revisionEntries.push({
           op: 'edit',
           id: updated.id,
           kind: updated.kind,
           title: updated.title,
           applied: true,
+          before: beforeSnap,
+          after: afterSnap,
         });
       }
     }
 
     for (const item of selectedAdds) {
       const created = addEntry(db, buildAddInput(item, retro, now));
+      const afterSnap = snapshotPlaybookEntry(created);
       addedIds.push(created.id);
+      playbookChanges.push({
+        op: 'add',
+        id: created.id,
+        before: null,
+        after: afterSnap,
+      });
       revisionEntries.push({
         op: 'add',
         id: created.id,
         kind: created.kind,
         title: created.title,
         applied: true,
+        before: null,
+        after: afterSnap,
       });
     }
 
@@ -1072,6 +1280,7 @@ export function applyRetro(db, retroId, accept = {}) {
             addedIds,
             editedIds,
             retiredIds,
+            playbookChanges,
             templateRevision: updatedTemplate?.revision ?? null,
           },
         },

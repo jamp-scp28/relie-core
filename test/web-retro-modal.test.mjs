@@ -343,6 +343,40 @@ describe('web/public/components/retro-modal.mjs — openRetroModal', () => {
       modal.close();
     }
   });
+
+  it('renders Gaps, Bugs, and Interventions sections above changes and supports readOnly mode', () => {
+    const doc = createMockDocument();
+    const modal = openRetroModal({
+      current: SAMPLE_CURRENT,
+      proposal: SAMPLE_PROPOSAL,
+      analysis: {
+        gaps: [{ summary: 'Missing retry budget', evidence: ['goal:18', 'session:s-1'] }],
+        bugs: [{ summary: 'Null deref on empty diff', evidence: ['session:s-2'] }],
+        interventions: [{ summary: 'Operator restarted stalled worker', evidence: ['turn:4'] }],
+      },
+      readOnly: true,
+      doc,
+    });
+
+    try {
+      assert.match(text(modal.elements.gaps), /Missing retry budget/);
+      assert.match(text(modal.elements.gaps), /goal:18/);
+      assert.match(text(modal.elements.bugs), /Null deref on empty diff/);
+      assert.match(text(modal.elements.interventions), /Operator restarted stalled worker/);
+
+      // Verify Gaps, Bugs, Interventions appear above Steps/doneWhen/hardStops/Playbook
+      const children = modal.elements.root.childNodes;
+      assert.ok(children.indexOf(modal.elements.gaps) < children.indexOf(modal.elements.steps));
+      assert.ok(children.indexOf(modal.elements.bugs) < children.indexOf(modal.elements.steps));
+      assert.ok(children.indexOf(modal.elements.interventions) < children.indexOf(modal.elements.steps));
+
+      assert.equal(modal.elements.primary.disabled, true);
+      assert.equal(text(modal.elements.primary), 'Applied');
+      assert.equal(text(modal.elements.discard), 'Close');
+    } finally {
+      modal.close();
+    }
+  });
 });
 
 describe('retro.css and index.html integration', () => {
@@ -354,6 +388,8 @@ describe('retro.css and index.html integration', () => {
     for (const selector of [
       '.retro-dialog',
       '.retro-root',
+      '.retro-analysis-list',
+      '.retro-analysis-item',
       '.retro-diff-cols',
       '.retro-step-item',
       '.retro-section.is-danger',

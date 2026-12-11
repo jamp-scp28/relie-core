@@ -94,6 +94,7 @@ import {
   deleteTask as deleteTaskDb,
   updateTask as updateTaskDb,
 } from './db/tasks.mjs';
+import { recordSessionOrigin } from './db/provenance.mjs';
 import {
   createSession as createSessionDb,
   getSession,
@@ -547,7 +548,14 @@ export function createStandaloneApi({
       ? readWorkspacePermissionMode(workspace, 'agy') || DEFAULT_PERMISSION_MODE
       : effectiveWorkerMode();
     const turnOpts = isUnattended
-      ? { ...opts, permissionMode: unattendedMode, onPermissionRequest }
+      ? {
+          ...opts,
+          permissionMode:
+            opts.permissionMode && !isBypassPermissionMode(opts.permissionMode)
+              ? opts.permissionMode
+              : unattendedMode,
+          onPermissionRequest,
+        }
       : { onPermissionRequest, ...opts };
     // Only the user's own message opens their browser: not the context note, nor unattended turns.
     // The exception is an approved job, for which the worker passes `chrome` explicitly.
@@ -808,7 +816,16 @@ export function createStandaloneApi({
 
   const startGoalSession = async (
     goalId,
-    { prompt = '', engine = null, model = null, stepEffects = null, parentId = null } = {},
+    {
+      prompt = '',
+      engine = null,
+      model = null,
+      stepEffects = null,
+      parentId = null,
+      origin = null,
+      stepKey = null,
+      author = null,
+    } = {},
   ) => {
     const resolvedEngine = engine || 'claude';
     if (isUnattended) assertUnattendedEngine(resolvedEngine, allowAgy);
@@ -846,6 +863,14 @@ export function createStandaloneApi({
       parentId: cleanParentId,
       now,
     });
+    const resolvedOrigin = origin || (isUnattended ? 'unknown' : 'user');
+    recordSessionOrigin(db, {
+      sessionId: id,
+      origin: resolvedOrigin,
+      parentSessionId: cleanParentId,
+      stepKey: stepKey ?? null,
+      now,
+    });
     if (resolvedModel) {
       db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run(resolvedModel, id);
     }
@@ -861,7 +886,9 @@ export function createStandaloneApi({
     if (Array.isArray(stepEffects)) {
       sessionEffects.set(id, stepEffects);
     }
-    const sendOpts = { dirs };
+    const resolvedAuthor =
+      author || (resolvedOrigin === 'user' ? 'human' : resolvedOrigin === 'agent' ? 'agent' : 'system');
+    const sendOpts = { dirs, author: resolvedAuthor };
     if (resolvedModel) sendOpts.model = resolvedModel;
     if (note) sendOpts.note = note;
     dispatchTurn(id, effectivePrompt, sendOpts);
@@ -1106,7 +1133,20 @@ export function createStandaloneApi({
       };
     },
 
-    createSession: async ({ prompt, engine = null, project = null, model = null, dirs = null, loopId = null, chrome = false } = {}) => {
+    createSession: async ({
+      prompt,
+      engine = null,
+      project = null,
+      model = null,
+      dirs = null,
+      loopId = null,
+      chrome = false,
+      goalId = null,
+      parentId = null,
+      permissionMode = null,
+      origin = null,
+      author = null,
+    } = {}) => {
       if (typeof prompt !== 'string' || prompt.trim() === '') {
         throw new RelieApiError('Prompt must be a non-empty string', 400);
       }
@@ -1114,15 +1154,20 @@ export function createStandaloneApi({
       if (isUnattended) assertUnattendedEngine(resolvedEngine, allowAgy);
       const now = new Date().toISOString();
       const goalTitle = parseGoalPrompt(prompt);
-      const goalId = goalTitle ? addGoal(db, { project, title: goalTitle, now }) : null;
-      if (goalId != null && loopId != null) {
+      let resolvedGoalId = null;
+      if (goalTitle) {
+        resolvedGoalId = addGoal(db, { project, title: goalTitle, now });
+      } else if (goalId != null && goalId !== '') {
+        resolvedGoalId = requireGoal(db, goalId).id;
+      }
+      if (resolvedGoalId != null && loopId != null) {
         ensureLoopsSchema(db);
         const tpl = getLoopTemplate(db, loopId);
         if (tpl) {
-          attachGoalLoop(db, { goalId, templateId: tpl.id, now });
+          attachGoalLoop(db, { goalId: resolvedGoalId, templateId: tpl.id, now });
           // The template's steps become this goal's own checklist; bookkeeping must not fail the create.
           try {
-            seedLoopLedger(db, goalId, { now });
+            seedLoopLedger(db, resolvedGoalId, { now });
           } catch {
             // getLoopLedger still merges the template steps on read.
           }
@@ -1131,36 +1176,58 @@ export function createStandaloneApi({
       const id = `sess-${randomUUID()}`;
       const resolvedModel = resolveModelFor(resolvedEngine, model);
       const title = deriveTitle(prompt);
+      const cleanParentId = typeof parentId === 'string' && parentId.trim() !== '' ? parentId.trim() : null;
+      const cleanPermissionMode =
+        typeof permissionMode === 'string' && permissionMode.trim() !== '' ? permissionMode.trim() : null;
+      const resolvedOrigin = origin || (isUnattended ? 'unknown' : 'user');
+      const resolvedAuthor =
+        author || (resolvedOrigin === 'user' ? 'human' : resolvedOrigin === 'agent' ? 'agent' : 'system');
 
-      createSessionDb(db, { id, title, engine: resolvedEngine, project, goalId, now });
+      createSessionDb(db, {
+        id,
+        title,
+        engine: resolvedEngine,
+        project,
+        goalId: resolvedGoalId,
+        parentId: cleanParentId,
+        permissionMode: cleanPermissionMode,
+        now,
+      });
+      recordSessionOrigin(db, {
+        sessionId: id,
+        origin: resolvedOrigin,
+        parentSessionId: cleanParentId,
+        now,
+      });
       if (resolvedModel) {
         db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run(resolvedModel, id);
       }
-      if (goalId != null) {
-        autoStatus(db, goalId, 'working', { session: id, now });
-        if (!isUnattended) startAutoWorkerImpl(db, { workspace, goalId });
+      if (resolvedGoalId != null) {
+        autoStatus(db, resolvedGoalId, 'working', { session: id, now });
+        if (goalTitle && !isUnattended) startAutoWorkerImpl(db, { workspace, goalId: resolvedGoalId });
       }
 
       const resolved = prepareTurn(id, {
         prompt,
         project,
         initialDirs: Array.isArray(dirs) ? dirs : [],
-        goalId,
+        goalId: resolvedGoalId,
         includeGoalContext: true,
       });
-      const sendOpts = { dirs: resolved.dirs };
+      const sendOpts = { dirs: resolved.dirs, author: resolvedAuthor };
       if (resolvedModel) sendOpts.model = resolvedModel;
+      if (cleanPermissionMode) sendOpts.permissionMode = cleanPermissionMode;
       if (resolved.note) sendOpts.note = resolved.note;
       if (chrome === true) sendOpts.chrome = true;
       dispatchTurn(id, prompt, sendOpts);
 
       const session = getSession(db, id);
-      return { id, project: session?.project ?? project ?? null, raw: { session, goalId } };
+      return { id, project: session?.project ?? project ?? null, raw: { session, goalId: resolvedGoalId } };
     },
 
     startForGoal: startGoalSession,
 
-    sendMessage: async (id, prompt, { queue = null } = {}) => {
+    sendMessage: async (id, prompt, { queue = null, author = null } = {}) => {
       const existing = requireSession(db, id);
       if (isUnattended) assertUnattendedEngine(existing.engine, allowAgy);
       if (typeof prompt !== 'string' || prompt.trim() === '') {
@@ -1173,7 +1240,7 @@ export function createStandaloneApi({
         goalId: existing.goalId ?? null,
         includeGoalContext: !existing.cliId,
       });
-      const opts = { dirs: resolved.dirs };
+      const opts = { dirs: resolved.dirs, author: author || (isUnattended ? 'system' : 'human') };
       if (queue != null) opts.queue = queue;
       if (resolved.note) opts.note = resolved.note;
       dispatchTurn(id, prompt, opts);
@@ -1321,7 +1388,7 @@ export function createStandaloneApi({
     },
 
     /** Formats structured question answers + message and sends them to the paused session, optionally setting `resumeAfter`. */
-    answerGoalPause: async (id, { answers = null, message = '', resumeAfter } = {}) => {
+    answerGoalPause: async (id, { answers = null, message = '', resumeAfter, author = null } = {}) => {
       const goal = requireGoal(db, id);
       if (isClosed(goal.status)) {
         throw new RelieApiError(`Goal #${goal.id} is closed`, 400);
@@ -1366,7 +1433,7 @@ export function createStandaloneApi({
         }
       }
 
-      await api.sendMessage(pause.sessionId, text);
+      await api.sendMessage(pause.sessionId, text, { author: author || 'human' });
 
       if (loop && nextState) {
         updateGoalLoopState(db, goal.id, { state: nextState });

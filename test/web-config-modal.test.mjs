@@ -905,6 +905,114 @@ describe('web/public/components/config-modal.mjs', () => {
     modal.close();
   });
 
+  it('supports goal/session count inputs and reopening a past retro from the past-retros list', async () => {
+    const doc = createMockDocument();
+    const state = sampleConfigData();
+    const requests = [];
+    const pastRetros = [
+      {
+        id: 77,
+        loopId: 1,
+        title: 'Retro: release',
+        status: 'ready',
+        summary: 'Found missing check',
+        createdAt: '2026-12-10T09:00:00Z',
+      },
+    ];
+
+    const modal = openConfigModal({
+      doc,
+      initialSection: 'loops',
+      retroPollMs: 0,
+      fetchJson: async (path, opts = {}) => {
+        const method = opts.method || 'GET';
+        requests.push({ method, path });
+        if (path === '/api/config') return structuredClone(state);
+        if (path.startsWith('/api/retros?')) return { retros: structuredClone(pastRetros) };
+        if (path === '/api/retros/77') {
+          return {
+            retro: { ...pastRetros[0], sessionId: 'sess-past-77' },
+            idle: true,
+            loop: structuredClone(state.loops[0]),
+            playbook: structuredClone(state.playbook),
+            analysis: {
+              gaps: [{ summary: 'No smoke test step', evidence: ['goal:5'] }],
+              bugs: [],
+              interventions: [{ summary: 'Manual rerun', evidence: ['turn:2'] }],
+            },
+            proposal: {
+              summary: 'Found missing check',
+              steps: state.loops[0].steps,
+              doneWhen: state.loops[0].doneWhen,
+              hardStops: state.loops[0].hardStops,
+              entries: { add: [], edit: [], retire: [] },
+            },
+          };
+        }
+        if (path === '/api/retros/78') {
+          return {
+            retro: { id: 78, loopId: 1, status: 'ready', sessionId: 'sess-new-78' },
+            idle: true,
+            loop: structuredClone(state.loops[0]),
+            playbook: structuredClone(state.playbook),
+            proposal: { summary: 'Fresh retro', entries: { add: [], edit: [], retire: [] } },
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      call: async (path, body, method = 'POST') => {
+        requests.push({ method, path, body });
+        if (method === 'POST' && path === '/api/retros') {
+          return { ok: true, retro: { id: 78, status: 'running' } };
+        }
+        throw new Error(`Unexpected call: ${method} ${path}`);
+      },
+    });
+
+    await modal.ready;
+    await flush();
+
+    // 1. Past-retros list is rendered and clicking Open reopens the retro modal with Gaps/Interventions
+    const openRetroBtn = findOne(
+      modal.elements.paneBody,
+      (n) => n.getAttribute('data-action') === 'open-retro' && n.getAttribute('data-retro-id') === '77',
+    );
+    assert.ok(openRetroBtn);
+    openRetroBtn.click();
+    await flush();
+
+    assert.equal(doc.body.childNodes.length, 2);
+    const reopenedText = collectText(doc.body.childNodes[1]);
+    assert.match(reopenedText, /No smoke test step/);
+    assert.match(reopenedText, /Manual rerun/);
+    findOne(doc.body.childNodes[1], (n) => hasClass(n, 'retro-discard')).click();
+    await flush();
+    assert.equal(doc.body.childNodes.length, 1);
+
+    // 2. Goal and session count inputs are sent on POST /api/retros
+    const goalsInput = findOne(modal.elements.paneBody, (n) => n.getAttribute('data-retro-field') === 'goals');
+    const sessionsInput = findOne(modal.elements.paneBody, (n) => n.getAttribute('data-retro-field') === 'maxSessions');
+    assert.ok(goalsInput);
+    assert.ok(sessionsInput);
+    goalsInput.value = '3';
+    goalsInput.dispatch('input');
+    sessionsInput.value = '6';
+    sessionsInput.dispatch('input');
+
+    findOne(
+      modal.elements.paneBody,
+      (n) => n.getAttribute('data-action') === 'run-retro' && n.getAttribute('data-item-key') === '1',
+    ).click();
+    await flush();
+
+    const startCall = requests.find((r) => r.method === 'POST' && r.path === '/api/retros');
+    assert.ok(startCall);
+    assert.equal(startCall.body.goals, 3);
+    assert.equal(startCall.body.maxSessions, 6);
+
+    modal.close();
+  });
+
   it('edits settings inline (enum select, string input, secret reveal/save/clear) and enforces read-only plans', async () => {
     const doc = createMockDocument();
     const state = sampleConfigData();

@@ -1,10 +1,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { createFixture } from './fixtures/schema.mjs';
 import { DEFAULT_HARD_STOPS } from '../src/domain/coordinator.mjs';
 import {
   applyRetro,
+  collectPendingRetros,
   collectRetro,
   retroWindow,
   startRetro,
@@ -24,8 +28,10 @@ import {
   getEntry,
   listEntries,
 } from '../src/infra/db/playbook.mjs';
+import { getSessionOrigins, recordSessionOrigin, recordTurnAuthor } from '../src/infra/db/provenance.mjs';
+import { listRetroDigests } from '../src/infra/db/retro-evidence.mjs';
 import { getRetro } from '../src/infra/db/retros.mjs';
-import { addTurn, createSession } from '../src/infra/db/sessions.mjs';
+import { addTurn, createSession, setStatus } from '../src/infra/db/sessions.mjs';
 
 const DEFAULT_STOP_LABELS = DEFAULT_HARD_STOPS.map((s) => s.label);
 
@@ -330,12 +336,11 @@ describe('app/retro', () => {
         assert.ok(prompt.includes(String(goalId)));
         assert.ok(prompt.includes('sess-work-1'));
 
-        // Transcripts and goal/session titles must NOT be leaked
-        assert.equal(prompt.includes('SECRET_GOAL_TITLE_NO_LEAK'), false);
-        assert.equal(prompt.includes('SECRET_SESSION_TITLE_NO_LEAK'), false);
-        assert.equal(prompt.includes('SECRET_TRANSCRIPT_NO_LEAK'), false);
+        // Session Digests included in prompt and persisted per retro in DB
+        assert.match(prompt, /## Session Digests/);
+        assert.ok(prompt.includes(`# Goal #${goalId}: SECRET_GOAL_TITLE_NO_LEAK`));
 
-        // Saved as running in retros table
+        // Saved as running in retros table with origin 'retro' and stored digests
         assert.equal(retro.status, 'running');
         assert.equal(retro.loopId, tpl.id);
         assert.equal(retro.project, 'relie-core');
@@ -343,6 +348,16 @@ describe('app/retro', () => {
         assert.deepEqual(retro.metrics.window.goalIds, [goalId]);
         assert.deepEqual(retro.metrics.window.sessionIds, ['sess-work-1']);
         assert.deepEqual(getRetro(db, retro.id), retro);
+
+        const origins = getSessionOrigins(db, ['sess-retro-1']);
+        assert.equal(origins.get('sess-retro-1')?.origin, 'retro');
+        assert.equal(origins.get('sess-retro-1')?.inferred, false);
+
+        const storedDigests = listRetroDigests(db, retro.id);
+        assert.equal(storedDigests.length, 1);
+        assert.equal(storedDigests[0].goalId, goalId);
+        assert.equal(storedDigests[0].alreadyReviewed, false);
+        assert.ok(storedDigests[0].digestText.includes(`# Goal #${goalId}`));
       } finally {
         db.close();
       }
@@ -370,7 +385,171 @@ describe('app/retro', () => {
             }),
           /did not return a session id/,
         );
+
+        await assert.rejects(
+          () =>
+            startRetro({
+              db,
+              api: { createSession: async () => ({ id: 's1' }) },
+              target: { goalId: 99999 },
+            }),
+          /Goal not found/,
+        );
       } finally {
+        db.close();
+      }
+    });
+
+    it('takes latest N goals from readRetroSettings (including reviewed ones, flagged), or only target.goalId, and attaches possibly related goal-less sessions', async () => {
+      const db = createFixture();
+      const ws = mkdtempSync(join(tmpdir(), 'retro-ws-'));
+      try {
+        ensureLoopsSchema(db);
+        writeFileSync(
+          join(ws, 'settings.json'),
+          JSON.stringify({ retroGoals: 2, retroMaxSessions: 10, retroMaxChars: 8000, retroIncludeRelated: true }),
+          'utf8',
+        );
+
+        const tpl = createLoopTemplate(db, {
+          name: 'settings-loop',
+          steps: ['plan'],
+          hardStops: [...DEFAULT_STOP_LABELS],
+          reviewedUntil: '2026-12-03T00:00:00Z',
+          now: '2026-12-01T00:00:00Z',
+        });
+
+        // gOldest: before reviewedUntil, excluded by limit=2
+        const gOldest = addGoal(db, { project: 'relie', title: 'Oldest goal', now: '2026-12-01T10:00:00Z' });
+        attachGoalLoop(db, { goalId: gOldest, templateId: tpl.id, now: '2026-12-01T10:00:00Z' });
+
+        // gReviewed: before reviewedUntil, included in latest 2 and flagged alreadyReviewed=true
+        const gReviewed = addGoal(db, { project: 'relie', title: 'Reviewed goal', now: '2026-12-02T10:00:00Z' });
+        attachGoalLoop(db, { goalId: gReviewed, templateId: tpl.id, now: '2026-12-02T10:00:00Z' });
+
+        // gNewest: after reviewedUntil, included and alreadyReviewed=false
+        const gNewest = addGoal(db, { project: 'relie', title: 'Newest goal', now: '2026-12-05T10:00:00Z' });
+        attachGoalLoop(db, { goalId: gNewest, templateId: tpl.id, now: '2026-12-05T10:00:00Z' });
+        createSession(db, {
+          id: 'sess-newest-1',
+          title: 'Goal work',
+          engine: 'claude',
+          project: 'relie',
+          goalId: gNewest,
+          now: '2026-12-05T11:00:00Z',
+        });
+        db.prepare('UPDATE sessions SET dirs = ?1 WHERE id = ?2').run(
+          JSON.stringify(['C:\\repo\\relie']),
+          'sess-newest-1',
+        );
+        const humanTurnId = addTurn(db, {
+          session: 'sess-newest-1',
+          role: 'user',
+          text: 'Please fix the flaky test',
+          now: '2026-12-05T11:01:00Z',
+        });
+        recordSessionOrigin(db, { sessionId: 'sess-newest-1', origin: 'user', now: '2026-12-05T11:00:00Z' });
+        recordTurnAuthor(db, { turnId: humanTurnId, author: 'human', now: '2026-12-05T11:01:00Z' });
+
+        // Goal-less sessions:
+        // 1. Same project + overlapping time -> possibly related
+        createSession(db, {
+          id: 'sess-rel-proj',
+          title: 'Ad-hoc project debug',
+          engine: 'claude',
+          project: 'relie',
+          goalId: null,
+          now: '2026-12-05T12:00:00Z',
+        });
+        // 2. Different project, same dirs + overlapping time -> possibly related
+        createSession(db, {
+          id: 'sess-rel-dirs',
+          title: 'Ad-hoc dir debug',
+          engine: 'claude',
+          project: 'other',
+          goalId: null,
+          now: '2026-12-05T12:30:00Z',
+        });
+        db.prepare('UPDATE sessions SET dirs = ?1 WHERE id = ?2').run(
+          JSON.stringify(['C:\\repo\\relie']),
+          'sess-rel-dirs',
+        );
+        // 3. Same project, outside time window (before goal created) -> NOT related
+        createSession(db, {
+          id: 'sess-unrelated-time',
+          title: 'Ancient debug',
+          engine: 'claude',
+          project: 'relie',
+          goalId: null,
+          now: '2026-11-01T10:00:00Z',
+        });
+        // 4. Different project & dirs -> NOT related
+        createSession(db, {
+          id: 'sess-unrelated-proj',
+          title: 'Other project debug',
+          engine: 'claude',
+          project: 'unrelated',
+          goalId: null,
+          now: '2026-12-05T12:00:00Z',
+        });
+
+        let seq = 0;
+        const prompts = [];
+        const api = {
+          createSession: async ({ prompt, project }) => {
+            prompts.push(prompt);
+            seq += 1;
+            const id = `sess-retro-settings-${seq}`;
+            createSession(db, { id, title: 'Retro', engine: 'claude', project });
+            return { id, project };
+          },
+        };
+
+        // 1. Latest N (retroGoals = 2) includes gNewest (unreviewed) and gReviewed (flagged)
+        const rLatest = await startRetro({
+          db,
+          api,
+          target: { loopId: tpl.id, project: 'relie' },
+          workspace: ws,
+          now: '2026-12-06T00:00:00Z',
+        });
+
+        assert.deepEqual(rLatest.metrics.window.goalIds, [gNewest, gReviewed]);
+        assert.equal(rLatest.metrics.window.goals[0].alreadyReviewed, false);
+        assert.equal(rLatest.metrics.window.goals[1].alreadyReviewed, true);
+
+        const digestsLatest = listRetroDigests(db, rLatest.id);
+        assert.equal(digestsLatest.length, 2);
+        assert.equal(digestsLatest[0].goalId, gNewest);
+        assert.equal(digestsLatest[0].alreadyReviewed, false);
+        assert.equal(digestsLatest[1].goalId, gReviewed);
+        assert.equal(digestsLatest[1].alreadyReviewed, true);
+        assert.match(digestsLatest[1].digestText, /\[already reviewed\]/);
+
+        // Related goal-less sessions attached to gNewest digest
+        const relatedIds = digestsLatest[0].digest.related.map((r) => r.id);
+        assert.ok(relatedIds.includes('sess-rel-proj'));
+        assert.ok(relatedIds.includes('sess-rel-dirs'));
+        assert.equal(relatedIds.includes('sess-unrelated-time'), false);
+        assert.equal(relatedIds.includes('sess-unrelated-proj'), false);
+        assert.ok(digestsLatest[0].digest.related.every((r) => r.relation.includes('possibly related')));
+        assert.match(prompts[0], /possibly related/);
+        assert.match(prompts[0], /Please fix the flaky test/);
+
+        // 2. target.goalId selects ONLY that single goal
+        const rSingle = await startRetro({
+          db,
+          api,
+          target: { goalId: gOldest, project: 'relie' },
+          workspace: ws,
+          now: '2026-12-06T01:00:00Z',
+        });
+        assert.deepEqual(rSingle.metrics.window.goalIds, [gOldest]);
+        const digestsSingle = listRetroDigests(db, rSingle.id);
+        assert.equal(digestsSingle.length, 1);
+        assert.equal(digestsSingle[0].goalId, gOldest);
+      } finally {
+        rmSync(ws, { recursive: true, force: true });
         db.close();
       }
     });
@@ -510,6 +689,77 @@ describe('app/retro', () => {
         db.close();
       }
     });
+
+    it('saves <loop-analysis>, accepts valid no-changes <loop-revision>, and collectPendingRetros skips running sessions', async () => {
+      const db = createFixture();
+      try {
+        ensureLoopsSchema(db);
+        const tpl = createLoopTemplate(db, {
+          name: 'analysis-loop',
+          steps: ['plan'],
+          hardStops: [...DEFAULT_STOP_LABELS],
+          now: '2026-12-01T00:00:00Z',
+        });
+
+        let seq = 0;
+        const api = {
+          createSession: async () => {
+            seq += 1;
+            const id = `sess-pending-${seq}`;
+            createSession(db, { id, title: 'Retro', engine: 'claude', project: 'relie' });
+            return { id, project: 'relie' };
+          },
+        };
+
+        // rDone: session is idle with <loop-analysis> and no-changes <loop-revision>
+        const rDone = await startRetro({ db, api, target: { loopId: tpl.id } });
+        addTurn(db, {
+          session: rDone.sessionId,
+          role: 'assistant',
+          text: [
+            '<loop-analysis>',
+            JSON.stringify({
+              gaps: [],
+              bugs: [{ summary: 'Flaky timeout', evidence: [{ sessionId: 's-1', turn: 2 }] }],
+              interventions: [],
+              wentWell: [{ summary: 'Clean test run', evidence: [{ sessionId: 's-2', turn: 4 }] }],
+            }),
+            '</loop-analysis>',
+            '<loop-revision>',
+            JSON.stringify({
+              summary: 'No template or playbook changes warranted',
+              entries: { add: [], edit: [], retire: [] },
+              changes: [],
+            }),
+            '</loop-revision>',
+          ].join('\n'),
+        });
+
+        // rStillRunning: session is still running -> collectPendingRetros must skip it
+        const rStillRunning = await startRetro({ db, api, target: { loopId: tpl.id } });
+        setStatus(db, rStillRunning.sessionId, 'running');
+
+        const collectedList = collectPendingRetros(db, { now: '2026-12-06T05:00:00Z' });
+        assert.equal(collectedList.length, 1);
+        assert.equal(collectedList[0].id, rDone.id);
+        assert.equal(collectedList[0].status, 'ready');
+        assert.deepEqual(collectedList[0].actionItems, []);
+        assert.equal(collectedList[0].wentWell.length, 1);
+        assert.equal(collectedList[0].wentWell[0].summary, 'Clean test run');
+        assert.equal(collectedList[0].metrics.analysis.bugs.length, 1);
+        assert.equal(collectedList[0].metrics.analysis.bugs[0].summary, 'Flaky timeout');
+
+        // rStillRunning remains running
+        assert.equal(getRetro(db, rStillRunning.id).status, 'running');
+
+        // Applying a no-changes retro succeeds cleanly
+        const appliedNoChanges = applyRetro(db, rDone.id, true);
+        assert.equal(appliedNoChanges.status, 'applied');
+        assert.deepEqual(appliedNoChanges.metrics.applied.playbookChanges, []);
+      } finally {
+        db.close();
+      }
+    });
   });
 
   describe('applyRetro', () => {
@@ -638,6 +888,25 @@ describe('app/retro', () => {
         assert.equal(applied.metrics.applied.addedIds.length, 1);
         assert.deepEqual(applied.metrics.applied.editedIds, [eEditKeep.id]);
         assert.deepEqual(applied.metrics.applied.retiredIds, [eRetireKeep.id]);
+
+        // Verify before/after snapshots for each playbook change
+        const pbChanges = applied.metrics.applied.playbookChanges;
+        assert.equal(pbChanges.length, 3);
+        const retireChange = pbChanges.find((c) => c.op === 'retire');
+        assert.equal(retireChange.id, eRetireKeep.id);
+        assert.equal(retireChange.before.status, 'active');
+        assert.equal(retireChange.after.status, 'retired');
+        assert.equal(retireChange.after.retiredReason, 'Obsolete');
+
+        const editChange = pbChanges.find((c) => c.op === 'edit');
+        assert.equal(editChange.id, eEditKeep.id);
+        assert.equal(editChange.before.body, 'Old body 1');
+        assert.equal(editChange.after.body, 'New body 1');
+
+        const addChange = pbChanges.find((c) => c.op === 'add');
+        assert.equal(addChange.id, applied.metrics.applied.addedIds[0]);
+        assert.equal(addChange.before, null);
+        assert.equal(addChange.after.title, 'Add A (accept)');
 
         // Verify template updated selectively + reviewedUntil set
         const updatedTpl = getLoopTemplate(db, tpl.id);
