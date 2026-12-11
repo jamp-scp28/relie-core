@@ -397,8 +397,9 @@ describe('CLI loop commands', () => {
       assert.deepEqual(retroPayload.window.sessionIds, ['s-3', 's-2']);
       assert.equal(retroPayload.retro.metrics.settings.retroGoals, 2);
       assert.equal(retroPayload.retro.metrics.settings.retroMaxSessions, 10);
-      assert.ok(capturedPrompt.includes('relie goal show <id>'));
-      assert.ok(capturedPrompt.includes('relie session <id> --full'));
+      // `relie` is not on PATH for the retro agent, so the prompt carries the full node command.
+      assert.match(capturedPrompt, /relie\.mjs" goal show <id>/);
+      assert.match(capturedPrompt, /relie\.mjs" session <id> --full/);
 
       const retroId = retroPayload.retro.id;
       assert.equal(getRetro(db, retroId).status, 'ready');

@@ -34,7 +34,8 @@ describe('domain/retro-digest', () => {
       events: [
         { id: 1, at: '2026-12-11T10:00:00Z', kind: 'session', sessionId: 's-1', data: 'launched coordinator' },
         { id: 2, at: '2026-12-11T10:05:00Z', kind: 'note', data: 'autopilot started: loop' },
-        { id: 3, at: '2026-12-11T10:10:00Z', kind: 'note', data: 'please keep backward compat' },
+        { id: 3, at: '2026-12-11T10:10:00Z', kind: 'note', data: 'Resume instructions: please keep backward compat' },
+        { id: 7, at: '2026-12-11T10:30:00Z', kind: 'note', data: 'merged batch #5 into main' },
         { id: 4, at: '2026-12-11T10:15:00Z', kind: 'resume', sessionId: 's-2', data: 'resumed after fixing lint' },
         { id: 5, at: '2026-12-11T10:20:00Z', kind: 'retry', sessionId: 's-3', data: 'retrying flaky test' },
         { id: 6, at: '2026-12-11T10:25:00Z', kind: 'conflict', sessionId: 's-4', data: 'merge conflict in src/app.mjs' },
@@ -103,9 +104,10 @@ describe('domain/retro-digest', () => {
     assert.equal(digest.launches.events, 1);
     assert.deepEqual(digest.launches.byOrigin, { coordinator: 1, worker: 1 });
 
-    // Human interventions: event note #3 (not autopilot started), event resume #4, turn #3 (not coordinator turn #1)
+    // Human interventions: resume-instructions note #3 and turn #3 only; batch bookkeeping notes are not the human
     assert.ok(digest.humanInterventions.some((h) => h.text.includes('please keep backward compat')));
     assert.ok(digest.humanInterventions.some((h) => h.text.includes('Wait, check settings.mjs too')));
+    assert.equal(digest.humanInterventions.some((h) => h.text.includes('merged batch')), false);
     assert.equal(
       digest.humanInterventions.some((h) => h.text.includes('autopilot started')),
       false,

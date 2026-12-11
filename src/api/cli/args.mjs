@@ -49,7 +49,7 @@ Commands:
   job list|add|approve|pause|resume|rm   Manage scheduled background jobs
   loop list|show|add|edit|rm|attach <goalId> <loop>|retro <loop> [--goals N] [--sessions N] [--limit N]|retro-apply <retroId> [--all]|revisions <loop>|restore <loop> <rev>
                                          Manage loop templates, retros, revisions, and goal loops
-  retro list|show <id>|evidence <id>|goal <goalId>
+  retro list|show <id>|evidence <id>|goal <goalId>|run [--goal <id>|--loop <l>|--project <p>] [--goals N] [--sessions N]|apply <id> [--all]
                                          Inspect loop retrospectives and evidence digests
   playbook list|add|edit|retire          Manage playbook rules and pitfalls
   postmortem list|add|edit|evaluate|rm   Alias for playbook (writes to Playbook)

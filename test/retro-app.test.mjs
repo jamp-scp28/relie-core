@@ -326,7 +326,7 @@ describe('app/retro', () => {
 
         // Skill text included without YAML frontmatter
         assert.match(prompt, /## Retro Skill/);
-        assert.match(prompt, /Inspect IDs On Demand/);
+        assert.match(prompt, /Start From The Digests/);
         assert.equal(prompt.includes('---\nname: loop-retro'), false);
 
         // Template, playbook entry, and window IDs included

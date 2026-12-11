@@ -16,30 +16,24 @@ const NON_HUMAN_AUTHORS = new Set(['system', 'coordinator', 'autopilot', 'agent'
 const HUMAN_ORIGINS = new Set(['human', 'manual', 'user', 'interactive']);
 const HIGH_VALUE_ORIGINS = new Set(['coordinator', 'review', 'retro', 'batch', 'autopilot']);
 const LAUNCH_EVENT_KINDS = new Set(['session', 'launch', 'launched', 'started', 'autopilot', 'step_start', 'batch_start']);
-const HUMAN_EVENT_KINDS = new Set([
-  'note',
-  'human',
-  'intervention',
-  'approval',
-  'approved',
-  'pause',
-  'paused',
-  'resume',
-  'resumed',
-  'override',
-  'reopen',
-]);
+// Goal events written by the human. Plain notes are NOT here: most are batch/autopilot bookkeeping.
+const HUMAN_EVENT_KINDS = new Set(['human', 'intervention', 'approval', 'approved', 'override', 'reopen']);
 const RESUME_EVENT_KINDS = new Set(['resume', 'resumed', 'handoff', 'handover']);
+// Notes/status events that record a human resuming a paused goal.
+const HUMAN_EVENT_TEXT_RE = /^\s*resume instructions:|\bresumed by (?:user|human)\b/i;
+// Prompts written by Relie itself, never typed by the human (used when a turn has no recorded author).
+const MACHINE_PROMPT_RE = /^\s*(?:you are (?:the goal loop coordinator|running a loop retrospective)|work on goal #)/i;
+const INFERRED_HUMAN_ORIGINS = new Set(['unknown', 'followup']);
 const ERROR_EVENT_KINDS = new Set(['error', 'failed', 'failure', 'crash', 'timeout']);
 const RETRY_EVENT_KINDS = new Set(['retry', 'retrying']);
 
 const AUTOPILOT_LOG_NOTE_RE = /^autopilot (?:started|paused):/i;
-const RESUME_TEXT_RE = /\b(?:resumed by human|resume[-_\s]?note|handoff|handover)\b|<resume-note>|##\s*resume\b/i;
-const RESUME_EVENT_TEXT_RE = /\bresum(?:e|ed|ing)\b|\bhand(?:off|over)\b/i;
-const HUMAN_TEXT_RE = /\bresumed by human\b|<human-reply>|\bhuman approved\b/i;
-const ERROR_TEXT_RE = /\b(?:error|exception|fatal|failed|enoent|typeerror|syntaxerror|referenceerror)\b|exit code [1-9]\d*/i;
-const RETRY_TEXT_RE = /\bretr(?:y|ied|ying)\b|"action"\s*:\s*"retry"/i;
-const CONFLICT_TEXT_RE = /\b(?:merge|rebase|worktree|file)\s+conflict\b|CONFLICT\s*\(/i;
+// Anchored on purpose: free-text keyword matching flagged ordinary assistant prose as errors/conflicts/resumes.
+const RESUME_TEXT_RE = /^\s*(?:<resume-note>|resume instructions:|resume note\b)/i;
+const RESUME_EVENT_TEXT_RE = HUMAN_EVENT_TEXT_RE;
+const HUMAN_TEXT_RE = /^\s*<human-reply>/i;
+const ERROR_TURN_RE = /^\s*\[(?:error|permission denied)\]/i;
+const CONFLICT_TEXT_RE = /\b(?:merge|rebase|worktree|file)\s+conflicts?\b|CONFLICT\s*\(/i;
 
 function cleanString(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -68,42 +62,34 @@ function lowerToken(value) {
   return cleanString(value).toLowerCase();
 }
 
-function isHumanTurn(turn, sessionOrigin) {
+/** Returns 'confirmed' (recorded author), 'inferred' (unrecorded author, plausibly typed by the human) or null. */
+function humanTurnKind(turn, sessionOrigin) {
   const author = lowerToken(turn?.author);
   const role = lowerToken(turn?.role);
   const text = cleanString(turn?.text);
 
-  if (HUMAN_AUTHORS.has(author) || role === 'human') return true;
-  if (author && NON_HUMAN_AUTHORS.has(author)) return false;
-  if (role === 'user') {
-    if (HUMAN_ORIGINS.has(sessionOrigin)) return true;
-    if (HUMAN_TEXT_RE.test(text)) return true;
-  }
-  return false;
+  if (HUMAN_AUTHORS.has(author) || role === 'human') return 'confirmed';
+  if (author && NON_HUMAN_AUTHORS.has(author)) return null;
+  if (role !== 'user') return null;
+  if (HUMAN_TEXT_RE.test(text)) return 'confirmed';
+  if (MACHINE_PROMPT_RE.test(text)) return null;
+  if (HUMAN_ORIGINS.has(sessionOrigin)) return 'confirmed';
+  if (INFERRED_HUMAN_ORIGINS.has(sessionOrigin)) return 'inferred';
+  return null;
 }
 
 function isErrorTurn(turn) {
   const author = lowerToken(turn?.author);
   const role = lowerToken(turn?.role);
-  const text = cleanString(turn?.text);
   if (role === 'error' || author === 'error' || cleanString(turn?.error)) return true;
-  return ERROR_TEXT_RE.test(text);
+  return role === 'assistant' && ERROR_TURN_RE.test(cleanString(turn?.text));
 }
 
 function isResumeTurn(turn) {
   const role = lowerToken(turn?.role);
   const kind = lowerToken(turn?.kind);
-  const text = cleanString(turn?.text);
   if (role === 'resume' || kind === 'resume') return true;
-  return RESUME_TEXT_RE.test(text);
-}
-
-function isRetryTurn(turn) {
-  return RETRY_TEXT_RE.test(cleanString(turn?.text));
-}
-
-function isConflictTurn(turn) {
-  return CONFLICT_TEXT_RE.test(cleanString(turn?.text));
+  return role === 'user' && RESUME_TEXT_RE.test(cleanString(turn?.text));
 }
 
 function dedupePush(list, seen, key, item) {
@@ -251,7 +237,10 @@ export function buildGoalDigest(
       launchEvents += 1;
     }
 
-    if (HUMAN_EVENT_KINDS.has(kind) && !(kind === 'note' && AUTOPILOT_LOG_NOTE_RE.test(data))) {
+    if (
+      (HUMAN_EVENT_KINDS.has(kind) || ((kind === 'note' || kind === 'status') && HUMAN_EVENT_TEXT_RE.test(data))) &&
+      !(kind === 'note' && AUTOPILOT_LOG_NOTE_RE.test(data))
+    ) {
       const summary = oneLine(data || kind, 200);
       dedupePush(humanInterventions, humanSeen, `event:${evId ?? `${kind}:${summary}`}`, {
         source: 'event',
@@ -260,6 +249,7 @@ export function buildGoalDigest(
         sessionId,
         at,
         text: summary,
+        confirmed: true,
       });
     }
 
@@ -276,7 +266,7 @@ export function buildGoalDigest(
       }
     }
 
-    if (ERROR_EVENT_KINDS.has(kind) || (kind !== 'note' && ERROR_TEXT_RE.test(data))) {
+    if (ERROR_EVENT_KINDS.has(kind)) {
       const summary = oneLine(data || kind, 200);
       dedupePush(errors, errorSeen, `event:${summary}`, {
         source: 'event',
@@ -287,7 +277,7 @@ export function buildGoalDigest(
       });
     }
 
-    if (RETRY_EVENT_KINDS.has(kind) || RETRY_TEXT_RE.test(data)) {
+    if (RETRY_EVENT_KINDS.has(kind)) {
       retryTotal += 1;
       retryItems.push({
         source: 'event',
@@ -298,7 +288,7 @@ export function buildGoalDigest(
       });
     }
 
-    if (kind === 'conflict' || /\bconflict\b/i.test(data)) {
+    if (kind === 'conflict') {
       const summary = oneLine(data || kind, 200);
       dedupePush(conflicts, conflictSeen, `event:${summary}`, {
         source: 'event',
@@ -494,6 +484,24 @@ export function buildGoalDigest(
     };
   });
 
+  // Sessions tied to failed/conflicted batch tasks and reviews carry those signals structurally.
+  const sessionTaskErrors = new Set();
+  const sessionTaskConflicts = new Set();
+  for (const t of allTasks) {
+    const sid = t.sessionId ?? t.session_id;
+    if (!sid) continue;
+    const st = lowerToken(t.status);
+    const err = cleanString(t.error);
+    if (st === 'conflict' || CONFLICT_TEXT_RE.test(err)) sessionTaskConflicts.add(sid);
+    else if (st === 'failed') sessionTaskErrors.add(sid);
+  }
+  for (const r of allReviews) {
+    const sid = r.sessionId ?? r.session_id;
+    if (sid && (lowerToken(r.status) === 'failed' || REJECT_VERDICTS.has(lowerToken(r.verdict)))) {
+      sessionTaskErrors.add(sid);
+    }
+  }
+
   // 4. Sessions & Turns (score for high-signal ordering)
   const scoredSessions = sessionList.map((s, index) => {
     const id = s.id ?? null;
@@ -510,10 +518,11 @@ export function buildGoalDigest(
 
     const signals = new Set();
     let hasHumanTurn = false;
-    let hasError = ERROR_STATUSES.has(status) || Boolean(sessionErr);
+    let hasError = ERROR_STATUSES.has(status) || Boolean(sessionErr) || sessionTaskErrors.has(id);
     let hasResume = Boolean(sessionResume);
     let hasRetry = origin === 'retry' || nonNegInt(s.retries, 0) > 0 || s.retryOf != null;
-    let hasConflict = CONFLICT_TEXT_RE.test(sessionErr);
+    let hasConflict = CONFLICT_TEXT_RE.test(sessionErr) || sessionTaskConflicts.has(id);
+    let hasInferredHuman = false;
 
     if (sessionErr) {
       dedupePush(errors, errorSeen, `session:${id}:${sessionErr}`, {
@@ -559,14 +568,17 @@ export function buildGoalDigest(
       const author = cleanString(t.author) || null;
       const role = cleanString(t.role) || 'unknown';
 
-      if (isHumanTurn(t, origin)) {
-        hasHumanTurn = true;
-        turnSignals.push('human');
+      const humanKind = humanTurnKind(t, origin);
+      if (humanKind) {
+        if (humanKind === 'confirmed') hasHumanTurn = true;
+        else hasInferredHuman = true;
+        turnSignals.push(humanKind === 'confirmed' ? 'human' : 'human?');
         dedupePush(humanInterventions, humanSeen, `turn:${id}:${t.id ?? text}`, {
           source: 'turn',
           sessionId: id,
           turnId: t.id ?? null,
-          text: oneLine(text, 200),
+          text: oneLine(text, 240),
+          confirmed: humanKind === 'confirmed',
         });
       }
       if (isErrorTurn(t)) {
@@ -590,20 +602,6 @@ export function buildGoalDigest(
           text: oneLine(text, 200),
         });
       }
-      if (isRetryTurn(t)) {
-        hasRetry = true;
-        turnSignals.push('retry');
-      }
-      if (isConflictTurn(t)) {
-        hasConflict = true;
-        turnSignals.push('conflict');
-        dedupePush(conflicts, conflictSeen, `turn:${id}:${t.id ?? text}`, {
-          source: 'turn',
-          id: t.id ?? null,
-          sessionId: id,
-          text: oneLine(text, 200),
-        });
-      }
 
       return {
         id: t.id ?? null,
@@ -619,6 +617,7 @@ export function buildGoalDigest(
         source: 'session',
         sessionId: id,
         text: oneLine(title || `human session ${id}`, 200),
+        confirmed: true,
       });
     }
 
@@ -634,6 +633,9 @@ export function buildGoalDigest(
     if (hasHumanTurn || HUMAN_ORIGINS.has(origin)) {
       signals.add('human');
       score += 40;
+    } else if (hasInferredHuman) {
+      signals.add('human?');
+      score += 25;
     }
     if (hasResume) {
       signals.add('resume');
@@ -768,7 +770,7 @@ function renderSections(digest, { maxTurnExcerpt = 220, maxListItems = 12, maxTu
   const summaryLines = [
     '## Summary',
     `- Launches: sessions=${launches.sessions ?? 0}${originStr ? ` (${originStr})` : ''}, batches=${launches.batches ?? 0}, stepAttempts=${launches.stepAttempts ?? 0}`,
-    `- Signals: humanInterventions=${asArray(d.humanInterventions).length}, resumeNotes=${asArray(d.resumeNotes).length}, errors=${asArray(d.errors).length}, retries=${d.retries?.total ?? 0}, conflicts=${asArray(d.conflicts).length}`,
+    `- Signals: humanInterventions=${asArray(d.humanInterventions).length} (confirmed ${asArray(d.humanInterventions).filter((i) => i.confirmed).length}), resumeNotes=${asArray(d.resumeNotes).length}, errors=${asArray(d.errors).length}, retries=${d.retries?.total ?? 0}, conflicts=${asArray(d.conflicts).length}`,
     `- Sessions: kept=${counts.keptSessions ?? asArray(d.sessions).length}, omitted=${d.omittedSessions ?? counts.omittedSessions ?? 0}`,
   ];
   sections.push(summaryLines.join('\n'));
@@ -777,9 +779,11 @@ function renderSections(digest, { maxTurnExcerpt = 220, maxListItems = 12, maxTu
   const interventions = asArray(d.humanInterventions);
   if (interventions.length > 0) {
     const lines = ['## Human Interventions'];
-    for (const item of interventions.slice(0, maxListItems)) {
+    const ordered = [...interventions.filter((i) => i.confirmed), ...interventions.filter((i) => !i.confirmed)];
+    for (const item of ordered.slice(0, maxListItems)) {
       const ref = item.sessionId ? ` [${item.sessionId}]` : '';
-      lines.push(`- (${item.source}${ref}) ${oneLine(item.text, 200)}`);
+      const maybe = item.confirmed ? '' : ' probably-human';
+      lines.push(`- (${item.source}${maybe}${ref}) ${oneLine(item.text, 200)}`);
     }
     if (interventions.length > maxListItems) {
       lines.push(`- ... and ${interventions.length - maxListItems} more`);
@@ -871,10 +875,18 @@ function renderSections(digest, { maxTurnExcerpt = 220, maxListItems = 12, maxTu
   const omitted = d.omittedSessions ?? counts.omittedSessions ?? 0;
   if (sessions.length > 0 || omitted > 0) {
     const lines = ['## Sessions'];
+    const goalTitle = cleanString(g?.title);
+    // Interactive sessions are usually titled after the goal; show what was actually asked instead.
+    const labelFor = (s) => {
+      const title = cleanString(s.title);
+      if (title && title !== goalTitle) return oneLine(title, 80);
+      const first = asArray(s.turns).find((t) => t.role === 'user' && cleanString(t.text));
+      return first ? oneLine(first.text, 80) : title ? oneLine(title, 80) : '';
+    };
     for (const s of sessions) {
       const sigPart = asArray(s.signals).length > 0 ? ` [${s.signals.join(',')}]` : '';
       lines.push(
-        `- session ${s.id ?? '(no-id)'} (origin=${s.origin}, status=${s.status}, turns=${s.turnCount ?? asArray(s.turns).length})${sigPart}${s.title ? `: ${oneLine(s.title, 80)}` : ''}`,
+        `- session ${s.id ?? '(no-id)'} (origin=${s.origin}, status=${s.status}, turns=${s.turnCount ?? asArray(s.turns).length})${sigPart}${labelFor(s) ? `: ${labelFor(s)}` : ''}`,
       );
       if (maxTurnsPerSession > 0) {
         const picked = pickHighSignalTurns(s.turns, maxTurnsPerSession);

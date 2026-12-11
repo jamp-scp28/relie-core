@@ -20,13 +20,13 @@ export const LOOP_RETRO_INSTRUCTIONS = `# Loop Retrospective (\`/loop-retro\`)
 
 Review recent executions of a loop template and propose targeted, evidence-backed revisions to the template and its playbook entries.
 
-## 1. Inspect IDs On Demand (Never Expect Inline Transcripts)
+## 1. Start From The Digests, Then Inspect On Demand
 
-The retrospective prompt provides **goal IDs and session IDs only**—session transcripts are intentionally omitted to keep context focused.
+The retrospective prompt contains a **digest per goal** (launches by origin, human interventions, resume notes, errors, conflicts, and the highest-signal sessions) plus the IDs of the sessions it kept. Full transcripts are intentionally omitted. Interventions marked \`probably-human\` come from sessions where the author was not recorded; treat them as likely, not certain.
 
 When you need to verify what happened in a run:
-- Inspect a goal and its events: \`relie goal show <id>\` (or \`relie goal show <id> --json\`)
-- Inspect a session and its turns: \`relie session <id> --full\` (or \`relie session <id> --full --json\`)
+- Inspect a goal, its events and its sessions with the \`goal show <id>\` command listed in the Observation Window (add \`--json\` for structured output)
+- Read full session turns with the \`session <id> --full\` command listed in the Observation Window
 
 Focus on sessions that failed, paused on unexpected hard stops, retried repeatedly, or drifted from \`doneWhen\`.
 
@@ -375,7 +375,7 @@ function formatWindowSection(window, cliCommand = 'relie') {
   const { goalIds, sessionIds } = extractWindowIds(window);
   const lines = [
     '## Observation Window',
-    'Only goal and session IDs are listed here; session transcripts are omitted.',
+    'Only the kept sessions are listed (each digest says how many were omitted); transcripts are omitted.',
     'Inspect specific records on demand with:',
     `- \`${cli} goal show <id>\``,
     `- \`${cli} session <id> --full\``,
@@ -390,6 +390,7 @@ function formatWindowSection(window, cliCommand = 'relie') {
     if (window.to) meta.push(`to=${String(window.to).trim()}`);
     if (window.limit != null) meta.push(`limit=${window.limit}`);
     if (window.days != null) meta.push(`days=${window.days}`);
+    if (window.omittedSessions) meta.push(`omittedSessions=${window.omittedSessions}`);
     if (meta.length > 0) {
       lines.push(`- window: ${meta.join(', ')}`);
     }

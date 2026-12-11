@@ -8,6 +8,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   LOOP_RETRO_INSTRUCTIONS,
@@ -46,6 +47,9 @@ import {
 } from '../infra/db/retros.mjs';
 import { getSession, getTurns } from '../infra/db/sessions.mjs';
 import { skillBody } from './turn-note.mjs';
+
+/** Command the retro agent runs to read goals/sessions. `relie` is usually not on PATH, so use this install's entry point. */
+export const DEFAULT_RETRO_CLI = `node "${fileURLToPath(new URL('../../bin/relie.mjs', import.meta.url))}"`;
 
 /** Optional workspace override for the built-in retro instructions. */
 const WORKSPACE_RETRO_SKILL_REL = join('plugins', 'loops', 'skills', 'loop-retro', 'SKILL.md');
@@ -487,7 +491,7 @@ export async function startRetro({
   maxSessions: maxSessionsOpt,
   maxChars: maxCharsOpt,
   includeRelated: includeRelatedOpt,
-  cliCommand = 'relie',
+  cliCommand = DEFAULT_RETRO_CLI,
   skillPath,
   workspace,
   now = new Date().toISOString(),
@@ -590,11 +594,26 @@ export async function startRetro({
     });
   }
 
+  // The prompt lists only the sessions each digest kept; the full window stays in the stored metrics.
+  const promptWindow = (() => {
+    if (digestEntries.length === 0) return window;
+    const keptByGoal = new Map(
+      digestEntries.map((d) => [d.goalId, (d.digest?.sessions ?? []).map((s) => s.id).filter(Boolean)]),
+    );
+    const goals = window.goals.map((g) => ({ ...g, sessionIds: keptByGoal.get(g.id) ?? [] }));
+    return {
+      ...window,
+      goals,
+      sessionIds: goals.flatMap((g) => g.sessionIds),
+      omittedSessions: digestEntries.reduce((n, d) => n + (d.digest?.omittedSessions ?? 0), 0),
+    };
+  })();
+
   const prompt = buildRetroPrompt({
     target: promptTarget,
     template,
     entries,
-    window,
+    window: promptWindow,
     digests: digestEntries.map((d) => d.digestText),
     cliCommand,
     skillText,

@@ -543,8 +543,8 @@ describe('domain/retro', () => {
       const body = LOOP_RETRO_INSTRUCTIONS;
 
       assert.doesNotMatch(body, /^---/);
-      assert.ok(body.includes('relie goal show <id>'));
-      assert.ok(body.includes('relie session <id> --full'));
+      assert.ok(body.includes('goal show <id>'));
+      assert.ok(body.includes('session <id> --full'));
       assert.ok(body.includes('<loop-analysis>'));
       assert.ok(body.includes('<loop-revision>'));
 

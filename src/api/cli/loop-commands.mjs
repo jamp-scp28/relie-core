@@ -35,7 +35,7 @@ import { formatRetro, formatRetroEvidence, formatRetros } from './format.mjs';
 const LOOP_USAGE =
   'Usage: relie loop list|show <id|name>|add <name>|edit <id|name>|rm <id|name>|attach <goalId> <loop>|retro <loop> [--goals N] [--sessions N] [--limit N]|retro-apply <retroId> [--all]|revisions <loop>|restore <loop> <rev>';
 const RETRO_USAGE =
-  'Usage: relie retro list|show <id>|evidence <id>|goal <goalId>';
+  'Usage: relie retro list|show <id>|evidence <id>|goal <goalId>|run [--goal <id>|--loop <loop>|--project <name>] [--goals N] [--sessions N]|apply <id> [--all]';
 const PLAYBOOK_USAGE =
   'Usage: relie playbook list|add <title>|edit <id>|retire <id>';
 const POSTMORTEM_USAGE =
@@ -583,7 +583,7 @@ export async function handleLoop(db, positionals, values = {}, json = false, ctx
  * Handles `relie retro <subcommand>` CLI commands.
  * Always calls `collectPendingRetros(db)` first.
  */
-export function handleRetro(db, positionals, values = {}, json = false) {
+export async function handleRetro(db, positionals, values = {}, json = false, ctx = {}) {
   const sub = positionals[1];
   if (!sub) {
     throw new CliError(RETRO_USAGE);
@@ -624,6 +624,68 @@ export function handleRetro(db, positionals, values = {}, json = false) {
     return json
       ? JSON.stringify(digests, null, 2) + '\n'
       : formatRetroEvidence(digests, retro.id);
+  }
+
+  if (sub === 'run') {
+    const limit =
+      values.goals !== undefined
+        ? parsePositiveInt(values.goals, 'goals')
+        : values.limit !== undefined
+          ? parsePositiveInt(values.limit, 'limit')
+          : undefined;
+    const maxSessions =
+      values.sessions !== undefined ? parsePositiveInt(values.sessions, 'sessions') : undefined;
+
+    const target = {};
+    if (values.goal !== undefined) target.goalId = parsePositiveInt(values.goal, 'goal id');
+    if (values.loop !== undefined) {
+      const loop = requireLoop(db, values.loop, 'Usage: relie retro run --loop <loop>');
+      target.loopId = loop.id;
+    }
+    if (values.project !== undefined) target.project = String(values.project);
+    if (target.goalId !== undefined && target.loopId === undefined) {
+      const goal = getGoal(db, target.goalId);
+      if (!goal) throw new CliError(`Goal #${target.goalId} not found`);
+      if (target.project === undefined && goal.project) target.project = goal.project;
+    }
+
+    const api = await resolveRetroApi(db, values, ctx);
+    let retro;
+    try {
+      retro = await startRetro({ db, api, target, limit, maxSessions, workspace: ctx.workspace });
+    } catch (err) {
+      throw new CliError(err.message);
+    }
+    if (api.isStandalone && typeof api.whenIdle === 'function') {
+      await api.whenIdle();
+    }
+    if (retro.sessionId) {
+      const session = getSession(db, retro.sessionId);
+      if (!session || session.status !== 'running') {
+        retro = collectRetro(db, retro.id) ?? retro;
+      }
+    }
+    const loop = retro.loopId != null ? getLoopTemplate(db, retro.loopId) : null;
+    const payload = { retro, proposal: retro.metrics?.proposal ?? null, analysis: retro.metrics?.analysis ?? null };
+    return json
+      ? JSON.stringify(payload, null, 2) + '\n'
+      : formatRetroResult({ retro, loop }).replace(/relie loop retro-apply/, 'relie retro apply');
+  }
+
+  if (sub === 'apply') {
+    if (!positionals[2]) throw new CliError('Usage: relie retro apply <id> [--all]');
+    const id = parsePositiveInt(positionals[2], 'retro id');
+    if (!getRetro(db, id)) throw new CliError(`Retro #${id} not found`);
+    let applied;
+    try {
+      applied = applyRetro(db, id, values.all ? true : { steps: true, doneWhen: true, hardStops: false, entries: true });
+    } catch (err) {
+      throw new CliError(err.message);
+    }
+    const a = applied?.metrics?.applied ?? {};
+    return json
+      ? JSON.stringify(applied, null, 2) + '\n'
+      : `Applied retro #${id}: +${a.addedIds?.length ?? 0} add, ${a.editedIds?.length ?? 0} edit, ${a.retiredIds?.length ?? 0} retire\n`;
   }
 
   if (sub === 'goal') {
