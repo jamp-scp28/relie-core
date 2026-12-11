@@ -6,6 +6,7 @@ import {
   LOOP_RETRO_INSTRUCTIONS,
   RETRO_CAPS,
   buildRetroPrompt,
+  parseRetroAnalysis,
   parseRetroProposal,
   validateProposal,
 } from '../src/domain/retro.mjs';
@@ -104,9 +105,143 @@ describe('domain/retro', () => {
       assert.match(prompt, /## Current Loop Template/);
       assert.match(prompt, /## Current Playbook Entries/);
       assert.match(prompt, /## Observation Window/);
-      assert.ok(prompt.includes('relie session <id>'));
+      assert.ok(prompt.includes('relie session <id> --full'));
       assert.ok(prompt.includes('relie goal show <id>'));
+      assert.match(prompt, /<loop-analysis>/);
       assert.match(prompt, /<loop-revision>/);
+      assert.ok(prompt.indexOf('<loop-analysis>') < prompt.indexOf('<loop-revision>'));
+    });
+
+    it('includes digests, custom cliCommand --full turn command, and <loop-analysis> before <loop-revision>', () => {
+      const prompt = buildRetroPrompt({
+        target: { type: 'loop', id: 7, name: 'bugfix' },
+        template: { id: 7, name: 'bugfix', steps: ['reproduce', 'fix'] },
+        digests: ['sess-1: failed at test step (exit 1)', 'sess-2: passed after 1 retry'],
+        cliCommand: 'custom-cli',
+      });
+
+      assert.match(prompt, /## Session Digests/);
+      assert.ok(prompt.includes('sess-1: failed at test step (exit 1)'));
+      assert.ok(prompt.includes('sess-2: passed after 1 retry'));
+      assert.ok(prompt.includes('custom-cli session <id> --full'));
+      assert.ok(prompt.includes('custom-cli goal show <id>'));
+      assert.equal(prompt.includes('relie session <id> --full'), false);
+
+      assert.match(prompt, /<loop-analysis>/);
+      for (const key of ['"gaps"', '"bugs"', '"interventions"', '"wentWell"']) {
+        assert.ok(prompt.includes(key), `expected ${key} in analysis schema`);
+      }
+      assert.ok(prompt.indexOf('<loop-analysis>') < prompt.indexOf('<loop-revision>'));
+      assert.match(prompt, /## Guardrails & Caps/);
+    });
+
+    it('instructs loopless targets to propose playbook entries only while keeping guardrails', () => {
+      const prompt = buildRetroPrompt({
+        target: { type: 'project', project: 'relie-core' },
+        template: null,
+        entries: [{ id: 'e1', title: 'Rule', content: 'Keep tests fast' }],
+      });
+
+      assert.match(prompt, /loopless target/i);
+      assert.match(prompt, /propose playbook `entries` only/i);
+      assert.match(prompt, /## Guardrails & Caps/);
+      assert.match(prompt, /Never remove default hard stops/);
+      assert.match(prompt, /<loop-analysis>/);
+      assert.match(prompt, /<loop-revision>/);
+
+      const revBlock = prompt.slice(prompt.indexOf('<loop-revision>'));
+      assert.equal(revBlock.includes('"steps":'), false);
+      assert.equal(revBlock.includes('"doneWhen":'), false);
+      assert.equal(revBlock.includes('"hardStops":'), false);
+      assert.ok(revBlock.includes('"entries":'));
+    });
+  });
+
+  describe('parseRetroAnalysis', () => {
+    it('parses a complete <loop-analysis> JSON block with session/turn evidence', () => {
+      const reply = [
+        '<loop-analysis>',
+        JSON.stringify({
+          gaps: [
+            { summary: 'Missing timeout flag in verify step', evidence: [{ sessionId: 's-1', turn: 4 }] },
+          ],
+          bugs: [
+            { summary: 'Parser crashed on empty block', evidence: [{ sessionId: 's-2', turn: 2 }] },
+          ],
+          interventions: [
+            { summary: 'User aborted hung test run', evidence: [{ sessionId: 's-1', turn: 5 }] },
+          ],
+          wentWell: [
+            { summary: 'Subagent scoped diff cleanly', evidence: [{ sessionId: 's-3', turn: 1 }] },
+          ],
+        }),
+        '</loop-analysis>',
+        '<loop-revision>{"summary":"ok"}</loop-revision>',
+      ].join('\n');
+
+      const parsed = parseRetroAnalysis(reply);
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.error, null);
+      assert.deepEqual(parsed.gaps, [
+        { summary: 'Missing timeout flag in verify step', evidence: [{ sessionId: 's-1', turn: 4 }] },
+      ]);
+      assert.deepEqual(parsed.bugs, [
+        { summary: 'Parser crashed on empty block', evidence: [{ sessionId: 's-2', turn: 2 }] },
+      ]);
+      assert.deepEqual(parsed.interventions, [
+        { summary: 'User aborted hung test run', evidence: [{ sessionId: 's-1', turn: 5 }] },
+      ]);
+      assert.deepEqual(parsed.wentWell, [
+        { summary: 'Subagent scoped diff cleanly', evidence: [{ sessionId: 's-3', turn: 1 }] },
+      ]);
+    });
+
+    it('uses the last <loop-analysis> block, strips code fences, and normalizes variants', () => {
+      const reply = [
+        '<loop-analysis>{"gaps":["stale"]}</loop-analysis>',
+        '<loop-analysis>',
+        '```json',
+        JSON.stringify({
+          gaps: [{ description: 'No retry rule', sessionId: 's-9', turn: 7 }],
+          went_well: [{ title: 'Fast check', evidence: 'session:s-8#turn:2' }],
+        }),
+        '```',
+        '</loop-analysis>',
+      ].join('\n');
+
+      const parsed = parseRetroAnalysis(reply);
+      assert.equal(parsed.ok, true);
+      assert.deepEqual(parsed.gaps, [
+        { summary: 'No retry rule', evidence: [{ sessionId: 's-9', turn: 7 }] },
+      ]);
+      assert.deepEqual(parsed.bugs, []);
+      assert.deepEqual(parsed.interventions, []);
+      assert.deepEqual(parsed.wentWell, [
+        { summary: 'Fast check', evidence: ['session:s-8#turn:2'] },
+      ]);
+    });
+
+    it('fails safely on missing, empty, invalid JSON, or non-object blocks', () => {
+      const badInputs = [
+        null,
+        undefined,
+        '',
+        'No analysis block here',
+        '<loop-analysis>{"gaps":[]',
+        '<loop-analysis></loop-analysis>',
+        '<loop-analysis>{bad json}</loop-analysis>',
+        '<loop-analysis>["not-an-object"]</loop-analysis>',
+      ];
+
+      for (const input of badInputs) {
+        const parsed = parseRetroAnalysis(input);
+        assert.equal(parsed.ok, false);
+        assert.ok(typeof parsed.error === 'string' && parsed.error.length > 0);
+        assert.deepEqual(parsed.gaps, []);
+        assert.deepEqual(parsed.bugs, []);
+        assert.deepEqual(parsed.interventions, []);
+        assert.deepEqual(parsed.wentWell, []);
+      }
     });
   });
 
@@ -409,7 +544,8 @@ describe('domain/retro', () => {
 
       assert.doesNotMatch(body, /^---/);
       assert.ok(body.includes('relie goal show <id>'));
-      assert.ok(body.includes('relie session <id>'));
+      assert.ok(body.includes('relie session <id> --full'));
+      assert.ok(body.includes('<loop-analysis>'));
       assert.ok(body.includes('<loop-revision>'));
 
       const prompt = buildRetroPrompt({
