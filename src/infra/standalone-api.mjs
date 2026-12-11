@@ -1571,6 +1571,8 @@ export function createStandaloneApi({
 
     resolveBatch: (id) => batchRunner.resolveBatch(id),
 
+    restackBatch: (id) => batchRunner.restackBatch(id),
+
     setBatchAutonomy: (id, autonomy) => batchRunner.setAutonomy(id, autonomy),
 
     listReviews: async (id) => {

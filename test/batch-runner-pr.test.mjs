@@ -55,9 +55,9 @@ function fakeGh({ existing = null, failCreate = null } = {}) {
   const calls = [];
   const gh = async (cwd, args) => {
     calls.push({ cwd, args });
-    if (args[0] === 'pr' && args[1] === 'view') {
-      if (!existing) throw Object.assign(new Error('no pull requests found'), { stderr: 'no pull requests found for branch' });
-      return { stdout: JSON.stringify(existing), stderr: '' };
+    if (args[0] === 'pr' && args[1] === 'list') {
+      if (!existing) return { stdout: '[]', stderr: '' };
+      return { stdout: JSON.stringify([{ url: existing.url, number: existing.number ?? 3 }]), stderr: '' };
     }
     if (args[0] === 'pr' && args[1] === 'create') {
       if (failCreate) throw failCreate;
@@ -191,6 +191,46 @@ describe('batch runner: land as a pull request', () => {
       await br.openPullRequest(id);
       await assert.rejects(() => br.setFinish(id, 'merge'), /pr_open/);
       assert.equal(readFileSync(join(repo, 'README.md'), 'utf8').replace(/\r\n/g, '\n'), 'base\n');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('uses pr-provider adapter for finish=pr on Azure DevOps remotes', async () => {
+    const { root, repo, origin } = makeRepoWithRemote();
+    try {
+      git(repo, 'remote', 'set-url', 'origin', 'https://dev.azure.com/acme-org/core-proj/_git/relie-repo');
+      git(repo, 'remote', 'set-url', '--push', 'origin', origin);
+
+      const db = createFixture();
+      const apiCalls = [];
+      const fakeFetch = async (url, init = {}) => {
+        apiCalls.push({ url, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null, auth: init.headers?.Authorization });
+        if ((init.method || 'GET') === 'GET') {
+          return { ok: true, status: 200, json: async () => ({ value: [] }) };
+        }
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            pullRequestId: 42,
+            _links: { web: { href: 'https://dev.azure.com/acme-org/core-proj/_git/relie-repo/pullrequest/42' } },
+          }),
+        };
+      };
+
+      const br = createBatchRunner({ db, runner: addFileRunner, workspace: repo, fetch: fakeFetch, pat: 'ado-secret-pat' });
+      const { id } = await br.startBatch({ title: 'Azure PR', finish: 'pr', tasks: [{ title: 'Add file', prompt: 'add', wave: 1 }] });
+      await waitFor(() => getBatch(db, id).status === 'completed', 10000, tasksState(db, id));
+
+      const res = await br.openPullRequest(id);
+      assert.equal(res.prUrl, 'https://dev.azure.com/acme-org/core-proj/_git/relie-repo/pullrequest/42');
+      assert.equal(res.batch.status, PR_OPEN_STATUS);
+      assert.equal(apiCalls.length, 2);
+      assert.equal(apiCalls[0].method, 'GET');
+      assert.equal(apiCalls[1].method, 'POST');
+      assert.equal(apiCalls[1].body.targetRefName, 'refs/heads/main');
+      assert.match(apiCalls[1].body.description, /\[W1\] Add file/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
