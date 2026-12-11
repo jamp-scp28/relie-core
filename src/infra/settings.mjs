@@ -273,12 +273,44 @@ export function readStackSettings(workspace) {
   };
 }
 
+export const DEFAULT_RETRO_SETTINGS = Object.freeze({
+  retroGoals: 3,
+  retroMaxSessions: 25,
+  retroMaxChars: 12000,
+  retroIncludeRelated: true,
+});
+
+function positiveIntSetting(value, fallback) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+}
+
+/**
+ * Reads retrospective digest settings from `<workspace>/settings.json`.
+ * Returns `{ retroGoals, retroMaxSessions, retroMaxChars, retroIncludeRelated }` with defaults
+ * `{ retroGoals: 3, retroMaxSessions: 25, retroMaxChars: 12000, retroIncludeRelated: true }`.
+ */
+export function readRetroSettings(workspace) {
+  const settings = readWorkspaceSettings(workspace);
+  return {
+    retroGoals: positiveIntSetting(settings.retroGoals, DEFAULT_RETRO_SETTINGS.retroGoals),
+    retroMaxSessions: positiveIntSetting(settings.retroMaxSessions, DEFAULT_RETRO_SETTINGS.retroMaxSessions),
+    retroMaxChars: positiveIntSetting(settings.retroMaxChars, DEFAULT_RETRO_SETTINGS.retroMaxChars),
+    retroIncludeRelated:
+      typeof settings.retroIncludeRelated === 'boolean'
+        ? settings.retroIncludeRelated
+        : DEFAULT_RETRO_SETTINGS.retroIncludeRelated,
+  };
+}
+
 /**
  * Returns the configurable runner settings for display in the Config TUI and CLI.
  */
 export function getConfigurableSettings(workspace) {
   const raw = readWorkspaceSettings(workspace);
   const stack = readStackSettings(workspace);
+  const retro = readRetroSettings(workspace);
   const permissionMode =
     typeof raw.permissionMode === 'string' && raw.permissionMode.trim().length > 0
       ? raw.permissionMode.trim()
@@ -307,6 +339,7 @@ export function getConfigurableSettings(workspace) {
     deepseekModel: typeof raw.deepseekModel === 'string' ? raw.deepseekModel : '',
     stackedPrs: stack.enabled,
     stackMaxFiles: stack.maxFiles,
+    ...retro,
   };
 }
 
