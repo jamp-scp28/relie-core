@@ -408,9 +408,9 @@ describe('domain/retro', () => {
     });
   });
 
-  describe('plugins/loop-retro/skills/loop-retro/SKILL.md', () => {
+  describe('plugins/loops/skills/loop-retro/SKILL.md', () => {
     it('exists, parses via skillNote, and documents ID-only inspection and <loop-revision>', () => {
-      const skillPath = join(REPO_ROOT, 'plugins', 'loop-retro', 'skills', 'loop-retro', 'SKILL.md');
+      const skillPath = join(REPO_ROOT, 'plugins', 'loops', 'skills', 'loop-retro', 'SKILL.md');
       const raw = readFileSync(skillPath, 'utf8');
       const body = skillBody(raw);
 

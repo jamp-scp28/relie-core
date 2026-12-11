@@ -38,7 +38,7 @@ import { skillBody } from './turn-note.mjs';
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 /** Where the `loop-retro` skill lives inside a plugins root (workspace or this package). */
-const RETRO_SKILL_REL = join('plugins', 'loop-retro', 'skills', 'loop-retro', 'SKILL.md');
+const RETRO_SKILL_REL = join('plugins', 'loops', 'skills', 'loop-retro', 'SKILL.md');
 const DEFAULT_SKILL_PATH = join(PACKAGE_ROOT, RETRO_SKILL_REL);
 
 const RULE_KIND_ALIASES = new Set(['rule', 'rules', 'lesson', 'lessons']);
@@ -323,7 +323,7 @@ export function retroWindow(db, { loopId = null, project = null, limit = 5, revi
 
 /**
  * Resolves the `/loop-retro` SKILL.md: an explicit `skillPath`, then the workspace plugin
- * (`<workspace>/plugins/loop-retro/skills/loop-retro/SKILL.md`), then the copy bundled with relie-core.
+ * (`<workspace>/plugins/loops/skills/loop-retro/SKILL.md`), then the copy bundled with relie-core.
  */
 export function resolveRetroSkillPath({ skillPath, workspace } = {}) {
   if (skillPath && existsSync(skillPath)) return skillPath;
