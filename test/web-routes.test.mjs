@@ -81,6 +81,7 @@ function makeStubApi(overrides = {}) {
       setBatchFinish: record('setBatchFinish', { ok: true }),
       cancelBatch: record('cancelBatch', { ok: true }),
       resolveBatch: record('resolveBatch', { ok: true }),
+      restackBatch: record('restackBatch', { ok: true }),
       setBatchAutonomy: record('setBatchAutonomy', { ok: true }),
       listReviews: record('listReviews', { reviews: [] }),
       startReview: record('startReview', { id: 5 }),
@@ -222,6 +223,7 @@ describe('web/server/routes', () => {
       await client.setBatchFinish(1, 'pr');
       await client.cancelBatch(1);
       await client.resolveBatch(1);
+      await client.restackBatch(1);
       await client.setBatchAutonomy(1, 'auto');
       assert.deepEqual(await client.listReviews(1), { reviews: [] });
       await client.startReview(1, { profile: 'two-stage', engine: 'claude', model: 'sonnet' });

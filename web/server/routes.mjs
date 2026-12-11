@@ -104,6 +104,7 @@ const ROUTES = [
   ['POST', /^\/api\/batches\/([^/]+)\/finish$/, ({ api, body }, [id]) => api.setBatchFinish(id, body?.finish)],
   ['POST', /^\/api\/batches\/([^/]+)\/cancel$/, ({ api }, [id]) => api.cancelBatch(id)],
   ['POST', /^\/api\/batches\/([^/]+)\/resolve$/, ({ api }, [id]) => api.resolveBatch(id)],
+  ['POST', /^\/api\/batches\/([^/]+)\/restack$/, ({ api }, [id]) => api.restackBatch(id)],
   ['POST', /^\/api\/batches\/([^/]+)\/autonomy$/, ({ api, body }, [id]) => api.setBatchAutonomy(id, body?.autonomy)],
   ['GET', /^\/api\/batches\/([^/]+)\/reviews$/, ({ api }, [id]) => api.listReviews(id)],
   ['POST', /^\/api\/batches\/([^/]+)\/reviews$/, ({ api, body }, [id]) => api.startReview(id, body ?? {})],

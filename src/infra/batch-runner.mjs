@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { buildBatchWakePrompt, formatTaskCommitMessage, parseReviewResult, proposeBranchName, REVIEW_RESULT_RULE } from '../domain/batches.mjs';
+import { buildBatchWakePrompt, formatTaskCommitMessage, parseReviewResult, proposeBranchName, REVIEW_RESULT_RULE, stackLayout } from '../domain/batches.mjs';
 import { BACKGROUND_PROCESS_TIMEOUT_RULE } from '../app/turn-note.mjs';
 import { RelieApiError } from './api.mjs';
 import {
@@ -20,12 +20,15 @@ import {
   reconcileOrphanedBatches,
   setBatchAutonomy,
   setBatchFinish,
+  setBatchLayers,
   setBatchPrUrl,
   updateBatchStatus,
   updateBatchWorktree,
   updateTaskStatus,
 } from './db/batches.mjs';
+import { createPr as defaultCreatePr, detectPrProvider as defaultDetectPrProvider, findOpenPr as defaultFindOpenPr } from './pr-provider.mjs';
 import { selectRouteForTask } from './quota-router.mjs';
+import { readProviderSecrets } from './settings.mjs';
 import { addEvent } from './db/goals.mjs';
 import { createSession as createSessionDb, getTurns } from './db/sessions.mjs';
 
@@ -57,12 +60,6 @@ async function defaultGh(cwd, args) {
 
 function oneLine(text) {
   return String(text ?? '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? '';
-}
-
-/** First `https://…` URL in `text` (gh prints the new PR's URL as its last line). */
-function firstUrl(text) {
-  const m = /https?:\/\/\S+/.exec(String(text ?? ''));
-  return m ? m[0] : '';
 }
 /**
  * Resolver rounds an `auto` batch may launch on its own before it stops and hands back to you
@@ -338,12 +335,101 @@ function parseBatchId(id) {
 /**
  * Creates a standalone batch orchestrator backed by `db` and `runner`.
  */
-export function createBatchRunner({ db, runner, dispatchTurn = null, workspace = null, nowFn = () => new Date().toISOString(), gh = defaultGh }) {
+export function createBatchRunner({
+  db,
+  runner,
+  dispatchTurn = null,
+  workspace = null,
+  nowFn = () => new Date().toISOString(),
+  gh = defaultGh,
+  fetch = globalThis.fetch,
+  pat = null,
+  prProvider = null,
+}) {
   const activeBatches = new Set();
   /** `auto` batches with a resolve/merge step in flight (so one settle never starts two). */
   const autoInFlight = new Map();
   /** Per-batch promise chain: parallel tasks that finish together must merge into the integration worktree one at a time. */
   const integrationLocks = new Map();
+
+  const detectProviderFn = prProvider?.detectPrProvider ?? defaultDetectPrProvider;
+  const findOpenPrFn = prProvider?.findOpenPr ?? defaultFindOpenPr;
+  const createPrFn = prProvider?.createPr ?? defaultCreatePr;
+
+  function resolvePat() {
+    if (pat != null && String(pat).trim()) return String(pat).trim();
+    const fromSecrets = readProviderSecrets(workspace)?.azureDevOpsPat;
+    if (typeof fromSecrets === 'string' && fromSecrets.trim()) return fromSecrets.trim();
+    return String(process.env.AZURE_DEVOPS_PAT ?? '').trim();
+  }
+
+  function resolveBatchLayers(batch) {
+    const existingByWave = new Map((batch?.layers ?? []).map((l) => [Number(l.wave), l]));
+    const layout = stackLayout(batch);
+    if (layout.length > 0) {
+      return layout.map((l) => {
+        const prev = existingByWave.get(l.wave);
+        return {
+          wave: l.wave,
+          branch: prev?.branch || l.branch,
+          base: prev?.base || l.base,
+          prUrl: prev?.prUrl ?? '',
+          prState: prev?.prState ?? '',
+        };
+      });
+    }
+    return [...(batch?.layers ?? [])].sort((a, b) => Number(a.wave) - Number(b.wave));
+  }
+
+  /**
+   * For `finish === 'stack'`, snapshots `<int>-wN` at `<int>` whenever every non-skipped task
+   * of wave N is done, and persists the layers via `setBatchLayers`. Never overwrites an already
+   * snapshotted wave whose ref already exists.
+   */
+  async function snapshotCompletedWaves(batchId) {
+    const batch = getBatch(db, batchId);
+    if (!batch || normalizeFinish(batch.finish) !== 'stack') return;
+    const repo = batch.repoRoot;
+    const intBranch = batch.integrationBranch;
+    if (!repo || !intBranch || !existsSync(repo)) return;
+
+    const layout = stackLayout(batch);
+    if (layout.length === 0) return;
+
+    const existingByWave = new Map((batch.layers ?? []).map((l) => [Number(l.wave), l]));
+    const tasks = batch.tasks ?? [];
+    const doneWaves = [];
+
+    for (const layer of layout) {
+      const waveTasks = tasks.filter(
+        (t) => (Number(t.wave) || 1) === layer.wave && String(t.status ?? '').trim().toLowerCase() !== 'skipped',
+      );
+      const waveDone =
+        waveTasks.length > 0 &&
+        waveTasks.every((t) => {
+          const st = String(t.status ?? '').trim().toLowerCase();
+          return st === 'done' || st === 'merged';
+        });
+      if (!waveDone) break;
+
+      const prev = existingByWave.get(layer.wave);
+      const refExists = Boolean(await gitTry(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${layer.branch}`]));
+      if (!prev || !refExists) {
+        await gitRun(repo, ['branch', '-f', layer.branch, intBranch]);
+      }
+      doneWaves.push({
+        wave: layer.wave,
+        branch: layer.branch,
+        base: layer.base,
+        prUrl: prev?.prUrl ?? '',
+        prState: prev?.prState ?? '',
+      });
+    }
+
+    if (doneWaves.length > 0) {
+      setBatchLayers(db, batch.id, doneWaves, nowFn());
+    }
+  }
 
   function withIntegrationLock(batchId, fn) {
     const prev = integrationLocks.get(batchId) ?? Promise.resolve();
@@ -474,11 +560,14 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
           db.prepare("UPDATE batch_tasks SET status = 'cancelled', updated_at = ?1 WHERE id = ?2").run(doneAt, task.id);
         } else if (res?.status === 'idle' && isResolverTask(task)) {
           try {
-            await commitResolverWork(task.worktreePath, batch.id);
-            db.prepare("UPDATE batch_tasks SET status = 'done', error = NULL, updated_at = ?1 WHERE id = ?2").run(doneAt, task.id);
-            db.prepare(
-              "UPDATE batch_tasks SET status = 'done', updated_at = ?1 WHERE batch_id = ?2 AND id != ?3 AND status IN ('failed', 'blocked', 'conflict')",
-            ).run(doneAt, batch.id, task.id);
+            await withIntegrationLock(batch.id, async () => {
+              await commitResolverWork(task.worktreePath, batch.id);
+              db.prepare("UPDATE batch_tasks SET status = 'done', error = NULL, updated_at = ?1 WHERE id = ?2").run(doneAt, task.id);
+              db.prepare(
+                "UPDATE batch_tasks SET status = 'done', updated_at = ?1 WHERE batch_id = ?2 AND id != ?3 AND status IN ('failed', 'blocked', 'conflict')",
+              ).run(doneAt, batch.id, task.id);
+              await snapshotCompletedWaves(batch.id);
+            });
           } catch (commitErr) {
             db.prepare(
               "UPDATE batch_tasks SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
@@ -489,12 +578,14 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
             const batchRow = db
               .prepare('SELECT repo_root, integration_branch, integration_worktree FROM batches WHERE id = ?1')
               .get(batch.id);
-            await withIntegrationLock(batch.id, () =>
-              commitAndMergeTask(batchRow?.repo_root, batchRow?.integration_branch, {
+            await withIntegrationLock(batch.id, async () => {
+              await commitAndMergeTask(batchRow?.repo_root, batchRow?.integration_branch, {
                 ...task,
                 integrationWorktree: batchRow?.integration_worktree,
-              }));
-            db.prepare("UPDATE batch_tasks SET status = 'done', updated_at = ?1 WHERE id = ?2").run(doneAt, task.id);
+              });
+              db.prepare("UPDATE batch_tasks SET status = 'done', updated_at = ?1 WHERE id = ?2").run(doneAt, task.id);
+              await snapshotCompletedWaves(batch.id);
+            });
           } catch (mergeErr) {
             const isConflict = mergeErr instanceof MergeConflictError;
             db.prepare(
@@ -620,15 +711,28 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
       return;
     }
     if (status !== 'completed') return;
-    if (normalizeFinish(batch.finish) === 'pr') {
+    const finishMode = normalizeFinish(batch.finish);
+    if (finishMode === 'pr') {
       try {
         const res = await openPullRequest(batch.id);
         goalNote(batch, `auto batch #${batch.id} opened PR ${res.prUrl || ''}`.trim());
       } catch (err) {
-        // Push or gh failures (no remote, gh missing or signed out) need a person.
+        // Push or provider failures (no remote, gh missing or signed out, missing PAT) need a person.
         handBack(batch, `PR refused: ${String(err?.message ?? err).slice(0, 300)}`);
       }
       return;
+    }
+    if (finishMode === 'stack') {
+      const { remote, provider } = await resolveRemoteAndProvider(batch.repoRoot);
+      if (remote && provider) {
+        try {
+          const res = await openPullRequest(batch.id);
+          goalNote(batch, `auto batch #${batch.id} opened stacked PRs ${res.prUrl || ''}`.trim());
+        } catch (err) {
+          handBack(batch, `stacked PR refused: ${String(err?.message ?? err).slice(0, 300)}`);
+        }
+        return;
+      }
     }
     try {
       await mergeBatch(batch.id);
@@ -880,6 +984,107 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     return { ok: true, batch: updated };
   }
 
+  function buildResolverPrompt(batch, { intWt, failedTasks = [], restackOnly = false } = {}) {
+    const tasks = batch.tasks ?? [];
+    const mergeTask = failedTasks.find(isMergeTask) ?? null;
+    const summaryLines = tasks.map((t) => {
+      let line = `- [W${t.wave}] #${t.id} (${t.status}) ${t.title}`;
+      if (t.branchName && FAILED_STATUSES.has(t.status)) line += ` | branch: \`${t.branchName}\``;
+      if (t.error && String(t.error).trim()) line += ` | error: ${String(t.error).trim()}`;
+      return line;
+    });
+    const workDirNote = intWt
+      ? `Work inside the integration worktree \`${intWt}\` on branch \`${batch.integrationBranch}\` (base \`${batch.baseBranch}\`).`
+      : 'Work in the assigned project directory.';
+    const commitNote = batch.integrationBranch
+      ? `5. Commit all resolved changes to \`${batch.integrationBranch}\` (do NOT merge into \`${batch.baseBranch}\` yourself — Relie's merge step handles that).`
+      : '5. Leave the working tree in a clean, passing state (do NOT push or merge anywhere).';
+
+    const layers = resolveBatchLayers(batch);
+    const isStacked = normalizeFinish(batch.finish) === 'stack' || layers.length > 0;
+    const stackLines = [];
+    if (isStacked && layers.length > 0) {
+      const ownedBranches = [
+        ...(batch.integrationBranch ? [`\`${batch.integrationBranch}\``] : []),
+        ...layers.map((l) => `\`${l.branch}\``),
+      ];
+      stackLines.push(
+        '',
+        'Stacked layers:',
+        ...layers.map((l) => {
+          const pr = l.prUrl ? ` | PR: ${l.prUrl}` : '';
+          return `- [W${l.wave}] \`${l.branch}\` (base: \`${l.base}\`)${pr}`;
+        }),
+        '',
+        'Stacked restack instructions:',
+        '- After fixing layer K, rebase K+1..N in order onto the updated preceding layer branch (for example: `git rebase --onto <layer-K-branch> <previous-base> <layer-K+1-branch>`).',
+        `- Push updated branches with \`--force-with-lease\` on relie-owned branches only (${ownedBranches.join(', ')}) — never force-push \`${batch.baseBranch || 'base'}\` or any non-relie branch.`,
+      );
+    }
+
+    const header = restackOnly
+      ? `Restack and verify the stacked PR layers in Parallel Batch #${batch.id} ("${batch.title}").`
+      : `Audit and resolve the failures/conflicts in Parallel Batch #${batch.id} ("${batch.title}") so remaining waves or the final merge can proceed cleanly.`;
+
+    return [
+      header,
+      '',
+      workDirNote,
+      '',
+      'Batch tasks:',
+      ...summaryLines,
+      ...stackLines,
+      '',
+      'Instructions:',
+      '1. Inspect the current state of the integration branch (`git status`, `git log -n 10 --oneline`).',
+      '2. For any task whose worker branch still exists with unmerged work, inspect its commits/diff (`git log ..<branch>` / `git diff ...<branch>`) and merge or cleanly apply its intended changes.',
+      '3. For any `failed` task, diagnose the root cause (code bug, missing wiring, build/test failure, or verification gap) and fix/complete it.',
+      ...(mergeTask
+        ? [
+          `   The final merge into \`${batch.baseBranch}\` conflicted (task #${mergeTask.id}). Run \`git merge ${batch.baseBranch}\` here, resolve every conflict keeping the intent of both sides, and commit — so Relie's merge step is conflict-free afterwards.`,
+        ]
+        : []),
+      '4. Run the relevant build/test/verification commands to confirm the integration branch is clean and passing.',
+      commitNote,
+      '6. Finish with a short report: what was wrong, what you changed, and whether the batch is ready to merge.',
+    ].join('\n');
+  }
+
+  async function queueResolverTask(batch, { intWt, prompt, wave, title, engine, model, noteText }) {
+    const now = nowFn();
+    const tasks = batch.tasks ?? [];
+    const maxOrd = tasks.reduce((m, t) => Math.max(m, Number(t.ord) || 0), -1);
+
+    db.prepare(
+      `INSERT INTO batch_tasks (
+         batch_id, ord, wave, title, prompt, extra_context, engine, model,
+         status, worktree_path, branch_name, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, 'queued', ?8, '', ?9, ?9)`,
+    ).run(
+      batch.id,
+      maxOrd + 1,
+      wave,
+      title,
+      prompt,
+      engine,
+      model,
+      intWt,
+      now,
+    );
+    db.prepare("UPDATE batches SET status = 'running', updated_at = ?1 WHERE id = ?2").run(now, batch.id);
+    if (batch.goalId != null) {
+      try {
+        addEvent(db, { goal: batch.goalId, kind: 'note', data: noteText, now });
+      } catch {
+        // goal_events is optional in older DBs.
+      }
+    }
+    scheduleNext(batch.id);
+    const updated = getBatch(db, batch.id);
+    const resolver = (updated?.tasks ?? []).filter(isResolverTask).pop() ?? null;
+    return { ok: true, batch: updated, resolverTask: resolver, sessionId: resolver?.sessionId ?? null };
+  }
+
   /**
    * Spawns a "[Resolve & Unblock]" agent session (as a batch task) that audits and fixes the
    * batch's failed/conflicted tasks inside the integration worktree. When it finishes cleanly,
@@ -900,77 +1105,61 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
       throw new RelieApiError('No failed or conflicted tasks to resolve', 400);
     }
 
-    const now = nowFn();
     const intWt = await ensureIntegrationWorktree(batch);
-    const mergeTask = failedTasks.find(isMergeTask) ?? null;
-    const summaryLines = tasks.map((t) => {
-      let line = `- [W${t.wave}] #${t.id} (${t.status}) ${t.title}`;
-      if (t.branchName && FAILED_STATUSES.has(t.status)) line += ` | branch: \`${t.branchName}\``;
-      if (t.error && String(t.error).trim()) line += ` | error: ${String(t.error).trim()}`;
-      return line;
-    });
-    const workDirNote = intWt
-      ? `Work inside the integration worktree \`${intWt}\` on branch \`${batch.integrationBranch}\` (base \`${batch.baseBranch}\`).`
-      : 'Work in the assigned project directory.';
-    const commitNote = batch.integrationBranch
-      ? `5. Commit all resolved changes to \`${batch.integrationBranch}\` (do NOT merge into \`${batch.baseBranch}\` yourself — Relie's merge step handles that).`
-      : '5. Leave the working tree in a clean, passing state (do NOT push or merge anywhere).';
-    const prompt = [
-      `Audit and resolve the failures/conflicts in Parallel Batch #${batch.id} ("${batch.title}") so remaining waves or the final merge can proceed cleanly.`,
-      '',
-      workDirNote,
-      '',
-      'Batch tasks:',
-      ...summaryLines,
-      '',
-      'Instructions:',
-      '1. Inspect the current state of the integration branch (`git status`, `git log -n 10 --oneline`).',
-      '2. For any task whose worker branch still exists with unmerged work, inspect its commits/diff (`git log ..<branch>` / `git diff ...<branch>`) and merge or cleanly apply its intended changes.',
-      '3. For any `failed` task, diagnose the root cause (code bug, missing wiring, build/test failure, or verification gap) and fix/complete it.',
-      ...(mergeTask
-        ? [
-          `   The final merge into \`${batch.baseBranch}\` conflicted (task #${mergeTask.id}). Run \`git merge ${batch.baseBranch}\` here, resolve every conflict keeping the intent of both sides, and commit — so Relie's merge step is conflict-free afterwards.`,
-        ]
-        : []),
-      '4. Run the relevant build/test/verification commands to confirm the integration branch is clean and passing.',
-      commitNote,
-      '6. Finish with a short report: what was wrong, what you changed, and whether the batch is ready to merge.',
-    ].join('\n');
-
+    const prompt = buildResolverPrompt(batch, { intWt, failedTasks, restackOnly: false });
     const resolverWave = Math.min(...failedTasks.map((t) => Number(t.wave) || 1));
     const execTasks = tasks.filter((t) => !isMergeTask(t));
-    const maxOrd = tasks.reduce((m, t) => Math.max(m, Number(t.ord) || 0), -1);
     const engine = failedTasks.find((t) => t.engine)?.engine || execTasks.find((t) => t.engine)?.engine || null;
     const model = failedTasks.find((t) => t.model)?.model || execTasks.find((t) => t.model)?.model || null;
 
-    db.prepare(
-      `INSERT INTO batch_tasks (
-         batch_id, ord, wave, title, prompt, extra_context, engine, model,
-         status, worktree_path, branch_name, created_at, updated_at
-       ) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, 'queued', ?8, '', ?9, ?9)`,
-    ).run(
-      batch.id,
-      maxOrd + 1,
-      resolverWave,
-      `${RESOLVER_PREFIX} Audit and resolve batch #${batch.id} issues`,
+    return queueResolverTask(batch, {
+      intWt,
       prompt,
+      wave: resolverWave,
+      title: `${RESOLVER_PREFIX} Audit and resolve batch #${batch.id} issues`,
       engine,
       model,
-      intWt,
-      now,
-    );
-    db.prepare("UPDATE batches SET status = 'running', updated_at = ?1 WHERE id = ?2").run(now, batch.id);
-    if (batch.goalId != null) {
-      try {
-        addEvent(db, { goal: batch.goalId, kind: 'note', data: `started resolver for batch #${batch.id}`, now });
-      } catch {
-        // goal_events is optional in older DBs.
-      }
+      noteText: `started resolver for batch #${batch.id}`,
+    });
+  }
+
+  /**
+   * Queues the resolver with stacked layer information and restack instructions (fix layer K,
+   * rebase K+1..N in order, and push with `--force-with-lease` on relie-owned branches only).
+   */
+  async function restackBatch(id) {
+    const batch = requireBatch(id);
+    if (batch.status === 'merged' || batch.status === 'cancelled') {
+      throw new RelieApiError(`Batch #${batch.id} is ${batch.status}`, 409);
     }
-    scheduleNext(batch.id);
-    const updated = getBatch(db, batch.id);
-    const resolver = (updated?.tasks ?? []).filter(isResolverTask).pop() ?? null;
-    return { ok: true, batch: updated, resolverTask: resolver, sessionId: resolver?.sessionId ?? null };
+    const tasks = batch.tasks ?? [];
+    if (tasks.some((t) => t.status === 'running')) {
+      throw new RelieApiError('Batch is currently running — wait for it to stop before restacking', 409);
+    }
+    if (tasks.some((t) => isResolverTask(t) && t.status === 'queued')) {
+      throw new RelieApiError('A resolver is already queued for this batch', 409);
+    }
+    const layers = resolveBatchLayers(batch);
+    if (layers.length === 0 || (normalizeFinish(batch.finish) !== 'stack' && (batch.layers ?? []).length === 0)) {
+      throw new RelieApiError(`Batch #${batch.id} has no stacked layers to restack`, 400);
+    }
+
+    const intWt = await ensureIntegrationWorktree(batch);
+    const failedTasks = tasks.filter((t) => FAILED_STATUSES.has(t.status));
+    const prompt = buildResolverPrompt(batch, { intWt, failedTasks, restackOnly: true });
+    const execTasks = tasks.filter((t) => !isMergeTask(t));
+    const engine = execTasks.find((t) => t.engine)?.engine || null;
+    const model = execTasks.find((t) => t.model)?.model || null;
+
+    return queueResolverTask(batch, {
+      intWt,
+      prompt,
+      wave: layers[0]?.wave ?? 1,
+      title: `${RESOLVER_PREFIX} Restack batch #${batch.id} layers`,
+      engine,
+      model,
+      noteText: `started restack resolver for batch #${batch.id}`,
+    });
   }
 
   /**
@@ -1045,6 +1234,11 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     for (const t of batch.tasks ?? []) {
       if (t.branchName) await gitTry(repo, ['branch', '-d', t.branchName]);
     }
+    if (normalizeFinish(batch.finish) === 'stack') {
+      for (const layer of resolveBatchLayers(batch)) {
+        if (layer.branch) await gitTry(repo, ['branch', '-d', layer.branch]);
+      }
+    }
     if (batch.integrationBranch && batch.integrationBranch.startsWith('relie/')) {
       await gitTry(repo, ['branch', '-d', batch.integrationBranch]);
     }
@@ -1106,7 +1300,27 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
       }
 
       try {
-        await mergeOrAbort(repo, ['--no-ff', '-m', `Merge batch #${batch.id} (${batch.title}) into ${base}`, intBranch]);
+        if (normalizeFinish(batch.finish) === 'stack') {
+          const layers = resolveBatchLayers(batch);
+          const layerBranches = [];
+          for (const layer of layers) {
+            if (layer.branch && (await gitTry(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${layer.branch}`]))) {
+              layerBranches.push(layer);
+            }
+          }
+          if (layerBranches.length > 0) {
+            for (const layer of layerBranches) {
+              const ahead = Number((await gitTry(repo, ['rev-list', '--count', `${base}..${layer.branch}`]))?.stdout ?? 0);
+              if (ahead > 0) {
+                await mergeOrAbort(repo, ['--no-ff', '-m', `Merge batch #${batch.id} wave ${layer.wave} (${batch.title}) into ${base}`, layer.branch]);
+              }
+            }
+          } else {
+            await mergeOrAbort(repo, ['--no-ff', '-m', `Merge batch #${batch.id} (${batch.title}) into ${base}`, intBranch]);
+          }
+        } else {
+          await mergeOrAbort(repo, ['--no-ff', '-m', `Merge batch #${batch.id} (${batch.title}) into ${base}`, intBranch]);
+        }
       } catch (err) {
         if (err instanceof MergeConflictError) {
           recordMergeConflict(batch, err.files);
@@ -1143,7 +1357,36 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     return remotes.length === 1 ? remotes[0] : '';
   }
 
-  /** Short text for a failed `gh` call, with a hint when gh itself is missing. */
+  /** Resolves `{ remote, remoteUrl, provider }` from `repo`'s push remote via `pr-provider.mjs`. */
+  async function resolveRemoteAndProvider(repo) {
+    if (!repo || !existsSync(repo)) return { remote: '', remoteUrl: '', provider: null };
+    const remote = await pushRemote(repo);
+    if (!remote) return { remote: '', remoteUrl: '', provider: null };
+    const fetchUrl = (await gitTry(repo, ['remote', 'get-url', remote]))?.stdout ?? '';
+    const pushUrl = (await gitTry(repo, ['remote', 'get-url', '--push', remote]))?.stdout ?? '';
+    const detectedFetch = detectProviderFn(fetchUrl);
+    if (detectedFetch) return { remote, remoteUrl: fetchUrl, provider: detectedFetch };
+    const detectedPush = detectProviderFn(pushUrl);
+    if (detectedPush) return { remote, remoteUrl: pushUrl, provider: detectedPush };
+    return { remote, remoteUrl: fetchUrl || pushUrl, provider: null };
+  }
+
+  async function pushBranch(repo, remote, branch) {
+    try {
+      await execFileAsync('git', ['push', '-u', remote, `${branch}:${branch}`], {
+        cwd: repo,
+        windowsHide: false,
+        maxBuffer: 10 * 1024 * 1024,
+        timeout: 180_000,
+        // Fail fast instead of hanging on a credential prompt nobody can answer.
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      });
+    } catch (err) {
+      throw new RelieApiError(`Pushing ${branch} to ${remote} failed: ${gitErrorText(err)}`, 409);
+    }
+  }
+
+  /** Short text for a failed `gh` or provider call, with a hint when gh itself is missing. */
   function ghErrorText(err) {
     if (err?.code === 'ENOENT') return 'GitHub CLI (gh) was not found on PATH — install it and run `gh auth login`';
     return gitErrorText(err);
@@ -1155,6 +1398,29 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     const work = (batch.tasks ?? []).filter((t) => taskKind(t) === 'work' && t.status === 'done');
     if (work.length > 0) {
       lines.push('', 'Tasks:', ...work.map((t) => `- [W${t.wave}] ${t.title}`));
+    }
+    return lines.join('\n');
+  }
+
+  function stackedPullRequestBody(batch, currentLayer, layers) {
+    const lines = [`Batch #${batch.id}: ${batch.title} (Wave ${currentLayer.wave})`];
+    if (batch.expectedResult) lines.push('', `Expected result: ${batch.expectedResult}`);
+    const waveTasks = (batch.tasks ?? []).filter(
+      (t) => taskKind(t) === 'work' && t.status === 'done' && (Number(t.wave) || 1) === currentLayer.wave,
+    );
+    if (waveTasks.length > 0) {
+      lines.push('', 'Tasks:', ...waveTasks.map((t) => `- [W${t.wave}] ${t.title}`));
+    }
+    if (layers.length > 0) {
+      lines.push('', '### Stack');
+      for (const layer of layers) {
+        const isCurrent = layer.wave === currentLayer.wave;
+        const prRef = layer.prUrl
+          ? (layer.prNumber ? `#${layer.prNumber} (${layer.prUrl})` : layer.prUrl)
+          : 'pending';
+        const marker = isCurrent ? ' ← **this PR**' : '';
+        lines.push(`- Wave ${layer.wave}: \`${layer.branch}\` → \`${layer.base}\` — ${prRef}${marker}`);
+      }
     }
     return lines.join('\n');
   }
@@ -1183,10 +1449,113 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     }
   }
 
+  async function openStackedPullRequests(batch) {
+    const repo = batch.repoRoot;
+    const base = batch.baseBranch;
+    const intBranch = batch.integrationBranch;
+    const { remote, remoteUrl, provider } = await resolveRemoteAndProvider(repo);
+    if (!remote) {
+      throw new RelieApiError(`${repo} has no git remote to push stacked branches to — add one (git remote add origin …)`, 409);
+    }
+    if (!provider) {
+      throw new RelieApiError(`${repo} remote "${remoteUrl}" does not match a supported PR provider (GitHub or Azure DevOps)`, 409);
+    }
+
+    const layers = resolveBatchLayers(batch);
+    if (layers.length === 0) {
+      throw new RelieApiError(`Batch #${batch.id} has no stacked wave layers to open PRs for`, 409);
+    }
+
+    for (const layer of layers) {
+      const refExists = Boolean(await gitTry(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${layer.branch}`]));
+      if (!refExists) {
+        await gitRun(repo, ['branch', '-f', layer.branch, intBranch]);
+      }
+    }
+
+    for (const layer of layers) {
+      await pushBranch(repo, remote, layer.branch);
+    }
+
+    const patValue = resolvePat();
+    const state = layers.map((l) => ({ ...l, prNumber: null }));
+    for (const layer of state) {
+      try {
+        const existing = await findOpenPrFn({
+          provider,
+          repoRoot: repo,
+          remoteUrl,
+          head: layer.branch,
+          gh,
+          fetch: fetchFnForProvider(),
+          pat: patValue,
+        });
+        if (existing?.url) {
+          layer.prUrl = existing.url;
+          layer.prNumber = existing.number ?? null;
+          layer.prState = 'OPEN';
+        }
+      } catch (err) {
+        throw new RelieApiError(`Pushed ${layer.branch}, but checking existing PR failed: ${ghErrorText(err)}`, 409);
+      }
+    }
+
+    const batchTitle = oneLine(batch.title) || `Batch #${batch.id}`;
+    for (const layer of state) {
+      if (!layer.prUrl) {
+        const title = state.length > 1 ? `[W${layer.wave}] ${batchTitle}` : batchTitle;
+        const body = stackedPullRequestBody(batch, layer, state);
+        try {
+          const created = await createPrFn({
+            provider,
+            repoRoot: repo,
+            remoteUrl,
+            head: layer.branch,
+            base: layer.base,
+            title,
+            body,
+            gh,
+            fetch: fetchFnForProvider(),
+            pat: patValue,
+          });
+          layer.prUrl = String(created?.url ?? '');
+          layer.prNumber = created?.number ?? null;
+          layer.prState = 'OPEN';
+        } catch (err) {
+          throw new RelieApiError(`Pushed ${layer.branch}, but creating the PR failed: ${ghErrorText(err)}`, 409);
+        }
+      }
+    }
+
+    await cleanupAfterPullRequest(batch);
+    const now = nowFn();
+    const savedLayers = state.map(({ wave, branch, base: layerBase, prUrl, prState }) => ({
+      wave,
+      branch,
+      base: layerBase,
+      prUrl,
+      prState,
+    }));
+    const prUrl = savedLayers[0]?.prUrl || '';
+    setBatchLayers(db, batch.id, savedLayers, now);
+    setBatchPrUrl(db, batch.id, prUrl, now);
+    db.prepare(
+      "UPDATE batch_tasks SET status = 'done', error = NULL, updated_at = ?1 WHERE batch_id = ?2 AND status = 'conflict' AND title LIKE ?3",
+    ).run(now, batch.id, `${MERGE_PREFIX}%`);
+    db.prepare('UPDATE batches SET status = ?1, updated_at = ?2 WHERE id = ?3').run(PR_OPEN_STATUS, now, batch.id);
+    goalNote(batch, `opened ${savedLayers.length} stacked PR(s) for batch #${batch.id} (${intBranch} → ${base})${prUrl ? `: ${prUrl}` : ''}`);
+    const updated = getBatch(db, batch.id);
+    return { ok: true, batch: updated, prUrl, layers: updated.layers };
+  }
+
+  function fetchFnForProvider() {
+    return fetch;
+  }
+
   /**
-   * The other way to land a batch: pushes the integration branch to the remote and opens a GitHub
-   * pull request into the base branch with `gh` (reusing an already-open PR for that branch). The
-   * batch then ends as `pr_open` with its `prUrl` recorded; your main checkout is never touched.
+   * The other way to land a batch: pushes the integration branch (or stacked wave branches when
+   * `finish === 'stack'`) to the remote and opens pull request(s) via `pr-provider.mjs` (GitHub or
+   * Azure DevOps, reusing already-open PRs). The batch then ends as `pr_open`.
    */
   async function openPullRequest(id) {
     const batch = requireBatch(id);
@@ -1201,42 +1570,50 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     if (!(ahead > 0)) {
       throw new RelieApiError(`${intBranch} has no commits ahead of ${base} — nothing to open a PR for`, 409);
     }
-    const remote = await pushRemote(repo);
+
+    if (normalizeFinish(batch.finish) === 'stack') {
+      return openStackedPullRequests(batch);
+    }
+
+    const { remote, remoteUrl, provider } = await resolveRemoteAndProvider(repo);
     if (!remote) {
       throw new RelieApiError(`${repo} has no git remote to push ${intBranch} to — add one (git remote add origin …)`, 409);
     }
 
-    try {
-      await execFileAsync('git', ['push', '-u', remote, `${intBranch}:${intBranch}`], {
-        cwd: repo,
-        windowsHide: false,
-        maxBuffer: 10 * 1024 * 1024,
-        timeout: 180_000,
-        // Fail fast instead of hanging on a credential prompt nobody can answer.
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-      });
-    } catch (err) {
-      throw new RelieApiError(`Pushing ${intBranch} to ${remote} failed: ${gitErrorText(err)}`, 409);
-    }
+    await pushBranch(repo, remote, intBranch);
 
+    const effectiveProvider = provider || 'github';
+    const patValue = resolvePat();
     let prUrl = '';
     try {
-      const view = await gh(repo, ['pr', 'view', intBranch, '--json', 'url,state']);
-      const info = JSON.parse(view.stdout || '{}');
-      if (String(info?.state ?? '').toUpperCase() === 'OPEN') prUrl = String(info.url ?? '');
-    } catch {
-      // No PR for this branch yet (gh exits non-zero) — create one below.
+      const existing = await findOpenPrFn({
+        provider: effectiveProvider,
+        repoRoot: repo,
+        remoteUrl,
+        head: intBranch,
+        gh,
+        fetch: fetchFnForProvider(),
+        pat: patValue,
+      });
+      if (existing?.url) prUrl = String(existing.url);
+    } catch (err) {
+      throw new RelieApiError(`Pushed ${intBranch}, but checking existing PR failed: ${ghErrorText(err)}`, 409);
     }
     if (!prUrl) {
       try {
-        const created = await gh(repo, [
-          'pr', 'create',
-          '--base', base,
-          '--head', intBranch,
-          '--title', oneLine(batch.title) || `Batch #${batch.id}`,
-          '--body', pullRequestBody(batch),
-        ]);
-        prUrl = firstUrl(created.stdout) || firstUrl(created.stderr);
+        const created = await createPrFn({
+          provider: effectiveProvider,
+          repoRoot: repo,
+          remoteUrl,
+          head: intBranch,
+          base,
+          title: oneLine(batch.title) || `Batch #${batch.id}`,
+          body: pullRequestBody(batch),
+          gh,
+          fetch: fetchFnForProvider(),
+          pat: patValue,
+        });
+        prUrl = String(created?.url ?? '');
       } catch (err) {
         throw new RelieApiError(`Pushed ${intBranch}, but creating the PR failed: ${ghErrorText(err)}`, 409);
       }
@@ -1255,12 +1632,18 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
   }
 
   /**
-   * Lands a completed batch the way it is set to finish: merges it (`merge`) or opens its PR (`pr`).
-   * A `pr` batch whose branch is already in base (you merged it by hand) is just recorded as merged.
+   * Lands a completed batch the way it is set to finish: merges it (`merge`), opens its PR (`pr`),
+   * or lands stacked layers (`stack`: opens stacked PRs when a provider is detected, else merges
+   * w1..wN into base in order).
    */
   async function landBatch(id) {
     const batch = requireBatch(id);
-    if (normalizeFinish(batch.finish) !== 'pr') return mergeBatch(batch.id);
+    const finishMode = normalizeFinish(batch.finish);
+    if (finishMode === 'merge') return mergeBatch(batch.id);
+    if (finishMode === 'stack') {
+      const { remote, provider } = await resolveRemoteAndProvider(batch.repoRoot);
+      if (!remote || !provider) return mergeBatch(batch.id);
+    }
     const { repoRoot: repo, baseBranch: base, integrationBranch: intBranch } = batch;
     if (repo && base && intBranch && existsSync(repo)) {
       const ahead = await gitTry(repo, ['rev-list', '--count', `${base}..${intBranch}`]);
@@ -1275,12 +1658,13 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     return openPullRequest(batch.id);
   }
 
-  /** Switches how a batch lands: `merge` (into base locally) or `pr` (push and open a pull request). */
+  /** Switches how a batch lands: `merge`, `pr`, or `stack`. */
   async function setFinish(id, finish) {
     const batch = requireBatch(id);
+    const raw = String(finish ?? '').trim().toLowerCase();
     const mode = normalizeFinish(finish);
-    if (String(finish ?? '').trim().toLowerCase() !== mode) {
-      throw new RelieApiError(`Unknown finish "${finish}" (use merge or pr)`, 400);
+    if (raw !== mode && !(raw === 'stacked' && mode === 'stack')) {
+      throw new RelieApiError(`Unknown finish "${finish}" (use merge, pr, or stack)`, 400);
     }
     if (FINAL_BATCH_STATUSES.has(batch.status)) {
       throw new RelieApiError(`Batch #${batch.id} is ${batch.status}`, 409);
@@ -1435,6 +1819,7 @@ export function createBatchRunner({ db, runner, dispatchTurn = null, workspace =
     previewBatchRepo,
     cancelBatch,
     resolveBatch,
+    restackBatch,
     mergeBatch,
     openPullRequest,
     landBatch,
