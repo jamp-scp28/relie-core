@@ -30,6 +30,7 @@ import { createPr as defaultCreatePr, detectPrProvider as defaultDetectPrProvide
 import { selectRouteForTask } from './quota-router.mjs';
 import { readProviderSecrets } from './settings.mjs';
 import { addEvent } from './db/goals.mjs';
+import { recordSessionOrigin } from './db/provenance.mjs';
 import { createSession as createSessionDb, getTurns } from './db/sessions.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -498,6 +499,12 @@ export function createBatchRunner({
       goalId: batch.goalId ?? null,
       now,
     });
+    recordSessionOrigin(db, {
+      sessionId,
+      origin: isResolverTask(task) ? 'resolver' : 'batch_task',
+      batchId: batch.id,
+      now,
+    });
     if (effectiveModel) {
       db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run(effectiveModel, sessionId);
     }
@@ -550,6 +557,7 @@ export function createBatchRunner({
           ...(effectiveModel ? { model: effectiveModel } : {}),
           ...(taskNote ? { note: taskNote } : {}),
           dirs,
+          author: 'system',
         }))
       .then(async (res) => {
         const doneAt = nowFn();
@@ -651,7 +659,13 @@ export function createBatchRunner({
       }
       const sendWake = typeof dispatchTurn === 'function' ? dispatchTurn : runner.send;
       Promise.resolve()
-        .then(() => sendWake(src, buildBatchWakePrompt(batch), { dirs, ...(batch.integrationWorktree ? { cwd: batch.integrationWorktree } : {}) }))
+        .then(() =>
+          sendWake(src, buildBatchWakePrompt(batch), {
+            dirs,
+            ...(batch.integrationWorktree ? { cwd: batch.integrationWorktree } : {}),
+            author: 'system',
+          }),
+        )
         .catch(() => {});
     } catch {
       // Waking the origin session is best-effort.
@@ -1693,6 +1707,12 @@ export function createBatchRunner({
       goalId: batch.goalId ?? null,
       now,
     });
+    recordSessionOrigin(db, {
+      sessionId,
+      origin: 'batch_review',
+      batchId: batch.id,
+      now,
+    });
     if (model) {
       db.prepare('UPDATE sessions SET model = ?1 WHERE id = ?2').run(model, sessionId);
     }
@@ -1717,7 +1737,7 @@ export function createBatchRunner({
     ].join('\n');
 
     runner
-      .send(sessionId, prompt, { ...(cwd ? { cwd } : {}), ...(model ? { model } : {}) })
+      .send(sessionId, prompt, { ...(cwd ? { cwd } : {}), ...(model ? { model } : {}), author: 'system' })
       .then((runRes) => {
         const turns = getTurns(db, sessionId);
         const summary = turns.filter((t) => t.role === 'assistant').pop()?.text ?? '';

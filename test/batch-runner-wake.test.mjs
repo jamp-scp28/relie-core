@@ -60,7 +60,7 @@ describe('batch runner wakes the origin session', () => {
     assert.equal(wakes().length, 1);
     const [wake] = wakes();
     assert.match(wake.prompt, new RegExp(`Batch #${id} \\(Wake me\\) is completed\\.`));
-    assert.deepEqual(wake.opts, { dirs: ORIGIN_DIRS });
+    assert.deepEqual(wake.opts, { dirs: ORIGIN_DIRS, author: 'system' });
   });
 
   it('sends a wake prompt when the batch becomes blocked', async () => {

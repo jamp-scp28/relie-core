@@ -603,6 +603,8 @@ export async function startRetro({
   const created = await api.createSession({
     prompt,
     project: parsedTarget.project,
+    origin: 'retro',
+    author: 'system',
   });
 
   const sessionId =

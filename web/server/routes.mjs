@@ -73,7 +73,16 @@ const ROUTES = [
       return { sessions };
     },
   ],
-  ['POST', '/api/sessions', ({ api, body }) => api.createSession(body ?? {})],
+  [
+    'POST',
+    '/api/sessions',
+    ({ api, body }) =>
+      api.createSession({
+        ...(body ?? {}),
+        origin: body?.origin ?? 'user',
+        author: body?.author ?? 'human',
+      }),
+  ],
   [
     'GET',
     /^\/api\/sessions\/([^/]+)$/,
@@ -90,7 +99,11 @@ const ROUTES = [
   [
     'POST',
     /^\/api\/sessions\/([^/]+)\/messages$/,
-    ({ api, body }, [id]) => api.sendMessage(id, body?.prompt, body?.queue != null ? { queue: body.queue } : {}),
+    ({ api, body }, [id]) =>
+      api.sendMessage(id, body?.prompt, {
+        ...(body?.queue != null ? { queue: body.queue } : {}),
+        author: body?.author ?? 'human',
+      }),
   ],
   ['POST', /^\/api\/sessions\/([^/]+)\/stop$/, ({ api }, [id]) => api.stopSession(id)],
   ['POST', /^\/api\/sessions\/([^/]+)\/close$/, ({ api }, [id]) => api.closeSession(id)],
@@ -106,7 +119,16 @@ const ROUTES = [
   ['POST', /^\/api\/approvals\/([^/]+)$/, ({ api, body }, [id]) => api.answerApproval(id, body ?? {})],
 
   ['GET', '/api/goals', ({ db }) => ({ goals: listGoals(db) })],
-  ['POST', /^\/api\/goals\/([^/]+)\/start$/, ({ api, body }, [id]) => api.startForGoal(id, body ?? {})],
+  [
+    'POST',
+    /^\/api\/goals\/([^/]+)\/start$/,
+    ({ api, body }, [id]) =>
+      api.startForGoal(id, {
+        ...(body ?? {}),
+        origin: body?.origin ?? 'user',
+        author: body?.author ?? 'human',
+      }),
+  ],
   ['PATCH', /^\/api\/goals\/([^/]+)$/, ({ api, body }, [id]) => api.updateGoal(id, body ?? {})],
   ['POST', /^\/api\/goals\/([^/]+)\/reopen$/, ({ api, body }, [id]) => api.reopenGoal(id, body?.reason ?? '')],
   ['GET', /^\/api\/goals\/([^/]+)\/pause$/, ({ api }, [id]) => api.getGoalPause(id)],

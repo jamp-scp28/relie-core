@@ -627,12 +627,16 @@ async function handleDelegate(db, positionals, values, json, ctx) {
   const role = values.role ? String(values.role).trim().toLowerCase() : 'search';
   const route = selectRouteForTask({ db, task: { role, engine: values.engine || '', model: values.model || '' } });
   const goalId = values.goal != null ? parsePositiveInt(values.goal, 'goal id') : null;
+  const parentId = (ctx.env?.RELIE_SESSION_ID ?? process.env.RELIE_SESSION_ID ?? '').trim() || null;
   const api = await resolveApi(db, ctx);
   const created = await api.createSession({
     prompt: question,
     engine: route.engine,
     ...(route.model ? { model: route.model } : {}),
     ...(goalId != null ? { goalId } : {}),
+    ...(parentId ? { parentId } : {}),
+    origin: 'agent',
+    author: 'agent',
     permissionMode: 'plan',
   });
   const out = json
