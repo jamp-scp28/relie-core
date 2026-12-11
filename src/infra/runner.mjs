@@ -2,6 +2,7 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createAcpBackgroundTracker } from './acp-background.mjs';
 import { createAcpClient } from './acp-client.mjs';
 import { ensureClaudeAcpInstalled, resolveClaudeAcpEntry } from './acp-deps.mjs';
 import { readMcpServers, resolveMcpConfigPath } from './mcp-config.mjs';
@@ -11,6 +12,7 @@ import {
   createInitialActivity,
   parseAcpActivityUpdate,
   parseActivityEvent,
+  readActivity,
   updateActivityState,
   writeActivity,
 } from './activity.mjs';
@@ -47,6 +49,8 @@ export const CLAUDE_RESUME_CACHE_TTL_MS = 5 * 60 * 1000;
 export const CLAUDE_RESUME_STALE_CACHE_MIN_TOKENS = 80_000;
 export const ACP_HANDSHAKE_TIMEOUT_MS = 30_000;
 export const ACP_IDLE_TTL_MS = 5 * 60 * 1000;
+export const ACP_AUTONOMOUS_QUIET_MS = 10_000;
+export const ACP_BACKGROUND_MAX_MS = 60 * 60 * 1000;
 const ACP_MAX_BULLETS = 20;
 const ACP_MUTATING_KINDS = new Set(['edit', 'delete', 'move', 'write', 'create']);
 const ACP_FILE_INPUT_KEYS = ['file_path', 'path', 'notebook_path', 'target_file', 'TargetFile', 'AbsolutePath', 'destination', 'new_path'];
@@ -248,6 +252,8 @@ export function createRunner({
   onPermissionRequest = null,
   allowBypass = true,
   acpIdleTtlMs = null,
+  acpBackgroundMaxMs = null,
+  acpAutonomousQuietMs = null,
 } = {}) {
   /** @type {Map<string, { child: any, stopped: boolean }>} */
   const active = new Map();
@@ -265,8 +271,15 @@ export function createRunner({
    *   appliedModel: string|null,
    *   appliedEffort: string|null,
    *   closed: boolean,
+   *   stopped: boolean,
+   *   suppressReplay: boolean,
    *   idleTimer: ReturnType<typeof setTimeout>|null,
+   *   bgMaxTimer: ReturnType<typeof setTimeout>|null,
    *   turnHandlers: { onUpdate?: Function, onPermissionRequest?: Function, onStderr?: Function, onExit?: Function }|null,
+   *   tracker: ReturnType<typeof createAcpBackgroundTracker>,
+   *   lastPermHandler: Function|null,
+   *   bgState: object|null,
+   *   engine: string,
    * }>} */
   const acpPool = new Map();
 
@@ -278,6 +291,22 @@ export function createRunner({
   const resolvedAcpIdleTtlMs =
     Number.isFinite(parsedIdleTtl) && parsedIdleTtl >= 0 ? parsedIdleTtl : ACP_IDLE_TTL_MS;
 
+  const rawBgMax = acpBackgroundMaxMs ?? env?.RELIE_ACP_BACKGROUND_MAX_MS;
+  const parsedBgMax =
+    rawBgMax !== undefined && rawBgMax !== null && rawBgMax !== ''
+      ? Number(rawBgMax)
+      : ACP_BACKGROUND_MAX_MS;
+  const resolvedAcpBackgroundMaxMs =
+    Number.isFinite(parsedBgMax) && parsedBgMax > 0 ? parsedBgMax : ACP_BACKGROUND_MAX_MS;
+
+  const rawQuiet = acpAutonomousQuietMs ?? env?.RELIE_ACP_AUTONOMOUS_QUIET_MS;
+  const parsedQuiet =
+    rawQuiet !== undefined && rawQuiet !== null && rawQuiet !== ''
+      ? Number(rawQuiet)
+      : ACP_AUTONOMOUS_QUIET_MS;
+  const resolvedAcpAutonomousQuietMs =
+    Number.isFinite(parsedQuiet) && parsedQuiet >= 0 ? parsedQuiet : ACP_AUTONOMOUS_QUIET_MS;
+
   function clearAcpIdleTimer(entry) {
     if (entry?.idleTimer) {
       clearTimeout(entry.idleTimer);
@@ -285,11 +314,70 @@ export function createRunner({
     }
   }
 
-  function evictAcpEntry(id, expectedEntry = null) {
+  function clearAcpBgMaxTimer(entry) {
+    if (entry?.bgMaxTimer) {
+      clearTimeout(entry.bgMaxTimer);
+      entry.bgMaxTimer = null;
+    }
+  }
+
+  function clearAcpBgQuietTimer(entry) {
+    if (entry?.bgState?.quietTimer) {
+      clearTimeout(entry.bgState.quietTimer);
+      entry.bgState.quietTimer = null;
+    }
+  }
+
+  function recordAcpAssistantTurn(id, rawText) {
+    const trimmed = String(rawText ?? '').trim();
+    if (!trimmed) return;
+    const { cleanReply, steps } = splitNextSteps(trimmed);
+    const textToSave = cleanReply.trim() !== '' ? cleanReply.trim() : trimmed;
+    addTurn(db, { session: id, role: 'assistant', text: textToSave });
+    if (steps.length > 0) {
+      saveTurnProposals(db, { sessionId: id, steps });
+    }
+  }
+
+  function syncIdleAcpSidecar(id, entry) {
+    if (!workspace) return;
+    const agents = entry.tracker.agents();
+    if (agents.length === 0 || entry.closed) {
+      clearActivity(workspace, id);
+      return;
+    }
+    const prev = readActivity(workspace, id);
+    const next = {
+      ...(prev && typeof prev === 'object' ? prev : {}),
+      activeStep: '',
+      partialText: '',
+      backgroundAgents: agents,
+      updatedAt: new Date().toISOString(),
+    };
+    delete next.waiting;
+    writeActivity(workspace, id, next);
+  }
+
+  function evictAcpEntry(id, expectedEntry = null, { flushBg = false, clearSidecar = true } = {}) {
     const entry = acpPool.get(id);
     if (!entry) return;
     if (expectedEntry && entry !== expectedEntry) return;
     clearAcpIdleTimer(entry);
+    clearAcpBgMaxTimer(entry);
+    clearAcpBgQuietTimer(entry);
+    if (entry.bgState) {
+      if (flushBg) {
+        recordAcpAssistantTurn(id, entry.bgState.streamTextBuf);
+      }
+      const current = getSession(db, id);
+      if (current && current.status !== 'closed') {
+        setStatus(db, id, 'idle');
+      }
+      entry.bgState = null;
+    }
+    if (clearSidecar && !active.has(id)) {
+      clearActivity(workspace, id);
+    }
     acpPool.delete(id);
     entry.closed = true;
     entry.turnHandlers = null;
@@ -302,14 +390,374 @@ export function createRunner({
 
   function scheduleAcpIdleEviction(id, entry) {
     clearAcpIdleTimer(entry);
+    if (!entry || entry.closed || entry.tracker.count() > 0) return;
     if (resolvedAcpIdleTtlMs <= 0) {
       evictAcpEntry(id, entry);
       return;
     }
     entry.idleTimer = setTimeout(() => {
-      evictAcpEntry(id, entry);
+      evictAcpEntry(id, entry, { flushBg: true });
     }, resolvedAcpIdleTtlMs);
     entry.idleTimer.unref?.();
+  }
+
+  function ensureAcpBgMaxTimer(id, entry) {
+    if (!entry || entry.closed || entry.bgMaxTimer) return;
+    entry.bgMaxTimer = setTimeout(() => {
+      entry.bgMaxTimer = null;
+      if (entry.closed || acpPool.get(id) !== entry) return;
+      if (entry.acpSessionId) {
+        try {
+          entry.acp.cancel({ sessionId: entry.acpSessionId });
+        } catch {
+          // Ignore cancel errors.
+        }
+      }
+      const turnState = active.get(id);
+      if (turnState) {
+        turnState.stopped = true;
+      }
+      evictAcpEntry(id, entry, { flushBg: true });
+    }, resolvedAcpBackgroundMaxMs);
+    entry.bgMaxTimer.unref?.();
+  }
+
+  function syncAcpTimers(id, entry) {
+    if (!entry || entry.closed) return;
+    if (entry.tracker.count() > 0) {
+      clearAcpIdleTimer(entry);
+      ensureAcpBgMaxTimer(id, entry);
+      return;
+    }
+    clearAcpBgMaxTimer(entry);
+    if (!entry.turnHandlers && !entry.bgState) {
+      scheduleAcpIdleEviction(id, entry);
+    } else {
+      clearAcpIdleTimer(entry);
+    }
+  }
+
+  /** Creates shared ACP activity, tool, stderr, and permission handlers for a turn or autonomous session. */
+  function createAcpActivityController({ id, entry, stateRef }) {
+    const persistActivity = (next, { throttleMs = 0 } = {}) => {
+      if (!workspace || stateRef.isSettled() || !next) return;
+      const withAgents = {
+        ...next,
+        backgroundAgents: entry.tracker.agents(),
+      };
+      stateRef.currentActivity = withAgents;
+      if (throttleMs > 0) {
+        const now = Date.now();
+        if (now - stateRef.lastPartialWriteAt < throttleMs) return;
+        stateRef.lastPartialWriteAt = now;
+      }
+      writeActivity(workspace, id, withAgents);
+    };
+
+    const recordToolUpdate = (update) => {
+      const toolCallId = typeof update.toolCallId === 'string' && update.toolCallId ? update.toolCallId : null;
+      const prev = toolCallId ? stateRef.toolCalls.get(toolCallId) : null;
+      const kind = typeof update.kind === 'string' && update.kind ? update.kind : (prev?.kind || '');
+      const rawTitle = typeof update.title === 'string' && update.title.trim() ? update.title.trim() : '';
+      const title = rawTitle || prev?.title || 'Running tool';
+
+      let bulletIndex = prev?.bulletIndex;
+      if (typeof bulletIndex === 'number') {
+        const arrIdx = bulletIndex - stateRef.bulletOffset;
+        if (arrIdx >= 0 && arrIdx < stateRef.bullets.length) {
+          if (rawTitle && rawTitle !== prev.title) {
+            stateRef.bullets[arrIdx] = rawTitle;
+          }
+        } else {
+          bulletIndex = undefined;
+        }
+      }
+      if (bulletIndex === undefined) {
+        if (stateRef.bullets[stateRef.bullets.length - 1] !== title) {
+          stateRef.bullets.push(title);
+          if (stateRef.bullets.length > ACP_MAX_BULLETS) {
+            stateRef.bullets.shift();
+            stateRef.bulletOffset += 1;
+          }
+        }
+        bulletIndex = stateRef.bulletOffset + stateRef.bullets.length - 1;
+      }
+
+      if (toolCallId) {
+        stateRef.toolCalls.set(toolCallId, { title, kind, bulletIndex });
+      }
+
+      const isMutating = kind
+        ? ACP_MUTATING_KINDS.has(kind.toLowerCase())
+        : /^(edit|editing|write|writing|create|creating|delete|deleting|move|moving|replace|replacing|patch|patching)\b/i.test(title);
+      if (isMutating) {
+        const candidates = [];
+        if (Array.isArray(update.locations)) {
+          for (const loc of update.locations) {
+            if (typeof loc?.path === 'string' && loc.path.trim()) {
+              candidates.push(loc.path.trim());
+            }
+          }
+        }
+        if (update.rawInput && typeof update.rawInput === 'object') {
+          for (const key of ACP_FILE_INPUT_KEYS) {
+            const val = update.rawInput[key];
+            if (typeof val === 'string' && val.trim()) {
+              candidates.push(val.trim());
+            }
+          }
+        }
+        for (const file of candidates) {
+          if (!stateRef.filesChanged.includes(file)) {
+            stateRef.filesChanged.push(file);
+          }
+        }
+      }
+
+      const parsed = parseAcpActivityUpdate(update, stateRef.currentActivity, { partialText: stateRef.streamTextBuf });
+      const next = {
+        ...(parsed || updateActivityState(stateRef.currentActivity, { phase: 'tool' })),
+        activeStep: title,
+        bullets: [...stateRef.bullets],
+        filesChanged: [...stateRef.filesChanged],
+      };
+      persistActivity(next);
+    };
+
+    const handleStderr = (chunk) => {
+      const text = typeof chunk === 'string' ? chunk : String(chunk ?? '');
+      stateRef.stderrBuf += text;
+      if (stateRef.stderrBuf.length > 4000) stateRef.stderrBuf = stateRef.stderrBuf.slice(-4000);
+      if (workspace && !stateRef.isSettled()) {
+        const lastLine = text
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .pop();
+        const now = Date.now();
+        if (lastLine && now - stateRef.lastStderrActivityAt >= 500) {
+          stateRef.lastStderrActivityAt = now;
+          const clipped = lastLine.length > 70 ? `${lastLine.slice(0, 67)}...` : lastLine;
+          const looksLikeWait = /retry|429|503|502|rate.?limit|timeout|waiting|capacity|error/i.test(clipped);
+          persistActivity(
+            updateActivityState(stateRef.currentActivity, {
+              phase: looksLikeWait ? 'waiting' : (stateRef.currentActivity?.phase ?? 'starting'),
+              activeStep: clipped,
+              waiting: clipped,
+              logGlyph: '!',
+              logText: clipped,
+            }),
+          );
+        }
+      }
+    };
+
+    const handleRootUpdate = (update, { agentsChanged = false } = {}) => {
+      if (update.sessionUpdate === 'agent_message_chunk' && typeof update.content?.text === 'string') {
+        stateRef.streamTextBuf += update.content.text;
+        const next = parseAcpActivityUpdate(update, stateRef.currentActivity, { partialText: stateRef.streamTextBuf });
+        persistActivity(next, { throttleMs: agentsChanged ? 0 : 120 });
+      } else if (update.sessionUpdate === 'agent_thought_chunk') {
+        const next = parseAcpActivityUpdate(update, stateRef.currentActivity, { partialText: stateRef.streamTextBuf });
+        persistActivity(next, { throttleMs: agentsChanged ? 0 : 120 });
+      } else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+        recordToolUpdate(update);
+      } else {
+        const next = parseAcpActivityUpdate(update, stateRef.currentActivity, { partialText: stateRef.streamTextBuf });
+        persistActivity(next);
+      }
+    };
+
+    const handlePermissionRequest = async (permHandler, params) => {
+      if (!permHandler) return { allow: false };
+      const toolTitle = params?.toolCall?.title ?? params?.toolName ?? 'tool';
+      const waitLabel = `Waiting for approval: ${toolTitle}`;
+      persistActivity(
+        updateActivityState(stateRef.currentActivity, {
+          phase: 'waiting',
+          activeStep: waitLabel,
+          waiting: waitLabel,
+          logGlyph: '⏳',
+          logText: waitLabel,
+        }),
+      );
+      const decision = await permHandler({
+        sessionId: id,
+        requestId: params?.toolCall?.toolCallId ?? null,
+        toolName: toolTitle,
+        input: params?.toolCall?.rawInput ?? {},
+        request: params,
+      });
+      const allowed =
+        decision === true ||
+        (decision && typeof decision === 'object' && (decision.behavior === 'allow' || decision.allow === true));
+      persistActivity(
+        updateActivityState(stateRef.currentActivity, {
+          phase: 'tool',
+          activeStep: allowed ? toolTitle : `Denied: ${toolTitle}`,
+          waiting: null,
+          logGlyph: allowed ? '✓' : '✕',
+          logText: allowed ? `Approved: ${toolTitle}` : `Denied: ${toolTitle}`,
+        }),
+      );
+      return decision;
+    };
+
+    return { persistActivity, handleStderr, handleRootUpdate, handlePermissionRequest };
+  }
+
+  function finishAutonomousTurn(id, entry, { syncTimers = true } = {}) {
+    const bgState = entry?.bgState;
+    if (!bgState) {
+      if (syncTimers) {
+        syncIdleAcpSidecar(id, entry);
+        syncAcpTimers(id, entry);
+      }
+      return;
+    }
+    clearAcpBgQuietTimer(entry);
+    entry.bgState = null;
+    recordAcpAssistantTurn(id, bgState.streamTextBuf);
+    const current = getSession(db, id);
+    if (current && current.status !== 'closed') {
+      setStatus(db, id, 'idle');
+    }
+    if (syncTimers) {
+      syncIdleAcpSidecar(id, entry);
+      syncAcpTimers(id, entry);
+    }
+  }
+
+  function resetAcpBgQuietTimer(id, entry) {
+    clearAcpBgQuietTimer(entry);
+    if (!entry?.bgState || entry.closed) return;
+    entry.bgState.quietTimer = setTimeout(() => {
+      if (entry.closed || !entry.bgState || entry.turnHandlers) return;
+      finishAutonomousTurn(id, entry);
+    }, resolvedAcpAutonomousQuietMs);
+    entry.bgState.quietTimer.unref?.();
+  }
+
+  function startAutonomousTurn(id, entry) {
+    if (entry.bgState) return entry.bgState;
+    clearAcpIdleTimer(entry);
+    const current = getSession(db, id);
+    if (current && current.status !== 'closed') {
+      setStatus(db, id, 'running');
+    }
+    const bgState = {
+      streamTextBuf: '',
+      stderrBuf: '',
+      lastPartialWriteAt: 0,
+      lastStderrActivityAt: 0,
+      quietTimer: null,
+      currentActivity: workspace ? createInitialActivity({ engine: entry.engine, transport: 'acp', step: 'Continuing in background…' }) : null,
+      bullets: [],
+      bulletOffset: 0,
+      filesChanged: [],
+      toolCalls: new Map(),
+      isSettled: () => entry.closed || entry.bgState !== bgState,
+    };
+    bgState.controller = createAcpActivityController({ id, entry, stateRef: bgState });
+    entry.bgState = bgState;
+    if (bgState.currentActivity) {
+      bgState.controller.persistActivity(bgState.currentActivity);
+    }
+    return bgState;
+  }
+
+  function handleAcpUpdate(id, entry, params) {
+    if (entry.suppressReplay || entry.closed) return;
+    const obs = entry.tracker.observe(params);
+
+    if (entry.turnHandlers?.onUpdate) {
+      entry.turnHandlers.onUpdate(params, obs);
+      return;
+    }
+
+    // Between turns (turnHandlers === null): session handler takes over.
+    const update = params?.update;
+    if (!update || typeof update !== 'object') {
+      syncAcpTimers(id, entry);
+      return;
+    }
+
+    if (obs.scope === 'child') {
+      // Child-scope updates never go into streamTextBuf or root activity.
+      syncAcpTimers(id, entry);
+      return;
+    }
+
+    if (obs.autonomousEnd) {
+      finishAutonomousTurn(id, entry);
+      return;
+    }
+
+    const kind = update.sessionUpdate;
+    if (
+      kind === 'subagent_update' ||
+      kind === 'subagent_spawned' ||
+      kind === 'subagent_state_update' ||
+      kind === 'user_message_chunk'
+    ) {
+      if (entry.bgState) {
+        if (obs.agentsChanged && entry.bgState.currentActivity) {
+          entry.bgState.controller.persistActivity(entry.bgState.currentActivity);
+        }
+      } else if (obs.agentsChanged) {
+        syncIdleAcpSidecar(id, entry);
+      }
+      syncAcpTimers(id, entry);
+      return;
+    }
+
+    const bgState = startAutonomousTurn(id, entry);
+    bgState.controller.handleRootUpdate(update, { agentsChanged: obs.agentsChanged });
+    resetAcpBgQuietTimer(id, entry);
+    syncAcpTimers(id, entry);
+  }
+
+  async function handleAcpPermissionRequest(id, entry, params) {
+    if (entry.turnHandlers?.onPermissionRequest) {
+      return entry.turnHandlers.onPermissionRequest(params);
+    }
+    const permHandler = entry.lastPermHandler;
+    if (!permHandler) return { allow: false };
+    clearAcpIdleTimer(entry);
+    if (entry.bgState) {
+      clearAcpBgQuietTimer(entry);
+      try {
+        return await entry.bgState.controller.handlePermissionRequest(permHandler, params);
+      } finally {
+        if (entry.bgState && !entry.closed && !entry.turnHandlers) {
+          resetAcpBgQuietTimer(id, entry);
+          syncAcpTimers(id, entry);
+        }
+      }
+    }
+    const tempState = {
+      streamTextBuf: '',
+      stderrBuf: '',
+      lastPartialWriteAt: 0,
+      lastStderrActivityAt: 0,
+      currentActivity: workspace
+        ? (readActivity(workspace, id) ?? createInitialActivity({ engine: entry.engine, transport: 'acp' }))
+        : null,
+      bullets: [],
+      bulletOffset: 0,
+      filesChanged: [],
+      toolCalls: new Map(),
+      isSettled: () => entry.closed || Boolean(entry.turnHandlers),
+    };
+    const controller = createAcpActivityController({ id, entry, stateRef: tempState });
+    try {
+      return await controller.handlePermissionRequest(permHandler, params);
+    } finally {
+      if (!entry.closed && !entry.turnHandlers && !entry.bgState) {
+        syncIdleAcpSidecar(id, entry);
+        syncAcpTimers(id, entry);
+      }
+    }
   }
 
   function getQueue(id) {
@@ -354,6 +802,11 @@ export function createRunner({
     resolve,
     reject,
   }) {
+    const existingPoolEntry = acpPool.get(id);
+    if (existingPoolEntry && !existingPoolEntry.closed && existingPoolEntry.bgState) {
+      finishAutonomousTurn(id, existingPoolEntry, { syncTimers: false });
+    }
+
     setStatus(db, id, 'running');
     if (!opts._skipUserTurn) {
       addTurn(db, { session: id, role: 'user', text: prompt });
@@ -362,17 +815,20 @@ export function createRunner({
     const { cmd, args } = buildRunnerCommand(engine, { transport: 'acp', env, autoInstall: false, permissionMode });
     const mcpServers = readMcpServers(mcpConfig);
     let acpSessionId = cliId || null;
-    let streamTextBuf = '';
-    let stderrBuf = '';
     let settled = false;
-    let suppressReplay = false;
-    let lastPartialWriteAt = 0;
-    let lastStderrActivityAt = 0;
-    let currentActivity = workspace ? createInitialActivity({ engine, transport: 'acp' }) : null;
-    const bullets = [];
-    let bulletOffset = 0;
-    const filesChanged = [];
-    const toolCalls = new Map();
+
+    const turnRef = {
+      streamTextBuf: '',
+      stderrBuf: '',
+      lastPartialWriteAt: 0,
+      lastStderrActivityAt: 0,
+      currentActivity: workspace ? createInitialActivity({ engine, transport: 'acp' }) : null,
+      bullets: [],
+      bulletOffset: 0,
+      filesChanged: [],
+      toolCalls: new Map(),
+      isSettled: () => settled,
+    };
 
     const rawHandshakeTimeout = opts.handshakeTimeoutMs ?? env?.RELIE_ACP_HANDSHAKE_TIMEOUT_MS;
     const parsedHandshakeTimeout =
@@ -383,91 +839,6 @@ export function createRunner({
       Number.isFinite(parsedHandshakeTimeout) && parsedHandshakeTimeout > 0
         ? parsedHandshakeTimeout
         : ACP_HANDSHAKE_TIMEOUT_MS;
-
-    const persistActivity = (next, { throttleMs = 0 } = {}) => {
-      if (!workspace || settled || !next) return;
-      currentActivity = next;
-      if (throttleMs > 0) {
-        const now = Date.now();
-        if (now - lastPartialWriteAt < throttleMs) return;
-        lastPartialWriteAt = now;
-      }
-      writeActivity(workspace, id, currentActivity);
-    };
-
-    if (currentActivity) {
-      writeActivity(workspace, id, currentActivity);
-    }
-
-    const recordAcpToolUpdate = (update) => {
-      const toolCallId = typeof update.toolCallId === 'string' && update.toolCallId ? update.toolCallId : null;
-      const prev = toolCallId ? toolCalls.get(toolCallId) : null;
-      const kind = typeof update.kind === 'string' && update.kind ? update.kind : (prev?.kind || '');
-      const rawTitle = typeof update.title === 'string' && update.title.trim() ? update.title.trim() : '';
-      const title = rawTitle || prev?.title || 'Running tool';
-
-      let bulletIndex = prev?.bulletIndex;
-      if (typeof bulletIndex === 'number') {
-        const arrIdx = bulletIndex - bulletOffset;
-        if (arrIdx >= 0 && arrIdx < bullets.length) {
-          if (rawTitle && rawTitle !== prev.title) {
-            bullets[arrIdx] = rawTitle;
-          }
-        } else {
-          bulletIndex = undefined;
-        }
-      }
-      if (bulletIndex === undefined) {
-        if (bullets[bullets.length - 1] !== title) {
-          bullets.push(title);
-          if (bullets.length > ACP_MAX_BULLETS) {
-            bullets.shift();
-            bulletOffset += 1;
-          }
-        }
-        bulletIndex = bulletOffset + bullets.length - 1;
-      }
-
-      if (toolCallId) {
-        toolCalls.set(toolCallId, { title, kind, bulletIndex });
-      }
-
-      const isMutating = kind
-        ? ACP_MUTATING_KINDS.has(kind.toLowerCase())
-        : /^(edit|editing|write|writing|create|creating|delete|deleting|move|moving|replace|replacing|patch|patching)\b/i.test(title);
-      if (isMutating) {
-        const candidates = [];
-        if (Array.isArray(update.locations)) {
-          for (const loc of update.locations) {
-            if (typeof loc?.path === 'string' && loc.path.trim()) {
-              candidates.push(loc.path.trim());
-            }
-          }
-        }
-        if (update.rawInput && typeof update.rawInput === 'object') {
-          for (const key of ACP_FILE_INPUT_KEYS) {
-            const val = update.rawInput[key];
-            if (typeof val === 'string' && val.trim()) {
-              candidates.push(val.trim());
-            }
-          }
-        }
-        for (const file of candidates) {
-          if (!filesChanged.includes(file)) {
-            filesChanged.push(file);
-          }
-        }
-      }
-
-      const parsed = parseAcpActivityUpdate(update, currentActivity, { partialText: streamTextBuf });
-      const next = {
-        ...(parsed || updateActivityState(currentActivity, { phase: 'tool' })),
-        activeStep: title,
-        bullets: [...bullets],
-        filesChanged: [...filesChanged],
-      };
-      persistActivity(next);
-    };
 
     const permHandler = typeof opts.onPermissionRequest === 'function'
       ? opts.onPermissionRequest
@@ -511,7 +882,7 @@ export function createRunner({
     );
 
     if (existingEntry && !isWarm) {
-      evictAcpEntry(id, existingEntry);
+      evictAcpEntry(id, existingEntry, { clearSidecar: false });
     }
 
     let entry;
@@ -519,6 +890,10 @@ export function createRunner({
     if (isWarm) {
       clearAcpIdleTimer(existingEntry);
       entry = existingEntry;
+      entry.suppressReplay = false;
+      if (acpSessionId) {
+        entry.tracker.setRootSessionId(acpSessionId);
+      }
       acp = existingEntry.acp;
     } else {
       entry = {
@@ -531,8 +906,15 @@ export function createRunner({
         appliedModel: null,
         appliedEffort: null,
         closed: false,
+        stopped: false,
+        suppressReplay: false,
         idleTimer: null,
+        bgMaxTimer: null,
         turnHandlers: null,
+        tracker: createAcpBackgroundTracker(),
+        lastPermHandler: permHandler,
+        bgState: null,
+        engine,
       };
       try {
         acp = createAcpClient({
@@ -541,12 +923,15 @@ export function createRunner({
           cwd,
           env: acpEnv,
           spawn,
-          onStderr: (chunk) => entry.turnHandlers?.onStderr?.(chunk),
-          onPermissionRequest: async (params) => {
-            if (!entry.turnHandlers?.onPermissionRequest) return { allow: false };
-            return entry.turnHandlers.onPermissionRequest(params);
+          onStderr: (chunk) => {
+            if (entry.turnHandlers?.onStderr) {
+              entry.turnHandlers.onStderr(chunk);
+            } else if (entry.bgState) {
+              entry.bgState.controller.handleStderr(chunk);
+            }
           },
-          onUpdate: (params) => entry.turnHandlers?.onUpdate?.(params),
+          onPermissionRequest: (params) => handleAcpPermissionRequest(id, entry, params),
+          onUpdate: (params) => handleAcpUpdate(id, entry, params),
         });
       } catch (err) {
         clearActivity(workspace, id);
@@ -560,94 +945,61 @@ export function createRunner({
       acpPool.set(id, entry);
       acp.exitPromise?.then?.(({ code, error }) => {
         entry.closed = true;
+        clearAcpIdleTimer(entry);
+        clearAcpBgMaxTimer(entry);
+        clearAcpBgQuietTimer(entry);
         if (acpPool.get(id) === entry) {
-          clearAcpIdleTimer(entry);
           acpPool.delete(id);
         }
-        entry.turnHandlers?.onExit?.({ code, error });
+        if (entry.turnHandlers) {
+          entry.turnHandlers.onExit?.({ code, error });
+        } else {
+          if (entry.bgState) {
+            const bgState = entry.bgState;
+            entry.bgState = null;
+            if (entry.stopped || code === 0) {
+              if (!entry.stopped) {
+                recordAcpAssistantTurn(id, bgState.streamTextBuf);
+              }
+              const current = getSession(db, id);
+              if (current && current.status !== 'closed') setStatus(db, id, 'idle');
+            } else {
+              const msg = error?.message || bgState.stderrBuf.trim() || `${cmd} exited with code ${code ?? 1}`;
+              addTurn(db, { session: id, role: 'assistant', text: `[error] ${msg}` });
+              const current = getSession(db, id);
+              if (current && current.status !== 'closed') setStatus(db, id, 'error');
+            }
+          }
+          if (!active.has(id)) {
+            clearActivity(workspace, id);
+          }
+        }
       });
+    }
+
+    if (permHandler) {
+      entry.lastPermHandler = permHandler;
+    }
+
+    const controller = createAcpActivityController({ id, entry, stateRef: turnRef });
+    const persistActivity = controller.persistActivity;
+    if (turnRef.currentActivity) {
+      persistActivity(turnRef.currentActivity);
     }
 
     let finalize = () => {};
     entry.turnHandlers = {
-      onStderr: (chunk) => {
-        const text = typeof chunk === 'string' ? chunk : String(chunk ?? '');
-        stderrBuf += text;
-        if (stderrBuf.length > 4000) stderrBuf = stderrBuf.slice(-4000);
-        if (workspace && !settled) {
-          const lastLine = text
-            .split(/\r?\n/)
-            .map((l) => l.trim())
-            .filter(Boolean)
-            .pop();
-          const now = Date.now();
-          if (lastLine && now - lastStderrActivityAt >= 500) {
-            lastStderrActivityAt = now;
-            const clipped = lastLine.length > 70 ? `${lastLine.slice(0, 67)}...` : lastLine;
-            const looksLikeWait = /retry|429|503|502|rate.?limit|timeout|waiting|capacity|error/i.test(clipped);
-            persistActivity(
-              updateActivityState(currentActivity, {
-                phase: looksLikeWait ? 'waiting' : (currentActivity?.phase ?? 'starting'),
-                activeStep: clipped,
-                waiting: clipped,
-                logGlyph: '!',
-                logText: clipped,
-              }),
-            );
-          }
-        }
-      },
-      onPermissionRequest: async (params) => {
-        if (!permHandler) return { allow: false };
-        const toolTitle = params?.toolCall?.title ?? params?.toolName ?? 'tool';
-        const waitLabel = `Waiting for approval: ${toolTitle}`;
-        persistActivity(
-          updateActivityState(currentActivity, {
-            phase: 'waiting',
-            activeStep: waitLabel,
-            waiting: waitLabel,
-            logGlyph: '⏳',
-            logText: waitLabel,
-          }),
-        );
-        const decision = await permHandler({
-          sessionId: id,
-          requestId: params?.toolCall?.toolCallId ?? null,
-          toolName: toolTitle,
-          input: params?.toolCall?.rawInput ?? {},
-          request: params,
-        });
-        const allowed =
-          decision === true ||
-          (decision && typeof decision === 'object' && (decision.behavior === 'allow' || decision.allow === true));
-        persistActivity(
-          updateActivityState(currentActivity, {
-            phase: 'tool',
-            activeStep: allowed ? toolTitle : `Denied: ${toolTitle}`,
-            waiting: null,
-            logGlyph: allowed ? '✓' : '✕',
-            logText: allowed ? `Approved: ${toolTitle}` : `Denied: ${toolTitle}`,
-          }),
-        );
-        return decision;
-      },
-      onUpdate: (params) => {
-        if (suppressReplay || settled) return;
+      onStderr: controller.handleStderr,
+      onPermissionRequest: (params) => controller.handlePermissionRequest(permHandler, params),
+      onUpdate: (params, obs) => {
+        if (entry.suppressReplay || settled) return;
         const update = params?.update;
         if (!update) return;
-        if (update.sessionUpdate === 'agent_message_chunk' && typeof update.content?.text === 'string') {
-          streamTextBuf += update.content.text;
-          const next = parseAcpActivityUpdate(update, currentActivity, { partialText: streamTextBuf });
-          persistActivity(next, { throttleMs: 120 });
-        } else if (update.sessionUpdate === 'agent_thought_chunk') {
-          const next = parseAcpActivityUpdate(update, currentActivity, { partialText: streamTextBuf });
-          persistActivity(next, { throttleMs: 120 });
-        } else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
-          recordAcpToolUpdate(update);
-        } else {
-          const next = parseAcpActivityUpdate(update, currentActivity, { partialText: streamTextBuf });
-          persistActivity(next);
+        if (obs?.scope === 'child') {
+          // Child-scope updates never go into streamTextBuf or root activity.
+          return;
         }
+        controller.handleRootUpdate(update, { agentsChanged: Boolean(obs?.agentsChanged) });
       },
       onExit: ({ code, error }) => {
         finalize({
@@ -672,7 +1024,6 @@ export function createRunner({
       if (settled) return;
       settled = true;
       active.delete(id);
-      clearActivity(workspace, id);
       entry.turnHandlers = null;
 
       const current = getSession(db, id);
@@ -682,38 +1033,35 @@ export function createRunner({
         !entry.closed &&
         Boolean(acpSessionId) &&
         current?.status !== 'closed';
+      const bgCount = keepWarm ? entry.tracker.count() : 0;
+
       if (keepWarm) {
-        scheduleAcpIdleEviction(id, entry);
+        syncIdleAcpSidecar(id, entry);
+        syncAcpTimers(id, entry);
       } else {
+        clearActivity(workspace, id);
         evictAcpEntry(id, entry);
       }
 
       if (state.stopped) {
         if (current && current.status !== 'closed') setStatus(db, id, 'idle');
-        resolve({ cliId: acpSessionId, status: 'idle', code, stopped: true });
+        resolve({ cliId: acpSessionId, status: 'idle', code, stopped: true, backgroundAgents: 0 });
         drainNext(id);
         return;
       }
 
       if (status === 'error') {
-        const msg = errorText || stderrBuf.trim() || `${cmd} exited with code ${code}`;
+        const msg = errorText || turnRef.stderrBuf.trim() || `${cmd} exited with code ${code}`;
         addTurn(db, { session: id, role: 'assistant', text: `[error] ${msg}` });
         if (current && current.status !== 'closed') setStatus(db, id, 'error');
-        resolve({ cliId: acpSessionId, status: 'error', code, stopped: false });
+        resolve({ cliId: acpSessionId, status: 'error', code, stopped: false, backgroundAgents: 0 });
         drainNext(id);
         return;
       }
 
-      const trimmed = streamTextBuf.trim();
-      if (trimmed) {
-        const { cleanText, steps } = splitNextSteps(trimmed);
-        addTurn(db, { session: id, role: 'assistant', text: cleanText || trimmed });
-        if (steps.length > 0) {
-          saveTurnProposals(db, { sessionId: id, steps });
-        }
-      }
+      recordAcpAssistantTurn(id, turnRef.streamTextBuf);
       if (current && current.status !== 'closed') setStatus(db, id, 'idle');
-      resolve({ cliId: acpSessionId, status: 'idle', code: 0, stopped: false });
+      resolve({ cliId: acpSessionId, status: 'idle', code: 0, stopped: false, backgroundAgents: bgCount });
       drainNext(id);
     };
 
@@ -736,7 +1084,7 @@ export function createRunner({
       let configOptions = entry.configOptions;
       if (!isWarm) {
         persistActivity(
-          updateActivityState(currentActivity, {
+          updateActivityState(turnRef.currentActivity, {
             phase: 'starting',
             activeStep: 'Initializing ACP…',
             logGlyph: '·',
@@ -746,33 +1094,35 @@ export function createRunner({
         await withHandshakeTimeout(acp.initialize({ subagents: {} }), 'initialize');
         let sessionRes = null;
         if (acpSessionId) {
+          entry.tracker.setRootSessionId(acpSessionId);
           persistActivity(
-            updateActivityState(currentActivity, {
+            updateActivityState(turnRef.currentActivity, {
               phase: 'starting',
               activeStep: 'Resuming ACP session…',
               logGlyph: '·',
               logText: 'Resuming ACP session…',
             }),
           );
-          suppressReplay = true;
+          entry.suppressReplay = true;
           try {
             sessionRes = await withHandshakeTimeout(
               acp.loadSession({ sessionId: acpSessionId, cwd, mcpServers }),
               'session/load',
             );
             // Clear any history chunks replayed during session/load so resumed replies do not duplicate prior turns.
-            streamTextBuf = '';
+            turnRef.streamTextBuf = '';
           } catch (loadErr) {
             if (loadErr?.isHandshakeTimeout) throw loadErr;
             acpSessionId = null;
-            streamTextBuf = '';
+            entry.tracker.setRootSessionId(null);
+            turnRef.streamTextBuf = '';
           } finally {
-            suppressReplay = false;
+            entry.suppressReplay = false;
           }
         }
         if (!sessionRes) {
           persistActivity(
-            updateActivityState(currentActivity, {
+            updateActivityState(turnRef.currentActivity, {
               phase: 'starting',
               activeStep: 'Creating ACP session…',
               logGlyph: '·',
@@ -788,6 +1138,7 @@ export function createRunner({
         configOptions = Array.isArray(sessionRes?.configOptions) ? sessionRes.configOptions : [];
         entry.acpSessionId = acpSessionId;
         entry.configOptions = configOptions;
+        entry.tracker.setRootSessionId(acpSessionId);
         if (acpSessionId) {
           setCliId(db, id, acpSessionId);
         }
@@ -841,7 +1192,7 @@ export function createRunner({
         entry.appliedEffort = opts.effort;
       }
       persistActivity(
-        updateActivityState(currentActivity, {
+        updateActivityState(turnRef.currentActivity, {
           phase: 'thinking',
           activeStep: 'Sending prompt…',
           logGlyph: '·',
@@ -1390,6 +1741,7 @@ export function createRunner({
         signal: signal ?? null,
         cliId: currentCliId,
         stopped: state.stopped,
+        backgroundAgents: 0,
       });
       // stop() already clears any previously queued prompts, so anything left in
       // the queue here was enqueued after stop() (e.g. an immediate redirect).
@@ -1445,8 +1797,24 @@ export function createRunner({
     clearQueue(id, 'stopped');
     clearActivity(workspace, id);
     if (!state) {
-      evictAcpEntry(id);
-      return false;
+      const entry = acpPool.get(id);
+      const hadBg = Boolean(entry && !entry.closed && (entry.bgState || entry.tracker.count() > 0));
+      if (entry) {
+        entry.stopped = true;
+        if (hadBg && entry.acpSessionId) {
+          try {
+            entry.acp.cancel({ sessionId: entry.acpSessionId });
+          } catch {
+            // Ignore cancel errors.
+          }
+        }
+        evictAcpEntry(id, entry);
+        if (hadBg) {
+          const current = getSession(db, id);
+          if (current && current.status !== 'closed') setStatus(db, id, 'idle');
+        }
+      }
+      return hadBg;
     }
     state.stopped = true;
     try {
@@ -1472,14 +1840,31 @@ export function createRunner({
     }
   }
 
-  /** True while any turn is running or queued in this process. */
-  function busy() {
-    return active.size > 0 || queues.size > 0;
+  function acpBackgroundSessionIds() {
+    const ids = [];
+    for (const [id, entry] of acpPool) {
+      if (!entry.closed && (entry.tracker.count() > 0 || entry.bgState != null)) {
+        ids.push(id);
+      }
+    }
+    return ids;
   }
 
-  /** Ids of sessions with a running or queued turn in this process. */
+  /** Number of active ACP background subagents for a session. */
+  function backgroundAgents(id) {
+    const entry = acpPool.get(id);
+    if (!entry || entry.closed) return 0;
+    return entry.tracker.count();
+  }
+
+  /** True while any turn, queue, or ACP background work is active in this process. */
+  function busy() {
+    return active.size > 0 || queues.size > 0 || acpBackgroundSessionIds().length > 0;
+  }
+
+  /** Ids of sessions with an active turn, queue, or ACP background work in this process. */
   function sessionIds() {
-    return [...new Set([...active.keys(), ...queues.keys()])];
+    return [...new Set([...active.keys(), ...queues.keys(), ...acpBackgroundSessionIds()])];
   }
 
   return {
@@ -1488,6 +1873,7 @@ export function createRunner({
     shutdown,
     sessionIds,
     busy,
+    backgroundAgents,
     getQueue,
     removeQueueItem,
   };

@@ -60,6 +60,7 @@ function makeStubApi(overrides = {}) {
       closeSession: record('closeSession', { ok: true }),
       getQueue: record('getQueue', ['q1', 'q2']),
       getActivity: record('getActivity', { activeStep: 'Running tests' }),
+      backgroundAgents: record('backgroundAgents', 0),
       removeQueueItem: record('removeQueueItem', ['q2']),
       setSessionGoal: record('setSessionGoal', { ok: true }),
       listApprovals: record('listApprovals', [{ id: 'app-1', tool: 'Bash' }]),
@@ -287,18 +288,21 @@ describe('web/server/routes', () => {
       await handle({ method: 'GET' }, resOpen, new URL('http://localhost/api/sessions'), undefined);
       assert.equal(resOpen.status, 200);
       assert.deepEqual(resOpen.json.sessions.map((s) => s.id), ['s-open']);
+      assert.equal(resOpen.json.sessions[0].backgroundAgents, 0);
 
       // GET /api/sessions?open=false&q=Closed
       const resClosed = makeMockRes();
       await handle({ method: 'GET' }, resClosed, new URL('http://localhost/api/sessions?open=false&q=Closed'), undefined);
       assert.equal(resClosed.status, 200);
       assert.deepEqual(resClosed.json.sessions.map((s) => s.id), ['s-closed']);
+      assert.equal(resClosed.json.sessions[0].backgroundAgents, 0);
 
       // GET /api/sessions/:id
       const resDetail = makeMockRes();
       await handle({ method: 'GET' }, resDetail, new URL('http://localhost/api/sessions/s-open'), undefined);
       assert.equal(resDetail.status, 200);
       assert.equal(resDetail.json.session.id, 's-open');
+      assert.equal(resDetail.json.session.backgroundAgents, 0);
       assert.equal(resDetail.json.turns.length, 2);
       assert.deepEqual(resDetail.json.activity, { activeStep: 'Running tests' });
 
@@ -347,6 +351,54 @@ describe('web/server/routes', () => {
       await handle({ method: 'DELETE' }, res3, new URL('http://localhost/api/notes/%ZZ'), undefined);
       assert.equal(res3.status, 400);
       assert.equal(typeof res3.json.error, 'string');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('includes backgroundAgents on GET /api/sessions rows and GET /api/sessions/:id session with fallback to 0', async () => {
+    const db = createFixture();
+    try {
+      createSession(db, { id: 's-one', title: 'One', engine: 'claude' });
+      createSession(db, { id: 's-two', title: 'Two', engine: 'claude' });
+
+      const { api } = makeStubApi({
+        backgroundAgents: (id) => (id === 's-one' ? 2 : 0),
+      });
+      const handle = createRoutes({ api, db, workspace: '/tmp/ws' });
+
+      const resList = makeMockRes();
+      await handle({ method: 'GET' }, resList, new URL('http://localhost/api/sessions'), undefined);
+      assert.equal(resList.status, 200);
+      const byId = Object.fromEntries(resList.json.sessions.map((s) => [s.id, s.backgroundAgents]));
+      assert.deepEqual(byId, { 's-one': 2, 's-two': 0 });
+
+      const resDetail = makeMockRes();
+      await handle({ method: 'GET' }, resDetail, new URL('http://localhost/api/sessions/s-one'), undefined);
+      assert.equal(resDetail.status, 200);
+      assert.equal(resDetail.json.session.backgroundAgents, 2);
+
+      // Missing backgroundAgents method or thrown error falls back to 0
+      const { api: apiMissing } = makeStubApi({ backgroundAgents: undefined });
+      const handleMissing = createRoutes({ api: apiMissing, db, workspace: '/tmp/ws' });
+      const resMissingMethod = makeMockRes();
+      await handleMissing({ method: 'GET' }, resMissingMethod, new URL('http://localhost/api/sessions/s-one'), undefined);
+      assert.equal(resMissingMethod.status, 200);
+      assert.equal(resMissingMethod.json.session.backgroundAgents, 0);
+
+      const { api: apiThrows } = makeStubApi({
+        backgroundAgents: () => {
+          throw new Error('runner unavailable');
+        },
+      });
+      const handleThrows = createRoutes({ api: apiThrows, db, workspace: '/tmp/ws' });
+      const resThrowsList = makeMockRes();
+      await handleThrows({ method: 'GET' }, resThrowsList, new URL('http://localhost/api/sessions'), undefined);
+      assert.equal(resThrowsList.status, 200);
+      assert.deepEqual(
+        resThrowsList.json.sessions.map((s) => s.backgroundAgents),
+        [0, 0],
+      );
     } finally {
       db.close();
     }

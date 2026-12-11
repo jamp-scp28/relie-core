@@ -55,13 +55,15 @@ export function elapsedLabel(value, { now = Date.now(), ago = false } = {}) {
   return ago ? `${text} ago` : text;
 }
 
-/** `● running 12s`, `◆ done 2m ago`, `◦ idle`. */
-export function statusText(status, timestamp, { now = Date.now(), unseen = false } = {}) {
+/** `● running 12s`, `◆ done 2m ago`, `◦ idle`, `◦ idle · 2 agents running`. */
+export function statusText(status, timestamp, { now = Date.now(), unseen = false, backgroundAgents = 0 } = {}) {
   const key = unseen ? 'done' : String(status ?? '').toLowerCase();
   const glyph = unseen ? '✦' : statusGlyph(key);
   const label = unseen ? 'done' : statusLabel(key);
   const stamp = TIMELESS.has(key) ? '' : elapsedLabel(timestamp, { now, ago: !RUNNING.has(key) });
-  return stamp ? `${glyph} ${label} ${stamp}` : `${glyph} ${label}`;
+  const base = stamp ? `${glyph} ${label} ${stamp}` : `${glyph} ${label}`;
+  const bgCount = Array.isArray(backgroundAgents) ? backgroundAgents.length : Math.max(0, Number(backgroundAgents) || 0);
+  return bgCount > 0 ? `${base} · ${bgCount} agent${bgCount === 1 ? '' : 's'} running` : base;
 }
 
 const activityKey = (g) => String(g?.lastActiveAt || g?.lastEventAt || g?.closedAt || g?.createdAt || '');

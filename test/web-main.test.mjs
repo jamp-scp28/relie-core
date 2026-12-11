@@ -1483,4 +1483,51 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       root.remove();
     }
   });
+
+  it('renders s.backgroundAgents count on session rows in the Sessions tab and side panel', async () => {
+    const goal = { id: 90, title: 'Background Agents', project: 'relie', status: 'working', kind: 'goal' };
+    const sessions = [
+      { id: 's-bg-2', title: 'Main Coordinator', status: 'idle', goalId: 90, engine: 'claude', backgroundAgents: 2, updatedAt: '2026-12-08T10:00:00Z' },
+      { id: 's-bg-1', title: 'Single Agent', status: 'idle', goalId: 90, engine: 'claude', backgroundAgents: 1, updatedAt: '2026-12-08T09:00:00Z' },
+      { id: 's-bg-0', title: 'Plain Idle', status: 'idle', goalId: 90, engine: 'claude', backgroundAgents: 0, updatedAt: '2026-12-08T08:00:00Z' },
+    ];
+    const fetchImpl = async (url) => {
+      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+      if (url === '/api/snapshot') return respond({ goals: [goal], sessions, approvals: [], pins: [], unseen: [] });
+      if (url === '/api/goals/90/detail') return respond({ goal, sessions, batches: [], plans: [], gates: [], tasks: [], notes: [] });
+      return respond({});
+    };
+
+    class MockES {
+      close() {}
+    }
+
+    const root = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root);
+    const store = createStore({ fetchImpl, EventSourceImpl: MockES });
+    const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
+
+    try {
+      await flush(40);
+
+      // Right side panel session rows show background agents
+      const sideSubs = root.querySelectorAll('.side-out-session .side-out-item-sub').map((el) => el.textContent);
+      assert.ok(sideSubs.some((t) => t.includes('◦ idle · 2 agents running')));
+      assert.ok(sideSubs.some((t) => t.includes('◦ idle · 1 agent running')));
+      assert.ok(sideSubs.some((t) => t.startsWith('◦ idle •')));
+
+      // Left sidebar Sessions tab shows background agents via statusChip
+      const sessionsTab = root.querySelectorAll('.left-tabs .tab').find((b) => b.textContent.includes('Sessions'));
+      sessionsTab.click();
+      await flush(15);
+
+      const leftStatuses = root.querySelectorAll('.pane-left .goal-row .status').map((el) => el.textContent);
+      assert.ok(leftStatuses.includes('◦ idle · 2 agents running'));
+      assert.ok(leftStatuses.includes('◦ idle · 1 agent running'));
+      assert.ok(leftStatuses.includes('◦ idle'));
+    } finally {
+      destroy();
+      root.remove();
+    }
+  });
 });

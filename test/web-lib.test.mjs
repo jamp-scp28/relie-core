@@ -469,6 +469,13 @@ describe('web/public/lib/goals.mjs', () => {
     assert.equal(statusText('done', '2026-12-08T11:58:00Z', { now }), '◆ done 2m ago');
     assert.equal(statusText('idle', '2026-12-08T11:00:00Z', { now }), '◦ idle');
     assert.equal(statusText('idle', '2026-12-08T11:00:00Z', { now, unseen: true }), '✦ done 1h ago');
+    assert.equal(statusText('idle', '2026-12-08T11:00:00Z', { now, backgroundAgents: 2 }), '◦ idle · 2 agents running');
+    assert.equal(statusText('idle', '2026-12-08T11:00:00Z', { now, backgroundAgents: 1 }), '◦ idle · 1 agent running');
+    assert.equal(statusText('idle', '2026-12-08T11:00:00Z', { now, backgroundAgents: 0 }), '◦ idle');
+    assert.equal(
+      statusText('idle', '2026-12-08T11:00:00Z', { now, backgroundAgents: [{ title: 'A' }, { title: 'B' }] }),
+      '◦ idle · 2 agents running',
+    );
   });
 
   it('groups sessions by project, live first', () => {
