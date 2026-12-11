@@ -1,7 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { skillBody } from '../../app/turn-note.mjs';
+import { readRetroSkillText } from '../../app/retro.mjs';
 import { buildRetroPrompt, parseRetroProposal, validateProposal } from '../../domain/retro.mjs';
 import { createApi } from '../../infra/api.mjs';
 import { createStandaloneApi } from '../../infra/standalone-api.mjs';
@@ -43,15 +40,6 @@ const POSTMORTEM_USAGE =
   'Usage: relie postmortem list|add <title>|edit <id>|evaluate <id>|rm <id>';
 
 const DEFAULT_RETRO_LIMIT = 10;
-const REPO_SKILL_PATH = join(
-  dirname(fileURLToPath(import.meta.url)),
-  '..',
-  '..',
-  '..',
-  'skills',
-  'loop-retro',
-  'SKILL.md',
-);
 
 const LEGACY_KIND_MAP = new Map([
   ['rule', 'rule'],
@@ -273,20 +261,11 @@ function formatPlaybookEntries(rows, emptyText = '(no playbook entries)\n') {
 }
 
 function loadRetroSkillText(workspace) {
-  const candidates = [];
-  if (workspace) {
-    candidates.push(join(workspace, 'skills', 'loop-retro', 'SKILL.md'));
+  try {
+    return readRetroSkillText({ workspace });
+  } catch {
+    return '';
   }
-  candidates.push(REPO_SKILL_PATH);
-  for (const file of candidates) {
-    if (!existsSync(file)) continue;
-    try {
-      return skillBody(readFileSync(file, 'utf8')).trim();
-    } catch {
-      // Try next candidate.
-    }
-  }
-  return '';
 }
 
 function collectLoopWindow(db, loop, { limit, includeAll = false } = {}) {
