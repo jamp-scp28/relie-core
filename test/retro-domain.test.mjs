@@ -8,6 +8,7 @@ import {
   buildRetroPrompt,
   parseRetroAnalysis,
   parseRetroProposal,
+  trimSummary,
   validateProposal,
 } from '../src/domain/retro.mjs';
 
@@ -364,6 +365,34 @@ describe('domain/retro', () => {
         assert.deepEqual(parsed.entries, { add: [], edit: [], retire: [] });
         assert.deepEqual(parsed.changes, []);
       }
+    });
+
+    it('trims summary over maxSummaryChars with "…" and parses issues:[{title, body, area}]', () => {
+      const longSummary = 'a'.repeat(RETRO_CAPS.maxSummaryChars + 40);
+      assert.equal(trimSummary(longSummary).length, RETRO_CAPS.maxSummaryChars);
+      assert.ok(trimSummary(longSummary).endsWith('…'));
+
+      const parsed = parseRetroProposal(
+        `<loop-revision>${JSON.stringify({
+          summary: longSummary,
+          issues: [
+            { title: 'Slow test runner', body: 'Tests hang without timeout', area: 'ci' },
+            { title: 'Missing lint check', description: 'Run eslint before merge', category: 'workflow' },
+          ],
+        })}</loop-revision>`,
+      );
+
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.summary.length, RETRO_CAPS.maxSummaryChars);
+      assert.ok(parsed.summary.endsWith('…'));
+      assert.deepEqual(parsed.issues, [
+        { title: 'Slow test runner', body: 'Tests hang without timeout', area: 'ci' },
+        { title: 'Missing lint check', body: 'Run eslint before merge', area: 'workflow' },
+      ]);
+
+      const prompt = buildRetroPrompt({ target: { type: 'project', project: 'relie' } });
+      assert.match(prompt, /"issues":/);
+      assert.match(LOOP_RETRO_INSTRUCTIONS, /"issues":/);
     });
   });
 

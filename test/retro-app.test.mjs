@@ -8,11 +8,17 @@ import { createFixture } from './fixtures/schema.mjs';
 import { DEFAULT_HARD_STOPS } from '../src/domain/coordinator.mjs';
 import {
   applyRetro,
+  autoApplyRetro,
   collectPendingRetros,
   collectRetro,
+  evaluateAutoApply,
+  repairRetro,
   retroWindow,
   startRetro,
 } from '../src/app/retro.mjs';
+import { RETRO_CAPS } from '../src/domain/retro.mjs';
+import { getLatestRetroAutoApply } from '../src/infra/db/retro-auto-applies.mjs';
+import { listRetroIssues } from '../src/infra/db/retro-issues.mjs';
 import { addEvent, addGoal, closeGoal } from '../src/infra/db/goals.mjs';
 import {
   attachGoalLoop,
@@ -662,14 +668,15 @@ describe('app/retro', () => {
           },
         };
 
-        // 1. Missing <loop-revision>
+        // 1. Missing <loop-revision> -> first failure sets needs_repair and saves errors
         const r1 = await startRetro({ db, api, target: { loopId: tpl.id } });
         addTurn(db, { session: r1.sessionId, role: 'assistant', text: 'Nothing to emit' });
         const c1 = collectRetro(db, r1.id);
-        assert.equal(c1.status, 'failed');
+        assert.equal(c1.status, 'needs_repair');
         assert.match(c1.metrics.error, /Missing <loop-revision>/);
+        assert.ok(c1.errors.some((e) => /Missing <loop-revision>/.test(e)));
 
-        // 2. Drops a default hard stop -> fails validation
+        // 2. Drops a default hard stop -> first failure sets needs_repair and saves errors
         const r2 = await startRetro({ db, api, target: { loopId: tpl.id } });
         addTurn(db, {
           session: r2.sessionId,
@@ -680,8 +687,9 @@ describe('app/retro', () => {
           })}</loop-revision>`,
         });
         const c2 = collectRetro(db, r2.id);
-        assert.equal(c2.status, 'failed');
+        assert.equal(c2.status, 'needs_repair');
         assert.match(c2.metrics.error, /default hard stop/i);
+        assert.ok(c2.errors.some((e) => /default hard stop/i.test(e)));
 
         // 3. Unknown retroId returns null
         assert.equal(collectRetro(db, 99999), null);
@@ -1115,6 +1123,180 @@ describe('app/retro', () => {
         );
         assert.equal(getRetro(db, retro.id).status, 'ready');
         assert.equal(getLoopTemplate(db, tpl.id).revision, 1);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  describe('repairRetro, retro_issues, autoApplyRetro, evaluateAutoApply', () => {
+    it('trims over-cap summary with "…", saves issues, repairs once via api.sendMessage, and marks failed on second failure', async () => {
+      const db = createFixture();
+      try {
+        ensureLoopsSchema(db);
+        const tpl = createLoopTemplate(db, {
+          name: 'repair-loop',
+          steps: ['plan'],
+          hardStops: [...DEFAULT_STOP_LABELS],
+          now: '2026-12-01T00:00:00Z',
+        });
+
+        const sent = [];
+        let seq = 0;
+        const api = {
+          createSession: async () => {
+            seq += 1;
+            const id = `sess-rep-${seq}`;
+            createSession(db, { id, title: 'Retro', engine: 'claude', project: 'relie' });
+            return { id, project: 'relie' };
+          },
+          sendMessage: async (sessionId, prompt, opts) => {
+            sent.push({ sessionId, prompt, opts });
+          },
+        };
+
+        // 1. Long summary is trimmed with "…", not rejected; issues are persisted
+        const rOk = await startRetro({ db, api, target: { loopId: tpl.id } });
+        addTurn(db, {
+          session: rOk.sessionId,
+          role: 'assistant',
+          text: `<loop-revision>${JSON.stringify({
+            summary: 's'.repeat(RETRO_CAPS.maxSummaryChars + 25),
+            issues: [{ title: 'Flaky test', body: 'Timeout in CI', area: 'tests' }],
+          })}</loop-revision>`,
+        });
+        const cOk = collectRetro(db, rOk.id);
+        assert.equal(cOk.status, 'ready');
+        assert.equal(cOk.summary.length, RETRO_CAPS.maxSummaryChars);
+        assert.ok(cOk.summary.endsWith('…'));
+        const savedIssues = listRetroIssues(db, { retroId: rOk.id });
+        assert.equal(savedIssues.length, 1);
+        assert.equal(savedIssues[0].title, 'Flaky test');
+        assert.equal(savedIssues[0].body, 'Timeout in CI');
+        assert.equal(savedIssues[0].area, 'tests');
+
+        // 2. First failure -> needs_repair; repairRetro sends one turn and sets running; second failure -> failed
+        const rFail = await startRetro({ db, api, target: { loopId: tpl.id } });
+        addTurn(db, {
+          session: rFail.sessionId,
+          role: 'assistant',
+          text: `<loop-revision>${JSON.stringify({
+            summary: 'Bad stops',
+            hardStops: ['only-one'],
+          })}</loop-revision>`,
+        });
+        const firstCollect = collectRetro(db, rFail.id);
+        assert.equal(firstCollect.status, 'needs_repair');
+        assert.ok(firstCollect.errors.length > 0);
+
+        const repaired = await repairRetro(db, api, rFail.id);
+        assert.equal(repaired.status, 'running');
+        assert.equal(repaired.repairAttempts, 1);
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].sessionId, rFail.sessionId);
+
+        // Second failure sets failed
+        addTurn(db, {
+          session: rFail.sessionId,
+          role: 'assistant',
+          text: `<loop-revision>${JSON.stringify({
+            summary: 'Still bad stops',
+            hardStops: ['still-missing-defaults'],
+          })}</loop-revision>`,
+        });
+        const secondCollect = collectRetro(db, rFail.id);
+        assert.equal(secondCollect.status, 'failed');
+
+        // collectRetro also accepts needs_repair / failed when a valid turn arrives
+        addTurn(db, {
+          session: rFail.sessionId,
+          role: 'assistant',
+          text: `<loop-revision>${JSON.stringify({
+            summary: 'Fixed stops',
+            hardStops: [...DEFAULT_STOP_LABELS],
+          })}</loop-revision>`,
+        });
+        const recovered = collectRetro(db, rFail.id);
+        assert.equal(recovered.status, 'ready');
+      } finally {
+        db.close();
+      }
+    });
+
+    it('autoApplyRetro applies playbook entries and step text only (never hardStops/cycles), records revision & baseline, and evaluateAutoApply reverts via restoreLoopRevision when steering+friction rises', async () => {
+      const db = createFixture();
+      try {
+        ensureLoopsSchema(db);
+        ensurePlaybookSchema(db);
+
+        const tpl = createLoopTemplate(db, {
+          name: 'auto-loop',
+          steps: [
+            { id: 'plan', prompt: 'Original plan prompt', cycles: 2 },
+            { id: 'verify', prompt: 'Original verify prompt', cycles: 1 },
+          ],
+          doneWhen: 'Original doneWhen',
+          hardStops: [...DEFAULT_STOP_LABELS],
+          now: '2026-12-01T00:00:00Z',
+        });
+
+        const api = {
+          createSession: async () => {
+            createSession(db, { id: 'sess-auto', title: 'Retro', engine: 'claude' });
+            return { id: 'sess-auto' };
+          },
+        };
+
+        const retro = await startRetro({ db, api, target: { loopId: tpl.id }, now: '2026-12-05T00:00:00Z' });
+        addTurn(db, {
+          session: retro.sessionId,
+          role: 'assistant',
+          text: `<loop-revision>${JSON.stringify({
+            summary: 'Tighten verify prompt and add rule',
+            steps: [
+              { id: 'plan', prompt: 'Updated plan prompt', cycles: 99 },
+              { id: 'verify', prompt: 'Updated verify prompt', cycles: 99 },
+            ],
+            doneWhen: 'Changed doneWhen should NOT auto-apply',
+            hardStops: [...DEFAULT_STOP_LABELS, 'extra-stop-should-not-auto-apply'],
+            entries: {
+              add: [{ title: 'Always check logs', content: 'Inspect stderr on failure', kind: 'lesson' }],
+            },
+          })}</loop-revision>`,
+        });
+        collectRetro(db, retro.id, { now: '2026-12-05T00:01:00Z' });
+
+        const baseline = { gate: 2, steering: 1, friction: 1 };
+        const applied = autoApplyRetro(db, retro.id, { baseline, now: '2026-12-05T00:02:00Z' });
+        assert.equal(applied.status, 'applied');
+        assert.equal(applied.autoApply.revisionBefore, 1);
+        assert.equal(applied.autoApply.revisionAfter, 2);
+        assert.deepEqual(applied.autoApply.baseline, baseline);
+
+        const updatedTpl = getLoopTemplate(db, tpl.id);
+        assert.equal(updatedTpl.revision, 2);
+        assert.equal(updatedTpl.steps[0].prompt, 'Updated plan prompt');
+        assert.equal(updatedTpl.steps[0].cycles, 2); // cycles preserved, never 99
+        assert.equal(updatedTpl.steps[1].prompt, 'Updated verify prompt');
+        assert.equal(updatedTpl.steps[1].cycles, 1);
+        assert.equal(updatedTpl.doneWhen, 'Original doneWhen');
+        assert.deepEqual(updatedTpl.hardStops, DEFAULT_STOP_LABELS);
+        assert.equal(listEntries(db, { loopId: tpl.id, status: 'active' }).length, 1);
+
+        // Within baseline (steering + friction = 1 + 1 = 2 <= 2) -> does NOT revert
+        const keep = evaluateAutoApply(db, tpl.id, { gate: 5, steering: 1, friction: 1 });
+        assert.equal(keep.reverted, false);
+        assert.equal(getLoopTemplate(db, tpl.id).revision, 2);
+
+        // Steering + friction goes up (2 + 1 = 3 > 2) -> calls restoreLoopRevision to revision 1
+        const revert = evaluateAutoApply(db, tpl.id, { gate: 1, steering: 2, friction: 1 });
+        assert.equal(revert.reverted, true);
+        assert.equal(revert.autoApply.status, 'reverted');
+        const restoredTpl = getLoopTemplate(db, tpl.id);
+        assert.equal(restoredTpl.revision, 3);
+        assert.equal(restoredTpl.steps[0].prompt, 'Original plan prompt');
+        assert.equal(restoredTpl.steps[1].prompt, 'Original verify prompt');
+        assert.equal(getLatestRetroAutoApply(db, tpl.id, { status: 'applied' }), null);
       } finally {
         db.close();
       }
