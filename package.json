@@ -1,7 +1,7 @@
 {
   "name": "relie-core",
   "version": "0.1.0",
-  "description": "Dependency-free Node.js CLI and terminal cockpit for Relie: manage AI coding agent goals, sessions, chats, and batches in restricted or headless environments.",
+  "description": "Dependency-free Node.js CLI and local web UI for Relie: manage AI coding agent goals, sessions, chats, and batches in restricted or headless environments.",
   "type": "module",
   "bin": {
     "relie": "bin/relie.mjs",
@@ -19,7 +19,7 @@
     "ai-agents",
     "claude-code",
     "cli",
-    "tui",
+    "web-ui",
     "sqlite",
     "nodejs"
   ],
