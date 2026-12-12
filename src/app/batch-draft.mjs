@@ -38,16 +38,20 @@ export function planAutonomy(db, sessionId) {
   }
 }
 
-/** Fills a batch's (or draft's) missing Expected result and per-task plan fields from `plan`. */
+/** Fills a batch's (or draft's) missing Expected result, landing, layers, budget and per-task plan fields from `plan`. */
 export function withPlan(target, plan) {
   if (!target || !plan) return target;
   const own = String(target.expectedResult ?? '').trim();
   const ownFinish = String(target.finish ?? '').trim();
+  const ownLayers = Array.isArray(target.layers) && target.layers.length > 0 ? target.layers : null;
+  const ownBudget = target.budget ?? null;
   return {
     ...target,
     repo: String(target.repo ?? '').trim() || plan.targetRepo || '',
     expectedResult: own || plan.expectedResult || '',
-    ...(!ownFinish && plan.landing === 'stacked' ? { finish: 'stack' } : {}),
+    ...(!ownFinish && plan.landing === 'stack' ? { finish: 'stack' } : {}),
+    ...(!ownLayers && Array.isArray(plan.layers) && plan.layers.length > 0 ? { layers: plan.layers } : {}),
+    ...(!ownBudget && plan.budget ? { budget: plan.budget } : {}),
     tasks: applyPlanToTasks(Array.isArray(target.tasks) ? target.tasks : [], plan.rows),
   };
 }
@@ -55,7 +59,11 @@ export function withPlan(target, plan) {
 /** The editable draft (concurrency, agent, model, tasks) for a goal's steps. */
 export function openBatchDraft(db, goal, steps) {
   const built = buildBatchDraft(goal, steps);
-  const draft = withPlan(built, readSourcePlan(db, built.sourceSessionId));
+  const plan = readSourcePlan(db, built.sourceSessionId);
+  if (Array.isArray(plan?.layerErrors) && plan.layerErrors.length > 0) {
+    throw new Error(`Invalid plan layers: ${plan.layerErrors.join('; ')}`);
+  }
+  const draft = withPlan(built, plan);
   return {
     ...draft,
     concurrency: draft.maxConcurrency ?? 3,
@@ -96,7 +104,9 @@ export function listBatchPlans(db, { goalId = null, sessionId = null } = {}) {
     return {
       id: `plan:${first.session}`,
       ...(sourcePlan?.targetRepo ? { repo: sourcePlan.targetRepo } : {}),
-      ...(sourcePlan?.landing === 'stacked' ? { finish: 'stack' } : {}),
+      ...(sourcePlan?.landing === 'stack' ? { finish: 'stack' } : {}),
+      ...(Array.isArray(sourcePlan?.layers) && sourcePlan.layers.length > 0 ? { layers: sourcePlan.layers } : {}),
+      ...(sourcePlan?.budget ? { budget: sourcePlan.budget } : {}),
       sessionId: first.session,
       status: 'draft',
       autonomy: planAutonomy(db, first.session),

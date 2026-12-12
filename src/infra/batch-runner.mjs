@@ -9,6 +9,8 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { buildBatchWakePrompt, formatTaskCommitMessage, parseReviewResult, proposeBranchName, REVIEW_RESULT_RULE, stackLayout } from '../domain/batches.mjs';
+import { mayOpenPr, ticketFromText } from '../domain/goal-prs.mjs';
+import { checkDiffAgainstPlan } from '../domain/plan-diff.mjs';
 import { BACKGROUND_PROCESS_TIMEOUT_RULE } from '../app/turn-note.mjs';
 import { RelieApiError } from './api.mjs';
 import {
@@ -29,7 +31,8 @@ import {
 import { createPr as defaultCreatePr, detectPrProvider as defaultDetectPrProvider, findOpenPr as defaultFindOpenPr } from './pr-provider.mjs';
 import { selectRouteForTask } from './quota-router.mjs';
 import { readProviderSecrets } from './settings.mjs';
-import { addEvent } from './db/goals.mjs';
+import { addEvent, getGoal } from './db/goals.mjs';
+import { listGoalPrs, upsertGoalPr } from './db/goal-prs.mjs';
 import { recordSessionOrigin } from './db/provenance.mjs';
 import { createSession as createSessionDb, getTurns } from './db/sessions.mjs';
 
@@ -364,13 +367,76 @@ export function createBatchRunner({
     return String(process.env.AZURE_DEVOPS_PAT ?? '').trim();
   }
 
+  function hasDeclaredStack(batch) {
+    return (batch?.layers ?? []).filter((l) => l && Array.isArray(l.waves) && l.waves.length > 0).length >= 2;
+  }
+
+  function isStackedBatch(batch) {
+    return normalizeFinish(batch?.finish) === 'stack' || hasDeclaredStack(batch);
+  }
+
+  function prRepoName(batch) {
+    return (batch?.repoRoot ? basename(batch.repoRoot) : '') || String(batch?.project ?? '').trim();
+  }
+
+  function batchTicket(batch) {
+    let goal = null;
+    if (batch?.goalId != null) {
+      try {
+        goal = getGoal(db, batch.goalId);
+      } catch {
+        goal = null;
+      }
+    }
+    return ticketFromText(`${goal?.title ?? ''} ${batch?.title ?? ''}`);
+  }
+
+  function formatExistingPrLabel(existing) {
+    if (!existing) return 'existing PR';
+    if (existing.kind === 'single') {
+      const p = existing.pr;
+      return p?.url || (p?.number ? `#${p.number}` : p?.branch) || 'existing PR';
+    }
+    if (existing.kind === 'stack') {
+      const first = existing.layers?.[0];
+      return first?.url
+        || existing.layers?.map((l) => l.url || (l.number ? `#${l.number}` : l.branch)).filter(Boolean).join(', ')
+        || 'existing stacked PRs';
+    }
+    return 'existing PR';
+  }
+
+  function checkGoalPrAllowed(batch, { branch = '', stackKey = '' } = {}) {
+    const repo = prRepoName(batch);
+    if (batch?.goalId == null) return { allowed: true, repo, ticket: '' };
+    const ticket = batchTicket(batch);
+    const existingPrs = listGoalPrs(db, batch.goalId);
+    const gate = mayOpenPr(existingPrs, { repo, ticket, stackKey, branch });
+    if (!gate.allowed) {
+      const label = formatExistingPrLabel(gate.existing);
+      goalNote(batch, `PR already open for ${ticket || repo || `batch #${batch.id}`}: ${label}`);
+      if (normalizeAutonomy(batch.autonomy) !== 'auto') {
+        wakeOrigin(batch.id);
+      }
+      throw new RelieApiError(`PR already open: ${label}`, 409);
+    }
+    return { allowed: true, repo, ticket };
+  }
+
   function resolveBatchLayers(batch) {
-    const existingByWave = new Map((batch?.layers ?? []).map((l) => [Number(l.wave), l]));
+    const existingByKey = new Map();
+    for (const l of batch?.layers ?? []) {
+      if (l.index != null) existingByKey.set(`idx:${l.index}`, l);
+      existingByKey.set(`wave:${Number(l.wave)}`, l);
+    }
     const layout = stackLayout(batch);
     if (layout.length > 0) {
       return layout.map((l) => {
-        const prev = existingByWave.get(l.wave);
+        const prev = (l.index != null ? existingByKey.get(`idx:${l.index}`) : null) ?? existingByKey.get(`wave:${l.wave}`);
         return {
+          ...(l.index != null ? { index: l.index } : {}),
+          ...(l.name || prev?.name ? { name: l.name || prev?.name } : {}),
+          ...(Array.isArray(l.waves) && l.waves.length > 0 ? { waves: l.waves } : {}),
           wave: l.wave,
           branch: prev?.branch || l.branch,
           base: prev?.base || l.base,
@@ -383,13 +449,14 @@ export function createBatchRunner({
   }
 
   /**
-   * For `finish === 'stack'`, snapshots `<int>-wN` at `<int>` whenever every non-skipped task
-   * of wave N is done, and persists the layers via `setBatchLayers`. Never overwrites an already
-   * snapshotted wave whose ref already exists.
+   * For stacked batches (`finish === 'stack'` or 2+ declared layers), snapshots each layer's
+   * branch at `<int>` whenever every non-skipped task in that layer's waves is done (i.e. when its
+   * last wave finishes), and persists the layers via `setBatchLayers`. Never overwrites an already
+   * snapshotted layer whose ref already exists.
    */
   async function snapshotCompletedWaves(batchId) {
     const batch = getBatch(db, batchId);
-    if (!batch || normalizeFinish(batch.finish) !== 'stack') return;
+    if (!batch || !isStackedBatch(batch)) return;
     const repo = batch.repoRoot;
     const intBranch = batch.integrationBranch;
     if (!repo || !intBranch || !existsSync(repo)) return;
@@ -397,28 +464,38 @@ export function createBatchRunner({
     const layout = stackLayout(batch);
     if (layout.length === 0) return;
 
-    const existingByWave = new Map((batch.layers ?? []).map((l) => [Number(l.wave), l]));
+    const existingByKey = new Map();
+    for (const l of batch.layers ?? []) {
+      if (l.index != null) existingByKey.set(`idx:${l.index}`, l);
+      existingByKey.set(`wave:${Number(l.wave)}`, l);
+    }
     const tasks = batch.tasks ?? [];
-    const doneWaves = [];
+    const doneLayers = [];
+    const hasDeclared = layout.some((l) => Array.isArray(l.waves) && l.waves.length > 0);
 
-    for (const layer of layout) {
-      const waveTasks = tasks.filter(
-        (t) => (Number(t.wave) || 1) === layer.wave && String(t.status ?? '').trim().toLowerCase() !== 'skipped',
+    for (let i = 0; i < layout.length; i += 1) {
+      const layer = layout[i];
+      const layerWaves = Array.isArray(layer.waves) && layer.waves.length > 0 ? layer.waves : [layer.wave];
+      const layerTasks = tasks.filter(
+        (t) => layerWaves.includes(Number(t.wave) || 1) && String(t.status ?? '').trim().toLowerCase() !== 'skipped',
       );
-      const waveDone =
-        waveTasks.length > 0 &&
-        waveTasks.every((t) => {
+      const layerDone =
+        layerTasks.length > 0 &&
+        layerTasks.every((t) => {
           const st = String(t.status ?? '').trim().toLowerCase();
           return st === 'done' || st === 'merged';
         });
-      if (!waveDone) break;
+      if (!layerDone) break;
 
-      const prev = existingByWave.get(layer.wave);
+      const prev = (layer.index != null ? existingByKey.get(`idx:${layer.index}`) : null) ?? existingByKey.get(`wave:${layer.wave}`);
       const refExists = Boolean(await gitTry(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${layer.branch}`]));
-      if (!prev || !refExists) {
+      if (!prev?.branch || !refExists) {
         await gitRun(repo, ['branch', '-f', layer.branch, intBranch]);
       }
-      doneWaves.push({
+      doneLayers.push({
+        ...(layer.index != null ? { index: layer.index } : {}),
+        ...(layer.name || prev?.name ? { name: layer.name || prev?.name } : {}),
+        ...(Array.isArray(layer.waves) && layer.waves.length > 0 ? { waves: layer.waves } : {}),
         wave: layer.wave,
         branch: layer.branch,
         base: layer.base,
@@ -427,8 +504,25 @@ export function createBatchRunner({
       });
     }
 
-    if (doneWaves.length > 0) {
-      setBatchLayers(db, batch.id, doneWaves, nowFn());
+    if (doneLayers.length > 0) {
+      if (hasDeclared && doneLayers.length < layout.length) {
+        const remaining = layout.slice(doneLayers.length).map((layer) => {
+          const prev = (layer.index != null ? existingByKey.get(`idx:${layer.index}`) : null) ?? existingByKey.get(`wave:${layer.wave}`);
+          return {
+            ...(layer.index != null ? { index: layer.index } : {}),
+            ...(layer.name || prev?.name ? { name: layer.name || prev?.name } : {}),
+            ...(Array.isArray(layer.waves) && layer.waves.length > 0 ? { waves: layer.waves } : {}),
+            wave: layer.wave,
+            branch: prev?.branch ?? '',
+            base: prev?.base ?? '',
+            prUrl: prev?.prUrl ?? '',
+            prState: prev?.prState ?? '',
+          };
+        });
+        setBatchLayers(db, batch.id, [...doneLayers, ...remaining], nowFn());
+      } else {
+        setBatchLayers(db, batch.id, doneLayers, nowFn());
+      }
     }
   }
 
@@ -584,13 +678,56 @@ export function createBatchRunner({
         } else if (res?.status === 'idle') {
           try {
             const batchRow = db
-              .prepare('SELECT repo_root, integration_branch, integration_worktree FROM batches WHERE id = ?1')
+              .prepare('SELECT repo_root, base_branch, integration_branch, integration_worktree FROM batches WHERE id = ?1')
               .get(batch.id);
             await withIntegrationLock(batch.id, async () => {
               await commitAndMergeTask(batchRow?.repo_root, batchRow?.integration_branch, {
                 ...task,
                 integrationWorktree: batchRow?.integration_worktree,
               });
+              if (batchRow?.repo_root && batchRow?.base_branch && batchRow?.integration_branch && existsSync(batchRow.repo_root)) {
+                const diffRes = await gitTry(batchRow.repo_root, [
+                  'diff',
+                  '--numstat',
+                  `${batchRow.base_branch}...${batchRow.integration_branch}`,
+                ]);
+                if (diffRes && typeof diffRes.stdout === 'string') {
+                  const currentBatch = getBatch(db, batch.id);
+                  const declaredOwned = [...new Set(
+                    (currentBatch?.tasks ?? []).flatMap((t) => (Array.isArray(t.ownedFiles) ? t.ownedFiles : [])),
+                  )];
+                  const budget = currentBatch?.budget ?? null;
+                  if (declaredOwned.length > 0 || budget != null) {
+                    const diffCheck = checkDiffAgainstPlan({
+                      numstat: diffRes.stdout,
+                      ownedFiles: declaredOwned.length > 0 ? declaredOwned : null,
+                      budget,
+                    });
+                    if (!diffCheck.ok) {
+                      const errMsg = `plan_deviation: ${diffCheck.summary}`;
+                      db.prepare("UPDATE batch_tasks SET status = 'blocked', error = ?1, updated_at = ?2 WHERE id = ?3").run(
+                        errMsg,
+                        doneAt,
+                        task.id,
+                      );
+                      if (batch.goalId != null) {
+                        try {
+                          addEvent(db, {
+                            goal: batch.goalId,
+                            kind: 'plan_deviation',
+                            session: sessionId,
+                            data: errMsg,
+                            now: doneAt,
+                          });
+                        } catch {
+                          // goal_events is optional in older DBs.
+                        }
+                      }
+                      return;
+                    }
+                  }
+                }
+              }
               db.prepare("UPDATE batch_tasks SET status = 'done', updated_at = ?1 WHERE id = ?2").run(doneAt, task.id);
               await snapshotCompletedWaves(batch.id);
             });
@@ -726,7 +863,8 @@ export function createBatchRunner({
     }
     if (status !== 'completed') return;
     const finishMode = normalizeFinish(batch.finish);
-    if (finishMode === 'pr') {
+    const stacked = isStackedBatch(batch);
+    if (finishMode === 'pr' && !stacked) {
       try {
         const res = await openPullRequest(batch.id);
         goalNote(batch, `auto batch #${batch.id} opened PR ${res.prUrl || ''}`.trim());
@@ -736,9 +874,9 @@ export function createBatchRunner({
       }
       return;
     }
-    if (finishMode === 'stack') {
+    if (stacked && (finishMode === 'stack' || finishMode === 'pr')) {
       const { remote, provider } = await resolveRemoteAndProvider(batch.repoRoot);
-      if (remote && provider) {
+      if ((remote && provider) || finishMode === 'pr') {
         try {
           const res = await openPullRequest(batch.id);
           goalNote(batch, `auto batch #${batch.id} opened stacked PRs ${res.prUrl || ''}`.trim());
@@ -901,6 +1039,8 @@ export function createBatchRunner({
       expectedResult,
       autonomy,
       finish,
+      layers: Array.isArray(body.layers) ? body.layers : [],
+      budget: body.budget && typeof body.budget === 'object' ? body.budget : null,
       now,
     });
     const wtBase = worktreeRootFor(repoRoot, workspace);
@@ -1248,7 +1388,7 @@ export function createBatchRunner({
     for (const t of batch.tasks ?? []) {
       if (t.branchName) await gitTry(repo, ['branch', '-d', t.branchName]);
     }
-    if (normalizeFinish(batch.finish) === 'stack') {
+    if (isStackedBatch(batch)) {
       for (const layer of resolveBatchLayers(batch)) {
         if (layer.branch) await gitTry(repo, ['branch', '-d', layer.branch]);
       }
@@ -1314,7 +1454,7 @@ export function createBatchRunner({
       }
 
       try {
-        if (normalizeFinish(batch.finish) === 'stack') {
+        if (isStackedBatch(batch)) {
           const layers = resolveBatchLayers(batch);
           const layerBranches = [];
           for (const layer of layers) {
@@ -1419,8 +1559,11 @@ export function createBatchRunner({
   function stackedPullRequestBody(batch, currentLayer, layers) {
     const lines = [`Batch #${batch.id}: ${batch.title} (Wave ${currentLayer.wave})`];
     if (batch.expectedResult) lines.push('', `Expected result: ${batch.expectedResult}`);
+    const layerWaves = Array.isArray(currentLayer.waves) && currentLayer.waves.length > 0
+      ? currentLayer.waves
+      : [currentLayer.wave];
     const waveTasks = (batch.tasks ?? []).filter(
-      (t) => taskKind(t) === 'work' && t.status === 'done' && (Number(t.wave) || 1) === currentLayer.wave,
+      (t) => taskKind(t) === 'work' && t.status === 'done' && layerWaves.includes(Number(t.wave) || 1),
     );
     if (waveTasks.length > 0) {
       lines.push('', 'Tasks:', ...waveTasks.map((t) => `- [W${t.wave}] ${t.title}`));
@@ -1428,7 +1571,7 @@ export function createBatchRunner({
     if (layers.length > 0) {
       lines.push('', '### Stack');
       for (const layer of layers) {
-        const isCurrent = layer.wave === currentLayer.wave;
+        const isCurrent = layer.branch === currentLayer.branch && layer.wave === currentLayer.wave;
         const prRef = layer.prUrl
           ? (layer.prNumber ? `#${layer.prNumber} (${layer.prUrl})` : layer.prUrl)
           : 'pending';
@@ -1480,6 +1623,8 @@ export function createBatchRunner({
       throw new RelieApiError(`Batch #${batch.id} has no stacked wave layers to open PRs for`, 409);
     }
 
+    const { repo: prRepo, ticket } = checkGoalPrAllowed(batch, { stackKey: intBranch });
+
     for (const layer of layers) {
       const refExists = Boolean(await gitTry(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${layer.branch}`]));
       if (!refExists) {
@@ -1515,9 +1660,13 @@ export function createBatchRunner({
     }
 
     const batchTitle = oneLine(batch.title) || `Batch #${batch.id}`;
-    for (const layer of state) {
+    for (let idx = 0; idx < state.length; idx += 1) {
+      const layer = state[idx];
+      const layerIndex = layer.index ?? (idx + 1);
+      const layerName = layer.name || `Wave ${layer.wave}`;
       if (!layer.prUrl) {
-        const title = state.length > 1 ? `[W${layer.wave}] ${batchTitle}` : batchTitle;
+        checkGoalPrAllowed(batch, { branch: layer.branch, stackKey: intBranch });
+        const title = state.length > 1 ? `${batchTitle} (${layerIndex}/${state.length}): ${layerName}` : batchTitle;
         const body = stackedPullRequestBody(batch, layer, state);
         try {
           const created = await createPrFn({
@@ -1539,11 +1688,34 @@ export function createBatchRunner({
           throw new RelieApiError(`Pushed ${layer.branch}, but creating the PR failed: ${ghErrorText(err)}`, 409);
         }
       }
+      if (batch.goalId != null && layer.prUrl) {
+        upsertGoalPr(
+          db,
+          batch.goalId,
+          {
+            repo: prRepo,
+            ticket,
+            branch: layer.branch,
+            base: layer.base,
+            number: layer.prNumber,
+            url: layer.prUrl,
+            stackKey: intBranch,
+            layerIndex,
+            layerCount: state.length,
+            layerName,
+            state: 'open',
+          },
+          nowFn(),
+        );
+      }
     }
 
     await cleanupAfterPullRequest(batch);
     const now = nowFn();
-    const savedLayers = state.map(({ wave, branch, base: layerBase, prUrl, prState }) => ({
+    const savedLayers = state.map(({ index: layerIdx, name: layerName, waves: layerWaves, wave, branch, base: layerBase, prUrl, prState }) => ({
+      ...(layerIdx != null ? { index: layerIdx } : {}),
+      ...(layerName ? { name: layerName } : {}),
+      ...(Array.isArray(layerWaves) && layerWaves.length > 0 ? { waves: layerWaves } : {}),
       wave,
       branch,
       base: layerBase,
@@ -1585,9 +1757,11 @@ export function createBatchRunner({
       throw new RelieApiError(`${intBranch} has no commits ahead of ${base} — nothing to open a PR for`, 409);
     }
 
-    if (normalizeFinish(batch.finish) === 'stack') {
+    if (isStackedBatch(batch)) {
       return openStackedPullRequests(batch);
     }
+
+    const { repo: prRepo, ticket } = checkGoalPrAllowed(batch, { branch: intBranch, stackKey: intBranch });
 
     const { remote, remoteUrl, provider } = await resolveRemoteAndProvider(repo);
     if (!remote) {
@@ -1599,6 +1773,7 @@ export function createBatchRunner({
     const effectiveProvider = provider || 'github';
     const patValue = resolvePat();
     let prUrl = '';
+    let prNumber = null;
     try {
       const existing = await findOpenPrFn({
         provider: effectiveProvider,
@@ -1609,7 +1784,10 @@ export function createBatchRunner({
         fetch: fetchFnForProvider(),
         pat: patValue,
       });
-      if (existing?.url) prUrl = String(existing.url);
+      if (existing?.url) {
+        prUrl = String(existing.url);
+        prNumber = existing.number ?? null;
+      }
     } catch (err) {
       throw new RelieApiError(`Pushed ${intBranch}, but checking existing PR failed: ${ghErrorText(err)}`, 409);
     }
@@ -1628,6 +1806,7 @@ export function createBatchRunner({
           pat: patValue,
         });
         prUrl = String(created?.url ?? '');
+        prNumber = created?.number ?? null;
       } catch (err) {
         throw new RelieApiError(`Pushed ${intBranch}, but creating the PR failed: ${ghErrorText(err)}`, 409);
       }
@@ -1636,6 +1815,26 @@ export function createBatchRunner({
     await cleanupAfterPullRequest(batch);
     const now = nowFn();
     setBatchPrUrl(db, batch.id, prUrl, now);
+    if (batch.goalId != null && prUrl) {
+      upsertGoalPr(
+        db,
+        batch.goalId,
+        {
+          repo: prRepo,
+          ticket,
+          branch: intBranch,
+          base,
+          number: prNumber,
+          url: prUrl,
+          stackKey: '',
+          layerIndex: 0,
+          layerCount: 1,
+          layerName: '',
+          state: 'open',
+        },
+        now,
+      );
+    }
     db.prepare(
       "UPDATE batch_tasks SET status = 'done', error = NULL, updated_at = ?1 WHERE batch_id = ?2 AND status = 'conflict' AND title LIKE ?3",
     ).run(now, batch.id, `${MERGE_PREFIX}%`);

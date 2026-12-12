@@ -10,10 +10,12 @@ import { createFixture, SCHEMA_SQL, SCHEMA_VERSION } from './fixtures/schema.mjs
 import {
   BATCH_FINISH,
   createBatchRecord,
+  ensureBatchBudgetColumn,
   ensureBatchLayersColumn,
   getBatch,
   listBatches,
   normalizeFinish,
+  setBatchBudget,
   setBatchFinish,
   setBatchLayers,
 } from '../src/infra/db/batches.mjs';
@@ -227,6 +229,7 @@ describe('infra/db/batches', () => {
         finish: 'merge',
         prUrl: '',
         layers: [],
+        budget: null,
         preflight: { riskTier: 'medium', filesChanged: 4 },
         reviews: [
           {
@@ -417,12 +420,41 @@ describe('infra/db/batches', () => {
 
       ro = new DatabaseSync(dbPath, { readOnly: true });
       assert.equal(ensureBatchLayersColumn(ro), false);
+      assert.equal(ensureBatchBudgetColumn(ro), false);
       assert.deepEqual(getBatch(ro, id).layers, []);
+      assert.equal(getBatch(ro, id).budget, null);
       assert.equal(setBatchLayers(ro, id, [{ wave: 1, branch: 'a', base: 'main' }]), false);
+      assert.equal(setBatchBudget(ro, id, { files: 5, lines: 100 }), false);
     } finally {
       ro?.close();
       rw?.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('saves declared layers (names, wave groups) and budget_json via createBatchRecord/setBatchBudget', () => {
+    const db = createFixture();
+    try {
+      const declaredLayers = [
+        { index: 1, name: 'Core', waves: [1] },
+        { index: 2, name: 'UI', waves: [2, 3] },
+      ];
+      const budget = { files: 10, lines: 300, generated: ['*.lock'] };
+      const id = createBatchRecord(db, {
+        title: 'Planned batch',
+        finish: 'stack',
+        baseBranch: 'main',
+        layers: declaredLayers,
+        budget,
+      });
+      const batch = getBatch(db, id);
+      assert.deepEqual(batch.layers, [
+        { index: 1, name: 'Core', waves: [1], wave: 1, branch: '', base: '', prUrl: '', prState: '' },
+        { index: 2, name: 'UI', waves: [2, 3], wave: 2, branch: '', base: '', prUrl: '', prState: '' },
+      ]);
+      assert.deepEqual(batch.budget, budget);
+    } finally {
+      db.close();
     }
   });
 });
