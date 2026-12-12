@@ -27,7 +27,7 @@ const SIDEBAR_GROUPS = Object.freeze([
   Object.freeze({ label: 'Workspace', ids: Object.freeze(['links', 'projects', 'loops', 'jobs', 'settings']) }),
   Object.freeze({
     label: 'Knowledge & Tasks',
-    ids: Object.freeze(['notes', 'reminders', 'playbook', 'memories']),
+    ids: Object.freeze(['notes', 'reminders', 'playbook', 'memories', 'brain']),
   }),
   Object.freeze({ label: 'Read-Only', ids: Object.freeze(['plans']) }),
 ]);
@@ -307,6 +307,12 @@ export function openConfigModal({
     let retroDefaultsInitialized = false;
     let pastRetros = [];
     let pastRetrosLoading = false;
+    let brainCases = [];
+    let brainStats = null;
+    let brainLoading = false;
+    let brainDistilling = false;
+    let brainEngine = 'claude';
+    let brainAutoApprove = true;
 
     const sleepPoll = (ms) => {
       if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
@@ -640,6 +646,146 @@ export function openConfigModal({
       if (retroMaxSessionsValue === '' && maxSessItem) {
         const val = maxSessItem.value !== '' && maxSessItem.value != null ? maxSessItem.value : maxSessItem.effective;
         if (val !== undefined && val !== null && val !== '') retroMaxSessionsValue = String(val);
+      }
+    }
+
+    async function loadBrainOverview({ silent = true } = {}) {
+      if (closed || modal.isClosed()) return null;
+      brainLoading = true;
+      if (!silent) renderPaneBody();
+      try {
+        const res = await requester.get('/api/config/brain');
+        if (closed || modal.isClosed()) return null;
+        if (Array.isArray(res?.items)) {
+          data = { ...data, brain: res.items };
+        }
+        brainCases = Array.isArray(res?.cases) ? res.cases : [];
+        brainStats = res?.stats ?? null;
+      } catch (err) {
+        if (!silent && !closed && !modal.isClosed()) {
+          bannerError = `Failed to load brain inbox: ${err?.message ?? String(err)}`;
+        }
+      } finally {
+        brainLoading = false;
+        if (!closed && !modal.isClosed()) {
+          renderSidebar();
+          renderPaneBody();
+        }
+      }
+      return { cases: brainCases, stats: brainStats };
+    }
+
+    async function distillBrainInbox() {
+      if (brainDistilling) return;
+      brainDistilling = true;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+      try {
+        const res = await requester.post('/api/config/brain/distill', {
+          engine: brainEngine,
+          autoApprove: brainAutoApprove,
+        });
+        if (closed || modal.isClosed()) return;
+        if (Array.isArray(res?.items)) {
+          data = { ...data, brain: res.items };
+        }
+        brainCases = Array.isArray(res?.cases) ? res.cases : [];
+        brainStats = res?.stats ?? brainStats;
+        const r = res?.result ?? {};
+        if (r.distilledCases === 0) {
+          bannerNotice = 'No pending correction cases in the inbox to distill.';
+        } else {
+          const created = Array.isArray(r.created) ? r.created.length : 0;
+          const updated = Array.isArray(r.updated) ? r.updated.length : 0;
+          const modeLabel = brainAutoApprove ? 'auto-approved & active' : 'saved to inbox for review';
+          bannerNotice = `Distilled ${r.distilledCases ?? 0} case(s) via ${r.engine ?? brainEngine}: ${created} created, ${updated} improved (${modeLabel}).`;
+        }
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        bannerError = `Distill failed: ${err?.message ?? String(err)}`;
+      } finally {
+        brainDistilling = false;
+        if (!closed && !modal.isClosed()) {
+          renderSidebar();
+          renderPaneBody();
+        }
+      }
+    }
+
+    async function approveBrainRow(item) {
+      const id = item?.id;
+      if (id == null) return;
+      const busyKey = `brain:${id}`;
+      busyKeys.add(busyKey);
+      bannerError = '';
+      renderPaneBody();
+      try {
+        await requester.post(`/api/config/brain/items/${encodeURIComponent(id)}/approve`, {});
+        bannerNotice = `Approved brain item #${id}.`;
+        await loadBrainOverview({ silent: true });
+      } catch (err) {
+        bannerError = `Approve failed: ${err?.message ?? String(err)}`;
+      } finally {
+        busyKeys.delete(busyKey);
+        if (!closed && !modal.isClosed()) renderPaneBody();
+      }
+    }
+
+    async function retireBrainRow(item) {
+      const id = item?.id;
+      if (id == null) return;
+      const busyKey = `brain:${id}`;
+      busyKeys.add(busyKey);
+      bannerError = '';
+      renderPaneBody();
+      try {
+        await requester.post(`/api/config/brain/items/${encodeURIComponent(id)}/retire`, {});
+        bannerNotice = `Retired brain item #${id}.`;
+        await loadBrainOverview({ silent: true });
+      } catch (err) {
+        bannerError = `Retire failed: ${err?.message ?? String(err)}`;
+      } finally {
+        busyKeys.delete(busyKey);
+        if (!closed && !modal.isClosed()) renderPaneBody();
+      }
+    }
+
+    async function dismissBrainCaseRow(caseItem) {
+      const id = caseItem?.id;
+      if (id == null) return;
+      const busyKey = `brain-case:${id}`;
+      busyKeys.add(busyKey);
+      bannerError = '';
+      renderPaneBody();
+      try {
+        await requester.post(`/api/config/brain/cases/${encodeURIComponent(id)}/dismiss`, {});
+        bannerNotice = `Dismissed correction case #${id}.`;
+        await loadBrainOverview({ silent: true });
+      } catch (err) {
+        bannerError = `Dismiss failed: ${err?.message ?? String(err)}`;
+      } finally {
+        busyKeys.delete(busyKey);
+        if (!closed && !modal.isClosed()) renderPaneBody();
+      }
+    }
+
+    async function deleteBrainCaseRow(caseItem) {
+      const id = caseItem?.id;
+      if (id == null) return;
+      const busyKey = `brain-case:${id}`;
+      busyKeys.add(busyKey);
+      bannerError = '';
+      renderPaneBody();
+      try {
+        await requester.del(`/api/config/brain/cases/${encodeURIComponent(id)}`);
+        bannerNotice = `Deleted correction case #${id}.`;
+        await loadBrainOverview({ silent: true });
+      } catch (err) {
+        bannerError = `Delete failed: ${err?.message ?? String(err)}`;
+      } finally {
+        busyKeys.delete(busyKey);
+        if (!closed && !modal.isClosed()) renderPaneBody();
       }
     }
 
@@ -1126,6 +1272,42 @@ export function openConfigModal({
             isBusy ? 'Updating…' : isDone ? 'Reopen' : 'Mark done',
           ),
         );
+      }
+
+      if (sec.id === 'brain') {
+        const st = String(item?.status ?? '').toLowerCase();
+        if (st !== 'approved') {
+          actionButtons.push(
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-small btn-primary',
+                'data-action': 'brain-approve',
+                'data-item-key': key,
+                disabled: isBusy,
+                onClick: () => void approveBrainRow(item),
+              },
+              isBusy ? 'Updating…' : 'Approve',
+            ),
+          );
+        }
+        if (st !== 'retired') {
+          actionButtons.push(
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-small',
+                'data-action': 'brain-retire',
+                'data-item-key': key,
+                disabled: isBusy,
+                onClick: () => void retireBrainRow(item),
+              },
+              'Retire',
+            ),
+          );
+        }
       }
 
       if (sec.id === 'playbook' && sec.canRetire && String(item?.status ?? '').toLowerCase() !== 'retired') {
@@ -1969,6 +2151,160 @@ export function openConfigModal({
           );
         }
 
+        if (sec.id === 'brain') {
+          const engineSelect = renderSelect(
+            {
+              class: 'config-input',
+              'data-brain-field': 'engine',
+              'aria-label': 'Distill engine',
+              disabled: brainDistilling,
+              onChange: (ev) => {
+                brainEngine = String(ev?.target?.value ?? engineSelect.value ?? 'claude');
+              },
+            },
+            [
+              { value: 'claude', label: 'Claude CLI' },
+              { value: 'agy', label: 'Agy CLI' },
+            ],
+            brainEngine,
+          );
+
+          const autoApproveInput = h('input', {
+            type: 'checkbox',
+            'data-brain-field': 'autoApprove',
+            checked: brainAutoApprove,
+            disabled: brainDistilling,
+            onChange: (ev) => {
+              brainAutoApprove = Boolean(ev?.target?.checked);
+            },
+          });
+          autoApproveInput.checked = brainAutoApprove;
+
+          const statsBadges = [];
+          if (brainStats) {
+            statsBadges.push(
+              h('span', { class: 'config-badge config-badge--done' }, `${brainStats.approved ?? 0} approved`),
+              h('span', { class: 'config-badge config-badge--warn' }, `${brainStats.pendingCases ?? brainCases.length} inbox cases`),
+              h('span', { class: 'config-badge' }, `avg ${brainStats.avgTokensPerTurn ?? 0}t/turn`),
+            );
+          }
+
+          children.push(
+            h(
+              'div',
+              { class: 'config-retro-controls', 'data-brain-panel': 'controls' },
+              h(
+                'label',
+                { class: 'config-retro-field' },
+                h('span', { class: 'config-retro-field-label' }, 'Engine'),
+                engineSelect,
+              ),
+              h(
+                'label',
+                { class: 'config-retro-field' },
+                autoApproveInput,
+                h('span', { class: 'config-retro-field-label' }, 'Auto-approve & save'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-small btn-primary',
+                  'data-action': 'brain-distill',
+                  disabled: brainDistilling,
+                  onClick: () => void distillBrainInbox(),
+                },
+                brainDistilling ? 'Distilling…' : `Distill Inbox (${brainCases.length})`,
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-small',
+                  'data-action': 'brain-refresh',
+                  disabled: brainLoading || brainDistilling,
+                  onClick: () => void loadBrainOverview({ silent: false }),
+                },
+                brainLoading ? 'Refreshing…' : 'Refresh',
+              ),
+              ...statsBadges,
+            ),
+          );
+
+          const caseRows = brainCases.map((c) => {
+            const cBusy = busyKeys.has(`brain-case:${c.id}`);
+            const text = String(c.correctionText ?? c.userMessage ?? '').trim();
+            const subParts = [];
+            if (c.category) subParts.push(c.category);
+            const scoreVal = c.signalScore ?? c.score;
+            if (scoreVal != null) subParts.push(`score ${scoreVal}`);
+            if (c.project) subParts.push(`project:${c.project}`);
+            if (c.createdAt) subParts.push(c.createdAt);
+            return h(
+              'li',
+              { class: 'config-item', 'data-brain-case-id': String(c.id) },
+              h(
+                'div',
+                { class: 'config-item-head' },
+                h(
+                  'div',
+                  { class: 'config-item-main' },
+                  h(
+                    'div',
+                    { class: 'config-item-title-row' },
+                    h('h5', { class: 'config-item-title' }, `Case #${c.id}: ${text || '(empty)'}`),
+                    h('span', { class: 'config-badge config-badge--warn' }, c.category || 'correction'),
+                  ),
+                  subParts.length > 0 ? h('div', { class: 'config-item-sub' }, subParts.join(' · ')) : null,
+                ),
+                h(
+                  'div',
+                  { class: 'config-item-actions' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      class: 'btn btn-small',
+                      'data-action': 'brain-case-dismiss',
+                      'data-case-id': String(c.id),
+                      disabled: cBusy || brainDistilling,
+                      onClick: () => void dismissBrainCaseRow(c),
+                    },
+                    'Dismiss',
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      class: 'btn btn-small btn-danger',
+                      'data-action': 'brain-case-delete',
+                      'data-case-id': String(c.id),
+                      disabled: cBusy || brainDistilling,
+                      onClick: () => void deleteBrainCaseRow(c),
+                    },
+                    'Delete',
+                  ),
+                ),
+              ),
+            );
+          });
+
+          children.push(
+            h(
+              'div',
+              { class: 'config-retros-section', 'data-brain-panel': 'inbox' },
+              h(
+                'div',
+                { class: 'config-retros-head' },
+                h('h5', { class: 'config-retros-title' }, `Correction Inbox (${brainCases.length})`),
+              ),
+              brainCases.length === 0
+                ? h('div', { class: 'config-empty' }, 'No pending corrections in the inbox.')
+                : h('ul', { class: 'config-list' }, ...caseRows),
+            ),
+          );
+        }
+
         if (filtered.length === 0) {
           const emptyMsg =
             allItems.length > 0 && query
@@ -2082,6 +2418,9 @@ export function openConfigModal({
       if (resolved === 'loops' || resolved === 'projects') {
         void loadPastRetros({ silent: true });
       }
+      if (resolved === 'brain') {
+        void loadBrainOverview({ silent: true });
+      }
     }
 
     function startAdd() {
@@ -2141,6 +2480,9 @@ export function openConfigModal({
         renderAll();
         if (activeSectionId === 'loops' || activeSectionId === 'projects') {
           void loadPastRetros({ silent: true });
+        }
+        if (activeSectionId === 'brain') {
+          void loadBrainOverview({ silent: true });
         }
         return data;
       } catch (err) {

@@ -6,6 +6,21 @@
  * to `ui/config-actions.mjs` and `src/infra/db/*`.
  */
 import { listBatchPlans } from '../../src/app/batch-draft.mjs';
+import { runAutoDistill } from '../../src/app/brain.mjs';
+import {
+  addBrainItem,
+  approveBrainItem,
+  deleteBrainCase,
+  deleteBrainItem,
+  ensureBrainSchema,
+  getBrainItem,
+  getTurnMetricsSummary,
+  listBrainCases,
+  listBrainItems,
+  retireBrainItem,
+  updateBrainCaseStatus,
+  updateBrainItem,
+} from '../../src/infra/db/brain.mjs';
 import { getJob, listJobs } from '../../src/infra/db/jobs.mjs';
 import { ensureLoopsSchema, listLoopTemplates } from '../../src/infra/db/loops.mjs';
 import { ensureMemoriesSchema } from '../../src/infra/db/memories.mjs';
@@ -28,6 +43,7 @@ export const CONFIG_SECTIONS = Object.freeze([
   'settings',
   'loops',
   'playbook',
+  'brain',
   'memories',
   'plans',
   'jobs',
@@ -39,6 +55,7 @@ const NUMERIC_ID_SECTIONS = new Set([
   'reminders',
   'loops',
   'playbook',
+  'brain',
   'memories',
   'jobs',
 ]);
@@ -51,6 +68,7 @@ const SINGULAR_NAMES = Object.freeze({
   settings: 'setting',
   loops: 'loop',
   playbook: 'playbook',
+  brain: 'brain item',
   memories: 'memory',
   plans: 'plan',
   jobs: 'job',
@@ -58,6 +76,11 @@ const SINGULAR_NAMES = Object.freeze({
 
 const PLAYBOOK_RETIRE_RE = /^\/api\/config\/playbook\/([^/]+)\/retire$/;
 const REMINDER_TOGGLE_RE = /^\/api\/config\/reminders\/([^/]+)\/toggle$/;
+const BRAIN_ITEM_APPROVE_RE = /^\/api\/config\/brain\/items\/([^/]+)\/approve$/;
+const BRAIN_ITEM_RETIRE_RE = /^\/api\/config\/brain\/items\/([^/]+)\/retire$/;
+const BRAIN_ITEM_DELETE_RE = /^\/api\/config\/brain\/items\/([^/]+)$/;
+const BRAIN_CASE_DISMISS_RE = /^\/api\/config\/brain\/cases\/([^/]+)\/dismiss$/;
+const BRAIN_CASE_DELETE_RE = /^\/api\/config\/brain\/cases\/([^/]+)$/;
 const SECTION_RE = /^\/api\/config\/([^/]+)$/;
 const ITEM_RE = /^\/api\/config\/([^/]+)\/([^/]+)$/;
 
@@ -219,11 +242,20 @@ export function loadConfigData(db, workspace) {
         safe(() => listEntries(db), []),
       )
     : [];
+  const brain = db
+    ? safe(
+        () => {
+          ensureBrainSchema(db);
+          return listBrainItems(db, { includeRetired: true, limit: 200 });
+        },
+        [],
+      )
+    : [];
   const memories = loadAllMemories(db);
   const plans = db ? safe(() => listBatchPlans(db), []) : [];
   const jobs = db ? safe(() => listJobs(db), []) : [];
 
-  return { links, projects, notes, reminders, settings, loops, playbook, memories, plans, jobs };
+  return { links, projects, notes, reminders, settings, loops, playbook, brain, memories, plans, jobs };
 }
 
 function findLink(db, name) {
@@ -383,7 +415,7 @@ function resolveTargetForDelete(section, rawId) {
  *
  * @param {{ db?: import('node:sqlite').DatabaseSync | null, workspace?: string | null }} [opts]
  */
-export function createConfigRoutes({ db, workspace } = {}) {
+export function createConfigRoutes({ db, workspace, runModel = null } = {}) {
   const ctx = { db, workspace };
 
   return async ({ method, pathname, url, body, res } = {}) => {
@@ -400,6 +432,100 @@ export function createConfigRoutes({ db, workspace } = {}) {
       // GET /api/config
       if (verb === 'GET' && path === '/api/config') {
         return loadConfigData(db, workspace);
+      }
+
+      const buildBrainOverview = () => {
+        ensureBrainSchema(db);
+        const items = listBrainItems(db, { includeRetired: true, limit: 200 });
+        const cases = listBrainCases(db, { status: 'inbox', limit: 100 });
+        const metrics = getTurnMetricsSummary(db, 100);
+        const stats = {
+          approved: items.filter((i) => i.status === 'approved').length,
+          inbox: items.filter((i) => i.status === 'inbox').length,
+          retired: items.filter((i) => i.status === 'retired').length,
+          pendingCases: cases.length,
+          turns: metrics.turns ?? 0,
+          avgTokensPerTurn: Math.round(metrics.avgTotalTokens ?? 0),
+          avgBrainItemsPerTurn: Number((metrics.avgBrainItems ?? 0).toFixed(2)),
+        };
+        return { items, cases, stats };
+      };
+
+      // GET /api/config/brain
+      if (verb === 'GET' && path === '/api/config/brain') {
+        if (!db) throw httpError(503, 'Database is required');
+        return buildBrainOverview();
+      }
+
+      // POST /api/config/brain/distill
+      if (verb === 'POST' && path === '/api/config/brain/distill') {
+        if (!db) throw httpError(503, 'Database is required');
+        ensureBrainSchema(db);
+        const values = normalizeBodyObject(body);
+        const engine = String(values.engine ?? 'claude').trim() || 'claude';
+        const autoApprove = values.autoApprove !== false;
+        const limit = Number.isInteger(Number(values.limit)) && Number(values.limit) > 0
+          ? Number(values.limit)
+          : 20;
+        const result = await runAutoDistill(db, {
+          engine,
+          autoApprove,
+          cwd: workspace || process.cwd(),
+          limit,
+          ...(typeof runModel === 'function' ? { runModel } : {}),
+        });
+        return { ok: true, result, ...buildBrainOverview() };
+      }
+
+      // POST /api/config/brain/items/:id/approve
+      let bm = BRAIN_ITEM_APPROVE_RE.exec(path);
+      if (bm && verb === 'POST') {
+        if (!db) throw httpError(503, 'Database is required');
+        const numId = parsePositiveInt(decodeSegment(bm[1]), 'brain item');
+        const item = approveBrainItem(db, numId);
+        if (!item) throw httpError(404, `Brain item #${numId} not found`);
+        return { ok: true, item };
+      }
+
+      // POST /api/config/brain/items/:id/retire
+      bm = BRAIN_ITEM_RETIRE_RE.exec(path);
+      if (bm && verb === 'POST') {
+        if (!db) throw httpError(503, 'Database is required');
+        const numId = parsePositiveInt(decodeSegment(bm[1]), 'brain item');
+        const values = normalizeBodyObject(body);
+        const item = retireBrainItem(db, numId, values.reason ?? null);
+        if (!item) throw httpError(404, `Brain item #${numId} not found`);
+        return { ok: true, item };
+      }
+
+      // DELETE /api/config/brain/items/:id
+      bm = BRAIN_ITEM_DELETE_RE.exec(path);
+      if (bm && verb === 'DELETE') {
+        if (!db) throw httpError(503, 'Database is required');
+        const numId = parsePositiveInt(decodeSegment(bm[1]), 'brain item');
+        const deleted = deleteBrainItem(db, numId);
+        if (!deleted) throw httpError(404, `Brain item #${numId} not found`);
+        return { ok: true, id: numId };
+      }
+
+      // POST /api/config/brain/cases/:id/dismiss
+      bm = BRAIN_CASE_DISMISS_RE.exec(path);
+      if (bm && verb === 'POST') {
+        if (!db) throw httpError(503, 'Database is required');
+        const numId = parsePositiveInt(decodeSegment(bm[1]), 'brain case');
+        const ok = updateBrainCaseStatus(db, numId, 'dismissed');
+        if (!ok) throw httpError(404, `Brain case #${numId} not found`);
+        return { ok: true, id: numId };
+      }
+
+      // DELETE /api/config/brain/cases/:id
+      bm = BRAIN_CASE_DELETE_RE.exec(path);
+      if (bm && verb === 'DELETE') {
+        if (!db) throw httpError(503, 'Database is required');
+        const numId = parsePositiveInt(decodeSegment(bm[1]), 'brain case');
+        const deleted = deleteBrainCase(db, numId);
+        if (!deleted) throw httpError(404, `Brain case #${numId} not found`);
+        return { ok: true, id: numId };
       }
 
       // POST /api/config/playbook/:id/retire
@@ -437,6 +563,11 @@ export function createConfigRoutes({ db, workspace } = {}) {
         const section = decodeSegment(m[1]);
         assertValidSection(section);
         const values = normalizeBodyObject(body);
+        if (section === 'brain') {
+          if (!db) throw httpError(503, 'Database is required');
+          const item = addBrainItem(db, values);
+          return { ok: true, item };
+        }
         const result = saveItem(ctx, section, null, values);
         const item = resolveSavedItem(section, result, { db, workspace });
         return { ok: true, item };
@@ -448,6 +579,21 @@ export function createConfigRoutes({ db, workspace } = {}) {
         const section = decodeSegment(m[1]);
         const rawId = decodeSegment(m[2]);
         assertValidSection(section);
+
+        if (section === 'brain') {
+          if (!db) throw httpError(503, 'Database is required');
+          const numId = parsePositiveInt(rawId, 'brain item');
+          if (verb === 'PATCH') {
+            const existing = getBrainItem(db, numId);
+            if (!existing) throw httpError(404, `Brain item #${numId} not found`);
+            const values = normalizeBodyObject(body);
+            const item = updateBrainItem(db, numId, values);
+            return { ok: true, item };
+          }
+          const deleted = deleteBrainItem(db, numId);
+          if (!deleted) throw httpError(404, `Brain item #${numId} not found`);
+          return { ok: true, id: numId };
+        }
 
         if (verb === 'PATCH') {
           const values = normalizeBodyObject(body);

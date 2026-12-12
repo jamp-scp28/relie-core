@@ -31,6 +31,7 @@ describe('web/public/lib/config-sections.mjs', () => {
           'reminders',
           'playbook',
           'memories',
+          'brain',
           'plans',
         ],
       );

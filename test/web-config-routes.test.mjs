@@ -96,6 +96,7 @@ describe('web/server/config-routes', () => {
       'settings',
       'loops',
       'playbook',
+      'brain',
       'memories',
       'plans',
       'jobs',
@@ -686,6 +687,121 @@ describe('web/server/config-routes', () => {
         res: resNoDb,
       });
       assert.equal(resNoDb.status, 503);
+    } finally {
+      await server?.close();
+      db.close();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it('supports brain overview, auto-distill, approve/retire/delete items, and dismiss/delete cases', async () => {
+    const db = createFixture();
+    const workspace = mkdtempSync(join(tmpdir(), 'relie-web-config-brain-'));
+    let server;
+    try {
+      const { addBrainCase, addBrainItem, ensureBrainSchema } = await import('../src/infra/db/brain.mjs');
+      ensureBrainSchema(db);
+      const existing = addBrainItem(db, {
+        title: 'Verify before claiming',
+        kind: 'rule',
+        status: 'approved',
+        body: 'Check files before answering.',
+        keywords: ['verify'],
+      });
+      const c1 = addBrainCase(db, {
+        correctionText: "nah, you're being shallow, verify first",
+        category: 'steering',
+        signalScore: 2,
+      });
+      const c2 = addBrainCase(db, {
+        correctionText: 'stop guessing flags, read the CLI help',
+        category: 'correction',
+        signalScore: 2,
+      });
+
+      const handle = createConfigRoutes({
+        db,
+        workspace,
+        runModel: async () =>
+          JSON.stringify([
+            {
+              updateId: existing.id,
+              title: 'Verify before claiming',
+              kind: 'rule',
+              body: 'Always inspect files and run checks before asserting.',
+              applies: 'All debugging turns',
+              keywords: ['verify', 'shallow'],
+            },
+            {
+              title: 'Read CLI help before guessing flags',
+              kind: 'rule',
+              body: 'Inspect --help or source instead of guessing CLI flags.',
+              applies: 'CLI invocations',
+              keywords: ['cli', 'flags'],
+            },
+          ]),
+      });
+
+      // GET /api/config/brain
+      const overview = await handle({ method: 'GET', pathname: '/api/config/brain' });
+      assert.equal(overview.items.length, 1);
+      assert.equal(overview.cases.length, 2);
+      assert.equal(overview.stats.pendingCases, 2);
+
+      // DELETE one case before distill
+      const delCase = await handle({
+        method: 'DELETE',
+        pathname: `/api/config/brain/cases/${c2.id}`,
+      });
+      assert.equal(delCase.ok, true);
+      assert.equal(delCase.id, c2.id);
+
+      // POST /api/config/brain/distill with autoApprove: true
+      const distilled = await handle({
+        method: 'POST',
+        pathname: '/api/config/brain/distill',
+        body: { engine: 'claude', autoApprove: true },
+      });
+      assert.equal(distilled.ok, true);
+      assert.equal(distilled.result.distilledCases, 1);
+      assert.equal(distilled.result.updated.length, 1);
+      assert.equal(distilled.result.created.length, 1);
+      assert.equal(distilled.result.created[0].status, 'approved');
+      assert.equal(distilled.cases.length, 0);
+
+      // Retire, re-approve, and delete the newly created item
+      const createdId = distilled.result.created[0].id;
+      const retired = await handle({
+        method: 'POST',
+        pathname: `/api/config/brain/items/${createdId}/retire`,
+        body: { reason: 'superseded' },
+      });
+      assert.equal(retired.item.status, 'retired');
+
+      const reapproved = await handle({
+        method: 'POST',
+        pathname: `/api/config/brain/items/${createdId}/approve`,
+        body: {},
+      });
+      assert.equal(reapproved.item.status, 'approved');
+
+      const deleted = await handle({
+        method: 'DELETE',
+        pathname: `/api/config/brain/${createdId}`,
+      });
+      assert.equal(deleted.ok, true);
+      assert.equal(deleted.id, createdId);
+
+      // Dismiss a fresh case
+      const c3 = addBrainCase(db, { correctionText: 'ignore this one', category: 'steering', signalScore: 1 });
+      const dismissed = await handle({
+        method: 'POST',
+        pathname: `/api/config/brain/cases/${c3.id}/dismiss`,
+        body: {},
+      });
+      assert.equal(dismissed.ok, true);
+      assert.equal(dismissed.id, c3.id);
+      assert.ok(c1.id > 0);
     } finally {
       await server?.close();
       db.close();

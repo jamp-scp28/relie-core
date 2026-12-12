@@ -483,6 +483,19 @@ export function retireBrainItem(db, id, reason = null) {
   return updateBrainItem(db, id, { status: 'retired', retiredReason: reason });
 }
 
+export function deleteBrainItem(db, id) {
+  ensureBrainSchema(db);
+  const numId = Number(id);
+  if (!Number.isInteger(numId)) return false;
+  const info = db.prepare('DELETE FROM brain_items WHERE id = ?1').run(numId);
+  try {
+    db.prepare('DELETE FROM brain_items_fts WHERE item_id = ?1').run(String(numId));
+  } catch {
+    // ignore if FTS unavailable
+  }
+  return Number(info.changes ?? 0) > 0;
+}
+
 export function listBrainItems(db, filters = {}) {
   ensureBrainSchema(db);
   const where = [];
@@ -595,6 +608,14 @@ export function updateBrainCaseStatus(db, id, status, promotedItemId = null, now
     )
     .get(numId, status, promotedItemId == null ? null : Number(promotedItemId), now);
   return caseFromRow(row);
+}
+
+export function deleteBrainCase(db, id) {
+  ensureBrainSchema(db);
+  const numId = Number(id);
+  if (!Number.isInteger(numId)) return false;
+  const info = db.prepare('DELETE FROM brain_cases WHERE id = ?1').run(numId);
+  return Number(info.changes ?? 0) > 0;
 }
 
 export function recordBrainInjections(db, { sessionId, turnId = null, items = [], now = new Date().toISOString() } = {}) {

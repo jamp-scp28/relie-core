@@ -9,6 +9,7 @@ import {
   assembleBrainForTurn,
   captureCorrectionIfNeeded,
   checkBrainGatesForTool,
+  runAutoDistill,
   runBrainHook,
 } from '../src/app/brain.mjs';
 import { buildTurnNote } from '../src/app/turn-note.mjs';
@@ -30,6 +31,8 @@ import {
   listBrainCases,
   listBrainItems,
   listSessionInjectedIds,
+  deleteBrainCase,
+  deleteBrainItem,
   retireBrainItem,
   searchBrainFts,
 } from '../src/infra/db/brain.mjs';
@@ -487,5 +490,77 @@ describe('brain/standalone-api end-to-end integration', () => {
       db.close();
       rmSync(ws, { recursive: true, force: true });
     }
+  });
+});
+
+describe('brain/auto-distill & delete', () => {
+  it('auto-distills inbox cases, improves existing rules, saves new ones, and supports deletion', async () => {
+    const db = openMemDb();
+    try {
+      const existing = addBrainItem(db, {
+        title: 'Verify first',
+        kind: 'rule',
+        status: 'approved',
+        body: 'Verify files before responding.',
+        keywords: ['verify'],
+      });
+      const c1 = addBrainCase(db, {
+        correctionText: 'nah, stop being shallow, check the actual file',
+        category: 'steering',
+        signalScore: 2,
+      });
+      const c2 = addBrainCase(db, {
+        correctionText: 'throwaway case',
+        category: 'steering',
+        signalScore: 1,
+      });
+      assert.equal(deleteBrainCase(db, c2.id), true);
+
+      const res = await runAutoDistill(db, {
+        engine: 'claude',
+        autoApprove: true,
+        runModel: async () =>
+          '```json\n' +
+          JSON.stringify([
+            {
+              updateId: existing.id,
+              title: 'Verify first',
+              kind: 'rule',
+              body: 'Read the actual file and verify behavior before answering.',
+              keywords: ['verify', 'shallow'],
+            },
+            {
+              title: 'Never guess PowerShell quoting',
+              kind: 'gotcha',
+              body: 'Use ConvertTo-Json or stdin instead of manual escaping.',
+              keywords: ['powershell', 'json'],
+            },
+          ]) +
+          '\n```',
+      });
+
+      assert.equal(res.distilledCases, 1);
+      assert.equal(res.updated.length, 1);
+      assert.equal(res.created.length, 1);
+      assert.equal(res.created[0].status, 'approved');
+      assert.equal(listBrainCases(db, { status: 'inbox' }).length, 0);
+      assert.equal(deleteBrainItem(db, res.created[0].id), true);
+      assert.ok(c1.id > 0);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('brain/parseDistillResponse resilience', () => {
+  it('accepts wrapped { entries: [...] } and single-object JSON responses', async () => {
+    const { parseDistillResponse } = await import('../src/domain/brain/hooks.mjs');
+    const wrapped = parseDistillResponse('Here you go:\n```json\n{"entries":[{"title":"Verify first","kind":"rule","body":"Check files."}]}\n```');
+    assert.equal(wrapped.length, 1);
+    assert.equal(wrapped[0].title, 'Verify first');
+
+    const single = parseDistillResponse('{"title":"One rule","kind":"gotcha","body":"Be careful."}');
+    assert.equal(single.length, 1);
+    assert.equal(single[0].kind, 'gotcha');
   });
 });
