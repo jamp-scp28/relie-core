@@ -98,6 +98,23 @@ export function normalizeOutcomeName(raw) {
 }
 
 /**
+ * Normalizes a declared outcomes list (an array or comma-separated string) into canonical
+ * outcome names, mirroring `normalizeEffectsList`. An empty array is preserved (not collapsed to
+ * `null`) so a declared-but-empty `outcomes` still opts out of prose scanning.
+ */
+export function normalizeOutcomesList(raw) {
+  if (raw == null) return null;
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : null;
+  if (!list) return null;
+  const out = [];
+  for (const item of list) {
+    const norm = normalizeOutcomeName(String(item ?? ''));
+    if (norm && !out.includes(norm)) out.push(norm);
+  }
+  return out;
+}
+
+/**
  * Extracts reported `<loop-outcome>...</loop-outcome>` or `outcome: ...` tokens from step output.
  */
 export function parseLoopOutcomes(text) {
@@ -344,6 +361,19 @@ function customStopToEffect(stop) {
   return null;
 }
 
+/** Outcome name a custom stop maps to, or `null` when it is an effect name or unmappable. */
+function customStopToOutcome(stop) {
+  const str =
+    typeof stop === 'string'
+      ? stop
+      : stop && typeof stop === 'object'
+        ? String(stop.outcome ?? stop.label ?? stop.id ?? '')
+        : '';
+  if (!str.trim()) return null;
+  if (normalizeEffectName(str)) return null;
+  return normalizeOutcomeName(str);
+}
+
 /** Key under which a matched failure-count stop is reported. It can never be approved away. */
 export const FAILURE_STOP_KEY = 'consecutive_failures';
 
@@ -398,8 +428,9 @@ export function normalizeStopKeys(raw) {
 /**
  * Returns the keys of every hard stop `action` matches (see `hardStopKey`), minus those in
  * `approved`. The failure-count stop is never skipped by an approval.
- * When `action.effects` is declared, only effect-based stops (and failure count) are checked;
- * text-phrase scanning is used only as a fallback when `effects` is omitted.
+ * When `action.effects` (or `action.stepEffects`) or `action.outcomes` is declared, custom string
+ * stops match only those declared signals — never the step's prose — and text-phrase scanning is
+ * used only as a fallback when neither is declared.
  * @param {string | Record<string, unknown> | null | undefined} action
  * @param {Array<string | RegExp | Record<string, unknown> | ((action: unknown) => boolean)>} [customStops]
  * @param {{ approved?: string[] | null }} [opts]
@@ -417,12 +448,21 @@ export function matchedHardStops(action, customStops = [], { approved = null } =
     if (!hits.includes(k)) hits.push(k);
   };
   const { text, consecutiveFailures } = extractActionDetails(action);
-  const declaredEffects =
-    action && typeof action === 'object' && action.effects !== undefined
-      ? normalizeEffectsList(action.effects)
+  const declaredEffectsRaw =
+    action && typeof action === 'object' ? action.effects ?? action.stepEffects : undefined;
+  const declaredEffects = declaredEffectsRaw !== undefined ? normalizeEffectsList(declaredEffectsRaw) : null;
+  const declaredOutcomes =
+    action && typeof action === 'object' && action.outcomes !== undefined
+      ? normalizeOutcomesList(action.outcomes)
       : null;
 
-  if (!text && consecutiveFailures === null && declaredEffects === null && typeof action !== 'object') {
+  if (
+    !text &&
+    consecutiveFailures === null &&
+    declaredEffects === null &&
+    declaredOutcomes === null &&
+    typeof action !== 'object'
+  ) {
     return [];
   }
 
@@ -430,10 +470,16 @@ export function matchedHardStops(action, customStops = [], { approved = null } =
     add(FAILURE_STOP_KEY);
   }
 
-  if (declaredEffects !== null) {
-    const effectSet = new Set(declaredEffects);
+  // When effects or outcomes are declared, custom string stops match only those declared
+  // signals — never the step's prose. Text scanning is the fallback for when neither is declared.
+  if (declaredEffects !== null || declaredOutcomes !== null) {
+    const effectSet = new Set(declaredEffects ?? []);
+    const outcomeSet = new Set(declaredOutcomes ?? []);
     for (const eff of effectSet) {
       if (DEFAULT_STOP_EFFECTS.has(eff)) add(eff);
+    }
+    for (const out of outcomeSet) {
+      if (DEFAULT_STOP_OUTCOMES.has(out)) add(out);
     }
     if (Array.isArray(customStops)) {
       for (const custom of customStops) {
@@ -441,8 +487,14 @@ export function matchedHardStops(action, customStops = [], { approved = null } =
           if (custom(action)) add('custom');
           continue;
         }
+        if (typeof custom === 'string' && matchesFailureThreshold(custom.trim(), consecutiveFailures)) {
+          add(FAILURE_STOP_KEY);
+          continue;
+        }
         const stopEff = customStopToEffect(custom);
         if (stopEff && effectSet.has(stopEff)) add(stopEff);
+        const stopOutcome = customStopToOutcome(custom);
+        if (stopOutcome && outcomeSet.has(stopOutcome)) add(stopOutcome);
       }
     }
     return hits;
@@ -674,6 +726,105 @@ function formatTrigger(trigger) {
   return String(trigger);
 }
 
+function isSupersededPr(item) {
+  if (item?.superseded === true) return true;
+  const status = String(item?.status ?? item?.prState ?? item?.state ?? '').trim().toLowerCase();
+  return status === 'superseded' || status === 'supersede';
+}
+
+function formatCanonicalPrs(prs) {
+  const entries = Array.isArray(prs) ? prs : [];
+  const lines = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    if (isSupersededPr(entry)) continue;
+    const repo = String(entry.repo ?? entry.project ?? '').trim();
+    const ticket = String(entry.ticket ?? entry.ticketId ?? entry.ticket_id ?? '').trim();
+    const prefix = [repo, ticket].filter(Boolean).join(' ');
+    const layers = Array.isArray(entry.layers) && entry.layers.length > 0
+      ? entry.layers.filter((l) => l && typeof l === 'object' && !Array.isArray(l) && !isSupersededPr(l))
+      : [entry];
+    if (layers.length === 0) continue;
+    const fmtLayer = (l) => {
+      const num = l.number ?? l.prNumber ?? l.num ?? null;
+      const branch = String(l.branch ?? l.head ?? '').trim();
+      const base = String(l.base ?? '').trim();
+      const numPart = num != null && String(num).trim() !== '' ? `#${num}` : '';
+      const arrow = branch || base ? `${branch} → ${base}` : '';
+      return [numPart, arrow].filter(Boolean).join(' ');
+    };
+    const lead = prefix ? `${prefix} ` : '';
+    if (layers.length === 1) {
+      lines.push(`- ${lead}${fmtLayer(layers[0])}`.replace(/\s+/g, ' ').trim());
+    } else {
+      lines.push(`- ${lead}stack of ${layers.length}:`);
+      layers.forEach((l, i) => {
+        lines.push(`  - ${i + 1}/${layers.length} ${fmtLayer(l)}`.replace(/\s+/g, ' ').trim());
+      });
+    }
+  }
+  if (lines.length === 0) return null;
+  return [
+    '## Canonical PRs',
+    'Rule: before opening a new PR or branch, push to the existing one for that repo and ticket.',
+  ]
+    .concat(lines)
+    .join('\n');
+}
+
+function formatFacts(facts) {
+  const list = Array.isArray(facts) ? facts : [];
+  const lines = [];
+  for (const fact of list) {
+    if (!fact || typeof fact !== 'object') continue;
+    const key = String(fact.key ?? fact.label ?? fact.name ?? '').trim();
+    const value = String(fact.value ?? fact.text ?? fact.content ?? '').trim();
+    if (!key && !value) continue;
+    const meta = [];
+    if (fact.source != null && String(fact.source).trim() !== '') meta.push(`source: ${String(fact.source).trim()}`);
+    if (fact.age != null && String(fact.age).trim() !== '') meta.push(`age: ${String(fact.age).trim()}`);
+    const suffix = meta.length ? ` (${meta.join(', ')})` : '';
+    lines.push(`- ${key}${key && value ? ': ' : ''}${value}${suffix}`);
+  }
+  if (lines.length === 0) return null;
+  return ['## Facts'].concat(lines).join('\n');
+}
+
+function formatGoalJobs(goalJobs) {
+  const list = Array.isArray(goalJobs) ? goalJobs : [];
+  const lines = [];
+  for (const job of list) {
+    if (!job || typeof job !== 'object') continue;
+    const name = String(job.name ?? '').trim();
+    const id = job.id != null && String(job.id).trim() !== '' ? `#${job.id}` : '';
+    const kind = String(job.kind ?? '').trim();
+    const prompt = String(job.prompt ?? job.tool ?? '').trim();
+    const head = [name, id, kind].filter(Boolean).join(' ');
+    lines.push(prompt ? `- ${head}: ${prompt}` : `- ${head}`);
+  }
+  if (lines.length === 0) return null;
+  return ['## Goal Jobs'].concat(lines).join('\n');
+}
+
+function formatCycle(cycle) {
+  if (cycle == null || cycle === '') return '';
+  if (typeof cycle === 'number' && Number.isFinite(cycle)) return `round ${cycle}`;
+  if (typeof cycle === 'string') {
+    const s = cycle.trim();
+    if (!s) return '';
+    return /^round\s/i.test(s) ? s : `round ${s}`;
+  }
+  if (typeof cycle === 'object') {
+    const round = cycle.round ?? cycle.n ?? cycle.index;
+    const total = cycle.total ?? cycle.of ?? cycle.count;
+    if (round == null && total == null) return '';
+    const r = round != null ? String(round) : '?';
+    const t = total != null ? `/${String(total)}` : '';
+    return `round ${r}${t}`;
+  }
+  return '';
+}
+
 /**
  * Builds the coordinator prompt for a goal loop evaluation turn.
  * @param {{
@@ -687,6 +838,10 @@ function formatTrigger(trigger) {
  *   recentSessions?: Array<Record<string, unknown>>,
  *   ledger?: Array<Record<string, unknown>> | null,
  *   followUp?: string | null,
+ *   prs?: Array<Record<string, unknown>>,
+ *   facts?: Array<Record<string, unknown>>,
+ *   goalJobs?: Array<Record<string, unknown>>,
+ *   cycle?: string | number | Record<string, unknown> | null,
  * }} [input]
  * @returns {string}
  */
@@ -701,6 +856,10 @@ export function buildCoordinatorPrompt({
   recentSessions = [],
   ledger = null,
   followUp = null,
+  prs = [],
+  facts = [],
+  goalJobs = [],
+  cycle = null,
 } = {}) {
   const sections = [];
 
@@ -746,6 +905,15 @@ export function buildCoordinatorPrompt({
     sections.push(`## Task Notes & Context\n${noteLines.join('\n')}`);
   }
 
+  const prsSection = formatCanonicalPrs(prs);
+  if (prsSection) sections.push(prsSection);
+
+  const factsSection = formatFacts(facts);
+  if (factsSection) sections.push(factsSection);
+
+  const goalJobsSection = formatGoalJobs(goalJobs);
+  if (goalJobsSection) sections.push(goalJobsSection);
+
   const sessionLines = (Array.isArray(recentSessions) ? recentSessions : [])
     .slice(0, 5)
     .map((s) => {
@@ -777,6 +945,8 @@ export function buildCoordinatorPrompt({
   }
   loopLines.push(`- currentStep: ${currentStep}`);
   loopLines.push(`- consecutiveFailures: ${consecutiveFailures}`);
+  const cycleText = formatCycle(cycle);
+  if (cycleText) loopLines.push(`- cycle: ${cycleText}`);
 
   if (loop && loop.state && typeof loop.state === 'object' && Object.keys(loop.state).length > 0) {
     loopLines.push(`- state: ${JSON.stringify(loop.state)}`);
@@ -869,10 +1039,12 @@ export function buildCoordinatorPrompt({
     [
       '## Decision Format',
       'Respond with a single `<loop-decision>` block containing valid JSON.',
-      `Declare "effects" using only: ${EFFECT_VOCABULARY.join(', ')}.`,
+      `Declare "effects" (required) using only: ${EFFECT_VOCABULARY.join(', ')}.`,
       'Condition stops (e.g. ticket_mismatch, blocking_finding, plan_deviation) are reported by step sessions as `<loop-outcome>` after running, not as step effects.',
       'Optional "stepKey" identifies the ledger step key being run or targeted.',
       'Optional "progress" updates ledger entries: `[{step, status, summary, title?, add?, notes?, subtasks?}]` (set `add: true` with `title` to append a new step).',
+      'Optional "waitFor" lists labels this decision waits on before the next step runs.',
+      'Optional "jobs" lists job specs to schedule: `[{name, prompt?, everyMin?}]`.',
       'Use "notes" (strings, appended) to record findings or decisions on a step, and "subtasks" (`[{title, status}]`, merged by title) to break a step into a checklist you tick off on later turns.',
       'Read the Progress Ledger to see where the loop is: continue from the step marked next, and keep its subtasks and notes up to date.',
       'Keep the ledger true before deciding: compare it with the recent sessions and notes, and send "progress" for every step whose real state differs — mark finished work "done" with a one-line summary, and for a step that is nearly done say so in its summary and list what remains as open subtasks.',
@@ -886,6 +1058,8 @@ export function buildCoordinatorPrompt({
       '  "nextPrompt": "instruction for the next step (optional)",',
       '  "reason": "brief explanation",',
       '  "requiresApproval": false,',
+      '  "waitFor": ["optional label to wait on before the next step"],',
+      '  "jobs": [{ "name": "optional job", "prompt": "optional prompt", "everyMin": 60 }],',
       '  "progress": [{ "step": "key", "status": "done", "summary": "brief outcome", "title": "optional title", "add": false, "notes": ["optional note"], "subtasks": [{ "title": "optional subtask", "status": "pending" }] }]',
       '}',
       '</loop-decision>',
@@ -947,6 +1121,8 @@ function failSafeDecision(reason, { error = reason, raw = null } = {}) {
     reason,
     requiresApproval: true,
     progress: [],
+    waitFor: [],
+    jobs: null,
     error,
     raw,
     data: null,
@@ -967,6 +1143,8 @@ function failSafeDecision(reason, { error = reason, raw = null } = {}) {
  *   reason: string,
  *   requiresApproval: boolean,
  *   progress: Array<{ step: string, status: string, summary: string, title?: string, add?: boolean }>,
+ *   waitFor: string[],
+ *   jobs: unknown[] | null,
  *   error: string | null,
  *   raw: string | null,
  *   data: Record<string, unknown> | null,
@@ -1033,6 +1211,10 @@ export function parseLoopDecision(text) {
 
   const effects = parsed.effects !== undefined ? normalizeEffectsList(parsed.effects) : null;
   const progress = normalizeProgressEntries(parsed.progress);
+  const waitFor = Array.isArray(parsed.waitFor)
+    ? parsed.waitFor.map((v) => (typeof v === 'string' ? v.trim() : '')).filter((v) => v !== '')
+    : [];
+  const jobs = Array.isArray(parsed.jobs) ? parsed.jobs : null;
 
   return {
     ok: true,
@@ -1044,6 +1226,8 @@ export function parseLoopDecision(text) {
     reason,
     requiresApproval,
     progress,
+    waitFor,
+    jobs,
     error: null,
     raw: rawInner,
     data: parsed,
