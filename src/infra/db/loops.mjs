@@ -2,11 +2,13 @@
  * Loop templates and per-goal loop state persistence.
  */
 
+import { normalizeTemplateSteps } from '../../domain/loop-ledger.mjs';
+
 const TEMPLATE_COLS =
-  'id, name, description, steps_json, done_when, hard_stops_json, revision, reviewed_until, created_at, updated_at';
+  'id, name, description, steps_json, done_when, hard_stops_json, cycles_json, revision, reviewed_until, created_at, updated_at';
 
 const REVISION_COLS =
-  'id, loop_id, revision, name, description, steps_json, done_when, hard_stops_json, summary, origin, retro_id, entries_json, created_at';
+  'id, loop_id, revision, name, description, steps_json, done_when, hard_stops_json, cycles_json, summary, origin, retro_id, entries_json, created_at';
 
 const GOAL_LOOP_COLS =
   'goal_id, template_id, coordinator_session_id, current_step, state_json, consecutive_failures, created_at, updated_at';
@@ -104,7 +106,8 @@ function templateColsSql(db) {
   const names = new Set(cols.map((c) => c.name));
   const rev = names.has('revision') ? 'revision' : '1 AS revision';
   const revUntil = names.has('reviewed_until') ? 'reviewed_until' : 'NULL AS reviewed_until';
-  return `id, name, description, steps_json, done_when, hard_stops_json, ${rev}, ${revUntil}, created_at, updated_at`;
+  const cycles = names.has('cycles_json') ? 'cycles_json' : "'[]' AS cycles_json";
+  return `id, name, description, steps_json, done_when, hard_stops_json, ${cycles}, ${rev}, ${revUntil}, created_at, updated_at`;
 }
 
 function withSavepoint(db, name, fn) {
@@ -131,6 +134,7 @@ function templateFromRow(row) {
     steps: parseJsonArray(row.steps_json),
     doneWhen: row.done_when ?? '',
     hardStops: parseJsonArray(row.hard_stops_json),
+    cycles: parseJsonArray(row.cycles_json),
     revision: Number(row.revision ?? 1),
     reviewedUntil: row.reviewed_until ?? null,
     createdAt: row.created_at,
@@ -158,6 +162,7 @@ function revisionFromRow(row) {
     steps: parseJsonArray(row.steps_json),
     doneWhen: row.done_when ?? '',
     hardStops: parseJsonArray(row.hard_stops_json),
+    cycles: parseJsonArray(row.cycles_json),
     summary: row.summary ?? '',
     origin: row.origin ?? 'edit',
     retroId,
@@ -176,6 +181,7 @@ function insertRevisionRow(
     stepsJson,
     doneWhen,
     hardStopsJson,
+    cyclesJson,
     summary = '',
     origin = 'manual',
     retroId = null,
@@ -186,9 +192,9 @@ function insertRevisionRow(
   return db
     .prepare(
       `INSERT INTO loop_revisions (
-         loop_id, revision, name, description, steps_json, done_when, hard_stops_json,
+         loop_id, revision, name, description, steps_json, done_when, hard_stops_json, cycles_json,
          summary, origin, retro_id, entries_json, created_at
-       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
        RETURNING ${REVISION_COLS}`,
     )
     .get(
@@ -199,6 +205,7 @@ function insertRevisionRow(
       stepsJson,
       String(doneWhen ?? ''),
       hardStopsJson,
+      cyclesJson,
       String(summary ?? ''),
       normalizeOrigin(origin, 'manual'),
       retroId,
@@ -222,6 +229,7 @@ function ensureBaselineRevision(db, templateRow, fallbackNow) {
     stepsJson: templateRow.steps_json,
     doneWhen: templateRow.done_when,
     hardStopsJson: templateRow.hard_stops_json,
+    cyclesJson: templateRow.cycles_json ?? '[]',
     summary: '',
     origin: 'initial',
     retroId: null,
@@ -259,6 +267,7 @@ export function ensureLoopsSchema(db) {
       steps_json TEXT NOT NULL DEFAULT '[]',
       done_when TEXT NOT NULL DEFAULT '',
       hard_stops_json TEXT NOT NULL DEFAULT '[]',
+      cycles_json TEXT NOT NULL DEFAULT '[]',
       revision INTEGER NOT NULL DEFAULT 1,
       reviewed_until TEXT,
       created_at TEXT NOT NULL,
@@ -288,6 +297,7 @@ export function ensureLoopsSchema(db) {
       steps_json TEXT NOT NULL DEFAULT '[]',
       done_when TEXT NOT NULL DEFAULT '',
       hard_stops_json TEXT NOT NULL DEFAULT '[]',
+      cycles_json TEXT NOT NULL DEFAULT '[]',
       summary TEXT NOT NULL DEFAULT '',
       origin TEXT NOT NULL DEFAULT 'edit',
       retro_id INTEGER,
@@ -308,6 +318,15 @@ export function ensureLoopsSchema(db) {
   if (!names.has('reviewed_until')) {
     db.exec('ALTER TABLE loop_templates ADD COLUMN reviewed_until TEXT');
   }
+  if (!names.has('cycles_json')) {
+    db.exec("ALTER TABLE loop_templates ADD COLUMN cycles_json TEXT NOT NULL DEFAULT '[]'");
+  }
+
+  const revCols = db.prepare('PRAGMA table_info(loop_revisions)').all();
+  const revNames = new Set(revCols.map((c) => c.name));
+  if (!revNames.has('cycles_json')) {
+    db.exec("ALTER TABLE loop_revisions ADD COLUMN cycles_json TEXT NOT NULL DEFAULT '[]'");
+  }
 }
 
 /**
@@ -321,6 +340,8 @@ export function ensureLoopsSchema(db) {
  *   doneWhen?: string,
  *   hardStops?: unknown[],
  *   hardStopsJson?: string,
+ *   cycles?: unknown[],
+ *   cyclesJson?: string,
  *   reviewedUntil?: string | null,
  *   now?: string,
  * }} input
@@ -335,6 +356,8 @@ export function createLoopTemplate(
     doneWhen = '',
     hardStops,
     hardStopsJson,
+    cycles,
+    cyclesJson,
     reviewedUntil = null,
     now = new Date().toISOString(),
   },
@@ -342,13 +365,14 @@ export function createLoopTemplate(
   const cleanName = requireNonEmpty(name, 'name');
   const encodedSteps = encodeJsonArray(steps, stepsJson);
   const encodedHardStops = encodeJsonArray(hardStops, hardStopsJson);
+  const encodedCycles = encodeJsonArray(cycles, cyclesJson);
   const cleanReviewedUntil = normalizeOptionalTimestamp(reviewedUntil);
 
   const row = db
     .prepare(
       `INSERT INTO loop_templates (
-         name, description, steps_json, done_when, hard_stops_json, revision, reviewed_until, created_at, updated_at
-       ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?7)
+         name, description, steps_json, done_when, hard_stops_json, cycles_json, revision, reviewed_until, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?8)
        RETURNING ${TEMPLATE_COLS}`,
     )
     .get(
@@ -357,6 +381,7 @@ export function createLoopTemplate(
       encodedSteps,
       String(doneWhen ?? ''),
       encodedHardStops,
+      encodedCycles,
       cleanReviewedUntil,
       now,
     );
@@ -405,6 +430,8 @@ export function listLoopTemplates(db) {
  *   doneWhen?: string,
  *   hardStops?: unknown[],
  *   hardStopsJson?: string,
+ *   cycles?: unknown[],
+ *   cyclesJson?: string,
  *   reviewedUntil?: string | null,
  *   summary?: string,
  *   origin?: string,
@@ -448,6 +475,9 @@ export function updateLoopTemplate(db, id, patch = {}, now = new Date().toISOStr
     if (patch.hardStops !== undefined || patch.hardStopsJson !== undefined) {
       addSet('hard_stops_json', encodeJsonArray(patch.hardStops, patch.hardStopsJson));
     }
+    if (patch.cycles !== undefined || patch.cyclesJson !== undefined) {
+      addSet('cycles_json', encodeJsonArray(patch.cycles, patch.cyclesJson));
+    }
     if (patch.reviewedUntil !== undefined) {
       addSet('reviewed_until', normalizeOptionalTimestamp(patch.reviewedUntil));
     }
@@ -463,6 +493,10 @@ export function updateLoopTemplate(db, id, patch = {}, now = new Date().toISOStr
 
     if (!updatedRow) return null;
 
+    if (patch.steps !== undefined || patch.stepsJson !== undefined) {
+      remapGoalLoopSteps(db, updatedRow.id, existingRow.steps_json, updatedRow.steps_json);
+    }
+
     insertRevisionRow(db, {
       loopId: updatedRow.id,
       revision: updatedRow.revision,
@@ -471,6 +505,7 @@ export function updateLoopTemplate(db, id, patch = {}, now = new Date().toISOStr
       stepsJson: updatedRow.steps_json,
       doneWhen: updatedRow.done_when,
       hardStopsJson: updatedRow.hard_stops_json,
+      cyclesJson: updatedRow.cycles_json,
       summary: patch.summary ?? '',
       origin: normalizeOrigin(patch.origin, 'edit'),
       retroId: normalizeOptionalRetroId(patch.retroId),
@@ -539,6 +574,7 @@ export function snapshotLoopRevision(db, loopId, options = {}, nowArg) {
       stepsJson: existingRow.steps_json,
       doneWhen: existingRow.done_when,
       hardStopsJson: existingRow.hard_stops_json,
+      cyclesJson: existingRow.cycles_json ?? '[]',
       summary,
       origin: normalizeOrigin(origin, 'manual'),
       retroId: normalizeOptionalRetroId(retroId),
@@ -637,8 +673,9 @@ export function restoreLoopRevision(db, loopId, revision, optionsOrNow) {
              steps_json = ?4,
              done_when = ?5,
              hard_stops_json = ?6,
-             revision = ?7,
-             updated_at = ?8
+             cycles_json = ?7,
+             revision = ?8,
+             updated_at = ?9
          WHERE id = ?1
          RETURNING ${TEMPLATE_COLS}`,
       )
@@ -649,11 +686,14 @@ export function restoreLoopRevision(db, loopId, revision, optionsOrNow) {
         targetRow.steps_json ?? '[]',
         targetRow.done_when ?? '',
         targetRow.hard_stops_json ?? '[]',
+        targetRow.cycles_json ?? '[]',
         nextRevision,
         now,
       );
 
     if (!updatedRow) return null;
+
+    remapGoalLoopSteps(db, updatedRow.id, existingRow.steps_json, updatedRow.steps_json);
 
     insertRevisionRow(db, {
       loopId: updatedRow.id,
@@ -663,6 +703,7 @@ export function restoreLoopRevision(db, loopId, revision, optionsOrNow) {
       stepsJson: updatedRow.steps_json,
       doneWhen: updatedRow.done_when,
       hardStopsJson: updatedRow.hard_stops_json,
+      cyclesJson: updatedRow.cycles_json,
       summary: opts.summary !== undefined ? String(opts.summary ?? '') : `Restored revision ${revNum}`,
       origin: 'restore',
       retroId: normalizeOptionalRetroId(opts.retroId),
@@ -817,4 +858,94 @@ export function updateGoalLoopState(db, goalId, patch = {}, now = new Date().toI
 export function detachGoalLoop(db, goalId) {
   const info = db.prepare('DELETE FROM goal_loops WHERE goal_id = ?1').run(Number(goalId));
   return info.changes === 1;
+}
+
+/** Resolve the step key a goal loop is currently on, from `state.stepKey` (or its pause) or `current_step`. */
+function storedGoalLoopStepKey(loopRow, oldSteps) {
+  const state = parseJsonObject(loopRow.state_json);
+  const stepKey = typeof state.stepKey === 'string' ? state.stepKey.trim() : '';
+  if (stepKey) return stepKey;
+  const pauseKey = typeof state.pause?.stepKey === 'string' ? state.pause.stepKey.trim() : '';
+  if (pauseKey) return pauseKey;
+  const index = Number(loopRow.current_step ?? 0);
+  const normalized = normalizeTemplateSteps(oldSteps);
+  return normalized[index]?.key ?? null;
+}
+
+/**
+ * When a template's steps change, remap every attached goal loop to the new step list:
+ * keep its step when the key still exists, otherwise clamp to the last step, and always
+ * update `state.stepKey` and `current_step`.
+ */
+function remapGoalLoopSteps(db, templateId, oldStepsJson, newStepsJson) {
+  const oldSteps = parseJsonArray(oldStepsJson);
+  const newNormalized = normalizeTemplateSteps(parseJsonArray(newStepsJson));
+  const newIndexByKey = new Map(newNormalized.map((step, idx) => [step.key, idx]));
+  const lastIndex = Math.max(0, newNormalized.length - 1);
+  const lastKey = newNormalized.length > 0 ? newNormalized[lastIndex].key : null;
+
+  const rows = db
+    .prepare(`SELECT ${GOAL_LOOP_COLS} FROM goal_loops WHERE template_id = ?1`)
+    .all(Number(templateId));
+
+  // Remapping is template-edit bookkeeping, not goal activity, so `updated_at` is preserved
+  // (retro windows key off `goal_loops.updated_at` and must not see a template edit as activity).
+  const update = db.prepare(
+    'UPDATE goal_loops SET current_step = ?2, state_json = ?3 WHERE goal_id = ?1',
+  );
+
+  for (const row of rows) {
+    const currentKey = storedGoalLoopStepKey(row, oldSteps);
+    const remappedIndex = currentKey != null ? newIndexByKey.get(currentKey) : undefined;
+    const nextIndex = remappedIndex !== undefined ? remappedIndex : lastIndex;
+    const nextKey = remappedIndex !== undefined ? currentKey : lastKey;
+    const state = parseJsonObject(row.state_json);
+    const nextState = { ...state, stepKey: nextKey };
+    update.run(Number(row.goal_id), nextIndex, JSON.stringify(nextState));
+  }
+}
+
+/**
+ * Set the current step of a goal's attached loop by step key (string) or zero-based
+ * index (number). A string key must exist in the loop's template steps, otherwise it
+ * throws. A numeric index is clamped into the valid range. Returns the updated goal
+ * loop, or `null` when the goal has no loop attached.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number | string} goalId
+ * @param {string | number} stepKeyOrIndex
+ * @param {string} [now]
+ */
+export function setGoalLoopStep(db, goalId, stepKeyOrIndex, now = new Date().toISOString()) {
+  const loop = getGoalLoop(db, goalId);
+  if (!loop) return null;
+
+  const template = getLoopTemplate(db, loop.templateId);
+  const steps = normalizeTemplateSteps(template?.steps ?? []);
+
+  let index;
+  let key;
+  if (typeof stepKeyOrIndex === 'string') {
+    key = stepKeyOrIndex.trim();
+    index = steps.findIndex((step) => step.key === key);
+    if (index < 0) {
+      throw new Error(`Unknown loop step key: "${key}"`);
+    }
+  } else {
+    const rawIndex = Number(stepKeyOrIndex);
+    if (!Number.isInteger(rawIndex)) {
+      throw new Error('Loop step index must be an integer');
+    }
+    index = Math.max(0, Math.min(rawIndex, Math.max(0, steps.length - 1)));
+    key = steps[index]?.key ?? null;
+  }
+
+  return updateGoalLoopState(
+    db,
+    goalId,
+    {
+      currentStep: index,
+      state: { ...(loop.state ?? {}), stepKey: key },
+    },
+    now,
+  );
 }
