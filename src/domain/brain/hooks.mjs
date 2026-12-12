@@ -109,7 +109,7 @@ export function formatHookOutput(engine, event, { block = '', blocked = false, r
  * Builds a distillation prompt to run inside the user's existing Claude/`agy` session
  * (no separate API key required).
  */
-export function buildDistillPrompt(cases = []) {
+export function buildDistillPrompt(cases = [], existingItems = []) {
   if (!Array.isArray(cases) || cases.length === 0) {
     return '';
   }
@@ -117,13 +117,21 @@ export function buildDistillPrompt(cases = []) {
     'Distill the following user correction cases into compact, reusable Relie brain entries.',
     'Rules:',
     '- Group repeated mistakes into 1 concise rule, gotcha, or deterministic check.',
+    '- If a case reinforces or refines an existing brain item below, set `"updateId": <id>` to improve it instead of creating a duplicate.',
     '- Keep each title <= 100 chars and body <= 240 chars.',
-    '- Include a one-line `applies` example and optional `doesNotApply` counter-example.',
+    '- Include a one-line `applies` example, optional `doesNotApply`, and `triggers: {"keywords": [...]}` so it fires only when relevant.',
     '- Never include client code, secrets, or session-specific file paths.',
-    '- Output a JSON array of objects: `[{"kind":"rule|gotcha|check","scope":"global|project|loop","title":"...","body":"...","applies":"...","doesNotApply":"...","triggers":{}}]`',
-    '',
-    'Correction cases:',
+    '- Return ONLY a valid JSON array (no extra prose): `[{"updateId":null,"kind":"rule|gotcha|check","title":"...","body":"...","applies":"...","doesNotApply":"...","triggers":{"keywords":[]}}]`',
   ];
+
+  if (Array.isArray(existingItems) && existingItems.length > 0) {
+    lines.push('', 'Existing approved brain items (update via updateId if overlapping):');
+    for (const item of existingItems.slice(0, 40)) {
+      lines.push(`- [B#${item.id}] (${item.kind}) ${item.title}${item.body ? `: ${String(item.body).slice(0, 140)}` : ''}`);
+    }
+  }
+
+  lines.push('', 'Correction cases:');
   for (const c of cases) {
     lines.push(
       `- Case #${c.id} [${c.category || 'steering'}, score=${c.signalScore ?? c.signal_score ?? 0}]: ` +
@@ -134,6 +142,59 @@ export function buildDistillPrompt(cases = []) {
     );
   }
   return lines.join('\n');
+}
+
+/**
+ * Extracts and normalizes a JSON array of distilled brain candidates from LLM text output.
+ */
+export function parseDistillResponse(rawText) {
+  const text = String(rawText ?? '').trim();
+  if (!text) return [];
+  const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fence ? fence[1].trim() : text;
+
+  let parsed = null;
+  const arrStart = candidate.indexOf('[');
+  const arrEnd = candidate.lastIndexOf(']');
+  if (arrStart !== -1 && arrEnd > arrStart) {
+    try {
+      parsed = JSON.parse(candidate.slice(arrStart, arrEnd + 1));
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!Array.isArray(parsed)) {
+    const objStart = candidate.indexOf('{');
+    const objEnd = candidate.lastIndexOf('}');
+    if (objStart !== -1 && objEnd > objStart) {
+      try {
+        const obj = JSON.parse(candidate.slice(objStart, objEnd + 1));
+        if (Array.isArray(obj?.entries)) parsed = obj.entries;
+        else if (Array.isArray(obj?.items)) parsed = obj.items;
+        else if (obj && typeof obj === 'object' && typeof obj.title === 'string') parsed = [obj];
+      } catch {
+        parsed = null;
+      }
+    }
+  }
+  if (!Array.isArray(parsed)) {
+    const preview = text.replace(/\s+/g, ' ').slice(0, 180);
+    throw new Error(`Distill output did not contain a JSON array (received: "${preview}")`);
+  }
+  return parsed
+    .filter((e) => e && typeof e === 'object' && typeof e.title === 'string' && e.title.trim())
+    .map((e) => ({
+      updateId: Number.isInteger(Number(e.updateId)) && Number(e.updateId) > 0 ? Number(e.updateId) : null,
+      kind: typeof e.kind === 'string' ? e.kind.trim().toLowerCase() : 'rule',
+      title: e.title.trim().slice(0, 140),
+      body: typeof e.body === 'string' ? e.body.trim().slice(0, 400) : '',
+      applies: typeof e.applies === 'string' ? e.applies.trim().slice(0, 240) : '',
+      doesNotApply: typeof e.doesNotApply === 'string' ? e.doesNotApply.trim().slice(0, 240) : '',
+      triggers: e.triggers && typeof e.triggers === 'object' && !Array.isArray(e.triggers) ? e.triggers : {},
+      project: typeof e.project === 'string' && e.project.trim() ? e.project.trim() : null,
+      repo: typeof e.repo === 'string' && e.repo.trim() ? e.repo.trim() : null,
+      stepKey: typeof e.stepKey === 'string' && e.stepKey.trim() ? e.stepKey.trim() : null,
+    }));
 }
 
 /**

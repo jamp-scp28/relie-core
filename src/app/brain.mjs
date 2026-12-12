@@ -13,17 +13,28 @@ import { resolveLoopStepKey } from '../domain/coordinator.mjs';
 import { assembleBrainBlock, measureTurnContextSources } from '../domain/brain/assembler.mjs';
 import { decide, DEFAULT_BRAIN_TOKEN_BUDGET } from '../domain/brain/decide.mjs';
 import { evaluateBrainGates } from '../domain/brain/gates.mjs';
-import { formatHookOutput, normalizeHookInput } from '../domain/brain/hooks.mjs';
+import { spawn } from 'node:child_process';
+import {
+  buildDistillPrompt,
+  formatHookOutput,
+  normalizeHookInput,
+  parseDistillResponse,
+} from '../domain/brain/hooks.mjs';
 import { detectCorrectionSignal } from '../domain/brain/nlp.mjs';
 import {
   addBrainCase,
+  addBrainItem,
   collapseLegacyKnowledge,
   ensureBrainSchema,
+  getBrainItem,
+  listBrainCases,
   listBrainItems,
   listSessionInjectedIds,
   recordBrainInjections,
   recordTurnMetrics,
   searchBrainFts,
+  updateBrainCaseStatus,
+  updateBrainItem,
 } from '../infra/db/brain.mjs';
 
 function ensureCollapsedOnce(db) {
@@ -246,4 +257,157 @@ export function runBrainHook(db, { engine = 'claude', rawInput = {} } = {}) {
     // Fail open (returns `{ decision: 'allow' }` for agy gates, `{}` otherwise).
     return formatHookOutput(normalized.engine, normalized.event, { blocked: false, block: '' });
   }
+}
+
+function runCliOneShot(engine, prompt, { cwd = process.cwd(), timeoutMs = 120_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const eng = String(engine ?? 'claude').trim().toLowerCase() === 'agy' ? 'agy' : 'claude';
+    const cmd = eng === 'agy' ? (process.env.RELIE_AGY_BIN || 'agy') : (process.env.RELIE_CLAUDE_BIN || 'claude');
+    // Pipe the prompt over stdin for Claude so Windows never mangles multi-line prompts or quotes,
+    // and keep shell: false (matching runner.mjs and EDR guardrails).
+    const args = eng === 'agy'
+      ? ['-p', String(prompt), '--output-format', 'text']
+      : ['-p', '--output-format', 'text'];
+    const env = { ...process.env };
+    delete env.CLAUDECODE;
+    delete env.CLAUDE_CODE_ENTRYPOINT;
+    if (eng === 'agy') {
+      env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
+    }
+    const child = spawn(cmd, args, {
+      cwd,
+      shell: false,
+      windowsHide: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env,
+    });
+    if (eng === 'agy') {
+      child.stdin?.end?.();
+    } else {
+      child.stdin?.end?.(String(prompt));
+    }
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill(); } catch {}
+      reject(new Error(`Distill timed out after ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+
+    child.stdout?.on('data', (d) => { stdout += String(d); });
+    child.stderr?.on('data', (d) => { stderr += String(d); });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0 && !stdout.trim()) {
+        reject(new Error(stderr.trim() || `${cmd} exited with code ${code}`));
+        return;
+      }
+      resolve(stdout);
+    });
+  });
+}
+
+/**
+ * Automatically reads pending `brain_cases`, runs distillation via Claude or `agy` CLI
+ * (no separate API key), updates/improves matching rules or creates new ones, and marks
+ * processed cases as `distilled`.
+ */
+export async function runAutoDistill(
+  db,
+  {
+    engine = 'claude',
+    autoApprove = true,
+    cwd = process.cwd(),
+    runModel = null,
+    limit = 40,
+  } = {},
+) {
+  ensureCollapsedOnce(db);
+  const cases = listBrainCases(db, { status: 'inbox', limit });
+  if (cases.length === 0) {
+    return { ok: true, engine, autoApprove, distilledCases: 0, created: [], updated: [], message: 'No inbox cases to distill.' };
+  }
+
+  const existingItems = listBrainItems(db, { status: 'approved', limit: 200 });
+  const prompt = buildDistillPrompt(cases, existingItems);
+  const rawOutput =
+    typeof runModel === 'function'
+      ? await runModel(prompt, { engine, cases, existingItems })
+      : await runCliOneShot(engine, prompt, { cwd });
+
+  const candidates = parseDistillResponse(rawOutput);
+  const created = [];
+  const updated = [];
+  const nextStatus = autoApprove ? 'approved' : 'inbox';
+
+  for (const cand of candidates) {
+    let target = cand.updateId != null ? getBrainItem(db, cand.updateId) : null;
+    if (!target) {
+      target =
+        existingItems.find((e) => e.title.trim().toLowerCase() === cand.title.trim().toLowerCase()) ??
+        null;
+    }
+
+    if (target) {
+      const mergedKeywords = Array.from(
+        new Set([
+          ...(Array.isArray(target.triggers?.keywords) ? target.triggers.keywords : []),
+          ...(Array.isArray(cand.triggers?.keywords) ? cand.triggers.keywords : []),
+        ]),
+      );
+      const mergedTriggers = {
+        ...(target.triggers ?? {}),
+        ...(cand.triggers ?? {}),
+        ...(mergedKeywords.length > 0 ? { keywords: mergedKeywords } : {}),
+      };
+      const saved = updateBrainItem(db, target.id, {
+        body: cand.body || target.body,
+        applies: cand.applies || target.applies,
+        doesNotApply: cand.doesNotApply || target.doesNotApply,
+        triggers: mergedTriggers,
+        evidenceCount: (target.evidenceCount ?? 1) + 1,
+        ...(autoApprove ? { status: 'approved' } : {}),
+      });
+      if (saved) updated.push(saved);
+    } else {
+      const saved = addBrainItem(db, {
+        kind: cand.kind,
+        title: cand.title,
+        body: cand.body,
+        applies: cand.applies,
+        doesNotApply: cand.doesNotApply,
+        triggers: cand.triggers,
+        project: cand.project,
+        repo: cand.repo,
+        stepKey: cand.stepKey,
+        status: nextStatus,
+        sourceKind: 'distill',
+      });
+      created.push(saved);
+    }
+  }
+
+  const primaryItemId = created[0]?.id ?? updated[0]?.id ?? null;
+  for (const c of cases) {
+    updateBrainCaseStatus(db, c.id, 'distilled', primaryItemId);
+  }
+
+  return {
+    ok: true,
+    engine,
+    autoApprove,
+    distilledCases: cases.length,
+    created,
+    updated,
+  };
 }

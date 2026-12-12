@@ -149,6 +149,19 @@ export const CONFIG_SECTIONS = Object.freeze([
     canEvaluate: false,
   }),
   Object.freeze({
+    id: 'brain',
+    label: 'Brain',
+    singular: 'Brain item',
+    description: 'Local learning brain: turn-N+1 correction inbox, one-click auto-distill, rules, and gates.',
+    emptyText: 'No brain items yet.',
+    canAdd: true,
+    canEdit: true,
+    canDelete: true,
+    readOnly: false,
+    canToggle: false,
+    canRetire: true,
+  }),
+  Object.freeze({
     id: 'plans',
     label: 'Plans',
     singular: 'Plan',
@@ -380,6 +393,7 @@ export function itemKeyFor(section, item) {
     case 'notes':
     case 'reminders':
     case 'playbook':
+    case 'brain':
       return item.id != null ? String(item.id) : '';
     case 'memories':
       if (item.id != null) return String(item.id);
@@ -525,6 +539,27 @@ export function sectionRowSummary(section, item) {
       else if (item.project) badges.push(`project:${item.project}`);
       if (item.stepKey) badges.push(`step:${item.stepKey}`);
       return { title, subtitle, meta: `${kind}/${status}`, badges };
+    }
+
+    case 'brain': {
+      const badges = [];
+      if (item.kind) badges.push(String(item.kind));
+      if (item.status) badges.push(String(item.status));
+      if (item.project) badges.push(`project:${item.project}`);
+      if (item.repo) badges.push(`repo:${item.repo}`);
+      if (item.goalId != null) badges.push(`goal:#${item.goalId}`);
+      if (item.loopId != null) badges.push(`loop:#${item.loopId}`);
+      if (item.stepKey) badges.push(`step:${item.stepKey}`);
+      if (badges.length <= 2) badges.push('global');
+      const meta = [];
+      if (item.useCount != null) meta.push(`uses:${item.useCount}`);
+      if (item.tokenEst != null) meta.push(`~${item.tokenEst}t`);
+      return {
+        title: `[B#${item.id ?? '?'}] ${item.title || '(untitled)'}`,
+        subtitle: item.body || item.applies || '',
+        badges,
+        meta: meta.join(' · '),
+      };
     }
 
     case 'memories': {
@@ -967,6 +1002,42 @@ export function sectionFormFields(section, item = null) {
         },
       ];
 
+    case 'brain':
+      return [
+        { key: 'title', label: 'Title', type: 'text', required: true, value: item?.title ?? '' },
+        {
+          key: 'kind',
+          label: 'Kind',
+          type: 'select',
+          value: item?.kind ?? 'rule',
+          options: [
+            { value: 'rule', label: 'Rule' },
+            { value: 'gotcha', label: 'Gotcha' },
+            { value: 'check', label: 'Check (Gate)' },
+            { value: 'note', label: 'Note' },
+            { value: 'postmortem', label: 'Postmortem' },
+            { value: 'decision', label: 'Decision' },
+            { value: 'reference', label: 'Reference' },
+          ],
+        },
+        {
+          key: 'status',
+          label: 'Status',
+          type: 'select',
+          value: item?.status ?? 'approved',
+          options: [
+            { value: 'approved', label: 'Approved' },
+            { value: 'inbox', label: 'Inbox' },
+            { value: 'retired', label: 'Retired' },
+          ],
+        },
+        { key: 'body', label: 'Body', type: 'textarea', value: item?.body ?? '' },
+        { key: 'applies', label: 'Applies when', type: 'text', value: item?.applies ?? '' },
+        { key: 'doesNotApply', label: 'Does not apply when', type: 'text', value: item?.doesNotApply ?? '' },
+        { key: 'project', label: 'Project (optional)', type: 'text', value: item?.project ?? '' },
+        { key: 'repo', label: 'Repo (optional)', type: 'text', value: item?.repo ?? '' },
+      ];
+
     case 'memories':
       return [
         {
@@ -1239,6 +1310,19 @@ export function serializeFormValues(section, values, item = null) {
       const goalId = parseOptionalPositiveInt(values.goalId, 'Goal ID');
       const loopId = parseOptionalPositiveInt(values.loopId, 'Loop ID');
       return { title, kind, status, body, project, repo, stepKey, goalId, loopId };
+    }
+
+    case 'brain': {
+      const title = typeof values.title === 'string' ? values.title.trim() : '';
+      if (!title) throw new Error('Brain item title is required');
+      const kind = parseOptionalString(values.kind) ?? 'rule';
+      const status = parseOptionalString(values.status) ?? 'approved';
+      const body = values.body != null ? String(values.body).trim() : '';
+      const applies = parseOptionalString(values.applies) ?? '';
+      const doesNotApply = parseOptionalString(values.doesNotApply) ?? '';
+      const project = parseOptionalString(values.project);
+      const repo = parseOptionalString(values.repo);
+      return { title, kind, status, body, applies, doesNotApply, project, repo };
     }
 
     case 'memories': {
