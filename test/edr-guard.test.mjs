@@ -65,6 +65,7 @@ const TARGET_FILES = [
   ...collectFiles(join(ROOT, 'bin')),
   ...collectFiles(join(ROOT, 'src')),
   ...collectFiles(join(ROOT, 'web')),
+  ...collectFiles(join(ROOT, 'plugins')),
 ];
 
 describe('EDR guardrails', () => {
@@ -81,7 +82,7 @@ describe('EDR guardrails', () => {
     }
   });
 
-  it('contains no .node native addon binaries in bin/ or src/', () => {
+  it('contains no .node native addon binaries in bin/, src/, web/, or plugins/', () => {
     const addonFiles = TARGET_FILES
       .map((f) => relative(ROOT, f).replace(/\\/g, '/'))
       .filter((rel) => rel.endsWith('.node'));
@@ -89,7 +90,7 @@ describe('EDR guardrails', () => {
   });
 
   for (const rule of FORBIDDEN_PATTERNS) {
-    it(`forbids ${rule.name} across package.json, bin/, and src/`, () => {
+    it(`forbids ${rule.name} across package.json, bin/, src/, web/, and plugins/`, () => {
       const hits = [];
       for (const file of TARGET_FILES) {
         const relPath = relative(ROOT, file).replace(/\\/g, '/');

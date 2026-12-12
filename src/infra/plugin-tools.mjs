@@ -1,17 +1,30 @@
 /**
  * Workspace plugin tool discovery, path resolution, and sandboxed execution.
  *
- * Scans `plugins/<plugin>/tools/<tool>` and restricts execution to `.mjs`
- * files located strictly inside the workspace's `plugins/` directory, invoked
+ * Scans `plugins/<plugin>/tools/<tool>` in both the workspace and the
+ * relie-core repository (`<relie-core>/plugins`), restricts execution to `.mjs`
+ * files located strictly inside a `plugins/` directory, and invokes tools
  * directly via `process.execPath` with `shell: false`.
  */
 
 import { spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const DEFAULT_TIMEOUT_MS = 300_000;
 export const MAX_OUTPUT_BYTES = 64 * 1024;
+
+/**
+ * Built-in plugins shipped with relie-core (this repository's `plugins/`).
+ * Tools here are always available, in addition to `<workspace>/plugins`.
+ */
+export const CORE_PLUGINS_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  '..',
+  'plugins',
+);
 
 const SIGKILL_GRACE_MS = 150;
 const MOCK_CLOSE_GRACE_MS = 150;
@@ -46,18 +59,13 @@ function isRealDirInside(rootReal, dirPath) {
 }
 
 /**
- * Lists tools under `<workspace>/plugins/<plugin>/tools/<tool>`.
+ * Lists tools under a single `plugins/` root (`<root>/<plugin>/tools/<tool>`).
  * Only `.mjs` files contained inside `plugins/` are marked `runnable: true`.
  *
- * @param {string} workspace
+ * @param {string} pluginsDir
  * @returns {Array<{plugin: string, tool: string, ref: string, path: string, runnable: boolean}>}
  */
-export function listPluginTools(workspace) {
-  if (typeof workspace !== 'string' || !workspace.trim()) {
-    return [];
-  }
-
-  const pluginsDir = path.resolve(workspace, 'plugins');
+function listToolsUnder(pluginsDir) {
   const pluginEntries = safeReaddir(pluginsDir);
   if (!pluginEntries) {
     return [];
@@ -119,8 +127,29 @@ export function listPluginTools(workspace) {
     }
   }
 
-  results.sort((a, b) => (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0));
   return results;
+}
+
+/**
+ * Lists tools under `<workspace>/plugins/<plugin>/tools/<tool>` merged with the
+ * built-in tools shipped under `<relie-core>/plugins`. Workspace tools override
+ * core tools that share the same `plugin/tool` ref.
+ *
+ * @param {string} workspace
+ * @returns {Array<{plugin: string, tool: string, ref: string, path: string, runnable: boolean}>}
+ */
+export function listPluginTools(workspace) {
+  const workspaceTools =
+    typeof workspace === 'string' && workspace.trim()
+      ? listToolsUnder(path.resolve(workspace, 'plugins'))
+      : [];
+  const coreTools = listToolsUnder(CORE_PLUGINS_DIR);
+
+  const byRef = new Map();
+  for (const tool of coreTools) byRef.set(tool.ref, tool);
+  for (const tool of workspaceTools) byRef.set(tool.ref, tool);
+
+  return [...byRef.values()].sort((a, b) => (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0));
 }
 
 function validateRefSegments(ref) {
@@ -191,9 +220,34 @@ function verifyExistingPathContainment(pluginsRoot, pluginDir, toolsDir, candida
   }
 }
 
+function resolveCandidate(pluginsRoot, plugin, tool, ref) {
+  const pluginDir = path.resolve(pluginsRoot, plugin);
+  const toolsDir = path.resolve(pluginDir, 'tools');
+  const candidate = path.resolve(toolsDir, tool);
+
+  if (!isWithinDir(pluginsRoot, candidate) || !isWithinDir(toolsDir, candidate)) {
+    throw new Error(`Plugin tool path is outside plugins/: ${ref}`);
+  }
+
+  verifyExistingPathContainment(pluginsRoot, pluginDir, toolsDir, candidate);
+
+  return candidate;
+}
+
+function lstatExists(p) {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Resolves a plugin tool ref (`plugin/tool.mjs`) to its absolute file path.
- * Throws if `ref` is not a `.mjs` file or escapes `<workspace>/plugins/`.
+ * Resolves a plugin tool ref (`plugin/tool.mjs`) to its absolute file path,
+ * looking in `<workspace>/plugins` first and falling back to
+ * `<relie-core>/plugins` for built-in tools. Throws if `ref` is not a `.mjs`
+ * file or escapes the plugins directory.
  *
  * @param {string} workspace
  * @param {string} ref
@@ -206,18 +260,17 @@ export function resolvePluginTool(workspace, ref) {
 
   const { plugin, tool } = validateRefSegments(ref);
 
-  const pluginsRoot = path.resolve(workspace, 'plugins');
-  const pluginDir = path.resolve(pluginsRoot, plugin);
-  const toolsDir = path.resolve(pluginDir, 'tools');
-  const candidate = path.resolve(toolsDir, tool);
-
-  if (!isWithinDir(pluginsRoot, candidate) || !isWithinDir(toolsDir, candidate)) {
-    throw new Error(`Plugin tool path is outside plugins/: ${ref}`);
+  const workspaceCandidate = resolveCandidate(
+    path.resolve(workspace, 'plugins'),
+    plugin,
+    tool,
+    ref,
+  );
+  if (lstatExists(workspaceCandidate)) {
+    return workspaceCandidate;
   }
 
-  verifyExistingPathContainment(pluginsRoot, pluginDir, toolsDir, candidate);
-
-  return candidate;
+  return resolveCandidate(CORE_PLUGINS_DIR, plugin, tool, ref);
 }
 
 function decodeCappedUtf8(chunks, totalBytes, truncated) {
