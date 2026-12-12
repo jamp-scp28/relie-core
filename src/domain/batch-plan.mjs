@@ -88,6 +88,7 @@ function parseFiles(cell) {
 
 const COLUMN_KEYS = [
   ['wave', /^wave$|^w$/],
+  ['layer', /^layers?$/],
   ['task', /task|step|work/],
   ['ownedFiles', /owned|files?/],
   ['expectedOutcome', /outcome|result|deliver/],
@@ -98,11 +99,11 @@ const COLUMN_KEYS = [
  * Parses the wave-by-wave plan table. Rows come back in order as
  * `{ wave, task, ownedFiles, expectedOutcome, verification }`; `[]` when the reply has no such table.
  * @param {string} text
- * @returns {Array<{ wave: number | null, task: string, ownedFiles: string[], expectedOutcome: string, verification: string }>}
+ * @returns {Array<{ wave: number | null, task: string, ownedFiles: string[], expectedOutcome: string, verification: string, layer?: string | number | object }>}
  */
 const WAVE_PLAN_RE = /<wave-plan>\s*([\s\S]*?)\s*<\/wave-plan>/gi;
 
-function extractWavePlanJson(text) {
+function parseWavePlanJsonPayload(text) {
   const matches = [...String(text ?? '').matchAll(WAVE_PLAN_RE)];
   if (matches.length === 0) return null;
   const raw = matches[matches.length - 1][1]
@@ -111,32 +112,46 @@ function extractWavePlanJson(text) {
     .replace(/\s*```$/i, '')
     .trim();
   try {
-    const parsed = JSON.parse(raw);
-    const items = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.tasks) ? parsed.tasks : null);
-    if (!items || items.length === 0) return null;
-    return items
-      .map((item) => {
-        const waveNum = Number(item?.wave);
-        const task = String(item?.task ?? item?.title ?? '').trim();
-        if (!task) return null;
-        return {
-          wave: Number.isFinite(waveNum) && waveNum > 0 ? waveNum : null,
-          task,
-          ownedFiles: Array.isArray(item?.ownedFiles)
-            ? item.ownedFiles.map((f) => String(f ?? '').trim()).filter(Boolean)
-            : [],
-          expectedOutcome: String(item?.expectedOutcome ?? '').trim(),
-          verification: String(item?.verification ?? '').trim(),
-          ...(typeof item?.engine === 'string' && item.engine ? { engine: item.engine } : {}),
-          ...(typeof item?.model === 'string' && item.model ? { model: item.model } : {}),
-          ...(typeof item?.role === 'string' && item.role ? { role: item.role } : {}),
-          ...(typeof item?.repo === 'string' && item.repo.trim() ? { repo: item.repo.trim() } : {}),
-        };
-      })
-      .filter(Boolean);
+    return JSON.parse(raw);
   } catch {
     return null;
   }
+}
+
+function normalizeJsonLayer(layer) {
+  if (typeof layer === 'string' && layer.trim()) return layer.trim();
+  if (typeof layer === 'number' && Number.isFinite(layer)) return layer;
+  if (layer && typeof layer === 'object' && !Array.isArray(layer)) return layer;
+  return null;
+}
+
+function extractWavePlanJson(text) {
+  const parsed = parseWavePlanJsonPayload(text);
+  if (!parsed) return null;
+  const items = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.tasks) ? parsed.tasks : null);
+  if (!items || items.length === 0) return null;
+  return items
+    .map((item) => {
+      const waveNum = Number(item?.wave);
+      const task = String(item?.task ?? item?.title ?? '').trim();
+      if (!task) return null;
+      const layer = normalizeJsonLayer(item?.layer);
+      return {
+        wave: Number.isFinite(waveNum) && waveNum > 0 ? waveNum : null,
+        task,
+        ownedFiles: Array.isArray(item?.ownedFiles)
+          ? item.ownedFiles.map((f) => String(f ?? '').trim()).filter(Boolean)
+          : [],
+        expectedOutcome: String(item?.expectedOutcome ?? '').trim(),
+        verification: String(item?.verification ?? '').trim(),
+        ...(layer != null ? { layer } : {}),
+        ...(typeof item?.engine === 'string' && item.engine ? { engine: item.engine } : {}),
+        ...(typeof item?.model === 'string' && item.model ? { model: item.model } : {}),
+        ...(typeof item?.role === 'string' && item.role ? { role: item.role } : {}),
+        ...(typeof item?.repo === 'string' && item.repo.trim() ? { repo: item.repo.trim() } : {}),
+      };
+    })
+    .filter(Boolean);
 }
 
 export function extractWavePlan(text) {
@@ -162,12 +177,14 @@ export function extractWavePlan(text) {
       const waveMatch = /(\d+)/.exec(cell('wave'));
       const task = cell('task').replace(/\*\*/g, '').trim();
       if (!task) continue;
+      const layer = cell('layer').replace(/\*\*/g, '').trim();
       rows.push({
         wave: waveMatch ? Math.max(1, Number(waveMatch[1])) : null,
         task,
         ownedFiles: parseFiles(cell('ownedFiles')),
         expectedOutcome: cell('expectedOutcome'),
         verification: cell('verification'),
+        ...(layer ? { layer } : {}),
       });
     }
     return rows;
@@ -177,6 +194,261 @@ export function extractWavePlan(text) {
 
 const TARGET_REPO_RE = /^\s*(?:[-*]\s*)?\**\s*target\s+repo(?:sitory)?\s*:?\s*\**\s*:?\s*(.+)$/im;
 const LANDING_RE = /^\s*(?:[-*]\s*)?\**\s*landing\s*:?\s*\**\s*:?\s*(.+)$/im;
+const LAYERS_RE = /^\s*(?:[-*]\s*)?\**\s*layers?\s*:?\s*\**\s*:?\s*(.*)$/im;
+const SIZE_BUDGET_RE = /^\s*(?:[-*]\s*)?\**\s*size\s+budget\s*:?\s*\**\s*:?\s*(.+)$/im;
+const GENERATED_RE = /^\s*(?:[-*]\s*)?\**\s*generated(?:\s+(?:files?|globs?))?\s*:?\s*\**\s*:?\s*(.+)$/im;
+
+function parseWaveSpec(spec) {
+  const waves = [];
+  const seen = new Set();
+  const pushWave = (n) => {
+    if (Number.isInteger(n) && n > 0 && !seen.has(n)) {
+      seen.add(n);
+      waves.push(n);
+    }
+  };
+  for (const part of String(spec ?? '').split(/[,;]/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const range = /(?:waves?|w)?\s*(\d+)\s*(?:[-–—]|\.\.)\s*(?:waves?|w)?\s*(\d+)/i.exec(trimmed);
+    if (range) {
+      const start = Number(range[1]);
+      const end = Number(range[2]);
+      if (start > 0 && end >= start && end - start <= 1000) {
+        for (let w = start; w <= end; w += 1) pushWave(w);
+      } else {
+        // Preserve reversed/invalid range endpoints so validateLayers can report them.
+        pushWave(start);
+        pushWave(end);
+      }
+      continue;
+    }
+    const single = /(?:waves?|w)?\s*(\d+)/i.exec(trimmed);
+    if (single) pushWave(Number(single[1]));
+  }
+  return waves;
+}
+
+function parseLayersHeaderText(raw) {
+  const layers = [];
+  const numberedRe = /(\d+)\.\s*([^()·•;\n]+?)\s*\(([^)]+)\)/g;
+  for (const m of raw.matchAll(numberedRe)) {
+    const name = m[2].replace(/\*\*/g, '').replace(/`/g, '').trim();
+    const waves = parseWaveSpec(m[3]);
+    layers.push({ index: Number(m[1]), name, waves });
+  }
+  if (layers.length > 0) return layers;
+
+  // Fallback for unnumbered items like `Core (W1) · UI (W2-W3)`
+  const unnumberedRe = /([^()·•;\n]+?)\s*\(([^)]+)\)/g;
+  let idx = 1;
+  for (const m of raw.matchAll(unnumberedRe)) {
+    const name = m[1].replace(/^[-*]\s*/, '').replace(/\*\*/g, '').replace(/`/g, '').trim();
+    const waves = parseWaveSpec(m[2]);
+    if (name && waves.length > 0) {
+      layers.push({ index: idx, name, waves });
+      idx += 1;
+    }
+  }
+  return layers;
+}
+
+function parseRowLayer(rawLayer) {
+  if (rawLayer && typeof rawLayer === 'object') {
+    const idx = Number(rawLayer.index);
+    const name = String(rawLayer.name ?? '').trim();
+    return {
+      index: Number.isInteger(idx) && idx > 0 ? idx : null,
+      name: name || (Number.isInteger(idx) && idx > 0 ? `Layer ${idx}` : ''),
+    };
+  }
+  if (typeof rawLayer === 'number' && Number.isFinite(rawLayer)) {
+    const idx = Math.trunc(rawLayer);
+    return idx > 0 ? { index: idx, name: `Layer ${idx}` } : null;
+  }
+  const s = String(rawLayer ?? '').replace(/\*\*/g, '').trim();
+  if (!s) return null;
+  const numPrefix = /^(\d+)\s*[.:)\-]\s*(.+)$/.exec(s);
+  if (numPrefix) return { index: Number(numPrefix[1]), name: numPrefix[2].trim() };
+  const layerWord = /^layer\s+(\d+)\s*(?:[:.\-]\s*(.+))?$/i.exec(s);
+  if (layerWord) {
+    const idx = Number(layerWord[1]);
+    return { index: idx, name: (layerWord[2] ?? `Layer ${idx}`).trim() };
+  }
+  const justNum = /^(\d+)$/.exec(s);
+  if (justNum) {
+    const idx = Number(justNum[1]);
+    return { index: idx, name: `Layer ${idx}` };
+  }
+  return { index: null, name: s };
+}
+
+/**
+ * Extracts plan layers from `**Layers:** 1. <name> (W1) · 2. <name> (W2-W3)`,
+ * or falls back to a `Layer` table column / `layer` field in wave-plan JSON rows.
+ * @param {string} text
+ * @param {Array<{ wave?: number | null, layer?: string | number | object }>} [rows]
+ * @returns {Array<{ index: number, name: string, waves: number[] }>}
+ */
+export function extractLayers(text, rows) {
+  const src = String(text ?? '');
+  const m = LAYERS_RE.exec(src);
+  if (m) {
+    let body = m[1].trim();
+    if (!body) {
+      const lines = src.split(/\r?\n/);
+      const startIdx = src.slice(0, m.index).split(/\r?\n/).length;
+      const collected = [];
+      for (let i = startIdx; i < lines.length; i += 1) {
+        const line = lines[i].trim();
+        if (!line) {
+          if (collected.length > 0) break;
+          continue;
+        }
+        if (isSectionBreak(line)) break;
+        collected.push(line);
+      }
+      body = collected.join(' · ');
+    }
+    const parsed = parseLayersHeaderText(body);
+    if (parsed.length > 0) return parsed;
+  }
+
+  const list = Array.isArray(rows) ? rows : extractWavePlan(src);
+  const byKey = new Map();
+  let nextAutoIndex = 1;
+  for (const row of list) {
+    const info = parseRowLayer(row?.layer);
+    if (!info || !info.name) continue;
+    const key = info.index != null ? `idx:${info.index}` : `name:${info.name.toLowerCase()}`;
+    let entry = byKey.get(key);
+    if (!entry) {
+      const index = info.index != null ? info.index : nextAutoIndex;
+      if (info.index == null) nextAutoIndex += 1;
+      else nextAutoIndex = Math.max(nextAutoIndex, info.index + 1);
+      entry = { index, name: info.name, waves: [] };
+      byKey.set(key, entry);
+    }
+    const w = Number(row?.wave);
+    if (Number.isInteger(w) && w > 0 && !entry.waves.includes(w)) {
+      entry.waves.push(w);
+    }
+  }
+  return [...byKey.values()]
+    .map((layer) => ({ ...layer, waves: [...layer.waves].sort((a, b) => a - b) }))
+    .sort((a, b) => a.index - b.index);
+}
+
+/**
+ * Validates that every wave in `rows` is in exactly one layer and layers are in
+ * ascending, contiguous wave order.
+ * @param {Array<{ index?: number, name?: string, waves?: number[] }>} layers
+ * @param {Array<{ wave?: number | null } | number>} [rows]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateLayers(layers, rows = []) {
+  const list = Array.isArray(layers) ? layers : [];
+  if (list.length === 0) return { ok: true, errors: [] };
+
+  const errors = [];
+  const seenWaves = new Map();
+  let prevWave = null;
+
+  list.forEach((layer, idx) => {
+    const label = `Layer ${layer?.index ?? idx + 1}${layer?.name ? ` (${layer.name})` : ''}`;
+    const waves = Array.isArray(layer?.waves) ? layer.waves : [];
+    if (waves.length === 0) {
+      errors.push(`${label} has no waves`);
+      return;
+    }
+    for (const rawW of waves) {
+      const w = Number(rawW);
+      if (!Number.isInteger(w) || w <= 0) {
+        errors.push(`${label} has invalid wave ${String(rawW)}`);
+        continue;
+      }
+      if (seenWaves.has(w)) {
+        errors.push(`Wave ${w} is assigned to multiple layers (${seenWaves.get(w)} and ${label})`);
+        continue;
+      }
+      seenWaves.set(w, label);
+      if (prevWave != null) {
+        if (w <= prevWave) {
+          errors.push(`Layers must be in ascending wave order (${label} has wave ${w} after wave ${prevWave})`);
+        } else if (w !== prevWave + 1) {
+          errors.push(`Layers must be in contiguous wave order (gap between wave ${prevWave} and wave ${w})`);
+        }
+      }
+      prevWave = w;
+    }
+  });
+
+  const planWaves = new Set();
+  for (const item of Array.isArray(rows) ? rows : []) {
+    const w = typeof item === 'number' ? item : Number(item?.wave);
+    if (Number.isInteger(w) && w > 0) planWaves.add(w);
+  }
+  for (const w of [...planWaves].sort((a, b) => a - b)) {
+    if (!seenWaves.has(w)) {
+      errors.push(`Wave ${w} is not assigned to any layer`);
+    }
+  }
+
+  return { ok: errors.length === 0, errors };
+}
+
+/**
+ * Extracts `**Size Budget:** N files, N lines` (or `<wave-plan>` JSON `budget`) plus `generated` globs.
+ * Returns `null` when neither budget limits nor generated globs are present.
+ * @param {string} text
+ * @returns {{ files: number | null, lines: number | null, generated: string[] } | null}
+ */
+export function extractSizeBudget(text) {
+  const src = String(text ?? '');
+  let files = null;
+  let lines = null;
+  const generated = [];
+  const addGlobs = (items) => {
+    for (const item of items) {
+      const g = String(item ?? '').replace(/^`|`$/g, '').trim();
+      if (g && !generated.includes(g)) generated.push(g);
+    }
+  };
+
+  const json = parseWavePlanJsonPayload(src);
+  if (json && typeof json === 'object' && !Array.isArray(json)) {
+    const b = json.budget && typeof json.budget === 'object' ? json.budget : null;
+    if (b) {
+      const f = Number(b.files ?? b.maxFiles);
+      const l = Number(b.lines ?? b.maxLines);
+      if (Number.isFinite(f) && f >= 0) files = f;
+      if (Number.isFinite(l) && l >= 0) lines = l;
+      const g = b.generated ?? b.generatedGlobs;
+      if (Array.isArray(g)) addGlobs(g);
+    }
+    const topGen = json.generated ?? json.generatedGlobs;
+    if (Array.isArray(topGen)) addGlobs(topGen);
+  }
+
+  const budgetMatch = SIZE_BUDGET_RE.exec(src);
+  if (budgetMatch) {
+    const rest = budgetMatch[1].replace(/\*\*/g, '');
+    const fMatch = /(\d+)\s*files?\b/i.exec(rest);
+    const lMatch = /(\d+)\s*lines?\b/i.exec(rest);
+    if (files == null && fMatch) files = Number(fMatch[1]);
+    if (lines == null && lMatch) lines = Number(lMatch[1]);
+    const inlineGen = /\bgenerated\s*:\s*([^)\n]+)/i.exec(rest);
+    if (inlineGen) addGlobs(parseFiles(inlineGen[1]));
+  }
+
+  const genMatch = GENERATED_RE.exec(src);
+  if (genMatch) {
+    addGlobs(parseFiles(genMatch[1].replace(/\*\*/g, '')));
+  }
+
+  if (files == null && lines == null && generated.length === 0) return null;
+  return { files, lines, generated };
+}
 
 /**
  * The repo a plan says it targets: its `**Target Repository:** \`name\`` line, else the repo most
@@ -201,11 +473,15 @@ export function extractTargetRepo(text, rows = []) {
 
 /**
  * The landing mode a plan requests via its `**Landing:** stacked|pr|merge` line, normalized to
- * `'stack'`, `'pr'`, or `'merge'`. Returns `''` when the plan doesn't specify a known landing mode.
+ * `'stack'`, `'pr'`, or `'merge'`. Returns `'stack'` when the plan has 2 or more layers, or `''`
+ * when the plan doesn't specify a known landing mode.
  * @param {string} text
+ * @param {Array<{ index: number, name: string, waves: number[] }>} [layers]
  * @returns {'stack' | 'pr' | 'merge' | ''}
  */
-export function extractLanding(text) {
+export function extractLanding(text, layers) {
+  const resolvedLayers = Array.isArray(layers) ? layers : extractLayers(text);
+  if (resolvedLayers.length >= 2) return 'stack';
   const m = LANDING_RE.exec(String(text ?? ''));
   if (!m) return '';
   const rest = m[1].replace(/\*\*/g, '').trim();
@@ -217,7 +493,8 @@ export function extractLanding(text) {
 
 /**
  * Finds the newest assistant turn that holds a batch plan and returns
- * `{ expectedResult, rows, targetRepo, landing }`, or `null` when no turn looks like a plan.
+ * `{ expectedResult, rows, targetRepo, landing, layers, layerErrors, budget }`,
+ * or `null` when no turn looks like a plan.
  * @param {Array<{ role?: string, text?: string }>} turns chronological
  */
 export function planFromTurns(turns) {
@@ -228,11 +505,16 @@ export function planFromTurns(turns) {
     const expectedResult = extractExpectedResult(t.text);
     const rows = extractWavePlan(t.text);
     if (expectedResult || rows.length > 0) {
+      const layers = extractLayers(t.text, rows);
+      const { errors: layerErrors } = validateLayers(layers, rows);
       return {
         expectedResult,
         rows,
         targetRepo: extractTargetRepo(t.text, rows),
-        landing: extractLanding(t.text),
+        landing: extractLanding(t.text, layers),
+        layers,
+        layerErrors,
+        budget: extractSizeBudget(t.text),
       };
     }
   }

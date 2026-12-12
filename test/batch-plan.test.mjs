@@ -1,7 +1,17 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { applyPlanToTasks, extractExpectedResult, extractLanding, extractTargetRepo, extractWavePlan, planFromTurns } from '../src/domain/batch-plan.mjs';
+import {
+  applyPlanToTasks,
+  extractExpectedResult,
+  extractLanding,
+  extractLayers,
+  extractSizeBudget,
+  extractTargetRepo,
+  extractWavePlan,
+  planFromTurns,
+  validateLayers,
+} from '../src/domain/batch-plan.mjs';
 
 describe('extractTargetRepo', () => {
   it('reads the **Target Repository:** line in its common shapes', () => {
@@ -153,5 +163,169 @@ describe('applyPlanToTasks', () => {
     assert.equal(t.expectedOutcome, 'mine');
     assert.deepEqual(t.ownedFiles, ['x.mjs']);
     assert.equal(t.verification, '`node --test test/markdown.test.mjs`');
+  });
+});
+
+describe('extractLayers', () => {
+  it('reads **Layers:** header with single waves and wave ranges', () => {
+    const text = '**Layers:** 1. Domain (W1) · 2. UI & Tests (W2-W3)';
+    assert.deepEqual(extractLayers(text), [
+      { index: 1, name: 'Domain', waves: [1] },
+      { index: 2, name: 'UI & Tests', waves: [2, 3] },
+    ]);
+  });
+
+  it('falls back to a Layer table column', () => {
+    const text = [
+      '| Wave | Layer | Task | Owned Files |',
+      '|---|---|---|---|',
+      '| 1 | 1. Core | Schema | `src/a.mjs` |',
+      '| 2 | 2. API | Routes | `src/b.mjs` |',
+      '| 3 | 2. API | Tests | `test/b.test.mjs` |',
+    ].join('\n');
+    const rows = extractWavePlan(text);
+    assert.equal(rows[0].layer, '1. Core');
+    assert.deepEqual(extractLayers(text, rows), [
+      { index: 1, name: 'Core', waves: [1] },
+      { index: 2, name: 'API', waves: [2, 3] },
+    ]);
+  });
+
+  it('falls back to layer in <wave-plan> JSON', () => {
+    const text = [
+      '<wave-plan>',
+      JSON.stringify({
+        tasks: [
+          { wave: 1, layer: 'Domain', task: 'Model', ownedFiles: ['src/m.mjs'] },
+          { wave: 2, layer: 'UI', task: 'View', ownedFiles: ['src/v.mjs'] },
+        ],
+      }),
+      '</wave-plan>',
+    ].join('\n');
+    const rows = extractWavePlan(text);
+    assert.deepEqual(extractLayers(text, rows), [
+      { index: 1, name: 'Domain', waves: [1] },
+      { index: 2, name: 'UI', waves: [2] },
+    ]);
+  });
+});
+
+describe('validateLayers', () => {
+  it('accepts empty layers as optional', () => {
+    assert.deepEqual(validateLayers([], [{ wave: 1 }, { wave: 2 }]), { ok: true, errors: [] });
+  });
+
+  it('accepts ascending, contiguous layers covering every wave once', () => {
+    const layers = [
+      { index: 1, name: 'Core', waves: [1] },
+      { index: 2, name: 'UI', waves: [2, 3] },
+    ];
+    assert.deepEqual(validateLayers(layers, [{ wave: 1 }, { wave: 2 }, { wave: 3 }]), { ok: true, errors: [] });
+  });
+
+  it('rejects missing waves, duplicate waves, out-of-order waves, and gaps', () => {
+    const dup = validateLayers(
+      [
+        { index: 1, name: 'A', waves: [1, 2] },
+        { index: 2, name: 'B', waves: [2, 3] },
+      ],
+      [{ wave: 1 }, { wave: 2 }, { wave: 3 }],
+    );
+    assert.equal(dup.ok, false);
+    assert.ok(dup.errors.some((e) => /multiple layers/i.test(e)));
+
+    const missing = validateLayers(
+      [{ index: 1, name: 'A', waves: [1] }],
+      [{ wave: 1 }, { wave: 2 }],
+    );
+    assert.equal(missing.ok, false);
+    assert.ok(missing.errors.some((e) => /Wave 2 is not assigned/i.test(e)));
+
+    const nonAsc = validateLayers(
+      [
+        { index: 1, name: 'A', waves: [2] },
+        { index: 2, name: 'B', waves: [1] },
+      ],
+      [{ wave: 1 }, { wave: 2 }],
+    );
+    assert.equal(nonAsc.ok, false);
+    assert.ok(nonAsc.errors.some((e) => /ascending/i.test(e)));
+
+    const gap = validateLayers(
+      [
+        { index: 1, name: 'A', waves: [1] },
+        { index: 2, name: 'B', waves: [3] },
+      ],
+      [{ wave: 1 }, { wave: 3 }],
+    );
+    assert.equal(gap.ok, false);
+    assert.ok(gap.errors.some((e) => /contiguous/i.test(e)));
+  });
+});
+
+describe('extractLanding with layers', () => {
+  it('returns stack when 2 or more layers exist', () => {
+    const twoLayers = '**Layers:** 1. Core (W1) · 2. UI (W2)\n**Landing:** pr';
+    assert.equal(extractLanding(twoLayers), 'stack');
+    const oneLayer = '**Layers:** 1. Core (W1)\n**Landing:** pr';
+    assert.equal(extractLanding(oneLayer), 'pr');
+  });
+});
+
+describe('extractSizeBudget', () => {
+  it('reads **Size Budget:** N files, N lines and generated globs', () => {
+    const text = [
+      '**Size Budget:** 12 files, 450 lines',
+      '**Generated:** `*.Designer.cs`, `*.g.cs`',
+    ].join('\n');
+    assert.deepEqual(extractSizeBudget(text), {
+      files: 12,
+      lines: 450,
+      generated: ['*.Designer.cs', '*.g.cs'],
+    });
+  });
+
+  it('reads JSON budget from <wave-plan> and returns null when absent', () => {
+    const text = [
+      '<wave-plan>',
+      JSON.stringify({
+        budget: { files: 8, lines: 300, generated: ['dist/**'] },
+        tasks: [{ wave: 1, task: 'Build', ownedFiles: ['src/a.mjs'] }],
+      }),
+      '</wave-plan>',
+    ].join('\n');
+    assert.deepEqual(extractSizeBudget(text), {
+      files: 8,
+      lines: 300,
+      generated: ['dist/**'],
+    });
+    assert.equal(extractSizeBudget('plain text without budget'), null);
+  });
+});
+
+describe('planFromTurns with layers and budget', () => {
+  it('returns layers, layerErrors, budget, and stack landing for multi-layer plans', () => {
+    const text = [
+      '**Target Repository:** `relie-core`',
+      '**Layers:** 1. Domain (W1) · 2. CLI (W2-W3)',
+      '**Size Budget:** 10 files, 400 lines',
+      '<wave-plan>',
+      JSON.stringify({
+        tasks: [
+          { wave: 1, task: 'Domain', ownedFiles: ['src/a.mjs'] },
+          { wave: 2, task: 'CLI 1', ownedFiles: ['src/b.mjs'] },
+          { wave: 3, task: 'CLI 2', ownedFiles: ['src/c.mjs'] },
+        ],
+      }),
+      '</wave-plan>',
+    ].join('\n');
+    const plan = planFromTurns([{ role: 'assistant', text }]);
+    assert.equal(plan.landing, 'stack');
+    assert.deepEqual(plan.layers, [
+      { index: 1, name: 'Domain', waves: [1] },
+      { index: 2, name: 'CLI', waves: [2, 3] },
+    ]);
+    assert.deepEqual(plan.layerErrors, []);
+    assert.deepEqual(plan.budget, { files: 10, lines: 400, generated: [] });
   });
 });
