@@ -5,12 +5,20 @@
 import { createPinsStore, defaultPinsPath } from '../../src/app/pins.mjs';
 import { createSeenStore, defaultSeenPath } from '../../src/app/seen.mjs';
 import { listBatchPlans, openBatchDraft } from '../../src/app/batch-draft.mjs';
+import { approvePendingJobs } from '../../src/app/goal-jobs.mjs';
+import { cycleStatus } from '../../src/app/loop-cycles.mjs';
 import { clearLoopLedger, getLoopLedger, seedLoopLedger } from '../../src/app/loop-ledger.mjs';
 import { readGoalPause } from '../../src/app/loop-pause.mjs';
 import { batchLaunchRequest } from '../../src/app/views/batch.mjs';
+import { groupGoalPrEntries } from '../../src/api/cli/format.mjs';
+import { visiblePrs } from '../../src/domain/goal-prs.mjs';
 import { isClosed } from '../../src/domain/goals.mjs';
 import { listBatches } from '../../src/infra/db/batches.mjs';
 import { addNote, deleteGoalNote, getGoal, goalNotes, listGoalGates, updateGoalNote } from '../../src/infra/db/goals.mjs';
+import { listGoalFacts } from '../../src/infra/db/goal-facts.mjs';
+import { listGoalPrs, supersedeGoalPr } from '../../src/infra/db/goal-prs.mjs';
+import { listGoalJobs } from '../../src/infra/db/jobs.mjs';
+import { listLoopRounds } from '../../src/infra/db/loop-rounds.mjs';
 import {
   attachGoalLoop,
   detachGoalLoop,
@@ -18,6 +26,8 @@ import {
   getGoalLoop,
   getLoopTemplate,
   listLoopTemplates,
+  setGoalLoopStep,
+  updateGoalLoopState,
 } from '../../src/infra/db/loops.mjs';
 import { getSession, listGoalSessions } from '../../src/infra/db/sessions.mjs';
 import { listTasks } from '../../src/infra/db/tasks.mjs';
@@ -171,6 +181,119 @@ export function createGoalRoutes({ db, api = null, pinsFile = defaultPinsPath(),
     if (m && method === 'GET') {
       const detail = loadGoalDetail(db, Number(m[1]));
       return detail ?? json(res, 404, { error: `Goal #${m[1]} not found` });
+    }
+
+    m = /^\/api\/goals\/(\d+)\/facts$/.exec(pathname);
+    if (m && method === 'GET') {
+      const goalId = Number(m[1]);
+      if (!safe(() => getGoal(db, goalId), null)) return json(res, 404, { error: `Goal #${goalId} not found` });
+      return { facts: safe(() => listGoalFacts(db, goalId), []) };
+    }
+
+    m = /^\/api\/goals\/(\d+)\/jobs$/.exec(pathname);
+    if (m && method === 'GET') {
+      const goalId = Number(m[1]);
+      if (!safe(() => getGoal(db, goalId), null)) return json(res, 404, { error: `Goal #${goalId} not found` });
+      return { jobs: safe(() => listGoalJobs(db, goalId), []) };
+    }
+
+    m = /^\/api\/goals\/(\d+)\/jobs\/approve$/.exec(pathname);
+    if (m && method === 'POST') {
+      const goalId = Number(m[1]);
+      if (!safe(() => getGoal(db, goalId), null)) return json(res, 404, { error: `Goal #${goalId} not found` });
+      const approved = approvePendingJobs(db, goalId);
+      return { ok: true, approved };
+    }
+
+    m = /^\/api\/goals\/(\d+)\/rounds$/.exec(pathname);
+    if (m && method === 'GET') {
+      const goalId = Number(m[1]);
+      if (!safe(() => getGoal(db, goalId), null)) return json(res, 404, { error: `Goal #${goalId} not found` });
+      const rounds = safe(() => listLoopRounds(db, goalId), []);
+      const goalLoop = safe(() => getGoalLoop(db, goalId), null);
+      const tpl = goalLoop ? safe(() => getLoopTemplate(db, goalLoop.templateId), null) : null;
+      const cycles = tpl ? safe(() => cycleStatus(db, goalId, { cycles: tpl.cycles, steps: tpl.steps }), []) : [];
+      return { rounds, cycles };
+    }
+
+    m = /^\/api\/goals\/(\d+)\/prs$/.exec(pathname);
+    if (m && method === 'GET') {
+      const goalId = Number(m[1]);
+      if (!safe(() => getGoal(db, goalId), null)) return json(res, 404, { error: `Goal #${goalId} not found` });
+      const all = safe(() => listGoalPrs(db, goalId), []);
+      return { prs: visiblePrs(all), entries: groupGoalPrEntries(all) };
+    }
+
+    m = /^\/api\/goals\/(\d+)\/pr\/supersede$/.exec(pathname);
+    if (m && method === 'POST') {
+      const goalId = Number(m[1]);
+      if (!safe(() => getGoal(db, goalId), null)) return json(res, 404, { error: `Goal #${goalId} not found` });
+      const branch = String(body?.branch ?? '').trim();
+      if (!branch) return json(res, 400, { error: 'branch is required' });
+      const pr = supersedeGoalPr(
+        db,
+        goalId,
+        { repo: body?.repo ?? '', branch },
+        body?.supersededBy ?? body?.by ?? '',
+      );
+      if (!pr) return json(res, 404, { error: `PR on branch "${branch}" not found on goal #${goalId}` });
+      return { ok: true, pr };
+    }
+
+    m = /^\/api\/goals\/(\d+)\/step$/.exec(pathname);
+    if (m && method === 'POST') {
+      const goalId = Number(m[1]);
+      if (!safe(() => getGoal(db, goalId), null)) return json(res, 404, { error: `Goal #${goalId} not found` });
+      const rawStep = body?.stepId ?? body?.stepKey ?? body?.step;
+      if (rawStep === undefined || rawStep === null || String(rawStep).trim() === '') {
+        return json(res, 400, { error: 'stepId is required' });
+      }
+      ensureLoopsSchema(db);
+      let updated;
+      try {
+        updated = setGoalLoopStep(db, goalId, typeof rawStep === 'number' ? rawStep : String(rawStep).trim());
+      } catch (err) {
+        return json(res, 400, { error: err?.message ?? String(err) });
+      }
+      if (!updated) return json(res, 404, { error: `Goal #${goalId} has no loop attached` });
+      return { ok: true, loop: loadLoop(db, goalId) };
+    }
+
+    m = /^\/api\/goals\/(\d+)\/wait$/.exec(pathname);
+    if (m && method === 'POST') {
+      const goalId = Number(m[1]);
+      if (!safe(() => getGoal(db, goalId), null)) return json(res, 404, { error: `Goal #${goalId} not found` });
+      const rawFor = body?.waitFor ?? body?.for ?? body?.label;
+      const waitFor = Array.isArray(rawFor)
+        ? rawFor.map((v) => String(v ?? '').trim()).filter(Boolean)
+        : typeof rawFor === 'string' && rawFor.trim()
+          ? [rawFor.trim()]
+          : [];
+      if (waitFor.length === 0) {
+        return json(res, 400, { error: 'waitFor label is required' });
+      }
+      ensureLoopsSchema(db);
+      const goalLoop = safe(() => getGoalLoop(db, goalId), null);
+      if (!goalLoop) return json(res, 404, { error: `Goal #${goalId} has no loop attached` });
+      const reason = String(body?.reason ?? '').trim() || `waiting for ${waitFor.join(', ')}`;
+      const now = new Date().toISOString();
+      updateGoalLoopState(db, goalId, {
+        state: {
+          ...(goalLoop.state ?? {}),
+          paused: true,
+          pauseReason: reason,
+          waitFor,
+          pause: {
+            kind: 'wait',
+            reason,
+            waitFor,
+            sessionId: goalLoop.coordinatorSessionId ?? null,
+            batchId: null,
+            at: now,
+          },
+        },
+      });
+      return { ok: true, loop: loadLoop(db, goalId) };
     }
 
     m = /^\/api\/goals\/(\d+)\/loop$/.exec(pathname);

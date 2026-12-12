@@ -15,6 +15,9 @@ import {
   updateLoopTemplate,
 } from '../src/infra/db/loops.mjs';
 import { addEntry, ensurePlaybookSchema, listEntries } from '../src/infra/db/playbook.mjs';
+import { recordRetroAutoApply } from '../src/infra/db/retro-auto-applies.mjs';
+import { saveRetroIssues } from '../src/infra/db/retro-issues.mjs';
+import { createRetro, getRetro } from '../src/infra/db/retros.mjs';
 import { addTurn, createSession, setStatus } from '../src/infra/db/sessions.mjs';
 import { createRetroRoutes } from '../web/server/retro-routes.mjs';
 import { createRoutes } from '../web/server/routes.mjs';
@@ -415,6 +418,59 @@ describe('web/server/retro-routes & web/server/routes retro/revision endpoints',
     } finally {
       db.close();
       rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it('calls repairRetro on needs_repair during GET /api/retros/:id and lists issues and auto-applies', async () => {
+    const db = createFixture();
+    try {
+      ensureLoopsSchema(db);
+      const loop = createLoopTemplate(db, { name: 'repair-loop', steps: ['a', 'b'] });
+      createSession(db, { id: 'sess-repair', title: 'Retro', engine: 'claude' });
+      const retro = createRetro(db, {
+        title: 'Needs repair retro',
+        loopId: loop.id,
+        sessionId: 'sess-repair',
+        status: 'needs_repair',
+        errors: ['Missing hard stop'],
+      });
+      saveRetroIssues(db, retro.id, [{ title: 'Timeout gap', area: 'cli', severity: 'high', loopId: loop.id }]);
+      recordRetroAutoApply(db, { retroId: retro.id, loopId: loop.id, fromRevision: 1, toRevision: 2 });
+
+      const sent = [];
+      const routes = createRetroRoutes({
+        db,
+        api: {
+          sendMessage: async (sid, prompt) => {
+            sent.push({ sid, prompt });
+            return { ok: true };
+          },
+        },
+      });
+      const call = async (method, url) => {
+        const res = makeMockRes();
+        await routes({ method, url, res, body: undefined });
+        return { status: res.status, json: JSON.parse(res.body) };
+      };
+
+      const getRes = await call('GET', `/api/retros/${retro.id}`);
+      assert.equal(getRes.status, 200);
+      assert.equal(sent.length, 1);
+      assert.equal(getRes.json.retro.status, 'running');
+      assert.equal(getRes.json.idle, false);
+      assert.equal(getRetro(db, retro.id).repairAttempts, 1);
+
+      const issuesRes = await call('GET', `/api/retros/issues?loopId=${loop.id}`);
+      assert.equal(issuesRes.status, 200);
+      assert.equal(issuesRes.json.issues.length, 1);
+      assert.equal(issuesRes.json.issues[0].title, 'Timeout gap');
+
+      const autoRes = await call('GET', `/api/retros/auto-applies?loopId=${loop.id}`);
+      assert.equal(autoRes.status, 200);
+      assert.equal(autoRes.json.autoApplies.length, 1);
+      assert.equal(autoRes.json.autoApplies[0].toRevision, 2);
+    } finally {
+      db.close();
     }
   });
 });

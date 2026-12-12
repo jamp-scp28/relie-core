@@ -7,7 +7,7 @@
  * - GET /api/loops/:id/revisions
  * - POST /api/loops/:id/restore
  */
-import { applyRetro, collectPendingRetros, collectRetro, startRetro } from '../../src/app/retro.mjs';
+import { applyRetro, collectPendingRetros, collectRetro, repairRetro, startRetro } from '../../src/app/retro.mjs';
 import {
   ensureLoopsSchema,
   getLoopTemplate,
@@ -15,7 +15,9 @@ import {
   restoreLoopRevision,
 } from '../../src/infra/db/loops.mjs';
 import { ensurePlaybookSchema, listEntries } from '../../src/infra/db/playbook.mjs';
+import { listRetroAutoApplies } from '../../src/infra/db/retro-auto-applies.mjs';
 import { listRetroDigests } from '../../src/infra/db/retro-evidence.mjs';
+import { listRetroIssues } from '../../src/infra/db/retro-issues.mjs';
 import { ensureRetrosSchema, getRetro, listRetros } from '../../src/infra/db/retros.mjs';
 import { getSession } from '../../src/infra/db/sessions.mjs';
 
@@ -234,6 +236,17 @@ async function handleGetRetro({ api, db }, [rawId]) {
       idle = true;
     }
   }
+  if (
+    retro.status === 'needs_repair' &&
+    retro.sessionId &&
+    (retro.repairAttempts ?? 0) < 1 &&
+    typeof api?.sendMessage === 'function'
+  ) {
+    retro = (await repairRetro(db, api, retro.id)) ?? retro;
+    if (retro.status === 'running') {
+      idle = false;
+    }
+  }
 
   const loop = retro.loopId != null ? safe(() => getLoopTemplate(db, retro.loopId), null) : null;
   const playbook = safe(() => loadContextPlaybook(db, retro), []);
@@ -339,9 +352,65 @@ async function handleRestoreLoopRevision({ db, body }, [rawId]) {
   return { ok: true, loop: restored, item: restored };
 }
 
+async function handleListRetroIssues({ db, url }) {
+  requireDb(db);
+  const filters = {};
+  const params = url?.searchParams;
+  if (params) {
+    const rawRetroId = params.get('retroId');
+    if (rawRetroId !== null && rawRetroId !== '') filters.retroId = parsePositiveInt(rawRetroId, 'retro');
+    const rawLoopId = params.get('loopId');
+    if (rawLoopId !== null && rawLoopId !== '') filters.loopId = parsePositiveInt(rawLoopId, 'loop');
+    const rawGoalId = params.get('goalId');
+    if (rawGoalId !== null && rawGoalId !== '') filters.goalId = parsePositiveInt(rawGoalId, 'goal');
+    const rawProject = params.get('project');
+    if (rawProject !== null && rawProject.trim() !== '') filters.project = rawProject.trim();
+    const rawArea = params.get('area');
+    if (rawArea !== null && rawArea.trim() !== '') filters.area = rawArea.trim();
+    const rawStatus = params.get('status');
+    if (rawStatus !== null && rawStatus.trim() !== '') filters.status = rawStatus.trim();
+    const rawLimit = params.get('limit');
+    if (rawLimit !== null && rawLimit !== '') {
+      const num = Number(rawLimit);
+      if (!Number.isInteger(num) || num < 0) {
+        throw httpError(400, 'Retro issue limit must be a non-negative integer');
+      }
+      filters.limit = num;
+    }
+  }
+  const issues = safe(() => listRetroIssues(db, filters), []);
+  return { issues };
+}
+
+async function handleListRetroAutoApplies({ db, url }) {
+  requireDb(db);
+  const filters = {};
+  const params = url?.searchParams;
+  if (params) {
+    const rawRetroId = params.get('retroId');
+    if (rawRetroId !== null && rawRetroId !== '') filters.retroId = parsePositiveInt(rawRetroId, 'retro');
+    const rawLoopId = params.get('loopId');
+    if (rawLoopId !== null && rawLoopId !== '') filters.loopId = parsePositiveInt(rawLoopId, 'loop');
+    const rawStatus = params.get('status');
+    if (rawStatus !== null && rawStatus.trim() !== '') filters.status = rawStatus.trim();
+    const rawLimit = params.get('limit');
+    if (rawLimit !== null && rawLimit !== '') {
+      const num = Number(rawLimit);
+      if (!Number.isInteger(num) || num < 0) {
+        throw httpError(400, 'Retro auto-apply limit must be a non-negative integer');
+      }
+      filters.limit = num;
+    }
+  }
+  const autoApplies = safe(() => listRetroAutoApplies(db, filters), []);
+  return { autoApplies };
+}
+
 export const RETRO_ROUTES = [
   ['GET', '/api/retros', handleListRetros],
   ['POST', '/api/retros', handleStartRetro],
+  ['GET', '/api/retros/issues', handleListRetroIssues],
+  ['GET', '/api/retros/auto-applies', handleListRetroAutoApplies],
   ['GET', /^\/api\/retros\/([^/]+)$/, handleGetRetro],
   ['POST', /^\/api\/retros\/([^/]+)\/apply$/, handleApplyRetro],
   ['GET', /^\/api\/loops\/([^/]+)\/revisions$/, handleListLoopRevisions],
