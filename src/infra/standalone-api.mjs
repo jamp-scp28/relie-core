@@ -3,6 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { buildBrief } from '../app/brief.mjs';
+import {
+  assembleBrainForTurn,
+  captureCorrectionIfNeeded,
+  checkBrainGatesForTool,
+  instrumentTurnContext,
+} from '../app/brain.mjs';
 import { approvePendingJobs } from '../app/goal-jobs.mjs';
 import { cycleStatus } from '../app/loop-cycles.mjs';
 import {
@@ -41,6 +47,7 @@ import {
 } from './approvals-store.mjs';
 import { createBatchRunner } from './batch-runner.mjs';
 import { getBatch as getBatchDb, listBatches as listBatchesDb } from './db/batches.mjs';
+import { listGoalFacts } from './db/goal-facts.mjs';
 import { completeTask, listTasks, takeParked, takeProposal } from './db/board.mjs';
 import {
   addGoal,
@@ -448,6 +455,42 @@ export function createStandaloneApi({
       return { behavior: 'deny', message: effectDenyReason };
     }
 
+    try {
+      const sess = getSession(db, sid);
+      const gateGoal = sess?.goalId != null ? getGoal(db, sess.goalId) : null;
+      let gateLoop = null;
+      let gateLedger = null;
+      let gateFacts = null;
+      if (gateGoal) {
+        try {
+          ensureLoopsSchema(db);
+          gateLoop = getGoalLoop(db, gateGoal.id);
+          if (gateLoop) gateLedger = getLoopLedger(db, gateGoal.id);
+        } catch {
+          // ignore
+        }
+        try {
+          gateFacts = listGoalFacts(db, gateGoal.id);
+        } catch {
+          // ignore
+        }
+      }
+      const gateResult = checkBrainGatesForTool(db, {
+        toolName: resolvedTool,
+        input: resolvedInput,
+        command,
+        goal: gateGoal,
+        loop: gateLoop,
+        ledger: gateLedger,
+        goalFacts: gateFacts,
+      });
+      if (gateResult.blocked) {
+        return { behavior: 'deny', message: gateResult.reason };
+      }
+    } catch {
+      // Fail open on brain gate errors.
+    }
+
     if (isUnattended && allowCommand && command !== null) {
       let allowed = false;
       try {
@@ -798,6 +841,35 @@ export function createStandaloneApi({
       }
     }
 
+    let prevReplyTail = '';
+    try {
+      const turns = getTurns(db, id);
+      if (Array.isArray(turns) && turns.length > 0) {
+        const lastAssistant = [...turns].reverse().find((t) => t?.role === 'assistant') ?? turns[turns.length - 1];
+        const replyText = String(lastAssistant?.text ?? lastAssistant?.reply ?? lastAssistant?.output ?? '');
+        if (replyText) prevReplyTail = replyText.slice(-800);
+      }
+    } catch {
+      prevReplyTail = '';
+    }
+
+    const resolvedBrainProject = project ?? (includeGoalContext ? goal?.project : null) ?? null;
+    const allBrainRepos = [
+      ...repos,
+      ...(includeGoalContext && goal?.repo ? [goal.repo] : []),
+    ];
+    const brainResult = assembleBrainForTurn(db, {
+      sessionId: id,
+      prompt,
+      prevReplyTail,
+      goal: includeGoalContext ? goal : null,
+      loop,
+      loopTemplate,
+      ledger,
+      project: resolvedBrainProject,
+      repos: allBrainRepos,
+    });
+
     const note = buildTurnNoteImpl({
       workspace,
       prompt,
@@ -809,10 +881,27 @@ export function createStandaloneApi({
       priorSessions,
       memoriesBlock,
       playbookBlock,
+      brainBlock: brainResult.block,
       loop,
       loopTemplate,
       includeNextSteps: true,
     });
+
+    instrumentTurnContext(db, {
+      sessionId: id,
+      goalId: goal?.id ?? null,
+      sources: {
+        brief,
+        goalContext: includeGoalContext && goal?.context ? goal.context : '',
+        goalNotes: goalNotes.map((n) => n?.data ?? n ?? '').join('\n'),
+        brain: brainResult.block,
+        memoriesLegacy: brainResult.block ? '' : memoriesBlock,
+        playbookLegacy: brainResult.block ? '' : playbookBlock,
+        totalNote: note,
+      },
+      brainInjectedCount: brainResult.injectedIds.length,
+    });
+
     return { dirs, note };
   };
 
@@ -1242,7 +1331,36 @@ export function createStandaloneApi({
         goalId: existing.goalId ?? null,
         includeGoalContext: !existing.cliId,
       });
-      const opts = { dirs: resolved.dirs, author: author || (isUnattended ? 'system' : 'human') };
+      const resolvedAuthor = author || (isUnattended ? 'system' : 'human');
+      if (resolvedAuthor === 'human') {
+        let prevPrompt = '';
+        let prevReplyTail = '';
+        let prevTurnId = null;
+        try {
+          const turns = getTurns(db, id);
+          if (Array.isArray(turns) && turns.length > 0) {
+            const lastAssistant = [...turns].reverse().find((t) => t?.role === 'assistant');
+            const lastUser = [...turns].reverse().find((t) => t?.role === 'user');
+            prevTurnId = lastAssistant?.id ?? lastUser?.id ?? null;
+            prevPrompt = String(lastUser?.text ?? lastUser?.prompt ?? '').slice(0, 600);
+            prevReplyTail = String(lastAssistant?.text ?? lastAssistant?.reply ?? '').slice(-800);
+          }
+        } catch {
+          // ignore
+        }
+        queueMicrotask(() => {
+          captureCorrectionIfNeeded(db, {
+            sessionId: id,
+            prompt,
+            prevPrompt,
+            prevReplyTail,
+            goalId: existing.goalId ?? null,
+            project: existing.project ?? null,
+            turnNId: prevTurnId,
+          });
+        });
+      }
+      const opts = { dirs: resolved.dirs, author: resolvedAuthor };
       if (queue != null) opts.queue = queue;
       if (resolved.note) opts.note = resolved.note;
       dispatchTurn(id, prompt, opts);

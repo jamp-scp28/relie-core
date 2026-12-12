@@ -1,0 +1,296 @@
+/**
+ * CLI handlers for `relie brain ...` and `relie hook --engine <claude|agy>`.
+ */
+import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { captureCorrectionIfNeeded, runBrainHook } from '../../app/brain.mjs';
+import { buildDistillPrompt } from '../../domain/brain/hooks.mjs';
+import {
+  addBrainCase,
+  addBrainItem,
+  approveBrainItem,
+  collapseLegacyKnowledge,
+  ensureBrainSchema,
+  exportBrain,
+  getTurnMetricsSummary,
+  importBrain,
+  listBrainCases,
+  listBrainItems,
+  retireBrainItem,
+  updateBrainCaseStatus,
+} from '../../infra/db/brain.mjs';
+import { CliError } from './args.mjs';
+
+function parseOptionalInt(raw, label) {
+  if (raw == null || raw === '') return null;
+  const cleaned = String(raw).trim().replace(/^#/, '');
+  if (!/^\d+$/.test(cleaned)) {
+    throw new CliError(`Invalid ${label}: ${raw}`);
+  }
+  return Number.parseInt(cleaned, 10);
+}
+
+function parseTriggersArg(values) {
+  let triggers = {};
+  if (values.triggers) {
+    try {
+      const parsed = JSON.parse(values.triggers);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        triggers = parsed;
+      }
+    } catch (err) {
+      throw new CliError(`Invalid --triggers JSON: ${err.message}`);
+    }
+  }
+  if (values.keywords) {
+    triggers.keywords = String(values.keywords)
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (values.always) {
+    triggers.always = true;
+  }
+  return triggers;
+}
+
+function formatBrainItems(items) {
+  if (!items.length) return 'No brain items found.\n';
+  return (
+    items
+      .map((i) => {
+        const scope = [
+          i.goalId != null ? `goal:#${i.goalId}` : null,
+          i.loopId != null ? `loop:#${i.loopId}` : null,
+          i.stepKey ? `step:${i.stepKey}` : null,
+          i.repo ? `repo:${i.repo}` : null,
+          i.project ? `project:${i.project}` : null,
+        ]
+          .filter(Boolean)
+          .join(' ') || 'global';
+        const body = i.body ? ` — ${i.body.slice(0, 120)}` : '';
+        return `[B#${i.id}] (${i.kind}/${i.status}) [${scope}] ${i.title}${body} (uses:${i.useCount}, ~${i.tokenEst}t)`;
+      })
+      .join('\n') + '\n'
+  );
+}
+
+function formatBrainCases(cases) {
+  if (!cases.length) return 'Brain inbox is empty.\n';
+  return (
+    cases
+      .map(
+        (c) =>
+          `[Case #${c.id}] (${c.status}, score=${c.signalScore}, ${c.category || 'steering'}) ${c.correctionText.slice(0, 140)}`,
+      )
+      .join('\n') + '\n'
+  );
+}
+
+async function readStdinText(ctx) {
+  if (typeof ctx.stdinText === 'string') return ctx.stdinText;
+  const stream = ctx.stdin ?? process.stdin;
+  if (!stream || stream.isTTY) return '';
+  const chunks = [];
+  for await (const chunk of stream) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+export async function handleBrain(db, positionals, values, json, ctx = {}) {
+  ensureBrainSchema(db);
+  const sub = positionals[1];
+
+  switch (sub) {
+    case 'list': {
+      const items = listBrainItems(db, {
+        status: values.status || undefined,
+        kind: values.kind || undefined,
+        project: values.project || undefined,
+        repo: values.repo || undefined,
+        goalId: parseOptionalInt(values.goal, 'goal id'),
+        loopId: parseOptionalInt(values.loop, 'loop id'),
+        stepKey: values.step || undefined,
+        limit: values.limit ? parseOptionalInt(values.limit, 'limit') : 200,
+      });
+      return json ? JSON.stringify(items, null, 2) + '\n' : formatBrainItems(items);
+    }
+
+    case 'add': {
+      const title = positionals.slice(2).join(' ').trim();
+      if (!title) {
+        throw new CliError(
+          'Usage: relie brain add <title> [--body <text>] [--kind rule|gotcha|postmortem|note|check|decision|reference] [--status inbox|approved] [--applies <text>] [--does-not-apply <text>] [--keywords <csv>] [--triggers <json>]',
+        );
+      }
+      const item = addBrainItem(db, {
+        title,
+        body: values.body ?? values.content ?? '',
+        kind: values.kind ?? 'rule',
+        status: values.status ?? 'approved',
+        applies: values.applies ?? '',
+        doesNotApply: values['does-not-apply'] ?? '',
+        triggers: parseTriggersArg(values),
+        project: values.project ?? null,
+        repo: values.repo ?? null,
+        goalId: parseOptionalInt(values.goal, 'goal id'),
+        loopId: parseOptionalInt(values.loop, 'loop id'),
+        stepKey: values.step ?? null,
+        sourceKind: 'manual',
+      });
+      return json
+        ? JSON.stringify(item, null, 2) + '\n'
+        : `Added [B#${item.id}] (${item.kind}/${item.status}): ${item.title}\n`;
+    }
+
+    case 'approve': {
+      const id = parseOptionalInt(positionals[2], 'brain item id');
+      if (id == null) throw new CliError('Usage: relie brain approve <id>');
+      const updated = approveBrainItem(db, id);
+      if (!updated) throw new CliError(`Brain item #${id} not found`);
+      return json
+        ? JSON.stringify(updated, null, 2) + '\n'
+        : `Approved [B#${updated.id}]: ${updated.title}\n`;
+    }
+
+    case 'retire': {
+      const id = parseOptionalInt(positionals[2], 'brain item id');
+      if (id == null) throw new CliError('Usage: relie brain retire <id> [--reason <text>]');
+      const updated = retireBrainItem(db, id, values.reason ?? null);
+      if (!updated) throw new CliError(`Brain item #${id} not found`);
+      return json
+        ? JSON.stringify(updated, null, 2) + '\n'
+        : `Retired [B#${updated.id}]: ${updated.title}\n`;
+    }
+
+    case 'inbox': {
+      const cases = listBrainCases(db, {
+        status: values.status || 'inbox',
+        limit: values.limit ? parseOptionalInt(values.limit, 'limit') : 100,
+      });
+      return json ? JSON.stringify(cases, null, 2) + '\n' : formatBrainCases(cases);
+    }
+
+    case 'log': {
+      const text = positionals.slice(2).join(' ').trim();
+      if (!text) throw new CliError('Usage: relie brain log "<correction text>" [--goal <id>] [--project <name>]');
+      const res = captureCorrectionIfNeeded(db, {
+        prompt: text,
+        goalId: parseOptionalInt(values.goal, 'goal id'),
+        project: values.project ?? null,
+      });
+      const brainCase =
+        res.brainCase ??
+        addBrainCase(db, {
+          correctionText: text,
+          goalId: parseOptionalInt(values.goal, 'goal id'),
+          project: values.project ?? null,
+          signalSource: 'manual',
+          signalScore: 1,
+          category: 'manual',
+        });
+      return json
+        ? JSON.stringify(brainCase, null, 2) + '\n'
+        : `Logged correction case #${brainCase.id} to brain inbox.\n`;
+    }
+
+    case 'dismiss': {
+      const id = parseOptionalInt(positionals[2], 'case id');
+      if (id == null) throw new CliError('Usage: relie brain dismiss <caseId>');
+      const updated = updateBrainCaseStatus(db, id, 'dismissed');
+      if (!updated) throw new CliError(`Brain case #${id} not found`);
+      return json
+        ? JSON.stringify(updated, null, 2) + '\n'
+        : `Dismissed brain case #${updated.id}.\n`;
+    }
+
+    case 'distill': {
+      const cases = listBrainCases(db, { status: 'inbox', limit: 50 });
+      const prompt = buildDistillPrompt(cases);
+      if (json) {
+        return JSON.stringify({ count: cases.length, prompt, cases }, null, 2) + '\n';
+      }
+      if (!prompt) return 'No inbox cases to distill.\n';
+      return `${prompt}\n`;
+    }
+
+    case 'collapse': {
+      const dropLegacy = Boolean(values['drop-legacy']);
+      const result = collapseLegacyKnowledge(db, { dropLegacyContent: dropLegacy });
+      return json
+        ? JSON.stringify(result, null, 2) + '\n'
+        : `Collapsed legacy knowledge into brain_items: playbook=${result.playbook}, memories=${result.memories}, postmortems=${result.postmortems}, goalRules=${result.goalRules}${result.clearedLegacy ? ' (legacy memories/postmortems cleared)' : ''}.\n`;
+    }
+
+    case 'stats': {
+      const approved = listBrainItems(db, { status: 'approved', limit: 2000 }).length;
+      const inboxItems = listBrainItems(db, { status: 'inbox', limit: 2000 }).length;
+      const retired = listBrainItems(db, { status: 'retired', limit: 2000 }).length;
+      const inboxCases = listBrainCases(db, { status: 'inbox', limit: 2000 }).length;
+      const metrics = getTurnMetricsSummary(db, 100);
+      const summary = {
+        items: { approved, inbox: inboxItems, retired },
+        inboxCases,
+        metrics,
+      };
+      if (json) return JSON.stringify(summary, null, 2) + '\n';
+      return (
+        `Brain items: ${approved} approved, ${inboxItems} inbox, ${retired} retired\n` +
+        `Correction inbox: ${inboxCases} pending case(s)\n` +
+        `Turn metrics (last ${metrics.turns} turns): avg ${metrics.avgTotalTokens} tokens/turn, avg ${metrics.avgBrainItems} brain items/turn\n`
+      );
+    }
+
+    case 'export': {
+      const payload = exportBrain(db);
+      const serialized = JSON.stringify(payload, null, 2) + '\n';
+      const outPath = positionals[2];
+      if (outPath) {
+        const target = resolve(ctx.cwd ?? process.cwd(), outPath);
+        writeFileSync(target, serialized, 'utf8');
+        return json
+          ? JSON.stringify({ ok: true, path: target, count: payload.entries.length }, null, 2) + '\n'
+          : `Exported ${payload.entries.length} approved brain item(s) to ${target}\n`;
+      }
+      return serialized;
+    }
+
+    case 'import': {
+      const inPath = positionals[2];
+      if (!inPath) throw new CliError('Usage: relie brain import <file.json>');
+      const target = resolve(ctx.cwd ?? process.cwd(), inPath);
+      const raw = readFileSync(target, 'utf8');
+      const result = importBrain(db, raw);
+      return json
+        ? JSON.stringify(result, null, 2) + '\n'
+        : `Imported ${result.imported} approved brain item(s) (${result.skipped} skipped as duplicates).\n`;
+    }
+
+    default:
+      throw new CliError(
+        'Usage: relie brain list|add|approve|retire|inbox|log|dismiss|distill|collapse|stats|export|import',
+      );
+  }
+}
+
+/**
+ * Unified hook command for Claude Code and Antigravity CLI (`agy`):
+ *   `relie hook --engine claude|agy`
+ * Reads JSON payload from stdin, runs PRE/GATE/POST brain logic, writes engine JSON to stdout.
+ * Always fails open.
+ */
+export async function handleHook(db, _positionals, values, _json, ctx = {}) {
+  const engine = String(values.engine || 'claude').trim().toLowerCase() === 'agy' ? 'agy' : 'claude';
+  const rawText = await readStdinText(ctx);
+  let parsed = {};
+  if (rawText.trim()) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = {};
+    }
+  }
+  const output = runBrainHook(db, { engine, rawInput: parsed });
+  return JSON.stringify(output) + '\n';
+}

@@ -47,6 +47,7 @@ import { getSession, getTurns, listGoalSessions, listSessions } from '../../infr
 import { CliError } from './args.mjs';
 import { handleJob } from './job-commands.mjs';
 import { handleLoop, handlePlaybook, handlePostmortem, handleRetro } from './loop-commands.mjs';
+import { handleBrain, handleHook } from './brain-commands.mjs';
 import {
   formatBatch,
   formatBatches,
@@ -85,6 +86,8 @@ export function isReadOnlyCommand(positionals, values = {}) {
   if (cmd === 'retro') return false;
   if (cmd === 'playbook') return sub === 'list';
   if (cmd === 'postmortem') return sub === 'list';
+  if (cmd === 'brain') return sub === 'list' || sub === 'inbox' || sub === 'stats' || sub === 'distill' || sub === 'export';
+  if (cmd === 'hook') return false;
   if (cmd === 'worker' || cmd === 'delegate' || cmd === 'acp') return false;
   if (
     cmd === 'goal' &&
@@ -886,6 +889,8 @@ const HANDLERS = {
   retro: handleRetro,
   playbook: handlePlaybook,
   postmortem: handlePostmortem,
+  brain: handleBrain,
+  hook: handleHook,
   worker: handleWorker,
   brief: handleBrief,
   acp: handleAcp,

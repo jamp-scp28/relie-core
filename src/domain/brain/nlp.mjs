@@ -1,0 +1,300 @@
+/**
+ * Lightweight local NLP utilities (`src/domain/brain/nlp.mjs`).
+ *
+ * Zero-dependency by default so `relie-core` preserves its strict EDR zero-dependency
+ * contract (`test/edr-guard.test.mjs`). Provides:
+ *  - English suffix normalization / lemmatization & stop-word filtering for SQLite FTS5
+ *  - Negation-scope detection (spots negated tokens following negation cues)
+ *  - Turn-N+1 correction / pushback detection
+ *  - Token estimation (~4 chars/token)
+ *
+ * If `wink-nlp` + `wink-eng-lite-web-model` are optionally installed in the host
+ * environment, `configureWinkNlp(nlpInstance)` allows plugging them in transparently.
+ */
+
+const STOP_WORDS = new Set([
+  'a', 'an', 'the', 'and', 'or', 'but', 'if', 'then', 'else', 'for', 'of', 'to',
+  'in', 'on', 'at', 'by', 'with', 'from', 'as', 'is', 'am', 'are', 'was', 'were',
+  'be', 'been', 'being', 'it', 'its', 'this', 'that', 'these', 'those', 'i', 'you',
+  'we', 'they', 'he', 'she', 'me', 'my', 'your', 'our', 'their', 'just', 'so',
+  'very', 'too', 'can', 'could', 'would', 'should', 'will', 'shall', 'may', 'might',
+  'do', 'does', 'did', 'have', 'has', 'had', 'about', 'into', 'out', 'up', 'down',
+  'please', 'ok', 'okay', 'hey', 'hi', 'hello', 'thanks', 'thank',
+]);
+
+const NEGATION_CUES = new Set([
+  'no', 'not', 'nah', 'nope', 'never', 'none', 'neither', 'nor', 'without',
+  'dont', "don't", 'doesnt', "doesn't", 'didnt', "didn't", 'wont', "won't",
+  'cant', "can't", 'cannot', 'couldnt', "couldn't", 'shouldnt', "shouldn't",
+  'isnt', "isn't", 'arent', "aren't", 'wasnt', "wasn't", 'werent', "werent'",
+  'stop', 'avoid', 'skip', 'skipped', 'wrong',
+]);
+
+const IRREGULAR_LEMMAS = new Map([
+  ['building', 'build'],
+  ['built', 'build'],
+  ['running', 'run'],
+  ['ran', 'run'],
+  ['writing', 'write'],
+  ['wrote', 'write'],
+  ['written', 'write'],
+  ['making', 'make'],
+  ['made', 'make'],
+  ['deploying', 'deploy'],
+  ['deployed', 'deploy'],
+  ['verifying', 'verify'],
+  ['verified', 'verify'],
+  ['patching', 'patch'],
+  ['patched', 'patch'],
+  ['testing', 'test'],
+  ['tested', 'test'],
+  ['failing', 'fail'],
+  ['failed', 'fail'],
+  ['skipping', 'skip'],
+  ['skipped', 'skip'],
+  ['claiming', 'claim'],
+  ['claimed', 'claim'],
+  ['guessing', 'guess'],
+  ['guessed', 'guess'],
+  ['validating', 'validate'],
+  ['validated', 'validate'],
+  ['checking', 'check'],
+  ['checked', 'check'],
+]);
+
+let externalWinkNlp = null;
+
+/**
+ * Optional hook to attach an externally loaded `wink-nlp` instance without
+ * adding npm dependencies to `relie-core`.
+ */
+export function configureWinkNlp(instance) {
+  externalWinkNlp = instance && typeof instance.readDoc === 'function' ? instance : null;
+}
+
+/** Rough token estimate (~4 chars/token). */
+export function estimateTokens(text) {
+  const s = String(text ?? '');
+  if (!s) return 0;
+  return Math.ceil(s.length / 4);
+}
+
+/** Lightweight zero-dependency English lemma/stem normalizer. */
+export function normalizeLemma(word) {
+  const w = String(word ?? '').toLowerCase().replace(/^'+|'+$/g, '');
+  if (!w) return '';
+  if (IRREGULAR_LEMMAS.has(w)) return IRREGULAR_LEMMAS.get(w);
+  if (w.length <= 3) return w;
+  if (w.endsWith('ies') && w.length > 4) return `${w.slice(0, -3)}y`;
+  if (w.endsWith('ied') && w.length > 4) return `${w.slice(0, -3)}y`;
+  if (w.endsWith('ing') && w.length > 5) {
+    const stem = w.slice(0, -3);
+    return stem.endsWith(stem.slice(-1).repeat(2)) ? stem.slice(0, -1) : stem;
+  }
+  if (w.endsWith('ed') && w.length > 4) {
+    const stem = w.slice(0, -2);
+    return stem.endsWith(stem.slice(-1).repeat(2)) ? stem.slice(0, -1) : stem;
+  }
+  if (w.endsWith('es') && w.length > 4 && /(?:s|x|z|ch|sh)es$/.test(w)) {
+    return w.slice(0, -2);
+  }
+  if (w.endsWith('s') && !w.endsWith('ss') && !w.endsWith('us') && !w.endsWith('is') && w.length > 3) {
+    return w.slice(0, -1);
+  }
+  return w;
+}
+
+/**
+ * Tokenizes and lemmatizes text, tracking negation scope.
+ * Uses attached `wink-nlp` if configured; otherwise runs the built-in zero-dep engine.
+ */
+export function tokenizeText(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) {
+    return { tokens: [], lemmas: [], negatedTokens: [], hasNegation: false, raw: '' };
+  }
+
+  if (externalWinkNlp) {
+    try {
+      const its = externalWinkNlp.its;
+      const doc = externalWinkNlp.readDoc(raw);
+      const tokens = [];
+      const lemmas = [];
+      const negatedTokens = [];
+      let hasNegation = false;
+
+      doc.tokens().each((t) => {
+        const type = t.out(its.type);
+        if (type !== 'word' && type !== 'number') return;
+        const norm = String(t.out(its.normal) ?? '').toLowerCase().trim();
+        if (!norm) return;
+        tokens.push(norm);
+        if (t.out(its.negationFlag)) {
+          hasNegation = true;
+          negatedTokens.push(norm);
+        }
+        const lemma = String(t.out(its.lemma) ?? norm).toLowerCase().trim();
+        if (lemma.length > 1 && !STOP_WORDS.has(lemma)) {
+          lemmas.push(lemma);
+        }
+      });
+
+      return { tokens, lemmas, negatedTokens, hasNegation, raw };
+    } catch {
+      // Fail open to built-in zero-dep tokenizer.
+    }
+  }
+
+  const rawParts = raw.toLowerCase().match(/[a-z0-9_']+|[.,!?;:\n]/g) ?? [];
+  const tokens = [];
+  const lemmas = [];
+  const negatedTokens = [];
+  let hasNegation = false;
+  let negWindow = 0;
+
+  for (const part of rawParts) {
+    if (/^[.,!?;:\n]$/.test(part)) {
+      negWindow = 0;
+      continue;
+    }
+    const clean = part.replace(/^'+|'+$/g, '');
+    if (!clean) continue;
+    tokens.push(clean);
+
+    if (NEGATION_CUES.has(clean)) {
+      hasNegation = true;
+      negWindow = 3;
+    } else if (negWindow > 0) {
+      negatedTokens.push(clean);
+      negWindow -= 1;
+    }
+
+    const lemma = normalizeLemma(clean);
+    if (lemma.length > 1 && !STOP_WORDS.has(lemma)) {
+      lemmas.push(lemma);
+    }
+  }
+
+  return { tokens, lemmas, negatedTokens, hasNegation, raw };
+}
+
+/**
+ * Builds a clean space-separated lemmatized string for SQLite FTS5 indexing.
+ */
+export function buildFtsText(...parts) {
+  const joined = parts
+    .flat()
+    .map((p) => (p == null ? '' : String(p).trim()))
+    .filter(Boolean)
+    .join(' ');
+  if (!joined) return '';
+  const { tokens, lemmas } = tokenizeText(joined);
+  const combined = new Set([...lemmas, ...tokens.filter((t) => t.length > 2 && !STOP_WORDS.has(t))]);
+  return Array.from(combined).join(' ');
+}
+
+/**
+ * Builds a safe SQLite FTS5 OR-query from free text.
+ * Returns `''` when no usable query terms exist.
+ */
+export function buildFtsQuery(text, maxTerms = 18) {
+  const { lemmas, tokens } = tokenizeText(text);
+  const terms = [];
+  const seen = new Set();
+  for (const t of [...lemmas, ...tokens]) {
+    const clean = t.replace(/[^a-z0-9_]/g, '');
+    if (clean.length < 2 || STOP_WORDS.has(clean) || seen.has(clean)) continue;
+    seen.add(clean);
+    terms.push(`"${clean}"`);
+    if (terms.length >= maxTerms) break;
+  }
+  return terms.join(' OR ');
+}
+
+const CORRECTION_PATTERNS = [
+  {
+    re: /^\s*(?:nah|nope|no[,.!\s]|wrong|wait[,.!\s]|hold on|stop\b)/i,
+    weight: 0.45,
+    reason: 'explicit_rejection_opener',
+    category: 'steering',
+  },
+  {
+    re: /\b(?:let'?s do it right|do it properly|do this properly|rethink|step back|from scratch|don'?t patch|stop patching|band-?aid|hacky|workaround)\b/i,
+    weight: 0.55,
+    reason: 'rethink_not_patch',
+    category: 'patching_instead_of_rethinking',
+  },
+  {
+    re: /\b(?:too shallow|being shallow|dig deeper|didn'?t check|you didn'?t verify|unverified|actually check|verify first|did you test|you guessed|stop guessing|making that up|hallucinat)\b/i,
+    weight: 0.55,
+    reason: 'shallow_or_unverified',
+    category: 'unverified_or_shallow',
+  },
+  {
+    re: /\b(?:before (?:building|coding|writing|implementing)|validate constraints|check constraints|you skipped|missed the requirement|didn'?t ask|without checking|read .* first)\b/i,
+    weight: 0.5,
+    reason: 'skipped_constraints',
+    category: 'building_before_validating',
+  },
+  {
+    re: /\b(?:that'?s not what i|not what i (?:asked|meant|wanted)|i (?:already )?told you|i said|you ignored|you forgot|why did you|instead of)\b/i,
+    weight: 0.45,
+    reason: 'misaligned_intent',
+    category: 'model_mismatch',
+  },
+  {
+    re: /\b(?:don'?t do that|never do|stop doing|always check|remember to|next time)\b/i,
+    weight: 0.35,
+    reason: 'normative_correction',
+    category: 'rule_candidate',
+  },
+];
+
+/**
+ * Detects whether turn N+1 looks like a user correction/steering pushback against turn N.
+ * Pure, fast (<2ms), zero-dependency, and local.
+ */
+export function detectCorrectionSignal({ prompt = '', prevReplyTail = '' } = {}) {
+  const text = String(prompt ?? '').trim();
+  if (!text) {
+    return { isCorrection: false, score: 0, reasons: [], category: null };
+  }
+
+  // Purely affirmative/neutral short replies should never be flagged.
+  if (/^\s*(?:yes|yep|yeah|ok|okay|sure|sounds good|go ahead|looks good|lgtm|continue|do it|ship it|thanks|thank you)[.!?\s]*$/i.test(text)) {
+    return { isCorrection: false, score: 0, reasons: [], category: null };
+  }
+
+  let score = 0;
+  const reasons = [];
+  let category = null;
+
+  for (const pat of CORRECTION_PATTERNS) {
+    if (pat.re.test(text)) {
+      score += pat.weight;
+      reasons.push(pat.reason);
+      if (!category) category = pat.category;
+    }
+  }
+
+  const { tokens, hasNegation, negatedTokens } = tokenizeText(text);
+  const hasPrevContext = String(prevReplyTail ?? '').trim().length > 0;
+
+  if (hasNegation && negatedTokens.length > 0) {
+    score += 0.2;
+    reasons.push('negation_scope');
+  }
+
+  if (hasPrevContext && hasNegation && tokens.length <= 16) {
+    score += 0.15;
+    reasons.push('short_negated_followup');
+  }
+
+  const clamped = Math.min(1, Number(score.toFixed(3)));
+  return {
+    isCorrection: clamped >= 0.45,
+    score: clamped,
+    reasons,
+    category: clamped >= 0.45 ? (category ?? 'steering') : null,
+  };
+}

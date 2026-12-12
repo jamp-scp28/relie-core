@@ -287,6 +287,7 @@ export function buildTurnNote({
   priorSessions = [],
   memoriesBlock = '',
   playbookBlock = '',
+  brainBlock = '',
   playbook = [],
   loop = null,
   loopTemplate = null,
@@ -349,7 +350,8 @@ export function buildTurnNote({
     note += `\n\nState of "${project ?? '(none)'}":\n${String(brief).trim()}`;
   }
 
-  if (memoriesBlock && String(memoriesBlock).trim() !== '') {
+  const hasBrainBlock = Boolean(brainBlock && String(brainBlock).trim() !== '');
+  if (!hasBrainBlock && memoriesBlock && String(memoriesBlock).trim() !== '') {
     note += `\n\n${String(memoriesBlock).trim()}`;
   }
 
@@ -395,21 +397,25 @@ export function buildTurnNote({
     note += `\n\n${LOOP_QUESTIONS_RULE}`;
   }
 
-  const resolvedPlaybookBlock =
-    playbookBlock && String(playbookBlock).trim() !== ''
-      ? String(playbookBlock).trim()
-      : formatPlaybookBlock(
-          selectTurnPlaybookEntries({
-            entries: playbook,
-            goal,
-            project,
-            linked,
-            loop,
-            loopTemplate,
-          }),
-        );
-  if (resolvedPlaybookBlock) {
-    note += `\n\n${resolvedPlaybookBlock}`;
+  if (hasBrainBlock) {
+    note += `\n\n${String(brainBlock).trim()}`;
+  } else {
+    const resolvedPlaybookBlock =
+      playbookBlock && String(playbookBlock).trim() !== ''
+        ? String(playbookBlock).trim()
+        : formatPlaybookBlock(
+            selectTurnPlaybookEntries({
+              entries: playbook,
+              goal,
+              project,
+              linked,
+              loop,
+              loopTemplate,
+            }),
+          );
+    if (resolvedPlaybookBlock) {
+      note += `\n\n${resolvedPlaybookBlock}`;
+    }
   }
 
   note += skillNote(workspace, prompt);

@@ -65,6 +65,9 @@ Commands:
                                          Inspect loop retrospectives, issues, and auto-applies
   playbook list|add|edit|retire          Manage playbook rules and pitfalls
   postmortem list|add|edit|evaluate|rm   Alias for playbook (writes to Playbook)
+  brain list|add|approve|retire|inbox|log|dismiss|distill|collapse|stats|export|import
+                                         Manage local learning brain, correction inbox, and portable rules
+  hook --engine <claude|agy>             Unified stdin/stdout hook adapter for Claude Code and Antigravity CLI
   worker [--once]                        Run unattended autopilot and scheduled jobs
   brief [--project <p>] [--goal <id>]    Print the agent brief
         [--only <list>] [--since <days>] [--all] [--tldr]
@@ -148,6 +151,12 @@ const CLI_OPTIONS = {
   'stack-key': { type: 'string' },
   by: { type: 'string' },
   state: { type: 'string' },
+  applies: { type: 'string' },
+  'does-not-apply': { type: 'string' },
+  keywords: { type: 'string' },
+  triggers: { type: 'string' },
+  always: { type: 'boolean', default: false },
+  'drop-legacy': { type: 'boolean', default: false },
 };
 
 /** Formats help text globally or for a specific config command. */
