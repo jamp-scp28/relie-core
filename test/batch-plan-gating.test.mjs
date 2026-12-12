@@ -98,17 +98,21 @@ describe('batches.autonomy column', () => {
 });
 
 describe('withPlan finish from plan.landing', () => {
-  it('sets finish: stack when plan.landing is stacked and handles missing or other values', () => {
+  it('sets finish: stack when plan.landing is stack and passes layers/budget', () => {
     const base = { title: 'B', tasks: [{ id: 1, wave: 1, title: 'A', prompt: 'a.mjs' }] };
+    const layers = [{ index: 1, name: 'Core', waves: [1] }];
+    const budget = { files: 5, lines: 200, generated: [] };
 
-    const stacked = withPlan(base, { expectedResult: 'Done', rows: [], landing: 'stacked' });
+    const stacked = withPlan(base, { expectedResult: 'Done', rows: [], landing: 'stack', layers, budget });
     assert.equal(stacked.finish, 'stack');
+    assert.deepEqual(stacked.layers, layers);
+    assert.deepEqual(stacked.budget, budget);
 
     // Explicit target.finish is preserved
-    const explicit = withPlan({ ...base, finish: 'pr' }, { expectedResult: 'Done', rows: [], landing: 'stacked' });
+    const explicit = withPlan({ ...base, finish: 'pr' }, { expectedResult: 'Done', rows: [], landing: 'stack' });
     assert.equal(explicit.finish, 'pr');
 
-    // Missing or non-stacked landing does not set finish: 'stack'
+    // Missing or non-stack landing does not set finish: 'stack'
     const missing = withPlan(base, { expectedResult: 'Done', rows: [] });
     assert.equal(missing.finish, undefined);
 
@@ -116,5 +120,24 @@ describe('withPlan finish from plan.landing', () => {
     assert.equal(merge.finish, undefined);
 
     assert.equal(withPlan(base, null), base);
+  });
+
+  it('refuses to draft when the plan has layerErrors', () => {
+    const db = createFixture();
+    try {
+      const badPlan = [
+        '**Layers:** 1. Core (W1)',
+        '',
+        '| Wave | Task | Owned Files | Expected Outcome | Verification |',
+        '|---|---|---|---|---|',
+        '| 1 | Task A | `a.mjs` | A works | node --test |',
+        '| 2 | Task B | `b.mjs` | B works | node --test |',
+      ].join('\n');
+      seed(db, { id: 'bad-layers', plan: badPlan });
+      const plan = listBatchPlans(db).find((p) => p.sessionId === 'bad-layers');
+      assert.throws(() => openBatchDraft(db, { id: 5, title: 'Ship' }, plan.steps), /layer/i);
+    } finally {
+      db.close();
+    }
   });
 });

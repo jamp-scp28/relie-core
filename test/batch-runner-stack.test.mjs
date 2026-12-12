@@ -7,6 +7,8 @@ import { join } from 'node:path';
 
 import { createBatchRunner, PR_OPEN_STATUS } from '../src/infra/batch-runner.mjs';
 import { getBatch } from '../src/infra/db/batches.mjs';
+import { listGoalPrs, upsertGoalPr } from '../src/infra/db/goal-prs.mjs';
+import { addGoal } from '../src/infra/db/goals.mjs';
 import { createStandaloneApi } from '../src/infra/standalone-api.mjs';
 import { createRoutes } from '../web/server/routes.mjs';
 import { createFixture } from './fixtures/schema.mjs';
@@ -404,6 +406,197 @@ describe('batch runner: stacked PRs & wave snapshots', () => {
       assert.match(res.json.resolverTask.title, /^\[Resolve & Unblock\]/);
       await waitFor(() => getBatch(db, id).status === 'completed', 10000, tasksState(db, id));
       await api.shutdown?.();
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('snapshots declared multi-wave layers on their last wave, forces stacked PRs over finish=pr, formats PR titles, and records goal_prs', async () => {
+    const { root, repo } = makeRepoWithRemote({ remoteUrl: 'https://github.com/acme/relie-core.git' });
+    const db = createFixture();
+    try {
+      const goalId = addGoal(db, { title: 'ENG-77 Multi-layer rollout', project: 'relie-core' });
+      const ghCalls = [];
+      let nextPr = 300;
+      const gh = async (cwd, args) => {
+        ghCalls.push({ cwd, args });
+        if (args[0] === 'pr' && args[1] === 'list') return { stdout: '[]', stderr: '' };
+        if (args[0] === 'pr' && args[1] === 'create') {
+          const num = nextPr++;
+          return { stdout: `https://github.com/acme/relie-core/pull/${num}`, stderr: '' };
+        }
+        throw new Error(`unexpected gh ${args.join(' ')}`);
+      };
+
+      const br = createBatchRunner({ db, runner: waveRunner, workspace: repo, gh });
+      const { id } = await br.startBatch({
+        goalId,
+        title: 'ENG-77 Rollout',
+        branch: 'feature/ENG-77-rollout',
+        finish: 'pr',
+        layers: [
+          { index: 1, name: 'Core', waves: [1] },
+          { index: 2, name: 'UI', waves: [2, 3] },
+        ],
+        tasks: [
+          { title: 'W1 Task', prompt: 'core-w1', wave: 1 },
+          { title: 'W2 Task', prompt: 'ui-w2', wave: 2 },
+          { title: 'W3 Task', prompt: 'ui-w3', wave: 3 },
+        ],
+      });
+
+      const completed = await waitFor(
+        () => {
+          const b = getBatch(db, id);
+          return b.status === 'completed' ? b : null;
+        },
+        10000,
+        tasksState(db, id),
+      );
+
+      assert.equal(completed.layers.length, 2);
+      assert.equal(completed.layers[0].branch, 'feature/ENG-77-rollout-l1');
+      assert.equal(completed.layers[0].base, 'main');
+      assert.equal(completed.layers[1].branch, 'feature/ENG-77-rollout-l2');
+      assert.equal(completed.layers[1].base, 'feature/ENG-77-rollout-l1');
+
+      const l1Files = git(repo, 'ls-tree', '-r', '--name-only', 'feature/ENG-77-rollout-l1').split(/\r?\n/);
+      assert.ok(l1Files.includes('core-w1.txt'));
+      assert.equal(l1Files.includes('ui-w2.txt'), false);
+
+      const l2Files = git(repo, 'ls-tree', '-r', '--name-only', 'feature/ENG-77-rollout-l2').split(/\r?\n/);
+      assert.ok(l2Files.includes('ui-w2.txt'));
+      assert.ok(l2Files.includes('ui-w3.txt'));
+
+      const landed = await br.landBatch(id);
+      assert.equal(landed.batch.status, PR_OPEN_STATUS);
+
+      const creates = ghCalls.filter((c) => c.args[1] === 'create');
+      assert.equal(creates.length, 2);
+      assert.equal(creates[0].args[creates[0].args.indexOf('--title') + 1], 'ENG-77 Rollout (1/2): Core');
+      assert.equal(creates[1].args[creates[1].args.indexOf('--title') + 1], 'ENG-77 Rollout (2/2): UI');
+
+      const goalPrs = listGoalPrs(db, goalId);
+      assert.equal(goalPrs.length, 2);
+      assert.deepEqual(
+        goalPrs.map((p) => ({
+          branch: p.branch,
+          base: p.base,
+          ticket: p.ticket,
+          stackKey: p.stackKey,
+          layerIndex: p.layerIndex,
+          layerCount: p.layerCount,
+          layerName: p.layerName,
+          state: p.state,
+        })),
+        [
+          {
+            branch: 'feature/ENG-77-rollout-l1',
+            base: 'main',
+            ticket: 'ENG-77',
+            stackKey: 'feature/ENG-77-rollout',
+            layerIndex: 1,
+            layerCount: 2,
+            layerName: 'Core',
+            state: 'open',
+          },
+          {
+            branch: 'feature/ENG-77-rollout-l2',
+            base: 'feature/ENG-77-rollout-l1',
+            ticket: 'ENG-77',
+            stackKey: 'feature/ENG-77-rollout',
+            layerIndex: 2,
+            layerCount: 2,
+            layerName: 'UI',
+            state: 'open',
+          },
+        ],
+      );
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses to open a PR when mayOpenPr disallows it, adds a goal note naming the existing PR, and hands back', async () => {
+    const { root, repo } = makeRepoWithRemote({ remoteUrl: 'https://github.com/acme/relie-core.git' });
+    const db = createFixture();
+    try {
+      const goalId = addGoal(db, { title: 'ENG-88 Single PR gate', project: 'relie-core' });
+      const repoName = 'repo';
+      upsertGoalPr(db, goalId, {
+        repo: repoName,
+        ticket: 'ENG-88',
+        branch: 'feature/ENG-88-existing',
+        base: 'main',
+        number: 77,
+        url: 'https://github.com/acme/relie-core/pull/77',
+        state: 'open',
+      });
+
+      let ghCalled = false;
+      const gh = async () => {
+        ghCalled = true;
+        return { stdout: '', stderr: '' };
+      };
+      const br = createBatchRunner({ db, runner: waveRunner, workspace: repo, gh });
+      const { id } = await br.startBatch({
+        goalId,
+        title: 'ENG-88 Duplicate PR',
+        branch: 'feature/ENG-88-new',
+        finish: 'pr',
+        tasks: [{ title: 'Work', prompt: 'work-file', wave: 1 }],
+      });
+
+      await waitFor(() => getBatch(db, id).status === 'completed', 10000, tasksState(db, id));
+      await assert.rejects(() => br.openPullRequest(id), /PR already open.*pull\/77/i);
+      assert.equal(ghCalled, false);
+
+      const notes = db.prepare("SELECT data FROM goal_events WHERE goal_id = ?1 AND kind = 'note'").all(goalId);
+      assert.ok(notes.some((n) => n.data.includes('https://github.com/acme/relie-core/pull/77')));
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks a task with plan_deviation and records a plan_deviation goal event when diff violates ownedFiles or budget', async () => {
+    const { root, repo } = makeRepoWithRemote({ remoteUrl: false });
+    const db = createFixture();
+    try {
+      const goalId = addGoal(db, { title: 'ENG-99 Diff check', project: 'relie-core' });
+      const devRunner = {
+        send: async (_sid, _prompt, opts) => {
+          writeFileSync(join(opts.cwd, 'unowned.txt'), 'oops\n');
+          return { status: 'idle', code: 0, stopped: false };
+        },
+        stop: () => true,
+      };
+      const br = createBatchRunner({ db, runner: devRunner, workspace: repo });
+      const { id } = await br.startBatch({
+        goalId,
+        title: 'ENG-99 Deviation',
+        branch: 'feature/ENG-99-dev',
+        budget: { files: 5, lines: 100, generated: [] },
+        tasks: [{ title: 'Allowed only', prompt: 'do work', wave: 1, ownedFiles: ['allowed.txt'] }],
+      });
+
+      const blocked = await waitFor(
+        () => {
+          const b = getBatch(db, id);
+          return b.status === 'blocked' ? b : null;
+        },
+        10000,
+        tasksState(db, id),
+      );
+
+      assert.equal(blocked.tasks[0].status, 'blocked');
+      assert.match(blocked.tasks[0].error, /^plan_deviation:.*unowned\.txt/);
+
+      const events = db.prepare("SELECT data FROM goal_events WHERE goal_id = ?1 AND kind = 'plan_deviation'").all(goalId);
+      assert.equal(events.length, 1);
+      assert.match(events[0].data, /^plan_deviation:.*unowned\.txt/);
     } finally {
       db.close();
       rmSync(root, { recursive: true, force: true });

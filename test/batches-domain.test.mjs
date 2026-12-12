@@ -334,4 +334,42 @@ describe('domain/batches: layerBranchName & stackLayout', () => {
     assert.deepEqual(stackLayout({ baseBranch: 'main', integrationBranch: '', tasks: [{ wave: 1 }] }), []);
     assert.deepEqual(stackLayout({ baseBranch: 'main', integrationBranch: 'feature/x', tasks: [] }), []);
   });
+
+  it('groups waves by declared layers using ${int}-l${n} and skips layers with only skipped tasks', () => {
+    assert.deepEqual(
+      stackLayout({
+        baseBranch: 'main',
+        integrationBranch: 'feature/ENG-42-layers',
+        layers: [
+          { index: 1, name: 'Core', waves: [1] },
+          { index: 2, name: 'Skipped Layer', waves: [2] },
+          { index: 3, name: 'UI', waves: [3, 4] },
+        ],
+        tasks: [
+          { wave: 1, status: 'done' },
+          { wave: 2, status: 'skipped' },
+          { wave: 3, status: 'queued' },
+          { wave: 4, status: 'queued' },
+        ],
+      }),
+      [
+        {
+          index: 1,
+          name: 'Core',
+          waves: [1],
+          wave: 1,
+          branch: 'feature/ENG-42-layers-l1',
+          base: 'main',
+        },
+        {
+          index: 3,
+          name: 'UI',
+          waves: [3, 4],
+          wave: 4,
+          branch: 'feature/ENG-42-layers-l3',
+          base: 'feature/ENG-42-layers-l1',
+        },
+      ],
+    );
+  });
 });
