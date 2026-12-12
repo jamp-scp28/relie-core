@@ -1,0 +1,306 @@
+/**
+ * Swappable brain detector behind `decide(context, candidates, opts) -> { items, confidence, stats }`.
+ *
+ * Pass 1: deterministic scope / always / keyword / tool / path triggers (<1ms).
+ * Pass 2: wink-nlp lemma overlap + SQLite FTS5 BM25 scores + `does_not_apply` penalty (<5ms).
+ * Ranking: relevance * log2(2 + evidenceCount) * recencyDecay(updatedAt).
+ * Session dedup: skips entries already injected in this session unless `triggers.repeat === true`.
+ * Fail-open: any unexpected error returns `{ items: [], confidence: 0 }`.
+ */
+import { estimateTokens, tokenizeText } from './nlp.mjs';
+
+export const DEFAULT_BRAIN_TOKEN_BUDGET = 600;
+export const DEFAULT_MAX_TRIGGERED = 4;
+
+const APPROVED_STATUSES = new Set(['active', 'approved']);
+
+export function isApprovedStatus(status) {
+  return APPROVED_STATUSES.has(String(status ?? '').trim().toLowerCase());
+}
+
+export function parseTriggers(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string') return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function recencyDecay(updatedAt, nowMs) {
+  if (!updatedAt) return 0.85;
+  const ts = Date.parse(updatedAt);
+  if (!Number.isFinite(ts)) return 0.85;
+  const ageDays = Math.max(0, (nowMs - ts) / 86_400_000);
+  // Half-life ~90 days, floor at 0.55 so durable rules never vanish.
+  return Math.max(0.55, Math.pow(0.5, ageDays / 90));
+}
+
+function jaccardOverlap(lemmasA, lemmasB) {
+  if (!lemmasA.length || !lemmasB.length) return 0;
+  const setA = new Set(lemmasA);
+  let hits = 0;
+  const seenB = new Set();
+  for (const l of lemmasB) {
+    if (seenB.has(l)) continue;
+    seenB.add(l);
+    if (setA.has(l)) hits += 1;
+  }
+  return hits / Math.max(1, Math.min(setA.size, seenB.size));
+}
+
+function scopeMatches(entry, ctx) {
+  // Enforce strict constraints first: if an entry is pinned to a step, goal, loop, repo, or project,
+  // it must NOT leak into a different scope.
+  if (entry.stepKey) {
+    if (!ctx.stepKey || entry.stepKey !== ctx.stepKey) {
+      return { matched: false, tier: 'other', bonus: 0, reason: null };
+    }
+  }
+  if (entry.goalId != null) {
+    if (ctx.goalId == null || Number(entry.goalId) !== Number(ctx.goalId)) {
+      return { matched: false, tier: 'other', bonus: 0, reason: null };
+    }
+  }
+  if (entry.loopId != null) {
+    if (ctx.loopId == null || Number(entry.loopId) !== Number(ctx.loopId)) {
+      return { matched: false, tier: 'other', bonus: 0, reason: null };
+    }
+  }
+  const repoSet = new Set(
+    [ctx.repo, ...(Array.isArray(ctx.repos) ? ctx.repos : [])]
+      .map((r) => (typeof r === 'string' ? r.trim().toLowerCase() : ''))
+      .filter(Boolean),
+  );
+  if (entry.repo) {
+    if (!repoSet.has(entry.repo.trim().toLowerCase())) {
+      return { matched: false, tier: 'other', bonus: 0, reason: null };
+    }
+  }
+  if (entry.project) {
+    if (!ctx.project || entry.project.trim().toLowerCase() !== String(ctx.project).trim().toLowerCase()) {
+      return { matched: false, tier: 'other', bonus: 0, reason: null };
+    }
+  }
+
+  if (entry.stepKey) return { matched: true, tier: 'scoped', bonus: 0.65, reason: 'scope:step' };
+  if (entry.goalId != null) return { matched: true, tier: 'scoped', bonus: 0.6, reason: 'scope:goal' };
+  if (entry.loopId != null) return { matched: true, tier: 'scoped', bonus: 0.5, reason: 'scope:loop' };
+  if (entry.repo) return { matched: true, tier: 'scoped', bonus: 0.45, reason: 'scope:repo' };
+  if (entry.project) return { matched: true, tier: 'scoped', bonus: 0.35, reason: 'scope:project' };
+  return { matched: true, tier: 'global', bonus: 0.15, reason: 'scope:global' };
+}
+
+function matchDeterministicTriggers(triggers, queryText, promptTokens) {
+  const reasons = [];
+  let score = 0;
+
+  if (triggers.always === true) {
+    return { core: true, score: 1.0, reasons: ['trigger:always'] };
+  }
+
+  if (Array.isArray(triggers.keywords) && triggers.keywords.length > 0) {
+    const lower = queryText.toLowerCase();
+    for (const kw of triggers.keywords) {
+      const k = String(kw ?? '').trim().toLowerCase();
+      if (!k) continue;
+      if (lower.includes(k) || promptTokens.has(k)) {
+        score = Math.max(score, 0.75);
+        reasons.push(`keyword:${k}`);
+      }
+    }
+  }
+
+  if (Array.isArray(triggers.pathGlobs) && triggers.pathGlobs.length > 0) {
+    const lower = queryText.toLowerCase();
+    for (const g of triggers.pathGlobs) {
+      const fragment = String(g ?? '').replace(/[*?]/g, '').trim().toLowerCase();
+      if (fragment && lower.includes(fragment)) {
+        score = Math.max(score, 0.7);
+        reasons.push(`path:${fragment}`);
+      }
+    }
+  }
+
+  return { core: false, score, reasons };
+}
+
+/**
+ * Evaluates candidate approved brain entries against turn context and returns
+ * ranked, deduplicated, token-budgeted items to inject.
+ *
+ * @param {object} context
+ * @param {Array<object>} candidates
+ * @param {{ ftsScores?: Map<number, number>, scorer?: Function, nowMs?: number }} [opts]
+ */
+export function decide(context = {}, candidates = [], opts = {}) {
+  try {
+    if (!Array.isArray(candidates) || candidates.length === 0) {
+      return { items: [], confidence: 0, stats: { evaluated: 0, skippedDedup: 0, budgetTokens: context.tokenBudget ?? DEFAULT_BRAIN_TOKEN_BUDGET } };
+    }
+
+    // Allow custom swappable detector override.
+    if (typeof opts.scorer === 'function') {
+      return opts.scorer(context, candidates, opts);
+    }
+
+    const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+    const tokenBudget =
+      Number.isFinite(context.tokenBudget) && context.tokenBudget > 0
+        ? context.tokenBudget
+        : DEFAULT_BRAIN_TOKEN_BUDGET;
+    const maxTriggered =
+      Number.isFinite(context.maxTriggered) && context.maxTriggered > 0
+        ? context.maxTriggered
+        : DEFAULT_MAX_TRIGGERED;
+
+    const alreadyInjected = new Set(
+      Array.isArray(context.alreadyInjectedIds)
+        ? context.alreadyInjectedIds.map((id) => Number(id))
+        : context.alreadyInjectedIds instanceof Set
+          ? [...context.alreadyInjectedIds].map((id) => Number(id))
+          : [],
+    );
+
+    const queryText = [context.prompt ?? '', context.prevReplyTail ?? '']
+      .map((s) => String(s).trim())
+      .filter(Boolean)
+      .join('\n');
+    const queryTok = tokenizeText(queryText);
+    const queryTokenSet = new Set([...queryTok.tokens, ...queryTok.lemmas]);
+    const ftsScores = opts.ftsScores instanceof Map ? opts.ftsScores : new Map();
+
+    const coreItems = [];
+    const scopedItems = [];
+    const triggeredItems = [];
+    let skippedDedup = 0;
+
+    for (const raw of candidates) {
+      if (!raw || !isApprovedStatus(raw.status)) continue;
+      // Deterministic gates (`kind === 'check'`) run in gates.mjs, unless explicitly marked always/injectable.
+      const triggers = parseTriggers(raw.triggers ?? raw.triggersJson ?? raw.triggers_json);
+      if (raw.kind === 'check' && triggers.inject !== true) continue;
+
+      const id = Number(raw.id);
+      if (alreadyInjected.has(id) && triggers.repeat !== true) {
+        skippedDedup += 1;
+        continue;
+      }
+
+      const scope = scopeMatches(raw, context);
+      if (!scope.matched) continue;
+
+      const det = matchDeterministicTriggers(triggers, queryText, queryTokenSet);
+      const reasons = [...det.reasons];
+      if (scope.reason) reasons.push(scope.reason);
+
+      const appliesText = [raw.applies ?? '', raw.title ?? '', raw.body ?? ''].filter(Boolean).join(' ');
+      const appliesTok = tokenizeText(appliesText);
+      const overlap = jaccardOverlap(queryTok.lemmas, appliesTok.lemmas);
+
+      const ftsNorm = ftsScores.has(id) ? Math.min(1, Math.max(0, Number(ftsScores.get(id)))) : 0;
+      if (ftsNorm > 0) reasons.push(`fts:${ftsNorm.toFixed(2)}`);
+      if (overlap >= 0.25) reasons.push(`nlp:${overlap.toFixed(2)}`);
+
+      // Negative example penalty (`does_not_apply`).
+      let negativePenalty = 0;
+      if (raw.doesNotApply || raw.does_not_apply) {
+        const negTok = tokenizeText(raw.doesNotApply ?? raw.does_not_apply);
+        const negOverlap = jaccardOverlap(queryTok.lemmas, negTok.lemmas);
+        if (negOverlap >= 0.4) {
+          negativePenalty = negOverlap * 0.6;
+          reasons.push(`neg_penalty:${negOverlap.toFixed(2)}`);
+        }
+      }
+
+      const semanticScore = Math.max(ftsNorm * 0.85, overlap * 0.8);
+      const rawRelevance = Math.max(0, Math.max(det.score, semanticScore) + (det.core ? 0 : scope.bonus * 0.35) - negativePenalty);
+
+      const evidenceCount = Math.max(1, Number(raw.evidenceCount ?? raw.evidence_count ?? 1));
+      const evidenceFactor = Math.log2(2 + evidenceCount);
+      const decay = recencyDecay(raw.updatedAt ?? raw.updated_at, nowMs);
+      const finalScore = Number((rawRelevance * evidenceFactor * decay).toFixed(4));
+
+      const tokenEst =
+        Number(raw.tokenEst ?? raw.token_est) > 0
+          ? Number(raw.tokenEst ?? raw.token_est)
+          : estimateTokens(`${raw.title ?? ''}: ${raw.body ?? ''}`) + 10;
+
+      const scored = {
+        ...raw,
+        id,
+        triggers,
+        score: finalScore,
+        relevance: Number(rawRelevance.toFixed(4)),
+        triggerReason: reasons.join(', ') || 'matched',
+        tokenEst,
+      };
+
+      if (det.core) {
+        coreItems.push(scored);
+      } else if (scope.tier === 'scoped' && (raw.stepKey || raw.goalId != null || raw.loopId != null || raw.repo)) {
+        // Active goal/loop/step items qualify even on short follow-up prompts, as long as not strongly penalized.
+        if (negativePenalty < 0.35) {
+          scopedItems.push(scored);
+        }
+      } else if (det.score > 0 || semanticScore >= 0.22) {
+        if (rawRelevance >= 0.2) {
+          triggeredItems.push(scored);
+        }
+      }
+    }
+
+    const byScoreDesc = (a, b) => b.score - a.score || a.id - b.id;
+    coreItems.sort(byScoreDesc);
+    scopedItems.sort(byScoreDesc);
+    triggeredItems.sort(byScoreDesc);
+
+    const selected = [];
+    let usedTokens = 0;
+    const seen = new Set();
+
+    const tryAdd = (item) => {
+      if (seen.has(item.id)) return false;
+      if (usedTokens + item.tokenEst > tokenBudget && selected.length > 0) return false;
+      seen.add(item.id);
+      selected.push(item);
+      usedTokens += item.tokenEst;
+      return true;
+    };
+
+    for (const item of coreItems) tryAdd(item);
+    for (const item of scopedItems) tryAdd(item);
+    let trigCount = 0;
+    for (const item of triggeredItems) {
+      if (trigCount >= maxTriggered) break;
+      if (tryAdd(item)) trigCount += 1;
+    }
+
+    const confidence =
+      selected.length > 0
+        ? Number(Math.min(1, selected.reduce((acc, i) => acc + i.relevance, 0) / selected.length).toFixed(3))
+        : 0;
+
+    return {
+      items: selected,
+      confidence,
+      stats: {
+        evaluated: candidates.length,
+        selected: selected.length,
+        skippedDedup,
+        usedTokens,
+        budgetTokens: tokenBudget,
+      },
+    };
+  } catch (err) {
+    // Fail open: never block a turn on brain errors.
+    return {
+      items: [],
+      confidence: 0,
+      stats: { error: err?.message ?? String(err) },
+    };
+  }
+}

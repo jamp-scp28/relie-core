@@ -1,0 +1,830 @@
+/**
+ * Unified Learning Brain SQLite store (`src/infra/db/brain.mjs`).
+ *
+ * Tables (all idempotent, preserving `PRAGMA user_version`):
+ *  - `brain_items`: single typed, scoped knowledge store
+ *      kind   : gotcha | rule | postmortem | note | check | decision | reference
+ *      status : inbox | approved | retired
+ *      scope  : global | project | repo | goal | loop | step
+ *  - `brain_items_fts`: SQLite FTS5 virtual table (lemmatized via wink-nlp) for <5ms BM25 lookup
+ *  - `brain_cases`: turn-N+1 correction inbox (strictly local, never exported)
+ *  - `brain_injections`: per-session injection telemetry & once-per-session dedup
+ *  - `brain_turn_metrics`: per-turn token instrumentation by context source
+ *  - `brain_meta`: migration & state metadata
+ *
+ * NEVER drops or modifies `goals`, `sessions`, `turns`, or `loop_*` work tables.
+ */
+import { buildFtsQuery, buildFtsText, estimateTokens } from '../../domain/brain/nlp.mjs';
+import { parseTriggers } from '../../domain/brain/decide.mjs';
+import { buildPortableExport, parsePortableImport } from '../../domain/brain/hooks.mjs';
+
+export const BRAIN_KINDS = Object.freeze([
+  'gotcha',
+  'rule',
+  'postmortem',
+  'note',
+  'check',
+  'decision',
+  'reference',
+]);
+
+export const BRAIN_STATUSES = Object.freeze(['inbox', 'approved', 'retired']);
+
+const VALID_KINDS = new Set(BRAIN_KINDS);
+const VALID_STATUSES = new Set(BRAIN_STATUSES);
+
+const ITEM_COLUMNS =
+  'id, goal_id, loop_id, project, repo, step_key, kind, title, body, applies, does_not_apply, ' +
+  'triggers_json, check_id, status, evidence_count, use_count, last_used_at, token_est, ' +
+  'source_kind, source_ref, retired_at, retired_reason, created_at, updated_at';
+
+function normalizeOptional(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function normalizeOptionalInt(value, label) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isInteger(num)) {
+    throw new Error(`Brain ${label} must be an integer`);
+  }
+  return num;
+}
+
+function normalizeKind(raw) {
+  const k = normalizeOptional(String(raw ?? 'rule')).toLowerCase();
+  if (k === 'pitfall') return 'gotcha';
+  if (k === 'lesson') return 'rule';
+  if (!VALID_KINDS.has(k)) {
+    throw new Error(`Invalid brain kind "${raw}": expected one of ${BRAIN_KINDS.join(', ')}`);
+  }
+  return k;
+}
+
+function normalizeStatus(raw) {
+  const s = normalizeOptional(String(raw ?? 'approved')).toLowerCase();
+  if (s === 'active') return 'approved';
+  if (s === 'archived') return 'retired';
+  if (!VALID_STATUSES.has(s)) {
+    throw new Error(`Invalid brain status "${raw}": expected one of ${BRAIN_STATUSES.join(', ')}`);
+  }
+  return s;
+}
+
+function serializeTriggers(raw) {
+  if (!raw) return '{}';
+  if (typeof raw === 'string') {
+    const parsed = parseTriggers(raw);
+    return JSON.stringify(parsed);
+  }
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    return JSON.stringify(raw);
+  }
+  return '{}';
+}
+
+function itemFromRow(row) {
+  if (!row) return null;
+  const triggers = parseTriggers(row.triggers_json);
+  return {
+    id: Number(row.id),
+    goalId: row.goal_id == null ? null : Number(row.goal_id),
+    loopId: row.loop_id == null ? null : Number(row.loop_id),
+    project: row.project ?? null,
+    repo: row.repo ?? null,
+    stepKey: row.step_key ?? null,
+    kind: row.kind,
+    title: row.title,
+    body: row.body ?? '',
+    applies: row.applies ?? '',
+    doesNotApply: row.does_not_apply ?? '',
+    triggers,
+    triggersJson: row.triggers_json ?? '{}',
+    checkId: row.check_id ?? null,
+    status: row.status,
+    evidenceCount: Number(row.evidence_count ?? 1),
+    useCount: Number(row.use_count ?? 0),
+    lastUsedAt: row.last_used_at ?? null,
+    tokenEst: Number(row.token_est ?? 0),
+    sourceKind: row.source_kind ?? 'manual',
+    sourceRef: row.source_ref ?? null,
+    retiredAt: row.retired_at ?? null,
+    retiredReason: row.retired_reason ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function caseFromRow(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    sessionId: row.session_id ?? null,
+    goalId: row.goal_id == null ? null : Number(row.goal_id),
+    loopId: row.loop_id == null ? null : Number(row.loop_id),
+    stepKey: row.step_key ?? null,
+    project: row.project ?? null,
+    turnNId: row.turn_n_id == null ? null : Number(row.turn_n_id),
+    turnN1Id: row.turn_n1_id == null ? null : Number(row.turn_n1_id),
+    signalSource: row.signal_source,
+    signalScore: Number(row.signal_score ?? 0),
+    category: row.category ?? null,
+    reasons: (() => {
+      try {
+        return JSON.parse(row.reasons_json || '[]');
+      } catch {
+        return [];
+      }
+    })(),
+    promptNExcerpt: row.prompt_n_excerpt ?? '',
+    replyNExcerpt: row.reply_n_excerpt ?? '',
+    correctionText: row.correction_text ?? '',
+    status: row.status,
+    promotedItemId: row.promoted_item_id == null ? null : Number(row.promoted_item_id),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function tableExists(db, name) {
+  const row = db
+    .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1")
+    .get(name);
+  return Boolean(row);
+}
+
+/**
+ * Ensures all learning brain tables and indexes exist.
+ * Idempotent and safe on fresh or existing databases.
+ */
+export function ensureBrainSchema(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS brain_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      goal_id INTEGER,
+      loop_id INTEGER,
+      project TEXT,
+      repo TEXT,
+      step_key TEXT,
+      kind TEXT NOT NULL DEFAULT 'rule'
+        CHECK (kind IN ('gotcha', 'rule', 'postmortem', 'note', 'check', 'decision', 'reference')),
+      title TEXT NOT NULL,
+      body TEXT NOT NULL DEFAULT '',
+      applies TEXT NOT NULL DEFAULT '',
+      does_not_apply TEXT NOT NULL DEFAULT '',
+      triggers_json TEXT NOT NULL DEFAULT '{}',
+      check_id TEXT,
+      status TEXT NOT NULL DEFAULT 'approved'
+        CHECK (status IN ('inbox', 'approved', 'retired')),
+      evidence_count INTEGER NOT NULL DEFAULT 1,
+      use_count INTEGER NOT NULL DEFAULT 0,
+      last_used_at TEXT,
+      token_est INTEGER NOT NULL DEFAULT 0,
+      source_kind TEXT NOT NULL DEFAULT 'manual',
+      source_ref TEXT,
+      retired_at TEXT,
+      retired_reason TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS brain_items_status_updated
+      ON brain_items(status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS brain_items_scope
+      ON brain_items(project, repo, goal_id, loop_id, step_key);
+    CREATE INDEX IF NOT EXISTS brain_items_kind_status
+      ON brain_items(kind, status);
+    CREATE UNIQUE INDEX IF NOT EXISTS brain_items_source_ref
+      ON brain_items(source_kind, source_ref)
+      WHERE source_ref IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS brain_cases (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT,
+      goal_id INTEGER,
+      loop_id INTEGER,
+      step_key TEXT,
+      project TEXT,
+      turn_n_id INTEGER,
+      turn_n1_id INTEGER,
+      signal_source TEXT NOT NULL DEFAULT 'wink_heuristic',
+      signal_score REAL NOT NULL DEFAULT 0,
+      category TEXT,
+      reasons_json TEXT NOT NULL DEFAULT '[]',
+      prompt_n_excerpt TEXT NOT NULL DEFAULT '',
+      reply_n_excerpt TEXT NOT NULL DEFAULT '',
+      correction_text TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'inbox'
+        CHECK (status IN ('inbox', 'distilled', 'dismissed')),
+      promoted_item_id INTEGER,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS brain_cases_status_created
+      ON brain_cases(status, created_at DESC);
+    CREATE INDEX IF NOT EXISTS brain_cases_session
+      ON brain_cases(session_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS brain_injections (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL,
+      turn_id INTEGER,
+      item_id INTEGER NOT NULL,
+      score REAL NOT NULL DEFAULT 0,
+      trigger_reason TEXT NOT NULL DEFAULT '',
+      token_est INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS brain_injections_session
+      ON brain_injections(session_id, item_id);
+
+    CREATE TABLE IF NOT EXISTS brain_turn_metrics (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT,
+      goal_id INTEGER,
+      total_tokens INTEGER NOT NULL DEFAULT 0,
+      by_source_json TEXT NOT NULL DEFAULT '{}',
+      brain_injected_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS brain_turn_metrics_created
+      ON brain_turn_metrics(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS brain_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+  `);
+
+  // FTS5 virtual table for fast BM25 search over lemmatized text.
+  try {
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS brain_items_fts USING fts5(
+        item_id UNINDEXED,
+        search_text
+      );
+    `);
+  } catch {
+    // Fail open if SQLite build lacks FTS5; decide() still works via wink-nlp overlap.
+  }
+}
+
+export function syncBrainItemFts(db, item) {
+  if (!item || item.id == null) return;
+  try {
+    const triggers = parseTriggers(item.triggers ?? item.triggersJson);
+    const kwText = Array.isArray(triggers.keywords) ? triggers.keywords.join(' ') : '';
+    const searchText = buildFtsText(item.title, item.body, item.applies, kwText);
+    db.prepare('DELETE FROM brain_items_fts WHERE item_id = ?1').run(String(item.id));
+    if (searchText) {
+      db.prepare('INSERT INTO brain_items_fts (item_id, search_text) VALUES (?1, ?2)').run(
+        String(item.id),
+        searchText,
+      );
+    }
+  } catch {
+    // Fail open if FTS5 is unavailable.
+  }
+}
+
+export function rebuildBrainFts(db) {
+  ensureBrainSchema(db);
+  try {
+    db.exec('DELETE FROM brain_items_fts');
+    const rows = db.prepare(`SELECT ${ITEM_COLUMNS} FROM brain_items`).all();
+    for (const row of rows) {
+      syncBrainItemFts(db, itemFromRow(row));
+    }
+  } catch {
+    // Fail open.
+  }
+}
+
+/**
+ * Searches `brain_items_fts` with BM25 and returns a `Map<itemId, normalizedScore (0..1]>`.
+ */
+export function searchBrainFts(db, text, limit = 25) {
+  const scores = new Map();
+  const query = buildFtsQuery(text);
+  if (!query) return scores;
+  try {
+    const rows = db
+      .prepare(
+        `SELECT item_id, bm25(brain_items_fts) AS rank
+         FROM brain_items_fts
+         WHERE brain_items_fts MATCH ?1
+         ORDER BY rank ASC
+         LIMIT ?2`,
+      )
+      .all(query, limit);
+    if (rows.length === 0) return scores;
+    // SQLite bm25() returns negative numbers where more negative = better match.
+    const magnitudes = rows.map((r) => Math.abs(Number(r.rank ?? 0)));
+    const maxMag = Math.max(0.0001, ...magnitudes);
+    for (let i = 0; i < rows.length; i += 1) {
+      const id = Number(rows[i].item_id);
+      if (!Number.isInteger(id)) continue;
+      // Scale to [0.35, 1.0] based on relative BM25 strength.
+      const norm = 0.35 + 0.65 * (magnitudes[i] / maxMag);
+      scores.set(id, Number(norm.toFixed(4)));
+    }
+  } catch {
+    // Fail open on malformed FTS query or missing FTS5.
+  }
+  return scores;
+}
+
+/**
+ * Adds a typed, scoped item to `brain_items` and syncs its FTS index.
+ */
+export function addBrainItem(db, input = {}) {
+  ensureBrainSchema(db);
+  const now = input.now ?? new Date().toISOString();
+  const kind = normalizeKind(input.kind ?? 'rule');
+  const status = normalizeStatus(input.status ?? 'approved');
+  const title = typeof input.title === 'string' ? input.title.trim() : '';
+  if (!title) throw new Error('Brain item title is required');
+  const body = input.body != null ? String(input.body).trim() : '';
+  const applies = input.applies != null ? String(input.applies).trim() : '';
+  const doesNotApply = input.doesNotApply != null ? String(input.doesNotApply).trim() : '';
+  const triggersJson = serializeTriggers(input.triggers ?? input.triggersJson);
+  const checkId = normalizeOptional(input.checkId);
+  const goalId = normalizeOptionalInt(input.goalId, 'goalId');
+  const loopId = normalizeOptionalInt(input.loopId, 'loopId');
+  const project = normalizeOptional(input.project);
+  const repo = normalizeOptional(input.repo);
+  const stepKey = normalizeOptional(input.stepKey);
+  const evidenceCount = Math.max(1, Number.isFinite(Number(input.evidenceCount)) ? Math.trunc(Number(input.evidenceCount)) : 1);
+  const sourceKind = normalizeOptional(input.sourceKind) ?? 'manual';
+  const sourceRef = normalizeOptional(input.sourceRef);
+  const retiredReason = normalizeOptional(input.retiredReason);
+  const retiredAt = status === 'retired' ? now : null;
+  const tokenEst =
+    Number.isFinite(Number(input.tokenEst)) && Number(input.tokenEst) > 0
+      ? Math.trunc(Number(input.tokenEst))
+      : estimateTokens(`${title}: ${body}`) + 10;
+
+  const row = db
+    .prepare(
+      `INSERT INTO brain_items (
+         goal_id, loop_id, project, repo, step_key, kind, title, body, applies, does_not_apply,
+         triggers_json, check_id, status, evidence_count, token_est, source_kind, source_ref,
+         retired_at, retired_reason, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20)
+       RETURNING ${ITEM_COLUMNS}`,
+    )
+    .get(
+      goalId,
+      loopId,
+      project,
+      repo,
+      stepKey,
+      kind,
+      title,
+      body,
+      applies,
+      doesNotApply,
+      triggersJson,
+      checkId,
+      status,
+      evidenceCount,
+      tokenEst,
+      sourceKind,
+      sourceRef,
+      retiredAt,
+      retiredReason,
+      now,
+    );
+
+  const item = itemFromRow(row);
+  syncBrainItemFts(db, item);
+  return item;
+}
+
+export function getBrainItem(db, id) {
+  const numId = typeof id === 'number' ? id : Number(id);
+  if (!Number.isInteger(numId)) return null;
+  try {
+    const row = db.prepare(`SELECT ${ITEM_COLUMNS} FROM brain_items WHERE id = ?1`).get(numId);
+    return itemFromRow(row);
+  } catch {
+    return null;
+  }
+}
+
+export function updateBrainItem(db, id, patch = {}, nowArg) {
+  ensureBrainSchema(db);
+  const existing = getBrainItem(db, id);
+  if (!existing) return null;
+
+  const now = nowArg ?? patch?.now ?? new Date().toISOString();
+  const sets = ['updated_at = ?2'];
+  const params = [existing.id, now];
+  const addSet = (col, val) => {
+    params.push(val);
+    sets.push(`${col} = ?${params.length}`);
+  };
+
+  if (patch.goalId !== undefined) addSet('goal_id', normalizeOptionalInt(patch.goalId, 'goalId'));
+  if (patch.loopId !== undefined) addSet('loop_id', normalizeOptionalInt(patch.loopId, 'loopId'));
+  if (patch.project !== undefined) addSet('project', normalizeOptional(patch.project));
+  if (patch.repo !== undefined) addSet('repo', normalizeOptional(patch.repo));
+  if (patch.stepKey !== undefined) addSet('step_key', normalizeOptional(patch.stepKey));
+  if (patch.kind !== undefined) addSet('kind', normalizeKind(patch.kind));
+  if (patch.title !== undefined) {
+    const t = String(patch.title ?? '').trim();
+    if (!t) throw new Error('Brain item title is required');
+    addSet('title', t);
+  }
+  if (patch.body !== undefined) addSet('body', String(patch.body ?? '').trim());
+  if (patch.applies !== undefined) addSet('applies', String(patch.applies ?? '').trim());
+  if (patch.doesNotApply !== undefined) addSet('does_not_apply', String(patch.doesNotApply ?? '').trim());
+  if (patch.triggers !== undefined || patch.triggersJson !== undefined) {
+    addSet('triggers_json', serializeTriggers(patch.triggers ?? patch.triggersJson));
+  }
+  if (patch.checkId !== undefined) addSet('check_id', normalizeOptional(patch.checkId));
+  if (patch.evidenceCount !== undefined) {
+    addSet('evidence_count', Math.max(1, Math.trunc(Number(patch.evidenceCount))));
+  }
+  if (patch.retiredReason !== undefined) addSet('retired_reason', normalizeOptional(patch.retiredReason));
+  if (patch.status !== undefined) {
+    const nextStatus = normalizeStatus(patch.status);
+    addSet('status', nextStatus);
+    if (nextStatus === 'retired' && existing.status !== 'retired') {
+      addSet('retired_at', now);
+    } else if (nextStatus !== 'retired' && existing.status === 'retired') {
+      addSet('retired_at', null);
+      if (patch.retiredReason === undefined) addSet('retired_reason', null);
+    }
+  }
+
+  const nextTitle = patch.title !== undefined ? String(patch.title).trim() : existing.title;
+  const nextBody = patch.body !== undefined ? String(patch.body ?? '').trim() : existing.body;
+  addSet('token_est', estimateTokens(`${nextTitle}: ${nextBody}`) + 10);
+
+  const row = db
+    .prepare(`UPDATE brain_items SET ${sets.join(', ')} WHERE id = ?1 RETURNING ${ITEM_COLUMNS}`)
+    .get(...params);
+  const updated = itemFromRow(row);
+  if (updated) syncBrainItemFts(db, updated);
+  return updated;
+}
+
+export function approveBrainItem(db, id, patch = {}) {
+  return updateBrainItem(db, id, { ...patch, status: 'approved' });
+}
+
+export function retireBrainItem(db, id, reason = null) {
+  return updateBrainItem(db, id, { status: 'retired', retiredReason: reason });
+}
+
+export function listBrainItems(db, filters = {}) {
+  ensureBrainSchema(db);
+  const where = [];
+  const params = [];
+  const addEq = (col, val) => {
+    params.push(val);
+    where.push(`${col} = ?${params.length}`);
+  };
+
+  if (filters.status) {
+    const list = (Array.isArray(filters.status) ? filters.status : [filters.status]).map(normalizeStatus);
+    const ph = list.map((s) => {
+      params.push(s);
+      return `?${params.length}`;
+    });
+    where.push(`status IN (${ph.join(', ')})`);
+  }
+  if (filters.kind) {
+    const list = (Array.isArray(filters.kind) ? filters.kind : [filters.kind]).map(normalizeKind);
+    const ph = list.map((k) => {
+      params.push(k);
+      return `?${params.length}`;
+    });
+    where.push(`kind IN (${ph.join(', ')})`);
+  }
+  if (filters.goalId !== undefined && filters.goalId !== null) addEq('goal_id', Number(filters.goalId));
+  if (filters.loopId !== undefined && filters.loopId !== null) addEq('loop_id', Number(filters.loopId));
+  if (filters.project) addEq('project', String(filters.project).trim());
+  if (filters.repo) addEq('repo', String(filters.repo).trim());
+  if (filters.stepKey) addEq('step_key', String(filters.stepKey).trim());
+
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const limit = Number.isFinite(Number(filters.limit)) && Number(filters.limit) > 0 ? Math.trunc(Number(filters.limit)) : 500;
+  params.push(limit);
+
+  const rows = db
+    .prepare(`SELECT ${ITEM_COLUMNS} FROM brain_items ${whereSql} ORDER BY updated_at DESC, id DESC LIMIT ?${params.length}`)
+    .all(...params);
+  return rows.map(itemFromRow);
+}
+
+/**
+ * Adds a turn-N+1 correction case to the local `brain_cases` inbox.
+ */
+export function addBrainCase(db, input = {}) {
+  ensureBrainSchema(db);
+  const now = input.now ?? new Date().toISOString();
+  const correctionText = String(input.correctionText ?? '').trim();
+  if (!correctionText) throw new Error('Brain case correctionText is required');
+
+  const row = db
+    .prepare(
+      `INSERT INTO brain_cases (
+         session_id, goal_id, loop_id, step_key, project, turn_n_id, turn_n1_id,
+         signal_source, signal_score, category, reasons_json,
+         prompt_n_excerpt, reply_n_excerpt, correction_text, status, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'inbox', ?15, ?15)
+       RETURNING *`,
+    )
+    .get(
+      normalizeOptional(input.sessionId),
+      normalizeOptionalInt(input.goalId, 'goalId'),
+      normalizeOptionalInt(input.loopId, 'loopId'),
+      normalizeOptional(input.stepKey),
+      normalizeOptional(input.project),
+      normalizeOptionalInt(input.turnNId, 'turnNId'),
+      normalizeOptionalInt(input.turnN1Id, 'turnN1Id'),
+      normalizeOptional(input.signalSource) ?? 'wink_heuristic',
+      Number.isFinite(Number(input.signalScore)) ? Number(input.signalScore) : 0,
+      normalizeOptional(input.category),
+      JSON.stringify(Array.isArray(input.reasons) ? input.reasons : []),
+      String(input.promptNExcerpt ?? '').slice(0, 600),
+      String(input.replyNExcerpt ?? '').slice(0, 800),
+      correctionText.slice(0, 1200),
+      now,
+    );
+  return caseFromRow(row);
+}
+
+export function listBrainCases(db, { status = 'inbox', sessionId = null, limit = 100 } = {}) {
+  ensureBrainSchema(db);
+  const where = [];
+  const params = [];
+  if (status && status !== 'all') {
+    params.push(status);
+    where.push(`status = ?${params.length}`);
+  }
+  if (sessionId) {
+    params.push(sessionId);
+    where.push(`session_id = ?${params.length}`);
+  }
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  params.push(Math.max(1, Math.trunc(Number(limit) || 100)));
+  const rows = db
+    .prepare(`SELECT * FROM brain_cases ${whereSql} ORDER BY created_at DESC, id DESC LIMIT ?${params.length}`)
+    .all(...params);
+  return rows.map(caseFromRow);
+}
+
+export function updateBrainCaseStatus(db, id, status, promotedItemId = null, now = new Date().toISOString()) {
+  ensureBrainSchema(db);
+  const numId = Number(id);
+  if (!Number.isInteger(numId)) return null;
+  const row = db
+    .prepare(
+      `UPDATE brain_cases
+       SET status = ?2, promoted_item_id = COALESCE(?3, promoted_item_id), updated_at = ?4
+       WHERE id = ?1
+       RETURNING *`,
+    )
+    .get(numId, status, promotedItemId == null ? null : Number(promotedItemId), now);
+  return caseFromRow(row);
+}
+
+export function recordBrainInjections(db, { sessionId, turnId = null, items = [], now = new Date().toISOString() } = {}) {
+  if (!sessionId || !Array.isArray(items) || items.length === 0) return;
+  ensureBrainSchema(db);
+  const insert = db.prepare(
+    `INSERT INTO brain_injections (session_id, turn_id, item_id, score, trigger_reason, token_est, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+  );
+  const bump = db.prepare(
+    `UPDATE brain_items SET use_count = use_count + 1, last_used_at = ?2 WHERE id = ?1`,
+  );
+  for (const item of items) {
+    const itemId = Number(item.id);
+    if (!Number.isInteger(itemId)) continue;
+    insert.run(
+      String(sessionId),
+      turnId == null ? null : Number(turnId),
+      itemId,
+      Number(item.score ?? 0),
+      String(item.triggerReason ?? ''),
+      Number(item.tokenEst ?? 0),
+      now,
+    );
+    bump.run(itemId, now);
+  }
+}
+
+export function listSessionInjectedIds(db, sessionId) {
+  if (!sessionId) return [];
+  ensureBrainSchema(db);
+  const rows = db
+    .prepare('SELECT DISTINCT item_id FROM brain_injections WHERE session_id = ?1')
+    .all(String(sessionId));
+  return rows.map((r) => Number(r.item_id)).filter(Number.isInteger);
+}
+
+export function clearSessionInjections(db, sessionId) {
+  if (!sessionId) return;
+  ensureBrainSchema(db);
+  db.prepare('DELETE FROM brain_injections WHERE session_id = ?1').run(String(sessionId));
+}
+
+export function recordTurnMetrics(
+  db,
+  { sessionId = null, goalId = null, totalTokens = 0, bySource = {}, brainInjectedCount = 0, now = new Date().toISOString() } = {},
+) {
+  ensureBrainSchema(db);
+  db.prepare(
+    `INSERT INTO brain_turn_metrics (session_id, goal_id, total_tokens, by_source_json, brain_injected_count, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+  ).run(
+    normalizeOptional(sessionId),
+    normalizeOptionalInt(goalId, 'goalId'),
+    Math.max(0, Math.trunc(Number(totalTokens) || 0)),
+    JSON.stringify(bySource && typeof bySource === 'object' ? bySource : {}),
+    Math.max(0, Math.trunc(Number(brainInjectedCount) || 0)),
+    now,
+  );
+}
+
+export function getTurnMetricsSummary(db, limit = 100) {
+  ensureBrainSchema(db);
+  const rows = db
+    .prepare('SELECT * FROM brain_turn_metrics ORDER BY id DESC LIMIT ?1')
+    .all(Math.max(1, Math.trunc(Number(limit) || 100)));
+  if (rows.length === 0) {
+    return { turns: 0, avgTotalTokens: 0, avgBrainItems: 0, avgBySource: {} };
+  }
+  let totalSum = 0;
+  let brainSum = 0;
+  const sourceSums = {};
+  for (const r of rows) {
+    totalSum += Number(r.total_tokens ?? 0);
+    brainSum += Number(r.brain_injected_count ?? 0);
+    try {
+      const parsed = JSON.parse(r.by_source_json || '{}');
+      for (const [k, v] of Object.entries(parsed)) {
+        sourceSums[k] = (sourceSums[k] ?? 0) + Number(v ?? 0);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const avgBySource = {};
+  for (const [k, v] of Object.entries(sourceSums)) {
+    avgBySource[k] = Math.round(v / rows.length);
+  }
+  return {
+    turns: rows.length,
+    avgTotalTokens: Math.round(totalSum / rows.length),
+    avgBrainItems: Number((brainSum / rows.length).toFixed(2)),
+    avgBySource,
+  };
+}
+
+/**
+ * Collapses legacy knowledge tables (`playbook_entries`, `memories`, `postmortems`, `goals.rules`)
+ * into `brain_items` idempotently.
+ *
+ * When `dropLegacyContent` is true, clears rows from legacy `memories` and `postmortems`
+ * (and clears migrated `goals.rules` text) after importing, while NEVER touching
+ * `goals` rows, `sessions`, `turns`, or `loop_*` work.
+ */
+export function collapseLegacyKnowledge(db, { dropLegacyContent = false, now = new Date().toISOString() } = {}) {
+  ensureBrainSchema(db);
+  const counts = { playbook: 0, memories: 0, postmortems: 0, goalRules: 0, clearedLegacy: false };
+
+  const upsertFromLegacy = (sourceKind, sourceRef, payload) => {
+    const exists = db
+      .prepare('SELECT id FROM brain_items WHERE source_kind = ?1 AND source_ref = ?2')
+      .get(sourceKind, sourceRef);
+    if (exists) return false;
+    addBrainItem(db, { ...payload, sourceKind, sourceRef, now });
+    return true;
+  };
+
+  if (tableExists(db, 'playbook_entries')) {
+    const rows = db.prepare('SELECT * FROM playbook_entries').all();
+    for (const r of rows) {
+      const added = upsertFromLegacy('playbook_migration', `playbook:${r.id}`, {
+        goalId: r.goal_id,
+        loopId: r.loop_id,
+        project: r.project,
+        repo: r.repo,
+        stepKey: r.step_key,
+        kind: r.kind === 'pitfall' ? 'gotcha' : r.kind,
+        title: r.title,
+        body: r.body ?? '',
+        status: r.status === 'retired' ? 'retired' : 'approved',
+        retiredReason: r.retired_reason ?? null,
+      });
+      if (added) counts.playbook += 1;
+    }
+  }
+
+  if (tableExists(db, 'memories')) {
+    const rows = db.prepare('SELECT * FROM memories').all();
+    for (const r of rows) {
+      const added = upsertFromLegacy('memory_migration', `memory:${r.id}`, {
+        project: r.project ?? null,
+        repo: r.repo ?? null,
+        kind: 'note',
+        title: r.key,
+        body: r.content ?? '',
+        status: 'approved',
+      });
+      if (added) counts.memories += 1;
+    }
+  }
+
+  if (tableExists(db, 'postmortems')) {
+    const rows = db.prepare('SELECT * FROM postmortems').all();
+    for (const r of rows) {
+      const body = [r.summary, r.lesson && r.lesson !== r.summary ? `Lesson: ${r.lesson}` : '']
+        .filter(Boolean)
+        .join('\n');
+      const added = upsertFromLegacy('postmortem_migration', `postmortem:${r.id}`, {
+        goalId: r.goal_id,
+        loopId: r.loop_id,
+        project: r.project,
+        repo: r.repo,
+        kind: r.kind === 'lesson' ? 'rule' : r.kind === 'gotcha' ? 'gotcha' : 'postmortem',
+        title: r.title,
+        body,
+        status: r.status === 'archived' ? 'retired' : 'approved',
+      });
+      if (added) counts.postmortems += 1;
+    }
+  }
+
+  if (tableExists(db, 'goals')) {
+    const cols = db.prepare('PRAGMA table_info(goals)').all();
+    if (cols.some((c) => c.name === 'rules')) {
+      const rows = db.prepare("SELECT id, project, rules FROM goals WHERE rules IS NOT NULL AND TRIM(rules) != ''").all();
+      for (const r of rows) {
+        const added = upsertFromLegacy('goal_rule_migration', `goal_rules:${r.id}`, {
+          goalId: r.id,
+          project: r.project ?? null,
+          kind: 'rule',
+          title: `Goal #${r.id} rules`,
+          body: String(r.rules).trim(),
+          status: 'approved',
+        });
+        if (added) counts.goalRules += 1;
+      }
+    }
+  }
+
+  if (dropLegacyContent) {
+    if (tableExists(db, 'memories')) db.exec('DELETE FROM memories');
+    if (tableExists(db, 'postmortems')) db.exec('DELETE FROM postmortems');
+    counts.clearedLegacy = true;
+  }
+
+  db.prepare(
+    `INSERT INTO brain_meta (key, value) VALUES ('legacy_collapsed_at', ?1)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+  ).run(now);
+
+  return counts;
+}
+
+export function exportBrain(db) {
+  ensureBrainSchema(db);
+  const items = listBrainItems(db, { status: 'approved', limit: 2000 });
+  return buildPortableExport(items);
+}
+
+export function importBrain(db, rawPayload, { now = new Date().toISOString() } = {}) {
+  ensureBrainSchema(db);
+  const parsed = parsePortableImport(rawPayload);
+  let imported = 0;
+  let skipped = 0;
+  for (const entry of parsed) {
+    const existing = db
+      .prepare(
+        `SELECT id FROM brain_items
+         WHERE LOWER(title) = LOWER(?1)
+           AND COALESCE(project, '') = COALESCE(?2, '')
+           AND COALESCE(repo, '') = COALESCE(?3, '')
+           AND status != 'retired'`,
+      )
+      .get(entry.title, entry.project ?? '', entry.repo ?? '');
+    if (existing) {
+      skipped += 1;
+      continue;
+    }
+    addBrainItem(db, { ...entry, status: 'approved', now });
+    imported += 1;
+  }
+  return { imported, skipped, total: parsed.length };
+}
