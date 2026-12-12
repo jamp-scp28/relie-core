@@ -677,6 +677,68 @@ export function recordTurnMetrics(
   );
 }
 
+/**
+ * Computes brain effectiveness metrics:
+ *  - `correctionsPerSession`: total correction cases divided by distinct sessions observed
+ *  - `itemStats`: per-item count of injections vs. sessions where a correction followed that injection
+ */
+export function getBrainEffectivenessMetrics(db, limit = 20) {
+  ensureBrainSchema(db);
+  const totalCases = Number(db.prepare('SELECT COUNT(*) AS n FROM brain_cases').get()?.n ?? 0);
+  const sessionsRow = db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM (
+         SELECT session_id FROM brain_turn_metrics WHERE session_id IS NOT NULL AND session_id != ''
+         UNION
+         SELECT session_id FROM brain_injections WHERE session_id IS NOT NULL AND session_id != ''
+         UNION
+         SELECT session_id FROM brain_cases WHERE session_id IS NOT NULL AND session_id != ''
+       )`,
+    )
+    .get();
+  const totalSessions = Number(sessionsRow?.n ?? 0);
+  const correctionsPerSession =
+    totalSessions > 0 ? Number((totalCases / totalSessions).toFixed(2)) : 0;
+
+  const itemRows = db
+    .prepare(
+      `SELECT
+         i.id AS item_id,
+         i.title AS title,
+         COUNT(DISTINCT inj.session_id) AS injected_sessions,
+         COUNT(DISTINCT CASE WHEN c.id IS NOT NULL THEN inj.session_id END) AS corrected_sessions
+       FROM brain_injections inj
+       JOIN brain_items i ON i.id = inj.item_id
+       LEFT JOIN brain_cases c
+         ON c.session_id = inj.session_id
+        AND c.created_at >= inj.created_at
+       GROUP BY i.id, i.title
+       ORDER BY corrected_sessions DESC, injected_sessions DESC, i.id ASC
+       LIMIT ?1`,
+    )
+    .all(Math.max(1, Math.trunc(Number(limit) || 20)));
+
+  const itemStats = itemRows.map((r) => {
+    const injectedSessions = Number(r.injected_sessions ?? 0);
+    const correctedSessions = Number(r.corrected_sessions ?? 0);
+    return {
+      itemId: Number(r.item_id),
+      title: String(r.title ?? ''),
+      injectedSessions,
+      correctedSessions,
+      correctionRate:
+        injectedSessions > 0 ? Number((correctedSessions / injectedSessions).toFixed(2)) : 0,
+    };
+  });
+
+  return {
+    totalSessions,
+    totalCases,
+    correctionsPerSession,
+    itemStats,
+  };
+}
+
 export function getTurnMetricsSummary(db, limit = 100) {
   ensureBrainSchema(db);
   const rows = db

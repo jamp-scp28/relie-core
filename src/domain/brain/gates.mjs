@@ -135,6 +135,18 @@ export function evaluateBrainGates({
         if (!re || !targetPath || !re.test(targetPath)) continue;
       }
 
+      // Precondition checks require live workflow context (ledger/goalFacts/goal).
+      // In standalone hook mode where those contexts are null/unavailable, skip precondition
+      // checks instead of falsely blocking every tool call.
+      const hasPrecondition = Boolean(
+        triggers.requireStepCompleted || triggers.requireGoalFact || triggers.requireGoalField,
+      );
+      if (hasPrecondition) {
+        if (triggers.requireStepCompleted && ledger == null) continue;
+        if (triggers.requireGoalFact && goalFacts == null) continue;
+        if (triggers.requireGoalField && goal == null) continue;
+      }
+
       // Check preconditions: if any required condition is missing, block with reason.
       let violated = false;
 

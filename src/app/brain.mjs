@@ -14,6 +14,7 @@ import { assembleBrainBlock, measureTurnContextSources } from '../domain/brain/a
 import { decide, DEFAULT_BRAIN_TOKEN_BUDGET } from '../domain/brain/decide.mjs';
 import { evaluateBrainGates } from '../domain/brain/gates.mjs';
 import { spawn } from 'node:child_process';
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import {
   buildDistillPrompt,
   formatHookOutput,
@@ -240,9 +241,12 @@ export function runBrainHook(db, { engine = 'claude', rawInput = {} } = {}) {
 
     if (normalized.event === 'pre') {
       if (normalized.prompt) {
+        const transcriptCtx = readLastTurnFromTranscript(normalized.transcriptPath);
         captureCorrectionIfNeeded(db, {
           sessionId: normalized.sessionId,
           prompt: normalized.prompt,
+          prevPrompt: transcriptCtx.prevPrompt,
+          prevReplyTail: transcriptCtx.prevReplyTail,
         });
       }
       const assembled = assembleBrainForTurn(db, {
@@ -256,6 +260,66 @@ export function runBrainHook(db, { engine = 'claude', rawInput = {} } = {}) {
   } catch {
     // Fail open (returns `{ decision: 'allow' }` for agy gates, `{}` otherwise).
     return formatHookOutput(normalized.engine, normalized.event, { blocked: false, block: '' });
+  }
+}
+
+function extractTranscriptText(msg) {
+  if (!msg) return '';
+  const content = msg?.message?.content ?? msg?.content ?? msg?.text ?? '';
+  if (typeof content === 'string') return content.trim();
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : ''))
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+  }
+  return '';
+}
+
+/**
+ * Reads the tail of a Claude Code / agy JSONL transcript (up to 64KB, fail-open)
+ * to recover the last assistant reply and prior user prompt for hook-mode correction cases.
+ */
+export function readLastTurnFromTranscript(transcriptPath, maxBytes = 65536) {
+  if (!transcriptPath || typeof transcriptPath !== 'string') {
+    return { prevPrompt: '', prevReplyTail: '' };
+  }
+  let fd = null;
+  try {
+    fd = openSync(transcriptPath, 'r');
+    const size = fstatSync(fd).size;
+    if (size <= 0) return { prevPrompt: '', prevReplyTail: '' };
+    const readLen = Math.min(size, maxBytes);
+    const buf = Buffer.alloc(readLen);
+    readSync(fd, buf, 0, readLen, size - readLen);
+    const lines = buf.toString('utf8').split(/\r?\n/).filter(Boolean);
+    let prevReplyTail = '';
+    let prevPrompt = '';
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      let entry;
+      try {
+        entry = JSON.parse(lines[i]);
+      } catch {
+        continue;
+      }
+      const role = String(entry?.type ?? entry?.role ?? entry?.message?.role ?? '').toLowerCase();
+      const text = extractTranscriptText(entry);
+      if (!text) continue;
+      if (!prevReplyTail && (role === 'assistant' || role === 'model')) {
+        prevReplyTail = text.slice(-500);
+      } else if (prevReplyTail && !prevPrompt && role === 'user') {
+        prevPrompt = text.slice(0, 400);
+        break;
+      }
+    }
+    return { prevPrompt, prevReplyTail };
+  } catch {
+    return { prevPrompt: '', prevReplyTail: '' };
+  } finally {
+    if (fd != null) {
+      try { closeSync(fd); } catch {}
+    }
   }
 }
 
@@ -326,7 +390,7 @@ export async function runAutoDistill(
   db,
   {
     engine = 'claude',
-    autoApprove = true,
+    autoApprove = false,
     cwd = process.cwd(),
     runModel = null,
     limit = 40,
@@ -349,8 +413,15 @@ export async function runAutoDistill(
   const created = [];
   const updated = [];
   const nextStatus = autoApprove ? 'approved' : 'inbox';
+  const validCaseIds = new Set(cases.map((c) => Number(c.id)));
+  const caseToItemId = new Map();
 
   for (const cand of candidates) {
+    const matchedCaseIds = (Array.isArray(cand.caseIds) ? cand.caseIds : []).filter((cid) =>
+      validCaseIds.has(Number(cid)),
+    );
+    const evidenceDelta = Math.max(1, matchedCaseIds.length);
+
     let target = cand.updateId != null ? getBrainItem(db, cand.updateId) : null;
     if (!target) {
       target =
@@ -358,7 +429,8 @@ export async function runAutoDistill(
         null;
     }
 
-    if (target) {
+    let savedItem = null;
+    if (target && autoApprove) {
       const mergedKeywords = Array.from(
         new Set([
           ...(Array.isArray(target.triggers?.keywords) ? target.triggers.keywords : []),
@@ -370,36 +442,48 @@ export async function runAutoDistill(
         ...(cand.triggers ?? {}),
         ...(mergedKeywords.length > 0 ? { keywords: mergedKeywords } : {}),
       };
-      const saved = updateBrainItem(db, target.id, {
+      savedItem = updateBrainItem(db, target.id, {
         body: cand.body || target.body,
         applies: cand.applies || target.applies,
         doesNotApply: cand.doesNotApply || target.doesNotApply,
         triggers: mergedTriggers,
-        evidenceCount: (target.evidenceCount ?? 1) + 1,
-        ...(autoApprove ? { status: 'approved' } : {}),
+        evidenceCount: (target.evidenceCount ?? 1) + evidenceDelta,
+        status: 'approved',
       });
-      if (saved) updated.push(saved);
+      if (savedItem) updated.push(savedItem);
     } else {
-      const saved = addBrainItem(db, {
+      // When autoApprove is false, never overwrite an approved rule silently — save as an inbox draft.
+      const triggers = target
+        ? { ...(cand.triggers ?? {}), supersedesItemId: target.id }
+        : cand.triggers;
+      savedItem = addBrainItem(db, {
         kind: cand.kind,
         title: cand.title,
         body: cand.body,
         applies: cand.applies,
         doesNotApply: cand.doesNotApply,
-        triggers: cand.triggers,
+        triggers,
         project: cand.project,
         repo: cand.repo,
         stepKey: cand.stepKey,
         status: nextStatus,
+        evidenceCount: evidenceDelta,
         sourceKind: 'distill',
       });
-      created.push(saved);
+      created.push(savedItem);
+    }
+
+    if (savedItem?.id != null) {
+      for (const cid of matchedCaseIds) {
+        if (!caseToItemId.has(cid)) caseToItemId.set(cid, savedItem.id);
+      }
     }
   }
 
-  const primaryItemId = created[0]?.id ?? updated[0]?.id ?? null;
+  const fallbackItemId = created[0]?.id ?? updated[0]?.id ?? null;
   for (const c of cases) {
-    updateBrainCaseStatus(db, c.id, 'distilled', primaryItemId);
+    const linkedItemId = caseToItemId.get(Number(c.id)) ?? fallbackItemId;
+    updateBrainCaseStatus(db, c.id, 'distilled', linkedItemId);
   }
 
   return {

@@ -28,6 +28,8 @@ const NEGATION_CUES = new Set([
   'cant', "can't", 'cannot', 'couldnt', "couldn't", 'shouldnt', "shouldn't",
   'isnt', "isn't", 'arent', "aren't", 'wasnt', "wasn't", 'werent', "werent'",
   'stop', 'avoid', 'skip', 'skipped', 'wrong',
+  // Spanish negation / pushback cues
+  'nunca', 'tampoco', 'jamás', 'jamas', 'sin', 'mal', 'nel', 'nada', 'espera', 'espere', 'para', 'pare',
 ]);
 
 const IRREGULAR_LEMMAS = new Map([
@@ -145,7 +147,7 @@ export function tokenizeText(text) {
     }
   }
 
-  const rawParts = raw.toLowerCase().match(/[a-z0-9_']+|[.,!?;:\n]/g) ?? [];
+  const rawParts = raw.toLowerCase().match(/[\p{L}0-9_']+|[.,!?;:\n]/gu) ?? [];
   const tokens = [];
   const lemmas = [];
   const negatedTokens = [];
@@ -202,7 +204,7 @@ export function buildFtsQuery(text, maxTerms = 18) {
   const terms = [];
   const seen = new Set();
   for (const t of [...lemmas, ...tokens]) {
-    const clean = t.replace(/[^a-z0-9_]/g, '');
+    const clean = t.replace(/[^\p{L}0-9_]/gu, '');
     if (clean.length < 2 || STOP_WORDS.has(clean) || seen.has(clean)) continue;
     seen.add(clean);
     terms.push(`"${clean}"`);
@@ -213,38 +215,38 @@ export function buildFtsQuery(text, maxTerms = 18) {
 
 const CORRECTION_PATTERNS = [
   {
-    re: /^\s*(?:nah|nope|no[,.!\s]|wrong|wait[,.!\s]|hold on|stop\b)/i,
+    re: /^\s*(?:nah|nope|nel|no[,.!\s]|wrong|wait[,.!\s]|hold on|stop\b|espera[,.!\s]|espere[,.!\s]|as[ií] no\b)/i,
     weight: 0.45,
     reason: 'explicit_rejection_opener',
     category: 'steering',
   },
   {
-    re: /\b(?:let'?s do it right|do it properly|do this properly|rethink|step back|from scratch|don'?t patch|stop patching|band-?aid|hacky|workaround)\b/i,
+    re: /\b(?:let'?s do it right|do it properly|do this properly|rethink|step back|from scratch|don'?t patch|stop patching|band-?aid|hacky|workaround|as[ií] no|h[aá]galo bien|hazlo bien|desde cero|no parche|no parches|mal hecho)\b/i,
     weight: 0.55,
     reason: 'rethink_not_patch',
     category: 'patching_instead_of_rethinking',
   },
   {
-    re: /\b(?:too shallow|being shallow|dig deeper|didn'?t check|you didn'?t verify|unverified|actually check|verify first|did you test|you guessed|stop guessing|making that up|hallucinat)\b/i,
+    re: /\b(?:too shallow|being shallow|dig deeper|didn'?t check|you didn'?t verify|unverified|actually check|verify first|did you test|you guessed|stop guessing|making that up|hallucinat|muy superficial|est[aá] superficial|superficial|investigue m[aá]s|investiga m[aá]s|profundice|profundiza|verifica primero|verifique primero|no verificaste|no revisaste|revise bien|revisa bien|est[aá]s adivinando|adivinando)\b/i,
     weight: 0.55,
     reason: 'shallow_or_unverified',
     category: 'unverified_or_shallow',
   },
   {
-    re: /\b(?:before (?:building|coding|writing|implementing)|validate constraints|check constraints|you skipped|missed the requirement|didn'?t ask|without checking|read .* first)\b/i,
+    re: /\b(?:before (?:building|coding|writing|implementing)|validate constraints|check constraints|you skipped|missed the requirement|didn'?t ask|without checking|read .* first|read the context|read the thread|read above|lea el contexto|lee el contexto|sin revisar|sin verificar|antes de (?:editar|cambiar|implementar|construir))\b/i,
     weight: 0.5,
     reason: 'skipped_constraints',
     category: 'building_before_validating',
   },
   {
-    re: /\b(?:that'?s not what i|not what i (?:asked|meant|wanted)|i (?:already )?told you|i said|you ignored|you forgot|why did you|instead of)\b/i,
-    weight: 0.45,
+    re: /\b(?:that'?s not what i|not what i (?:asked|meant|wanted)|i (?:already )?told you|i said|you ignored|you forgot|why did you|instead of|mixing .* up|mix(?:ed|ing) up|confusing .* with|eso no es lo que|no es lo que (?:te |le )?ped[ií]|no ped[ií] eso|no dije eso|ya te dije|ya le dije|est[aá]s mezclando|est[aá] mezclando|confundiendo|te equivocaste|se equivoc[oó]|est[aá] mal)\b/i,
+    weight: 0.55,
     reason: 'misaligned_intent',
     category: 'model_mismatch',
   },
   {
-    re: /\b(?:don'?t do that|never do|stop doing|always check|remember to|next time)\b/i,
-    weight: 0.35,
+    re: /\b(?:don'?t do that|never do|stop doing|always check|remember to|next time|no hagas eso|no haga eso|nunca hagas|nunca haga|siempre verifica|siempre verifique|la pr[oó]xima vez)\b/i,
+    weight: 0.4,
     reason: 'normative_correction',
     category: 'rule_candidate',
   },

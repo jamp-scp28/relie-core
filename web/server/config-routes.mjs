@@ -13,6 +13,7 @@ import {
   deleteBrainCase,
   deleteBrainItem,
   ensureBrainSchema,
+  getBrainEffectivenessMetrics,
   getBrainItem,
   getTurnMetricsSummary,
   listBrainCases,
@@ -439,6 +440,7 @@ export function createConfigRoutes({ db, workspace, runModel = null } = {}) {
         const items = listBrainItems(db, { includeRetired: true, limit: 200 });
         const cases = listBrainCases(db, { status: 'inbox', limit: 100 });
         const metrics = getTurnMetricsSummary(db, 100);
+        const effectiveness = getBrainEffectivenessMetrics(db, 10);
         const stats = {
           approved: items.filter((i) => i.status === 'approved').length,
           inbox: items.filter((i) => i.status === 'inbox').length,
@@ -447,6 +449,9 @@ export function createConfigRoutes({ db, workspace, runModel = null } = {}) {
           turns: metrics.turns ?? 0,
           avgTokensPerTurn: Math.round(metrics.avgTotalTokens ?? 0),
           avgBrainItemsPerTurn: Number((metrics.avgBrainItems ?? 0).toFixed(2)),
+          correctionsPerSession: effectiveness.correctionsPerSession,
+          totalSessions: effectiveness.totalSessions,
+          itemStats: effectiveness.itemStats,
         };
         return { items, cases, stats };
       };
@@ -463,7 +468,7 @@ export function createConfigRoutes({ db, workspace, runModel = null } = {}) {
         ensureBrainSchema(db);
         const values = normalizeBodyObject(body);
         const engine = String(values.engine ?? 'claude').trim() || 'claude';
-        const autoApprove = values.autoApprove !== false;
+        const autoApprove = values.autoApprove === true;
         const limit = Number.isInteger(Number(values.limit)) && Number(values.limit) > 0
           ? Number(values.limit)
           : 20;

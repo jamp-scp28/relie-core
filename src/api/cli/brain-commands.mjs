@@ -12,6 +12,7 @@ import {
   collapseLegacyKnowledge,
   ensureBrainSchema,
   exportBrain,
+  getBrainEffectivenessMetrics,
   getTurnMetricsSummary,
   importBrain,
   listBrainCases,
@@ -229,16 +230,30 @@ export async function handleBrain(db, positionals, values, json, ctx = {}) {
       const retired = listBrainItems(db, { status: 'retired', limit: 2000 }).length;
       const inboxCases = listBrainCases(db, { status: 'inbox', limit: 2000 }).length;
       const metrics = getTurnMetricsSummary(db, 100);
+      const effectiveness = getBrainEffectivenessMetrics(db, 10);
       const summary = {
         items: { approved, inbox: inboxItems, retired },
         inboxCases,
         metrics,
+        effectiveness,
       };
       if (json) return JSON.stringify(summary, null, 2) + '\n';
+      const topLine =
+        effectiveness.itemStats.filter((s) => s.correctedSessions > 0).length > 0
+          ? 'Top corrected after injection: ' +
+            effectiveness.itemStats
+              .filter((s) => s.correctedSessions > 0)
+              .slice(0, 3)
+              .map((s) => `[B#${s.itemId}] ${s.correctedSessions}/${s.injectedSessions}`)
+              .join(', ') +
+            '\n'
+          : '';
       return (
         `Brain items: ${approved} approved, ${inboxItems} inbox, ${retired} retired\n` +
         `Correction inbox: ${inboxCases} pending case(s)\n` +
-        `Turn metrics (last ${metrics.turns} turns): avg ${metrics.avgTotalTokens} tokens/turn, avg ${metrics.avgBrainItems} brain items/turn\n`
+        `Turn metrics (last ${metrics.turns} turns): avg ${metrics.avgTotalTokens} tokens/turn, avg ${metrics.avgBrainItems} brain items/turn\n` +
+        `Effectiveness: ${effectiveness.correctionsPerSession} corrections/session (${effectiveness.totalCases} cases across ${effectiveness.totalSessions} session(s))\n` +
+        topLine
       );
     }
 

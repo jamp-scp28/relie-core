@@ -40,6 +40,7 @@ export function normalizeHookInput(engine, raw = {}) {
       toolName: String(toolCall.name ?? payload.tool_name ?? ''),
       toolInput: toolCall.args ?? payload.tool_input ?? {},
       cwd: payload.cwd ?? payload.workspace ?? null,
+      transcriptPath: payload.transcript_path ?? payload.transcriptPath ?? null,
     };
   }
 
@@ -60,6 +61,7 @@ export function normalizeHookInput(engine, raw = {}) {
     toolName: String(payload.tool_name ?? ''),
     toolInput: payload.tool_input ?? {},
     cwd: payload.cwd ?? null,
+    transcriptPath: payload.transcript_path ?? payload.transcriptPath ?? null,
   };
 }
 
@@ -121,7 +123,8 @@ export function buildDistillPrompt(cases = [], existingItems = []) {
     '- Keep each title <= 100 chars and body <= 240 chars.',
     '- Include a one-line `applies` example, optional `doesNotApply`, and `triggers: {"keywords": [...]}` so it fires only when relevant.',
     '- Never include client code, secrets, or session-specific file paths.',
-    '- Return ONLY a valid JSON array (no extra prose): `[{"updateId":null,"kind":"rule|gotcha|check","title":"...","body":"...","applies":"...","doesNotApply":"...","triggers":{"keywords":[]}}]`',
+    '- Include `"caseIds": [1, 2]` listing the exact Case # IDs that support each entry.',
+    '- Return ONLY a valid JSON array (no extra prose): `[{"updateId":null,"caseIds":[1],"kind":"rule|gotcha|check","title":"...","body":"...","applies":"...","doesNotApply":"...","triggers":{"keywords":[]}}]`',
   ];
 
   if (Array.isArray(existingItems) && existingItems.length > 0) {
@@ -185,6 +188,9 @@ export function parseDistillResponse(rawText) {
     .filter((e) => e && typeof e === 'object' && typeof e.title === 'string' && e.title.trim())
     .map((e) => ({
       updateId: Number.isInteger(Number(e.updateId)) && Number(e.updateId) > 0 ? Number(e.updateId) : null,
+      caseIds: Array.isArray(e.caseIds)
+        ? Array.from(new Set(e.caseIds.map(Number).filter((n) => Number.isInteger(n) && n > 0)))
+        : [],
       kind: typeof e.kind === 'string' ? e.kind.trim().toLowerCase() : 'rule',
       title: e.title.trim().slice(0, 140),
       body: typeof e.body === 'string' ? e.body.trim().slice(0, 400) : '',

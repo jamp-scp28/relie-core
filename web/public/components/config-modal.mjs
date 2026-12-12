@@ -312,7 +312,7 @@ export function openConfigModal({
     let brainLoading = false;
     let brainDistilling = false;
     let brainEngine = 'claude';
-    let brainAutoApprove = true;
+    let brainAutoApprove = false;
 
     const sleepPoll = (ms) => {
       if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
@@ -2186,6 +2186,7 @@ export function openConfigModal({
               h('span', { class: 'config-badge config-badge--done' }, `${brainStats.approved ?? 0} approved`),
               h('span', { class: 'config-badge config-badge--warn' }, `${brainStats.pendingCases ?? brainCases.length} inbox cases`),
               h('span', { class: 'config-badge' }, `avg ${brainStats.avgTokensPerTurn ?? 0}t/turn`),
+              h('span', { class: 'config-badge' }, `${brainStats.correctionsPerSession ?? 0} corr/session`),
             );
           }
 

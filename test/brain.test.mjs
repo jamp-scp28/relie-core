@@ -10,6 +10,7 @@ import {
   captureCorrectionIfNeeded,
   checkBrainGatesForTool,
   runAutoDistill,
+  readLastTurnFromTranscript,
   runBrainHook,
 } from '../src/app/brain.mjs';
 import { buildTurnNote } from '../src/app/turn-note.mjs';
@@ -26,7 +27,9 @@ import {
   collapseLegacyKnowledge,
   ensureBrainSchema,
   exportBrain,
+  getBrainEffectivenessMetrics,
   getTurnMetricsSummary,
+  recordBrainInjections,
   importBrain,
   listBrainCases,
   listBrainItems,
@@ -562,5 +565,192 @@ describe('brain/parseDistillResponse resilience', () => {
     const single = parseDistillResponse('{"title":"One rule","kind":"gotcha","body":"Be careful."}');
     assert.equal(single.length, 1);
     assert.equal(single[0].kind, 'gotcha');
+  });
+});
+
+describe('brain/review-fixes (hook gates, transcript context, Spanish NLP, default inbox, effectiveness)', () => {
+  it('skips precondition checks in hook mode when ledger/goalFacts are null, while enforcing in-process and unconditional gates', () => {
+    const db = openMemDb();
+    try {
+      addBrainItem(db, {
+        kind: 'check',
+        status: 'approved',
+        title: 'Require fact before anything',
+        triggers: { requireGoalFact: 'verified_constraints', blockReason: 'Verify constraints first.' },
+      });
+      addBrainItem(db, {
+        kind: 'check',
+        status: 'approved',
+        title: 'Block force push',
+        triggers: { tools: ['shell'], commandPattern: 'git\\s+push\\s+--force', blockReason: 'No force push.' },
+      });
+
+      // Hook mode (no goal/ledger/goalFacts): precondition check must NOT block Write.
+      const hookWrite = runBrainHook(db, {
+        engine: 'claude',
+        rawInput: { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: 'a.js' } },
+      });
+      assert.deepEqual(hookWrite, {});
+
+      // Hook mode: unconditional commandPattern gate still blocks.
+      const hookPush = runBrainHook(db, {
+        engine: 'claude',
+        rawInput: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'git push --force' } },
+      });
+      assert.equal(hookPush.hookSpecificOutput?.permissionDecision, 'deny');
+
+      // In-process with explicit empty goalFacts: precondition check blocks; with fact set: allows.
+      const blocked = checkBrainGatesForTool(db, {
+        toolName: 'Write',
+        input: { file_path: 'a.js' },
+        goalFacts: {},
+      });
+      assert.equal(blocked.blocked, true);
+
+      const allowed = checkBrainGatesForTool(db, {
+        toolName: 'Write',
+        input: { file_path: 'a.js' },
+        goalFacts: { verified_constraints: true },
+      });
+      assert.equal(allowed.blocked, false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('extracts prevPrompt and prevReplyTail from Claude transcript_path in hook mode', () => {
+    const db = openMemDb();
+    const dir = mkdtempSync(join(tmpdir(), 'relie-brain-transcript-'));
+    try {
+      const transcriptPath = join(dir, 'session.jsonl');
+      writeFileSync(
+        transcriptPath,
+        [
+          JSON.stringify({ type: 'user', message: { role: 'user', content: 'Check the auth bug' } }),
+          JSON.stringify({
+            type: 'assistant',
+            message: { role: 'assistant', content: [{ type: 'text', text: 'I guessed it is a timeout without reading the file.' }] },
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const parsed = readLastTurnFromTranscript(transcriptPath);
+      assert.match(parsed.prevPrompt, /Check the auth bug/);
+      assert.match(parsed.prevReplyTail, /guessed it is a timeout/);
+
+      runBrainHook(db, {
+        engine: 'claude',
+        rawInput: {
+          hook_event_name: 'UserPromptSubmit',
+          session_id: 'hook-sess-1',
+          prompt: 'está muy superficial, investigue más',
+          transcript_path: transcriptPath,
+        },
+      });
+
+      const cases = listBrainCases(db, { status: 'inbox' });
+      assert.equal(cases.length, 1);
+      assert.match(cases[0].promptNExcerpt, /Check the auth bug/);
+      assert.match(cases[0].replyNExcerpt, /guessed it is a timeout/);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('detects both English and Spanish corrections (and ignores Spanish affirmatives)', () => {
+    const mustCatch = [
+      "nah, let's do it right",
+      'no así no, hágalo bien',
+      'está muy superficial, investigue más',
+      'eso no es lo que le pedí',
+      'you are mixing stuff up, read the context',
+    ];
+    for (const msg of mustCatch) {
+      const sig = detectCorrectionSignal({ prompt: msg });
+      assert.equal(sig.isCorrection, true, `Expected correction for: ${msg} (got score=${sig.score})`);
+    }
+
+    for (const okMsg of ['sí, dale', 'perfecto, gracias', 'looks good, ship it']) {
+      const sig = detectCorrectionSignal({ prompt: okMsg });
+      assert.equal(sig.isCorrection, false, `Expected non-correction for: ${okMsg}`);
+    }
+  });
+
+  it('defaults autoApprove to false, links each case to its own rule via caseIds, and bumps evidenceCount accurately', async () => {
+    const db = openMemDb();
+    try {
+      const approved = addBrainItem(db, {
+        title: 'Verify first',
+        kind: 'rule',
+        status: 'approved',
+        body: 'Original approved body.',
+      });
+      const c1 = addBrainCase(db, { correctionText: 'está muy superficial, investigue más', signalScore: 1 });
+      const c2 = addBrainCase(db, { correctionText: 'no revisaste el archivo primero', signalScore: 1 });
+      const c3 = addBrainCase(db, { correctionText: 'you are mixing stuff up, read the context', signalScore: 1 });
+
+      // Default autoApprove=false: never overwrites approved rule, creates inbox drafts, links per-case.
+      const res = await runAutoDistill(db, {
+        runModel: async () =>
+          JSON.stringify([
+            {
+              updateId: approved.id,
+              caseIds: [c1.id, c2.id],
+              title: 'Verify first',
+              kind: 'rule',
+              body: 'Proposed deeper verification rule.',
+            },
+            {
+              caseIds: [c3.id],
+              title: 'Read full context before answering',
+              kind: 'rule',
+              body: 'Read the thread and files before mixing topics.',
+            },
+          ]),
+      });
+
+      assert.equal(res.autoApprove, false);
+      assert.equal(res.created.length, 2);
+      assert.equal(res.updated.length, 0);
+      assert.equal(res.created[0].status, 'inbox');
+      assert.equal(res.created[0].evidenceCount, 2);
+      assert.equal(res.created[1].evidenceCount, 1);
+
+      const allCases = listBrainCases(db, { status: 'distilled' });
+      const byId = new Map(allCases.map((c) => [c.id, c]));
+      assert.equal(byId.get(c1.id).promotedItemId, res.created[0].id);
+      assert.equal(byId.get(c2.id).promotedItemId, res.created[0].id);
+      assert.equal(byId.get(c3.id).promotedItemId, res.created[1].id);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('computes effectiveness metrics (corrections/session and corrections after injected items)', () => {
+    const db = openMemDb();
+    try {
+      const item = addBrainItem(db, { title: 'Verify before editing', kind: 'rule', status: 'approved' });
+      recordBrainInjections(db, { sessionId: 'sess-a', items: [item], now: '2026-12-12T10:00:00.000Z' });
+      recordBrainInjections(db, { sessionId: 'sess-b', items: [item], now: '2026-12-12T11:00:00.000Z' });
+      addBrainCase(db, {
+        sessionId: 'sess-a',
+        correctionText: 'eso no es lo que le pedí',
+        now: '2026-12-12T10:05:00.000Z',
+      });
+
+      const eff = getBrainEffectivenessMetrics(db);
+      assert.equal(eff.totalSessions, 2);
+      assert.equal(eff.totalCases, 1);
+      assert.equal(eff.correctionsPerSession, 0.5);
+      assert.equal(eff.itemStats.length, 1);
+      assert.equal(eff.itemStats[0].itemId, item.id);
+      assert.equal(eff.itemStats[0].injectedSessions, 2);
+      assert.equal(eff.itemStats[0].correctedSessions, 1);
+      assert.equal(eff.itemStats[0].correctionRate, 0.5);
+    } finally {
+      db.close();
+    }
   });
 });
