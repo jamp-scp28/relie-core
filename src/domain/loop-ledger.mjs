@@ -234,7 +234,10 @@ export function normalizeTemplateSteps(steps) {
         prompt ||
         key;
 
-      out.push({ key, title, prompt, index });
+      const normalized = { key, title, prompt, index };
+      if (Array.isArray(step.effects)) normalized.effects = step.effects;
+      if (Array.isArray(step.jobs)) normalized.jobs = step.jobs;
+      out.push(normalized);
     }
   }
 
