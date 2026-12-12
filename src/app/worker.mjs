@@ -11,14 +11,18 @@ import {
   parseLoopDecision,
   parseLoopOutcomes,
 } from '../domain/coordinator.mjs';
+import { parseGoalSignal, waitSatisfied } from '../domain/goal-jobs.mjs';
+import { visiblePrs } from '../domain/goal-prs.mjs';
 import { isClosed } from '../domain/goals.mjs';
 import { normalizeTemplateSteps } from '../domain/loop-ledger.mjs';
 import { parseLoopQuestions } from '../domain/loop-questions.mjs';
 import { clearActivity } from '../infra/activity.mjs';
 import { createApi } from '../infra/api.mjs';
 import { listPendingApprovals } from '../infra/approvals-store.mjs';
-import { getGoal, recentUserNotes, setGoalStatus } from '../infra/db/goals.mjs';
-import { claimJob, dueRunnableJobs, finishJob } from '../infra/db/jobs.mjs';
+import { listGoalFacts } from '../infra/db/goal-facts.mjs';
+import { listGoalPrs } from '../infra/db/goal-prs.mjs';
+import { addEvent, getGoal, recentUserNotes, setGoalStatus } from '../infra/db/goals.mjs';
+import { claimJob, dueRunnableJobs, finishJob, listGoalJobs, upsertGoalJob } from '../infra/db/jobs.mjs';
 import { ensureLoopProgressSchema } from '../infra/db/loop-progress.mjs';
 import { getGoalLoop, getLoopTemplate, updateGoalLoopState } from '../infra/db/loops.mjs';
 import { ensureMemoriesSchema, listMemories } from '../infra/db/memories.mjs';
@@ -29,6 +33,8 @@ import { runPluginTool } from '../infra/plugin-tools.mjs';
 import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import { planGoals } from './autopilot.mjs';
 import { listBatchPlans, openBatchDraft } from './batch-draft.mjs';
+import { applyJobSignal, reconcileGoalJobs } from './goal-jobs.mjs';
+import { cycleStatus, onStepTransition } from './loop-cycles.mjs';
 import {
   applyProgressUpdates,
   getLoopLedger,
@@ -211,7 +217,15 @@ function loadLoopForGoal(db, goalId) {
   }
 }
 
-const VALID_PAUSE_KINDS = new Set(['step', 'coordinator', 'batch']);
+const VALID_PAUSE_KINDS = new Set([
+  'step',
+  'coordinator',
+  'batch',
+  'job_approval',
+  'wait',
+  'round_cap',
+  'plan_deviation',
+]);
 
 export function pauseGoalLoop(
   db,
@@ -399,6 +413,306 @@ function loadCoordinatorContext(db, goal, loop = null) {
   return { memories, playbook };
 }
 
+function listOpenGoalsWithLoop(db) {
+  try {
+    return db
+      .prepare(
+        `SELECT gl.goal_id AS goalId
+         FROM goal_loops gl
+         JOIN goals g ON g.id = gl.goal_id
+         WHERE g.kind = 'goal' AND g.status NOT IN ('done', 'dropped')
+         ORDER BY gl.goal_id`,
+      )
+      .all()
+      .map((r) => Number(r.goalId));
+  } catch {
+    return [];
+  }
+}
+
+function hasRunningStepSession(db, goalId, runner = null) {
+  try {
+    const liveIds = new Set(runner?.sessionIds?.() ?? []);
+    const rows = db
+      .prepare("SELECT id, origin, status FROM sessions WHERE goal_id = ?1 AND status != 'closed'")
+      .all(goalId);
+    return rows.some(
+      (s) =>
+        s.origin !== 'coordinator' &&
+        s.origin !== 'job' &&
+        (s.status === 'running' || liveIds.has(s.id)),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function collectGoalMetLabels(db, goalId, loop = null) {
+  const met = new Set();
+  const stateMet = loop?.state?.met;
+  if (Array.isArray(stateMet)) {
+    for (const label of stateMet) {
+      const clean = typeof label === 'string' ? label.trim() : '';
+      if (clean) met.add(clean);
+    }
+  }
+  try {
+    for (const job of listGoalJobs(db, goalId)) {
+      const jobMet = job?.lastSignal?.met;
+      if (Array.isArray(jobMet)) {
+        for (const label of jobMet) {
+          const clean = typeof label === 'string' ? label.trim() : '';
+          if (clean) met.add(clean);
+        }
+      }
+    }
+  } catch {
+    // Ignore if jobs schema is not initialized.
+  }
+  return [...met];
+}
+
+function formatGoalFactsForPrompt(factsMap) {
+  const out = [];
+  if (!factsMap || typeof factsMap !== 'object' || Array.isArray(factsMap)) return out;
+  for (const [source, obj] of Object.entries(factsMap)) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
+    for (const [key, val] of Object.entries(obj)) {
+      if (val === undefined || val === null) continue;
+      const value = typeof val === 'string' ? val : JSON.stringify(val);
+      out.push({ key, value, source });
+    }
+  }
+  return out;
+}
+
+function flattenGoalFacts(factsMap, loop = null) {
+  const flat = {};
+  if (loop?.createdAt) flat.startedAt = loop.createdAt;
+  if (!factsMap || typeof factsMap !== 'object' || Array.isArray(factsMap)) return flat;
+  for (const obj of Object.values(factsMap)) {
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      Object.assign(flat, obj);
+    }
+  }
+  return flat;
+}
+
+function pickActiveCycleForPrompt(statuses) {
+  if (!Array.isArray(statuses) || statuses.length === 0) return null;
+  const active =
+    statuses.find((c) => c.state === 'running') ??
+    statuses.find((c) => c.round > 0) ??
+    statuses[0];
+  if (!active) return null;
+  return { round: active.round, total: active.maxRounds };
+}
+
+function pauseForPendingJobs(db, goal, loop, pending, { stdout, now }) {
+  const pendingJobs = pending.map((j) => ({
+    id: j.id,
+    name: j.name,
+    prompt: j.prompt ?? null,
+    everyMin: j.everyMin,
+    kind: j.kind,
+  }));
+  const alreadyPaused =
+    loop.state?.paused === true &&
+    loop.state?.pause?.kind === 'job_approval' &&
+    JSON.stringify(loop.state?.pendingJobs ?? []) === JSON.stringify(pendingJobs);
+  if (alreadyPaused) return;
+  const updatedLoop = {
+    ...loop,
+    state: { ...(loop.state && typeof loop.state === 'object' ? loop.state : {}), pendingJobs },
+  };
+  const reason = `pending approval for coordinator job(s): ${pending.map((j) => j.name).join(', ')}`;
+  pauseGoalLoop(db, goal, updatedLoop, reason, {
+    kind: 'job_approval',
+    sessionId: loop.coordinatorSessionId ?? null,
+    now,
+  });
+  writeLog(stdout, `worker: goal #${goal.id} paused (${reason})`);
+}
+
+function checkAndPausePlanDeviation(db, goal, loop, { stdout, now }) {
+  let ev = null;
+  try {
+    ev = db
+      .prepare(
+        `SELECT id, at, session_id, data FROM goal_events
+         WHERE goal_id = ?1 AND kind = 'plan_deviation'
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(goal.id);
+  } catch {
+    return false;
+  }
+  if (!ev) return false;
+  const handledId = Number(loop.state?.handledPlanDeviationId) || 0;
+  if (ev.id <= handledId) return false;
+
+  const reason = (typeof ev.data === 'string' && ev.data.trim()) || 'plan deviation detected';
+  const updatedLoop = {
+    ...loop,
+    state: {
+      ...(loop.state && typeof loop.state === 'object' ? loop.state : {}),
+      handledPlanDeviationId: ev.id,
+    },
+  };
+  pauseGoalLoop(db, goal, updatedLoop, reason, {
+    kind: 'plan_deviation',
+    sessionId: ev.session_id ?? loop.coordinatorSessionId ?? null,
+    at: ev.at ?? null,
+    now,
+  });
+  writeLog(stdout, `worker: goal #${goal.id} paused (${reason})`);
+  return true;
+}
+
+function maybeResumeWaitPause(db, goal, loop, met, { stdout }) {
+  if (loop?.state?.paused !== true || loop?.state?.pause?.kind !== 'wait') return false;
+  const waitFor = loop.state?.waitFor ?? loop.state?.pause?.waitFor ?? null;
+  const hasLabels = Array.isArray(waitFor)
+    ? waitFor.length > 0
+    : typeof waitFor === 'string' && waitFor.trim() !== '';
+  if (!hasLabels || !waitSatisfied(waitFor, met)) return false;
+
+  const {
+    pause: _clearedPause,
+    waitFor: _clearedWaitFor,
+    ...restState
+  } = loop.state && typeof loop.state === 'object' ? loop.state : {};
+  updateGoalLoopState(db, goal.id, {
+    state: {
+      ...restState,
+      paused: false,
+      pauseReason: null,
+    },
+  });
+  if (goal.status === 'blocked' || goal.status === 'waiting') {
+    setGoalStatus(db, goal.id, 'working', { reason: 'wait condition satisfied' });
+  }
+  writeLog(stdout, `worker: goal #${goal.id} resumed (wait satisfied)`);
+  return true;
+}
+
+function applyGoalJobSignalAndSideEffects(
+  db,
+  goalId,
+  jobName,
+  parsedSignal,
+  { template = null, loop = null, sessionId = null, stdout, now },
+) {
+  const normalizedSteps = normalizeTemplateSteps(template?.steps ?? []);
+  const stepIndexByKey = new Map(normalizedSteps.map((s) => [s.key, s.index]));
+  const nowSec = Math.floor(now() / 1000);
+  const isoNow = new Date(nowSec * 1000).toISOString();
+
+  const applied = applyJobSignal(db, goalId, parsedSignal, {
+    jobName,
+    currentStepIndex: loop?.currentStep ?? null,
+    stepIndexByKey,
+    now: nowSec,
+  });
+
+  if (Array.isArray(parsedSignal.events) && parsedSignal.events.length > 0) {
+    for (const ev of parsedSignal.events) {
+      if (!ev?.kind) continue;
+      try {
+        addEvent(db, {
+          goal: goalId,
+          kind: ev.kind,
+          session: sessionId ?? null,
+          data: ev.text ?? '',
+          now: isoNow,
+        });
+      } catch {
+        // goal_events is optional in minimal schemas.
+      }
+    }
+  }
+
+  let currentLoop = loop ?? loadLoopForGoal(db, goalId).loop;
+  if (currentLoop && Array.isArray(parsedSignal.met) && parsedSignal.met.length > 0) {
+    const mergedMet = [...new Set([...collectGoalMetLabels(db, goalId, currentLoop), ...parsedSignal.met])];
+    const nextState = {
+      ...(currentLoop.state && typeof currentLoop.state === 'object' ? currentLoop.state : {}),
+      met: mergedMet,
+    };
+    updateGoalLoopState(db, goalId, { state: nextState });
+    currentLoop = { ...currentLoop, state: nextState };
+  }
+
+  const goal = getGoal(db, goalId);
+  if (goal && currentLoop) {
+    checkAndPausePlanDeviation(db, goal, currentLoop, { stdout, now });
+    const latestLoop = loadLoopForGoal(db, goalId).loop ?? currentLoop;
+    const met = collectGoalMetLabels(db, goalId, latestLoop);
+    maybeResumeWaitPause(db, goal, latestLoop, met, { stdout });
+  }
+
+  return applied;
+}
+
+function reconcileGoalLoops(db, { runner, stdout, now }) {
+  const goalIds = listOpenGoalsWithLoop(db);
+  const nowSec = Math.floor(now() / 1000);
+
+  for (const goalId of goalIds) {
+    const goal = getGoal(db, goalId);
+    const { loop, template } = loadLoopForGoal(db, goalId);
+    if (!goal || !loop) continue;
+
+    // Apply any deferred job signals once no step session is running for this goal.
+    if (!hasRunningStepSession(db, goalId, runner)) {
+      let goalJobs = [];
+      try {
+        goalJobs = listGoalJobs(db, goalId);
+      } catch {
+        goalJobs = [];
+      }
+      for (const gj of goalJobs) {
+        if (gj.signalApplied || !gj.lastOutput) continue;
+        const parsedSignal = parseGoalSignal(gj.lastOutput);
+        if (!parsedSignal) continue;
+        applyGoalJobSignalAndSideEffects(db, goalId, gj.name, parsedSignal, {
+          template,
+          loop: loadLoopForGoal(db, goalId).loop ?? loop,
+          sessionId: gj.lastSession ?? null,
+          stdout,
+          now,
+        });
+      }
+    }
+
+    const latestLoop = loadLoopForGoal(db, goalId).loop ?? loop;
+    const met = collectGoalMetLabels(db, goalId, latestLoop);
+    const { pending } = reconcileGoalJobs(db, goalId, {
+      steps: template?.steps ?? [],
+      met,
+      currentStepIndex: latestLoop.currentStep ?? 0,
+      now: nowSec,
+    });
+
+    if (pending.length > 0) {
+      pauseForPendingJobs(db, goal, latestLoop, pending, { stdout, now });
+      continue;
+    }
+
+    if (latestLoop.state?.pendingJobs) {
+      const { pendingJobs: _clearedPendingJobs, ...restState } = latestLoop.state;
+      updateGoalLoopState(db, goalId, { state: restState });
+    }
+
+    const refreshedLoop = loadLoopForGoal(db, goalId).loop ?? latestLoop;
+    if (checkAndPausePlanDeviation(db, goal, refreshedLoop, { stdout, now })) {
+      continue;
+    }
+
+    maybeResumeWaitPause(db, goal, refreshedLoop, met, { stdout });
+  }
+}
+
 /** The ledger key a batch belongs to: the plan's own, else the loop's current step. */
 function batchStepKey(db, goalId, plan) {
   const { loop, template } = loadLoopForGoal(db, goalId);
@@ -470,6 +784,34 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   const recentSessions = listGoalSessions(db, goal.id, { includeClosed: false }).slice(0, 5);
   const trigger = loop.state?.resumedByUser ? 'resumed' : 'autopilot';
   const followUp = buildFollowUpSincePause(db, loop);
+  let prs = [];
+  try {
+    prs = visiblePrs(listGoalPrs(db, goal.id));
+  } catch {
+    prs = [];
+  }
+  let factsMap = {};
+  try {
+    factsMap = listGoalFacts(db, goal.id);
+  } catch {
+    factsMap = {};
+  }
+  let goalJobs = [];
+  try {
+    goalJobs = listGoalJobs(db, goal.id).filter((j) => !j.archivedAt);
+  } catch {
+    goalJobs = [];
+  }
+  let cycle = null;
+  try {
+    const statuses = cycleStatus(db, goal.id, {
+      cycles: template?.cycles ?? [],
+      steps: template?.steps ?? [],
+    });
+    cycle = pickActiveCycleForPrompt(statuses);
+  } catch {
+    cycle = null;
+  }
   const coordinatorPrompt = buildCoordinatorPrompt({
     goal,
     loop,
@@ -481,6 +823,10 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
     recentSessions,
     ledger: tryLedger(stdout, goal.id, () => getLoopLedger(db, goal.id)),
     followUp,
+    prs,
+    facts: formatGoalFactsForPrompt(factsMap),
+    goalJobs,
+    cycle,
   });
 
   let coordSessionId = loop.coordinatorSessionId;
@@ -541,10 +887,18 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
     return;
   }
 
+  const prevStep = loop.currentStep ?? 0;
+  const nextStep = decision.step ?? prevStep;
+  const normalizedSteps = normalizeTemplateSteps(template?.steps ?? []);
   // Kept on the loop so a batch launched on a later tick is filed under this step.
   // Resume instructions have now reached the coordinator, so they are not repeated next turn.
   const { resumeInstructions: _consumed, ...keptState } = loop.state ?? {};
-  loop.state = { ...keptState, stepKey: decision.stepKey };
+  const prevStepKey = keptState.stepKey ?? normalizedSteps[prevStep]?.key ?? null;
+  const nextStepKey = decision.stepKey ?? normalizedSteps[nextStep]?.key ?? null;
+  const goingBack = typeof prevStep === 'number' && typeof nextStep === 'number' && nextStep < prevStep;
+  const nextFailures = decision.action === 'retry' && !goingBack ? (loop.consecutiveFailures ?? 0) + 1 : 0;
+
+  loop.state = { ...keptState, stepKey: decision.stepKey ?? nextStepKey };
   // Raw entries, so an omitted summary keeps the one already saved.
   tryLedger(stdout, goal.id, () => applyProgressUpdates(db, goal.id, decision.data?.progress));
   // Then catch up anything the coordinator left open: steps the loop has moved past (or all of
@@ -561,8 +915,6 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
     });
   }
 
-  const nextFailures = decision.action === 'retry' ? (loop.consecutiveFailures ?? 0) + 1 : 0;
-  const nextStep = decision.step ?? loop.currentStep;
   const decisionAction = {
     action: decision.action,
     effects: decision.effects ?? undefined,
@@ -575,6 +927,35 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   const approvedStops = normalizeStopKeys(loop.state?.approvedStops);
   const stopHits = matchedHardStops(decisionAction, template?.hardStops ?? [], { approved: approvedStops });
   const hitHardStop = stopHits.length > 0;
+
+  const met = collectGoalMetLabels(db, goal.id, loop);
+  const hasUnmetWaitFor =
+    Array.isArray(decision.waitFor) && decision.waitFor.length > 0 && !waitSatisfied(decision.waitFor, met);
+
+  if (
+    hasUnmetWaitFor &&
+    !hitHardStop &&
+    decision.action !== 'stop' &&
+    decision.action !== 'escalate' &&
+    decision.action !== 'done' &&
+    nextFailures < 2
+  ) {
+    const pauseReason = decision.reason || `waiting for: ${decision.waitFor.join(', ')}`;
+    loop.state = {
+      ...(loop.state ?? {}),
+      waitFor: decision.waitFor,
+    };
+    pauseGoalLoop(db, goal, loop, pauseReason, {
+      consecutiveFailures: nextFailures,
+      currentStep: nextStep,
+      lastDecision: decision.action,
+      kind: 'wait',
+      sessionId: coordSessionId ?? null,
+      now,
+    });
+    writeLog(stdout, `worker: goal #${goal.id} paused (${pauseReason})`);
+    return;
+  }
 
   if (
     hitHardStop ||
@@ -612,10 +993,72 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
     return;
   }
 
+  if ((nextStepKey && prevStepKey && nextStepKey !== prevStepKey) || nextStep !== prevStep) {
+    const stepSession = recentSessions.find((s) => s.origin !== 'coordinator') ?? recentSessions[0] ?? null;
+    const transition = onStepTransition(db, goal.id, {
+      cycles: template?.cycles ?? [],
+      steps: template?.steps ?? [],
+      fromKey: prevStepKey,
+      toKey: nextStepKey,
+      outcomeText: stepSession?.last ?? null,
+      facts: flattenGoalFacts(factsMap, loop),
+      now: new Date(now()).toISOString(),
+    });
+    if (transition.action === 'pause') {
+      pauseGoalLoop(db, goal, loop, transition.reason || 'round cap reached', {
+        consecutiveFailures: nextFailures,
+        currentStep: nextStep,
+        lastDecision: decision.action,
+        kind: transition.kind || 'round_cap',
+        sessionId: coordSessionId ?? null,
+        now,
+      });
+      writeLog(stdout, `worker: goal #${goal.id} paused (${transition.reason || 'round cap reached'})`);
+      return;
+    }
+  }
+
+  if (Array.isArray(decision.jobs) && decision.jobs.length > 0) {
+    const nowSec = Math.floor(now() / 1000);
+    const isoNow = new Date(nowSec * 1000).toISOString();
+    const stepSlug = nextStepKey || `step-${nextStep}`;
+    for (const rawJob of decision.jobs) {
+      if (!rawJob || typeof rawJob !== 'object') continue;
+      const rawName =
+        (typeof rawJob.name === 'string' && rawJob.name.trim()) ||
+        (typeof rawJob.id === 'string' && rawJob.id.trim()) ||
+        'job';
+      const fullName = rawName.startsWith(`goal-${goal.id}-`)
+        ? rawName
+        : `goal-${goal.id}-${stepSlug}-${rawName}`;
+      upsertGoalJob(db, {
+        name: fullName,
+        goalId: goal.id,
+        stepKeys: nextStepKey ? [nextStepKey] : [],
+        source: 'coordinator',
+        prompt: typeof rawJob.prompt === 'string' ? rawJob.prompt.trim() : null,
+        kind: typeof rawJob.kind === 'string' && rawJob.kind.trim() ? rawJob.kind.trim() : 'agent',
+        everyMin: Number.isFinite(Number(rawJob.everyMin)) ? Number(rawJob.everyMin) : 60,
+        approved: false,
+        enabled: false,
+        expiresAt: nowSec + 7 * 24 * 60 * 60,
+        now: isoNow,
+      });
+    }
+    const pendingCoordJobs = listGoalJobs(db, goal.id).filter(
+      (j) => j.source === 'coordinator' && !j.archivedAt && !j.approved,
+    );
+    if (pendingCoordJobs.length > 0) {
+      pauseForPendingJobs(db, goal, { ...loop, currentStep: nextStep }, pendingCoordJobs, { stdout, now });
+      return;
+    }
+  }
+
   // A launched step uses up the approvals; a turn that launches nothing keeps them for the next one.
   const {
     pause: _clearedPause,
     pendingStops: _clearedPending,
+    waitFor: _clearedWaitFor,
     ...stateWithoutPause
   } = loop.state && typeof loop.state === 'object' ? loop.state : {};
   if (decision.nextPrompt) delete stateWithoutPause.approvedStops;
@@ -632,7 +1075,16 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   });
 
   if (decision.nextPrompt) {
-    const stepKey = decision.stepKey ?? normalizeTemplateSteps(template?.steps)[nextStep]?.key;
+    const stepKey = decision.stepKey ?? normalizedSteps[nextStep]?.key;
+    const targetStep =
+      (stepKey ? normalizedSteps.find((s) => s.key === stepKey) : null) ??
+      normalizedSteps[nextStep] ??
+      null;
+    const stepEffects = Array.isArray(decision.effects)
+      ? decision.effects
+      : Array.isArray(targetStep?.effects)
+        ? targetStep.effects
+        : null;
     // Set while a started step still needs its finish recorded.
     let openStepKey = null;
     let stepSessionId = null;
@@ -646,7 +1098,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
       const started = await api.startForGoal(goal.id, {
         prompt: decision.nextPrompt,
         engine,
-        ...(Array.isArray(decision.effects) ? { stepEffects: decision.effects } : {}),
+        ...(Array.isArray(stepEffects) ? { stepEffects } : {}),
         origin: 'loop_step',
         ...(stepKey ? { stepKey } : {}),
         author: 'system',
@@ -1004,6 +1456,27 @@ export async function runWorker({
     return false;
   };
 
+  const maybeApplyGoalJobSignal = (jobId, jobName, output, sessionId = null) => {
+    let goalId = null;
+    try {
+      goalId = db.prepare('SELECT goal_id AS goalId FROM jobs WHERE id = ?1').get(jobId)?.goalId ?? null;
+    } catch {
+      goalId = null;
+    }
+    if (goalId == null) return;
+    if (hasRunningStepSession(db, goalId, runner)) return;
+    const parsedSignal = parseGoalSignal(output);
+    if (!parsedSignal) return;
+    const { loop, template } = loadLoopForGoal(db, goalId);
+    applyGoalJobSignalAndSideEffects(db, goalId, jobName, parsedSignal, {
+      template,
+      loop,
+      sessionId,
+      stdout,
+      now,
+    });
+  };
+
   const runDueJobs = async () => {
     const dueJobs = dueRunnableJobs(db, Math.floor(now() / 1000));
     let ran = 0;
@@ -1027,7 +1500,11 @@ export async function runWorker({
             args: job.args,
           });
           const jobStatus = result?.ok ? 'ok' : 'error';
-          finishJob(db, job.id, jobStatus, result?.output ?? '', null);
+          const output = result?.output ?? '';
+          finishJob(db, job.id, jobStatus, output, null);
+          if (jobStatus === 'ok') {
+            maybeApplyGoalJobSignal(job.id, job.name, output, null);
+          }
         } catch (err) {
           const msg = err?.message ?? String(err);
           writeLog(stdout, `worker: tool job #${job.id} (${job.name}) failed: ${msg}`);
@@ -1057,7 +1534,11 @@ export async function runWorker({
         await api.whenIdle(whenIdleOpts);
         const session = sessionId ? getSession(db, sessionId) : null;
         const jobStatus = session?.status === 'error' || signal?.aborted ? 'error' : 'ok';
-        finishJob(db, job.id, jobStatus, session?.last ?? '', sessionId);
+        const output = session?.last ?? '';
+        finishJob(db, job.id, jobStatus, output, sessionId);
+        if (jobStatus === 'ok') {
+          maybeApplyGoalJobSignal(job.id, job.name, output, sessionId);
+        }
       } catch (err) {
         const msg = err?.message ?? String(err);
         writeLog(stdout, `worker: agent job #${job.id} (${job.name}) failed: ${msg}`);
@@ -1097,6 +1578,7 @@ export async function runWorker({
       recoverInterruptedSessions();
       const resumed = (await processResumeAfter()) > 0;
       if (signal?.aborted) return false;
+      reconcileGoalLoops(db, { runner, stdout, now });
 
       // Reserve a slot for due jobs after a goal step so neither goals nor jobs can starve the other.
       if (lastTurnKind === 'goal') {
