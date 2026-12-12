@@ -1,6 +1,7 @@
 /** Human-readable text formatters for CLI commands. */
 
 import { summarizeBatch } from '../../domain/batches.mjs';
+import { visiblePrs } from '../../domain/goal-prs.mjs';
 
 function clip(s, n = 80) {
   const t = String(s ?? '').trim().split(/\s+/).filter(Boolean).join(' ');
@@ -162,6 +163,119 @@ export function formatRetroEvidence(digests, retroId) {
     return `(no evidence digests for retro #${retroId})\n`;
   }
   return `${digests.map((d) => d.digestText || JSON.stringify(d.digest)).join('\n\n')}\n`;
+}
+
+export function formatGoalFacts(facts, goalId) {
+  if (!Array.isArray(facts) || facts.length === 0) {
+    return goalId != null ? `(no facts for goal #${goalId})\n` : '(no facts)\n';
+  }
+  const lines = facts.map((f) => {
+    const val = typeof f.facts === 'string' ? f.facts : JSON.stringify(f.facts);
+    const ts = f.updatedAt ? ` (${f.updatedAt})` : '';
+    return `${f.jobName}: ${clip(val, 100)}${ts}`;
+  });
+  return `${lines.join('\n')}\n`;
+}
+
+export function formatGoalRounds(rounds, goalId) {
+  if (!Array.isArray(rounds) || rounds.length === 0) {
+    return goalId != null ? `(no rounds for goal #${goalId})\n` : '(no rounds)\n';
+  }
+  const lines = rounds.map((r) => {
+    const step = r.stepKey ? ` step:${r.stepKey}` : '';
+    const outcome = r.outcome && typeof r.outcome === 'object'
+      ? ` ${r.outcome.passed ? 'passed' : `new=${r.outcome.findings?.new ?? 0}, important=${r.outcome.findings?.important ?? 0}`}${r.outcome.head ? ` head:${r.outcome.head}` : ''}`
+      : '';
+    const ts = r.createdAt ? ` (${r.createdAt})` : '';
+    return `${r.cycleId} r${r.round}${step}${outcome}${ts}`;
+  });
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Groups visible goal PRs so any stack (shared non-empty `stackKey` with >1 PR or `layerCount > 1`)
+ * is represented as a single entry.
+ */
+export function groupGoalPrEntries(prs) {
+  const list = visiblePrs(prs);
+  const entries = [];
+  const stacks = new Map();
+
+  for (const pr of list) {
+    const key = typeof pr.stackKey === 'string' ? pr.stackKey.trim() : '';
+    if (key) {
+      let group = stacks.get(key);
+      if (!group) {
+        group = [];
+        stacks.set(key, group);
+        entries.push({ kind: 'stack', stackKey: key, layers: group });
+      }
+      group.push(pr);
+    } else {
+      entries.push({ kind: 'single', pr });
+    }
+  }
+
+  return entries.map((entry) => {
+    if (entry.kind !== 'stack') return entry;
+    const layers = [...entry.layers].sort((a, b) => Number(a.layerIndex ?? 0) - Number(b.layerIndex ?? 0));
+    const isStack = layers.length > 1 || layers.some((l) => Number(l.layerCount ?? 1) > 1);
+    return isStack ? { kind: 'stack', stackKey: entry.stackKey, layers } : { kind: 'single', pr: layers[0] };
+  });
+}
+
+export function formatGoalPrs(prs, goalId) {
+  const entries = groupGoalPrEntries(prs);
+  if (entries.length === 0) {
+    return goalId != null ? `(no PRs for goal #${goalId})\n` : '(no PRs)\n';
+  }
+  const lines = entries.map((entry) => {
+    if (entry.kind === 'stack') {
+      const count = entry.layers.length;
+      const refs = entry.layers
+        .map((l) => (l.number != null ? `#${l.number}` : l.branch || l.url || '?'))
+        .join(', ');
+      const states = [...new Set(entry.layers.map((l) => l.state || 'open'))].join('/');
+      const repo = entry.layers[0]?.repo ? `${entry.layers[0].repo} ` : '';
+      return `[stack:${entry.stackKey}] ${repo}(${count} layer(s): ${refs}) [${states}]`;
+    }
+    const pr = entry.pr;
+    const num = pr.number != null ? `#${pr.number} ` : '';
+    const repo = pr.repo ? `${pr.repo} ` : '';
+    const branch = pr.branch ? `${pr.branch}` : '';
+    const url = pr.url ? `  ${pr.url}` : '';
+    return `${repo}${num}${branch} [${pr.state || 'open'}]${url}`.trim();
+  });
+  return `${lines.join('\n')}\n`;
+}
+
+export function formatRetroIssues(issues) {
+  if (!Array.isArray(issues) || issues.length === 0) {
+    return '(no retro issues)\n';
+  }
+  const lines = issues.map((issue) => {
+    const scope = [];
+    if (issue.retroId != null) scope.push(`retro:#${issue.retroId}`);
+    if (issue.loopId != null) scope.push(`loop:#${issue.loopId}`);
+    if (issue.goalId != null) scope.push(`goal:#${issue.goalId}`);
+    if (issue.area) scope.push(`area:${issue.area}`);
+    const scopePart = scope.length > 0 ? ` (${scope.join(', ')})` : '';
+    const sev = issue.severity ? `/${issue.severity}` : '';
+    return `#${issue.id} [${issue.status}${sev}] ${issue.title}${scopePart}`;
+  });
+  return `${lines.join('\n')}\n`;
+}
+
+export function formatRetroAutoApplies(autoApplies) {
+  if (!Array.isArray(autoApplies) || autoApplies.length === 0) {
+    return '(no retro auto-applies)\n';
+  }
+  const lines = autoApplies.map((row) => {
+    const rev = row.toRevision != null ? ` r${row.fromRevision ?? '?'}->r${row.toRevision}` : '';
+    const ts = row.createdAt ? ` (${row.createdAt})` : '';
+    return `#${row.id} [${row.status}] retro:#${row.retroId} loop:#${row.loopId}${rev}${ts}`;
+  });
+  return `${lines.join('\n')}\n`;
 }
 
 export function formatBoard({ proposals, parked }) {
