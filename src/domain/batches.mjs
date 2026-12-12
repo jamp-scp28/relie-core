@@ -387,10 +387,12 @@ export function layerBranchName(intBranch, wave) {
 
 /**
  * Computes the stacked PR layout for a batch's active (non-skipped) waves:
- * each wave gets `branch = layerBranchName(intBranch, wave)` stacked onto the previous wave's
- * branch (or `baseBranch` for the first wave).
- * @param {{ baseBranch?: string, base_branch?: string, integrationBranch?: string, integration_branch?: string, tasks?: Array<{ wave?: number, status?: string }> }} batch
- * @returns {Array<{ wave: number, branch: string, base: string }>}
+ * when `batch.layers` declares wave groups (`{ index, name, waves }`), groups active waves by
+ * those declared layers with `branch = `${intBranch}-l${n}``; otherwise falls back to one layer
+ * per wave (`layerBranchName(intBranch, wave)`). Layer 1 is based on `baseBranch`, and each
+ * subsequent layer is based on the layer below it.
+ * @param {{ baseBranch?: string, base_branch?: string, integrationBranch?: string, integration_branch?: string, layers?: Array<{ index?: number, name?: string, waves?: number[] }>, tasks?: Array<{ wave?: number, status?: string }> }} batch
+ * @returns {Array<{ wave: number, branch: string, base: string, index?: number, name?: string, waves?: number[] }>}
  */
 export function stackLayout(batch) {
   const intBranch = String(batch?.integrationBranch ?? batch?.integration_branch ?? '').trim();
@@ -404,6 +406,38 @@ export function stackLayout(batch) {
     if (st === 'skipped') continue;
     const wave = Number.isFinite(Number(t?.wave)) ? Math.max(1, Math.trunc(Number(t.wave))) : 1;
     waveSet.add(wave);
+  }
+  if (waveSet.size === 0) return [];
+
+  const declared = (Array.isArray(batch?.layers) ? batch.layers : [])
+    .filter((l) => l && Array.isArray(l.waves) && l.waves.length > 0);
+  if (declared.length > 0) {
+    const ordered = declared
+      .map((l, idx) => ({
+        layer: l,
+        ord: idx,
+        index: Number.isFinite(Number(l.index)) && Number(l.index) > 0 ? Math.trunc(Number(l.index)) : idx + 1,
+      }))
+      .sort((a, b) => a.index - b.index || a.ord - b.ord);
+
+    let prevBase = baseBranch;
+    const out = [];
+    for (const item of ordered) {
+      const activeWaves = [...new Set(item.layer.waves.map(Number).filter((w) => waveSet.has(w)))].sort((a, b) => a - b);
+      if (activeWaves.length === 0) continue;
+      const branch = `${intBranch}-l${item.index}`;
+      const name = typeof item.layer.name === 'string' ? item.layer.name.trim() : '';
+      out.push({
+        index: item.index,
+        ...(name ? { name } : {}),
+        waves: activeWaves,
+        wave: activeWaves[activeWaves.length - 1],
+        branch,
+        base: prevBase,
+      });
+      prevBase = branch;
+    }
+    return out;
   }
 
   const waves = Array.from(waveSet).sort((a, b) => a - b);

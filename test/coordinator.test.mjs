@@ -74,6 +74,23 @@ describe('domain/coordinator', () => {
         true,
       );
     });
+
+    it('matches custom string stops only against declared effects/stepEffects or outcomes, never prose', () => {
+      // "Jorge merges" is prose; declared effects [write] must not trip the merge stop.
+      assert.equal(matchesHardStop({ nextPrompt: 'Jorge merges', effects: ['write'] }, ['merge']), false);
+      assert.equal(matchesHardStop({ nextPrompt: 'Jorge merges', stepEffects: ['write'] }, ['merge']), false);
+      // A declared merge effect does stop, even without prose mentioning merge.
+      assert.equal(matchesHardStop({ effects: ['merge'] }, ['merge']), true);
+      // Declared outcomes match custom outcome stops; prose is ignored.
+      assert.equal(
+        matchesHardStop({ nextPrompt: 'Jorge says ticket mismatch', outcomes: ['ticket_mismatch'] }, ['ticket mismatch']),
+        true,
+      );
+      assert.equal(
+        matchesHardStop({ nextPrompt: 'Jorge says blocking finding', outcomes: ['ok'] }, ['blocking finding']),
+        false,
+      );
+    });
   });
 
   describe('buildCoordinatorPrompt', () => {
@@ -309,6 +326,58 @@ describe('domain/coordinator', () => {
       assert.doesNotMatch(plain, /## Human follow-up since pause/);
       assert.match(plain, /## Decision Format[\s\S]*pause[\s\S]*escalate[\s\S]*<loop-questions>/);
     });
+
+    it('renders Canonical PRs (excluding superseded), Facts, Goal Jobs, cycle, and requires effects', () => {
+      const prompt = buildCoordinatorPrompt({
+        goal: { id: 10, title: 'Stacked PRs' },
+        loop: { currentStep: 0, consecutiveFailures: 0 },
+        cycle: '2/3',
+        prs: [
+          {
+            repo: 'relie-core',
+            ticket: 'PRF-971',
+            number: 147,
+            branch: 'feat/PRF-971-old',
+            base: 'main',
+            status: 'superseded',
+          },
+          {
+            repo: 'relie-core',
+            ticket: 'PRF-971',
+            layers: [
+              { number: 148, branch: 'feat/PRF-971-a', base: 'main' },
+              { number: 149, branch: 'feat/PRF-971-b', base: 'feat/PRF-971-a' },
+            ],
+          },
+        ],
+        facts: [
+          { key: 'branch', value: 'main', source: 'git', age: '5m' },
+          { key: 'env', value: 'qa' },
+        ],
+        goalJobs: [
+          { id: 7, name: 'nightly-sync', kind: 'agent', prompt: 'Sync goals' },
+        ],
+      });
+
+      assert.match(prompt, /## Canonical PRs/);
+      assert.match(prompt, /push to the existing one for that repo and ticket/);
+      assert.doesNotMatch(prompt, /#147/);
+      assert.match(prompt, /#148/);
+      assert.match(prompt, /#149/);
+      assert.match(prompt, /stack of 2:/);
+      assert.match(prompt, /1\/2 #148 feat\/PRF-971-a → main/);
+      assert.match(prompt, /2\/2 #149 feat\/PRF-971-b → feat\/PRF-971-a/);
+
+      assert.match(prompt, /## Facts/);
+      assert.match(prompt, /- branch: main \(source: git, age: 5m\)/);
+      assert.match(prompt, /- env: qa/);
+
+      assert.match(prompt, /## Goal Jobs/);
+      assert.match(prompt, /- nightly-sync #7 agent: Sync goals/);
+
+      assert.match(prompt, /- cycle: round 2\/3/);
+      assert.match(prompt, /Declare "effects" \(required\)/);
+    });
   });
 
   describe('parseLoopDecision', () => {
@@ -383,6 +452,31 @@ describe('domain/coordinator', () => {
       assert.equal(decision.ok, true);
       assert.equal(decision.stepKey, null);
       assert.deepEqual(decision.progress, []);
+    });
+
+    it('parses waitFor labels and jobs specs', () => {
+      const decision = parseLoopDecision(
+        `<loop-decision>${JSON.stringify({
+          action: 'continue',
+          step: 0,
+          waitFor: [' approval ', 'green-tests'],
+          jobs: [{ name: 'nightly-sync', prompt: 'Sync goals', everyMin: 60 }],
+        })}</loop-decision>`,
+      );
+
+      assert.equal(decision.ok, true);
+      assert.deepEqual(decision.waitFor, ['approval', 'green-tests']);
+      assert.deepEqual(decision.jobs, [
+        { name: 'nightly-sync', prompt: 'Sync goals', everyMin: 60 },
+      ]);
+    });
+
+    it('defaults waitFor to [] and jobs to null when omitted', () => {
+      const decision = parseLoopDecision(
+        '<loop-decision>{"action":"continue","step":0}</loop-decision>',
+      );
+      assert.deepEqual(decision.waitFor, []);
+      assert.equal(decision.jobs, null);
     });
 
     it('strips markdown code fences and uses the last <loop-decision> block', () => {

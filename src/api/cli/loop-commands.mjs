@@ -2,8 +2,10 @@ import {
   applyRetro,
   collectPendingRetros,
   collectRetro,
+  repairRetro,
   startRetro,
 } from '../../app/retro.mjs';
+import { validateCycles } from '../../domain/loop-cycles.mjs';
 import { connectApi, createStandaloneApi } from '../../infra/standalone-api.mjs';
 import { getGoal } from '../../infra/db/goals.mjs';
 import {
@@ -26,16 +28,24 @@ import {
   retireEntry,
   updateEntry,
 } from '../../infra/db/playbook.mjs';
+import { listRetroAutoApplies } from '../../infra/db/retro-auto-applies.mjs';
 import { listRetroDigests } from '../../infra/db/retro-evidence.mjs';
+import { listRetroIssues } from '../../infra/db/retro-issues.mjs';
 import { getRetro, listRetros } from '../../infra/db/retros.mjs';
 import { getSession } from '../../infra/db/sessions.mjs';
 import { CliError } from './args.mjs';
-import { formatRetro, formatRetroEvidence, formatRetros } from './format.mjs';
+import {
+  formatRetro,
+  formatRetroAutoApplies,
+  formatRetroEvidence,
+  formatRetroIssues,
+  formatRetros,
+} from './format.mjs';
 
 const LOOP_USAGE =
   'Usage: relie loop list|show <id|name>|add <name>|edit <id|name>|rm <id|name>|attach <goalId> <loop>|retro <loop> [--goals N] [--sessions N] [--limit N]|retro-apply <retroId> [--all]|revisions <loop>|restore <loop> <rev>';
 const RETRO_USAGE =
-  'Usage: relie retro list|show <id>|evidence <id>|goal <goalId>|run [--goal <id>|--loop <loop>|--project <name>] [--goals N] [--sessions N]|apply <id> [--all]';
+  'Usage: relie retro list|show <id>|evidence <id>|goal <goalId>|run [--goal <id>|--loop <loop>|--project <name>] [--goals N] [--sessions N]|collect [<id>]|apply <id> [--all]|issues|auto-applies';
 const PLAYBOOK_USAGE =
   'Usage: relie playbook list|add <title>|edit <id>|retire <id>';
 const POSTMORTEM_USAGE =
@@ -380,10 +390,24 @@ export async function handleLoop(db, positionals, values = {}, json = false, ctx
     if (values['hard-stops'] !== undefined) {
       patch.hardStops = parseListValue(values['hard-stops'], 'hard-stops');
     }
+    if (values.cycles !== undefined) {
+      let parsedCycles;
+      try {
+        parsedCycles = JSON.parse(String(values.cycles));
+      } catch {
+        throw new CliError('Invalid cycles JSON');
+      }
+      const effectiveSteps = patch.steps !== undefined ? patch.steps : existing.steps;
+      try {
+        patch.cycles = validateCycles(parsedCycles, effectiveSteps);
+      } catch (err) {
+        throw new CliError(err.message);
+      }
+    }
     if (values.summary !== undefined) patch.summary = String(values.summary);
     if (Object.keys(patch).length === 0) {
       throw new CliError(
-        'Nothing to update. Pass --name, --description, --steps, --done-when, or --hard-stops.',
+        'Nothing to update. Pass --name, --description, --steps, --done-when, --hard-stops, or --cycles.',
       );
     }
     ensureLoopsSchema(db);
@@ -670,6 +694,65 @@ export async function handleRetro(db, positionals, values = {}, json = false, ct
     return json
       ? JSON.stringify(payload, null, 2) + '\n'
       : formatRetroResult({ retro, loop }).replace(/relie loop retro-apply/, 'relie retro apply');
+  }
+
+  if (sub === 'collect') {
+    if (positionals[2]) {
+      const id = parsePositiveInt(positionals[2], 'retro id');
+      let retro = getRetro(db, id);
+      if (!retro) throw new CliError(`Retro #${id} not found`);
+      if (retro.status === 'running') {
+        retro = collectRetro(db, id) ?? retro;
+      }
+      if (retro.status === 'needs_repair') {
+        const api = await resolveRetroApi(db, values, ctx);
+        retro = (await repairRetro(db, api, retro.id)) ?? retro;
+      }
+      return json ? JSON.stringify(retro, null, 2) + '\n' : formatRetro(retro);
+    }
+
+    const collected = collectPendingRetros(db);
+    const needsRepair = hasTable(db, 'retros') ? listRetros(db, { status: 'needs_repair' }) : [];
+    const resultsById = new Map(collected.map((r) => [r.id, r]));
+    if (needsRepair.length > 0 && (ctx.api || ctx.runner || ctx.workspace)) {
+      const api = await resolveRetroApi(db, values, ctx);
+      if (typeof api.sendMessage === 'function') {
+        for (const r of needsRepair) {
+          const repaired = await repairRetro(db, api, r.id);
+          if (repaired) resultsById.set(repaired.id, repaired);
+        }
+      }
+    }
+    const items = Array.from(resultsById.values());
+    return json ? JSON.stringify(items, null, 2) + '\n' : formatRetros(items, '(no retros collected)\n');
+  }
+
+  if (sub === 'issues') {
+    const filters = {};
+    if (values.goal !== undefined) filters.goalId = parsePositiveInt(values.goal, 'goal id');
+    if (values.loop !== undefined) {
+      const loopId = resolveOptionalLoopId(db, values.loop);
+      if (loopId === null) return json ? '[]\n' : '(no retro issues)\n';
+      filters.loopId = loopId;
+    }
+    if (values.project !== undefined) filters.project = String(values.project);
+    if (values.status !== undefined) filters.status = String(values.status);
+    if (values.limit !== undefined) filters.limit = parsePositiveInt(values.limit, 'limit');
+    const issues = listRetroIssues(db, filters);
+    return json ? JSON.stringify(issues, null, 2) + '\n' : formatRetroIssues(issues);
+  }
+
+  if (sub === 'auto-applies') {
+    const filters = {};
+    if (values.loop !== undefined) {
+      const loopId = resolveOptionalLoopId(db, values.loop);
+      if (loopId === null) return json ? '[]\n' : '(no retro auto-applies)\n';
+      filters.loopId = loopId;
+    }
+    if (values.status !== undefined) filters.status = String(values.status);
+    if (values.limit !== undefined) filters.limit = parsePositiveInt(values.limit, 'limit');
+    const autoApplies = listRetroAutoApplies(db, filters);
+    return json ? JSON.stringify(autoApplies, null, 2) + '\n' : formatRetroAutoApplies(autoApplies);
   }
 
   if (sub === 'apply') {

@@ -106,11 +106,36 @@ export function ensureBatchLayersColumn(db) {
   return ok;
 }
 
+const budgetColumn = new WeakMap();
+
+/**
+ * Ensures `batches.budget_json` exists (older/shared databases lack it) without touching
+ * `user_version`. A read-only connection that can't add it reads every batch with `budget: null`.
+ */
+export function ensureBatchBudgetColumn(db) {
+  if (!db) return false;
+  if (budgetColumn.has(db)) return budgetColumn.get(db);
+  let ok = false;
+  try {
+    const cols = db.prepare('PRAGMA table_info(batches)').all();
+    ok = cols.some((c) => c.name === 'budget_json');
+    if (!ok && cols.length > 0) {
+      db.exec('ALTER TABLE batches ADD COLUMN budget_json TEXT DEFAULT NULL');
+      ok = true;
+    }
+  } catch {
+    ok = false;
+  }
+  budgetColumn.set(db, ok);
+  return ok;
+}
+
 function batchCols(db) {
   const autonomy = ensureBatchAutonomyColumn(db) ? 'autonomy' : "'manual' AS autonomy";
   const finish = ensureBatchFinishColumns(db) ? 'finish_mode, pr_url' : "'merge' AS finish_mode, '' AS pr_url";
   const layers = ensureBatchLayersColumn(db) ? 'layers_json' : "'[]' AS layers_json";
-  return `${BATCH_COLS}, ${autonomy}, ${finish}, ${layers}`;
+  const budget = ensureBatchBudgetColumn(db) ? 'budget_json' : 'NULL AS budget_json';
+  return `${BATCH_COLS}, ${autonomy}, ${finish}, ${layers}, ${budget}`;
 }
 
 const TASK_COLS = `id, batch_id, ord, wave, title, prompt, extra_context,
@@ -141,10 +166,22 @@ function parseJsonArray(raw) {
 
 function normalizeLayer(layer) {
   if (!layer || typeof layer !== 'object') return null;
-  const wave = Number(layer.wave);
-  if (!Number.isFinite(wave)) return null;
+  const waves = Array.isArray(layer.waves)
+    ? layer.waves.map((w) => Number(w)).filter((w) => Number.isFinite(w) && w > 0).map((w) => Math.trunc(w))
+    : [];
+  const rawWave = Number(layer.wave);
+  const wave = Number.isFinite(rawWave) && rawWave > 0
+    ? Math.trunc(rawWave)
+    : (waves.length > 0 ? waves[0] : null);
+  if (wave == null) return null;
+  const rawIndex = Number(layer.index);
+  const index = Number.isFinite(rawIndex) && rawIndex > 0 ? Math.trunc(rawIndex) : undefined;
+  const name = typeof layer.name === 'string' ? layer.name.trim() : '';
   return {
-    wave: Math.max(1, Math.trunc(wave)),
+    ...(index != null ? { index } : {}),
+    ...(name ? { name } : {}),
+    ...(waves.length > 0 ? { waves } : {}),
+    wave,
     branch: String(layer.branch ?? ''),
     base: String(layer.base ?? ''),
     prUrl: String(layer.prUrl ?? ''),
@@ -239,6 +276,7 @@ function batchToJson(db, row) {
     finish: normalizeFinish(row.finish_mode),
     prUrl: row.pr_url ?? '',
     layers: normalizeLayers(parseJsonArray(row.layers_json)),
+    budget: parseJsonOrNull(row.budget_json),
     preflight: parseJsonOrNull(row.preflight_json),
     reviews,
     tasks,
@@ -278,7 +316,7 @@ export function getBatch(db, id) {
 /** Inserts a new batch row and returns its numeric id. */
 export function createBatchRecord(
   db,
-  { goalId = null, sourceSessionId = 'standalone', title, project = null, repoRoot = '', baseBranch = '', maxConcurrency = 3, expectedResult = null, autonomy = 'manual', finish = 'merge', now = new Date().toISOString() },
+  { goalId = null, sourceSessionId = 'standalone', title, project = null, repoRoot = '', baseBranch = '', maxConcurrency = 3, expectedResult = null, autonomy = 'manual', finish = 'merge', layers = [], budget = null, now = new Date().toISOString() },
 ) {
   const mode = normalizeAutonomy(autonomy);
   if (mode !== 'manual' && !ensureBatchAutonomyColumn(db)) {
@@ -299,6 +337,8 @@ export function createBatchRecord(
   const id = Number(res.lastInsertRowid);
   if (mode !== 'manual') setBatchAutonomy(db, id, mode, now);
   if (finishMode !== 'merge') setBatchFinish(db, id, finishMode, now);
+  if (Array.isArray(layers) && layers.length > 0) setBatchLayers(db, id, layers, now);
+  if (budget && typeof budget === 'object') setBatchBudget(db, id, budget, now);
   return id;
 }
 
@@ -318,12 +358,22 @@ export function setBatchPrUrl(db, batchId, url, now = new Date().toISOString()) 
   return true;
 }
 
-/** Records the stacked PR layers (`[{wave, branch, base, prUrl, prState}]`) for a batch. */
+/** Records the stacked PR layers (`[{wave, branch, base, prUrl, prState, index?, name?, waves?}]`) for a batch. */
 export function setBatchLayers(db, batchId, layers, now = new Date().toISOString()) {
   if (!ensureBatchLayersColumn(db)) return false;
   const res = db
     .prepare('UPDATE batches SET layers_json = ?1, updated_at = ?2 WHERE id = ?3')
     .run(JSON.stringify(normalizeLayers(layers)), now, batchId);
+  return res.changes === 1;
+}
+
+/** Records the size budget (`{files, lines, generated}`) for a batch. */
+export function setBatchBudget(db, batchId, budget, now = new Date().toISOString()) {
+  if (!ensureBatchBudgetColumn(db)) return false;
+  const val = budget && typeof budget === 'object' ? JSON.stringify(budget) : null;
+  const res = db
+    .prepare('UPDATE batches SET budget_json = ?1, updated_at = ?2 WHERE id = ?3')
+    .run(val, now, batchId);
   return res.changes === 1;
 }
 

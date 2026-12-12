@@ -278,6 +278,9 @@ export const DEFAULT_RETRO_SETTINGS = Object.freeze({
   retroMaxSessions: 25,
   retroMaxChars: 12000,
   retroIncludeRelated: true,
+  retroAutoOnClose: true,
+  retroSteeringThreshold: 5,
+  retroAutoApply: true,
 });
 
 function positiveIntSetting(value, fallback) {
@@ -287,9 +290,7 @@ function positiveIntSetting(value, fallback) {
 }
 
 /**
- * Reads retrospective digest settings from `<workspace>/settings.json`.
- * Returns `{ retroGoals, retroMaxSessions, retroMaxChars, retroIncludeRelated }` with defaults
- * `{ retroGoals: 3, retroMaxSessions: 25, retroMaxChars: 12000, retroIncludeRelated: true }`.
+ * Reads retrospective settings from `<workspace>/settings.json`.
  */
 export function readRetroSettings(workspace) {
   const settings = readWorkspaceSettings(workspace);
@@ -301,6 +302,18 @@ export function readRetroSettings(workspace) {
       typeof settings.retroIncludeRelated === 'boolean'
         ? settings.retroIncludeRelated
         : DEFAULT_RETRO_SETTINGS.retroIncludeRelated,
+    retroAutoOnClose:
+      typeof settings.retroAutoOnClose === 'boolean'
+        ? settings.retroAutoOnClose
+        : DEFAULT_RETRO_SETTINGS.retroAutoOnClose,
+    retroSteeringThreshold: positiveIntSetting(
+      settings.retroSteeringThreshold,
+      DEFAULT_RETRO_SETTINGS.retroSteeringThreshold,
+    ),
+    retroAutoApply:
+      typeof settings.retroAutoApply === 'boolean'
+        ? settings.retroAutoApply
+        : DEFAULT_RETRO_SETTINGS.retroAutoApply,
   };
 }
 

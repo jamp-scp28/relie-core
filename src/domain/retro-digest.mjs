@@ -19,6 +19,20 @@ const LAUNCH_EVENT_KINDS = new Set(['session', 'launch', 'launched', 'started', 
 // Goal events written by the human. Plain notes are NOT here: most are batch/autopilot bookkeeping.
 const HUMAN_EVENT_KINDS = new Set(['human', 'intervention', 'approval', 'approved', 'override', 'reopen']);
 const RESUME_EVENT_KINDS = new Set(['resume', 'resumed', 'handoff', 'handover']);
+const PAUSE_EVENT_KINDS = new Set([
+  'pause',
+  'paused',
+  'stop',
+  'hard_stop',
+  'gate',
+  'wait',
+  'job_approval',
+  'round_cap',
+  'plan_deviation',
+  'plan_approval',
+  're_approval',
+  'reapproval',
+]);
 // Notes/status events that record a human resuming a paused goal.
 const HUMAN_EVENT_TEXT_RE = /^\s*resume instructions:|\bresumed by (?:user|human)\b/i;
 // Prompts written by Relie itself, never typed by the human (used when a turn has no recorded author).
@@ -34,6 +48,16 @@ const RESUME_EVENT_TEXT_RE = HUMAN_EVENT_TEXT_RE;
 const HUMAN_TEXT_RE = /^\s*<human-reply>/i;
 const ERROR_TURN_RE = /^\s*\[(?:error|permission denied)\]/i;
 const CONFLICT_TEXT_RE = /\b(?:merge|rebase|worktree|file)\s+conflicts?\b|CONFLICT\s*\(/i;
+
+const FRICTION_PAUSE_RE = /\b(?:wait|waiting|job[_\s-]?approval|round[_\s-]?cap|plan[_\s-]?deviation)\b/i;
+const GATE_PLAN_RE = /\bplan[_\s-]?(?:approval|approved|gate)\b|\bapprov(?:e|ed|ing)\s+(?:the\s+)?plan\b/i;
+const GATE_STOP_KIND_RE = /^(?:plan_approval|merge|merge_stop|promote|promote_stop|deploy|deploy_stop|prod_release|gate)$/i;
+const GATE_STOP_TEXT_RE = /\b(?:merge|promote|deploy|prod(?:uction)?[_\s-]?release)\b/i;
+const REAPPROVAL_RE = /\bre[-_\s]?approv(?:al|ed|e)\b/i;
+const NEW_INSTRUCTION_PREFIX_RE = /^\s*(?:resume instructions:|<resume-note>|resume note:|instructions:)\s*(.+)$/i;
+const EMPTY_INSTRUCTION_RE = /^(?:none|n\/a|no new instructions?)$/i;
+const BARE_RESUME_RE =
+  /^(?:from:\s*\S+\s+to:\s*\S+\s*)?(?:reason:\s*)?(?:resumed(?:\s+by\s+(?:user|human))?|resume|handoff|handover|re[-_\s]?approv(?:al|ed|e)|approv(?:al|ed|e)(?:\s+by\s+(?:user|human))?|ok|yes|continue)(?:\s+with\s+no\s+new\s+instructions?)?[\s:.,-]*$/i;
 
 function cleanString(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -60,6 +84,89 @@ function nonNegInt(value, fallback) {
 
 function lowerToken(value) {
   return cleanString(value).toLowerCase();
+}
+
+function hasNewInstructions(rawText) {
+  const text = cleanString(rawText);
+  if (!text) return false;
+  const prefixMatch = NEW_INSTRUCTION_PREFIX_RE.exec(text);
+  if (prefixMatch) {
+    const rest = cleanString(prefixMatch[1]).replace(/<\/resume-note>\s*$/i, '').trim();
+    return Boolean(rest) && !EMPTY_INSTRUCTION_RE.test(rest);
+  }
+  if (/\bno new instructions?\b/i.test(text)) return false;
+  if (BARE_RESUME_RE.test(text)) return false;
+  return true;
+}
+
+/**
+ * Classifies a human intervention or pause into `'gate'`, `'steering'`, or `'friction'`.
+ * - `gate`: plan approval; merge, promote or deploy stops
+ * - `steering`: a resume or note with new instructions
+ * - `friction`: a resume or re-approval with no new instructions, plus `wait`, `job_approval`,
+ *   `round_cap` and `plan_deviation` pauses
+ */
+export function classifyIntervention(item) {
+  if (!item || typeof item !== 'object') return 'steering';
+  const kind = lowerToken(item.kind);
+  const pauseKind = lowerToken(item.pauseKind ?? item.pause_kind ?? item.stop);
+  const text = cleanString(item.text ?? item.data ?? item.reason ?? '');
+
+  // 1. Friction pauses (`wait`, `job_approval`, `round_cap`, `plan_deviation`)
+  if (
+    kind === 'wait' ||
+    kind === 'job_approval' ||
+    kind === 'round_cap' ||
+    kind === 'plan_deviation' ||
+    FRICTION_PAUSE_RE.test(pauseKind) ||
+    ((kind === 'pause' || kind === 'paused' || kind === 'stop' || kind === 'hard_stop') &&
+      FRICTION_PAUSE_RE.test(text)) ||
+    (kind === 'status' && /\bpaused\b/i.test(text) && FRICTION_PAUSE_RE.test(text))
+  ) {
+    return 'friction';
+  }
+
+  // 2. Gate stops & approvals (`plan_approval`; `merge`, `promote`, or `deploy` stops)
+  if (
+    GATE_STOP_KIND_RE.test(kind) ||
+    GATE_STOP_KIND_RE.test(pauseKind) ||
+    GATE_PLAN_RE.test(text) ||
+    ((kind === 'pause' ||
+      kind === 'paused' ||
+      kind === 'stop' ||
+      kind === 'hard_stop' ||
+      kind === 'gate' ||
+      kind === 'approval' ||
+      kind === 'approved') &&
+      GATE_STOP_TEXT_RE.test(text))
+  ) {
+    return 'gate';
+  }
+
+  // 3. Re-approval without new instructions -> friction
+  if (kind === 're_approval' || kind === 'reapproval' || REAPPROVAL_RE.test(text)) {
+    return hasNewInstructions(text) ? 'steering' : 'friction';
+  }
+
+  // 4. Resume events / status resumes / resume turns
+  if (
+    RESUME_EVENT_KINDS.has(kind) ||
+    (kind === 'status' && /\bresumed\b/i.test(text)) ||
+    RESUME_TEXT_RE.test(text)
+  ) {
+    return hasNewInstructions(text) ? 'steering' : 'friction';
+  }
+
+  // 5. Generic approvals & reopens
+  if (kind === 'approval' || kind === 'approved') {
+    return hasNewInstructions(text) ? 'steering' : 'friction';
+  }
+  if (kind === 'reopen') {
+    return 'friction';
+  }
+
+  // 6. Steering: notes, human turns, overrides, or human sessions with instructions
+  return 'steering';
 }
 
 /** Returns 'confirmed' (recorded author), 'inferred' (unrecorded author, plausibly typed by the human) or null. */
@@ -238,11 +345,15 @@ export function buildGoalDigest(
     }
 
     if (
-      (HUMAN_EVENT_KINDS.has(kind) || ((kind === 'note' || kind === 'status') && HUMAN_EVENT_TEXT_RE.test(data))) &&
+      (HUMAN_EVENT_KINDS.has(kind) ||
+        RESUME_EVENT_KINDS.has(kind) ||
+        PAUSE_EVENT_KINDS.has(kind) ||
+        ((kind === 'note' || kind === 'status') &&
+          (HUMAN_EVENT_TEXT_RE.test(data) || (/\bpaused\b/i.test(data) && (FRICTION_PAUSE_RE.test(data) || GATE_PLAN_RE.test(data) || GATE_STOP_TEXT_RE.test(data)))))) &&
       !(kind === 'note' && AUTOPILOT_LOG_NOTE_RE.test(data))
     ) {
       const summary = oneLine(data || kind, 200);
-      dedupePush(humanInterventions, humanSeen, `event:${evId ?? `${kind}:${summary}`}`, {
+      const item = {
         source: 'event',
         kind,
         eventId: evId,
@@ -250,7 +361,9 @@ export function buildGoalDigest(
         at,
         text: summary,
         confirmed: true,
-      });
+      };
+      item.category = classifyIntervention(item);
+      dedupePush(humanInterventions, humanSeen, `event:${evId ?? `${kind}:${summary}`}`, item);
     }
 
     if (RESUME_EVENT_KINDS.has(kind) || ((kind === 'note' || kind === 'status') && RESUME_EVENT_TEXT_RE.test(data))) {
@@ -573,13 +686,15 @@ export function buildGoalDigest(
         if (humanKind === 'confirmed') hasHumanTurn = true;
         else hasInferredHuman = true;
         turnSignals.push(humanKind === 'confirmed' ? 'human' : 'human?');
-        dedupePush(humanInterventions, humanSeen, `turn:${id}:${t.id ?? text}`, {
+        const turnItem = {
           source: 'turn',
           sessionId: id,
           turnId: t.id ?? null,
           text: oneLine(text, 240),
           confirmed: humanKind === 'confirmed',
-        });
+        };
+        turnItem.category = classifyIntervention(turnItem);
+        dedupePush(humanInterventions, humanSeen, `turn:${id}:${t.id ?? text}`, turnItem);
       }
       if (isErrorTurn(t)) {
         hasError = true;
@@ -613,12 +728,14 @@ export function buildGoalDigest(
     });
 
     if (!hasHumanTurn && HUMAN_ORIGINS.has(origin)) {
-      dedupePush(humanInterventions, humanSeen, `session:${id}`, {
+      const sessionItem = {
         source: 'session',
         sessionId: id,
         text: oneLine(title || `human session ${id}`, 200),
         confirmed: true,
-      });
+      };
+      sessionItem.category = classifyIntervention(sessionItem);
+      dedupePush(humanInterventions, humanSeen, `session:${id}`, sessionItem);
     }
 
     let score = 0;
@@ -673,6 +790,18 @@ export function buildGoalDigest(
   const keptSessions = scoredSessions.slice(0, maxSessions).map(({ _index, ...rest }) => rest);
   const omittedSessions = Math.max(0, scoredSessions.length - keptSessions.length);
 
+  const interventions = {
+    gate: humanInterventions.filter((i) => i.category === 'gate'),
+    steering: humanInterventions.filter((i) => i.category === 'steering'),
+    friction: humanInterventions.filter((i) => i.category === 'friction'),
+  };
+  const interventionCounts = {
+    gate: interventions.gate.length,
+    steering: interventions.steering.length,
+    friction: interventions.friction.length,
+    total: humanInterventions.length,
+  };
+
   return {
     goal: normGoal,
     counts: {
@@ -685,6 +814,7 @@ export function buildGoalDigest(
       keptSessions: keptSessions.length,
       omittedSessions,
       related: relatedList.length,
+      interventions: interventionCounts,
     },
     launches: {
       sessions: scoredSessions.length,
@@ -695,6 +825,7 @@ export function buildGoalDigest(
       byEngine,
     },
     humanInterventions,
+    interventions,
     resumeNotes,
     errors,
     retries: {
@@ -942,4 +1073,51 @@ export function formatDigest(digest, options = {}) {
     return rendered.slice(0, maxChars);
   }
   return `${rendered.slice(0, maxChars - marker.length).trimEnd()}${marker}`;
+}
+
+/**
+ * Counts interventions by category (`gate`, `steering`, `friction`, plus `total`).
+ * Accepts a digest, an array of intervention items, or raw goal evidence.
+ */
+export function countInterventions(input) {
+  const counts = { gate: 0, steering: 0, friction: 0, total: 0 };
+  if (!input) return counts;
+
+  let items;
+  if (Array.isArray(input)) {
+    items = input;
+  } else if (typeof input === 'object') {
+    if (Array.isArray(input.humanInterventions)) {
+      items = input.humanInterventions;
+    } else if (
+      input.interventions &&
+      typeof input.interventions === 'object' &&
+      !Array.isArray(input.interventions) &&
+      (Array.isArray(input.interventions.gate) ||
+        Array.isArray(input.interventions.steering) ||
+        Array.isArray(input.interventions.friction))
+    ) {
+      const gate = asArray(input.interventions.gate).length;
+      const steering = asArray(input.interventions.steering).length;
+      const friction = asArray(input.interventions.friction).length;
+      return { gate, steering, friction, total: gate + steering + friction };
+    } else if (Array.isArray(input.events) || Array.isArray(input.sessions)) {
+      items = buildGoalDigest(input).humanInterventions;
+    } else {
+      return counts;
+    }
+  } else {
+    return counts;
+  }
+
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const cat =
+      item.category === 'gate' || item.category === 'steering' || item.category === 'friction'
+        ? item.category
+        : classifyIntervention(item);
+    counts[cat] += 1;
+    counts.total += 1;
+  }
+  return counts;
 }

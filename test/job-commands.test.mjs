@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import { isReadOnlyCommand } from '../src/api/cli/commands.mjs';
 import { runCli } from '../src/api/cli/index.mjs';
 import { handleJob } from '../src/api/cli/job-commands.mjs';
+import { addGoal } from '../src/infra/db/goals.mjs';
 import { addJob, getJob } from '../src/infra/db/jobs.mjs';
 import { createFixture } from './fixtures/schema.mjs';
 
@@ -224,10 +225,14 @@ describe('CLI job commands', () => {
       assert.equal(isReadOnlyCommand(['job', 'resume']), false);
       assert.equal(isReadOnlyCommand(['job', 'rm']), false);
 
-      // Tool jobs are Desktop-only: rejected on add, labeled on list
+      // Tool jobs without --tool or with non-.mjs tool are rejected; bogus kind rejected
       await assert.rejects(
-        () => handleJob(db, ['job', 'add', 't'], { every: '5', prompt: 'p', kind: 'tool' }, false),
-        /Relie Desktop/i,
+        () => handleJob(db, ['job', 'add', 't'], { every: '5', kind: 'tool' }, false),
+        /Usage:/,
+      );
+      await assert.rejects(
+        () => handleJob(db, ['job', 'add', 't'], { every: '5', kind: 'tool', tool: 'jira.ps1' }, false),
+        /\.mjs/i,
       );
       await assert.rejects(
         () => handleJob(db, ['job', 'add', 't'], { every: '5', prompt: 'p', kind: 'bogus' }, false),
@@ -236,6 +241,60 @@ describe('CLI job commands', () => {
       addJob(db, { name: 'desktop-sync', kind: 'tool', tool: 'jira.ps1', everyMin: 10 });
       const listed = await handleJob(db, ['job', 'list'], {}, false);
       assert.match(listed, /desktop-sync \[unapproved, enabled\] \(tool, desktop-only, every 10m\)/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('supports tool jobs with --args, --goal, --steps, --ttl-days, job list --goal, and job archive', async () => {
+    const db = createFixture();
+    try {
+      const goalId = addGoal(db, { title: 'Watch PRs', project: 'APP' });
+      const addRes = await invoke(db, [
+        'job',
+        'add',
+        'pr-watch',
+        '--kind',
+        'tool',
+        '--tool',
+        'gh/watch.mjs',
+        '--args',
+        '["--repo","acme/app"]',
+        '--every',
+        '10',
+        '--goal',
+        String(goalId),
+        '--steps',
+        'impl,review',
+        '--ttl-days',
+        '7',
+        '--json',
+      ]);
+      assert.equal(addRes.code, 0, addRes.stderr);
+      const job = JSON.parse(addRes.stdout);
+      assert.equal(job.kind, 'tool');
+      assert.equal(job.tool, 'gh/watch.mjs');
+      assert.deepEqual(job.args, ['--repo', 'acme/app']);
+      assert.equal(job.goalId, goalId);
+      assert.deepEqual(job.stepKeys, ['impl', 'review']);
+      assert.ok(typeof job.expiresAt === 'number' && job.expiresAt > Math.floor(Date.now() / 1000));
+
+      const listGoal = await invoke(db, ['job', 'list', '--goal', String(goalId)]);
+      assert.equal(listGoal.code, 0, listGoal.stderr);
+      assert.match(listGoal.stdout, /pr-watch \[unapproved, enabled\] \(tool, every 10m\) goal:#1/);
+      assert.doesNotMatch(listGoal.stdout, /desktop-only/);
+
+      assert.equal(isReadOnlyCommand(['job', 'archive']), false);
+      const archRes = await invoke(db, ['job', 'archive', 'pr-watch', '--reason', 'done', '--json']);
+      assert.equal(archRes.code, 0, archRes.stderr);
+      assert.deepEqual(JSON.parse(archRes.stdout), {
+        id: job.id,
+        name: 'pr-watch',
+        archived: true,
+        reason: 'done',
+      });
+      const after = await invoke(db, ['job', 'list', '--goal', String(goalId), '--json']);
+      assert.equal(JSON.parse(after.stdout)[0].archivedReason, 'done');
     } finally {
       db.close();
     }

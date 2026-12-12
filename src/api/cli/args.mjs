@@ -28,6 +28,12 @@ Commands:
   goal status <id> <to> [--reason <txt>] Transition goal status
   goal pause <id> [--reason <txt>]       Pause a goal's loop / autopilot
   goal resume <id>                       Resume a paused or blocked goal
+  goal step <id> <stepId>                Jump a goal's loop to a step
+  goal facts <id>                        Show facts recorded for a goal
+  goal wait <id> --for <label>           Wait on a label before advancing
+  goal rounds <id>                       Show review-cycle rounds for a goal
+  goal prs <id>                          List PRs tracked for a goal
+  goal pr add|supersede <id>             Track or supersede a goal PR
   goal rules <id> <text>                 Set enforced rules/context for a goal
   goal note <id> <text>                  Add a note event to a goal
   board                                  Show open proposals and parked items
@@ -51,11 +57,12 @@ Commands:
   step approve|dismiss <id>              Approve or dismiss a step proposal
   delegate [--role <search|plan|execute>] [--goal <id>] "<question>"
   acp install
-  job list|add|approve|pause|resume|rm   Manage scheduled background jobs
+  job list|add|approve|pause|resume|rm|archive
+                                         Manage scheduled background jobs
   loop list|show|add|edit|rm|attach <goalId> <loop>|retro <loop> [--goals N] [--sessions N] [--limit N]|retro-apply <retroId> [--all]|revisions <loop>|restore <loop> <rev>
                                          Manage loop templates, retros, revisions, and goal loops
-  retro list|show <id>|evidence <id>|goal <goalId>|run [--goal <id>|--loop <l>|--project <p>] [--goals N] [--sessions N]|apply <id> [--all]
-                                         Inspect loop retrospectives and evidence digests
+  retro list|show <id>|evidence <id>|goal <goalId>|run [--goal <id>|--loop <l>|--project <p>] [--goals N] [--sessions N]|collect [<id>]|apply <id> [--all]|issues|auto-applies
+                                         Inspect loop retrospectives, issues, and auto-applies
   playbook list|add|edit|retire          Manage playbook rules and pitfalls
   postmortem list|add|edit|evaluate|rm   Alias for playbook (writes to Playbook)
   worker [--once]                        Run unattended autopilot and scheduled jobs
@@ -129,6 +136,18 @@ const CLI_OPTIONS = {
   role: { type: 'string' },
   auto: { type: 'boolean', default: false },
   pr: { type: 'boolean', default: false },
+  tool: { type: 'string' },
+  args: { type: 'string' },
+  'ttl-days': { type: 'string' },
+  for: { type: 'string' },
+  cycles: { type: 'string' },
+  url: { type: 'string' },
+  number: { type: 'string' },
+  ticket: { type: 'string' },
+  base: { type: 'string' },
+  'stack-key': { type: 'string' },
+  by: { type: 'string' },
+  state: { type: 'string' },
 };
 
 /** Formats help text globally or for a specific config command. */

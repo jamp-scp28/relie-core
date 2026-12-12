@@ -79,6 +79,13 @@ First emit a \`<loop-analysis>\` block containing valid JSON with \`gaps\`, \`bu
       "why": "Why this change fixes an observed failure mode",
       "evidence": ["goal:42", "session:s-108"]
     }
+  ],
+  "issues": [
+    {
+      "title": "Short issue title",
+      "body": "Details of the recurring or systemic issue",
+      "area": "tooling"
+    }
   ]
 }
 </loop-revision>
@@ -133,6 +140,21 @@ function stripCodeFences(raw) {
 
 function cleanString(value) {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+/**
+ * Trims a retro summary exceeding `maxChars` and appends `"…"`.
+ * @param {unknown} value
+ * @param {number} [maxChars]
+ * @returns {string}
+ */
+export function trimSummary(value, maxChars = RETRO_CAPS.maxSummaryChars) {
+  const text = cleanString(value);
+  if (!text) return '';
+  if (!Number.isFinite(maxChars) || maxChars <= 0) return '';
+  if (text.length <= maxChars) return text;
+  if (maxChars === 1) return '…';
+  return `${text.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
 function normalizeIdToken(raw) {
@@ -537,6 +559,9 @@ export function buildRetroPrompt({
     '  },',
     '  "changes": [',
     '    { "id": "c1", "area": "entries", "why": "Reason grounded in runs", "evidence": ["goal:1", "session:s-1"] }',
+    '  ],',
+    '  "issues": [',
+    '    { "title": "Short issue title", "body": "Systemic or recurring issue details", "area": "tooling" }',
     '  ]',
     '}',
     '</loop-revision>',
@@ -666,6 +691,29 @@ function normalizeChanges(raw) {
     const evidence = normalizeEvidence(item.evidence);
     out.push({ id, area, why, evidence });
   });
+  return out;
+}
+
+function normalizeIssues(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (trimmed) out.push({ title: trimmed, body: '', area: '' });
+      continue;
+    }
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const title = cleanString(item.title ?? item.summary ?? item.name ?? '');
+    const body = cleanString(item.body ?? item.description ?? item.detail ?? item.content ?? '');
+    const area = cleanString(item.area ?? item.category ?? item.scope ?? '');
+    if (!title && !body) continue;
+    out.push({
+      title: title || body.slice(0, 80),
+      body,
+      area,
+    });
+  }
   return out;
 }
 
@@ -830,6 +878,7 @@ function failProposal(error, raw = null) {
     hardStops: null,
     entries: { add: [], edit: [], retire: [] },
     changes: [],
+    issues: [],
     error,
     raw,
     data: null,
@@ -849,7 +898,7 @@ export function parseRetroProposal(text) {
   }
 
   const { parsed, raw } = block;
-  const summary = cleanString(parsed.summary);
+  const summary = trimSummary(parsed.summary, RETRO_CAPS.maxSummaryChars);
   const steps = normalizeSteps(parsed.steps);
   const doneWhenRaw = parsed.doneWhen !== undefined ? parsed.doneWhen : parsed.done_when;
   const doneWhen =
@@ -862,6 +911,7 @@ export function parseRetroProposal(text) {
   const hardStops = normalizeHardStops(hardStopsRaw);
   const entries = normalizeEntriesDiff(parsed.entries);
   const changes = normalizeChanges(parsed.changes);
+  const issues = normalizeIssues(parsed.issues);
 
   return {
     ok: true,
@@ -871,6 +921,7 @@ export function parseRetroProposal(text) {
     hardStops,
     entries,
     changes,
+    issues,
     error: null,
     raw,
     data: parsed,

@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+  CORE_PLUGINS_DIR,
   DEFAULT_TIMEOUT_MS,
   MAX_OUTPUT_BYTES,
   listPluginTools,
@@ -35,11 +36,17 @@ describe('listPluginTools', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('returns empty array safely for missing/invalid workspace or absent plugins directory', () => {
-    assert.deepEqual(listPluginTools(''), []);
-    assert.deepEqual(listPluginTools(null), []);
-    assert.deepEqual(listPluginTools(undefined), []);
-    assert.deepEqual(listPluginTools(tmpDir), []);
+  it('returns core (relie-core/plugins) tools even for an empty/invalid workspace', () => {
+    const core = listPluginTools('');
+    const refs = core.map((t) => t.ref);
+    assert.ok(refs.includes('github-pr/pr-watch.mjs'), `expected github-pr/pr-watch.mjs, got: ${refs.join(', ')}`);
+    assert.ok(refs.includes('jira/jira-watch.mjs'), `expected jira/jira-watch.mjs, got: ${refs.join(', ')}`);
+    assert.ok(core.find((t) => t.ref === 'github-pr/pr-watch.mjs')?.runnable === true);
+
+    assert.deepEqual(listPluginTools(null), core);
+    assert.deepEqual(listPluginTools(undefined), core);
+    // A valid workspace with no plugins/ dir adds nothing on top of the core tools.
+    assert.deepEqual(listPluginTools(tmpDir), core);
   });
 
   it('discovers plugins/*/tools/* and marks only .mjs files as runnable', () => {
@@ -57,7 +64,8 @@ describe('listPluginTools', () => {
     fs.writeFileSync(path.join(tmpDir, 'plugins', 'tools-is-file', 'tools'), 'not a dir');
 
     const tools = listPluginTools(tmpDir);
-    assert.deepEqual(tools, [
+    const workspaceTools = tools.filter((t) => t.path.startsWith(tmpDir));
+    assert.deepEqual(workspaceTools, [
       {
         plugin: 'alpha',
         tool: 'helper.ps1',
@@ -87,6 +95,11 @@ describe('listPluginTools', () => {
         runnable: false,
       },
     ]);
+
+    // Core (relie-core/plugins) tools are merged in alongside workspace tools.
+    const refs = tools.map((t) => t.ref);
+    assert.ok(refs.includes('github-pr/pr-watch.mjs'));
+    assert.ok(refs.includes('jira/jira-watch.mjs'));
   });
 
   it('marks .ps1/.py workspace tools non-runnable alongside .mjs runnable tools', () => {
@@ -127,6 +140,17 @@ describe('resolvePluginTool', () => {
   it('resolves valid plugin/tool.mjs inside plugins/', () => {
     const resolved = resolvePluginTool(tmpDir, 'demo/hello.mjs');
     assert.equal(resolved, path.join(tmpDir, 'plugins', 'demo', 'tools', 'hello.mjs'));
+  });
+
+  it('falls back to relie-core/plugins for built-in tools not defined in the workspace', () => {
+    const resolved = resolvePluginTool(tmpDir, 'github-pr/pr-watch.mjs');
+    assert.equal(resolved, path.join(CORE_PLUGINS_DIR, 'github-pr', 'tools', 'pr-watch.mjs'));
+  });
+
+  it('prefers the workspace copy when both workspace and core define the same ref', () => {
+    writeTool(tmpDir, 'github-pr', 'pr-watch.mjs', '// workspace override\n');
+    const resolved = resolvePluginTool(tmpDir, 'github-pr/pr-watch.mjs');
+    assert.equal(resolved, path.join(tmpDir, 'plugins', 'github-pr', 'tools', 'pr-watch.mjs'));
   });
 
   it('throws on non-.mjs files', () => {
@@ -353,6 +377,41 @@ describe('runPluginTool', () => {
     assert.equal('windowsHide' in captured.opts, false);
     assert.equal(captured.opts.cwd, tmpDir);
     assert.deepEqual(captured.opts.env, customEnv);
+  });
+
+  it('resolves and runs a core plugin tool when the workspace does not define it', async () => {
+    let captured = null;
+    const mockSpawn = (cmd, spawnArgs, opts) => {
+      captured = { cmd, spawnArgs, opts };
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => true;
+      queueMicrotask(() => {
+        child.stdout.emit('data', Buffer.from('core-out'));
+        child.emit('close', 0);
+      });
+      return child;
+    };
+
+    const res = await runPluginTool({
+      workspace: tmpDir,
+      ref: 'github-pr/pr-watch.mjs',
+      args: ['--repo-root', '/repo', '--pr', '1'],
+      spawn: mockSpawn,
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.output, 'core-out');
+    assert.equal(captured.cmd, process.execPath);
+    assert.deepEqual(captured.spawnArgs, [
+      path.join(CORE_PLUGINS_DIR, 'github-pr', 'tools', 'pr-watch.mjs'),
+      '--repo-root',
+      '/repo',
+      '--pr',
+      '1',
+    ]);
+    assert.equal(captured.opts.shell, false);
   });
 
   it('rejects non-.mjs or outside-plugins refs before calling spawn', async () => {

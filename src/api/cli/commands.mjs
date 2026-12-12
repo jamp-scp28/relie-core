@@ -1,6 +1,12 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { extractExpectedResult, extractWavePlan } from '../../domain/batch-plan.mjs';
+import {
+  extractExpectedResult,
+  extractLayers,
+  extractSizeBudget,
+  extractWavePlan,
+  validateLayers,
+} from '../../domain/batch-plan.mjs';
 import { applyRunOptions, buildBatchDraft } from '../../domain/batches.mjs';
 import { ensureClaudeAcpInstalled } from '../../infra/acp-deps.mjs';
 import { selectRouteForTask } from '../../infra/quota-router.mjs';
@@ -26,6 +32,15 @@ import {
   setGoalStatus,
   updateGoal,
 } from '../../infra/db/goals.mjs';
+import { listGoalFacts } from '../../infra/db/goal-facts.mjs';
+import { listGoalPrs, supersedeGoalPr, upsertGoalPr } from '../../infra/db/goal-prs.mjs';
+import { listLoopRounds } from '../../infra/db/loop-rounds.mjs';
+import {
+  ensureLoopsSchema,
+  getGoalLoop,
+  setGoalLoopStep,
+  updateGoalLoopState,
+} from '../../infra/db/loops.mjs';
 import { projectTree } from '../../infra/db/projects.mjs';
 import { getSessionOrigins, getTurnAuthors } from '../../infra/db/provenance.mjs';
 import { getSession, getTurns, listGoalSessions, listSessions } from '../../infra/db/sessions.mjs';
@@ -37,10 +52,14 @@ import {
   formatBatches,
   formatBoard,
   formatGoal,
+  formatGoalFacts,
+  formatGoalPrs,
+  formatGoalRounds,
   formatGoals,
   formatSession,
   formatSessions,
   formatTree,
+  groupGoalPrEntries,
 } from './format.mjs';
 
 export { executeCommand, runCli } from './config-commands.mjs';
@@ -69,7 +88,15 @@ export function isReadOnlyCommand(positionals, values = {}) {
   if (cmd === 'worker' || cmd === 'delegate' || cmd === 'acp') return false;
   if (
     cmd === 'goal' &&
-    (sub === 'add' || sub === 'status' || sub === 'pause' || sub === 'resume' || sub === 'rules' || sub === 'note')
+    (sub === 'add' ||
+      sub === 'status' ||
+      sub === 'pause' ||
+      sub === 'resume' ||
+      sub === 'rules' ||
+      sub === 'note' ||
+      sub === 'step' ||
+      sub === 'wait' ||
+      sub === 'pr')
   ) {
     return false;
   }
@@ -220,6 +247,142 @@ async function handleGoal(db, positionals, values, json, ctx = {}) {
     return json
       ? JSON.stringify({ goal: id, note: text }, null, 2) + '\n'
       : `Added note to goal #${id}\n`;
+  }
+
+  if (sub === 'step') {
+    const rawId = positionals[2];
+    const stepId = positionals[3];
+    if (!rawId || !stepId) {
+      throw new CliError('Usage: relie goal step <goalId> <stepId>');
+    }
+    const id = parsePositiveInt(rawId, 'goal id');
+    const goal = getGoal(db, id);
+    if (!goal) throw new CliError(`Goal #${id} not found`);
+    ensureLoopsSchema(db);
+    let updated;
+    try {
+      updated = setGoalLoopStep(db, id, stepId);
+    } catch (err) {
+      throw new CliError(err.message);
+    }
+    if (!updated) throw new CliError(`Goal #${id} has no loop attached`);
+    return json
+      ? JSON.stringify(updated, null, 2) + '\n'
+      : `Goal #${id} loop stepped to "${updated.state?.stepKey ?? stepId}" (index ${updated.currentStep})\n`;
+  }
+
+  if (sub === 'facts') {
+    if (!positionals[2]) throw new CliError('Usage: relie goal facts <id>');
+    const id = parsePositiveInt(positionals[2], 'goal id');
+    const goal = getGoal(db, id);
+    if (!goal) throw new CliError(`Goal #${id} not found`);
+    const facts = listGoalFacts(db, id);
+    return json ? JSON.stringify(facts, null, 2) + '\n' : formatGoalFacts(facts, id);
+  }
+
+  if (sub === 'wait') {
+    const rawId = positionals[2];
+    const label = String(values.for ?? positionals[3] ?? '').trim();
+    if (!rawId || !label) {
+      throw new CliError('Usage: relie goal wait <id> --for <label> [--reason <text>]');
+    }
+    const id = parsePositiveInt(rawId, 'goal id');
+    const goal = getGoal(db, id);
+    if (!goal) throw new CliError(`Goal #${id} not found`);
+    ensureLoopsSchema(db);
+    const loop = getGoalLoop(db, id);
+    if (!loop) throw new CliError(`Goal #${id} has no loop attached`);
+    const reason = values.reason ? String(values.reason) : `waiting for ${label}`;
+    const now = new Date().toISOString();
+    const updated = updateGoalLoopState(db, id, {
+      state: {
+        ...(loop.state ?? {}),
+        paused: true,
+        pauseReason: reason,
+        waitFor: [label],
+        pause: {
+          kind: 'wait',
+          reason,
+          waitFor: [label],
+          sessionId: loop.coordinatorSessionId ?? null,
+          batchId: null,
+          at: now,
+        },
+      },
+    });
+    return json
+      ? JSON.stringify(updated, null, 2) + '\n'
+      : `Goal #${id} waiting for "${label}"\n`;
+  }
+
+  if (sub === 'rounds') {
+    if (!positionals[2]) throw new CliError('Usage: relie goal rounds <id>');
+    const id = parsePositiveInt(positionals[2], 'goal id');
+    const goal = getGoal(db, id);
+    if (!goal) throw new CliError(`Goal #${id} not found`);
+    const rounds = listLoopRounds(db, id);
+    return json ? JSON.stringify(rounds, null, 2) + '\n' : formatGoalRounds(rounds, id);
+  }
+
+  if (sub === 'prs') {
+    if (!positionals[2]) throw new CliError('Usage: relie goal prs <id>');
+    const id = parsePositiveInt(positionals[2], 'goal id');
+    const goal = getGoal(db, id);
+    if (!goal) throw new CliError(`Goal #${id} not found`);
+    const prs = listGoalPrs(db, id);
+    const entries = groupGoalPrEntries(prs);
+    return json ? JSON.stringify(entries, null, 2) + '\n' : formatGoalPrs(prs, id);
+  }
+
+  if (sub === 'pr') {
+    const action = String(positionals[2] ?? '').trim().toLowerCase();
+    const rawId = positionals[3];
+    if (!action || !rawId || (action !== 'add' && action !== 'supersede')) {
+      throw new CliError(
+        'Usage: relie goal pr add <goalId> --branch <branch> [--repo <repo>] [--url <url>] [--number <n>] [--stack-key <k>] | supersede <goalId> --branch <branch> [--repo <repo>] [--by <ref>]',
+      );
+    }
+    const id = parsePositiveInt(rawId, 'goal id');
+    const goal = getGoal(db, id);
+    if (!goal) throw new CliError(`Goal #${id} not found`);
+
+    if (action === 'add') {
+      const branch = String(values.branch ?? '').trim();
+      const url = String(values.url ?? '').trim();
+      if (!branch && !url) {
+        throw new CliError('Usage: relie goal pr add <goalId> --branch <branch> [--repo <repo>] [--url <url>]');
+      }
+      const pr = upsertGoalPr(db, id, {
+        repo: values.repo ?? '',
+        branch,
+        url,
+        number: values.number != null ? Number(values.number) : null,
+        ticket: values.ticket ?? '',
+        base: values.base ?? '',
+        stackKey: values['stack-key'] ?? '',
+        state: values.state ?? 'open',
+      });
+      return json
+        ? JSON.stringify(pr, null, 2) + '\n'
+        : `Tracked PR for goal #${id}: ${pr.branch || pr.url} [${pr.state}]\n`;
+    }
+
+    const branch = String(values.branch ?? positionals[4] ?? '').trim();
+    if (!branch) {
+      throw new CliError('Usage: relie goal pr supersede <goalId> --branch <branch> [--repo <repo>] [--by <ref>]');
+    }
+    const superseded = supersedeGoalPr(
+      db,
+      id,
+      { repo: values.repo ?? '', branch },
+      values.by ?? '',
+    );
+    if (!superseded) {
+      throw new CliError(`PR on branch "${branch}" not found for goal #${id}`);
+    }
+    return json
+      ? JSON.stringify(superseded, null, 2) + '\n'
+      : `Superseded PR on branch "${superseded.branch}" for goal #${id}\n`;
   }
 
   throw new CliError(`Unknown goal subcommand: ${sub}`);
@@ -429,12 +592,22 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
         throw new CliError(`No <wave-plan> JSON or wave table found in ${planPath}`);
       }
       const expectedResult = extractExpectedResult(planText) || null;
+      const layers = extractLayers(planText, rows);
+      const { errors: layerErrors } = validateLayers(layers, rows);
+      const budget = extractSizeBudget(planText);
+      if (layerErrors.length > 0) {
+        for (const err of layerErrors) {
+          ctx.stderr?.write?.(`Warning: ${err}\n`);
+        }
+      }
       base = {
         title: goal.title || `Goal #${goalId} batch`,
         goalId,
         sourceSessionId: null,
         maxConcurrency,
         ...(expectedResult ? { expectedResult } : {}),
+        ...(layers.length > 0 ? { layers } : {}),
+        ...(budget ? { budget } : {}),
         tasks: rows.map((row) => ({
           title: row.task,
           prompt: row.verification

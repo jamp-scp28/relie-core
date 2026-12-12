@@ -53,7 +53,9 @@ export function batchLaunchRequest(draft) {
     ...(String(draft?.repo ?? '').trim() ? { repo: String(draft.repo).trim() } : {}),
     maxConcurrency: Math.max(1, Number(draft?.concurrency ?? draft?.maxConcurrency) || 3),
     autonomy: draft?.autonomy === 'auto' ? 'auto' : 'manual',
-    ...(draft?.finish === 'pr' ? { finish: 'pr' } : {}),
+    ...(draft?.finish === 'pr' || draft?.finish === 'stack' ? { finish: draft.finish } : {}),
+    ...(Array.isArray(draft?.layers) && draft.layers.length > 0 ? { layers: draft.layers } : {}),
+    ...(draft?.budget ? { budget: draft.budget } : {}),
     ...(String(draft?.expectedResult ?? '').trim() ? { expectedResult: String(draft.expectedResult).trim() } : {}),
     ...(proposalIdsToConsume.length > 0 ? { proposalIdsToConsume } : {}),
     tasks: tasks.map((t) => ({

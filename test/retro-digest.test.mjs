@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildGoalDigest, formatDigest } from '../src/domain/retro-digest.mjs';
+import { buildGoalDigest, countInterventions, formatDigest } from '../src/domain/retro-digest.mjs';
 
 describe('domain/retro-digest', () => {
   it('handles empty or omitted inputs safely', () => {
@@ -193,5 +193,41 @@ describe('domain/retro-digest', () => {
     assert.ok(outOverride.length <= 120, `Expected <= 120 chars, got ${outOverride.length}`);
 
     assert.equal(formatDigest(digest, { maxChars: 0 }), '');
+  });
+
+  it('splits interventions into gate, steering, and friction and exports countInterventions', () => {
+    const digest = buildGoalDigest({
+      goal: { id: 12, title: 'Intervention taxonomy', status: 'working' },
+      events: [
+        // Gate: plan approval + merge, promote, deploy stops
+        { id: 1, kind: 'plan_approval', data: 'Approved implementation plan' },
+        { id: 2, kind: 'pause', data: 'hard stop: merge into main' },
+        { id: 3, kind: 'stop', data: 'promote to prod' },
+        { id: 4, kind: 'pause', data: 'deploy to staging' },
+        // Steering: resume/note with new instructions
+        { id: 5, kind: 'note', data: 'Resume instructions: also update the docs' },
+        { id: 6, kind: 'resume', data: 'focus on edge cases only' },
+        // Friction: resume/re-approval with no new instructions + wait, job_approval, round_cap, plan_deviation pauses
+        { id: 7, kind: 'status', data: 'from: blocked to: working reason: resumed by user' },
+        { id: 8, kind: 're_approval', data: 're-approval with no new instructions' },
+        { id: 9, kind: 'pause', data: 'wait' },
+        { id: 10, kind: 'job_approval', data: 'job_approval required' },
+        { id: 11, kind: 'pause', data: 'round_cap reached' },
+        { id: 12, kind: 'pause', data: 'plan_deviation detected' },
+      ],
+    });
+
+    assert.equal(digest.interventions.gate.length, 4);
+    assert.equal(digest.interventions.steering.length, 2);
+    assert.equal(digest.interventions.friction.length, 6);
+
+    const counts = countInterventions(digest);
+    assert.deepEqual(counts, {
+      gate: 4,
+      steering: 2,
+      friction: 6,
+      total: 12,
+    });
+    assert.deepEqual(countInterventions(digest.humanInterventions), counts);
   });
 });

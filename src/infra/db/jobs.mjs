@@ -11,6 +11,9 @@ const JOB_COLS = `id, name, project, kind, tool, args, prompt, every_min, out_di
   enabled, approved, created_by, last_run_at, next_run_at, last_status,
   last_output, last_session, created_at`;
 
+const GOAL_JOB_COLS = `${JOB_COLS}, goal_id, step_keys_json, source, expires_at,
+  archived_at, archived_reason, last_signal_json, signal_applied`;
+
 function parseJsonArray(raw) {
   if (typeof raw !== 'string' || !raw.trim()) return [];
   try {
@@ -18,6 +21,16 @@ function parseJsonArray(raw) {
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
+  }
+}
+
+function parseJsonObject(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
   }
 }
 
@@ -42,6 +55,79 @@ function jobFromRow(row) {
     lastSession: row.last_session ?? null,
     createdAt: row.created_at,
   };
+}
+
+/** Full job row including goal-job columns (requires `ensureJobsSchema`). */
+function goalJobFromRow(row) {
+  return {
+    ...jobFromRow(row),
+    goalId: row.goal_id != null ? Number(row.goal_id) : null,
+    stepKeys: parseJsonArray(row.step_keys_json),
+    source: row.source ?? 'template',
+    expiresAt: row.expires_at != null ? Number(row.expires_at) : null,
+    archivedAt: row.archived_at ?? null,
+    archivedReason: row.archived_reason ?? null,
+    lastSignal: parseJsonObject(row.last_signal_json),
+    signalApplied: Boolean(row.signal_applied),
+  };
+}
+
+const ensuredJobsDbs = new WeakSet();
+
+/**
+ * Ensure the `jobs` table has the goal-job columns, without touching `PRAGMA user_version`.
+ * On a fresh database the table is created with every column; on existing (desktop-layout)
+ * databases the goal columns are added via `ALTER TABLE`. Idempotent.
+ * @param {import('node:sqlite').DatabaseSync} db
+ */
+export function ensureJobsSchema(db) {
+  if (!db || ensuredJobsDbs.has(db)) return;
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      project TEXT,
+      kind TEXT NOT NULL,
+      tool TEXT,
+      args TEXT NOT NULL DEFAULT '[]',
+      prompt TEXT,
+      every_min INTEGER NOT NULL,
+      out_dir TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      approved INTEGER NOT NULL DEFAULT 0,
+      created_by TEXT NOT NULL DEFAULT 'user',
+      last_run_at TEXT,
+      next_run_at INTEGER,
+      last_status TEXT,
+      last_output TEXT,
+      last_session TEXT,
+      created_at TEXT NOT NULL,
+      goal_id INTEGER,
+      step_keys_json TEXT NOT NULL DEFAULT '[]',
+      source TEXT NOT NULL DEFAULT 'template',
+      expires_at INTEGER,
+      archived_at TEXT,
+      archived_reason TEXT,
+      last_signal_json TEXT,
+      signal_applied INTEGER NOT NULL DEFAULT 0
+    );
+  `);
+
+  const cols = db.prepare('PRAGMA table_info(jobs)').all();
+  const names = new Set(cols.map((c) => c.name));
+  const addColumn = (name, ddl) => {
+    if (!names.has(name)) db.exec(`ALTER TABLE jobs ADD COLUMN ${ddl}`);
+  };
+  addColumn('goal_id', 'goal_id INTEGER');
+  addColumn('step_keys_json', "step_keys_json TEXT NOT NULL DEFAULT '[]'");
+  addColumn('source', "source TEXT NOT NULL DEFAULT 'template'");
+  addColumn('expires_at', 'expires_at INTEGER');
+  addColumn('archived_at', 'archived_at TEXT');
+  addColumn('archived_reason', 'archived_reason TEXT');
+  addColumn('last_signal_json', 'last_signal_json TEXT');
+  addColumn('signal_applied', 'signal_applied INTEGER NOT NULL DEFAULT 0');
+
+  ensuredJobsDbs.add(db);
 }
 
 /**
@@ -197,6 +283,7 @@ export function deleteJob(db, id) {
 }
 
 function queryDueJobs(db, nowSec, kindClause) {
+  ensureJobsSchema(db);
   return db
     .prepare(
       `SELECT ${JOB_COLS} FROM jobs
@@ -204,6 +291,8 @@ function queryDueJobs(db, nowSec, kindClause) {
          AND enabled = 1 AND approved = 1
          AND (next_run_at IS NULL OR next_run_at <= ?1)
          AND (last_status IS NULL OR last_status != 'running')
+         AND (archived_at IS NULL)
+         AND (expires_at IS NULL OR expires_at > ?1)
        ORDER BY next_run_at ASC, id ASC`,
     )
     .all(nowSec)
@@ -277,5 +366,129 @@ export function finishJob(db, id, status, output = '', session = null) {
        WHERE id = ?1`,
     )
     .run(id, status, output ?? '', session ?? null);
+  return info.changes === 1;
+}
+
+/**
+ * List all jobs attached to a goal (full row shape including goal columns).
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number | string} goalId
+ */
+export function listGoalJobs(db, goalId) {
+  ensureJobsSchema(db);
+  return db
+    .prepare(`SELECT ${GOAL_JOB_COLS} FROM jobs WHERE goal_id = ?1 ORDER BY id ASC`)
+    .all(goalId)
+    .map(goalJobFromRow);
+}
+
+/**
+ * Insert or update a goal job by name (names are unique case-insensitively). Re-creating
+ * an existing job updates its definition and revives it (clears `archived_at`), while
+ * preserving runtime state (`next_run_at`, `last_*`, `last_signal_json`, `signal_applied`).
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{
+ *   name: string,
+ *   goalId: number | string,
+ *   stepKeys?: string[],
+ *   source?: 'template' | 'coordinator',
+ *   prompt?: string | null,
+ *   kind?: string,
+ *   everyMin?: number,
+ *   approved?: boolean,
+ *   enabled?: boolean,
+ *   expiresAt?: number | null,
+ *   project?: string | null,
+ *   now?: string,
+ * }} input
+ */
+export function upsertGoalJob(
+  db,
+  {
+    name,
+    goalId,
+    stepKeys = [],
+    source = 'template',
+    prompt = null,
+    kind = 'agent',
+    everyMin = 60,
+    approved = false,
+    enabled = true,
+    expiresAt = null,
+    project = null,
+    now = new Date().toISOString(),
+  },
+) {
+  ensureJobsSchema(db);
+  const encodedStepKeys = JSON.stringify(Array.isArray(stepKeys) ? stepKeys : []);
+  const row = db
+    .prepare(
+      `INSERT INTO jobs (
+         name, project, kind, tool, args, prompt, every_min, out_dir,
+         enabled, approved, created_by, next_run_at, created_at,
+         goal_id, step_keys_json, source, expires_at
+       ) VALUES (?1, ?2, ?3, NULL, '[]', ?4, ?5, NULL, ?6, ?7, 'goal', NULL, ?8, ?9, ?10, ?11, ?12)
+       ON CONFLICT(name) DO UPDATE SET
+         project = excluded.project,
+         kind = excluded.kind,
+         prompt = excluded.prompt,
+         every_min = excluded.every_min,
+         out_dir = excluded.out_dir,
+         enabled = excluded.enabled,
+         approved = excluded.approved,
+         goal_id = excluded.goal_id,
+         step_keys_json = excluded.step_keys_json,
+         source = excluded.source,
+         expires_at = excluded.expires_at,
+         archived_at = NULL,
+         archived_reason = NULL
+       RETURNING ${GOAL_JOB_COLS}`,
+    )
+    .get(
+      name,
+      project ?? null,
+      kind ?? (prompt ? 'agent' : 'tool'),
+      prompt ?? null,
+      Number(everyMin),
+      enabled ? 1 : 0,
+      approved ? 1 : 0,
+      now,
+      goalId,
+      encodedStepKeys,
+      source ?? 'template',
+      expiresAt ?? null,
+    );
+  return goalJobFromRow(row);
+}
+
+/**
+ * Archive a job so `dueRunnableJobs` skips it. Returns `false` when the job is missing.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number} id
+ * @param {string} [reason]
+ * @param {string} [now]
+ * @returns {boolean}
+ */
+export function archiveJob(db, id, reason = '', now = new Date().toISOString()) {
+  ensureJobsSchema(db);
+  const info = db
+    .prepare(`UPDATE jobs SET archived_at = ?2, archived_reason = ?3 WHERE id = ?1`)
+    .run(id, now, reason ?? '');
+  return info.changes === 1;
+}
+
+/**
+ * Record the last `<goal-signal>` applied to a job and mark it applied.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number} id
+ * @param {unknown} signal
+ * @returns {boolean}
+ */
+export function recordJobSignal(db, id, signal) {
+  ensureJobsSchema(db);
+  const json = JSON.stringify(signal && typeof signal === 'object' ? signal : {});
+  const info = db
+    .prepare(`UPDATE jobs SET last_signal_json = ?2, signal_applied = 1 WHERE id = ?1`)
+    .run(id, json);
   return info.changes === 1;
 }

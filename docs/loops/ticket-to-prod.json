@@ -1,0 +1,103 @@
+{
+  "name": "ticket-to-prod",
+  "description": "Ticket to production: plan (stack-aware), implement, pre-PR review, draft PR, code review and feedback, e2e, merge.",
+  "doneWhen": "Every PR for the ticket is merged, the e2e cycle passed, and no review thread (human or bot) is left open.",
+  "hardStops": ["ticket_mismatch", "blocking_finding", "plan_deviation"],
+  "steps": [
+    {
+      "id": "ticket",
+      "title": "Read the ticket",
+      "effects": ["read"],
+      "prompt": "Read the Jira ticket and restate the acceptance criteria. Report `ticket_mismatch` in <loop-outcome> if the ticket and the goal disagree.",
+      "jobs": [
+        {
+          "name": "jira-watch",
+          "kind": "agent",
+          "tool": "jira/jira-watch.mjs",
+          "everyMin": 15,
+          "prompt": "Run `node plugins/jira/tools/jira-watch.mjs --key <TICKET-KEY>` and report its <goal-signal> as-is."
+        }
+      ]
+    },
+    {
+      "id": "plan",
+      "title": "Plan",
+      "effects": ["read"],
+      "prompt": "Plan the work in waves. If the work needs more than one PR, also write `**Layers:** 1. <name> (W1) · 2. <name> (W2-W3)` and `**Size Budget:** <max changed files or lines per PR>`. Do not write code."
+    },
+    {
+      "id": "implement",
+      "title": "Implement",
+      "effects": ["read", "write", "commit"],
+      "prompt": "Implement the plan one layer at a time, with tests. Commit on the task branch. Report `plan_deviation` in <loop-outcome> if the diff leaves the plan."
+    },
+    {
+      "id": "pre-pr-review",
+      "title": "Pre-PR review",
+      "effects": ["read"],
+      "prompt": "Review the local diff against the plan and the size budget. End with a <loop-outcome> round result."
+    },
+    {
+      "id": "pre-pr-fix",
+      "title": "Pre-PR fix",
+      "effects": ["read", "write", "commit"],
+      "prompt": "Fix the findings from pre-pr-review and commit."
+    },
+    {
+      "id": "draft-pr",
+      "title": "Draft PR",
+      "effects": ["read", "push"],
+      "prompt": "Run `relie goal prs <goalId>` first. If a PR or stack exists, push to it; otherwise open one draft PR per layer (stacked on the layer below). Report every PR in <goal-signal>.",
+      "jobs": [
+        {
+          "name": "pr-watch",
+          "kind": "agent",
+          "tool": "github-pr/pr-watch.mjs",
+          "everyMin": 5,
+          "prompt": "Run `node plugins/github-pr/tools/pr-watch.mjs --repo-root . --pr <PR>` for each PR of the goal and report the <goal-signal> as-is."
+        }
+      ]
+    },
+    {
+      "id": "code-review",
+      "title": "Code review",
+      "effects": ["read"],
+      "prompt": "Run `relie goal prs <goalId>`, then for each open PR run `claude -p \"/code-review medium --max-findings all --comment <PR>\"`. End with a <loop-outcome> round result."
+    },
+    {
+      "id": "feedback",
+      "title": "Feedback",
+      "effects": ["read", "write", "commit", "push"],
+      "prompt": "Run `relie goal prs <goalId>`. Fix and reply to every open review thread on each PR, whether it came from a human or a bot (Datadog, /code-review). Push to the existing PR or stack and resolve the threads you addressed."
+    },
+    {
+      "id": "e2e-plan",
+      "title": "E2E plan",
+      "effects": ["read"],
+      "prompt": "Plan the end-to-end checks that prove the acceptance criteria."
+    },
+    {
+      "id": "e2e-implement",
+      "title": "E2E implement",
+      "effects": ["read", "write", "commit", "push"],
+      "prompt": "Run `relie goal prs <goalId>`. Implement the e2e checks and push to the existing PR or stack."
+    },
+    {
+      "id": "e2e-run",
+      "title": "E2E run",
+      "effects": ["read"],
+      "prompt": "Run the e2e checks. End with a <loop-outcome> round result with `passed` set."
+    },
+    {
+      "id": "merge",
+      "title": "Merge",
+      "effects": ["read", "merge"],
+      "prompt": "Merge the PRs bottom-up once checks pass and no thread is open."
+    }
+  ],
+  "cycles": [
+    { "id": "pre-pr", "body": ["pre-pr-review", "pre-pr-fix"], "exit": "no_new_important", "maxRounds": 3 },
+    { "id": "code-review", "body": ["code-review", "feedback"], "exit": "no_new_important", "maxRounds": 3 },
+    { "id": "e2e", "body": ["e2e-plan", "e2e-implement", "e2e-run"], "exit": "passed", "maxRounds": 3 }
+  ]
+}

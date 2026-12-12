@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { getLoopLedger, recordStepStarted, seedLoopLedger } from '../src/app/loop-ledger.mjs';
 import { createApi, RelieApiError } from '../src/infra/api.mjs';
 import { addGoal, closeGoal, setGoalStatus } from '../src/infra/db/goals.mjs';
+import { listGoalJobs, upsertGoalJob } from '../src/infra/db/jobs.mjs';
 import {
   attachGoalLoop,
   createLoopTemplate,
@@ -393,6 +394,70 @@ describe('pause API (getGoalPause, answerGoalPause, resumeGoal, loadGoalDetail, 
       assert.equal(getLoopLedger(db, goalId)[0].status, 'done');
     } finally {
       await web?.close();
+      db.close();
+    }
+  });
+
+  it('resumeGoal handles job_approval, wait, and round_cap (+1 round) pause kinds', async () => {
+    const db = createFixture();
+    try {
+      ensureLoopsSchema(db);
+      const tpl = createLoopTemplate(db, {
+        name: 'cycle-loop',
+        steps: [
+          { id: 'impl', title: 'Impl', prompt: 'Impl' },
+          { id: 'review', title: 'Review', prompt: 'Review' },
+        ],
+        cycles: [{ id: 'rev', body: ['impl', 'review'], maxRounds: 2, exit: 'passed' }],
+      });
+      const goalId = addGoal(db, { title: 'Pause kinds', project: 'core' });
+      attachGoalLoop(db, { goalId, templateId: tpl.id });
+      const api = createStandaloneApi({ db, runner: makeFakeRunner(db) });
+
+      // 1. job_approval -> calls approvePendingJobs
+      upsertGoalJob(db, {
+        name: 'coord-job',
+        goalId,
+        source: 'coordinator',
+        prompt: 'Check status',
+        approved: false,
+        enabled: false,
+      });
+      updateGoalLoopState(db, goalId, {
+        state: { paused: true, pauseReason: 'Approve coordinator job', pause: { kind: 'job_approval', reason: 'Approve' } },
+      });
+      await api.resumeGoal(goalId);
+      const jobs = listGoalJobs(db, goalId);
+      assert.equal(jobs[0].approved, true);
+      assert.equal(jobs[0].enabled, true);
+
+      // 2. wait -> clears waitFor
+      updateGoalLoopState(db, goalId, {
+        state: {
+          paused: true,
+          pauseReason: 'Waiting on CI',
+          waitFor: ['ci-green'],
+          pause: { kind: 'wait', reason: 'Waiting on CI', waitFor: ['ci-green'] },
+        },
+      });
+      await api.resumeGoal(goalId);
+      const afterWait = getGoalLoop(db, goalId);
+      assert.equal(afterWait.state.paused, false);
+      assert.equal('waitFor' in afterWait.state, false);
+
+      // 3. round_cap with "+1 round" -> raises cycle cap once
+      updateGoalLoopState(db, goalId, {
+        state: {
+          paused: true,
+          pauseReason: 'cycle reached max rounds',
+          pause: { kind: 'round_cap', reason: 'cycle reached max rounds', cycleId: 'rev' },
+        },
+      });
+      await api.resumeGoal(goalId, { instructions: '+1 round please' });
+      const afterCap = getGoalLoop(db, goalId);
+      assert.equal(afterCap.state.paused, false);
+      assert.equal(afterCap.state.cycleCapOverrides.rev, 3);
+    } finally {
       db.close();
     }
   });

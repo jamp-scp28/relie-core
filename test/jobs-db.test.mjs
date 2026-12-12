@@ -4,14 +4,17 @@ import assert from 'node:assert/strict';
 import { createFixture } from './fixtures/schema.mjs';
 import {
   addJob,
+  archiveJob,
   claimJob,
   deleteJob,
   dueAgentJobs,
   dueRunnableJobs,
+  ensureJobsSchema,
   finishJob,
   getJob,
   listJobs,
   updateJob,
+  upsertGoalJob,
 } from '../src/infra/db/jobs.mjs';
 
 describe('infra/db/jobs', () => {
@@ -255,6 +258,54 @@ describe('infra/db/jobs', () => {
       assert.equal(deleteJob(db, id), true);
       assert.equal(deleteJob(db, id), false);
       assert.equal(getJob(db, id), null);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('ensureJobsSchema adds goal-job columns and dueRunnableJobs skips archived and expired jobs', () => {
+    const db = createFixture();
+    try {
+      ensureJobsSchema(db);
+
+      const archived = upsertGoalJob(db, {
+        name: 'goal-1-plan-watch',
+        goalId: 1,
+        stepKeys: ['plan'],
+        source: 'template',
+        prompt: 'watch',
+        approved: true,
+        enabled: true,
+      });
+      const expired = upsertGoalJob(db, {
+        name: 'goal-1-plan-expired',
+        goalId: 1,
+        stepKeys: ['plan'],
+        source: 'template',
+        prompt: 'expired',
+        approved: true,
+        enabled: true,
+        expiresAt: 500,
+      });
+      const live = upsertGoalJob(db, {
+        name: 'goal-1-plan-live',
+        goalId: 1,
+        stepKeys: ['plan'],
+        source: 'template',
+        prompt: 'live',
+        approved: true,
+        enabled: true,
+        expiresAt: 2000,
+      });
+
+      assert.equal(archived.source, 'template');
+      assert.equal(archiveJob(db, archived.id, 'done'), true);
+
+      assert.deepEqual(
+        dueRunnableJobs(db, 1000).map((j) => j.name),
+        ['goal-1-plan-live'],
+      );
+      assert.equal(expired.id > 0, true);
     } finally {
       db.close();
     }

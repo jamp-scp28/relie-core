@@ -3,8 +3,10 @@
  * for goals, loops, batches, or sessions.
  */
 
+import { RETRO_CAPS, trimSummary } from '../../domain/retro.mjs';
+
 const RETRO_COLUMNS =
-  'id, goal_id, loop_id, batch_id, session_id, project, repo, title, outcome, summary, went_well_json, went_wrong_json, action_items_json, metrics_json, status, created_at, updated_at';
+  'id, goal_id, loop_id, batch_id, session_id, project, repo, title, outcome, summary, went_well_json, went_wrong_json, action_items_json, metrics_json, errors_json, repair_attempts, status, created_at, updated_at';
 
 function normalizeOptional(value) {
   if (typeof value !== 'string') return null;
@@ -23,6 +25,19 @@ function normalizeOptionalInt(value, label) {
 
 function normalizeText(value) {
   return value == null ? '' : String(value).trim();
+}
+
+function normalizeSummary(value) {
+  return trimSummary(normalizeText(value), RETRO_CAPS.maxSummaryChars);
+}
+
+function normalizeNonNegInt(value, label) {
+  if (value === null || value === undefined || value === '') return 0;
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isInteger(num) || num < 0) {
+    throw new Error(`Retro ${label} must be a non-negative integer`);
+  }
+  return num;
 }
 
 function normalizeStatus(value) {
@@ -103,6 +118,8 @@ function retroFromRow(row) {
     wentWrong: parseJsonArray(row.went_wrong_json),
     actionItems: parseJsonArray(row.action_items_json),
     metrics: parseJsonObject(row.metrics_json),
+    errors: parseJsonArray(row.errors_json),
+    repairAttempts: Number(row.repair_attempts ?? 0),
     status: row.status,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -131,6 +148,8 @@ export function ensureRetrosSchema(db) {
       went_wrong_json TEXT NOT NULL DEFAULT '[]',
       action_items_json TEXT NOT NULL DEFAULT '[]',
       metrics_json TEXT NOT NULL DEFAULT '{}',
+      errors_json TEXT NOT NULL DEFAULT '[]',
+      repair_attempts INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'open',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -147,6 +166,14 @@ export function ensureRetrosSchema(db) {
     CREATE INDEX IF NOT EXISTS retros_status_updated
       ON retros(status, updated_at DESC);
   `);
+
+  const cols = new Set(db.prepare('PRAGMA table_info(retros)').all().map((c) => c.name));
+  if (!cols.has('errors_json')) {
+    db.exec("ALTER TABLE retros ADD COLUMN errors_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  if (!cols.has('repair_attempts')) {
+    db.exec('ALTER TABLE retros ADD COLUMN repair_attempts INTEGER NOT NULL DEFAULT 0');
+  }
 }
 
 /**
@@ -186,6 +213,8 @@ export function createRetro(db, input = {}) {
     wentWrong = [],
     actionItems = [],
     metrics = {},
+    errors = [],
+    repairAttempts = 0,
     status = 'open',
     now = new Date().toISOString(),
   } = input;
@@ -195,8 +224,9 @@ export function createRetro(db, input = {}) {
       `INSERT INTO retros (
          goal_id, loop_id, batch_id, session_id, project, repo,
          title, outcome, summary, went_well_json, went_wrong_json,
-         action_items_json, metrics_json, status, created_at, updated_at
-       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)
+         action_items_json, metrics_json, errors_json, repair_attempts,
+         status, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)
        RETURNING ${RETRO_COLUMNS}`,
     )
     .get(
@@ -208,11 +238,13 @@ export function createRetro(db, input = {}) {
       normalizeOptional(repo),
       normalizeText(title),
       normalizeText(outcome),
-      normalizeText(summary),
+      normalizeSummary(summary),
       encodeList(wentWell),
       encodeList(wentWrong),
       encodeList(actionItems),
       encodeMetrics(metrics),
+      encodeList(errors),
+      normalizeNonNegInt(repairAttempts, 'repairAttempts'),
       normalizeStatus(status),
       now,
     );
@@ -300,7 +332,7 @@ export function updateRetro(db, id, patch = {}, nowArg) {
     addSet('outcome', normalizeText(patch.outcome));
   }
   if (patch.summary !== undefined) {
-    addSet('summary', normalizeText(patch.summary));
+    addSet('summary', normalizeSummary(patch.summary));
   }
   if (patch.wentWell !== undefined) {
     addSet('went_well_json', encodeList(patch.wentWell));
@@ -313,6 +345,12 @@ export function updateRetro(db, id, patch = {}, nowArg) {
   }
   if (patch.metrics !== undefined) {
     addSet('metrics_json', encodeMetrics(patch.metrics));
+  }
+  if (patch.errors !== undefined) {
+    addSet('errors_json', encodeList(patch.errors));
+  }
+  if (patch.repairAttempts !== undefined) {
+    addSet('repair_attempts', normalizeNonNegInt(patch.repairAttempts, 'repairAttempts'));
   }
   if (patch.status !== undefined) {
     addSet('status', normalizeStatus(patch.status));

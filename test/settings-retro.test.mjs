@@ -11,7 +11,7 @@ import {
 } from '../src/infra/settings.mjs';
 
 describe('retro settings', () => {
-  it('defaults readRetroSettings to retroGoals=3, retroMaxSessions=25, retroMaxChars=12000, retroIncludeRelated=true', () => {
+  it('defaults readRetroSettings to retroGoals=3, retroMaxSessions=25, retroMaxChars=12000, retroIncludeRelated=true, retroAutoOnClose=true, retroSteeringThreshold=5, retroAutoApply=true', () => {
     const ws = mkdtempSync(join(tmpdir(), 'relie-retro-settings-'));
     try {
       const expectedDefaults = {
@@ -19,6 +19,9 @@ describe('retro settings', () => {
         retroMaxSessions: 25,
         retroMaxChars: 12000,
         retroIncludeRelated: true,
+        retroAutoOnClose: true,
+        retroSteeringThreshold: 5,
+        retroAutoApply: true,
       };
       assert.deepEqual(DEFAULT_RETRO_SETTINGS, expectedDefaults);
       assert.deepEqual(readRetroSettings(null), expectedDefaults);
@@ -30,6 +33,9 @@ describe('retro settings', () => {
         retroMaxSessions: -5,
         retroMaxChars: 'not-a-number',
         retroIncludeRelated: 'false',
+        retroAutoOnClose: 'yes',
+        retroSteeringThreshold: 0,
+        retroAutoApply: 1,
       });
       assert.deepEqual(readRetroSettings(ws), expectedDefaults);
 
@@ -41,6 +47,9 @@ describe('retro settings', () => {
           retroMaxSessions: 12,
           retroMaxChars: 8000,
           retroIncludeRelated: false,
+          retroAutoOnClose: false,
+          retroSteeringThreshold: 9,
+          retroAutoApply: false,
         }),
       );
       assert.deepEqual(readRetroSettings(ws), {
@@ -48,6 +57,9 @@ describe('retro settings', () => {
         retroMaxSessions: 12,
         retroMaxChars: 8000,
         retroIncludeRelated: false,
+        retroAutoOnClose: false,
+        retroSteeringThreshold: 9,
+        retroAutoApply: false,
       });
 
       // Exposed via getConfigurableSettings
@@ -56,6 +68,9 @@ describe('retro settings', () => {
       assert.equal(configurable.retroMaxSessions, 12);
       assert.equal(configurable.retroMaxChars, 8000);
       assert.equal(configurable.retroIncludeRelated, false);
+      assert.equal(configurable.retroAutoOnClose, false);
+      assert.equal(configurable.retroSteeringThreshold, 9);
+      assert.equal(configurable.retroAutoApply, false);
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }

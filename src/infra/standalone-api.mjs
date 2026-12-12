@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { buildBrief } from '../app/brief.mjs';
+import { approvePendingJobs } from '../app/goal-jobs.mjs';
+import { cycleStatus } from '../app/loop-cycles.mjs';
 import {
   getLoopLedger,
   reconcileLoopLedger,
@@ -1552,6 +1554,10 @@ export function createStandaloneApi({
           : markStepDone === true
             ? resolveCurrentStepKey(db, loop)
             : null;
+      const pauseKind = loop?.state?.pause?.kind ?? null;
+      if (pauseKind === 'job_approval') {
+        approvePendingJobs(db, goal.id);
+      }
       if (loop) {
         // `pause` stays until the coordinator continues: its next turn reads `pause.at` to hand over the
         // human follow-up since the pause. Only the pending auto-resume is cleared.
@@ -1560,6 +1566,35 @@ export function createStandaloneApi({
           pendingStops: _approvedNow,
           ...keptState
         } = loop.state ?? {};
+        if (pauseKind === 'wait') {
+          delete keptState.waitFor;
+        }
+        if (pauseKind === 'round_cap' && /\+1\s+round/i.test(String(instructions ?? ''))) {
+          const tpl = getLoopTemplate(db, loop.templateId);
+          const pauseCycleId =
+            loop.state?.pause?.cycleId ??
+            loop.state?.pause?.cycle ??
+            (tpl?.cycles?.length
+              ? (cycleStatus(db, goal.id, { cycles: tpl.cycles, steps: tpl.steps }).find((c) => c.state === 'capped')
+                  ?.cycle ??
+                tpl.cycles[0]?.id ??
+                null)
+              : null);
+          if (pauseCycleId) {
+            const baseCap = tpl?.cycles?.find((c) => c.id === pauseCycleId)?.maxRounds ?? 3;
+            const prevOverrides =
+              keptState.cycleCapOverrides && typeof keptState.cycleCapOverrides === 'object'
+                ? keptState.cycleCapOverrides
+                : {};
+            const currentCap = Number.isInteger(prevOverrides[pauseCycleId])
+              ? prevOverrides[pauseCycleId]
+              : baseCap;
+            keptState.cycleCapOverrides = {
+              ...prevOverrides,
+              [pauseCycleId]: currentCap + 1,
+            };
+          }
+        }
         // Resuming approves the hard stops this pause asked about, for the next step only.
         const approvedStops = normalizeStopKeys([
           ...(Array.isArray(loop.state?.approvedStops) ? loop.state.approvedStops : []),

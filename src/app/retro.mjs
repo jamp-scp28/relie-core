@@ -12,9 +12,11 @@ import { fileURLToPath } from 'node:url';
 
 import {
   LOOP_RETRO_INSTRUCTIONS,
+  RETRO_CAPS,
   buildRetroPrompt,
   parseRetroAnalysis,
   parseRetroProposal,
+  trimSummary,
   validateProposal,
 } from '../domain/retro.mjs';
 import { buildGoalDigest, formatDigest } from '../domain/retro-digest.mjs';
@@ -22,6 +24,7 @@ import { readRetroSettings } from '../infra/settings.mjs';
 import {
   ensureLoopsSchema,
   getLoopTemplate,
+  restoreLoopRevision,
   updateLoopTemplate,
 } from '../infra/db/loops.mjs';
 import {
@@ -34,10 +37,20 @@ import {
 } from '../infra/db/playbook.mjs';
 import { recordSessionOrigin } from '../infra/db/provenance.mjs';
 import {
+  ensureRetroAutoAppliesSchema,
+  getLatestRetroAutoApply,
+  markRetroAutoApplyReverted,
+  recordRetroAutoApply,
+} from '../infra/db/retro-auto-applies.mjs';
+import {
   ensureRetroEvidenceSchema,
   loadGoalEvidence,
   saveRetroDigests,
 } from '../infra/db/retro-evidence.mjs';
+import {
+  ensureRetroIssuesSchema,
+  saveRetroIssues,
+} from '../infra/db/retro-issues.mjs';
 import {
   createRetro,
   ensureRetrosSchema,
@@ -114,6 +127,8 @@ function ensureAllSchemas(db) {
   ensurePlaybookSchema(db);
   ensureRetrosSchema(db);
   ensureRetroEvidenceSchema(db);
+  ensureRetroIssuesSchema(db);
+  ensureRetroAutoAppliesSchema(db);
 }
 
 function withSavepoint(db, name, fn) {
@@ -686,6 +701,7 @@ function serializeProposal(parsed) {
     hardStops: parsed.hardStops,
     entries: parsed.entries,
     changes: parsed.changes,
+    issues: parsed.issues ?? [],
   };
 }
 
@@ -723,7 +739,8 @@ export function collectRetro(db, retroId, { now = new Date().toISOString() } = {
       {
         status: 'failed',
         outcome: 'failed',
-        summary: errMsg,
+        summary: trimSummary(errMsg, RETRO_CAPS.maxSummaryChars),
+        errors: [errMsg],
         metrics: {
           ...retro.metrics,
           error: errMsg,
@@ -753,13 +770,16 @@ export function collectRetro(db, retroId, { now = new Date().toISOString() } = {
   const parsed = parseRetroProposal(rawText);
   if (!parsed.ok) {
     const errMsg = parsed.error || 'Failed to parse retro proposal';
+    const errors = [errMsg];
+    const nextStatus = (retro.repairAttempts ?? 0) >= 1 ? 'failed' : 'needs_repair';
     return updateRetro(
       db,
       retro.id,
       {
-        status: 'failed',
-        outcome: 'failed',
-        summary: errMsg,
+        status: nextStatus,
+        outcome: nextStatus,
+        summary: trimSummary(errMsg, RETRO_CAPS.maxSummaryChars),
+        errors,
         wentWell,
         metrics: {
           ...retro.metrics,
@@ -767,7 +787,7 @@ export function collectRetro(db, retroId, { now = new Date().toISOString() } = {
           error: errMsg,
           analysis,
           proposal: null,
-          validation: { ok: false, valid: false, errors: [errMsg], reason: errMsg },
+          validation: { ok: false, valid: false, errors, reason: errMsg },
         },
       },
       now,
@@ -785,14 +805,20 @@ export function collectRetro(db, retroId, { now = new Date().toISOString() } = {
   const proposal = serializeProposal(parsed);
 
   if (!validation.ok) {
-    const errMsg = validation.reason || 'Retro proposal failed validation';
+    const errors =
+      Array.isArray(validation.errors) && validation.errors.length > 0
+        ? validation.errors
+        : [validation.reason || 'Retro proposal failed validation'];
+    const errMsg = validation.reason || errors[0];
+    const nextStatus = (retro.repairAttempts ?? 0) >= 1 ? 'failed' : 'needs_repair';
     return updateRetro(
       db,
       retro.id,
       {
-        status: 'failed',
-        outcome: 'failed',
-        summary: parsed.summary || errMsg,
+        status: nextStatus,
+        outcome: nextStatus,
+        summary: trimSummary(parsed.summary || errMsg, RETRO_CAPS.maxSummaryChars),
+        errors,
         wentWell,
         actionItems: parsed.changes,
         metrics: {
@@ -808,13 +834,21 @@ export function collectRetro(db, retroId, { now = new Date().toISOString() } = {
     );
   }
 
+  saveRetroIssues(db, retro.id, parsed.issues ?? [], {
+    loopId: retro.loopId,
+    goalId: retro.goalId,
+    project: retro.project,
+    now,
+  });
+
   return updateRetro(
     db,
     retro.id,
     {
       status: 'ready',
       outcome: 'ready',
-      summary: parsed.summary,
+      summary: trimSummary(parsed.summary, RETRO_CAPS.maxSummaryChars),
+      errors: [],
       wentWell,
       actionItems: parsed.changes,
       metrics: {
@@ -825,6 +859,65 @@ export function collectRetro(db, retroId, { now = new Date().toISOString() } = {
         proposal,
         validation,
       },
+    },
+    now,
+  );
+}
+
+/**
+ * Sends a single repair turn to a `needs_repair` retro session and resets status to `running`.
+ * A subsequent validation failure in `collectRetro` will mark the retro `failed`.
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{ sendMessage: (sessionId: string, prompt: string, opts?: Record<string, unknown>) => Promise<unknown> }} api
+ * @param {number | string} id
+ * @param {{ now?: string }} [options]
+ */
+export async function repairRetro(db, api, id, { now = new Date().toISOString() } = {}) {
+  if (!db) throw new Error('repairRetro requires a database handle');
+  if (!api || typeof api.sendMessage !== 'function') {
+    throw new Error('repairRetro requires api.sendMessage');
+  }
+  ensureAllSchemas(db);
+
+  const retro = getRetro(db, id);
+  if (!retro) return null;
+
+  if (retro.status !== 'needs_repair') {
+    throw new Error(`Retro ${retro.id} does not need repair (status: ${retro.status})`);
+  }
+  if (!retro.sessionId) {
+    throw new Error(`Retro ${retro.id} has no sessionId`);
+  }
+  if ((retro.repairAttempts ?? 0) >= 1) {
+    return updateRetro(db, retro.id, { status: 'failed', outcome: 'failed' }, now);
+  }
+
+  const errors =
+    Array.isArray(retro.errors) && retro.errors.length > 0
+      ? retro.errors
+      : Array.isArray(retro.metrics?.validation?.errors) && retro.metrics.validation.errors.length > 0
+        ? retro.metrics.validation.errors
+        : retro.metrics?.error
+          ? [retro.metrics.error]
+          : ['Previous <loop-revision> output failed validation'];
+
+  const repairPrompt = [
+    'Your previous `<loop-revision>` proposal failed validation with the following error(s):',
+    ...errors.map((e) => `- ${e}`),
+    '',
+    'Please respond with a single corrected `<loop-revision>` JSON block that fixes all errors above while keeping all default hard stops intact and respecting all caps.',
+  ].join('\n');
+
+  await api.sendMessage(retro.sessionId, repairPrompt, { author: 'system' });
+
+  return updateRetro(
+    db,
+    retro.id,
+    {
+      status: 'running',
+      outcome: 'running',
+      repairAttempts: (retro.repairAttempts ?? 0) + 1,
     },
     now,
   );
@@ -1307,4 +1400,176 @@ export function applyRetro(db, retroId, accept = {}) {
       now,
     );
   });
+}
+
+function extractSafeStepTextEdits(template, proposedSteps) {
+  if (!template || !Array.isArray(template.steps) || template.steps.length === 0) return undefined;
+  if (!Array.isArray(proposedSteps) || proposedSteps.length === 0) return undefined;
+
+  const byId = new Map();
+  for (const s of proposedSteps) {
+    if (s && typeof s === 'object' && !Array.isArray(s)) {
+      const key = cleanOptional(s.id ?? s.stepKey ?? s.step_key ?? s.key);
+      if (key) byId.set(key.toLowerCase(), s);
+    }
+  }
+
+  let changed = false;
+  const nextSteps = template.steps.map((cur, idx) => {
+    if (typeof cur === 'string') {
+      const prop = proposedSteps.length === template.steps.length ? proposedSteps[idx] : null;
+      const nextText =
+        typeof prop === 'string'
+          ? prop.trim()
+          : prop && typeof prop === 'object'
+            ? cleanOptional(prop.prompt ?? prop.description ?? prop.text)
+            : null;
+      if (nextText && nextText !== cur) {
+        changed = true;
+        return nextText;
+      }
+      return cur;
+    }
+
+    if (cur && typeof cur === 'object' && !Array.isArray(cur)) {
+      const curKey = cleanOptional(cur.id ?? cur.stepKey ?? cur.step_key ?? cur.key);
+      const prop =
+        (curKey && byId.get(curKey.toLowerCase())) ||
+        (proposedSteps.length === template.steps.length ? proposedSteps[idx] : null);
+      if (!prop) return cur;
+
+      const nextStep = { ...cur };
+      if (typeof prop === 'string') {
+        const trimmed = prop.trim();
+        if (trimmed && trimmed !== cur.prompt) {
+          nextStep.prompt = trimmed;
+          changed = true;
+        }
+        return nextStep;
+      }
+      if (typeof prop === 'object' && !Array.isArray(prop)) {
+        for (const field of ['prompt', 'description', 'text']) {
+          if (typeof prop[field] === 'string') {
+            const trimmed = prop[field].trim();
+            if (trimmed && trimmed !== cur[field]) {
+              nextStep[field] = trimmed;
+              changed = true;
+            }
+          }
+        }
+        return nextStep;
+      }
+    }
+
+    return cur;
+  });
+
+  return changed ? nextSteps : undefined;
+}
+
+/**
+ * Automatically applies safe parts of a `ready` retro (playbook entries and step text only,
+ * never hard stops or cycles) and records revision before/after + baseline counts in `retro_auto_applies`.
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number | string} id
+ * @param {{ baseline?: Record<string, unknown>, now?: string }} [options]
+ */
+export function autoApplyRetro(db, id, { baseline = {}, now = new Date().toISOString() } = {}) {
+  if (!db) throw new Error('autoApplyRetro requires a database handle');
+  ensureAllSchemas(db);
+
+  const retro = getRetro(db, id);
+  if (!retro) return null;
+
+  const template = retro.loopId != null ? getLoopTemplate(db, retro.loopId) : null;
+  const revisionBefore = template?.revision ?? null;
+  const safeSteps = extractSafeStepTextEdits(template, retro.metrics?.proposal?.steps);
+
+  const applied = applyRetro(db, retro.id, {
+    entries: true,
+    ...(safeSteps !== undefined ? { steps: safeSteps } : {}),
+    doneWhen: false,
+    hardStops: false,
+    now,
+  });
+
+  const revisionAfter =
+    applied?.metrics?.applied?.templateRevision ??
+    (retro.loopId != null ? getLoopTemplate(db, retro.loopId)?.revision ?? null : null);
+
+  const autoApply = recordRetroAutoApply(db, {
+    retroId: retro.id,
+    loopId: retro.loopId,
+    revisionBefore,
+    revisionAfter,
+    baseline,
+    now,
+  });
+
+  return {
+    ...applied,
+    autoApply,
+  };
+}
+
+/**
+ * Evaluates the latest active auto-apply for `loopId` against current intervention `counts`.
+ * Calls `restoreLoopRevision` when `steering + friction` goes up compared to `baseline`.
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number | string} loopId
+ * @param {{ gate?: number, steering?: number, friction?: number }} [counts]
+ * @param {{ now?: string }} [options]
+ */
+export function evaluateAutoApply(db, loopId, counts = {}, { now = new Date().toISOString() } = {}) {
+  if (!db) throw new Error('evaluateAutoApply requires a database handle');
+  ensureAllSchemas(db);
+
+  const template = getLoopTemplate(db, loopId);
+  const resolvedLoopId = template?.id ?? loopId;
+  const latest = getLatestRetroAutoApply(db, resolvedLoopId, { status: 'applied' });
+  if (!latest) {
+    return {
+      reverted: false,
+      reason: 'no_auto_apply',
+      autoApply: null,
+      template: null,
+    };
+  }
+
+  const baselineTotal =
+    Number(latest.baseline?.steering ?? 0) + Number(latest.baseline?.friction ?? 0);
+  const currentTotal = Number(counts?.steering ?? 0) + Number(counts?.friction ?? 0);
+
+  if (currentTotal <= baselineTotal) {
+    return {
+      reverted: false,
+      reason: 'within_baseline',
+      baselineTotal,
+      currentTotal,
+      autoApply: latest,
+      template: null,
+    };
+  }
+
+  const restored =
+    latest.revisionBefore != null
+      ? restoreLoopRevision(db, resolvedLoopId, latest.revisionBefore, {
+          retroId: latest.retroId,
+          summary: `Auto-reverted retro #${latest.retroId} (steering+friction ${baselineTotal} -> ${currentTotal})`,
+          now,
+        })
+      : null;
+
+  const revertedRecord = markRetroAutoApplyReverted(db, latest.id, { now });
+
+  return {
+    reverted: true,
+    reason: 'steering_plus_friction_increased',
+    baselineTotal,
+    currentTotal,
+    autoApply: revertedRecord,
+    template: restored,
+  };
 }
