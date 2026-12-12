@@ -1997,16 +1997,22 @@ export async function runCockpit({
           } else if (intent.type === 'cancelBatch') {
             await api.cancelBatch(bid);
             statusMessage = `Cancelled batch #${bid}`;
+          } else if (intent.type === 'retryBatch') {
+            const res = await api.retryBatchTasks(bid, intent.engine ? { engine: intent.engine } : {});
+            const n = Array.isArray(res?.retried) ? res.retried.length : 0;
+            statusMessage = `Relaunched ${n} failed task(s) in batch #${bid}${intent.engine ? ` on ${intent.engine}` : ''}`;
           } else if (intent.type === 'resolveBatch') {
-            await api.resolveBatch(bid);
-            statusMessage = `Launched resolver session for batch #${bid} — select it and press v to watch; M/r/F once it reports back`;
+            if (intent.engine) await api.resolveBatch(bid, { engine: intent.engine });
+            else await api.resolveBatch(bid);
+            statusMessage = `Launched resolver session for batch #${bid}${intent.engine ? ` on ${intent.engine}` : ''} — select it and press v to watch; M/r/F once it reports back`;
           } else if (intent.type === 'reviewBatch') {
             await api.startReview(bid);
             statusMessage = `Started review for batch #${bid}`;
           } else if (intent.type === 'fixBatch') {
             const reviewId = batchDetail?.summary?.latestReview?.id ?? intent.batch?.reviews?.[intent.batch.reviews.length - 1]?.id ?? null;
-            await api.fixWave(bid, reviewId);
-            statusMessage = `Spawned fix wave for batch #${bid}`;
+            if (intent.engine) await api.fixWave(bid, { reviewId, engine: intent.engine });
+            else await api.fixWave(bid, reviewId);
+            statusMessage = `Spawned fix wave for batch #${bid}${intent.engine ? ` on ${intent.engine}` : ''}`;
           }
           refreshDb();
           await refreshRemote();

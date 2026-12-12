@@ -152,7 +152,7 @@ describe('renderBatchView', () => {
     assert.match(plain, /  ✗ W1 #238 Add batch API \(failed\)/);
     assert.match(plain, /  ✓ W2 #239 Wire cockpit \(done\)/);
     assert.match(plain, /Review complete/);
-    assert.match(plain, /M merge · P push \+ PR · x cancel · R resolve · r review · F fix · v transcript · i details · Esc back/);
+    assert.match(plain, /M merge · P push \+ PR · x cancel · T retry failed · R resolve · E engine: same · r review · F fix · v transcript · i details · Esc back/);
   });
 
   it('truncates long task lists when height is constrained', () => {
@@ -174,6 +174,18 @@ describe('renderBatchView', () => {
 });
 
 describe('batchViewKey', () => {
+  it('E cycles the relaunch engine; T retries failed tasks and R/F resolve or fix on it', () => {
+    let state = { batch: BASE_BATCH, summary: {}, cursor: 0 };
+    assert.deepEqual(batchViewKey(state, 'T').intent, { type: 'retryBatch', batch: BASE_BATCH, engine: '' });
+    state = batchViewKey(state, 'E').state;
+    assert.equal(state.relaunchEngine, 'claude');
+    assert.deepEqual(batchViewKey(state, 'T').intent, { type: 'retryBatch', batch: BASE_BATCH, engine: 'claude' });
+    assert.deepEqual(batchViewKey(state, 'R').intent, { type: 'resolveBatch', batch: BASE_BATCH, engine: 'claude' });
+    assert.deepEqual(batchViewKey(state, 'F').intent, { type: 'fixBatch', batch: BASE_BATCH, engine: 'claude' });
+    state = batchViewKey(batchViewKey(batchViewKey(state, 'E').state, 'E').state, 'E').state;
+    assert.equal(state.relaunchEngine, '');
+  });
+
   it('emits batch actions with exact case sensitivity and task transcript on v', () => {
     const state = { batch: BASE_BATCH, summary: {}, cursor: 1 };
 
@@ -183,10 +195,10 @@ describe('batchViewKey', () => {
     assert.deepEqual(batchViewKey(state, 'x').intent, { type: 'cancelBatch', batch: BASE_BATCH });
     assert.equal(batchViewKey(state, 'X').intent, null);
 
-    assert.deepEqual(batchViewKey(state, 'R').intent, { type: 'resolveBatch', batch: BASE_BATCH });
+    assert.deepEqual(batchViewKey(state, 'R').intent, { type: 'resolveBatch', batch: BASE_BATCH, engine: '' });
     assert.deepEqual(batchViewKey(state, 'r').intent, { type: 'reviewBatch', batch: BASE_BATCH });
 
-    assert.deepEqual(batchViewKey(state, 'F').intent, { type: 'fixBatch', batch: BASE_BATCH });
+    assert.deepEqual(batchViewKey(state, 'F').intent, { type: 'fixBatch', batch: BASE_BATCH, engine: '' });
     assert.equal(batchViewKey(state, 'f').intent, null);
 
     assert.deepEqual(batchViewKey(state, 'v').intent, {

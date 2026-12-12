@@ -40,9 +40,14 @@ Commands:
   batch auto <id> on|off                 Switch a batch between auto (resolves and lands itself) and manual
   batch finish <id> merge|pr|stack       Choose how a batch lands: merge into base, push + open one PR, or open stacked PRs per wave
   batch restack <id>                     Rebase and update stacked wave branches / PRs
-  batch merge|pr|cancel|resolve <id>     Merge, open a PR for, cancel, or resolve a batch
+  batch merge|pr|cancel <id>             Merge, open a PR for, or cancel a batch
+  batch resolve <id> [--engine <e>] [--model <id>]
+                                         Launch a resolver for failed/conflicted tasks (optionally on another engine)
+  batch retry <id> [--engine <e>] [--model <id>] [--tasks <id,id>]
+                                         Relaunch failed tasks, e.g. on another engine after a credit/rate-limit error
   batch review <id> [--profile <name>]   Start a review on a batch
-  batch fix <id> [--review <id>]         Spawn a fix wave for a batch
+  batch fix <id> [--review <id>] [--engine <e>] [--model <id>]
+                                         Spawn a fix wave for a batch
   step approve|dismiss <id>              Approve or dismiss a step proposal
   delegate [--role <search|plan|execute>] [--goal <id>] "<question>"
   acp install
@@ -100,6 +105,7 @@ const CLI_OPTIONS = {
   model: { type: 'string' },
   profile: { type: 'string' },
   review: { type: 'string' },
+  tasks: { type: 'string' },
   every: { type: 'string' },
   prompt: { type: 'string' },
   once: { type: 'boolean', default: false },

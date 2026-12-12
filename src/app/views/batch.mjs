@@ -680,6 +680,7 @@ export function renderBatchView({
   statusMessage = '',
   frame = 0,
   expanded = false,
+  relaunchEngine = '',
 } = {}) {
   if (!batch) return `${ANSI.dim}(no batch selected)${ANSI.reset}`;
 
@@ -768,8 +769,9 @@ export function renderBatchView({
   if (statusMessage) {
     lines.push(`${ANSI.yellow}${statusMessage}${ANSI.reset}`);
   }
+  const relaunchOn = relaunchEngine ? ` on ${relaunchEngine}` : '';
   lines.push(
-    `${ANSI.dim}↑/↓ move · M merge · P push + PR · x cancel · R resolve · r review · F fix · v transcript · i details · Esc back${ANSI.reset}`,
+    `${ANSI.dim}↑/↓ move · M merge · P push + PR · x cancel · T retry failed${relaunchOn} · R resolve${relaunchOn} · E engine: ${relaunchEngine || 'same'} · r review · F fix · v transcript · i details · Esc back${ANSI.reset}`,
   );
   return lines.join('\n');
 }
@@ -778,6 +780,9 @@ export function renderBatchView({
  * Pure key handler for the Batch Detail sub-view.
  * Returns `{ state, intent }` where `intent` describes batch or task actions.
  */
+/** Engines `E` cycles through in the Batch Detail view ('' = each task's own engine). */
+export const RELAUNCH_ENGINES = Object.freeze(['', 'claude', 'agy', 'deepseek']);
+
 export function batchViewKey(state = {}, key) {
   const batch = state?.batch ?? null;
   const tasks = Array.isArray(batch?.tasks)
@@ -801,9 +806,16 @@ export function batchViewKey(state = {}, key) {
     if (raw === 'M') return { state, intent: { type: 'mergeBatch', batch } };
     if (raw === 'P') return { state, intent: { type: 'prBatch', batch } };
     if (raw === 'x') return { state, intent: { type: 'cancelBatch', batch } };
-    if (raw === 'R') return { state, intent: { type: 'resolveBatch', batch } };
+    const engine = typeof state?.relaunchEngine === 'string' ? state.relaunchEngine : '';
+    if (raw === 'E') {
+      // Cycles the engine that T (retry), R (resolve) and F (fix) relaunch on; '' keeps each task's own.
+      const at = RELAUNCH_ENGINES.indexOf(engine);
+      return { state: { ...state, relaunchEngine: RELAUNCH_ENGINES[(at + 1) % RELAUNCH_ENGINES.length] }, intent: null };
+    }
+    if (raw === 'T') return { state, intent: { type: 'retryBatch', batch, engine } };
+    if (raw === 'R') return { state, intent: { type: 'resolveBatch', batch, engine } };
     if (raw === 'r') return { state, intent: { type: 'reviewBatch', batch } };
-    if (raw === 'F') return { state, intent: { type: 'fixBatch', batch } };
+    if (raw === 'F') return { state, intent: { type: 'fixBatch', batch, engine } };
   }
 
   if (name === 'up' || name === 'k') {

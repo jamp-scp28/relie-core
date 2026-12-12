@@ -1102,4 +1102,44 @@ describe('batch modal target repository', () => {
     assert.match(collectText(modal.dialog), /detected at launch/);
     modal.close();
   });
+
+  it('relaunches failed tasks or the resolver on a picked engine', async () => {
+    const doc = createMockDocument();
+    const calls = [];
+    const modal = openBatchModal({
+      batch: {
+        id: 87,
+        title: 'Broke batch',
+        status: 'blocked',
+        tasks: [
+          { id: 1, wave: 1, title: 'Done task', status: 'done', engine: 'deepseek' },
+          { id: 2, wave: 1, title: 'Credit task', status: 'failed', engine: 'deepseek', error: 'API Error: 402 Insufficient Balance' },
+          { id: 3, wave: 1, title: '[Resolve & Unblock] Audit', status: 'failed', engine: 'deepseek' },
+        ],
+      },
+      doc,
+      call: async (path, body) => {
+        calls.push({ path, body });
+        return { ok: true, retried: [2] };
+      },
+    });
+    const controls = modal.elements.controls;
+    assert.equal(findAll(controls, (n) => hasClass(n, 'batch-relaunch-controls')).length, 1);
+    const retryBtn = findButton(controls, 'Retry 1 failed');
+    assert.ok(retryBtn, 'retry button counts only failed work tasks');
+    assert.equal(retryBtn.disabled, false);
+
+    const engSel = findAll(controls, (n) => n.tagName === 'SELECT' && n.attributes.name === 'relaunch-engine')[0];
+    engSel.value = 'claude';
+    engSel.listeners.change[0]({ target: engSel });
+    findButton(modal.elements.controls, 'Retry 1 failed on claude').listeners.click[0]();
+    await flush();
+    assert.deepEqual(calls.at(-1), { path: '/api/batches/87/retry', body: { engine: 'claude' } });
+    assert.match(collectText(modal.dialog), /Relaunched 1 failed task\(s\) on claude/);
+
+    findButton(modal.elements.controls, 'Resolve on claude').listeners.click[0]();
+    await flush();
+    assert.deepEqual(calls.at(-1), { path: '/api/batches/87/resolve', body: { engine: 'claude' } });
+    modal.close();
+  });
 });

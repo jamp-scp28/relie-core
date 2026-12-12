@@ -265,6 +265,17 @@ describe('createApi', () => {
     assert.equal(calls[2].method, 'POST');
     assert.equal(calls[2].url, 'http://127.0.0.1:4321/api/batches/12/resolve');
     assert.deepEqual(calls[2].body, {});
+
+    await api.resolveBatch(12, { engine: 'claude', model: 'opus' });
+    assert.deepEqual(calls[3].body, { engine: 'claude', model: 'opus' });
+
+    await api.retryBatchTasks(12, { engine: 'claude', taskIds: [4, 5] });
+    assert.equal(calls[4].url, 'http://127.0.0.1:4321/api/batches/12/retry');
+    assert.deepEqual(calls[4].body, { engine: 'claude', taskIds: [4, 5] });
+
+    await api.fixWave(12, { reviewId: 3, engine: 'agy' });
+    assert.equal(calls[5].url, 'http://127.0.0.1:4321/api/batches/12/fix');
+    assert.deepEqual(calls[5].body, { reviewId: 3, engine: 'agy' });
   });
 
   it('listReviews, startReview, fixWave, and reviewProfiles call batch review endpoints', async () => {

@@ -1654,7 +1654,16 @@ export function createStandaloneApi({
 
     cancelBatch: (id) => batchRunner.cancelBatch(id),
 
-    resolveBatch: (id) => batchRunner.resolveBatch(id),
+    resolveBatch: (id, opts = {}) => {
+      if (isUnattended && opts?.engine) assertUnattendedEngine(opts.engine, allowAgy);
+      return batchRunner.resolveBatch(id, opts ?? {});
+    },
+
+    /** Relaunches a batch's failed tasks, optionally on another engine/model (`{ engine, model, taskIds }`). */
+    retryBatchTasks: (id, opts = {}) => {
+      if (isUnattended && opts?.engine) assertUnattendedEngine(opts.engine, allowAgy);
+      return batchRunner.retryTasks(id, opts ?? {});
+    },
 
     restackBatch: (id) => batchRunner.restackBatch(id),
 
@@ -1677,8 +1686,11 @@ export function createStandaloneApi({
     startReview: (id, opts) => batchRunner.startReview(id, opts),
 
     // Same call shape as the desktop client (`fixWave(id, reviewId)`); an options object also works.
-    fixWave: (id, opts = null) =>
-      batchRunner.fixWave(id, opts != null && typeof opts === 'object' ? opts : { reviewId: opts }),
+    fixWave: (id, opts = null) => {
+      const o = opts != null && typeof opts === 'object' ? opts : { reviewId: opts };
+      if (isUnattended && o?.engine) assertUnattendedEngine(o.engine, allowAgy);
+      return batchRunner.fixWave(id, o);
+    },
 
     /**
      * Resolves once nothing started in this process (turns, queued prompts, batch waves, merges)

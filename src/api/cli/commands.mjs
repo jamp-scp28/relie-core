@@ -356,6 +356,18 @@ async function finishLocalWork(api, ctx, json, out) {
   return json ? out : 'Finished.\n';
 }
 
+/** `--engine` / `--model` flags as `{ engine, model }`, leaving out the ones not given. */
+function routeFlags(values) {
+  const engine = typeof values?.engine === 'string' ? values.engine.trim() : '';
+  const model = typeof values?.model === 'string' ? values.model.trim() : '';
+  return { ...(engine ? { engine } : {}), ...(model ? { model } : {}) };
+}
+
+function routeNote(route) {
+  if (!route?.engine && !route?.model) return '';
+  return ` on ${[route.engine, route.model].filter(Boolean).join(' / ')}`;
+}
+
 const BATCH_ACTIONS = {
   merge: { fn: 'mergeBatch', past: 'Merged' },
   pr: { fn: 'openBatchPr', past: 'Opened a pull request for' },
@@ -368,7 +380,7 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
   const sub = positionals[1];
   if (!sub) {
     throw new CliError(
-      'Usage: relie batch list [--goal <id>]|show <id>|start --goal <id> [--concurrency 3] [--auto] [--pr]|auto <id> on|off|finish <id> merge|pr|stack|restack <id>|merge|pr|cancel|resolve <id>|review <id> [--profile <name>]|fix <id> [--review <id>]',
+      'Usage: relie batch list [--goal <id>]|show <id>|start --goal <id> [--concurrency 3] [--auto] [--pr]|auto <id> on|off|finish <id> merge|pr|stack|restack <id>|merge|pr|cancel <id>|resolve <id> [--engine <e>] [--model <id>]|retry <id> [--engine <e>] [--model <id>] [--tasks <id,id>]|review <id> [--profile <name>]|fix <id> [--review <id>] [--engine <e>] [--model <id>]',
     );
   }
 
@@ -505,15 +517,39 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
     if (typeof api?.[fnName] !== 'function') {
       throw new CliError(`Batch ${sub} is not supported by this API`);
     }
-    const res = await api[fnName](id);
+    const route = sub === 'resolve' ? routeFlags(values) : {};
+    const res = Object.keys(route).length > 0 ? await api[fnName](id, route) : await api[fnName](id);
     const layers = res?.layers ?? res?.batch?.layers;
     const layerNote =
       sub === 'restack' && Array.isArray(layers) && layers.length > 0 ? ` (${layers.length} layer(s))` : '';
     const out = json
       ? JSON.stringify(res ?? { id, action: sub, ok: true }, null, 2) + '\n'
-      : `${BATCH_ACTIONS[sub].past} batch #${id}${layerNote}${res?.prUrl ? `: ${res.prUrl}` : ''}\n`;
+      : `${BATCH_ACTIONS[sub].past} batch #${id}${routeNote(route)}${layerNote}${res?.prUrl ? `: ${res.prUrl}` : ''}\n`;
     // Resolve launches an agent; merge, pr, cancel, and restack are done when they return.
     return sub === 'resolve' ? finishLocalWork(api, ctx, json, out) : out;
+  }
+
+  if (sub === 'retry') {
+    if (!positionals[2]) throw new CliError('Usage: relie batch retry <id> [--engine <e>] [--model <id>] [--tasks <id,id>]');
+    const id = parsePositiveInt(positionals[2], 'batch id');
+    const taskIds =
+      values.tasks != null
+        ? String(values.tasks)
+            .split(',')
+            .map((t) => t.trim().replace(/^#/, ''))
+            .filter(Boolean)
+            .map((t) => parsePositiveInt(t, 'task id'))
+        : null;
+    const api = await resolveApi(db, ctx);
+    if (typeof api?.retryBatchTasks !== 'function') throw new CliError('Batch retry is not supported by this API');
+    const route = routeFlags(values);
+    const res = await api.retryBatchTasks(id, { ...route, ...(taskIds ? { taskIds } : {}) });
+    const retried = Array.isArray(res?.retried) ? res.retried : [];
+    const out = json
+      ? JSON.stringify(res ?? { batchId: id, ok: true }, null, 2) + '\n'
+      : `Relaunched ${retried.length} failed task(s) in batch #${id}${routeNote(route)}` +
+        `${retried.length > 0 ? ` (${retried.map((t) => `#${t}`).join(', ')})` : ''}\n`;
+    return finishLocalWork(api, ctx, json, out);
   }
 
   if (sub === 'review') {
@@ -530,15 +566,17 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
   }
 
   if (sub === 'fix') {
-    if (!positionals[2]) throw new CliError('Usage: relie batch fix <id> [--review <id>]');
+    if (!positionals[2]) throw new CliError('Usage: relie batch fix <id> [--review <id>] [--engine <e>] [--model <id>]');
     const id = parsePositiveInt(positionals[2], 'batch id');
     const reviewId = values.review != null ? parsePositiveInt(values.review, 'review id') : null;
     const api = await resolveApi(db, ctx);
-    const res = await api.fixWave(id, reviewId);
+    const route = routeFlags(values);
+    const res =
+      Object.keys(route).length > 0 ? await api.fixWave(id, { reviewId, ...route }) : await api.fixWave(id, reviewId);
     const rev = reviewId != null ? ` (review #${reviewId})` : '';
     const out = json
       ? JSON.stringify(res ?? { batchId: id, reviewId, ok: true }, null, 2) + '\n'
-      : `Started fix wave for batch #${id}${rev}\n`;
+      : `Started fix wave for batch #${id}${rev}${routeNote(route)}\n`;
     return finishLocalWork(api, ctx, json, out);
   }
 

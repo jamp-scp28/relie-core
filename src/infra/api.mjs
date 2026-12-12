@@ -109,6 +109,11 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     });
 
   const batchAction = (id, action) => call('POST', `/batches/${encodeURIComponent(id)}/${action}`, {});
+  /** `{ engine, model }` request fields, leaving out empty ones. */
+  const routeBody = ({ engine = null, model = null } = {}) => ({
+    ...(engine ? { engine } : {}),
+    ...(model ? { model } : {}),
+  });
 
   return {
     available: () => Boolean(access ?? readApiAccess(workspace)),
@@ -273,7 +278,14 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     /** Cancels a running or waiting batch. */
     cancelBatch: (id) => batchAction(id, 'cancel'),
     /** Launches a resolver agent session for a batch's failed/conflicted tasks. */
-    resolveBatch: (id) => batchAction(id, 'resolve'),
+    resolveBatch: (id, { engine = null, model = null } = {}) =>
+      call('POST', `/batches/${encodeURIComponent(id)}/resolve`, routeBody({ engine, model })),
+    /** Relaunches a batch's failed tasks, optionally on another engine/model or only `taskIds`. */
+    retryBatchTasks: (id, { engine = null, model = null, taskIds = null } = {}) =>
+      call('POST', `/batches/${encodeURIComponent(id)}/retry`, {
+        ...routeBody({ engine, model }),
+        ...(Array.isArray(taskIds) && taskIds.length > 0 ? { taskIds } : {}),
+      }),
     /** Queues the resolver with stacked layer restack instructions. */
     restackBatch: (id) => batchAction(id, 'restack'),
     /** Sets a batch's autonomy: `manual` (stops for you) or `auto` (resolves conflicts and merges itself). */
@@ -289,8 +301,13 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
         ...(model != null ? { model } : {}),
       }),
     /** Spawns a fix wave for a batch (optionally targeting a specific `reviewId`). */
-    fixWave: (id, reviewId = null) =>
-      call('POST', `/batches/${encodeURIComponent(id)}/fix`, reviewId != null ? { reviewId } : {}),
+    fixWave: (id, reviewIdOrOpts = null) => {
+      const o = reviewIdOrOpts != null && typeof reviewIdOrOpts === 'object' ? reviewIdOrOpts : { reviewId: reviewIdOrOpts };
+      return call('POST', `/batches/${encodeURIComponent(id)}/fix`, {
+        ...(o.reviewId != null ? { reviewId: o.reviewId } : {}),
+        ...routeBody({ engine: o.engine ?? null, model: o.model ?? null }),
+      });
+    },
     /** Lists available review profiles. */
     reviewProfiles: async () => (await call('GET', '/review/profiles'))?.profiles ?? [],
     /** Fetches the unified diff and file list for a commit gate proposal. */

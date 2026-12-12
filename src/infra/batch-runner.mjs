@@ -84,6 +84,27 @@ function isMergeTask(task) {
   return taskKind(task) === 'merge';
 }
 
+/**
+ * Errors that come from the engine's provider (out of credit, usage or rate limits), not from the
+ * task's work. Retrying on the same engine fails the same way, so these need another engine.
+ */
+const PROVIDER_ERROR_RE =
+  /\b(?:402|429)\b|insufficient[_\s-]*(?:balance|credit|quota|funds)|out of (?:usage )?credits|usage limit|hit your [\w\s-]*limit|rate[_\s-]*limit|quota exceeded|exceeded your (?:current )?quota|credit balance is too low/i;
+
+/** True when a task error looks like a provider failure (credit, usage or rate limit). */
+export function isProviderError(text) {
+  return PROVIDER_ERROR_RE.test(String(text ?? ''));
+}
+
+/** A resolver round that counts toward the auto limit: one a provider failure killed doesn't. */
+function isCountedResolverRound(task) {
+  return isResolverTask(task) && task.status !== 'skipped';
+}
+
+function cleanOverride(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
 /** A `git merge` hit conflicts; the merge was aborted so the checkout is back to its prior state. */
 export class MergeConflictError extends Error {
   constructor(files) {
@@ -715,7 +736,17 @@ export function createBatchRunner({
     const batch = getBatch(db, batchId);
     if (!batch || batch.status !== status) return;
     if (status === 'blocked') {
-      const rounds = (batch.tasks ?? []).filter(isResolverTask).length;
+      const failed = (batch.tasks ?? []).filter((t) => FAILED_STATUSES.has(t.status));
+      if (failed.length > 0 && failed.every((t) => isProviderError(t.error))) {
+        // A resolver on the same engine would hit the same credit or rate limit, and burn a round.
+        handBack(
+          batch,
+          `${failed.length} task(s) failed on an engine provider error (out of credit or rate limited); ` +
+            `relaunch them on another engine: relie batch retry ${batch.id} --engine <claude|agy|deepseek>`,
+        );
+        return;
+      }
+      const rounds = (batch.tasks ?? []).filter(isCountedResolverRound).length;
       if (rounds >= MAX_AUTO_RESOLVE_ROUNDS) {
         handBack(batch, `still blocked after ${rounds} resolver round(s)`);
         return;
@@ -790,8 +821,13 @@ export function createBatchRunner({
       }
 
       if (failed.length > 0 && running.length === 0) {
-        if (updateBatchStatus(db, batchId, 'blocked', nowFn())) settle(batch, 'blocked');
-        return;
+        // Failures stop later waves, but tasks relaunched in or before the failed wave (a partial
+        // retry while other failures remain) still run.
+        const gateWave = Math.min(...failed.map((t) => Number(t.wave) || 1));
+        if (!queued.some((t) => (Number(t.wave) || 1) <= gateWave)) {
+          if (updateBatchStatus(db, batchId, 'blocked', nowFn())) settle(batch, 'blocked');
+          return;
+        }
       }
 
       if (queued.length === 0) return;
@@ -1100,13 +1136,89 @@ export function createBatchRunner({
   }
 
   /**
+   * Relaunches a batch's failed work tasks, optionally on another engine/model, in their own
+   * worktrees (partial work there is kept). Resolver tasks a provider error killed are skipped so
+   * they don't block the batch or use up auto resolver rounds. Merge conflicts aren't retried:
+   * they need a resolver (`resolveBatch`).
+   * @param {number|string} id
+   * @param {{ engine?: string|null, model?: string|null, taskIds?: number[]|null }} [opts]
+   */
+  async function retryTasks(id, { engine = null, model = null, taskIds = null } = {}) {
+    let batch = requireBatch(id);
+    if (FINAL_BATCH_STATUSES.has(batch.status)) {
+      throw new RelieApiError(`Batch #${batch.id} is ${batch.status}; nothing to retry`, 409);
+    }
+    if ((batch.tasks ?? []).some((t) => t.status === 'running')) {
+      throw new RelieApiError('Batch is currently running — wait for it to stop before retrying', 409);
+    }
+    const wanted = Array.isArray(taskIds) && taskIds.length > 0 ? new Set(taskIds.map(Number)) : null;
+    const retryable = (t) => taskKind(t) === 'work' && (t.status === 'failed' || t.status === 'blocked');
+    if (wanted) {
+      for (const tid of wanted) {
+        const t = (batch.tasks ?? []).find((x) => x.id === tid);
+        if (!t) throw new RelieApiError(`Task #${tid} is not in batch #${batch.id}`, 404);
+        if (!retryable(t)) {
+          throw new RelieApiError(
+            `Task #${tid} is ${t.status}${taskKind(t) !== 'work' ? ` (${taskKind(t)} task)` : ''}; only failed work tasks can be retried`,
+            400,
+          );
+        }
+      }
+    }
+    const targets = (batch.tasks ?? []).filter((t) => retryable(t) && (!wanted || wanted.has(t.id)));
+    if (targets.length === 0) {
+      throw new RelieApiError('No failed tasks to retry (merge conflicts need a resolver)', 400);
+    }
+
+    batch = skipDeadResolvers(batch);
+    const pickedEngine = cleanOverride(engine);
+    const pickedModel = cleanOverride(model);
+    const now = nowFn();
+    const stmt = db.prepare(
+      `UPDATE batch_tasks
+       SET status = 'queued', error = NULL, session_id = NULL, engine = ?1, model = ?2, updated_at = ?3
+       WHERE id = ?4`,
+    );
+    for (const t of targets) {
+      const nextEngine = pickedEngine ?? t.engine ?? null;
+      // A model belongs to its engine: switching engines drops the old model unless one is given.
+      const nextModel = pickedModel ?? (pickedEngine && pickedEngine !== t.engine ? null : t.model ?? null);
+      stmt.run(nextEngine, nextModel, now, t.id);
+    }
+    db.prepare("UPDATE batches SET status = 'running', updated_at = ?1 WHERE id = ?2").run(now, batch.id);
+    const route = pickedEngine ? ` on ${pickedEngine}${pickedModel ? ` (${pickedModel})` : ''}` : '';
+    goalNote(batch, `retrying ${targets.length} failed task(s) in batch #${batch.id}${route}`);
+    scheduleNext(batch.id);
+    return { ok: true, batch: getBatch(db, batch.id), retried: targets.map((t) => t.id) };
+  }
+
+  /**
    * Spawns a "[Resolve & Unblock]" agent session (as a batch task) that audits and fixes the
    * batch's failed/conflicted tasks inside the integration worktree. When it finishes cleanly,
    * its changes are committed to the integration branch, the failed tasks are marked done, and
    * remaining waves continue — after which the batch can be merged, reviewed or fixed.
    */
-  async function resolveBatch(id) {
-    const batch = requireBatch(id);
+  /**
+   * Marks failed resolver tasks that a provider error killed as `skipped`: they did no work, so they
+   * neither block the batch nor count as a resolver round. Returns the batch, re-read when changed.
+   */
+  function skipDeadResolvers(batch) {
+    const dead = (batch.tasks ?? []).filter(
+      (t) => isResolverTask(t) && FAILED_STATUSES.has(t.status) && isProviderError(t.error),
+    );
+    if (dead.length === 0) return batch;
+    const now = nowFn();
+    const stmt = db.prepare("UPDATE batch_tasks SET status = 'skipped', updated_at = ?1 WHERE id = ?2");
+    for (const t of dead) stmt.run(now, t.id);
+    return getBatch(db, batch.id);
+  }
+
+  async function resolveBatch(id, { engine: engineOverride = null, model: modelOverride = null } = {}) {
+    let batch = requireBatch(id);
+    if (batch.tasks?.some((t) => t.status === 'running')) {
+      throw new RelieApiError('Batch is currently running — wait for it to stop before resolving', 409);
+    }
+    batch = skipDeadResolvers(batch);
     const tasks = batch.tasks ?? [];
     if (tasks.some((t) => t.status === 'running')) {
       throw new RelieApiError('Batch is currently running — wait for it to stop before resolving', 409);
@@ -1123,8 +1235,12 @@ export function createBatchRunner({
     const prompt = buildResolverPrompt(batch, { intWt, failedTasks, restackOnly: false });
     const resolverWave = Math.min(...failedTasks.map((t) => Number(t.wave) || 1));
     const execTasks = tasks.filter((t) => !isMergeTask(t));
-    const engine = failedTasks.find((t) => t.engine)?.engine || execTasks.find((t) => t.engine)?.engine || null;
-    const model = failedTasks.find((t) => t.model)?.model || execTasks.find((t) => t.model)?.model || null;
+    const pickedEngine = cleanOverride(engineOverride);
+    const engine = pickedEngine
+      || failedTasks.find((t) => t.engine)?.engine || execTasks.find((t) => t.engine)?.engine || null;
+    // A model belongs to its engine: picking another engine drops the old task's model.
+    const model = cleanOverride(modelOverride)
+      || (pickedEngine ? null : failedTasks.find((t) => t.model)?.model || execTasks.find((t) => t.model)?.model || null);
 
     return queueResolverTask(batch, {
       intWt,
@@ -1133,7 +1249,7 @@ export function createBatchRunner({
       title: `${RESOLVER_PREFIX} Audit and resolve batch #${batch.id} issues`,
       engine,
       model,
-      noteText: `started resolver for batch #${batch.id}`,
+      noteText: `started resolver for batch #${batch.id}${pickedEngine ? ` on ${pickedEngine}${model ? ` (${model})` : ''}` : ''}`,
     });
   }
 
@@ -1756,7 +1872,7 @@ export function createBatchRunner({
     return { ok: true, review: updated.reviews.find((r) => r.id === reviewId) ?? null, batch: updated };
   }
 
-  async function fixWave(id, { reviewId = null } = {}) {
+  async function fixWave(id, { reviewId = null, engine: engineOverride = null, model: modelOverride = null } = {}) {
     const batch = requireBatch(id);
     const now = nowFn();
     const maxWave = (batch.tasks ?? []).reduce((m, t) => Math.max(m, Number(t.wave) || 1), 1);
@@ -1765,8 +1881,9 @@ export function createBatchRunner({
       ? (batch.reviews ?? []).find((r) => r.id === Number(reviewId))
       : (batch.reviews ?? []).slice(-1)[0];
     const summary = review?.summary ? `\n\nReview findings:\n${review.summary}` : '';
-    const engine = batch.tasks?.find((t) => t.engine)?.engine || null;
-    const model = batch.tasks?.find((t) => t.model)?.model || null;
+    const pickedEngine = cleanOverride(engineOverride);
+    const engine = pickedEngine || batch.tasks?.find((t) => t.engine)?.engine || null;
+    const model = cleanOverride(modelOverride) || (pickedEngine ? null : batch.tasks?.find((t) => t.model)?.model || null);
     const intWt = await ensureIntegrationWorktree(batch);
     const workDirNote = intWt
       ? `\n\nWork inside the integration worktree \`${intWt}\` on branch \`${batch.integrationBranch}\`.`
@@ -1839,6 +1956,7 @@ export function createBatchRunner({
     previewBatchRepo,
     cancelBatch,
     resolveBatch,
+    retryTasks,
     restackBatch,
     mergeBatch,
     openPullRequest,

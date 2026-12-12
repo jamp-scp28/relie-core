@@ -613,7 +613,16 @@ function formatBatchSubtitle(target, isPlan, overrides = null) {
   return parts.join(' • ');
 }
 
-function canPerformBatchAction(batch, action) {
+/** Failed or blocked work tasks (not resolver/merge placeholders): the ones `retry` relaunches. */
+export function retryableTasks(batch) {
+  const tasks = Array.isArray(batch?.tasks) ? batch.tasks : [];
+  return tasks.filter((t) => {
+    const st = String(t?.status ?? '').toLowerCase();
+    return (st === 'failed' || st === 'blocked') && !isMergeTask(t);
+  });
+}
+
+export function canPerformBatchAction(batch, action) {
   const status = String(batch?.status ?? 'pending').toLowerCase();
   const tasks = Array.isArray(batch?.tasks) ? batch.tasks : [];
   const isFinal = FINAL_BATCH_STATUSES.has(status);
@@ -630,6 +639,9 @@ function canPerformBatchAction(batch, action) {
   if (action === 'resolve') {
     return !isFinal && !hasRunning && (hasFailed || FAILED_STATUSES.has(status));
   }
+  if (action === 'retry') {
+    return !isFinal && !hasRunning && retryableTasks(batch).length > 0;
+  }
   if (action === 'cancel') {
     return !isFinal && status !== 'completed' && status !== 'done';
   }
@@ -639,6 +651,116 @@ function canPerformBatchAction(batch, action) {
     return hasStack && !hasRunning && (status === 'pr_open' || status === 'blocked');
   }
   return false;
+}
+
+/**
+ * "Relaunch" controls for a started batch with failures: pick an engine/model, then relaunch the
+ * failed tasks on it (`retry`) or launch the resolver on it (`resolve`). Used after a provider
+ * error (out of credit, rate limit) where rerunning on the same engine would fail again.
+ */
+export function renderRelaunchControls({
+  catalog,
+  route = {},
+  busy = false,
+  failedCount = 0,
+  canRetry = false,
+  canResolve = false,
+  onEngineChange = () => {},
+  onModelChange = () => {},
+  onRetry = () => {},
+  onResolve = () => {},
+}) {
+  const engines = catalog?.engines ?? [];
+  const engine = cleanStr(route.engine);
+  const model = cleanStr(route.model);
+  const engineOptions = [
+    { value: '', label: 'Same engine as before' },
+    ...engines.map((eng) => ({ value: eng, label: eng })),
+  ];
+  if (engine && !engines.includes(engine)) engineOptions.push({ value: engine, label: engine });
+  const rawModels = engine ? (catalog?.models?.[engine] ?? []) : [];
+  const modelOptions = [
+    { value: '', label: engine ? 'Default (CLI)' : 'Pick an engine first' },
+    ...rawModels.map((m) => ({ value: m.id, label: m.label })),
+  ];
+  if (model && !rawModels.some((m) => m.id === model)) modelOptions.push({ value: model, label: model });
+
+  let engineEl = null;
+  engineEl = renderSelect(
+    {
+      class: 'batch-select batch-relaunch-engine-select',
+      name: 'relaunch-engine',
+      'aria-label': 'Relaunch Engine',
+      disabled: busy,
+      onChange: (ev) => onEngineChange(cleanStr(ev?.target?.value ?? engineEl?.value ?? '')),
+    },
+    engineOptions,
+    engine,
+  );
+  let modelEl = null;
+  modelEl = renderSelect(
+    {
+      class: 'batch-select batch-relaunch-model-select',
+      name: 'relaunch-model',
+      'aria-label': 'Relaunch Model',
+      disabled: busy || !engine,
+      onChange: (ev) => onModelChange(cleanStr(ev?.target?.value ?? modelEl?.value ?? '')),
+    },
+    modelOptions,
+    model,
+  );
+  const on = engine ? ` on ${engine}` : '';
+  return h(
+    'div',
+    { class: 'batch-plan-controls batch-relaunch-controls' },
+    h(
+      'div',
+      { class: 'batch-controls-head' },
+      h('span', { class: 'batch-manifest-label' }, 'Relaunch'),
+      h(
+        'span',
+        { class: 'batch-controls-hint' },
+        'Failed on credit or rate limits? Pick another engine and relaunch the failed tasks, or run the resolver on it.',
+      ),
+    ),
+    h(
+      'div',
+      { class: 'batch-controls-grid' },
+      h('label', { class: 'batch-control-field' }, h('span', { class: 'batch-control-label' }, 'Engine'), engineEl),
+      h('label', { class: 'batch-control-field' }, h('span', { class: 'batch-control-label' }, 'Model'), modelEl),
+      h(
+        'div',
+        { class: 'batch-control-field' },
+        h('span', { class: 'batch-control-label' }, 'Action'),
+        h(
+          'div',
+          { class: 'batch-toggle-group', role: 'group', 'aria-label': 'Relaunch actions' },
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'batch-toggle-btn',
+              dataset: { control: 'relaunch', value: 'retry' },
+              disabled: busy || !canRetry,
+              onClick: () => onRetry(),
+            },
+            `Retry ${failedCount} failed${on}`,
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'batch-toggle-btn',
+              dataset: { control: 'relaunch', value: 'resolve' },
+              disabled: busy || !canResolve,
+              onClick: () => onResolve(),
+            },
+            `Resolve${on}`,
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
 function renderPlanControls({
@@ -1165,6 +1287,7 @@ export function openBatchModal({
         finish: normalizeFinish(cleanStr(initialTarget?.finish) || initialTarget?.landing),
         taskOverrides: {},
       },
+      relaunch: { engine: '', model: '' },
     };
 
     const metaEl = h('div', { class: 'batch-modal-meta' });
@@ -1415,6 +1538,36 @@ export function openBatchModal({
               onBatchModelChange: setBatchModel,
               onAutonomyChange: setAutonomy,
               onFinishChange: setFinish,
+            }),
+          );
+        } else if (!isPlan && (canPerformBatchAction(t, 'retry') || canPerformBatchAction(t, 'resolve'))) {
+          if (!state.models && !state.modelsLoading && typeof fetchJson === 'function') {
+            state = { ...state, modelsLoading: true };
+            void loadModels();
+          }
+          const route = state.relaunch ?? { engine: '', model: '' };
+          const relaunchBody = () => ({
+            ...(route.engine ? { engine: route.engine } : {}),
+            ...(route.model ? { model: route.model } : {}),
+          });
+          controlsSlot.replaceChildren(
+            renderRelaunchControls({
+              catalog: normalizeModelsCatalog(state.models, t),
+              route,
+              busy: state.busy,
+              failedCount: retryableTasks(t).length,
+              canRetry: canPerformBatchAction(t, 'retry'),
+              canResolve: canPerformBatchAction(t, 'resolve'),
+              onEngineChange: (engine) => {
+                state = { ...state, relaunch: { engine, model: engine !== route.engine ? '' : route.model } };
+                renderView();
+              },
+              onModelChange: (model) => {
+                state = { ...state, relaunch: { ...route, model } };
+                renderView();
+              },
+              onRetry: () => void runAction('retry', relaunchBody()),
+              onResolve: () => void runAction('resolve', relaunchBody()),
             }),
           );
         } else {
@@ -1726,7 +1879,7 @@ export function openBatchModal({
       }
     };
 
-    const runAction = async (action) => {
+    const runAction = async (action, body = {}) => {
       if (state.busy || modal.isClosed() || state.target?.id == null) return null;
       const id = encodeURIComponent(state.target.id);
       const endpointByAction = {
@@ -1734,6 +1887,7 @@ export function openBatchModal({
         pr: `/api/batches/${id}/pr`,
         cancel: `/api/batches/${id}/cancel`,
         resolve: `/api/batches/${id}/resolve`,
+        retry: `/api/batches/${id}/retry`,
         restack: `/api/batches/${id}/restack`,
       };
       const path = endpointByAction[action];
@@ -1742,7 +1896,7 @@ export function openBatchModal({
       state = { ...state, busy: true, error: null };
       renderView();
       try {
-        const res = await req.post(path, {});
+        const res = await req.post(path, body && typeof body === 'object' ? body : {});
         let nextTarget = res?.batch ?? state.target;
         let msg = '';
         if (!res?.batch) {
@@ -1769,6 +1923,13 @@ export function openBatchModal({
           msg = 'Stack updated';
         } else {
           msg = `Batch ${action} completed`;
+        }
+        const on = body?.engine ? ` on ${body.engine}` : '';
+        if (action === 'retry') {
+          const n = Array.isArray(res?.retried) ? res.retried.length : 0;
+          msg = `Relaunched ${n} failed task(s)${on}`;
+        } else if (action === 'resolve') {
+          msg = `Resolver agent queued${on}`;
         }
         state = {
           ...state,

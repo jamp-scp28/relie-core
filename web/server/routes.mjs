@@ -160,12 +160,20 @@ const ROUTES = [
   ['POST', /^\/api\/batches\/([^/]+)\/pr$/, ({ api }, [id]) => api.openBatchPr(id)],
   ['POST', /^\/api\/batches\/([^/]+)\/finish$/, ({ api, body }, [id]) => api.setBatchFinish(id, body?.finish)],
   ['POST', /^\/api\/batches\/([^/]+)\/cancel$/, ({ api }, [id]) => api.cancelBatch(id)],
-  ['POST', /^\/api\/batches\/([^/]+)\/resolve$/, ({ api }, [id]) => api.resolveBatch(id)],
+  ['POST', /^\/api\/batches\/([^/]+)\/resolve$/, ({ api, body }, [id]) =>
+    api.resolveBatch(id, { engine: body?.engine ?? null, model: body?.model ?? null })],
+  ['POST', /^\/api\/batches\/([^/]+)\/retry$/, ({ api, body }, [id]) =>
+    api.retryBatchTasks(id, {
+      engine: body?.engine ?? null,
+      model: body?.model ?? null,
+      taskIds: Array.isArray(body?.taskIds) ? body.taskIds.map(Number).filter(Number.isInteger) : null,
+    })],
   ['POST', /^\/api\/batches\/([^/]+)\/restack$/, ({ api }, [id]) => api.restackBatch(id)],
   ['POST', /^\/api\/batches\/([^/]+)\/autonomy$/, ({ api, body }, [id]) => api.setBatchAutonomy(id, body?.autonomy)],
   ['GET', /^\/api\/batches\/([^/]+)\/reviews$/, ({ api }, [id]) => api.listReviews(id)],
   ['POST', /^\/api\/batches\/([^/]+)\/reviews$/, ({ api, body }, [id]) => api.startReview(id, body ?? {})],
-  ['POST', /^\/api\/batches\/([^/]+)\/fix$/, ({ api, body }, [id]) => api.fixWave(id, body?.reviewId ?? null)],
+  ['POST', /^\/api\/batches\/([^/]+)\/fix$/, ({ api, body }, [id]) =>
+    api.fixWave(id, { reviewId: body?.reviewId ?? null, engine: body?.engine ?? null, model: body?.model ?? null })],
 
   ['GET', '/api/review/profiles', async ({ api }) => ({ profiles: await api.reviewProfiles() })],
 
