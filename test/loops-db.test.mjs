@@ -11,6 +11,7 @@ import {
   getGoalLoop,
   getLoopTemplate,
   listLoopTemplates,
+  setGoalLoopStep,
   updateGoalLoopState,
   updateLoopTemplate,
 } from '../src/infra/db/loops.mjs';
@@ -175,6 +176,107 @@ describe('infra/db/loops', () => {
       assert.equal(detachGoalLoop(db, 42), true);
       assert.equal(detachGoalLoop(db, 42), false);
       assert.equal(getGoalLoop(db, 42), null);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('passes cycles through create/update and remaps attached goals when steps shrink (14 -> 12)', () => {
+    const db = createFixture();
+    try {
+      ensureLoopsSchema(db);
+
+      const steps14 = Array.from({ length: 14 }, (_, i) => ({ id: `s${i + 1}`, prompt: `Step ${i + 1}` }));
+      const steps12 = steps14.slice(0, 12);
+
+      const tpl = createLoopTemplate(db, {
+        name: 'long-loop',
+        steps: steps14,
+        cycles: [{ id: 'review', body: ['s13', 's14'], maxRounds: 2, exit: 'passed' }],
+        now: '2026-12-03T10:00:00Z',
+      });
+      assert.deepEqual(tpl.cycles, [
+        { id: 'review', body: ['s13', 's14'], maxRounds: 2, exit: 'passed' },
+      ]);
+
+      // goal 1 keeps a step that still exists; goal 2/3 sit on steps that are removed.
+      attachGoalLoop(db, {
+        goalId: 1,
+        templateId: tpl.id,
+        currentStep: 5,
+        state: { stepKey: 's6' },
+        now: '2026-12-03T10:01:00Z',
+      });
+      attachGoalLoop(db, {
+        goalId: 2,
+        templateId: tpl.id,
+        currentStep: 12,
+        state: { stepKey: 's13' },
+        now: '2026-12-03T10:01:00Z',
+      });
+      attachGoalLoop(db, {
+        goalId: 3,
+        templateId: tpl.id,
+        currentStep: 13,
+        now: '2026-12-03T10:01:00Z',
+      });
+
+      const updated = updateLoopTemplate(
+        db,
+        tpl.id,
+        {
+          steps: steps12,
+          cycles: [{ id: 'review', body: ['s11', 's12'], maxRounds: 3, exit: 'no_new_important' }],
+        },
+        '2026-12-03T10:05:00Z',
+      );
+      assert.deepEqual(updated.steps, steps12);
+      assert.deepEqual(updated.cycles, [
+        { id: 'review', body: ['s11', 's12'], maxRounds: 3, exit: 'no_new_important' },
+      ]);
+
+      const g1 = getGoalLoop(db, 1);
+      assert.equal(g1.currentStep, 5);
+      assert.equal(g1.state.stepKey, 's6');
+
+      const g2 = getGoalLoop(db, 2);
+      assert.equal(g2.currentStep, 11);
+      assert.equal(g2.state.stepKey, 's12');
+
+      const g3 = getGoalLoop(db, 3);
+      assert.equal(g3.currentStep, 11);
+      assert.equal(g3.state.stepKey, 's12');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('setGoalLoopStep sets by key or index and throws on an unknown key', () => {
+    const db = createFixture();
+    try {
+      ensureLoopsSchema(db);
+
+      const tpl = createLoopTemplate(db, {
+        name: 'step-set-loop',
+        steps: [{ id: 'review', prompt: 'Review' }, { id: 'fix', prompt: 'Fix' }, { id: 'verify', prompt: 'Verify' }],
+        now: '2026-12-03T10:00:00Z',
+      });
+      attachGoalLoop(db, { goalId: 9, templateId: tpl.id, now: '2026-12-03T10:01:00Z' });
+
+      assert.equal(setGoalLoopStep(db, 9, 'fix').currentStep, 1);
+      assert.equal(setGoalLoopStep(db, 9, 'fix').state.stepKey, 'fix');
+
+      // Numeric index clamps into range.
+      const byIndex = setGoalLoopStep(db, 9, 2);
+      assert.equal(byIndex.currentStep, 2);
+      assert.equal(byIndex.state.stepKey, 'verify');
+      assert.equal(setGoalLoopStep(db, 9, 99).currentStep, 2);
+
+      assert.throws(() => setGoalLoopStep(db, 9, 'missing'), /Unknown loop step key: "missing"/);
+      assert.throws(() => setGoalLoopStep(db, 9, 1.5), /integer/);
+
+      // No loop attached -> null.
+      assert.equal(setGoalLoopStep(db, 999, 'fix'), null);
     } finally {
       db.close();
     }

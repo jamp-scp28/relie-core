@@ -4,9 +4,11 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { createFixture } from './fixtures/schema.mjs';
 import {
+  attachGoalLoop,
   createLoopTemplate,
   deleteLoopTemplate,
   ensureLoopsSchema,
+  getGoalLoop,
   getLoopTemplate,
   listLoopRevisions,
   listLoopTemplates,
@@ -16,7 +18,7 @@ import {
 } from '../src/infra/db/loops.mjs';
 
 describe('infra/db/loops revisions', () => {
-  it('adds revision (default 1) and reviewed_until via ALTER only when missing and creates loop_revisions', () => {
+  it('adds revision, reviewed_until, and cycles_json via ALTER only when missing and creates loop_revisions', () => {
     const db = new DatabaseSync(':memory:');
     try {
       db.exec(`
@@ -36,10 +38,11 @@ describe('infra/db/loops revisions', () => {
         VALUES ('legacy-loop', 'Legacy desc', '["step-a"]', 'done', '["stop-1"]', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
       `);
 
-      // Before migration, read helpers still work without revision / reviewed_until columns.
+      // Before migration, read helpers still work without revision / reviewed_until / cycles_json columns.
       const preMigration = getLoopTemplate(db, 'legacy-loop');
       assert.equal(preMigration.revision, 1);
       assert.equal(preMigration.reviewedUntil, null);
+      assert.deepEqual(preMigration.cycles, []);
       assert.equal(listLoopTemplates(db).length, 1);
 
       const execCalls = [];
@@ -51,9 +54,10 @@ describe('infra/db/loops revisions', () => {
 
       ensureLoopsSchema(db);
       const firstAlters = execCalls.filter((s) => /ALTER TABLE\s+loop_templates/i.test(s));
-      assert.equal(firstAlters.length, 2);
+      assert.equal(firstAlters.length, 3);
       assert.ok(firstAlters.some((s) => /ADD COLUMN revision INTEGER NOT NULL DEFAULT 1/i.test(s)));
       assert.ok(firstAlters.some((s) => /ADD COLUMN reviewed_until TEXT/i.test(s)));
+      assert.ok(firstAlters.some((s) => /ADD COLUMN cycles_json TEXT NOT NULL DEFAULT '\[\]'/i.test(s)));
 
       // Second call must NOT execute ALTER again.
       execCalls.length = 0;
@@ -67,6 +71,7 @@ describe('infra/db/loops revisions', () => {
       assert.equal(migrated.revision, 1);
       assert.equal(migrated.reviewedUntil, null);
       assert.deepEqual(migrated.steps, ['step-a']);
+      assert.deepEqual(migrated.cycles, []);
 
       const revTable = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'loop_revisions'")
@@ -280,6 +285,60 @@ describe('infra/db/loops revisions', () => {
       // Deleting template cascades to loop_revisions.
       assert.equal(deleteLoopTemplate(db, tpl.id), true);
       assert.deepEqual(listLoopRevisions(db, tpl.id), []);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('passes cycles through snapshot and restore, and remaps attached goals on restore', () => {
+    const db = createFixture();
+    try {
+      ensureLoopsSchema(db);
+
+      const cyclesV1 = [{ id: 'review', body: ['build', 'ship'], maxRounds: 2, exit: 'passed' }];
+      const tpl = createLoopTemplate(db, {
+        name: 'cycles-loop',
+        description: 'v1',
+        steps: [{ id: 'build', prompt: 'Build' }, { id: 'ship', prompt: 'Ship' }],
+        doneWhen: 'deployed',
+        cycles: cyclesV1,
+        now: '2026-12-03T10:00:00Z',
+      });
+      assert.deepEqual(tpl.cycles, cyclesV1);
+
+      attachGoalLoop(db, {
+        goalId: 501,
+        templateId: tpl.id,
+        currentStep: 1,
+        state: { stepKey: 'ship' },
+        now: '2026-12-03T10:01:00Z',
+      });
+
+      // Snapshot keeps the cycles of the current template state.
+      const snap = snapshotLoopRevision(db, tpl.id, { now: '2026-12-03T10:02:00Z' });
+      assert.deepEqual(snap.cycles, cyclesV1);
+
+      // A later update changes steps and cycles; the revision row records both.
+      const cyclesV2 = [{ id: 'review', body: ['build', 'smoke', 'ship'], maxRounds: 3, exit: 'no_new_important' }];
+      updateLoopTemplate(
+        db,
+        tpl.id,
+        {
+          steps: [{ id: 'build', prompt: 'Build' }, { id: 'smoke', prompt: 'Smoke' }, { id: 'ship', prompt: 'Ship' }],
+          cycles: cyclesV2,
+        },
+        '2026-12-03T10:03:00Z',
+      );
+      assert.deepEqual(getLoopTemplate(db, tpl.id).cycles, cyclesV2);
+
+      // Restoring revision 1 restores cycles and remaps the attached goal (its `ship` key still exists).
+      const restored = restoreLoopRevision(db, tpl.id, 1, '2026-12-03T10:04:00Z');
+      assert.deepEqual(restored.cycles, cyclesV1);
+      assert.deepEqual(restored.steps, [{ id: 'build', prompt: 'Build' }, { id: 'ship', prompt: 'Ship' }]);
+
+      const loopAfter = getGoalLoop(db, 501);
+      assert.equal(loopAfter.currentStep, 1);
+      assert.equal(loopAfter.state.stepKey, 'ship');
     } finally {
       db.close();
     }
