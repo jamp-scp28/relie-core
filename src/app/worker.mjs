@@ -28,13 +28,14 @@ import { getGoalLoop, getLoopTemplate, updateGoalLoopState } from '../infra/db/l
 import { ensureMemoriesSchema, listMemories } from '../infra/db/memories.mjs';
 import { ensurePlaybookSchema, listEntries } from '../infra/db/playbook.mjs';
 import { getSession, getTurns, listGoalSessions, setStatus as setSessionStatus } from '../infra/db/sessions.mjs';
-import { readWorkspaceSettings } from '../infra/settings.mjs';
+import { readRetroSettings, readWorkspaceSettings } from '../infra/settings.mjs';
 import { runPluginTool } from '../infra/plugin-tools.mjs';
 import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import { planGoals } from './autopilot.mjs';
 import { listBatchPlans, openBatchDraft } from './batch-draft.mjs';
 import { applyJobSignal, reconcileGoalJobs } from './goal-jobs.mjs';
 import { cycleStatus, onStepTransition } from './loop-cycles.mjs';
+import { runRetroAutomation } from './retro-auto.mjs';
 import {
   applyProgressUpdates,
   getLoopLedger,
@@ -48,6 +49,7 @@ import { batchLaunchRequest } from './views/batch.mjs';
 import { workerWakePath } from '../infra/worker-wake.mjs';
 
 const DEFAULT_TICK_MS = 30_000;
+const DEFAULT_RETRO_AUTO_MS = 5 * 60_000;
 // After a tick that did work (a loop step, batch launch, job or auto-resume), the next one follows
 // almost at once: waiting a full tick between loop steps looked like a hang.
 const BUSY_TICK_MS = 1_000;
@@ -1171,6 +1173,7 @@ export async function runWorker({
   signal = null,
   stdout = process.stdout,
   tickMs = DEFAULT_TICK_MS,
+  retroAutoMs = DEFAULT_RETRO_AUTO_MS,
   staleLockMs = DEFAULT_STALE_LOCK_MS,
   maxStepsPerGoal = DEFAULT_MAX_STEPS_PER_GOAL,
   whenIdleOpts = {},
@@ -1212,6 +1215,7 @@ export async function runWorker({
   let lastTurnKind = null;
   let recoveredInterrupted = false;
   let tickRunning = false;
+  let lastRetroAutoAt = null;
   const resumeSeen = new Map();
   const errors = {};
   const status = { pid, desktop: false, current: null };
@@ -1554,6 +1558,20 @@ export async function runWorker({
     return ran > 0;
   };
 
+  // Rate-limited: retros are slow to start, so the next check can wait.
+  const maybeRunRetroAutomation = async () => {
+    const t = now();
+    if (lastRetroAutoAt !== null && t - lastRetroAutoAt < retroAutoMs) return;
+    lastRetroAutoAt = t;
+    try {
+      const out = await runRetroAutomation(db, api, readRetroSettings(workspace), new Date(t).toISOString());
+      for (const r of out.started) writeLog(stdout, `worker: started retro #${r.retroId} for loop #${r.loopId} (${r.reason})`);
+      for (const id of out.applied) writeLog(stdout, `worker: auto-applied retro #${id}`);
+    } catch (err) {
+      writeLog(stdout, `worker: retro automation failed: ${err?.message ?? err}`);
+    }
+  };
+
   const runTick = async () => {
     if (tickRunning) {
       writeLog(stdout, 'worker: previous tick still running; skipping tick');
@@ -1579,6 +1597,7 @@ export async function runWorker({
       const resumed = (await processResumeAfter()) > 0;
       if (signal?.aborted) return false;
       reconcileGoalLoops(db, { runner, stdout, now });
+      await maybeRunRetroAutomation();
 
       // Reserve a slot for due jobs after a goal step so neither goals nor jobs can starve the other.
       if (lastTurnKind === 'goal') {
