@@ -5,6 +5,8 @@ import { join } from 'node:path';
 
 import {
   CONFIG_SECTIONS,
+  formatBrainExportNotice,
+  formatBrainImportNotice,
   formatDistillNotice,
   itemKeyFor,
   sectionFormFields,
@@ -950,5 +952,32 @@ describe('config sections: brain dedup visibility', () => {
       /Re-learned goal #7: 2 missed pushback\(s\) found, 1 past case\(s\) reopened\. Distilled 3 case\(s\) via claude: 1 new, 0 improved \(drafts/,
     );
     assert.equal(formatDistillNotice({ distilledCases: 0 }), 'No pending correction cases in the inbox to distill.');
+  });
+
+  it('formats brain export notices for zero, singular, plural, global, and all scopes', () => {
+    assert.equal(formatBrainExportNotice({ count: 0, scope: 'global' }), 'No approved brain items to export.');
+    assert.equal(formatBrainExportNotice({ count: 1, scope: 'global' }), 'Exported 1 brain item (global).');
+    assert.equal(
+      formatBrainExportNotice({ count: 12, scope: 'all' }),
+      'Exported 12 brain items (all, incl. goal-scoped).',
+    );
+    assert.equal(formatBrainExportNotice(), 'No approved brain items to export.');
+  });
+
+  it('formats brain import notices for dry-run previews and applied imports', () => {
+    assert.equal(
+      formatBrainImportNotice({ imported: 12, review: 3, skipped: 5, total: 20 }, { dryRun: true }),
+      'Preview: 12 new, 3 to review (goal-scoped → inbox), 5 duplicates',
+    );
+    assert.equal(
+      formatBrainImportNotice({ imported: 12, review: 3, skipped: 5, total: 20 }, { dryRun: false }),
+      'Imported: 12 new, 3 to review (goal-scoped → inbox), 5 duplicates',
+    );
+    assert.equal(
+      formatBrainImportNotice({ imported: 4, review: 0, skipped: 1, total: 5 }, { dryRun: false }),
+      'Imported: 4 new, 1 duplicate',
+    );
+    assert.equal(formatBrainImportNotice({ imported: 0, review: 0, skipped: 0, total: 0 }, { dryRun: true }), 'Preview: no brain items to import.');
+    assert.equal(formatBrainImportNotice({ imported: 0, review: 0, skipped: 0, total: 0 }, { dryRun: false }), 'No brain items to import.');
   });
 });
