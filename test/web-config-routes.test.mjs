@@ -809,3 +809,54 @@ describe('web/server/config-routes', () => {
     }
   });
 });
+
+describe('config routes: brain re-learn a goal (same distill endpoint)', () => {
+  it('lists goals in the overview and re-learns one goal via goalId without touching others', async () => {
+    const db = createFixture();
+    try {
+      const { addBrainCase, addBrainItem, ensureBrainSchema, listBrainCases } = await import('../src/infra/db/brain.mjs');
+      ensureBrainSchema(db);
+      const now = '2026-12-14T00:00:00.000Z';
+      db.prepare("INSERT INTO goals (id, title, created_at) VALUES (7, 'Learning platform', ?1), (8, 'Other goal', ?1)").run(now);
+      db.prepare("INSERT INTO sessions (id, title, engine, status, created_at, updated_at, goal_id) VALUES ('s7', 't', 'agy', 'idle', ?1, ?1, 7), ('s8', 't', 'claude', 'idle', ?1, ?1, 8)").run(now);
+      const turn = db.prepare('INSERT INTO turns (session_id, role, text, created_at) VALUES (?1, ?2, ?3, ?4)');
+      turn.run('s7', 'user', 'research it', now);
+      turn.run('s7', 'assistant', 'Here are the basics.', now);
+      turn.run('s7', 'user', 'I think is kind of stupid to create a static document, keep everything inside one document', now);
+      const old = addBrainItem(db, { title: 'Old narrow rule', kind: 'rule', status: 'approved' });
+      const done = addBrainCase(db, { sessionId: 's7', goalId: 7, correctionText: 'nah, too shallow, dig deeper' });
+      db.prepare("UPDATE brain_cases SET status = 'distilled', promoted_item_id = ?1 WHERE id = ?2").run(old.id, done.id);
+      const otherGoal = addBrainCase(db, { sessionId: 's8', goalId: 8, correctionText: 'nah, verify first' });
+
+      let prompt = '';
+      const handle = createConfigRoutes({
+        db,
+        workspace: null,
+        runModel: async (p) => {
+          prompt = p;
+          return JSON.stringify([{ title: 'Go deeper than labels', scope: 'global', caseIds: [done.id], supersedes: [old.id] }]);
+        },
+      });
+
+      const overview = await handle({ method: 'GET', pathname: '/api/config/brain' });
+      assert.deepEqual(overview.goals.map((g) => g.id).sort(), [7, 8]);
+      assert.equal(overview.goals.find((g) => g.id === 7).cases, 1);
+
+      const res = await handle({ method: 'POST', pathname: '/api/config/brain/distill', body: { goalId: 7 } });
+      assert.equal(res.result.newCases.length, 1, 'missed pushback found by rescan');
+      assert.equal(res.result.reopenedCases, 1);
+      assert.match(prompt, /LEARNED EARLIER/);
+      assert.doesNotMatch(prompt, new RegExp(`Case #${otherGoal.id}\b`));
+      assert.equal(res.result.created[0].status, 'inbox', 'drafts by default');
+      assert.deepEqual(res.cases.map((c) => c.id), [otherGoal.id], 'only the other goal case is left in the inbox');
+
+      // Approving the draft through the UI route retires what it replaces.
+      await handle({ method: 'POST', pathname: `/api/config/brain/items/${res.result.created[0].id}/approve`, body: {} });
+      const after = await handle({ method: 'GET', pathname: '/api/config/brain' });
+      assert.equal(after.items.find((i) => i.id === old.id).status, 'retired');
+      assert.equal(listBrainCases(db, { status: 'all', goalId: 7 }).length, 2);
+    } finally {
+      db.close();
+    }
+  });
+});

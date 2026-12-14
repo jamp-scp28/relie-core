@@ -1274,3 +1274,54 @@ describe('web/public/components/config-modal.mjs', () => {
     assert.equal(doc.body.childNodes.length, 0);
   });
 });
+
+describe('config modal: brain re-learn reuses the one Distill button', () => {
+  it('adds a single "Learn from" picker; picking a goal relabels the button and posts goalId', async () => {
+    const doc = createMockDocument();
+    const calls = [];
+    const overview = {
+      items: [],
+      cases: [{ id: 1, correctionText: 'nah, too shallow', category: 'steering' }],
+      stats: { approved: 0, pendingCases: 1 },
+      goals: [{ id: 7, title: 'Learning platform', cases: 2 }],
+    };
+    const modal = openConfigModal({
+      doc,
+      initialSection: 'brain',
+      fetchJson: async (path) => (path === '/api/config/brain' ? structuredClone(overview) : sampleConfigData()),
+      call: async (path, body, method = 'POST') => {
+        calls.push({ method, path, body });
+        if (path === '/api/config/brain') return structuredClone(overview);
+        if (path === '/api/config/brain/distill') {
+          return { ok: true, result: { distilledCases: 1, created: [{}], updated: [], newCases: [], reopenedCases: 1, engine: 'claude' }, ...overview };
+        }
+        throw new Error(`Unexpected: ${method} ${path}`);
+      },
+    });
+    await modal.ready;
+    await flush();
+    await flush();
+
+    const controls = findOne(modal.elements.paneBody, (n) => n.getAttribute('data-brain-panel') === 'controls');
+    assert.ok(controls, 'brain controls render');
+    const buttons = findAll(controls, (n) => n.tagName === 'BUTTON');
+    assert.equal(buttons.length, 2, 'still just Distill + Refresh: no extra buttons');
+    const scope = findOne(controls, (n) => n.getAttribute('data-brain-field') === 'scope');
+    const options = findAll(scope, (n) => n.tagName === 'OPTION').map((o) => collectText(o).trim());
+    assert.deepEqual(options, ['Inbox (1)', 'Goal #7: Learning platform (2)']);
+    assert.match(collectText(findButton(controls, 'Distill Inbox')), /Distill Inbox \(1\)/);
+
+    scope.value = '7';
+    scope.dispatch('change');
+    await flush();
+
+    const btn = findButton(modal.elements.paneBody, 'Re-learn goal #7');
+    assert.ok(btn, 'button relabels for the goal scope');
+    btn.click();
+    await flush();
+    await flush();
+    const distillCall = calls.find((c) => c.path === '/api/config/brain/distill');
+    assert.equal(distillCall.body.goalId, 7);
+    modal.close();
+  });
+});

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 
 import {
   CONFIG_SECTIONS,
+  formatDistillNotice,
   itemKeyFor,
   sectionFormFields,
   sectionRowSummary,
@@ -925,5 +926,29 @@ describe('web/public/lib/config-sections.mjs', () => {
       assert.throws(() => serializeFormValues('notes', null), /Form values must be an object/);
       assert.throws(() => serializeFormValues('notes', { text: 'ok' }, 'bad'), /object or null/);
     });
+  });
+});
+
+describe('config sections: brain dedup visibility', () => {
+  it('shows replaces/always badges and the root cause on distilled drafts', () => {
+    const row = sectionRowSummary('brain', {
+      id: 23,
+      kind: 'rule',
+      status: 'inbox',
+      title: 'Check what exists first',
+      body: 'b',
+      triggers: { supersedesItemId: 11, supersedesItemIds: [11, 12], always: true, rootCause: 'Built before checking' },
+    });
+    assert.ok(row.badges.includes('replaces B#11, B#12'));
+    assert.ok(row.badges.includes('always'));
+    assert.match(row.meta, /why: Built before checking/);
+  });
+
+  it('formats re-learn and inbox notices', () => {
+    assert.match(
+      formatDistillNotice({ distilledCases: 3, created: [1], updated: [], newCases: [1, 2], reopenedCases: 1, engine: 'claude' }, { goalId: 7 }),
+      /Re-learned goal #7: 2 missed pushback\(s\) found, 1 past case\(s\) reopened\. Distilled 3 case\(s\) via claude: 1 new, 0 improved \(drafts/,
+    );
+    assert.equal(formatDistillNotice({ distilledCases: 0 }), 'No pending correction cases in the inbox to distill.');
   });
 });

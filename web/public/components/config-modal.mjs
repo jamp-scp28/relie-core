@@ -13,6 +13,7 @@
 import { h } from '../lib/h.mjs';
 import {
   CONFIG_SECTIONS,
+  formatDistillNotice,
   itemKeyFor,
   sectionFormFields,
   sectionRowSummary,
@@ -313,6 +314,9 @@ export function openConfigModal({
     let brainDistilling = false;
     let brainEngine = 'claude';
     let brainAutoApprove = false;
+    // '' = distill the inbox; a goal id = re-learn that goal (rescan + reopen + dedup).
+    let brainScope = '';
+    let brainGoals = [];
 
     const sleepPoll = (ms) => {
       if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
@@ -661,6 +665,7 @@ export function openConfigModal({
         }
         brainCases = Array.isArray(res?.cases) ? res.cases : [];
         brainStats = res?.stats ?? null;
+        brainGoals = Array.isArray(res?.goals) ? res.goals : [];
       } catch (err) {
         if (!silent && !closed && !modal.isClosed()) {
           bannerError = `Failed to load brain inbox: ${err?.message ?? String(err)}`;
@@ -682,9 +687,11 @@ export function openConfigModal({
       bannerNotice = '';
       renderPaneBody();
       try {
+        const goalId = brainScope ? Number(brainScope) : null;
         const res = await requester.post('/api/config/brain/distill', {
           engine: brainEngine,
           autoApprove: brainAutoApprove,
+          ...(goalId != null ? { goalId } : {}),
         });
         if (closed || modal.isClosed()) return;
         if (Array.isArray(res?.items)) {
@@ -692,15 +699,8 @@ export function openConfigModal({
         }
         brainCases = Array.isArray(res?.cases) ? res.cases : [];
         brainStats = res?.stats ?? brainStats;
-        const r = res?.result ?? {};
-        if (r.distilledCases === 0) {
-          bannerNotice = 'No pending correction cases in the inbox to distill.';
-        } else {
-          const created = Array.isArray(r.created) ? r.created.length : 0;
-          const updated = Array.isArray(r.updated) ? r.updated.length : 0;
-          const modeLabel = brainAutoApprove ? 'auto-approved & active' : 'saved to inbox for review';
-          bannerNotice = `Distilled ${r.distilledCases ?? 0} case(s) via ${r.engine ?? brainEngine}: ${created} created, ${updated} improved (${modeLabel}).`;
-        }
+        if (Array.isArray(res?.goals)) brainGoals = res.goals;
+        bannerNotice = formatDistillNotice(res?.result ?? {}, { goalId, engine: brainEngine, autoApprove: brainAutoApprove });
       } catch (err) {
         if (closed || modal.isClosed()) return;
         bannerError = `Distill failed: ${err?.message ?? String(err)}`;
@@ -2180,6 +2180,33 @@ export function openConfigModal({
           });
           autoApproveInput.checked = brainAutoApprove;
 
+          // One picker drives the one Distill button: the inbox, or re-learning a whole goal.
+          if (brainScope && !brainGoals.some((g) => String(g.id) === brainScope)) brainScope = '';
+          const scopeSelect = renderSelect(
+            {
+              class: 'config-input',
+              'data-brain-field': 'scope',
+              'aria-label': 'What to learn from',
+              title: 'Inbox: new correction cases. A goal: rescan its sessions for missed pushbacks and re-learn its past cases, improving existing rules instead of duplicating them.',
+              disabled: brainDistilling,
+              onChange: (ev) => {
+                brainScope = String(ev?.target?.value ?? scopeSelect.value ?? '');
+                renderPaneBody();
+              },
+            },
+            [
+              { value: '', label: `Inbox (${brainCases.length})` },
+              ...brainGoals.map((g) => ({
+                value: String(g.id),
+                label: `Goal #${g.id}: ${String(g.title || '').slice(0, 40)}${g.cases ? ` (${g.cases})` : ''}`,
+              })),
+            ],
+            brainScope,
+          );
+          const distillLabel = brainDistilling
+            ? brainScope ? 'Re-learning…' : 'Distilling…'
+            : brainScope ? `Re-learn goal #${brainScope}` : `Distill Inbox (${brainCases.length})`;
+
           const statsBadges = [];
           if (brainStats) {
             statsBadges.push(
@@ -2207,6 +2234,12 @@ export function openConfigModal({
                 h('span', { class: 'config-retro-field-label' }, 'Auto-approve & save'),
               ),
               h(
+                'label',
+                { class: 'config-retro-field' },
+                h('span', { class: 'config-retro-field-label' }, 'Learn from'),
+                scopeSelect,
+              ),
+              h(
                 'button',
                 {
                   type: 'button',
@@ -2215,7 +2248,7 @@ export function openConfigModal({
                   disabled: brainDistilling,
                   onClick: () => void distillBrainInbox(),
                 },
-                brainDistilling ? 'Distilling…' : `Distill Inbox (${brainCases.length})`,
+                distillLabel,
               ),
               h(
                 'button',

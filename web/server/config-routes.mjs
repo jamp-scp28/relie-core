@@ -6,7 +6,30 @@
  * to `ui/config-actions.mjs` and `src/infra/db/*`.
  */
 import { listBatchPlans } from '../../src/app/batch-draft.mjs';
-import { runAutoDistill } from '../../src/app/brain.mjs';
+import { redistill, runAutoDistill } from '../../src/app/brain.mjs';
+
+/**
+ * Goals worth re-learning from: the ones with recent sessions, newest first, with how many
+ * correction cases they already have. Fail-open (empty) on minimal DBs.
+ */
+function listBrainGoalOptions(db, limit = 15) {
+  try {
+    return db
+      .prepare(
+        `SELECT g.id, g.title,
+                (SELECT COUNT(*) FROM brain_cases c WHERE c.goal_id = g.id AND c.status != 'dismissed') AS cases,
+                MAX(s.updated_at) AS lastActivity
+           FROM goals g JOIN sessions s ON s.goal_id = g.id
+          GROUP BY g.id
+          ORDER BY lastActivity DESC
+          LIMIT ?1`,
+      )
+      .all(limit)
+      .map((r) => ({ id: Number(r.id), title: String(r.title ?? ''), cases: Number(r.cases ?? 0) }));
+  } catch {
+    return [];
+  }
+}
 import {
   addBrainItem,
   approveBrainItem,
@@ -453,7 +476,7 @@ export function createConfigRoutes({ db, workspace, runModel = null } = {}) {
           totalSessions: effectiveness.totalSessions,
           itemStats: effectiveness.itemStats,
         };
-        return { items, cases, stats };
+        return { items, cases, stats, goals: listBrainGoalOptions(db) };
       };
 
       // GET /api/config/brain
@@ -472,13 +495,18 @@ export function createConfigRoutes({ db, workspace, runModel = null } = {}) {
         const limit = Number.isInteger(Number(values.limit)) && Number(values.limit) > 0
           ? Number(values.limit)
           : 20;
-        const result = await runAutoDistill(db, {
+        const goalId = values.goalId == null || values.goalId === '' ? null : parsePositiveInt(String(values.goalId), 'goal');
+        const opts = {
           engine,
           autoApprove,
           cwd: workspace || process.cwd(),
-          limit,
           ...(typeof runModel === 'function' ? { runModel } : {}),
-        });
+        };
+        // Same endpoint, optional scope: with a goal it re-learns that goal (rescan + reopen + dedup);
+        // without one it distills the inbox as before.
+        const result = goalId != null
+          ? await redistill(db, { ...opts, goalId })
+          : await runAutoDistill(db, { ...opts, limit });
         return { ok: true, result, ...buildBrainOverview() };
       }
 

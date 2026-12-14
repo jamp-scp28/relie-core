@@ -152,7 +152,7 @@ export const CONFIG_SECTIONS = Object.freeze([
     id: 'brain',
     label: 'Brain',
     singular: 'Brain item',
-    description: 'Local learning brain: turn-N+1 correction inbox, one-click auto-distill, rules, and gates.',
+    description: 'Local learning brain: correction inbox, distill it or re-learn a goal (deduped), rules, and gates.',
     emptyText: 'No brain items yet.',
     canAdd: true,
     canEdit: true,
@@ -551,7 +551,17 @@ export function sectionRowSummary(section, item) {
       if (item.loopId != null) badges.push(`loop:#${item.loopId}`);
       if (item.stepKey) badges.push(`step:${item.stepKey}`);
       if (badges.length <= 2) badges.push('global');
+      const trig = item.triggers && typeof item.triggers === 'object' ? item.triggers : {};
+      if (trig.always === true) badges.push('always');
+      // Show what approving a draft will retire, so dedup is visible before it happens.
+      const replaces = [trig.supersedesItemId, ...(Array.isArray(trig.supersedesItemIds) ? trig.supersedesItemIds : [])]
+        .filter((v) => v != null && Number(v) !== Number(item.id));
+      if (replaces.length > 0 && String(item.status ?? '') !== 'retired') {
+        badges.push(`replaces ${[...new Set(replaces.map(Number))].map((n) => `B#${n}`).join(', ')}`);
+      }
       const meta = [];
+      if (trig.rootCause) meta.push(`why: ${clip(trig.rootCause, 140)}`);
+      if (item.status === 'retired' && item.retiredReason) meta.push(String(item.retiredReason));
       if (item.useCount != null) meta.push(`uses:${item.useCount}`);
       if (item.tokenEst != null) meta.push(`~${item.tokenEst}t`);
       return {
@@ -1367,4 +1377,24 @@ export function serializeFormValues(section, values, item = null) {
       return { name, project, kind, prompt, tool, args, everyMin, outDir, enabled, approved };
     }
   }
+}
+
+/** Banner text after a brain distill / re-learn run (pure, so it is testable). */
+export function formatDistillNotice(r = {}, { goalId = null, engine = 'claude', autoApprove = false } = {}) {
+  const created = Array.isArray(r.created) ? r.created.length : 0;
+  const updated = Array.isArray(r.updated) ? r.updated.length : 0;
+  const retired = Array.isArray(r.retired) ? r.retired.length : 0;
+  const scan =
+    goalId != null
+      ? `Re-learned goal #${goalId}: ${Array.isArray(r.newCases) ? r.newCases.length : 0} missed pushback(s) found, ${r.reopenedCases ?? 0} past case(s) reopened. `
+      : '';
+  if (!r.distilledCases) {
+    return goalId != null
+      ? `${scan}Nothing to learn from yet.`
+      : 'No pending correction cases in the inbox to distill.';
+  }
+  const mode = autoApprove ? 'live now' : 'drafts below; approving one retires what it replaces';
+  const parts = [`${created} new`, `${updated} improved`];
+  if (retired) parts.push(`${retired} replaced`);
+  return `${scan}Distilled ${r.distilledCases} case(s) via ${r.engine ?? engine}: ${parts.join(', ')} (${mode}).`;
 }
