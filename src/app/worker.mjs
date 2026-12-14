@@ -208,6 +208,23 @@ function sleepAbortable(ms, signal) {
   });
 }
 
+/**
+ * Waits for `ids` via `api.waitForSessions(ids, { ...whenIdleOpts, signal })` when available,
+ * falling back to `api.whenIdle(whenIdleOpts)` for mock/older API surfaces.
+ */
+export function waitFor(api, ids, opts = {}) {
+  const { whenIdleOpts, signal, ...rest } = opts ?? {};
+  const idleOpts =
+    whenIdleOpts !== undefined ? whenIdleOpts : Object.keys(rest).length > 0 ? rest : undefined;
+  if (typeof api?.waitForSessions === 'function') {
+    return api.waitForSessions(ids, {
+      ...idleOpts,
+      ...(signal !== undefined ? { signal } : {}),
+    });
+  }
+  return api.whenIdle(idleOpts);
+}
+
 function loadLoopForGoal(db, goalId) {
   try {
     const loop = getGoalLoop(db, goalId);
@@ -859,11 +876,11 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
       sessionId: coordSessionId ?? null,
       now,
     });
-    await api.whenIdle(whenIdleOpts);
+    await waitFor(api, [coordSessionId], { whenIdleOpts, signal });
     return;
   }
 
-  await api.whenIdle(whenIdleOpts);
+  await waitFor(api, [coordSessionId], { whenIdleOpts, signal });
   // A turn cut short by shutdown has no verdict: it must not pause the loop or count as a failure.
   if (signal?.aborted) return;
 
@@ -1113,7 +1130,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
           recordStepStarted(db, goal.id, stepKey, { sessionId: stepSessionId }),
         );
       }
-      await api.whenIdle(whenIdleOpts);
+      await waitFor(api, [stepSessionId], { whenIdleOpts, signal });
       // An aborted step stays open; the next reconcile marks it interrupted.
       if (signal?.aborted) return;
       const stepSession = stepSessionId ? getSession(db, stepSessionId) : null;
@@ -1144,7 +1161,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
         }
       }
     } catch (err) {
-      await api.whenIdle(whenIdleOpts);
+      await waitFor(api, [stepSessionId], { whenIdleOpts, signal });
       finishStep(false);
       const latestLoop = loadLoopForGoal(db, goal.id).loop ?? loop;
       const msg = err?.message ?? String(err);
@@ -1413,14 +1430,16 @@ export async function runWorker({
         writeLog(stdout, `worker: running goal #${plan.goalId} proposal #${plan.proposalId} (step ${count + 1}/${maxStepsPerGoal})`);
         let failed = false;
         let failReason = '';
+        let stepSessionId = null;
         try {
-          await api.approveProposal(plan.proposalId);
+          const approved = await api.approveProposal(plan.proposalId);
+          stepSessionId = approved?.id ?? null;
         } catch (err) {
           failed = true;
           failReason = err?.message ?? String(err);
           writeLog(stdout, `worker: proposal #${plan.proposalId} failed: ${failReason}`);
         }
-        await api.whenIdle(whenIdleOpts);
+        await waitFor(api, [stepSessionId], { whenIdleOpts, signal });
         if (signal?.aborted) return true;
         const { loop } = loadLoopForGoal(db, plan.goalId);
         if (loop) {
@@ -1535,7 +1554,7 @@ export async function runWorker({
           author: 'system',
         });
         sessionId = created?.id ?? null;
-        await api.whenIdle(whenIdleOpts);
+        await waitFor(api, [sessionId], { whenIdleOpts, signal });
         const session = sessionId ? getSession(db, sessionId) : null;
         const jobStatus = session?.status === 'error' || signal?.aborted ? 'error' : 'ok';
         const output = session?.last ?? '';
@@ -1547,7 +1566,7 @@ export async function runWorker({
         const msg = err?.message ?? String(err);
         writeLog(stdout, `worker: agent job #${job.id} (${job.name}) failed: ${msg}`);
         try {
-          await api.whenIdle(whenIdleOpts);
+          await waitFor(api, [sessionId], { whenIdleOpts, signal });
         } catch {
           // Ensure one failed job never aborts the rest of the tick.
         }
