@@ -14,6 +14,7 @@ import { assembleBrainBlock, measureTurnContextSources } from '../domain/brain/a
 import { decide, DEFAULT_BRAIN_TOKEN_BUDGET } from '../domain/brain/decide.mjs';
 import { evaluateBrainGates } from '../domain/brain/gates.mjs';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import {
   buildDistillPrompt,
@@ -38,12 +39,74 @@ import {
   updateBrainItem,
 } from '../infra/db/brain.mjs';
 
-function ensureCollapsedOnce(db) {
-  ensureBrainSchema(db);
-  const done = db.prepare("SELECT value FROM brain_meta WHERE key = 'legacy_collapsed_at'").get();
-  if (!done) {
-    collapseLegacyKnowledge(db, { dropLegacyContent: false });
+const LEGACY_TIMESTAMPED_TABLES = [
+  ['playbook', 'playbook_entries'],
+  ['memories', 'memories'],
+  ['postmortems', 'postmortems'],
+];
+
+function computeLegacyFingerprint(db) {
+  const existing = new Set(
+    db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name IN ('playbook_entries', 'memories', 'postmortems', 'goals')",
+      )
+      .all()
+      .map((r) => r.name),
+  );
+
+  const parts = [];
+  for (const [label, table] of LEGACY_TIMESTAMPED_TABLES) {
+    if (!existing.has(table)) {
+      parts.push(`${label}:missing`);
+      continue;
+    }
+    const row = db
+      .prepare(`SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS max_u FROM ${table}`)
+      .get();
+    parts.push(`${label}:${Number(row?.cnt ?? 0)}:${row?.max_u ?? ''}`);
   }
+
+  if (!existing.has('goals')) {
+    parts.push('goals:missing');
+  } else {
+    const cols = db.prepare('PRAGMA table_info(goals)').all();
+    if (!cols.some((c) => c.name === 'rules')) {
+      parts.push('goals:no_rules');
+    } else {
+      const rows = db
+        .prepare(
+          "SELECT id, COALESCE(project, '') AS project, rules FROM goals WHERE rules IS NOT NULL AND TRIM(rules) != '' ORDER BY id",
+        )
+        .all();
+      if (rows.length === 0) {
+        parts.push('goals:0:');
+      } else {
+        const hash = createHash('sha256')
+          .update(rows.map((r) => `${r.id}\0${r.project}\0${r.rules}`).join('\n'))
+          .digest('hex')
+          .slice(0, 16);
+        parts.push(`goals:${rows.length}:${hash}`);
+      }
+    }
+  }
+
+  return parts.join('|');
+}
+
+export function ensureCollapsedOnce(db) {
+  ensureBrainSchema(db);
+  const fingerprint = computeLegacyFingerprint(db);
+  const prev = db.prepare("SELECT value FROM brain_meta WHERE key = 'legacy_sync_fingerprint'").get();
+  if (prev?.value === fingerprint) {
+    return false;
+  }
+  collapseLegacyKnowledge(db, { dropLegacyContent: false });
+  db.prepare(
+    `INSERT INTO brain_meta (key, value) VALUES ('legacy_sync_fingerprint', ?1)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+  ).run(fingerprint);
+  return true;
 }
 
 /**
