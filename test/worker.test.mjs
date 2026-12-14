@@ -7,7 +7,9 @@ import { createFixture } from './fixtures/schema.mjs';
 import { addGoal, updateGoal } from '../src/infra/db/goals.mjs';
 import { addJob, getJob, updateJob } from '../src/infra/db/jobs.mjs';
 import { addTurn, createSession, setStatus } from '../src/infra/db/sessions.mjs';
-import { runWorker } from '../src/app/worker.mjs';
+import { runWorker, waitFor } from '../src/app/worker.mjs';
+import { attachGoalLoop, createLoopTemplate, ensureLoopsSchema, getGoalLoop } from '../src/infra/db/loops.mjs';
+import { createStandaloneApi } from '../src/infra/standalone-api.mjs';
 
 function makeTempWorkspace(prefix = 'relie-worker-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -16,6 +18,7 @@ function makeTempWorkspace(prefix = 'relie-worker-') {
 function makeFakeRunner({ delayMs = 15, onSend = null } = {}) {
   let inFlight = 0;
   let maxConcurrent = 0;
+  const active = new Map();
   const sent = [];
 
   return {
@@ -24,11 +27,13 @@ function makeFakeRunner({ delayMs = 15, onSend = null } = {}) {
       return maxConcurrent;
     },
     busy: () => inFlight > 0,
+    sessionIds: () => [...active.keys()],
     stop: () => true,
     getQueue: () => [],
     removeQueueItem: () => [],
     send: async (id, prompt, opts = {}) => {
       inFlight += 1;
+      active.set(id, (active.get(id) ?? 0) + 1);
       if (inFlight > maxConcurrent) maxConcurrent = inFlight;
       sent.push({ id, prompt, opts });
       try {
@@ -40,6 +45,9 @@ function makeFakeRunner({ delayMs = 15, onSend = null } = {}) {
         }
         return { status: 'idle', code: 0 };
       } finally {
+        const left = (active.get(id) ?? 1) - 1;
+        if (left <= 0) active.delete(id);
+        else active.set(id, left);
         inFlight -= 1;
       }
     },
@@ -920,6 +928,519 @@ describe('app/worker loop batches', () => {
         await new Promise((r) => setTimeout(r, 10));
       }
       assert.equal(getBatch(db, batch.id).status, 'merged');
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('app/worker waitFor session targeting', () => {
+  it('waitFor uses api.waitForSessions with merged opts+signal when available and falls back to whenIdle', async () => {
+    const ctrl = new AbortController();
+    const waitCalls = [];
+    const idleCalls = [];
+
+    const fullApi = {
+      waitForSessions: async (ids, opts) => {
+        waitCalls.push({ ids, opts });
+      },
+      whenIdle: async (opts) => {
+        idleCalls.push(opts);
+      },
+    };
+    await waitFor(fullApi, ['s-1', null], {
+      whenIdleOpts: { pollMs: 7, settleMs: 14 },
+      signal: ctrl.signal,
+    });
+    assert.deepEqual(waitCalls, [
+      { ids: ['s-1', null], opts: { pollMs: 7, settleMs: 14, signal: ctrl.signal } },
+    ]);
+    assert.deepEqual(idleCalls, []);
+
+    const legacyApi = {
+      whenIdle: async (opts) => {
+        idleCalls.push(opts);
+      },
+    };
+    await waitFor(legacyApi, ['s-2'], {
+      whenIdleOpts: { pollMs: 9, settleMs: 18 },
+      signal: ctrl.signal,
+    });
+    assert.deepEqual(idleCalls, [{ pollMs: 9, settleMs: 18 }]);
+  });
+
+  it('uses waitForSessions for coordinator, step, proposal, and agent jobs while keeping whenIdle in once mode', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      ensureLoopsSchema(db);
+      const tpl = createLoopTemplate(db, {
+        name: 'wait-for-tpl',
+        steps: [{ id: 'step-a', prompt: 'Do A' }],
+      });
+      const loopGoalId = addGoal(db, { project: 'relie', title: 'Loop goal', doneWhen: 'done' });
+      updateGoal(db, loopGoalId, { autopilot: true });
+      attachGoalLoop(db, { goalId: loopGoalId, templateId: tpl.id });
+
+      const propGoalId = seedAutopilotGoal(db, ['[Next] Approved proposal step'], {
+        title: 'Proposal goal',
+        sessionId: 's-prop-seed',
+      });
+
+      const jobId = addJob(db, {
+        name: 'wait-for-job',
+        kind: 'agent',
+        prompt: 'Run job check',
+        everyMin: 15,
+        nextRunAt: 100,
+      });
+      updateJob(db, jobId, { approved: true });
+
+      let coordTurns = 0;
+      const runner = makeFakeRunner({
+        delayMs: 5,
+        onSend: async ({ id, prompt }) => {
+          if (prompt.includes('You are the goal loop coordinator')) {
+            coordTurns += 1;
+            const decision =
+              coordTurns === 1
+                ? '{"action":"continue","step":0,"stepKey":"step-a","nextPrompt":"Execute step A","reason":"go"}'
+                : '{"action":"pause","step":0,"reason":"done for tick"}';
+            addTurn(db, {
+              session: id,
+              role: 'assistant',
+              text: `<loop-decision>${decision}</loop-decision>`,
+            });
+          } else {
+            addTurn(db, { session: id, role: 'assistant', text: 'finished' });
+          }
+          setStatus(db, id, 'idle');
+        },
+      });
+
+      const waitForCalls = [];
+      const whenIdleCalls = [];
+      const trackedIds = { coord: null, step: null, proposal: null, job: null };
+      const wrapApi = (opts) => {
+        const inner = createStandaloneApi(opts);
+        return {
+          ...inner,
+          createSession: async (args) => {
+            const res = await inner.createSession(args);
+            if (args.origin === 'coordinator') trackedIds.coord = res.id;
+            if (args.origin === 'job') trackedIds.job = res.id;
+            return res;
+          },
+          startForGoal: async (gid, args) => {
+            const res = await inner.startForGoal(gid, args);
+            trackedIds.step = res.id;
+            return res;
+          },
+          approveProposal: async (id, args) => {
+            const res = await inner.approveProposal(id, args);
+            trackedIds.proposal = res.id;
+            return res;
+          },
+          waitForSessions: async (ids, waitOpts) => {
+            waitForCalls.push({ ids, opts: waitOpts });
+            return inner.waitForSessions(ids, waitOpts);
+          },
+          whenIdle: async (idleOpts) => {
+            whenIdleCalls.push(idleOpts);
+            return inner.whenIdle(idleOpts);
+          },
+        };
+      };
+
+      const idleOpts = { pollMs: 2, settleMs: 6 };
+
+      // 1. Continuous mode (once: false): coordinator + step run, then job runs, then coordinator pauses & proposal runs, then abort.
+      // Only waitForSessions should be used (never whenIdle).
+      const ctrl = new AbortController();
+      const guard = setTimeout(() => ctrl.abort(), 5000);
+      try {
+        await runWorker({
+          db,
+          workspace: ws,
+          once: false,
+          signal: ctrl.signal,
+          runner,
+          tickMs: 5,
+          now: () => 2000 * 1000,
+          whenIdleOpts: idleOpts,
+          stdout: { write: () => {} },
+          createApiImpl: () => ({
+            reachable: async () => {
+              if (trackedIds.coord && trackedIds.step && trackedIds.proposal && trackedIds.job) {
+                ctrl.abort();
+                return true;
+              }
+              return false;
+            },
+          }),
+          createStandaloneApiImpl: wrapApi,
+        });
+      } finally {
+        clearTimeout(guard);
+      }
+
+      assert.ok(trackedIds.coord, 'coordinator session id recorded');
+      assert.ok(trackedIds.step, 'step session id recorded');
+      assert.ok(trackedIds.proposal, 'proposal session id recorded');
+      assert.ok(trackedIds.job, 'agent job session id recorded');
+
+      assert.equal(whenIdleCalls.length, 0, 'once:false must not call whenIdle when waitForSessions exists');
+      assert.ok(
+        waitForCalls.filter((c) => c.ids.includes(trackedIds.coord) && c.opts.signal === ctrl.signal).length >= 2,
+        'coordinator waits via waitForSessions with coordSessionId and signal on create and reuse',
+      );
+      assert.ok(
+        waitForCalls.some((c) => c.ids.includes(trackedIds.step) && c.opts.signal === ctrl.signal),
+        'step waits via waitForSessions with stepSessionId and signal',
+      );
+      assert.ok(
+        waitForCalls.some((c) => c.ids.includes(trackedIds.proposal) && c.opts.signal === ctrl.signal),
+        'proposal waits via waitForSessions with approveProposal().id and signal',
+      );
+      assert.ok(
+        waitForCalls.some((c) => c.ids.includes(trackedIds.job) && c.opts.signal === ctrl.signal),
+        'agent job waits via waitForSessions with created job session id and signal',
+      );
+
+      // 2. Once mode (once: true): proposal runs via waitForSessions, and once path still calls whenIdle.
+      waitForCalls.length = 0;
+      seedSteps(db, { sessionId: 's-prop-seed', steps: ['[Next] Once proposal step'] });
+      updateGoal(db, loopGoalId, { autopilot: false });
+
+      await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        whenIdleOpts: idleOpts,
+        stdout: { write: () => {} },
+        createStandaloneApiImpl: wrapApi,
+      });
+
+      assert.equal(whenIdleCalls.length, 1, 'once:true keeps final whenIdle call');
+      assert.deepEqual(whenIdleCalls[0], idleOpts);
+      assert.equal(waitForCalls.length, 1);
+      assert.deepEqual(waitForCalls[0].ids, [trackedIds.proposal]);
+
+      // Verify coordinator reuse via sendMessage in once:true as well (resume paused loop first)
+      waitForCalls.length = 0;
+      whenIdleCalls.length = 0;
+      const coordBefore = getGoalLoop(db, loopGoalId).coordinatorSessionId;
+      await createStandaloneApi({ db, workspace: ws, runner }).resumeGoal(loopGoalId);
+      updateGoal(db, propGoalId, { autopilot: false });
+      await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        runner,
+        whenIdleOpts: idleOpts,
+        stdout: { write: () => {} },
+        createStandaloneApiImpl: wrapApi,
+      });
+      assert.equal(whenIdleCalls.length, 1);
+      assert.ok(
+        waitForCalls.some((c) => c.ids.includes(coordBefore)),
+        'reused coordinator turn waits on existing coordSessionId',
+      );
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('does not block on an unrelated busy batch in once:false mode', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    const ctrl = new AbortController();
+    try {
+      ensureLoopsSchema(db);
+      const tpl = createLoopTemplate(db, {
+        name: 'batch-unblocked-tpl',
+        steps: [{ id: 'check', prompt: 'Check' }],
+      });
+      const goalId = addGoal(db, { project: 'relie', title: 'Unblocked loop', doneWhen: 'done' });
+      updateGoal(db, goalId, { autopilot: true });
+      attachGoalLoop(db, { goalId, templateId: tpl.id });
+
+      const runner = makeFakeRunner({
+        delayMs: 5,
+        onSend: async ({ id, prompt }) => {
+          if (prompt.includes('You are the goal loop coordinator')) {
+            addTurn(db, {
+              session: id,
+              role: 'assistant',
+              text: '<loop-decision>{"action":"continue","step":0,"stepKey":"check","nextPrompt":"Run check","reason":"ok"}</loop-decision>',
+            });
+          } else {
+            addTurn(db, { session: id, role: 'assistant', text: 'check done' });
+          }
+          setStatus(db, id, 'idle');
+        },
+      });
+
+      let reachableChecks = 0;
+      const timer = setTimeout(() => ctrl.abort(), 5000);
+      try {
+        await runWorker({
+          db,
+          workspace: ws,
+          once: false,
+          signal: ctrl.signal,
+          runner,
+          tickMs: 5,
+          whenIdleOpts: { pollMs: 2, settleMs: 6 },
+          stdout: { write: () => {} },
+          createApiImpl: () => ({
+            reachable: async () => {
+              reachableChecks += 1;
+              if (reachableChecks >= 2) {
+                ctrl.abort();
+                return true;
+              }
+              return false;
+            },
+          }),
+          createStandaloneApiImpl: (opts) =>
+            createStandaloneApi({
+              ...opts,
+              createBatchRunnerImpl: () => ({
+                busy: () => true,
+                recoverBatches: () => [],
+              }),
+            }),
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+
+      assert.equal(runner.sent.length, 2, 'coordinator and step completed despite busy batchRunner');
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to api.whenIdle across coordinator, step, proposal, and job when waitForSessions is missing', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      ensureLoopsSchema(db);
+      const tpl = createLoopTemplate(db, {
+        name: 'fallback-tpl',
+        steps: [{ id: 's1', prompt: 'Step 1' }],
+      });
+      const loopGoalId = addGoal(db, { project: 'relie', title: 'Fallback loop', doneWhen: 'done' });
+      updateGoal(db, loopGoalId, { autopilot: true });
+      attachGoalLoop(db, { goalId: loopGoalId, templateId: tpl.id });
+
+      const propGoalId = seedAutopilotGoal(db, ['[Next] Fallback proposal'], {
+        title: 'Fallback proposal goal',
+        sessionId: 's-fb-prop',
+      });
+
+      const jobId = addJob(db, {
+        name: 'fallback-job',
+        kind: 'agent',
+        prompt: 'Fallback job',
+        everyMin: 10,
+        nextRunAt: 100,
+      });
+      updateJob(db, jobId, { approved: true });
+
+      const idleCalls = [];
+      let n = 0;
+      const legacyApi = {
+        createSession: async (args) => {
+          const id = `s-legacy-${++n}`;
+          createSession(db, { id, title: 'legacy', engine: 'claude' });
+          if (args.origin === 'coordinator') {
+            addTurn(db, {
+              session: id,
+              role: 'assistant',
+              text: '<loop-decision>{"action":"continue","step":0,"stepKey":"s1","nextPrompt":"Do step","reason":"go"}</loop-decision>',
+            });
+          } else {
+            addTurn(db, { session: id, role: 'assistant', text: 'job ok' });
+          }
+          setStatus(db, id, 'idle');
+          return { id };
+        },
+        startForGoal: async (gid) => {
+          const id = `s-legacy-${++n}`;
+          createSession(db, { id, title: 'step', engine: 'claude', goalId: gid });
+          addTurn(db, { session: id, role: 'assistant', text: 'step ok' });
+          setStatus(db, id, 'idle');
+          return { id };
+        },
+        approveProposal: async (pid) => {
+          db.prepare('DELETE FROM proposals WHERE id = ?1').run(pid);
+          const id = `s-legacy-${++n}`;
+          createSession(db, { id, title: 'prop', engine: 'claude', goalId: propGoalId });
+          setStatus(db, id, 'idle');
+          return { ok: true, id };
+        },
+        whenIdle: async (opts) => {
+          idleCalls.push(opts);
+        },
+        shutdown: () => {},
+      };
+
+      const idleOpts = { pollMs: 3, settleMs: 7 };
+      const ctrl = new AbortController();
+      let ticks = 0;
+      await runWorker({
+        db,
+        workspace: ws,
+        once: false,
+        signal: ctrl.signal,
+        tickMs: 5,
+        now: () => 2000 * 1000,
+        whenIdleOpts: idleOpts,
+        stdout: { write: () => {} },
+        createApiImpl: () => ({
+          reachable: async () => {
+            ticks += 1;
+            if (ticks >= 4) {
+              ctrl.abort();
+              return true;
+            }
+            return false;
+          },
+        }),
+        createStandaloneApiImpl: () => legacyApi,
+      });
+
+      // coordinator + step + proposal + agent job = 4 whenIdle calls
+      assert.equal(idleCalls.length, 4);
+      for (const call of idleCalls) {
+        assert.deepEqual(call, idleOpts);
+      }
+      assert.equal(getJob(db, jobId).lastStatus, 'ok');
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('calls waitForSessions in error catch paths for coordinator, step, proposal, and agent jobs', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace();
+    try {
+      ensureLoopsSchema(db);
+      const tpl = createLoopTemplate(db, {
+        name: 'err-wait-tpl',
+        steps: [{ id: 's1', prompt: 'Step 1' }],
+      });
+
+      // Goal 1: coordinator sendMessage throws on existing coord session
+      const gCoord = addGoal(db, { project: 'relie', title: 'Coord err', doneWhen: 'done' });
+      updateGoal(db, gCoord, { autopilot: true });
+      attachGoalLoop(db, { goalId: gCoord, templateId: tpl.id });
+      createSession(db, { id: 's-coord-err', title: 'Coord', engine: 'claude', project: 'relie' });
+      db.prepare("UPDATE goal_loops SET coordinator_session_id = 's-coord-err' WHERE goal_id = ?1").run(gCoord);
+
+      // Goal 2: step startForGoal throws
+      const gStep = addGoal(db, { project: 'relie', title: 'Step err', doneWhen: 'done' });
+      updateGoal(db, gStep, { autopilot: true });
+      attachGoalLoop(db, { goalId: gStep, templateId: tpl.id });
+
+      // Goal 3: approveProposal throws
+      seedAutopilotGoal(db, ['[Next] Broken proposal'], { title: 'Prop err', sessionId: 's-prop-err' });
+
+      // Job: createSession throws
+      const jobId = addJob(db, {
+        name: 'err-job',
+        kind: 'agent',
+        prompt: 'Explode',
+        everyMin: 10,
+        nextRunAt: 100,
+      });
+      updateJob(db, jobId, { approved: true });
+
+      const waitCalls = [];
+      let coordRuns = 0;
+      const seen = { coord: false, step: false, proposal: false, job: false };
+      const stubApi = {
+        createSession: async (args) => {
+          if (args.origin === 'job') {
+            seen.job = true;
+            throw new Error('job create failed');
+          }
+          coordRuns += 1;
+          const id = `s-coord-step-${coordRuns}`;
+          createSession(db, { id, title: 'Coord', engine: 'claude' });
+          addTurn(db, {
+            session: id,
+            role: 'assistant',
+            text: '<loop-decision>{"action":"continue","step":0,"stepKey":"s1","nextPrompt":"Run step","reason":"go"}</loop-decision>',
+          });
+          setStatus(db, id, 'idle');
+          return { id };
+        },
+        sendMessage: async () => {
+          seen.coord = true;
+          throw new Error('coord send failed');
+        },
+        startForGoal: async () => {
+          seen.step = true;
+          throw new Error('step start failed');
+        },
+        approveProposal: async () => {
+          seen.proposal = true;
+          throw new Error('proposal approve failed');
+        },
+        waitForSessions: async (ids, opts) => {
+          waitCalls.push({ ids, opts });
+        },
+        whenIdle: async () => {
+          assert.fail('whenIdle should not be called in once:false');
+        },
+        shutdown: () => {},
+      };
+
+      const idleOpts = { pollMs: 2, settleMs: 5 };
+      const ctrl = new AbortController();
+      const guard = setTimeout(() => ctrl.abort(), 5000);
+      try {
+        await runWorker({
+          db,
+          workspace: ws,
+          once: false,
+          signal: ctrl.signal,
+          tickMs: 5,
+          now: () => 2000 * 1000,
+          whenIdleOpts: idleOpts,
+          stdout: { write: () => {} },
+          createApiImpl: () => ({
+            reachable: async () => {
+              if (seen.coord && seen.step && seen.proposal && seen.job) {
+                ctrl.abort();
+                return true;
+              }
+              return false;
+            },
+          }),
+          createStandaloneApiImpl: () => stubApi,
+        });
+      } finally {
+        clearTimeout(guard);
+      }
+
+      assert.ok(
+        waitCalls.some((c) => c.ids.length === 1 && c.ids[0] === 's-coord-err' && c.opts.signal === ctrl.signal),
+        'coordinator catch block calls waitForSessions with coordSessionId',
+      );
+      assert.ok(
+        waitCalls.filter((c) => c.ids.length === 1 && c.ids[0] === null && c.opts.signal === ctrl.signal).length >= 3,
+        'step, proposal, and job catch blocks call waitForSessions([null], opts)',
+      );
+      assert.equal(getJob(db, jobId).lastStatus, 'error');
     } finally {
       db.close();
       rmSync(ws, { recursive: true, force: true });

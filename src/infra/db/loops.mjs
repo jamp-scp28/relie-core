@@ -850,6 +850,45 @@ export function updateGoalLoopState(db, goalId, patch = {}, now = new Date().toI
 }
 
 /**
+ * Re-read a goal loop with `getGoalLoop`, build `{ ...fresh.state, ...set }` minus `remove`
+ * keys, and write it (plus any given columns) through `updateGoalLoopState`.
+ * Returns `null` if no loop is attached to `goalId`.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number} goalId
+ * @param {{
+ *   set?: Record<string, unknown>,
+ *   remove?: string[],
+ *   currentStep?: number | string,
+ *   consecutiveFailures?: number,
+ *   coordinatorSessionId?: string | null,
+ * }} [options]
+ * @param {string} [now]
+ */
+export function patchGoalLoopState(
+  db,
+  goalId,
+  { set = {}, remove = [], currentStep, consecutiveFailures, coordinatorSessionId } = {},
+  now,
+) {
+  return withSavepoint(db, 'goal_loop_patch', () => {
+    const fresh = getGoalLoop(db, goalId);
+    if (!fresh) return null;
+
+    const nextState = { ...fresh.state, ...set };
+    for (const key of remove ?? []) {
+      delete nextState[key];
+    }
+
+    const patch = { state: nextState };
+    if (currentStep !== undefined) patch.currentStep = currentStep;
+    if (consecutiveFailures !== undefined) patch.consecutiveFailures = consecutiveFailures;
+    if (coordinatorSessionId !== undefined) patch.coordinatorSessionId = coordinatorSessionId;
+
+    return updateGoalLoopState(db, goalId, patch, now);
+  });
+}
+
+/**
  * Detach (delete) the loop from a goal. Returns `false` if no loop was attached.
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} goalId

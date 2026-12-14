@@ -11,6 +11,7 @@ import {
   getGoalLoop,
   getLoopTemplate,
   listLoopTemplates,
+  patchGoalLoopState,
   setGoalLoopStep,
   updateGoalLoopState,
   updateLoopTemplate,
@@ -277,6 +278,150 @@ describe('infra/db/loops', () => {
 
       // No loop attached -> null.
       assert.equal(setGoalLoopStep(db, 999, 'fix'), null);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('patchGoalLoopState returns null when missing, merges set/remove, and updates columns', () => {
+    const db = createFixture();
+    try {
+      ensureLoopsSchema(db);
+
+      assert.equal(patchGoalLoopState(db, 42, { set: { a: 1 } }), null);
+
+      const tpl = createLoopTemplate(db, {
+        name: 'patch-loop',
+        steps: ['build', 'test', 'ship'],
+        now: '2026-12-03T10:00:00Z',
+      });
+      attachGoalLoop(db, {
+        goalId: 42,
+        templateId: tpl.id,
+        coordinatorSessionId: 'sess-1',
+        state: { keep: 'yes', dropMe: 1, alsoDrop: 2, overwrite: 'old' },
+        now: '2026-12-03T10:00:00Z',
+      });
+
+      const patched = patchGoalLoopState(
+        db,
+        42,
+        {
+          set: { overwrite: 'new', added: true, removedToo: 'x' },
+          remove: ['dropMe', 'alsoDrop', 'removedToo', 'notPresent'],
+          currentStep: 2,
+          consecutiveFailures: 3,
+          coordinatorSessionId: 'sess-2',
+        },
+        '2026-12-03T10:05:00Z',
+      );
+      assert.deepEqual(patched, {
+        goalId: 42,
+        templateId: tpl.id,
+        coordinatorSessionId: 'sess-2',
+        currentStep: 2,
+        state: { keep: 'yes', overwrite: 'new', added: true },
+        consecutiveFailures: 3,
+        createdAt: '2026-12-03T10:00:00Z',
+        updatedAt: '2026-12-03T10:05:00Z',
+      });
+      assert.deepEqual(getGoalLoop(db, 42), patched);
+
+      // Omitting columns preserves them; explicit null clears coordinatorSessionId.
+      const preserved = patchGoalLoopState(db, 42, { set: { extra: 42 } }, '2026-12-03T10:06:00Z');
+      assert.equal(preserved.currentStep, 2);
+      assert.equal(preserved.consecutiveFailures, 3);
+      assert.equal(preserved.coordinatorSessionId, 'sess-2');
+      assert.deepEqual(preserved.state, { keep: 'yes', overwrite: 'new', added: true, extra: 42 });
+
+      const clearedCoord = patchGoalLoopState(
+        db,
+        42,
+        { coordinatorSessionId: null },
+        '2026-12-03T10:07:00Z',
+      );
+      assert.equal(clearedCoord.coordinatorSessionId, null);
+      assert.equal(clearedCoord.currentStep, 2);
+      assert.deepEqual(clearedCoord.state, { keep: 'yes', overwrite: 'new', added: true, extra: 42 });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('patchGoalLoopState preserves keys written between an earlier read and the patch', () => {
+    const db = createFixture();
+    try {
+      ensureLoopsSchema(db);
+
+      const tpl = createLoopTemplate(db, {
+        name: 'concurrent-patch-loop',
+        steps: [
+          { id: 'build', prompt: 'Build' },
+          { id: 'test', prompt: 'Test' },
+        ],
+        now: '2026-12-03T10:00:00Z',
+      });
+      attachGoalLoop(db, {
+        goalId: 77,
+        templateId: tpl.id,
+        coordinatorSessionId: 'sess-1',
+        state: { stepKey: 'build', round: 1, staleFlag: true },
+        now: '2026-12-03T10:00:00Z',
+      });
+
+      // Caller A reads state before an intervening writer adds new keys and advances step.
+      const earlierRead = getGoalLoop(db, 77);
+      assert.equal(earlierRead.state.concurrentKey, undefined);
+
+      // Intervening writer writes a new state key and advances the step after Caller A's read.
+      updateGoalLoopState(
+        db,
+        77,
+        {
+          state: { ...earlierRead.state, concurrentKey: 'written-in-between', met: ['lint'] },
+        },
+        '2026-12-03T10:01:00Z',
+      );
+      setGoalLoopStep(db, 77, 'test', '2026-12-03T10:02:00Z');
+
+      // Caller A patches only its own keys without passing the stale snapshot.
+      const afterPatch = patchGoalLoopState(
+        db,
+        77,
+        {
+          set: { round: 2, callerA: 'done' },
+          remove: ['staleFlag'],
+        },
+        '2026-12-03T10:03:00Z',
+      );
+
+      assert.equal(afterPatch.currentStep, 1);
+      assert.deepEqual(afterPatch.state, {
+        stepKey: 'test',
+        round: 2,
+        concurrentKey: 'written-in-between',
+        met: ['lint'],
+        callerA: 'done',
+      });
+      assert.deepEqual(getGoalLoop(db, 77), afterPatch);
+
+      // A direct state write between another read and a subsequent patch also survives.
+      const secondRead = getGoalLoop(db, 77);
+      updateGoalLoopState(
+        db,
+        77,
+        { state: { ...secondRead.state, lateKey: 'also-survives' } },
+        '2026-12-03T10:04:00Z',
+      );
+      const secondPatch = patchGoalLoopState(
+        db,
+        77,
+        { set: { round: 3 } },
+        '2026-12-03T10:05:00Z',
+      );
+      assert.equal(secondPatch.state.lateKey, 'also-survives');
+      assert.equal(secondPatch.state.round, 3);
+      assert.equal(secondPatch.state.concurrentKey, 'written-in-between');
     } finally {
       db.close();
     }
