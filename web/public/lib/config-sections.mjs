@@ -1398,3 +1398,31 @@ export function formatDistillNotice(r = {}, { goalId = null, engine = 'claude', 
   if (retired) parts.push(`${retired} replaced`);
   return `${scan}Distilled ${r.distilledCases} case(s) via ${r.engine ?? engine}: ${parts.join(', ')} (${mode}).`;
 }
+
+/** Banner text after a portable brain export (pure, so it is testable). */
+export function formatBrainExportNotice({ count = 0, scope = 'global' } = {}) {
+  const n = Number(count) || 0;
+  if (n <= 0) {
+    return 'No approved brain items to export.';
+  }
+  const scopeLabel =
+    scope === 'all' ? 'all, incl. goal-scoped' : scope === 'global' ? 'global' : String(scope);
+  return `Exported ${n} brain item${n === 1 ? '' : 's'} (${scopeLabel}).`;
+}
+
+/** Banner text after a portable brain import or dry-run preview (pure, so it is testable). */
+export function formatBrainImportNotice(result = {}, { dryRun = false } = {}) {
+  const r = result && typeof result === 'object' ? result : {};
+  const imported = Number(r.imported ?? 0) || 0;
+  const review = Number(r.review ?? 0) || 0;
+  const skipped = Number(r.skipped ?? 0) || 0;
+  const total = Number(r.total ?? imported + review + skipped) || 0;
+  if (total <= 0) {
+    return dryRun ? 'Preview: no brain items to import.' : 'No brain items to import.';
+  }
+  const prefix = dryRun ? 'Preview: ' : 'Imported: ';
+  const parts = [`${imported} new`];
+  if (review > 0) parts.push(`${review} to review (goal-scoped → inbox)`);
+  if (skipped > 0) parts.push(`${skipped} duplicate${skipped === 1 ? '' : 's'}`);
+  return `${prefix}${parts.join(', ')}`;
+}
