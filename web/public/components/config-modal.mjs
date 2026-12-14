@@ -319,6 +319,11 @@ export function openConfigModal({
     // '' = distill the inbox; a goal id = re-learn that goal (rescan + reopen + dedup).
     let brainScope = '';
     let brainGoals = [];
+    let brainExportScope = 'global';
+    let brainExporting = false;
+    let brainImporting = false;
+    let brainImportPayload = null;
+    let brainImportPreview = null;
 
     const sleepPoll = (ms) => {
       if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
@@ -734,6 +739,122 @@ export function openConfigModal({
       }
     }
 
+    function triggerJsonDownload(filename, dataObj) {
+      const jsonText = JSON.stringify(dataObj, null, 2);
+      const BlobCtor = typeof globalThis.Blob === 'function' ? globalThis.Blob : null;
+      const urlApi = globalThis.URL;
+      if (!BlobCtor || typeof urlApi?.createObjectURL !== 'function') {
+        throw new Error('Browser Blob download is unavailable');
+      }
+      const blob = new BlobCtor([jsonText], { type: 'application/json' });
+      const url = urlApi.createObjectURL(blob);
+      const anchor = doc.createElement('a');
+      anchor.setAttribute('href', url);
+      anchor.setAttribute('download', filename);
+      anchor.href = url;
+      anchor.download = filename;
+      if (anchor.style) anchor.style.display = 'none';
+      doc.body?.appendChild?.(anchor);
+      try {
+        anchor.click?.();
+      } finally {
+        anchor.remove?.();
+        if (typeof urlApi.revokeObjectURL === 'function') {
+          urlApi.revokeObjectURL(url);
+        }
+      }
+    }
+
+    async function exportBrainPortable() {
+      if (brainExporting) return;
+      brainExporting = true;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+      try {
+        const res = await requester.post('/api/config/brain/export', { scope: brainExportScope });
+        if (closed || modal.isClosed()) return;
+        const exportData = res && typeof res === 'object' && res.payload && !res.entries && !res.schemaVersion
+          ? res.payload
+          : res;
+        const dateStr = new Date().toISOString().slice(0, 10);
+        const filename = `relie-brain-${dateStr}.json`;
+        triggerJsonDownload(filename, exportData);
+        const count = Array.isArray(exportData?.entries) ? exportData.entries.length : 0;
+        bannerNotice = `Exported ${count} brain item(s) to ${filename}.`;
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        bannerError = `Export failed: ${err?.message ?? String(err)}`;
+      } finally {
+        brainExporting = false;
+        if (!closed && !modal.isClosed()) renderPaneBody();
+      }
+    }
+
+    async function previewBrainImportFile(file) {
+      if (!file || brainImporting) return;
+      brainImporting = true;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+      try {
+        const rawText = typeof file === 'string'
+          ? file
+          : typeof file.text === 'function'
+            ? await file.text()
+            : '';
+        const payload = JSON.parse(rawText);
+        const res = await requester.post('/api/config/brain/import', { payload, dryRun: true });
+        if (closed || modal.isClosed()) return;
+        const summary = res?.result && typeof res.result === 'object' ? res.result : res;
+        brainImportPayload = payload;
+        brainImportPreview = {
+          imported: Number(summary?.imported ?? 0),
+          review: Number(summary?.review ?? 0),
+          skipped: Number(summary?.skipped ?? 0),
+          total: Number(summary?.total ?? (Array.isArray(summary?.preview) ? summary.preview.length : 0)),
+          preview: Array.isArray(summary?.preview) ? summary.preview : [],
+        };
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        brainImportPayload = null;
+        brainImportPreview = null;
+        bannerError = `Import preview failed: ${err?.message ?? String(err)}`;
+      } finally {
+        brainImporting = false;
+        if (!closed && !modal.isClosed()) renderPaneBody();
+      }
+    }
+
+    async function confirmBrainImport() {
+      if (!brainImportPayload || brainImporting) return;
+      brainImporting = true;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+      try {
+        const res = await requester.post('/api/config/brain/import', {
+          payload: brainImportPayload,
+          dryRun: false,
+        });
+        if (closed || modal.isClosed()) return;
+        const summary = res?.result && typeof res.result === 'object' ? res.result : res;
+        brainImportPayload = null;
+        brainImportPreview = null;
+        const imported = Number(summary?.imported ?? 0);
+        const review = Number(summary?.review ?? 0);
+        const skipped = Number(summary?.skipped ?? 0);
+        bannerNotice = `Imported ${imported} brain item(s), ${review} queued for review, ${skipped} skipped.`;
+        await loadBrainOverview({ silent: true });
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        bannerError = `Import failed: ${err?.message ?? String(err)}`;
+      } finally {
+        brainImporting = false;
+        if (!closed && !modal.isClosed()) renderPaneBody();
+      }
+    }
+
     async function retireBrainRow(item) {
       const id = item?.id;
       if (id == null) return;
@@ -749,6 +870,122 @@ export function openConfigModal({
         bannerError = `Retire failed: ${err?.message ?? String(err)}`;
       } finally {
         busyKeys.delete(busyKey);
+        if (!closed && !modal.isClosed()) renderPaneBody();
+      }
+    }
+
+    function triggerJsonDownload(filename, dataObj) {
+      const jsonText = JSON.stringify(dataObj, null, 2);
+      const BlobCtor = typeof globalThis.Blob === 'function' ? globalThis.Blob : null;
+      const urlApi = globalThis.URL;
+      if (!BlobCtor || typeof urlApi?.createObjectURL !== 'function') {
+        throw new Error('Browser Blob download is unavailable');
+      }
+      const blob = new BlobCtor([jsonText], { type: 'application/json' });
+      const url = urlApi.createObjectURL(blob);
+      const anchor = doc.createElement('a');
+      anchor.setAttribute('href', url);
+      anchor.setAttribute('download', filename);
+      anchor.href = url;
+      anchor.download = filename;
+      if (anchor.style) anchor.style.display = 'none';
+      doc.body?.appendChild?.(anchor);
+      try {
+        anchor.click?.();
+      } finally {
+        anchor.remove?.();
+        if (typeof urlApi.revokeObjectURL === 'function') {
+          urlApi.revokeObjectURL(url);
+        }
+      }
+    }
+
+    async function exportBrainPortable() {
+      if (brainExporting) return;
+      brainExporting = true;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+      try {
+        const res = await requester.post('/api/config/brain/export', { scope: brainExportScope });
+        if (closed || modal.isClosed()) return;
+        const exportData = res && typeof res === 'object' && res.payload && !res.entries && !res.schemaVersion
+          ? res.payload
+          : res;
+        const dateStr = new Date().toISOString().slice(0, 10);
+        const filename = `relie-brain-${dateStr}.json`;
+        triggerJsonDownload(filename, exportData);
+        const count = Array.isArray(exportData?.entries) ? exportData.entries.length : 0;
+        bannerNotice = `Exported ${count} brain item(s) to ${filename}.`;
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        bannerError = `Export failed: ${err?.message ?? String(err)}`;
+      } finally {
+        brainExporting = false;
+        if (!closed && !modal.isClosed()) renderPaneBody();
+      }
+    }
+
+    async function previewBrainImportFile(file) {
+      if (!file || brainImporting) return;
+      brainImporting = true;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+      try {
+        const rawText = typeof file === 'string'
+          ? file
+          : typeof file.text === 'function'
+            ? await file.text()
+            : '';
+        const payload = JSON.parse(rawText);
+        const res = await requester.post('/api/config/brain/import', { payload, dryRun: true });
+        if (closed || modal.isClosed()) return;
+        const summary = res?.result && typeof res.result === 'object' ? res.result : res;
+        brainImportPayload = payload;
+        brainImportPreview = {
+          imported: Number(summary?.imported ?? 0),
+          review: Number(summary?.review ?? 0),
+          skipped: Number(summary?.skipped ?? 0),
+          total: Number(summary?.total ?? (Array.isArray(summary?.preview) ? summary.preview.length : 0)),
+          preview: Array.isArray(summary?.preview) ? summary.preview : [],
+        };
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        brainImportPayload = null;
+        brainImportPreview = null;
+        bannerError = `Import preview failed: ${err?.message ?? String(err)}`;
+      } finally {
+        brainImporting = false;
+        if (!closed && !modal.isClosed()) renderPaneBody();
+      }
+    }
+
+    async function confirmBrainImport() {
+      if (!brainImportPayload || brainImporting) return;
+      brainImporting = true;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+      try {
+        const res = await requester.post('/api/config/brain/import', {
+          payload: brainImportPayload,
+          dryRun: false,
+        });
+        if (closed || modal.isClosed()) return;
+        const summary = res?.result && typeof res.result === 'object' ? res.result : res;
+        brainImportPayload = null;
+        brainImportPreview = null;
+        const imported = Number(summary?.imported ?? 0);
+        const review = Number(summary?.review ?? 0);
+        const skipped = Number(summary?.skipped ?? 0);
+        bannerNotice = `Imported ${imported} brain item(s), ${review} queued for review, ${skipped} skipped.`;
+        await loadBrainOverview({ silent: true });
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        bannerError = `Import failed: ${err?.message ?? String(err)}`;
+      } finally {
+        brainImporting = false;
         if (!closed && !modal.isClosed()) renderPaneBody();
       }
     }
@@ -772,6 +1009,122 @@ export function openConfigModal({
       }
     }
 
+    function triggerJsonDownload(filename, dataObj) {
+      const jsonText = JSON.stringify(dataObj, null, 2);
+      const BlobCtor = typeof globalThis.Blob === 'function' ? globalThis.Blob : null;
+      const urlApi = globalThis.URL;
+      if (!BlobCtor || typeof urlApi?.createObjectURL !== 'function') {
+        throw new Error('Browser Blob download is unavailable');
+      }
+      const blob = new BlobCtor([jsonText], { type: 'application/json' });
+      const url = urlApi.createObjectURL(blob);
+      const anchor = doc.createElement('a');
+      anchor.setAttribute('href', url);
+      anchor.setAttribute('download', filename);
+      anchor.href = url;
+      anchor.download = filename;
+      if (anchor.style) anchor.style.display = 'none';
+      doc.body?.appendChild?.(anchor);
+      try {
+        anchor.click?.();
+      } finally {
+        anchor.remove?.();
+        if (typeof urlApi.revokeObjectURL === 'function') {
+          urlApi.revokeObjectURL(url);
+        }
+      }
+    }
+
+    async function exportBrainPortable() {
+      if (brainExporting) return;
+      brainExporting = true;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+      try {
+        const res = await requester.post('/api/config/brain/export', { scope: brainExportScope });
+        if (closed || modal.isClosed()) return;
+        const exportData = res && typeof res === 'object' && res.payload && !res.entries && !res.schemaVersion
+          ? res.payload
+          : res;
+        const dateStr = new Date().toISOString().slice(0, 10);
+        const filename = `relie-brain-${dateStr}.json`;
+        triggerJsonDownload(filename, exportData);
+        const count = Array.isArray(exportData?.entries) ? exportData.entries.length : 0;
+        bannerNotice = `Exported ${count} brain item(s) to ${filename}.`;
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        bannerError = `Export failed: ${err?.message ?? String(err)}`;
+      } finally {
+        brainExporting = false;
+        if (!closed && !modal.isClosed()) renderPaneBody();
+      }
+    }
+
+    async function previewBrainImportFile(file) {
+      if (!file || brainImporting) return;
+      brainImporting = true;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+      try {
+        const rawText = typeof file === 'string'
+          ? file
+          : typeof file.text === 'function'
+            ? await file.text()
+            : '';
+        const payload = JSON.parse(rawText);
+        const res = await requester.post('/api/config/brain/import', { payload, dryRun: true });
+        if (closed || modal.isClosed()) return;
+        const summary = res?.result && typeof res.result === 'object' ? res.result : res;
+        brainImportPayload = payload;
+        brainImportPreview = {
+          imported: Number(summary?.imported ?? 0),
+          review: Number(summary?.review ?? 0),
+          skipped: Number(summary?.skipped ?? 0),
+          total: Number(summary?.total ?? (Array.isArray(summary?.preview) ? summary.preview.length : 0)),
+          preview: Array.isArray(summary?.preview) ? summary.preview : [],
+        };
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        brainImportPayload = null;
+        brainImportPreview = null;
+        bannerError = `Import preview failed: ${err?.message ?? String(err)}`;
+      } finally {
+        brainImporting = false;
+        if (!closed && !modal.isClosed()) renderPaneBody();
+      }
+    }
+
+    async function confirmBrainImport() {
+      if (!brainImportPayload || brainImporting) return;
+      brainImporting = true;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+      try {
+        const res = await requester.post('/api/config/brain/import', {
+          payload: brainImportPayload,
+          dryRun: false,
+        });
+        if (closed || modal.isClosed()) return;
+        const summary = res?.result && typeof res.result === 'object' ? res.result : res;
+        brainImportPayload = null;
+        brainImportPreview = null;
+        const imported = Number(summary?.imported ?? 0);
+        const review = Number(summary?.review ?? 0);
+        const skipped = Number(summary?.skipped ?? 0);
+        bannerNotice = `Imported ${imported} brain item(s), ${review} queued for review, ${skipped} skipped.`;
+        await loadBrainOverview({ silent: true });
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        bannerError = `Import failed: ${err?.message ?? String(err)}`;
+      } finally {
+        brainImporting = false;
+        if (!closed && !modal.isClosed()) renderPaneBody();
+      }
+    }
+
     async function deleteBrainCaseRow(caseItem) {
       const id = caseItem?.id;
       if (id == null) return;
@@ -787,6 +1140,122 @@ export function openConfigModal({
         bannerError = `Delete failed: ${err?.message ?? String(err)}`;
       } finally {
         busyKeys.delete(busyKey);
+        if (!closed && !modal.isClosed()) renderPaneBody();
+      }
+    }
+
+    function triggerJsonDownload(filename, dataObj) {
+      const jsonText = JSON.stringify(dataObj, null, 2);
+      const BlobCtor = typeof globalThis.Blob === 'function' ? globalThis.Blob : null;
+      const urlApi = globalThis.URL;
+      if (!BlobCtor || typeof urlApi?.createObjectURL !== 'function') {
+        throw new Error('Browser Blob download is unavailable');
+      }
+      const blob = new BlobCtor([jsonText], { type: 'application/json' });
+      const url = urlApi.createObjectURL(blob);
+      const anchor = doc.createElement('a');
+      anchor.setAttribute('href', url);
+      anchor.setAttribute('download', filename);
+      anchor.href = url;
+      anchor.download = filename;
+      if (anchor.style) anchor.style.display = 'none';
+      doc.body?.appendChild?.(anchor);
+      try {
+        anchor.click?.();
+      } finally {
+        anchor.remove?.();
+        if (typeof urlApi.revokeObjectURL === 'function') {
+          urlApi.revokeObjectURL(url);
+        }
+      }
+    }
+
+    async function exportBrainPortable() {
+      if (brainExporting) return;
+      brainExporting = true;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+      try {
+        const res = await requester.post('/api/config/brain/export', { scope: brainExportScope });
+        if (closed || modal.isClosed()) return;
+        const exportData = res && typeof res === 'object' && res.payload && !res.entries && !res.schemaVersion
+          ? res.payload
+          : res;
+        const dateStr = new Date().toISOString().slice(0, 10);
+        const filename = `relie-brain-${dateStr}.json`;
+        triggerJsonDownload(filename, exportData);
+        const count = Array.isArray(exportData?.entries) ? exportData.entries.length : 0;
+        bannerNotice = `Exported ${count} brain item(s) to ${filename}.`;
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        bannerError = `Export failed: ${err?.message ?? String(err)}`;
+      } finally {
+        brainExporting = false;
+        if (!closed && !modal.isClosed()) renderPaneBody();
+      }
+    }
+
+    async function previewBrainImportFile(file) {
+      if (!file || brainImporting) return;
+      brainImporting = true;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+      try {
+        const rawText = typeof file === 'string'
+          ? file
+          : typeof file.text === 'function'
+            ? await file.text()
+            : '';
+        const payload = JSON.parse(rawText);
+        const res = await requester.post('/api/config/brain/import', { payload, dryRun: true });
+        if (closed || modal.isClosed()) return;
+        const summary = res?.result && typeof res.result === 'object' ? res.result : res;
+        brainImportPayload = payload;
+        brainImportPreview = {
+          imported: Number(summary?.imported ?? 0),
+          review: Number(summary?.review ?? 0),
+          skipped: Number(summary?.skipped ?? 0),
+          total: Number(summary?.total ?? (Array.isArray(summary?.preview) ? summary.preview.length : 0)),
+          preview: Array.isArray(summary?.preview) ? summary.preview : [],
+        };
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        brainImportPayload = null;
+        brainImportPreview = null;
+        bannerError = `Import preview failed: ${err?.message ?? String(err)}`;
+      } finally {
+        brainImporting = false;
+        if (!closed && !modal.isClosed()) renderPaneBody();
+      }
+    }
+
+    async function confirmBrainImport() {
+      if (!brainImportPayload || brainImporting) return;
+      brainImporting = true;
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+      try {
+        const res = await requester.post('/api/config/brain/import', {
+          payload: brainImportPayload,
+          dryRun: false,
+        });
+        if (closed || modal.isClosed()) return;
+        const summary = res?.result && typeof res.result === 'object' ? res.result : res;
+        brainImportPayload = null;
+        brainImportPreview = null;
+        const imported = Number(summary?.imported ?? 0);
+        const review = Number(summary?.review ?? 0);
+        const skipped = Number(summary?.skipped ?? 0);
+        bannerNotice = `Imported ${imported} brain item(s), ${review} queued for review, ${skipped} skipped.`;
+        await loadBrainOverview({ silent: true });
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        bannerError = `Import failed: ${err?.message ?? String(err)}`;
+      } finally {
+        brainImporting = false;
         if (!closed && !modal.isClosed()) renderPaneBody();
       }
     }
@@ -2266,6 +2735,152 @@ export function openConfigModal({
               ...statsBadges,
             ),
           );
+
+          const exportScopeSelect = renderSelect(
+            {
+              class: 'config-input',
+              'data-brain-field': 'exportScope',
+              'aria-label': 'Export scope',
+              disabled: brainExporting || brainImporting || brainDistilling,
+              onChange: (ev) => {
+                brainExportScope = String(ev?.target?.value ?? exportScopeSelect.value ?? 'global');
+              },
+            },
+            [
+              { value: 'global', label: 'Global principles' },
+              { value: 'all', label: 'Everything' },
+            ],
+            brainExportScope,
+          );
+
+          const importFileInput = h('input', {
+            type: 'file',
+            accept: '.json,application/json',
+            'data-brain-field': 'importFile',
+            style: 'display:none',
+            hidden: true,
+            onChange: (ev) => {
+              const file = ev?.target?.files?.[0] ?? importFileInput.files?.[0];
+              if (file) void previewBrainImportFile(file);
+            },
+          });
+
+          children.push(
+            h(
+              'div',
+              { class: 'config-retro-controls', 'data-brain-panel': 'portable' },
+              h(
+                'label',
+                { class: 'config-retro-field' },
+                h('span', { class: 'config-retro-field-label' }, 'Export scope'),
+                exportScopeSelect,
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-small',
+                  'data-action': 'brain-export',
+                  disabled: brainExporting || brainImporting || brainDistilling,
+                  onClick: () => void exportBrainPortable(),
+                },
+                brainExporting ? 'Exporting…' : 'Export',
+              ),
+              importFileInput,
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-small',
+                  'data-action': 'brain-import',
+                  disabled: brainExporting || brainImporting || brainDistilling,
+                  onClick: () => {
+                    importFileInput.value = '';
+                    importFileInput.click();
+                  },
+                },
+                brainImporting ? 'Importing…' : 'Import',
+              ),
+            ),
+          );
+
+          if (brainImportPreview) {
+            const previewItems = brainImportPreview.preview.map((entry) => {
+              const action = String(entry?.action ?? 'import');
+              const badgeClass = action === 'import'
+                ? 'config-badge config-badge--done'
+                : action === 'review'
+                  ? 'config-badge config-badge--warn'
+                  : 'config-badge';
+              return h(
+                'li',
+                { class: 'config-item' },
+                h(
+                  'div',
+                  { class: 'config-item-head' },
+                  h(
+                    'div',
+                    { class: 'config-item-main' },
+                    h(
+                      'div',
+                      { class: 'config-item-title-row' },
+                      h('span', { class: badgeClass }, action),
+                      entry?.kind ? h('span', { class: 'config-badge' }, String(entry.kind)) : null,
+                      h('h5', { class: 'config-item-title' }, String(entry?.title ?? '')),
+                    ),
+                  ),
+                ),
+              );
+            });
+            children.push(
+              h(
+                'div',
+                { class: 'config-retros-section', 'data-brain-panel': 'import-preview' },
+                h(
+                  'div',
+                  { class: 'config-retros-head' },
+                  h(
+                    'h5',
+                    { class: 'config-retros-title' },
+                    `Import Preview: ${brainImportPreview.imported} import, ${brainImportPreview.review} review, ${brainImportPreview.skipped} skip (${brainImportPreview.total} total)`,
+                  ),
+                  h(
+                    'div',
+                    { class: 'config-item-actions' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        class: 'btn btn-small btn-primary',
+                        'data-action': 'brain-import-confirm',
+                        disabled: brainImporting,
+                        onClick: () => void confirmBrainImport(),
+                      },
+                      brainImporting ? 'Importing…' : 'Confirm Import',
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        class: 'btn btn-small',
+                        'data-action': 'brain-import-cancel',
+                        disabled: brainImporting,
+                        onClick: () => {
+                          brainImportPayload = null;
+                          brainImportPreview = null;
+                          renderPaneBody();
+                        },
+                      },
+                      'Cancel',
+                    ),
+                  ),
+                ),
+                previewItems.length > 0
+                  ? h('ul', { class: 'config-list' }, ...previewItems)
+                  : h('div', { class: 'config-empty' }, 'No entries found in import file.'),
+              ),
+            );
+          }
 
           const caseRows = brainCases.map((c) => {
             const cBusy = busyKeys.has(`brain-case:${c.id}`);
