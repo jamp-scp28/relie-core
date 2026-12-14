@@ -29,7 +29,7 @@ const NEGATION_CUES = new Set([
   'isnt', "isn't", 'arent', "aren't", 'wasnt', "wasn't", 'werent', "werent'",
   'stop', 'avoid', 'skip', 'skipped', 'wrong',
   // Spanish negation / pushback cues
-  'nunca', 'tampoco', 'jamás', 'jamas', 'sin', 'mal', 'nel', 'nada', 'espera', 'espere', 'para', 'pare',
+  'nunca', 'tampoco', 'jamás', 'jamas', 'mal', 'nel', 'espera', 'espere', 'pare',
 ]);
 
 const IRREGULAR_LEMMAS = new Map([
@@ -215,8 +215,8 @@ export function buildFtsQuery(text, maxTerms = 18) {
 
 const CORRECTION_PATTERNS = [
   {
-    re: /^\s*(?:nah|nope|nel|no[,.!\s]|wrong|wait[,.!\s]|hold on|stop\b|espera[,.!\s]|espere[,.!\s]|as[ií] no\b)/i,
-    weight: 0.45,
+    re: /^\s*(?!no\s+(?:s[eé]|worries|problem|te\s+preocupes)(?:[,.!\s?]|$)|wait[,.!\s]+(?:also|and)(?:[,.!\s?]|$))(?:nah|nope|nel|no[,.!\s]|wrong|wait[,.!\s]|hold on|stop\b|espera[,.!\s]|espere[,.!\s]|as[ií] no\b)/i,
+    weight: 0.3,
     reason: 'explicit_rejection_opener',
     category: 'steering',
   },
