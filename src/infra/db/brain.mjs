@@ -786,30 +786,62 @@ export function collapseLegacyKnowledge(db, { dropLegacyContent = false, now = n
   ensureBrainSchema(db);
   const counts = { playbook: 0, memories: 0, postmortems: 0, goalRules: 0, clearedLegacy: false };
 
-  const upsertFromLegacy = (sourceKind, sourceRef, payload) => {
+  const upsertFromLegacy = (sourceKind, sourceRef, payload, legacyUpdatedAt = null) => {
     const exists = db
-      .prepare('SELECT id FROM brain_items WHERE source_kind = ?1 AND source_ref = ?2')
+      .prepare(
+        'SELECT id, status, updated_at, title, body, project FROM brain_items WHERE source_kind = ?1 AND source_ref = ?2',
+      )
       .get(sourceKind, sourceRef);
-    if (exists) return false;
-    addBrainItem(db, { ...payload, sourceKind, sourceRef, now });
+    const effectiveNow = legacyUpdatedAt || now;
+    if (!exists) {
+      addBrainItem(db, { ...payload, sourceKind, sourceRef, now: effectiveNow });
+      return true;
+    }
+    // Never overwrite rows that have been explicitly retired in brain_items.
+    if (exists.status === 'retired') {
+      return false;
+    }
+    if (legacyUpdatedAt) {
+      if (exists.updated_at && String(legacyUpdatedAt) <= String(exists.updated_at)) {
+        return false;
+      }
+      updateBrainItem(db, exists.id, payload, effectiveNow);
+      return true;
+    }
+    const nextProject = normalizeOptional(payload.project);
+    const nextBody = payload.body != null ? String(payload.body).trim() : '';
+    const nextTitle = typeof payload.title === 'string' ? payload.title.trim() : '';
+    if (
+      exists.body === nextBody &&
+      exists.title === nextTitle &&
+      (exists.project ?? null) === nextProject
+    ) {
+      return false;
+    }
+    updateBrainItem(db, exists.id, payload, now);
     return true;
   };
 
   if (tableExists(db, 'playbook_entries')) {
     const rows = db.prepare('SELECT * FROM playbook_entries').all();
     for (const r of rows) {
-      const added = upsertFromLegacy('playbook_migration', `playbook:${r.id}`, {
-        goalId: r.goal_id,
-        loopId: r.loop_id,
-        project: r.project,
-        repo: r.repo,
-        stepKey: r.step_key,
-        kind: r.kind === 'pitfall' ? 'gotcha' : r.kind,
-        title: r.title,
-        body: r.body ?? '',
-        status: r.status === 'retired' ? 'retired' : 'approved',
-        retiredReason: r.retired_reason ?? null,
-      });
+      const added = upsertFromLegacy(
+        'playbook_migration',
+        `playbook:${r.id}`,
+        {
+          goalId: r.goal_id,
+          loopId: r.loop_id,
+          project: r.project,
+          repo: r.repo,
+          stepKey: r.step_key,
+          kind: r.kind === 'pitfall' ? 'gotcha' : r.kind,
+          title: r.title,
+          body: r.body ?? '',
+          status: r.status === 'retired' ? 'retired' : 'approved',
+          retiredReason: r.retired_reason ?? null,
+        },
+        r.updated_at ?? null,
+      );
       if (added) counts.playbook += 1;
     }
   }
@@ -817,14 +849,19 @@ export function collapseLegacyKnowledge(db, { dropLegacyContent = false, now = n
   if (tableExists(db, 'memories')) {
     const rows = db.prepare('SELECT * FROM memories').all();
     for (const r of rows) {
-      const added = upsertFromLegacy('memory_migration', `memory:${r.id}`, {
-        project: r.project ?? null,
-        repo: r.repo ?? null,
-        kind: 'note',
-        title: r.key,
-        body: r.content ?? '',
-        status: 'approved',
-      });
+      const added = upsertFromLegacy(
+        'memory_migration',
+        `memory:${r.id}`,
+        {
+          project: r.project ?? null,
+          repo: r.repo ?? null,
+          kind: 'note',
+          title: r.key,
+          body: r.content ?? '',
+          status: 'approved',
+        },
+        r.updated_at ?? null,
+      );
       if (added) counts.memories += 1;
     }
   }
@@ -835,16 +872,21 @@ export function collapseLegacyKnowledge(db, { dropLegacyContent = false, now = n
       const body = [r.summary, r.lesson && r.lesson !== r.summary ? `Lesson: ${r.lesson}` : '']
         .filter(Boolean)
         .join('\n');
-      const added = upsertFromLegacy('postmortem_migration', `postmortem:${r.id}`, {
-        goalId: r.goal_id,
-        loopId: r.loop_id,
-        project: r.project,
-        repo: r.repo,
-        kind: r.kind === 'lesson' ? 'rule' : r.kind === 'gotcha' ? 'gotcha' : 'postmortem',
-        title: r.title,
-        body,
-        status: r.status === 'archived' ? 'retired' : 'approved',
-      });
+      const added = upsertFromLegacy(
+        'postmortem_migration',
+        `postmortem:${r.id}`,
+        {
+          goalId: r.goal_id,
+          loopId: r.loop_id,
+          project: r.project,
+          repo: r.repo,
+          kind: r.kind === 'lesson' ? 'rule' : r.kind === 'gotcha' ? 'gotcha' : 'postmortem',
+          title: r.title,
+          body,
+          status: r.status === 'archived' ? 'retired' : 'approved',
+        },
+        r.updated_at ?? null,
+      );
       if (added) counts.postmortems += 1;
     }
   }
