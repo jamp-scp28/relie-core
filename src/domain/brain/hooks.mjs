@@ -10,7 +10,7 @@
  *                         (because `{}` denies in `agy` CLI).
  */
 
-export const EXPORT_SCHEMA_VERSION = 1;
+export const EXPORT_SCHEMA_VERSION = 2;
 
 /**
  * Normalizes raw stdin JSON from Claude Code or Antigravity CLI hooks.
@@ -288,17 +288,28 @@ export function parseDistillResponse(rawText) {
 /**
  * Builds a portable, versioned export payload containing ONLY approved distilled entries
  * (never raw turns, never `brain_cases`, never session/goal IDs).
+ * @param {Array<object>} entries
+ * @param {string} now
+ * @param {{ scope?: 'global' | 'all' }} [options]
  */
-export function buildPortableExport(entries = [], now = new Date().toISOString()) {
+export function buildPortableExport(entries = [], now = new Date().toISOString(), { scope = 'global' } = {}) {
+  const effectiveScope = String(scope ?? 'global').trim().toLowerCase() === 'all' ? 'all' : 'global';
   const approved = (Array.isArray(entries) ? entries : []).filter((e) => {
     const s = String(e?.status ?? '').toLowerCase();
     return s === 'approved' || s === 'active';
   });
 
-  return {
-    schemaVersion: EXPORT_SCHEMA_VERSION,
-    exportedAt: now,
-    entries: approved.map((e) => ({
+  const isScopedEntry = (e) => (e?.goalId ?? e?.goal_id) != null || (e?.loopId ?? e?.loop_id) != null;
+  const selected = effectiveScope === 'all' ? approved : approved.filter((e) => !isScopedEntry(e));
+
+  let globalCount = 0;
+  let scopedCount = 0;
+  const exportedEntries = selected.map((e) => {
+    const scoped = isScopedEntry(e);
+    if (scoped) scopedCount += 1;
+    else globalCount += 1;
+
+    const entry = {
       kind: e.kind,
       project: e.project ?? null,
       repo: e.repo ?? null,
@@ -311,19 +322,44 @@ export function buildPortableExport(entries = [], now = new Date().toISOString()
       checkId: e.checkId ?? null,
       evidenceCount: Number(e.evidenceCount ?? 1),
       sourceKind: e.sourceKind ?? 'manual',
-    })),
+    };
+
+    if (scoped) {
+      entry.scoped = {
+        goalTitle:
+          typeof (e.goalTitle ?? e.goal_title) === 'string' && (e.goalTitle ?? e.goal_title).trim()
+            ? (e.goalTitle ?? e.goal_title).trim()
+            : null,
+        loopTitle:
+          typeof (e.loopTitle ?? e.loop_title) === 'string' && (e.loopTitle ?? e.loop_title).trim()
+            ? (e.loopTitle ?? e.loop_title).trim()
+            : null,
+      };
+    }
+
+    return entry;
+  });
+
+  return {
+    schemaVersion: EXPORT_SCHEMA_VERSION,
+    exportedAt: now,
+    counts: {
+      global: globalCount,
+      scoped: scopedCount,
+    },
+    entries: exportedEntries,
   };
 }
 
 /**
- * Validates and normalizes an imported portable brain file.
+ * Validates and normalizes an imported portable brain file (supports v1 and v2).
  */
 export function parsePortableImport(raw) {
   const obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
   if (!obj || typeof obj !== 'object') {
     throw new Error('Invalid brain export payload: expected JSON object');
   }
-  if (obj.schemaVersion !== EXPORT_SCHEMA_VERSION) {
+  if (obj.schemaVersion !== 1 && obj.schemaVersion !== EXPORT_SCHEMA_VERSION) {
     throw new Error(`Unsupported brain export schemaVersion: ${obj.schemaVersion}`);
   }
   if (!Array.isArray(obj.entries)) {
@@ -344,5 +380,12 @@ export function parsePortableImport(raw) {
       checkId: typeof e.checkId === 'string' && e.checkId.trim() ? e.checkId.trim() : null,
       evidenceCount: Math.max(1, Number.isFinite(Number(e.evidenceCount)) ? Math.trunc(Number(e.evidenceCount)) : 1),
       sourceKind: 'import',
+      scoped:
+        e.scoped && typeof e.scoped === 'object' && !Array.isArray(e.scoped)
+          ? {
+              goalTitle: typeof e.scoped.goalTitle === 'string' && e.scoped.goalTitle.trim() ? e.scoped.goalTitle.trim() : null,
+              loopTitle: typeof e.scoped.loopTitle === 'string' && e.scoped.loopTitle.trim() ? e.scoped.loopTitle.trim() : null,
+            }
+          : null,
     }));
 }
