@@ -306,14 +306,15 @@ describe('brain/db & collapseLegacyKnowledge', () => {
     const db1 = openMemDb();
     const db2 = openMemDb();
     try {
-      addBrainItem(db1, { title: 'Approved rule', body: 'Keep it clean', status: 'approved', goalId: 99 });
+      addBrainItem(db1, { title: 'Approved rule', body: 'Keep it clean', status: 'approved' });
+      addBrainItem(db1, { title: 'Scoped rule', body: 'Goal-only', status: 'approved', goalId: 99 });
       addBrainItem(db1, { title: 'Inbox draft', body: 'Not approved yet', status: 'inbox' });
       const retired = addBrainItem(db1, { title: 'Old rule', body: 'Retired', status: 'approved' });
       retireBrainItem(db1, retired.id, 'obsolete');
       addBrainCase(db1, { correctionText: 'secret client code here' });
 
       const exported = exportBrain(db1);
-      assert.equal(exported.schemaVersion, 1);
+      assert.equal(exported.schemaVersion, 2);
       assert.equal(exported.entries.length, 1);
       assert.equal(exported.entries[0].title, 'Approved rule');
       assert.equal('goalId' in exported.entries[0], false);
