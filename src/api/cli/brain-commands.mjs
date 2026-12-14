@@ -337,25 +337,35 @@ export async function handleBrain(db, positionals, values, json, ctx = {}) {
     }
 
     case 'export': {
-      const payload = exportBrain(db);
+      const scope = values.all ? 'all' : 'approved';
+      const payload = exportBrain(db, { scope });
       const serialized = JSON.stringify(payload, null, 2) + '\n';
       const outPath = positionals[2];
       if (outPath) {
         const target = resolve(ctx.cwd ?? process.cwd(), outPath);
         writeFileSync(target, serialized, 'utf8');
+        const label = values.all ? 'brain item(s)' : 'approved brain item(s)';
         return json
           ? JSON.stringify({ ok: true, path: target, count: payload.entries.length }, null, 2) + '\n'
-          : `Exported ${payload.entries.length} approved brain item(s) to ${target}\n`;
+          : `Exported ${payload.entries.length} ${label} to ${target}\n`;
       }
       return serialized;
     }
 
     case 'import': {
       const inPath = positionals[2];
-      if (!inPath) throw new CliError('Usage: relie brain import <file.json>');
+      if (!inPath) throw new CliError('Usage: relie brain import <file.json> [--dry-run]');
       const target = resolve(ctx.cwd ?? process.cwd(), inPath);
       const raw = readFileSync(target, 'utf8');
-      const result = importBrain(db, raw);
+      const dryRun = Boolean(values['dry-run']);
+      const result = importBrain(db, raw, { dryRun });
+      if (dryRun) {
+        const count = result.imported ?? result.wouldImport ?? 0;
+        const skipped = result.skipped ?? 0;
+        return json
+          ? JSON.stringify({ ...result, dryRun: true }, null, 2) + '\n'
+          : `[dry-run] Would import ${count} brain item(s) (${skipped} skipped as duplicates).\n`;
+      }
       return json
         ? JSON.stringify(result, null, 2) + '\n'
         : `Imported ${result.imported} approved brain item(s) (${result.skipped} skipped as duplicates).\n`;

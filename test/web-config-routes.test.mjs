@@ -860,3 +860,121 @@ describe('config routes: brain re-learn a goal (same distill endpoint)', () => {
     }
   });
 });
+
+describe('config routes: brain export and import', () => {
+  it('exports global or all approved items and imports with dryRun, overview refresh, and 400 validation', async () => {
+    const srcDb = createFixture();
+    const dstDb = createFixture();
+    try {
+      const { addBrainItem, ensureBrainSchema, listBrainItems } = await import('../src/infra/db/brain.mjs');
+      ensureBrainSchema(srcDb);
+      ensureBrainSchema(dstDb);
+
+      const now = '2026-12-14T00:00:00.000Z';
+      srcDb.prepare("INSERT INTO goals (id, title, created_at) VALUES (11, 'Release pipeline', ?1)").run(now);
+      addBrainItem(srcDb, {
+        title: 'Always run tests before commit',
+        kind: 'rule',
+        status: 'approved',
+        body: 'Verify test suite passes.',
+      });
+      addBrainItem(srcDb, {
+        title: 'Scoped release note rule',
+        kind: 'gotcha',
+        status: 'approved',
+        goalId: 11,
+        body: 'Include changelog summary.',
+      });
+      addBrainItem(srcDb, {
+        title: 'Pending draft should not export',
+        kind: 'rule',
+        status: 'inbox',
+      });
+
+      const srcHandle = createConfigRoutes({ db: srcDb, workspace: null });
+      const dstHandle = createConfigRoutes({ db: dstDb, workspace: null });
+
+      // Export global only
+      const globalExport = await srcHandle({
+        method: 'POST',
+        pathname: '/api/config/brain/export',
+        body: { scope: 'global' },
+      });
+      assert.equal(globalExport.ok, true);
+      assert.equal(globalExport.count, 1);
+      assert.equal(globalExport.payload.schemaVersion, 2);
+      assert.equal(globalExport.payload.counts.global, 1);
+      assert.equal(globalExport.payload.counts.scoped, 0);
+      assert.equal(globalExport.payload.entries[0].title, 'Always run tests before commit');
+
+      // Export all (global + scoped)
+      const allExport = await srcHandle({
+        method: 'POST',
+        pathname: '/api/config/brain/export',
+        body: { scope: 'all' },
+      });
+      assert.equal(allExport.ok, true);
+      assert.equal(allExport.count, 2);
+      assert.equal(allExport.payload.counts.global, 1);
+      assert.equal(allExport.payload.counts.scoped, 1);
+      const scopedEntry = allExport.payload.entries.find((e) => e.title === 'Scoped release note rule');
+      assert.equal(scopedEntry.scoped.goalTitle, 'Release pipeline');
+
+      // Dry-run import into dstDb does not persist items or attach overview
+      const dryRes = await dstHandle({
+        method: 'POST',
+        pathname: '/api/config/brain/import',
+        body: { payload: allExport.payload, dryRun: true },
+      });
+      assert.equal(dryRes.ok, true);
+      assert.equal(dryRes.imported, 1);
+      assert.equal(dryRes.review, 1);
+      assert.equal(dryRes.skipped, 0);
+      assert.equal(dryRes.total, 2);
+      assert.equal(dryRes.items, undefined);
+      assert.equal(listBrainItems(dstDb, { includeRetired: true }).length, 0);
+
+      // Live import persists items and returns updated brain overview
+      const liveRes = await dstHandle({
+        method: 'POST',
+        pathname: '/api/config/brain/import',
+        body: { payload: allExport.payload, dryRun: false },
+      });
+      assert.equal(liveRes.ok, true);
+      assert.equal(liveRes.imported, 1);
+      assert.equal(liveRes.review, 1);
+      assert.equal(liveRes.skipped, 0);
+      assert.equal(liveRes.total, 2);
+      assert.equal(liveRes.items.length, 2);
+      assert.equal(liveRes.stats.approved, 1);
+      assert.equal(liveRes.stats.inbox, 1);
+      assert.ok(Array.isArray(liveRes.cases));
+      assert.ok(Array.isArray(liveRes.goals));
+
+      // Bad export scope -> 400
+      const badScopeRes = makeMockRes();
+      await srcHandle({
+        method: 'POST',
+        pathname: '/api/config/brain/export',
+        body: { scope: 'invalid-scope' },
+        res: badScopeRes,
+      });
+      assert.equal(badScopeRes.status, 400);
+
+      // Bad import payloads and unsupported schemaVersion -> 400
+      for (const badPayload of [undefined, null, '{not-valid-json', { schemaVersion: 2 }, { schemaVersion: 99, entries: [] }]) {
+        const badRes = makeMockRes();
+        await dstHandle({
+          method: 'POST',
+          pathname: '/api/config/brain/import',
+          body: badPayload === undefined ? {} : { payload: badPayload },
+          res: badRes,
+        });
+        assert.equal(badRes.status, 400);
+      }
+    } finally {
+      srcDb.close();
+      dstDb.close();
+    }
+  });
+});

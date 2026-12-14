@@ -1325,3 +1325,216 @@ describe('config modal: brain re-learn reuses the one Distill button', () => {
     modal.close();
   });
 });
+
+describe('config modal: brain portable export and import', () => {
+  it('exports brain with selected scope and downloads relie-brain-YYYY-MM-DD.json', async () => {
+    const doc = createMockDocument();
+    const calls = [];
+    const createdNodes = [];
+    const origCreateElement = doc.createElement;
+    let downloadAnchor = null;
+    doc.createElement = (tag) => {
+      const node = origCreateElement(tag);
+      createdNodes.push(node);
+      if (tag.toLowerCase() === 'a') {
+        downloadAnchor = node;
+        node.addEventListener('click', () => {
+          node._clicked = true;
+        });
+      }
+      return node;
+    };
+
+    const origCreateObjectURL = globalThis.URL.createObjectURL;
+    const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+    const blobs = [];
+    globalThis.URL.createObjectURL = (blob) => {
+      blobs.push(blob);
+      return 'blob:mock-brain-export';
+    };
+    globalThis.URL.revokeObjectURL = () => {};
+
+    const overview = {
+      items: [{ id: 1, title: 'Verify before claiming', kind: 'principle', status: 'approved' }],
+      cases: [],
+      stats: { approved: 1, pendingCases: 0 },
+      goals: [],
+    };
+    const exportPayload = {
+      schemaVersion: 2,
+      exportedAt: '2026-12-14T00:00:00.000Z',
+      counts: { global: 1, scoped: 1 },
+      entries: [{ title: 'Verify before claiming', kind: 'principle' }],
+    };
+
+    try {
+      const modal = openConfigModal({
+        doc,
+        initialSection: 'brain',
+        fetchJson: async (path) => (path === '/api/config/brain' ? structuredClone(overview) : sampleConfigData()),
+        call: async (path, body, method = 'POST') => {
+          calls.push({ method, path, body });
+          if (path === '/api/config/brain') return structuredClone(overview);
+          if (path === '/api/config/brain/export') return structuredClone(exportPayload);
+          throw new Error(`Unexpected: ${method} ${path}`);
+        },
+      });
+      await modal.ready;
+      await flush();
+      await flush();
+
+      const scopeSelect = findOne(modal.elements.paneBody, (n) => n.getAttribute('data-brain-field') === 'exportScope');
+      assert.ok(scopeSelect, 'exportScope select renders');
+      const scopeOptions = findAll(scopeSelect, (n) => n.tagName === 'OPTION').map((o) => ({
+        value: o.value,
+        label: collectText(o).trim(),
+      }));
+      assert.deepEqual(scopeOptions, [
+        { value: 'global', label: 'Global principles' },
+        { value: 'all', label: 'Everything' },
+      ]);
+
+      scopeSelect.value = 'all';
+      scopeSelect.dispatch('change');
+      await flush();
+
+      const exportBtn = findOne(modal.elements.paneBody, (n) => n.getAttribute('data-action') === 'brain-export');
+      assert.ok(exportBtn, 'brain-export button renders');
+      exportBtn.click();
+      await flush();
+      await flush();
+
+      const exportCall = calls.find((c) => c.path === '/api/config/brain/export');
+      assert.ok(exportCall, 'POST /api/config/brain/export called');
+      assert.equal(exportCall.method, 'POST');
+      assert.deepEqual(exportCall.body, { scope: 'all' });
+
+      assert.equal(blobs.length, 1, 'created one Blob');
+      const blobText = await blobs[0].text();
+      assert.deepEqual(JSON.parse(blobText), exportPayload);
+
+      assert.ok(downloadAnchor, 'created download anchor');
+      assert.equal(downloadAnchor._clicked, true, 'triggered anchor click');
+      assert.equal(downloadAnchor.getAttribute('href'), 'blob:mock-brain-export');
+      const expectedDate = new Date().toISOString().slice(0, 10);
+      assert.equal(downloadAnchor.getAttribute('download'), `relie-brain-${expectedDate}.json`);
+
+      modal.close();
+    } finally {
+      globalThis.URL.createObjectURL = origCreateObjectURL;
+      globalThis.URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it('imports brain via hidden file input with dryRun:true preview then dryRun:false confirm and refresh', async () => {
+    const doc = createMockDocument();
+    const calls = [];
+    let overviewCalls = 0;
+    const overviewBefore = {
+      items: [],
+      cases: [],
+      stats: { approved: 0, pendingCases: 0 },
+      goals: [],
+    };
+    const overviewAfter = {
+      items: [{ id: 10, title: 'Imported principle', kind: 'principle', status: 'approved' }],
+      cases: [],
+      stats: { approved: 1, pendingCases: 0 },
+      goals: [],
+    };
+
+    const modal = openConfigModal({
+      doc,
+      initialSection: 'brain',
+      fetchJson: async (path) => {
+        if (path === '/api/config/brain') {
+          overviewCalls += 1;
+          return structuredClone(overviewCalls > 1 ? overviewAfter : overviewBefore);
+        }
+        return sampleConfigData();
+      },
+      call: async (path, body, method = 'POST') => {
+        calls.push({ method, path, body });
+        if (path === '/api/config/brain') {
+          overviewCalls += 1;
+          return structuredClone(overviewCalls > 1 ? overviewAfter : overviewBefore);
+        }
+        if (path === '/api/config/brain/import') {
+          return {
+            imported: 1,
+            review: 1,
+            skipped: 0,
+            total: 2,
+            preview: [
+              { title: 'Imported principle', kind: 'principle', action: 'import' },
+              { title: 'Scoped rule', kind: 'workflow', action: 'review' },
+            ],
+          };
+        }
+        throw new Error(`Unexpected: ${method} ${path}`);
+      },
+    });
+    await modal.ready;
+    await flush();
+    await flush();
+
+    const fileInput = findOne(modal.elements.paneBody, (n) => n.tagName === 'INPUT' && n.getAttribute('type') === 'file');
+    assert.ok(fileInput, 'hidden file input renders');
+    assert.equal(fileInput.hidden, true);
+
+    let fileInputClicked = false;
+    fileInput.addEventListener('click', () => {
+      fileInputClicked = true;
+    });
+
+    const importBtn = findOne(modal.elements.paneBody, (n) => n.getAttribute('data-action') === 'brain-import');
+    assert.ok(importBtn, 'brain-import button renders');
+    importBtn.click();
+    assert.equal(fileInputClicked, true, 'clicking Import triggers hidden file input');
+
+    const importPayload = {
+      schemaVersion: 2,
+      entries: [
+        { title: 'Imported principle', kind: 'principle' },
+        { title: 'Scoped rule', kind: 'workflow', scoped: { goalTitle: 'Goal A', loopTitle: null } },
+      ],
+    };
+    fileInput.files = [
+      {
+        name: 'relie-brain-2026-12-14.json',
+        text: async () => JSON.stringify(importPayload),
+      },
+    ];
+    fileInput.dispatch('change');
+    await flush();
+    await flush();
+
+    const dryRunCall = calls.find((c) => c.path === '/api/config/brain/import' && c.body?.dryRun === true);
+    assert.ok(dryRunCall, 'POST /api/config/brain/import called with dryRun: true');
+    assert.deepEqual(dryRunCall.body.payload, importPayload);
+
+    const previewPanel = findOne(modal.elements.paneBody, (n) => n.getAttribute('data-brain-panel') === 'import-preview');
+    assert.ok(previewPanel, 'import preview panel renders');
+    const previewText = collectText(previewPanel);
+    assert.match(previewText, /1 import, 1 review, 0 skip \(2 total\)/);
+    assert.match(previewText, /Imported principle/);
+    assert.match(previewText, /Scoped rule/);
+
+    const confirmBtn = findOne(previewPanel, (n) => n.getAttribute('data-action') === 'brain-import-confirm');
+    assert.ok(confirmBtn, 'brain-import-confirm button renders');
+    confirmBtn.click();
+    await flush();
+    await flush();
+
+    const confirmCall = calls.find((c) => c.path === '/api/config/brain/import' && c.body?.dryRun === false);
+    assert.ok(confirmCall, 'POST /api/config/brain/import called with dryRun: false');
+    assert.deepEqual(confirmCall.body.payload, importPayload);
+
+    const previewAfter = findOne(modal.elements.paneBody, (n) => n.getAttribute('data-brain-panel') === 'import-preview');
+    assert.equal(previewAfter, null, 'import preview clears after confirm');
+    assert.ok(overviewCalls >= 2, 'panel refreshed /api/config/brain after confirm');
+    assert.match(collectText(modal.elements.paneBody), /Imported principle/);
+
+    modal.close();
+  });
+});
