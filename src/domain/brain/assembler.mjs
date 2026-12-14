@@ -72,5 +72,8 @@ export function measureTurnContextSources(sources = {}) {
       totalTokens += tok;
     }
   }
+  if (Object.hasOwn(bySource, 'totalNote')) {
+    totalTokens = bySource.totalNote;
+  }
   return { totalTokens, bySource };
 }
