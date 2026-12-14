@@ -367,25 +367,38 @@ export function parsePortableImport(raw) {
   }
   return obj.entries
     .filter((e) => e && typeof e === 'object' && typeof e.title === 'string' && e.title.trim())
-    .map((e) => ({
-      kind: typeof e.kind === 'string' ? e.kind.trim().toLowerCase() : 'rule',
-      project: typeof e.project === 'string' && e.project.trim() ? e.project.trim() : null,
-      repo: typeof e.repo === 'string' && e.repo.trim() ? e.repo.trim() : null,
-      stepKey: typeof e.stepKey === 'string' && e.stepKey.trim() ? e.stepKey.trim() : null,
-      title: e.title.trim(),
-      body: typeof e.body === 'string' ? e.body.trim() : '',
-      applies: typeof e.applies === 'string' ? e.applies.trim() : '',
-      doesNotApply: typeof e.doesNotApply === 'string' ? e.doesNotApply.trim() : '',
-      triggers: e.triggers && typeof e.triggers === 'object' && !Array.isArray(e.triggers) ? e.triggers : {},
-      checkId: typeof e.checkId === 'string' && e.checkId.trim() ? e.checkId.trim() : null,
-      evidenceCount: Math.max(1, Number.isFinite(Number(e.evidenceCount)) ? Math.trunc(Number(e.evidenceCount)) : 1),
-      sourceKind: 'import',
-      scoped:
-        e.scoped && typeof e.scoped === 'object' && !Array.isArray(e.scoped)
+    .map((e) => {
+      const hasScopedObj = e.scoped && typeof e.scoped === 'object' && !Array.isArray(e.scoped);
+      const flatGoalTitle = typeof e.goalTitle === 'string' && e.goalTitle.trim() ? e.goalTitle.trim() : null;
+      const flatLoopTitle = typeof e.loopTitle === 'string' && e.loopTitle.trim() ? e.loopTitle.trim() : null;
+      const isFlatScoped =
+        String(e.scope ?? '').trim().toLowerCase() === 'scoped' ||
+        e.goalId != null ||
+        e.loopId != null ||
+        flatGoalTitle !== null ||
+        flatLoopTitle !== null;
+
+      return {
+        kind: typeof e.kind === 'string' ? e.kind.trim().toLowerCase() : 'rule',
+        project: typeof e.project === 'string' && e.project.trim() ? e.project.trim() : null,
+        repo: typeof e.repo === 'string' && e.repo.trim() ? e.repo.trim() : null,
+        stepKey: typeof e.stepKey === 'string' && e.stepKey.trim() ? e.stepKey.trim() : null,
+        title: e.title.trim(),
+        body: typeof e.body === 'string' ? e.body.trim() : '',
+        applies: typeof e.applies === 'string' ? e.applies.trim() : '',
+        doesNotApply: typeof e.doesNotApply === 'string' ? e.doesNotApply.trim() : '',
+        triggers: e.triggers && typeof e.triggers === 'object' && !Array.isArray(e.triggers) ? e.triggers : {},
+        checkId: typeof e.checkId === 'string' && e.checkId.trim() ? e.checkId.trim() : null,
+        evidenceCount: Math.max(1, Number.isFinite(Number(e.evidenceCount)) ? Math.trunc(Number(e.evidenceCount)) : 1),
+        sourceKind: 'import',
+        scoped: hasScopedObj
           ? {
               goalTitle: typeof e.scoped.goalTitle === 'string' && e.scoped.goalTitle.trim() ? e.scoped.goalTitle.trim() : null,
               loopTitle: typeof e.scoped.loopTitle === 'string' && e.scoped.loopTitle.trim() ? e.scoped.loopTitle.trim() : null,
             }
-          : null,
-    }));
+          : isFlatScoped
+            ? { goalTitle: flatGoalTitle, loopTitle: flatLoopTitle }
+            : null,
+      };
+    });
 }

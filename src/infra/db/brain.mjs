@@ -941,33 +941,95 @@ export function collapseLegacyKnowledge(db, { dropLegacyContent = false, now = n
   return counts;
 }
 
-export function exportBrain(db) {
-  ensureBrainSchema(db);
-  const items = listBrainItems(db, { status: 'approved', limit: 2000 });
-  return buildPortableExport(items);
+function loadTitleMap(db, table, column, ids) {
+  const map = new Map();
+  if (ids.length === 0 || !tableExists(db, table)) return map;
+  try {
+    const stmt = db.prepare(`SELECT id, ${column} AS label FROM ${table} WHERE id = ?1`);
+    for (const id of ids) {
+      const row = stmt.get(id);
+      if (row?.label) map.set(id, String(row.label));
+    }
+  } catch {
+    // Optional context tables (`goals`, `loop_templates`) may be absent in minimal DBs.
+  }
+  return map;
 }
 
-export function importBrain(db, rawPayload, { now = new Date().toISOString() } = {}) {
+export function exportBrain(db, { scope = 'global', now = new Date().toISOString() } = {}) {
   ensureBrainSchema(db);
+  const items = listBrainItems(db, { status: 'approved', limit: 2000 });
+  const goalIds = [...new Set(items.map((i) => i.goalId).filter((v) => v != null))];
+  const loopIds = [...new Set(items.map((i) => i.loopId).filter((v) => v != null))];
+  const goalTitles = loadTitleMap(db, 'goals', 'title', goalIds);
+  const loopTitles = loadTitleMap(db, 'loop_templates', 'name', loopIds);
+
+  const enriched = items.map((item) => {
+    const goalTitle = item.goalId != null ? (goalTitles.get(item.goalId) ?? null) : null;
+    const loopTitle = item.loopId != null ? (loopTitles.get(item.loopId) ?? null) : null;
+    return {
+      ...item,
+      ...(goalTitle ? { goalTitle } : {}),
+      ...(loopTitle ? { loopTitle } : {}),
+    };
+  });
+
+  return buildPortableExport(enriched, now, { scope });
+}
+
+export function importBrain(db, rawPayload, { now = new Date().toISOString(), dryRun = false } = {}) {
+  if (!dryRun) {
+    ensureBrainSchema(db);
+  }
   const parsed = parsePortableImport(rawPayload);
-  let imported = 0;
-  let skipped = 0;
-  for (const entry of parsed) {
-    const existing = db
-      .prepare(
+  const hasTable = tableExists(db, 'brain_items');
+  const existingStmt = hasTable
+    ? db.prepare(
         `SELECT id FROM brain_items
          WHERE LOWER(title) = LOWER(?1)
            AND COALESCE(project, '') = COALESCE(?2, '')
            AND COALESCE(repo, '') = COALESCE(?3, '')
            AND status != 'retired'`,
       )
-      .get(entry.title, entry.project ?? '', entry.repo ?? '');
+    : null;
+
+  let imported = 0;
+  let review = 0;
+  let skipped = 0;
+  const preview = [];
+  const seenKeys = new Set();
+
+  for (const entry of parsed) {
+    const kind = normalizeKind(entry.kind);
+    const dedupKey = `${entry.title.toLowerCase()}\0${entry.project ?? ''}\0${entry.repo ?? ''}`;
+    const existing = seenKeys.has(dedupKey)
+      ? true
+      : existingStmt
+        ? existingStmt.get(entry.title, entry.project ?? '', entry.repo ?? '')
+        : null;
+
     if (existing) {
       skipped += 1;
+      preview.push({ title: entry.title, kind, action: 'skip' });
       continue;
     }
-    addBrainItem(db, { ...entry, status: 'approved', now });
-    imported += 1;
+
+    seenKeys.add(dedupKey);
+    const isScoped = entry.scoped != null;
+    if (isScoped) {
+      review += 1;
+      preview.push({ title: entry.title, kind, action: 'review' });
+      if (!dryRun) {
+        addBrainItem(db, { ...entry, kind, goalId: null, loopId: null, status: 'inbox', now });
+      }
+    } else {
+      imported += 1;
+      preview.push({ title: entry.title, kind, action: 'import' });
+      if (!dryRun) {
+        addBrainItem(db, { ...entry, kind, goalId: null, loopId: null, status: 'approved', now });
+      }
+    }
   }
-  return { imported, skipped, total: parsed.length };
+
+  return { imported, review, skipped, total: parsed.length, preview };
 }
