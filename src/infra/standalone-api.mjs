@@ -395,6 +395,7 @@ export function createStandaloneApi({
   runner = null,
   env = process.env,
   createRunnerImpl = createRunner,
+  createBatchRunnerImpl = createBatchRunner,
   buildTurnNoteImpl = buildTurnNote,
   startAutoWorkerImpl = startAutoWorker,
   unattended = null,
@@ -612,7 +613,7 @@ export function createStandaloneApi({
     return p;
   };
 
-  const batchRunner = createBatchRunner({ db, runner: activeRunner, dispatchTurn, workspace });
+  const batchRunner = createBatchRunnerImpl({ db, runner: activeRunner, dispatchTurn, workspace });
   try {
     batchRunner.recoverBatches();
   } catch {
@@ -1863,6 +1864,67 @@ export function createStandaloneApi({
         };
         tick();
       }),
+
+    /**
+     * Resolves once none of `ids` (nulls dropped) is in `activeRunner.sessionIds()` or has DB
+     * status `'running'`, and that has held for `settleMs`. Resolves early on `signal` abort
+     * and ignores `batchRunner.busy()`.
+     */
+    waitForSessions: (ids, opts = {}) => {
+      const { pollMs = 500, settleMs = 1500, signal } = opts ?? {};
+      const raw =
+        ids == null
+          ? []
+          : typeof ids === 'string'
+            ? [ids]
+            : Array.isArray(ids)
+              ? ids
+              : typeof ids[Symbol.iterator] === 'function'
+                ? [...ids]
+                : [ids];
+      const targets = [...new Set(raw.filter((id) => id != null && id !== ''))];
+      if (targets.length === 0 || signal?.aborted) return Promise.resolve();
+
+      const statusStmt = db.prepare('SELECT status FROM sessions WHERE id = ?1');
+      const isAnyRunning = () => {
+        const liveIds = new Set(activeRunner.sessionIds?.() ?? []);
+        if (targets.some((id) => liveIds.has(id))) return true;
+        return targets.some((id) => statusStmt.get(id)?.status === 'running');
+      };
+
+      return new Promise((resolve) => {
+        let settled = false;
+        let idleSince = null;
+        let timer = null;
+
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          signal?.removeEventListener?.('abort', done);
+          resolve();
+        };
+
+        signal?.addEventListener?.('abort', done, { once: true });
+
+        const tick = () => {
+          if (settled) return;
+          if (signal?.aborted) return done();
+          const running = isAnyRunning();
+          if (settled || signal?.aborted) return done();
+          const now = Date.now();
+          if (running) idleSince = null;
+          else if (idleSince == null) idleSince = now;
+          if (idleSince != null && now - idleSince >= settleMs) return done();
+          timer = setTimeout(tick, pollMs);
+        };
+
+        tick();
+      });
+    },
 
     reviewProfiles: async () => [
       { id: 'two-stage', label: 'Two-stage review' },
