@@ -476,7 +476,21 @@ export function updateBrainItem(db, id, patch = {}, nowArg) {
 }
 
 export function approveBrainItem(db, id, patch = {}) {
-  return updateBrainItem(db, id, { ...patch, status: 'approved' });
+  const approved = updateBrainItem(db, id, { ...patch, status: 'approved' });
+  // A distilled draft that replaces older items retires them once it goes live, so no duplicates stay active.
+  if (approved) {
+    const t = approved.triggers ?? {};
+    const ids = [t.supersedesItemId, ...(Array.isArray(t.supersedesItemIds) ? t.supersedesItemIds : [])]
+      .map(Number)
+      .filter((n) => Number.isInteger(n) && n > 0 && n !== approved.id);
+    for (const oldId of new Set(ids)) {
+      const old = getBrainItem(db, oldId);
+      if (old && old.status === 'approved' && old.kind !== 'check') {
+        retireBrainItem(db, oldId, `superseded by B#${approved.id}`);
+      }
+    }
+  }
+  return approved;
 }
 
 export function retireBrainItem(db, id, reason = null) {
@@ -575,7 +589,7 @@ export function addBrainCase(db, input = {}) {
   return caseFromRow(row);
 }
 
-export function listBrainCases(db, { status = 'inbox', sessionId = null, limit = 100 } = {}) {
+export function listBrainCases(db, { status = 'inbox', sessionId = null, goalId = null, limit = 100 } = {}) {
   ensureBrainSchema(db);
   const where = [];
   const params = [];
@@ -586,6 +600,10 @@ export function listBrainCases(db, { status = 'inbox', sessionId = null, limit =
   if (sessionId) {
     params.push(sessionId);
     where.push(`session_id = ?${params.length}`);
+  }
+  if (goalId != null) {
+    params.push(Number(goalId));
+    where.push(`goal_id = ?${params.length}`);
   }
   const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
   params.push(Math.max(1, Math.trunc(Number(limit) || 100)));

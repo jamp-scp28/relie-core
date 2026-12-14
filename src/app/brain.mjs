@@ -22,7 +22,7 @@ import {
   normalizeHookInput,
   parseDistillResponse,
 } from '../domain/brain/hooks.mjs';
-import { detectCorrectionSignal } from '../domain/brain/nlp.mjs';
+import { detectCorrectionSignal, tokenizeText } from '../domain/brain/nlp.mjs';
 import {
   addBrainCase,
   addBrainItem,
@@ -33,6 +33,7 @@ import {
   listBrainItems,
   listSessionInjectedIds,
   recordBrainInjections,
+  retireBrainItem,
   recordTurnMetrics,
   searchBrainFts,
   updateBrainCaseStatus,
@@ -457,38 +458,60 @@ export async function runAutoDistill(
     cwd = process.cwd(),
     runModel = null,
     limit = 40,
+    goalId = null,
+    sessionId = null,
+    priorItemIds = [],
   } = {},
 ) {
   ensureCollapsedOnce(db);
-  const cases = listBrainCases(db, { status: 'inbox', limit });
+  const cases = listBrainCases(db, { status: 'inbox', goalId, sessionId, limit });
   if (cases.length === 0) {
     return { ok: true, engine, autoApprove, distilledCases: 0, created: [], updated: [], message: 'No inbox cases to distill.' };
   }
 
   const existingItems = listBrainItems(db, { status: 'approved', limit: 200 });
-  const prompt = buildDistillPrompt(cases, existingItems);
+  const prompt = buildDistillPrompt(cases, existingItems, {
+    goalTitles: loadGoalTitles(db, cases),
+    priorItemIds,
+  });
   const rawOutput =
     typeof runModel === 'function'
       ? await runModel(prompt, { engine, cases, existingItems })
-      : await runCliOneShot(engine, prompt, { cwd });
+      : await runCliOneShot(engine, prompt, { cwd, timeoutMs: 280_000 });
 
   const candidates = parseDistillResponse(rawOutput);
   const created = [];
   const updated = [];
+  const retired = [];
   const nextStatus = autoApprove ? 'approved' : 'inbox';
   const validCaseIds = new Set(cases.map((c) => Number(c.id)));
+  const caseById = new Map(cases.map((c) => [Number(c.id), c]));
   const caseToItemId = new Map();
+  let alwaysBudget = MAX_ALWAYS_PER_DISTILL;
 
   for (const cand of candidates) {
     const matchedCaseIds = (Array.isArray(cand.caseIds) ? cand.caseIds : []).filter((cid) =>
       validCaseIds.has(Number(cid)),
     );
     const evidenceDelta = Math.max(1, matchedCaseIds.length);
+    const scope = resolveDistillScope(cand, matchedCaseIds.map((cid) => caseById.get(Number(cid))).filter(Boolean));
+    // Only a few always-on principles per run, so the per-session brain budget stays small.
+    if (cand.triggers?.always === true) {
+      if (scope.goalId == null && scope.project == null && alwaysBudget > 0) {
+        alwaysBudget -= 1;
+      } else {
+        cand.triggers = { ...cand.triggers, always: false };
+      }
+    }
 
     let target = cand.updateId != null ? getBrainItem(db, cand.updateId) : null;
+    // Never let a goal decision overwrite a global principle, or vice versa.
+    if (target && (target.goalId ?? null) !== (scope.goalId ?? null)) target = null;
     if (!target) {
+      // Dedup: same title, or a near-identical rule in the same scope, improves that rule instead of adding another.
       target =
         existingItems.find((e) => e.title.trim().toLowerCase() === cand.title.trim().toLowerCase()) ??
+        findSimilarItem(cand, existingItems, scope) ??
         null;
     }
 
@@ -506,6 +529,8 @@ export async function runAutoDistill(
         ...(mergedKeywords.length > 0 ? { keywords: mergedKeywords } : {}),
       };
       savedItem = updateBrainItem(db, target.id, {
+        // The distiller is told to generalize when it updates, so take its (more general) title too.
+        title: cand.title || target.title,
         body: cand.body || target.body,
         applies: cand.applies || target.applies,
         doesNotApply: cand.doesNotApply || target.doesNotApply,
@@ -516,9 +541,10 @@ export async function runAutoDistill(
       if (savedItem) updated.push(savedItem);
     } else {
       // When autoApprove is false, never overwrite an approved rule silently — save as an inbox draft.
-      const triggers = target
-        ? { ...(cand.triggers ?? {}), supersedesItemId: target.id }
-        : cand.triggers;
+      const triggers = { ...(cand.triggers ?? {}) };
+      if (target) triggers.supersedesItemId = target.id;
+      if (cand.supersedes.length > 0) triggers.supersedesItemIds = cand.supersedes;
+      if (cand.rootCause) triggers.rootCause = cand.rootCause;
       savedItem = addBrainItem(db, {
         kind: cand.kind,
         title: cand.title,
@@ -526,14 +552,27 @@ export async function runAutoDistill(
         applies: cand.applies,
         doesNotApply: cand.doesNotApply,
         triggers,
-        project: cand.project,
+        goalId: scope.goalId,
+        project: scope.project,
         repo: cand.repo,
         stepKey: cand.stepKey,
-        status: nextStatus,
+        // A scope the distiller asked for but we could not resolve is never auto-approved.
+        status: scope.unresolved ? 'inbox' : nextStatus,
         evidenceCount: evidenceDelta,
         sourceKind: 'distill',
       });
       created.push(savedItem);
+    }
+
+    // Retire topic-bound items the new principle subsumes, but only when it went live (autoApprove).
+    if (autoApprove && savedItem?.status === 'approved') {
+      for (const oldId of cand.supersedes) {
+        if (oldId === savedItem.id) continue;
+        const old = getBrainItem(db, oldId);
+        if (!old || old.status !== 'approved' || old.kind === 'check') continue;
+        const r = retireBrainItem(db, oldId, `superseded by B#${savedItem.id} (distill)`);
+        if (r) retired.push(r);
+      }
     }
 
     if (savedItem?.id != null) {
@@ -556,5 +595,196 @@ export async function runAutoDistill(
     distilledCases: cases.length,
     created,
     updated,
+    retired,
   };
+}
+
+const MAX_ALWAYS_PER_DISTILL = 2;
+export const DEDUP_SIMILARITY = 0.6;
+
+function itemLemmas(item) {
+  return new Set(tokenizeText(`${item.title ?? ''} ${item.body ?? ''}`).lemmas);
+}
+
+/** Lemma overlap of title+body (0..1, relative to the smaller set). */
+export function brainItemSimilarity(a, b) {
+  const la = itemLemmas(a);
+  const lb = itemLemmas(b);
+  if (la.size === 0 || lb.size === 0) return 0;
+  let hits = 0;
+  for (const l of la) if (lb.has(l)) hits += 1;
+  return hits / Math.min(la.size, lb.size);
+}
+
+function findSimilarItem(cand, items, scope) {
+  let best = null;
+  let bestScore = 0;
+  for (const e of items) {
+    if (e.kind === 'check') continue;
+    if ((e.goalId ?? null) !== (scope.goalId ?? null)) continue;
+    const sim = brainItemSimilarity(cand, e);
+    if (sim >= DEDUP_SIMILARITY && sim > bestScore) {
+      best = e;
+      bestScore = sim;
+    }
+  }
+  return best;
+}
+
+/**
+ * Re-learns from past pushbacks with the current detector and distiller, without duplicating:
+ *  1. rescans the target sessions' turns and logs pushbacks no case exists for yet;
+ *  2. reopens already-distilled cases in scope (dismissed ones stay dismissed);
+ *  3. distills only those cases, telling the model which rules came from them before so it
+ *     improves or supersedes them instead of adding parallel copies.
+ */
+export async function redistill(db, { goalId = null, sessionId = null, all = false, ...distillOpts } = {}) {
+  if (goalId == null && !sessionId && !all) {
+    throw new Error('redistill needs a goal, a session, or all');
+  }
+  ensureBrainSchema(db);
+  const sessions = listTargetSessions(db, { goalId, sessionId, all });
+  let scanned = 0;
+  const logged = [];
+  for (const s of sessions) {
+    const turns = db
+      .prepare('SELECT id, role, text FROM turns WHERE session_id = ?1 ORDER BY id')
+      .all(s.id);
+    const res = rescanSessionCorrections(db, { sessionId: s.id, turns, goalId: s.goalId, project: s.project });
+    scanned += res.scanned;
+    logged.push(...res.logged);
+  }
+
+  const scopeFilter = all ? {} : { goalId, sessionId };
+  const previous = listBrainCases(db, { status: 'distilled', ...scopeFilter, limit: 5000 });
+  const priorItemIds = [...new Set(previous.map((c) => c.promotedItemId).filter((v) => v != null))];
+  for (const c of previous) updateBrainCaseStatus(db, c.id, 'inbox');
+
+  const result = await runAutoDistill(db, {
+    ...distillOpts,
+    ...scopeFilter,
+    priorItemIds,
+    limit: Math.max(40, logged.length + previous.length),
+  });
+  return {
+    ...result,
+    sessionsScanned: sessions.length,
+    turnsScanned: scanned,
+    newCases: logged,
+    reopenedCases: previous.length,
+    priorItemIds,
+  };
+}
+
+function listTargetSessions(db, { goalId, sessionId, all }) {
+  try {
+    if (sessionId) {
+      return db.prepare('SELECT id, goal_id AS goalId, project FROM sessions WHERE id = ?1').all(sessionId);
+    }
+    if (goalId != null) {
+      return db
+        .prepare('SELECT id, goal_id AS goalId, project FROM sessions WHERE goal_id = ?1 ORDER BY created_at')
+        .all(Number(goalId));
+    }
+    if (all) {
+      // Only sessions that already produced a case; a full-history scan is opt-in per goal/session.
+      return db
+        .prepare('SELECT DISTINCT s.id, s.goal_id AS goalId, s.project FROM sessions s JOIN brain_cases c ON c.session_id = s.id')
+        .all();
+    }
+  } catch {
+    // sessions table missing in minimal DBs
+  }
+  return [];
+}
+
+function loadGoalTitles(db, cases) {
+  const ids = [...new Set(cases.map((c) => c.goalId).filter((v) => v != null))];
+  const out = {};
+  if (ids.length === 0) return out;
+  try {
+    const stmt = db.prepare('SELECT id, title FROM goals WHERE id = ?1');
+    for (const id of ids) {
+      const row = stmt.get(id);
+      if (row?.title) out[id] = row.title;
+    }
+  } catch {
+    // goals table may not exist in minimal DBs; titles are optional context.
+  }
+  return out;
+}
+
+/**
+ * Decides where a distilled entry lives. Global principles are stripped of goal/project;
+ * goal entries must resolve to a goal one of their own cases came from.
+ */
+export function resolveDistillScope(cand, supportingCases = []) {
+  const caseGoalIds = [...new Set(supportingCases.map((c) => c.goalId).filter((v) => v != null))];
+  const caseProjects = [...new Set(supportingCases.map((c) => c.project).filter(Boolean))];
+  const scope = cand.scope ?? (cand.project ? 'project' : 'global');
+
+  if (scope === 'goal') {
+    const goalId =
+      cand.goalId != null && caseGoalIds.includes(cand.goalId)
+        ? cand.goalId
+        : caseGoalIds.length === 1
+          ? caseGoalIds[0]
+          : null;
+    if (goalId != null) return { goalId, project: null, unresolved: false };
+    return { goalId: null, project: cand.project ?? caseProjects[0] ?? null, unresolved: true };
+  }
+  if (scope === 'project') {
+    const project = cand.project ?? (caseProjects.length === 1 ? caseProjects[0] : null);
+    return { goalId: null, project, unresolved: project == null };
+  }
+  return { goalId: null, project: null, unresolved: false };
+}
+
+/**
+ * Re-runs correction detection over a session's stored turns and logs pushbacks that were
+ * never captured (e.g. missed by an older detector). Skips turns that already have a case.
+ */
+export function rescanSessionCorrections(db, { sessionId, turns = [], goalId = null, project = null } = {}) {
+  ensureBrainSchema(db);
+  const existing = listBrainCases(db, { status: 'all', sessionId, limit: 5000 });
+  const seenTurnIds = new Set(existing.map((c) => c.turnN1Id).filter((v) => v != null));
+  const seenTexts = new Set(existing.map((c) => String(c.correctionText ?? '').slice(0, 300)));
+  const logged = [];
+  let prevUser = null;
+  let prevAssistant = null;
+  for (const t of turns) {
+    if (t.role === 'assistant') {
+      prevAssistant = t;
+      continue;
+    }
+    if (t.role !== 'user') continue;
+    if (prevAssistant) {
+      const text = String(t.text ?? '');
+      const dup = seenTurnIds.has(Number(t.id)) || seenTexts.has(text.trim().slice(0, 300));
+      if (!dup) {
+        const signal = detectCorrectionSignal({ prompt: text, prevReplyTail: String(prevAssistant.text ?? '').slice(-800) });
+        if (signal.isCorrection) {
+          logged.push(
+            addBrainCase(db, {
+              sessionId,
+              goalId,
+              project,
+              turnNId: prevAssistant.id,
+              turnN1Id: t.id,
+              signalSource: 'wink_heuristic_rescan',
+              signalScore: signal.score,
+              category: signal.category,
+              reasons: signal.reasons,
+              promptNExcerpt: String(prevUser?.text ?? '').slice(0, 600),
+              replyNExcerpt: String(prevAssistant.text ?? '').slice(-800),
+              correctionText: text,
+            }),
+          );
+        }
+      }
+    }
+    prevUser = t;
+    prevAssistant = null;
+  }
+  return { scanned: turns.length, logged };
 }

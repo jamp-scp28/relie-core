@@ -416,7 +416,7 @@ describe('brain/app hooks & CLI (Claude + agy)', () => {
       assert.equal(JSON.parse(inboxOut).length, 1);
 
       const distillOut = await dispatchCommand(db, parseCliArgs(['brain', 'distill']));
-      assert.match(distillOut, /Distill the following user correction cases/);
+      assert.match(distillOut, /distilling HOW this user wants an AI agent to think/);
 
       const exportPath = join(dir, 'brain.json');
       await dispatchCommand(db, parseCliArgs(['brain', 'export', exportPath]));

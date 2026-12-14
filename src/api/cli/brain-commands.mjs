@@ -3,7 +3,14 @@
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { captureCorrectionIfNeeded, runBrainHook } from '../../app/brain.mjs';
+import {
+  captureCorrectionIfNeeded,
+  redistill,
+  rescanSessionCorrections,
+  runAutoDistill,
+  runBrainHook,
+} from '../../app/brain.mjs';
+import { getSession, getTurns } from '../../infra/db/sessions.mjs';
 import { buildDistillPrompt } from '../../domain/brain/hooks.mjs';
 import {
   addBrainCase,
@@ -206,9 +213,81 @@ export async function handleBrain(db, positionals, values, json, ctx = {}) {
         : `Dismissed brain case #${updated.id}.\n`;
     }
 
+    case 'rescan': {
+      const goalId = parseOptionalInt(values.goal, 'goal id');
+      const sessionIds = positionals[2]
+        ? [positionals[2]]
+        : goalId != null
+          ? db.prepare('SELECT id FROM sessions WHERE goal_id = ?1 ORDER BY created_at').all(goalId).map((r) => r.id)
+          : null;
+      if (!sessionIds) throw new CliError('Usage: relie brain rescan <sessionId> | --goal <id>');
+      const res = { scanned: 0, logged: [] };
+      for (const sessionId of sessionIds) {
+        const session = getSession(db, sessionId);
+        if (!session) throw new CliError(`Session ${sessionId} not found`);
+        const r = rescanSessionCorrections(db, {
+          sessionId,
+          turns: getTurns(db, sessionId),
+          goalId: session.goalId ?? null,
+          project: session.project ?? null,
+        });
+        res.scanned += r.scanned;
+        res.logged.push(...r.logged);
+      }
+      if (json) return JSON.stringify(res, null, 2) + '\n';
+      const lines = [
+        `Scanned ${res.scanned} turns in ${sessionIds.length} session(s); logged ${res.logged.length} new correction case(s).`,
+      ];
+      for (const c of res.logged) lines.push(`  #${c.id} [${c.category}] ${String(c.correctionText).replace(/\s+/g, ' ').slice(0, 90)}`);
+      return lines.join('\n') + '\n';
+    }
+
+    case 'redistill':
     case 'distill': {
+      const isRedistill = sub === 'redistill';
+      if (values.run || isRedistill) {
+        const goalId = parseOptionalInt(values.goal, 'goal id');
+        const sessionId = values.session || null;
+        if (isRedistill && goalId == null && !sessionId && !values.all) {
+          throw new CliError('Usage: relie brain redistill --goal <id> | --session <id> | --all [--engine <e>] [--approve]');
+        }
+        const opts = {
+          engine: values.engine || 'claude',
+          autoApprove: Boolean(values.approve),
+          cwd: ctx.workspace || process.cwd(),
+        };
+        const res = isRedistill
+          ? await redistill(db, { ...opts, goalId, sessionId, all: Boolean(values.all) })
+          : await runAutoDistill(db, {
+              ...opts,
+              goalId,
+              sessionId,
+              limit: values.limit ? parseOptionalInt(values.limit, 'limit') : 40,
+            });
+        if (json) return JSON.stringify(res, null, 2) + '\n';
+        const fmt = (i) => {
+          const scope = i.goalId != null ? `goal:#${i.goalId}` : i.project ? `project:${i.project}` : 'global';
+          const always = i.triggers?.always ? ' always' : '';
+          return `  [B#${i.id}] (${i.kind}/${i.status}) [${scope}${always}] ${i.title}\n      ${i.body}`;
+        };
+        const out = [];
+        if (isRedistill) {
+          out.push(
+            `Rescanned ${res.turnsScanned} turns in ${res.sessionsScanned} session(s): ${res.newCases.length} new case(s); ` +
+              `reopened ${res.reopenedCases} distilled case(s).`,
+          );
+        }
+        out.push(
+          `Distilled ${res.distilledCases} case(s) with ${res.engine}` +
+            (res.autoApprove ? '.' : ' as inbox drafts (approve with: relie brain approve <id>).'),
+        );
+        if (res.created.length) out.push('Created:', ...res.created.map(fmt));
+        if (res.updated.length) out.push('Updated:', ...res.updated.map(fmt));
+        if (res.retired?.length) out.push('Retired (superseded):', ...res.retired.map((i) => `  [B#${i.id}] ${i.title}`));
+        return out.join('\n') + '\n';
+      }
       const cases = listBrainCases(db, { status: 'inbox', limit: 50 });
-      const prompt = buildDistillPrompt(cases);
+      const prompt = buildDistillPrompt(cases, listBrainItems(db, { status: 'approved', limit: 200 }));
       if (json) {
         return JSON.stringify({ count: cases.length, prompt, cases }, null, 2) + '\n';
       }

@@ -250,7 +250,49 @@ const CORRECTION_PATTERNS = [
     reason: 'normative_correction',
     category: 'rule_candidate',
   },
+  // Dismissive verdicts on the agent's output ("kind of stupid", "BAD!", "that's all wrong").
+  {
+    re: /(?:\b(?:stupid|dumb|pointless|useless|nonsense|makes no sense|all wrong|that'?s wrong|bad idea|terrible|est[uú]pido|in[uú]til|no tiene sentido|p[eé]simo)\b|(?:^|\s)BAD\b)/i,
+    weight: 0.5,
+    reason: 'dismissive_judgment',
+    category: 'steering',
+  },
+  // Depth complaints that don't literally say "shallow".
+  {
+    re: /\b(?:the basics|basic stuff|surface[- ]level|textbook|buzzwords?|generic stuff|not going to get anywhere|go deeper|deeper research|lo b[aá]sico|gen[eé]rico)\b/i,
+    weight: 0.5,
+    reason: 'surface_level',
+    category: 'unverified_or_shallow',
+  },
+  // The user pushing the agent to infer intent / anticipate / be proactive: a thinking-style correction.
+  {
+    re: /\b(?:think ahead|be proactive|proactive|infer(?:ring)?|how i think|see where i'?m going|read between|anticipate|connect the dots|you should have (?:seen|known|thought)|piensa (?:a futuro|adelante)|s[eé] proactivo|anticipa)\b/i,
+    weight: 0.5,
+    reason: 'anticipate_intent',
+    category: 'thinking_style',
+  },
+  // Durable working-style preferences ("keep everything inside one document").
+  {
+    re: /\b(?:keep(?:ing)? (?:everything|it all|all of it|this) (?:in|inside|into) (?:one|a single|the same)|in (?:one|a single) (?:doc(?:ument)?|file|place)|i (?:prefer|want) (?:you to )?(?:always|never)|i don'?t want to (?:deal|keep|save|store)|todo en un (?:solo )?(?:documento|archivo))\b/i,
+    weight: 0.4,
+    reason: 'stated_preference',
+    category: 'rule_candidate',
+  },
+  // Soft contrastive steer opening the turn ("ok but ...", "yeah but ..."): weak alone, real with a second signal.
+  {
+    re: /^\s*(?:(?:ok(?:ay)?|yeah|yes|sure|right|hmm+|mm+|fine|s[ií]|vale)[,.!\s]+)?(?:but|pero)\b/i,
+    weight: 0.3,
+    reason: 'contrastive_steer',
+    category: 'steering',
+  },
 ];
+
+/** Counts emphatic ALL-CAPS words (>= 3 letters), ignoring common acronyms. */
+const CAPS_IGNORE = new Set(['API', 'CLI', 'URL', 'JSON', 'HTML', 'CSS', 'SQL', 'MET', 'PDF', 'AWS', 'TTS', 'STT', 'MCP', 'ACP', 'EDR', 'README', 'TODO', 'FAQ', 'CEO']);
+function countShoutedWords(text) {
+  const words = String(text ?? '').match(/\b[A-Z]{3,}\b/g) ?? [];
+  return words.filter((w) => !CAPS_IGNORE.has(w)).length;
+}
 
 /**
  * Detects whether turn N+1 looks like a user correction/steering pushback against turn N.
@@ -290,6 +332,12 @@ export function detectCorrectionSignal({ prompt = '', prevReplyTail = '' } = {})
   if (hasPrevContext && hasNegation && tokens.length <= 16) {
     score += 0.15;
     reasons.push('short_negated_followup');
+  }
+
+  // Shouting (2+ emphatic caps words) signals frustration: a strong second signal, never enough alone.
+  if (countShoutedWords(text) >= 2) {
+    score += 0.2;
+    reasons.push('emphatic_caps');
   }
 
   const clamped = Math.min(1, Number(score.toFixed(3)));

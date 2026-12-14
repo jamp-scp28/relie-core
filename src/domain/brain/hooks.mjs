@@ -111,40 +111,118 @@ export function formatHookOutput(engine, event, { block = '', blocked = false, r
  * Builds a distillation prompt to run inside the user's existing Claude/`agy` session
  * (no separate API key required).
  */
-export function buildDistillPrompt(cases = [], existingItems = []) {
+// Corrections are stored up to 1200 chars; show all of it. The decisive lesson is often at the END
+// of a long pushback (after "but", in caps), so truncating the correction loses exactly what matters.
+const DISTILL_CORRECTION_CHARS = 1200;
+const DISTILL_PROMPT_CHARS = 500;
+const DISTILL_REPLY_CHARS = 600;
+
+function oneLine(text, max) {
+  const s = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+export const DISTILL_INSTRUCTIONS = [
+  'You are distilling HOW this user wants an AI agent to think and work, from moments where they pushed back on it.',
+  'The aim is NOT to record what the conversation was about. Find the reasoning failure behind each pushback and turn it',
+  'into a principle that would have prevented it on ANY task, in any domain.',
+  '',
+  'Method (think it through silently; output only JSON):',
+  '1. Read each session as an arc: what the user asked, what the agent replied, how the user pushed back. Read the WHOLE',
+  '   correction: the key point is often at the end, after "but", or in CAPS, not in the first sentence.',
+  '2. For every pushback, ask "why did the agent produce that reply?" and keep asking until the answer no longer mentions the',
+  '   subject matter. That answer is the root cause. Typical root causes: answered the literal request instead of the',
+  '   underlying goal; stayed at surface/textbook level; gave labels or option lists without mechanics or a worked example;',
+  '   did not infer intent or anticipate the next step; optimised the wrong objective; ignored a constraint the user cares',
+  '   about (cost, credentials, who the end users are); scattered work across artifacts; produced something static or',
+  '   generic when the user wanted something that works and adapts.',
+  '3. One pushback often holds several distinct lessons. Extract each one separately; never let the first sentence crowd out',
+  '   the rest. Also look across sessions for the same root cause and merge those into one stronger principle.',
+  '4. GLOBAL entries must be domain-free. Their title, body and keywords must make sense on an unrelated task (a database',
+  '   migration, a marketing page, a trip plan). Words naming the session\'s subject or product are forbidden there. Use the',
+  '   session only in `applies`, as one of at least two examples from different domains.',
+  '5. Decisions and preferences that only make sense for one goal (product choices, stack, scope, constraints) are still',
+  '   valuable: emit them with "scope":"goal" and that goal\'s id. Never promote them to global.',
+  '6. Triggers for global entries describe the SITUATION (research, plan, design, propose, options, evaluate, architecture,',
+  '   recommend, explain, review), never the subject. Set "always": true only for a core working-style principle that applies',
+  '   to nearly every substantive task (at most 2 per run).',
+  '7. If an existing item states the same principle, improve it via "updateId" and rewrite it to be MORE general, not more',
+  '   topic-specific. If an existing item is topic-bound and your new principle subsumes it, list it in "supersedes".',
+  '8. Every entry cites the caseIds whose text supports it. No invented lessons. Never include secrets, client code or file paths.',
+  '',
+  'Self-check before answering: for each global entry, delete the subject words from the session in your head. Does the rule',
+  'still say something useful about thinking or working? If not, rewrite it or make it a goal entry.',
+  '',
+  'Limits: title <= 90 chars, body <= 300 chars, applies <= 240 chars.',
+  'Return ONLY a JSON array (no prose):',
+  '[{"rootCause":"why the agent failed, domain-free","updateId":null,"supersedes":[],"caseIds":[1],"scope":"global|goal|project",' +
+    '"goalId":null,"kind":"rule|gotcha","title":"...","body":"...","applies":"example in domain A; example in domain B",' +
+    '"doesNotApply":"...","triggers":{"keywords":[],"always":false}}]',
+];
+
+export function buildDistillPrompt(cases = [], existingItems = [], { goalTitles = {}, priorItemIds = [] } = {}) {
   if (!Array.isArray(cases) || cases.length === 0) {
     return '';
   }
-  const lines = [
-    'Distill the following user correction cases into compact, reusable Relie brain entries.',
-    'Rules:',
-    '- Group repeated mistakes into 1 concise rule, gotcha, or deterministic check.',
-    '- If a case reinforces or refines an existing brain item below, set `"updateId": <id>` to improve it instead of creating a duplicate.',
-    '- Keep each title <= 100 chars and body <= 240 chars.',
-    '- Include a one-line `applies` example, optional `doesNotApply`, and `triggers: {"keywords": [...]}` so it fires only when relevant.',
-    '- Never include client code, secrets, or session-specific file paths.',
-    '- Include `"caseIds": [1, 2]` listing the exact Case # IDs that support each entry.',
-    '- Return ONLY a valid JSON array (no extra prose): `[{"updateId":null,"caseIds":[1],"kind":"rule|gotcha|check","title":"...","body":"...","applies":"...","doesNotApply":"...","triggers":{"keywords":[]}}]`',
-  ];
+  const lines = [...DISTILL_INSTRUCTIONS];
 
+  const prior = new Set((Array.isArray(priorItemIds) ? priorItemIds : []).map(Number));
   if (Array.isArray(existingItems) && existingItems.length > 0) {
-    lines.push('', 'Existing approved brain items (update via updateId if overlapping):');
-    for (const item of existingItems.slice(0, 40)) {
-      lines.push(`- [B#${item.id}] (${item.kind}) ${item.title}${item.body ? `: ${String(item.body).slice(0, 140)}` : ''}`);
+    lines.push('', 'Existing approved brain items (update via updateId, or list in supersedes):');
+    // Items learned earlier from these same cases go first so they are never cut by the cap.
+    const ordered = [...existingItems].sort((a, b) => Number(prior.has(Number(b.id))) - Number(prior.has(Number(a.id))));
+    for (const item of ordered.slice(0, 40)) {
+      const scope = item.goalId != null ? ` [goal:#${item.goalId}]` : item.loopId != null ? ` [loop:#${item.loopId}]` : ' [global]';
+      const tag = prior.has(Number(item.id)) ? ' [LEARNED EARLIER FROM THESE CASES]' : '';
+      lines.push(`- [B#${item.id}] (${item.kind})${scope}${tag} ${item.title}${item.body ? `: ${oneLine(item.body, 200)}` : ''}`);
+    }
+    if (prior.size > 0) {
+      lines.push(
+        'This is a RE-distillation. Items tagged LEARNED EARLIER came from these same cases, possibly with an older, shallower',
+        'method. For each one: if your entry states the same lesson, improve it via updateId (do not create a parallel copy); if',
+        'your entries cover it better or more generally, list it in supersedes. Do not re-emit a lesson that an existing item',
+        'already states well; leave it out.',
+      );
     }
   }
 
-  lines.push('', 'Correction cases:');
+  // Group cases per session so the model sees each conversation as one arc, in order.
+  const groups = new Map();
   for (const c of cases) {
-    lines.push(
-      `- Case #${c.id} [${c.category || 'steering'}, score=${c.signalScore ?? c.signal_score ?? 0}]: ` +
-        `Correction: "${String(c.correctionText ?? c.correction_text ?? '').slice(0, 260)}"` +
-        (c.replyNExcerpt ?? c.reply_n_excerpt
-          ? ` | Prior reply tail: "${String(c.replyNExcerpt ?? c.reply_n_excerpt).slice(0, 220)}"`
-          : ''),
-    );
+    const key = c.sessionId ?? c.session_id ?? `manual-${c.id}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(c);
+  }
+
+  lines.push('', 'Correction cases, grouped by session:');
+  for (const [key, group] of groups) {
+    group.sort((a, b) => Number(a.id) - Number(b.id));
+    const goalId = group.map((c) => c.goalId ?? c.goal_id).find((v) => v != null) ?? null;
+    const project = group.find((c) => c.project)?.project ?? null;
+    const goalTitle = goalId != null ? goalTitles[goalId] : null;
+    const header = [
+      String(key).startsWith('manual-') ? 'Manual case' : `Session ${key}`,
+      goalId != null ? `goal #${goalId}${goalTitle ? ` "${oneLine(goalTitle, 80)}"` : ''}` : null,
+      project ? `project ${project}` : null,
+    ].filter(Boolean).join(' · ');
+    lines.push('', `## ${header}`);
+    for (const c of group) {
+      const asked = c.promptNExcerpt ?? c.prompt_n_excerpt;
+      const reply = c.replyNExcerpt ?? c.reply_n_excerpt;
+      const correction = c.correctionText ?? c.correction_text ?? '';
+      lines.push(`### Case #${c.id} [${c.category || 'steering'}, signals: ${(c.reasons ?? []).join(', ') || 'n/a'}]`);
+      if (asked) lines.push(`User had asked: "${oneLine(asked, DISTILL_PROMPT_CHARS)}"`);
+      if (reply) lines.push(`Agent reply (tail): "${oneLine(reply, DISTILL_REPLY_CHARS)}"`);
+      lines.push(`User pushback (full): "${oneLine(correction, DISTILL_CORRECTION_CHARS)}"`);
+    }
   }
   return lines.join('\n');
+}
+
+function positiveIntList(raw) {
+  return Array.isArray(raw)
+    ? Array.from(new Set(raw.map(Number).filter((n) => Number.isInteger(n) && n > 0)))
+    : [];
 }
 
 /**
@@ -188,9 +266,13 @@ export function parseDistillResponse(rawText) {
     .filter((e) => e && typeof e === 'object' && typeof e.title === 'string' && e.title.trim())
     .map((e) => ({
       updateId: Number.isInteger(Number(e.updateId)) && Number(e.updateId) > 0 ? Number(e.updateId) : null,
-      caseIds: Array.isArray(e.caseIds)
-        ? Array.from(new Set(e.caseIds.map(Number).filter((n) => Number.isInteger(n) && n > 0)))
-        : [],
+      caseIds: positiveIntList(e.caseIds),
+      supersedes: positiveIntList(e.supersedes),
+      scope: ['global', 'goal', 'project'].includes(String(e.scope ?? '').trim().toLowerCase())
+        ? String(e.scope).trim().toLowerCase()
+        : null,
+      goalId: Number.isInteger(Number(e.goalId)) && Number(e.goalId) > 0 ? Number(e.goalId) : null,
+      rootCause: typeof e.rootCause === 'string' ? e.rootCause.trim().slice(0, 300) : '',
       kind: typeof e.kind === 'string' ? e.kind.trim().toLowerCase() : 'rule',
       title: e.title.trim().slice(0, 140),
       body: typeof e.body === 'string' ? e.body.trim().slice(0, 400) : '',
