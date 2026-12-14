@@ -36,9 +36,11 @@ import {
   deleteBrainCase,
   deleteBrainItem,
   ensureBrainSchema,
+  exportBrain,
   getBrainEffectivenessMetrics,
   getBrainItem,
   getTurnMetricsSummary,
+  importBrain,
   listBrainCases,
   listBrainItems,
   retireBrainItem,
@@ -508,6 +510,42 @@ export function createConfigRoutes({ db, workspace, runModel = null } = {}) {
           ? await redistill(db, { ...opts, goalId })
           : await runAutoDistill(db, { ...opts, limit });
         return { ok: true, result, ...buildBrainOverview() };
+      }
+
+      // POST /api/config/brain/export
+      if (verb === 'POST' && path === '/api/config/brain/export') {
+        if (!db) throw httpError(503, 'Database is required');
+        const values = normalizeBodyObject(body);
+        const rawScope =
+          values.scope == null || values.scope === '' ? 'global' : String(values.scope).trim().toLowerCase();
+        if (rawScope !== 'global' && rawScope !== 'all') {
+          throw httpError(400, `Invalid export scope: ${values.scope}`);
+        }
+        const payload = exportBrain(db, { scope: rawScope });
+        return { ok: true, payload, count: payload.entries.length };
+      }
+
+      // POST /api/config/brain/import
+      if (verb === 'POST' && path === '/api/config/brain/import') {
+        if (!db) throw httpError(503, 'Database is required');
+        const values = normalizeBodyObject(body);
+        if (values.payload == null) {
+          throw httpError(400, 'Invalid brain export payload: payload is required');
+        }
+        const dryRun = values.dryRun === true;
+        let result;
+        try {
+          result = importBrain(db, values.payload, { dryRun });
+        } catch (err) {
+          if (
+            err instanceof SyntaxError ||
+            /Invalid brain export payload|Unsupported brain export schemaVersion/i.test(String(err?.message ?? ''))
+          ) {
+            throw httpError(400, err.message);
+          }
+          throw err;
+        }
+        return dryRun ? { ok: true, ...result } : { ok: true, ...result, ...buildBrainOverview() };
       }
 
       // POST /api/config/brain/items/:id/approve
