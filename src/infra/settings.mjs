@@ -284,9 +284,18 @@ export const DEFAULT_RETRO_SETTINGS = Object.freeze({
 });
 
 function positiveIntSetting(value, fallback) {
-  if (value === null || value === undefined || value === '') return fallback;
+  if (typeof value !== 'number' && typeof value !== 'string') return fallback;
+  if (typeof value === 'string' && value.trim() === '') return fallback;
   const n = Number(value);
   return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+}
+
+/**
+ * Reads `maxParallelGoals` from `<workspace>/settings.json`,
+ * returning an integer clamped to 1..8 (1 when missing or invalid).
+ */
+export function readMaxParallelGoals(workspace) {
+  return Math.min(8, positiveIntSetting(readWorkspaceSettings(workspace).maxParallelGoals, 1));
 }
 
 /**
