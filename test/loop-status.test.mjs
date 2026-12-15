@@ -78,6 +78,30 @@ describe('readWorkerStatus', () => {
         nextTickAt: '2026-12-09T02:00:15Z',
       });
 
+      // Worker-published active entries (`sessionId`, `since`) also normalize cleanly.
+      writeFileSync(
+        join(dir, 'worker-state.json'),
+        JSON.stringify({
+          pid: 42,
+          current: 12,
+          active: [
+            { goalId: 12, phase: 'coordinator', sessionId: 's12', since: '2026-12-09T01:59:59Z' },
+          ],
+          nextTickAt: '2026-12-09T02:00:20Z',
+        }),
+      );
+      assert.deepEqual(readWorkerStatus(ws, { now: NOW, isAlive: () => true }), {
+        alive: true,
+        current: 12,
+        phase: 'coordinator',
+        phaseSessionId: 's12',
+        phaseSince: '2026-12-09T01:59:59Z',
+        active: [
+          { goalId: 12, phase: 'coordinator', phaseSessionId: 's12', phaseSince: '2026-12-09T01:59:59Z' },
+        ],
+        nextTickAt: '2026-12-09T02:00:20Z',
+      });
+
       // Explicit empty active array overrides stale legacy current.
       writeFileSync(
         join(dir, 'worker-state.json'),

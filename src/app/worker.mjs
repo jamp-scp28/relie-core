@@ -28,7 +28,7 @@ import { getGoalLoop, getLoopTemplate, patchGoalLoopState, updateGoalLoopState }
 import { ensureMemoriesSchema, listMemories } from '../infra/db/memories.mjs';
 import { ensurePlaybookSchema, listEntries } from '../infra/db/playbook.mjs';
 import { getSession, getTurns, listGoalSessions, setStatus as setSessionStatus } from '../infra/db/sessions.mjs';
-import { readRetroSettings, readWorkspaceSettings } from '../infra/settings.mjs';
+import { readMaxParallelGoals, readRetroSettings, readWorkspaceSettings } from '../infra/settings.mjs';
 import { runPluginTool } from '../infra/plugin-tools.mjs';
 import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import { planGoals } from './autopilot.mjs';
@@ -46,7 +46,8 @@ import {
   settleLoopLedger,
 } from './loop-ledger.mjs';
 import { batchLaunchRequest } from './views/batch.mjs';
-import { workerWakePath } from '../infra/worker-wake.mjs';
+import { createLaneScheduler, goalLaneKeys } from './worker-lanes.mjs';
+import { touchWorkerWake, workerWakePath } from '../infra/worker-wake.mjs';
 
 const DEFAULT_TICK_MS = 30_000;
 const DEFAULT_RETRO_AUTO_MS = 5 * 60_000;
@@ -678,11 +679,12 @@ function applyGoalJobSignalAndSideEffects(
   return applied;
 }
 
-function reconcileGoalLoops(db, { runner, stdout, now }) {
+function reconcileGoalLoops(db, { runner, stdout, now, lanes = null }) {
   const goalIds = listOpenGoalsWithLoop(db);
   const nowSec = Math.floor(now() / 1000);
 
   for (const goalId of goalIds) {
+    if (lanes?.has?.(goalId)) continue;
     const goal = getGoal(db, goalId);
     const { loop, template } = loadLoopForGoal(db, goalId);
     if (!goal || !loop) continue;
@@ -1193,9 +1195,10 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
 
 /**
  * Runs the unattended background worker loop (or a single tick when `once: true`).
- * Processes one session at a time across `planGoals` and `dueRunnableJobs`,
- * reserving a slot for due jobs after each goal step so neither goals nor jobs
- * can starve the other, and skipping ticks whenever Relie Desktop is `reachable()`.
+ * When `maxParallelGoals === 1`, processes one session at a time across `planGoals` and
+ * `dueRunnableJobs`. When `maxParallelGoals > 1`, runs non-conflicting goal plans concurrently
+ * in bounded lanes alongside a separate `'jobs'` lane. Always skips ticks whenever Relie
+ * Desktop is `reachable()`.
  */
 export async function runWorker({
   db,
@@ -1207,6 +1210,7 @@ export async function runWorker({
   retroAutoMs = DEFAULT_RETRO_AUTO_MS,
   staleLockMs = DEFAULT_STALE_LOCK_MS,
   maxStepsPerGoal = DEFAULT_MAX_STEPS_PER_GOAL,
+  maxParallelGoals = readMaxParallelGoals(workspace),
   whenIdleOpts = {},
   runner = null,
   env = process.env,
@@ -1240,6 +1244,23 @@ export async function runWorker({
     unattended: { allowCommand: isRoutineCommand, ...(allowAgy ? { allowAgy } : {}) },
   });
 
+  const parsedMaxParallel = Number(maxParallelGoals);
+  const parallelCap =
+    Number.isFinite(parsedMaxParallel) && parsedMaxParallel >= 1
+      ? Math.floor(parsedMaxParallel)
+      : 1;
+  const laneMode = parallelCap > 1;
+  const goalLanes = createLaneScheduler({ max: parallelCap });
+  const jobLanes = createLaneScheduler({ max: 1 });
+  const settleAllLanes = async (ms) => {
+    const [goalsOk, jobsOk] = await Promise.all([
+      goalLanes.settleAll(ms),
+      jobLanes.settleAll(ms),
+    ]);
+    return goalsOk && jobsOk;
+  };
+  let wakeSeq = 0;
+
   const stepsByGoal = new Map();
   const cappedGoals = new Set();
   let jobsRun = 0;
@@ -1249,11 +1270,27 @@ export async function runWorker({
   let lastRetroAutoAt = null;
   const resumeSeen = new Map();
   const errors = {};
-  const status = { pid, desktop: false, current: null };
+  const activeGoals = new Map();
+  const status = {
+    pid,
+    desktop: false,
+    current: null,
+    phase: null,
+    phaseSessionId: null,
+    phaseSince: null,
+    active: [],
+  };
 
   // Read by the UI (loop-status.mjs) to explain what the worker is doing.
   const publish = (patch = {}) => {
     Object.assign(status, patch);
+    const active = [...activeGoals.values()].map((entry) => ({ ...entry }));
+    const head = active[0] ?? null;
+    status.active = active;
+    status.current = head ? head.goalId : null;
+    status.phase = head ? head.phase : null;
+    status.phaseSessionId = head ? head.sessionId : null;
+    status.phaseSince = head ? head.since : null;
     if (!workspace) return;
     try {
       writeFileSync(
@@ -1262,6 +1299,22 @@ export async function runWorker({
       );
     } catch {
       // Status is informational; never stop the worker over it.
+    }
+  };
+
+  const setGoalPhase = (goalId, phase, sessionId = null) => {
+    activeGoals.set(goalId, {
+      goalId,
+      phase,
+      sessionId: sessionId ?? null,
+      since: new Date(now()).toISOString(),
+    });
+    publish();
+  };
+
+  const clearGoalPhase = (goalId) => {
+    if (activeGoals.delete(goalId)) {
+      publish();
     }
   };
 
@@ -1330,6 +1383,7 @@ export async function runWorker({
 
     for (const { goalId, loop, resumeAfter } of items) {
       if (signal?.aborted) break;
+      if (laneMode && goalLanes.has(goalId)) continue;
       const sid = resumeAfter.sessionId.trim();
       const session = getSession(db, sid);
 
@@ -1386,32 +1440,14 @@ export async function runWorker({
     }
   };
 
-  const runNextGoalStep = async () => {
-    const waitingSessions = new Set(
-      workspace ? listPendingApprovals(workspace).map((a) => a.sessionId) : [],
-    );
-    const plans = planGoals(db, { waiting: (sid) => waitingSessions.has(sid), allowAgy });
-
-    for (const plan of plans) {
-      if (signal?.aborted) return false;
-      if (plan.type === 'pause' && Array.isArray(plan.stops)) {
-        notePlannerStops(plan.goalId, plan.stops);
-      }
-      if (plan.type !== 'run' && plan.type !== 'batch') continue;
-      noteResume(plan.goalId);
-      const count = stepsByGoal.get(plan.goalId) ?? 0;
-      if (count >= maxStepsPerGoal) {
-        if (!cappedGoals.has(plan.goalId)) {
-          cappedGoals.add(plan.goalId);
-          writeLog(stdout, `worker: goal #${plan.goalId} reached max ${maxStepsPerGoal} steps for this run`);
-          publish();
-        }
-        continue;
-      }
-
-      stepsByGoal.set(plan.goalId, count + 1);
-      delete errors[plan.goalId];
-      publish({ current: plan.goalId, phase: plan.type === 'batch' ? 'batch' : plan.proposalId != null ? 'step' : 'coordinator', phaseSessionId: null, phaseSince: new Date(now()).toISOString() });
+  const runGoalPlan = async (plan) => {
+    const count = stepsByGoal.get(plan.goalId) ?? 0;
+    stepsByGoal.set(plan.goalId, count + 1);
+    delete errors[plan.goalId];
+    const initialPhase =
+      plan.type === 'batch' ? 'batch' : plan.proposalId != null ? 'step' : 'coordinator';
+    setGoalPhase(plan.goalId, initialPhase, null);
+    try {
       if (plan.type === 'batch') {
         try {
           await launchLoopBatch({ db, api, goalId: plan.goalId, planSessionId: plan.planSessionId, stdout });
@@ -1430,7 +1466,7 @@ export async function runWorker({
             });
           }
         }
-        return true;
+        return;
       }
       if (plan.proposalId != null) {
         writeLog(stdout, `worker: running goal #${plan.goalId} proposal #${plan.proposalId} (step ${count + 1}/${maxStepsPerGoal})`);
@@ -1440,13 +1476,16 @@ export async function runWorker({
         try {
           const approved = await api.approveProposal(plan.proposalId);
           stepSessionId = approved?.id ?? approved?.session ?? null;
+          if (stepSessionId) {
+            setGoalPhase(plan.goalId, 'step', stepSessionId);
+          }
         } catch (err) {
           failed = true;
           failReason = err?.message ?? String(err);
           writeLog(stdout, `worker: proposal #${plan.proposalId} failed: ${failReason}`);
         }
         await waitFor(api, [stepSessionId], { whenIdleOpts, signal, runner });
-        if (signal?.aborted) return true;
+        if (signal?.aborted) return;
         const { loop } = loadLoopForGoal(db, plan.goalId);
         if (loop) {
           const latest = listGoalSessions(db, plan.goalId, { includeClosed: false })[0];
@@ -1468,7 +1507,7 @@ export async function runWorker({
             });
           }
         }
-        return true;
+        return;
       }
 
       writeLog(stdout, `worker: running coordinator for goal #${plan.goalId} (step ${count + 1}/${maxStepsPerGoal})`);
@@ -1476,13 +1515,63 @@ export async function runWorker({
         db, api, goalId: plan.goalId, engine: workerEngine,
         whenIdleOpts, runner, stdout, signal, now,
         onError: (msg) => { errors[plan.goalId] = msg; },
-        onPhase: (phase, sessionId) =>
-          publish({ current: plan.goalId, phase, phaseSessionId: sessionId ?? null, phaseSince: new Date(now()).toISOString() }),
+        onPhase: (phase, sessionId) => setGoalPhase(plan.goalId, phase, sessionId ?? null),
       });
-      return true;
+    } finally {
+      clearGoalPhase(plan.goalId);
+    }
+  };
+
+  const runNextGoalStep = async () => {
+    const waitingSessions = new Set(
+      workspace ? listPendingApprovals(workspace).map((a) => a.sessionId) : [],
+    );
+    const plans = planGoals(db, { waiting: (sid) => waitingSessions.has(sid), allowAgy });
+    let startedAny = false;
+
+    for (const plan of plans) {
+      if (signal?.aborted) return startedAny;
+      if (laneMode && goalLanes.has(plan.goalId)) continue;
+      if (plan.type === 'pause' && Array.isArray(plan.stops)) {
+        notePlannerStops(plan.goalId, plan.stops);
+      }
+      if (plan.type !== 'run' && plan.type !== 'batch') continue;
+      noteResume(plan.goalId);
+      const count = stepsByGoal.get(plan.goalId) ?? 0;
+      if (count >= maxStepsPerGoal) {
+        if (!cappedGoals.has(plan.goalId)) {
+          cappedGoals.add(plan.goalId);
+          writeLog(stdout, `worker: goal #${plan.goalId} reached max ${maxStepsPerGoal} steps for this run`);
+          publish();
+        }
+        continue;
+      }
+
+      if (!laneMode) {
+        await runGoalPlan(plan);
+        return true;
+      }
+
+      const keys = goalLaneKeys(db, plan.goalId);
+      if (!goalLanes.canStart(plan.goalId, keys)) continue;
+      const started = goalLanes.start(plan.goalId, keys, async () => {
+        try {
+          await runGoalPlan(plan);
+        } catch (err) {
+          const msg = err?.message ?? String(err);
+          errors[plan.goalId] = msg;
+          writeLog(stdout, `worker: goal #${plan.goalId} lane failed: ${msg}`);
+        } finally {
+          wakeSeq += 1;
+          touchWorkerWake(workspace);
+        }
+      });
+      if (started) {
+        startedAny = true;
+      }
     }
 
-    return false;
+    return startedAny;
   };
 
   const maybeApplyGoalJobSignal = (jobId, jobName, output, sessionId = null) => {
@@ -1493,7 +1582,7 @@ export async function runWorker({
       goalId = null;
     }
     if (goalId == null) return;
-    if (hasRunningStepSession(db, goalId, runner)) return;
+    if ((laneMode && goalLanes.has(goalId)) || hasRunningStepSession(db, goalId, runner)) return;
     const parsedSignal = parseGoalSignal(output);
     if (!parsedSignal) return;
     const { loop, template } = loadLoopForGoal(db, goalId);
@@ -1583,6 +1672,23 @@ export async function runWorker({
     return ran > 0;
   };
 
+  const startDueJobsLane = () => {
+    if (jobLanes.has('jobs')) return false;
+    const due = dueRunnableJobs(db, Math.floor(now() / 1000));
+    if (due.length === 0) return false;
+    if (!jobLanes.canStart('jobs', ['jobs'])) return false;
+    return jobLanes.start('jobs', ['jobs'], async () => {
+      try {
+        await runDueJobs();
+      } catch (err) {
+        writeLog(stdout, `worker: jobs lane failed: ${err?.message ?? err}`);
+      } finally {
+        wakeSeq += 1;
+        touchWorkerWake(workspace);
+      }
+    });
+  };
+
   // Rate-limited: retros are slow to start, so the next check can wait.
   const maybeRunRetroAutomation = async () => {
     const t = now();
@@ -1607,13 +1713,13 @@ export async function runWorker({
       lock.refresh();
 
       const desktop = await desktopApi.reachable();
-      publish({ desktop, current: null });
+      publish({ desktop });
       if (desktop) {
         writeLog(stdout, 'worker: Desktop is reachable; skipping tick');
         return false;
       }
 
-      if (runner?.busy?.()) {
+      if (!laneMode && runner?.busy?.()) {
         writeLog(stdout, 'worker: runner is busy; skipping tick');
         return false;
       }
@@ -1621,8 +1727,16 @@ export async function runWorker({
       recoverInterruptedSessions();
       const resumed = (await processResumeAfter()) > 0;
       if (signal?.aborted) return false;
-      reconcileGoalLoops(db, { runner, stdout, now });
+      reconcileGoalLoops(db, { runner, stdout, now, lanes: laneMode ? goalLanes : null });
       await maybeRunRetroAutomation();
+
+      if (laneMode) {
+        const startedGoals = await runNextGoalStep();
+        const startedJobs = startDueJobsLane();
+        if (startedGoals) lastTurnKind = 'goal';
+        else if (startedJobs) lastTurnKind = 'job';
+        return startedGoals || startedJobs || resumed;
+      }
 
       // Reserve a slot for due jobs after a goal step so neither goals nor jobs can starve the other.
       if (lastTurnKind === 'goal') {
@@ -1651,9 +1765,31 @@ export async function runWorker({
     }
   };
 
+  const settleBeforeExit = () => {
+    if (!laneMode) return Promise.resolve(true);
+    if (!signal) return settleAllLanes();
+    if (signal.aborted) return settleAllLanes(5000);
+    return new Promise((resolve) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        settleAllLanes(5000).then(resolve);
+      };
+      signal.addEventListener?.('abort', onAbort, { once: true });
+      settleAllLanes().then((res) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener?.('abort', onAbort);
+        resolve(res);
+      });
+    });
+  };
+
   try {
     if (once) {
       await runTick();
+      await settleBeforeExit();
       await api.whenIdle(whenIdleOpts);
       // Warm pooled ACP clients (agy) are child processes: close them, or `worker --once` never exits.
       api.shutdown?.();
@@ -1663,6 +1799,7 @@ export async function runWorker({
     const wakePath = workspace ? workerWakePath(workspace) : null;
     while (!signal?.aborted) {
       let didWork = false;
+      const seqBeforeTick = wakeSeq;
       try {
         didWork = (await runTick()) === true;
       } catch (err) {
@@ -1673,16 +1810,20 @@ export async function runWorker({
       }
       if (signal?.aborted) break;
       // Work usually leads to more work (the next loop step), so check again almost at once.
-      const waitMs = didWork
-        ? Math.min(BUSY_TICK_MS, tickMs)
-        : resumeAfterPending
-          ? Math.min(RESUME_AFTER_POLL_MS, tickMs)
-          : tickMs;
-      publish({ current: null, phase: null, phaseSessionId: null, phaseSince: null, nextTickAt: new Date(now() + waitMs).toISOString() });
+      const waitMs =
+        didWork || (laneMode && wakeSeq !== seqBeforeTick)
+          ? Math.min(BUSY_TICK_MS, tickMs)
+          : resumeAfterPending
+            ? Math.min(RESUME_AFTER_POLL_MS, tickMs)
+            : tickMs;
+      publish({ nextTickAt: new Date(now() + waitMs).toISOString() });
       await sleepUntilWake(waitMs, signal, wakePath);
     }
     return { acquired: true, stepsByGoal, jobsRun };
   } finally {
+    if (laneMode) {
+      await settleAllLanes(5000);
+    }
     clearInterval(heartbeatTimer);
     signal?.removeEventListener?.('abort', stopAgents);
     lock.release();

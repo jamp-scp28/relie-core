@@ -72,8 +72,8 @@ function normalizeActive(state) {
     .map((entry) => ({
       goalId: entry.goalId,
       phase: entry.phase ?? null,
-      phaseSessionId: entry.phaseSessionId ?? null,
-      phaseSince: entry.phaseSince ?? null,
+      phaseSessionId: entry.phaseSessionId ?? entry.sessionId ?? null,
+      phaseSince: entry.phaseSince ?? entry.since ?? null,
     }));
 }
 
