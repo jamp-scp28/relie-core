@@ -10,6 +10,7 @@
 import { estimateTokens, tokenizeText } from './nlp.mjs';
 
 export const DEFAULT_BRAIN_TOKEN_BUDGET = 600;
+export const DEFAULT_SCOPED_TOKEN_BUDGET = 1500;
 export const DEFAULT_MAX_TRIGGERED = 4;
 
 const APPROVED_STATUSES = new Set(['active', 'approved']);
@@ -86,12 +87,12 @@ function scopeMatches(entry, ctx) {
     }
   }
 
-  if (entry.stepKey) return { matched: true, tier: 'scoped', bonus: 0.65, reason: 'scope:step' };
-  if (entry.goalId != null) return { matched: true, tier: 'scoped', bonus: 0.6, reason: 'scope:goal' };
-  if (entry.loopId != null) return { matched: true, tier: 'scoped', bonus: 0.5, reason: 'scope:loop' };
-  if (entry.repo) return { matched: true, tier: 'scoped', bonus: 0.45, reason: 'scope:repo' };
-  if (entry.project) return { matched: true, tier: 'scoped', bonus: 0.35, reason: 'scope:project' };
-  return { matched: true, tier: 'global', bonus: 0.15, reason: 'scope:global' };
+  if (entry.stepKey) return { matched: true, tier: 'scoped', scopeRank: 0, bonus: 0.65, reason: 'scope:step' };
+  if (entry.goalId != null) return { matched: true, tier: 'scoped', scopeRank: 1, bonus: 0.6, reason: 'scope:goal' };
+  if (entry.loopId != null) return { matched: true, tier: 'scoped', scopeRank: 2, bonus: 0.5, reason: 'scope:loop' };
+  if (entry.repo) return { matched: true, tier: 'scoped', scopeRank: 3, bonus: 0.45, reason: 'scope:repo' };
+  if (entry.project) return { matched: true, tier: 'scoped', scopeRank: 4, bonus: 0.35, reason: 'scope:project' };
+  return { matched: true, tier: 'global', scopeRank: 5, bonus: 0.15, reason: 'scope:global' };
 }
 
 function matchDeterministicTriggers(triggers, queryText, promptTokens) {
@@ -139,7 +140,16 @@ function matchDeterministicTriggers(triggers, queryText, promptTokens) {
 export function decide(context = {}, candidates = [], opts = {}) {
   try {
     if (!Array.isArray(candidates) || candidates.length === 0) {
-      return { items: [], confidence: 0, stats: { evaluated: 0, skippedDedup: 0, budgetTokens: context.tokenBudget ?? DEFAULT_BRAIN_TOKEN_BUDGET } };
+      return {
+        items: [],
+        confidence: 0,
+        stats: {
+          evaluated: 0,
+          skippedDedup: 0,
+          budgetTokens: context.tokenBudget ?? DEFAULT_BRAIN_TOKEN_BUDGET,
+          scopedBudgetTokens: context.scopedTokenBudget ?? DEFAULT_SCOPED_TOKEN_BUDGET,
+        },
+      };
     }
 
     // Allow custom swappable detector override.
@@ -152,6 +162,10 @@ export function decide(context = {}, candidates = [], opts = {}) {
       Number.isFinite(context.tokenBudget) && context.tokenBudget > 0
         ? context.tokenBudget
         : DEFAULT_BRAIN_TOKEN_BUDGET;
+    const scopedTokenBudget =
+      Number.isFinite(context.scopedTokenBudget) && context.scopedTokenBudget > 0
+        ? context.scopedTokenBudget
+        : DEFAULT_SCOPED_TOKEN_BUDGET;
     const maxTriggered =
       Number.isFinite(context.maxTriggered) && context.maxTriggered > 0
         ? context.maxTriggered
@@ -237,6 +251,7 @@ export function decide(context = {}, candidates = [], opts = {}) {
         relevance: Number(rawRelevance.toFixed(4)),
         triggerReason: reasons.join(', ') || 'matched',
         tokenEst,
+        scopeRank: scope.scopeRank,
       };
 
       if (det.core) {
@@ -254,29 +269,30 @@ export function decide(context = {}, candidates = [], opts = {}) {
     }
 
     const byScoreDesc = (a, b) => b.score - a.score || a.id - b.id;
+    const byScopeThenScore = (a, b) => a.scopeRank - b.scopeRank || b.score - a.score || a.id - b.id;
     coreItems.sort(byScoreDesc);
-    scopedItems.sort(byScoreDesc);
+    scopedItems.sort(byScopeThenScore);
     triggeredItems.sort(byScoreDesc);
 
     const selected = [];
-    let usedTokens = 0;
+    const used = { coreAndTriggered: 0, scoped: 0 };
     const seen = new Set();
 
-    const tryAdd = (item) => {
+    const tryAdd = (item, budget, bucket) => {
       if (seen.has(item.id)) return false;
-      if (usedTokens + item.tokenEst > tokenBudget && selected.length > 0) return false;
+      if (used[bucket] + item.tokenEst > budget && selected.length > 0) return false;
       seen.add(item.id);
       selected.push(item);
-      usedTokens += item.tokenEst;
+      used[bucket] += item.tokenEst;
       return true;
     };
 
-    for (const item of coreItems) tryAdd(item);
-    for (const item of scopedItems) tryAdd(item);
+    for (const item of coreItems) tryAdd(item, tokenBudget, 'coreAndTriggered');
+    for (const item of scopedItems) tryAdd(item, scopedTokenBudget, 'scoped');
     let trigCount = 0;
     for (const item of triggeredItems) {
       if (trigCount >= maxTriggered) break;
-      if (tryAdd(item)) trigCount += 1;
+      if (tryAdd(item, tokenBudget, 'coreAndTriggered')) trigCount += 1;
     }
 
     const confidence =
@@ -291,8 +307,10 @@ export function decide(context = {}, candidates = [], opts = {}) {
         evaluated: candidates.length,
         selected: selected.length,
         skippedDedup,
-        usedTokens,
+        usedTokens: used.coreAndTriggered + used.scoped,
+        usedScopedTokens: used.scoped,
         budgetTokens: tokenBudget,
+        scopedBudgetTokens: scopedTokenBudget,
       },
     };
   } catch (err) {
