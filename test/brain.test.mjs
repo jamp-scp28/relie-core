@@ -182,6 +182,88 @@ describe('brain/decide & assembler', () => {
     const metrics = measureTurnContextSources({ brain: note });
     assert.ok(metrics.totalTokens > 0);
   });
+
+  it('matches keyword/pathGlob triggers only against context.prompt, uses whole-word regex, and drops non-always items with does_not_apply overlap >= 0.5', () => {
+    const now = new Date('2026-12-12T12:00:00Z').toISOString();
+    const candidates = [
+      {
+        id: 101,
+        kind: 'rule',
+        status: 'approved',
+        title: 'CI workflow check',
+        body: 'Verify CI workflow before merging.',
+        triggers: { keywords: ['ci', 'node.js'] },
+        updatedAt: now,
+      },
+      {
+        id: 102,
+        kind: 'rule',
+        status: 'approved',
+        title: 'Migration path rule',
+        body: 'Check SQL migrations.',
+        triggers: { pathGlobs: ['src/infra/db/*'] },
+        updatedAt: now,
+      },
+      {
+        id: 103,
+        kind: 'rule',
+        status: 'approved',
+        title: 'iOS simulator rule',
+        body: 'Verify iOS simulator builds.',
+        doesNotApply: 'database sqlite schema migration',
+        triggers: { keywords: ['ios'] },
+        updatedAt: now,
+      },
+      {
+        id: 104,
+        kind: 'rule',
+        status: 'approved',
+        title: 'Always core rule with negative text',
+        body: 'Always keep this rule.',
+        doesNotApply: 'database sqlite schema migration',
+        triggers: { always: true },
+        updatedAt: now,
+      },
+    ];
+
+    // 1. Substring in prompt ("specific") must NOT match keyword "ci", and prevReplyTail must NOT trigger keyword/pathGlob.
+    const resNoMatch = decide(
+      {
+        prompt: 'Fix a specific bug in the parser',
+        prevReplyTail: 'Previously we ran ci on src/infra/db/schema.sql',
+      },
+      candidates,
+      { nowMs: Date.parse(now) },
+    );
+    const idsNoMatch = resNoMatch.items.map((i) => i.id);
+    assert.ok(!idsNoMatch.includes(101), '"ci" must not hit "specific" or prevReplyTail');
+    assert.ok(!idsNoMatch.includes(102), 'pathGlob must ignore prevReplyTail');
+    assert.ok(idsNoMatch.includes(104), 'always item should still be included');
+
+    // 2. Whole-word case-insensitive match in prompt ("CI" / "Node.js") and pathGlob in prompt SHOULD match.
+    const resMatch = decide(
+      {
+        prompt: 'Update CI and Node.js config for src/infra/db/brain.mjs',
+      },
+      candidates,
+      { nowMs: Date.parse(now) },
+    );
+    const idsMatch = resMatch.items.map((i) => i.id);
+    assert.ok(idsMatch.includes(101), 'whole-word case-insensitive "CI" should match');
+    assert.ok(idsMatch.includes(102), 'pathGlob in prompt should match');
+
+    // 3. Non-always item with does_not_apply overlap >= 0.5 is dropped even when keyword matches; always item is kept.
+    const resNegDrop = decide(
+      {
+        prompt: 'Run ios database sqlite schema migration',
+      },
+      candidates,
+      { nowMs: Date.parse(now) },
+    );
+    const idsNegDrop = resNegDrop.items.map((i) => i.id);
+    assert.ok(!idsNegDrop.includes(103), 'non-always item with does_not_apply overlap >= 0.5 must be dropped');
+    assert.ok(idsNegDrop.includes(104), 'always item must not be dropped by does_not_apply');
+  });
 });
 
 describe('brain/gates (Claude & agy deterministic checks)', () => {
