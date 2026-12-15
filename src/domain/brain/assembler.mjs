@@ -16,7 +16,7 @@ const KIND_LABELS = Object.freeze({
   check: 'check',
 });
 
-function oneLine(text, maxChars = 280) {
+function oneLine(text, maxChars = Infinity) {
   const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
   return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
 }
@@ -39,7 +39,7 @@ export function assembleBrainBlock(items = []) {
     if (Number.isInteger(id)) injectedIds.push(id);
     const kind = KIND_LABELS[item.kind] ?? item.kind ?? 'rule';
     const title = oneLine(item.title ?? '', 120);
-    const body = oneLine(item.body ?? '', 240);
+    const body = oneLine(item.body ?? '');
     const text = title && body && body !== title ? `${title}: ${body}` : title || body;
     if (!text) continue;
     lines.push(`- [B#${id}] (${kind}) ${text}`);
