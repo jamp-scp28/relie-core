@@ -16,6 +16,102 @@ describe('describeLoopActivity', () => {
     assert.equal(describeLoopActivity({ goal, detail, worker: { ...alive, current: 162, phase: 'batch' }, now: NOW }).text, 'Launching the batch…');
   });
 
+  it('prefers worker.active over legacy current and describes queued or busy multiple goals', () => {
+    const multi = {
+      ...alive,
+      current: 99,
+      phase: 'coordinator',
+      active: [
+        { goalId: 99, phase: 'coordinator' },
+        { goalId: 162, phase: 'step' },
+      ],
+    };
+    assert.deepEqual(describeLoopActivity({ goal, detail, worker: multi, now: NOW }), {
+      state: 'starting',
+      text: 'Starting the next step…',
+      busy: true,
+    });
+    assert.deepEqual(
+      describeLoopActivity({ goal: { ...goal, id: 99 }, detail, worker: multi, now: NOW }),
+      { state: 'thinking', text: 'Coordinator is choosing the next step…', busy: true },
+    );
+    assert.deepEqual(
+      describeLoopActivity({
+        goal,
+        detail,
+        worker: { ...alive, active: [{ goalId: 162, phase: 'batch' }] },
+        now: NOW,
+      }),
+      { state: 'starting', text: 'Launching the batch…', busy: true },
+    );
+
+    // Explicit empty active list takes precedence over stale legacy current.
+    assert.deepEqual(
+      describeLoopActivity({
+        goal,
+        detail,
+        worker: { ...alive, current: 162, phase: 'step', active: [] },
+        now: NOW,
+      }),
+      { state: 'waiting', text: "Waiting for the worker's next check", busy: false },
+    );
+
+    // Queued behind one or many active goals (with and without nextTickAt).
+    assert.deepEqual(
+      describeLoopActivity({
+        goal,
+        detail,
+        worker: { ...alive, active: [{ goalId: 100, phase: 'coordinator' }] },
+        now: NOW,
+      }),
+      { state: 'waiting', text: 'Queued behind goal #100', busy: false },
+    );
+    assert.deepEqual(
+      describeLoopActivity({
+        goal,
+        detail,
+        worker: { ...alive, active: [{ goalId: 100, phase: 'coordinator' }, { goalId: 101, phase: 'step' }] },
+        now: NOW,
+      }),
+      { state: 'waiting', text: 'Queued behind goals #100, #101', busy: false },
+    );
+    assert.deepEqual(
+      describeLoopActivity({
+        goal,
+        detail,
+        worker: {
+          ...alive,
+          active: [{ goalId: 100, phase: 'coordinator' }, { goalId: 101, phase: 'step' }],
+          nextTickAt: '2026-12-09T02:00:20Z',
+        },
+        now: NOW,
+      }),
+      {
+        state: 'waiting',
+        text: "Waiting for the worker's next check in ~20s (busy with goals #100, #101)",
+        busy: false,
+      },
+    );
+    assert.deepEqual(
+      describeLoopActivity({
+        goal,
+        detail,
+        worker: {
+          ...alive,
+          current: 100,
+          phase: 'coordinator',
+          nextTickAt: '2026-12-09T02:00:20Z',
+        },
+        now: NOW,
+      }),
+      {
+        state: 'waiting',
+        text: "Waiting for the worker's next check in ~20s (busy with goal #100)",
+        busy: false,
+      },
+    );
+  });
+
   it('shows the wait until the next worker check, and "starting" when it is imminent', () => {
     const waiting = describeLoopActivity({ goal, detail, worker: { ...alive, nextTickAt: '2026-12-09T02:00:20Z' }, now: NOW });
     assert.equal(waiting.state, 'waiting');
