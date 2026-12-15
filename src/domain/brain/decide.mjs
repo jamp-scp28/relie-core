@@ -94,7 +94,11 @@ function scopeMatches(entry, ctx) {
   return { matched: true, tier: 'global', bonus: 0.15, reason: 'scope:global' };
 }
 
-function matchDeterministicTriggers(triggers, queryText, promptTokens) {
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchDeterministicTriggers(triggers, promptText) {
   const reasons = [];
   let score = 0;
 
@@ -103,11 +107,11 @@ function matchDeterministicTriggers(triggers, queryText, promptTokens) {
   }
 
   if (Array.isArray(triggers.keywords) && triggers.keywords.length > 0) {
-    const lower = queryText.toLowerCase();
     for (const kw of triggers.keywords) {
       const k = String(kw ?? '').trim().toLowerCase();
       if (!k) continue;
-      if (lower.includes(k) || promptTokens.has(k)) {
+      const re = new RegExp(`\\b${escapeRegex(k)}\\b`, 'i');
+      if (re.test(promptText)) {
         score = Math.max(score, 0.75);
         reasons.push(`keyword:${k}`);
       }
@@ -115,7 +119,7 @@ function matchDeterministicTriggers(triggers, queryText, promptTokens) {
   }
 
   if (Array.isArray(triggers.pathGlobs) && triggers.pathGlobs.length > 0) {
-    const lower = queryText.toLowerCase();
+    const lower = promptText.toLowerCase();
     for (const g of triggers.pathGlobs) {
       const fragment = String(g ?? '').replace(/[*?]/g, '').trim().toLowerCase();
       if (fragment && lower.includes(fragment)) {
@@ -165,12 +169,12 @@ export function decide(context = {}, candidates = [], opts = {}) {
           : [],
     );
 
+    const promptText = String(context.prompt ?? '').trim();
     const queryText = [context.prompt ?? '', context.prevReplyTail ?? '']
       .map((s) => String(s).trim())
       .filter(Boolean)
       .join('\n');
     const queryTok = tokenizeText(queryText);
-    const queryTokenSet = new Set([...queryTok.tokens, ...queryTok.lemmas]);
     const ftsScores = opts.ftsScores instanceof Map ? opts.ftsScores : new Map();
 
     const coreItems = [];
@@ -193,7 +197,7 @@ export function decide(context = {}, candidates = [], opts = {}) {
       const scope = scopeMatches(raw, context);
       if (!scope.matched) continue;
 
-      const det = matchDeterministicTriggers(triggers, queryText, queryTokenSet);
+      const det = matchDeterministicTriggers(triggers, promptText);
       const reasons = [...det.reasons];
       if (scope.reason) reasons.push(scope.reason);
 
@@ -210,6 +214,7 @@ export function decide(context = {}, candidates = [], opts = {}) {
       if (raw.doesNotApply || raw.does_not_apply) {
         const negTok = tokenizeText(raw.doesNotApply ?? raw.does_not_apply);
         const negOverlap = jaccardOverlap(queryTok.lemmas, negTok.lemmas);
+        if (!det.core && negOverlap >= 0.5) continue;
         if (negOverlap >= 0.4) {
           negativePenalty = negOverlap * 0.6;
           reasons.push(`neg_penalty:${negOverlap.toFixed(2)}`);
