@@ -40,26 +40,90 @@ function pidAlive(pid) {
   }
 }
 
+function sameGoalId(a, b) {
+  if (a == null || b == null) return false;
+  if (a === b) return true;
+  const sa = String(a).trim();
+  const sb = String(b).trim();
+  if (!sa || !sb) return false;
+  const na = Number(sa);
+  const nb = Number(sb);
+  return Number.isFinite(na) && Number.isFinite(nb) && na === nb;
+}
+
+/** Normalizes active worker goals, preferring `state.active` over legacy `state.current`. */
+function normalizeActive(state) {
+  if (!state) return [];
+  const raw =
+    state.active ??
+    (state.current != null
+      ? [
+          {
+            goalId: state.current,
+            phase: state.phase ?? null,
+            phaseSessionId: state.phaseSessionId ?? null,
+            phaseSince: state.phaseSince ?? null,
+          },
+        ]
+      : []);
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((entry) => entry && entry.goalId != null)
+    .map((entry) => ({
+      goalId: entry.goalId,
+      phase: entry.phase ?? null,
+      phaseSessionId: entry.phaseSessionId ?? null,
+      phaseSince: entry.phaseSince ?? null,
+    }));
+}
+
+function formatBehindGoals(active) {
+  const ids = [];
+  for (const entry of active) {
+    if (!ids.some((id) => sameGoalId(id, entry.goalId))) ids.push(entry.goalId);
+  }
+  if (ids.length === 0) return '';
+  if (ids.length === 1) return ` behind goal #${ids[0]}`;
+  return ` behind goals ${ids.map((id) => `#${id}`).join(', ')}`;
+}
+
+function phaseText(phase) {
+  if (phase === 'step') return 'Running: starting the next loop step';
+  if (phase === 'batch') return 'Running: launching the batch';
+  return 'Running: coordinator is choosing the next step';
+}
+
 /**
- * What the worker is doing right now, for live UIs (relie-web's snapshot): which goal it is on, the
- * phase (`coordinator` choosing a step, `step` starting, `batch` launching) and when its next tick
- * is due. `alive: false` when no worker holds a fresh lock.
+ * What the worker is doing right now, for live UIs (relie-web's snapshot): which goals are active,
+ * each active goal's phase (`coordinator` choosing a step, `step` starting, `batch` launching),
+ * and when its next tick is due. `alive: false` when no worker holds a fresh lock.
  */
 export function readWorkerStatus(workspace, { now = Date.now(), isAlive = pidAlive } = {}) {
   if (!workspace) return null;
   const lock = readJson(join(workspace, '.relie-core', 'worker.lock'));
   if (!lock || now - Number(lock.heartbeatMs) > LOCK_FRESH_MS || !isAlive(lock.pid)) {
-    return { alive: false, current: null, phase: null, phaseSessionId: null, phaseSince: null, nextTickAt: null };
+    return {
+      alive: false,
+      current: null,
+      phase: null,
+      phaseSessionId: null,
+      phaseSince: null,
+      active: [],
+      nextTickAt: null,
+    };
   }
   const worker = readJson(join(workspace, '.relie-core', 'worker-state.json'));
   const state = worker?.pid === lock.pid ? worker : null;
+  const active = normalizeActive(state);
+  const head = active[0] ?? null;
   return {
     alive: true,
-    current: state?.current ?? null,
-    phase: state?.current != null ? (state?.phase ?? null) : null,
-    phaseSessionId: state?.current != null ? (state?.phaseSessionId ?? null) : null,
-    phaseSince: state?.current != null ? (state?.phaseSince ?? null) : null,
-    nextTickAt: state?.current == null ? (state?.nextTickAt ?? null) : null,
+    current: head?.goalId ?? null,
+    phase: head?.phase ?? null,
+    phaseSessionId: head?.phaseSessionId ?? null,
+    phaseSince: head?.phaseSince ?? null,
+    active,
+    nextTickAt: state?.nextTickAt ?? null,
   };
 }
 
@@ -92,14 +156,10 @@ export function loopStatus({ db, workspace, goal, now = Date.now(), isAlive = pi
     const worker = readJson(join(workspace, '.relie-core', 'worker-state.json'));
     const state = worker?.pid === lock.pid ? worker : null;
     if (running) return { state: 'running', text: `Running: session ${running.id.slice(0, 13)}` };
-    if (state?.current === goal.id) {
-      const text =
-        state.phase === 'step'
-          ? 'Running: starting the next loop step'
-          : state.phase === 'batch'
-            ? 'Running: launching the batch'
-            : 'Running: coordinator is choosing the next step';
-      return { state: 'running', text };
+    const active = normalizeActive(state);
+    const activeEntry = active.find((entry) => sameGoalId(entry.goalId, goal.id));
+    if (activeEntry) {
+      return { state: 'running', text: phaseText(activeEntry.phase) };
     }
     if (state?.desktop) return stopped('Relie Desktop is open, so this worker is standing by');
 
@@ -114,9 +174,9 @@ export function loopStatus({ db, workspace, goal, now = Date.now(), isAlive = pi
         ? { state: 'running', text: 'Waiting on a running session or batch' }
         : stopped('no loop attached and no approved next step (L attaches a loop)');
     }
-    if (state?.capped?.includes(goal.id)) return stopped('step limit reached for this worker; pause and resume');
+    if (state?.capped?.some((id) => sameGoalId(id, goal.id))) return stopped('step limit reached for this worker; pause and resume');
     const lastError = state?.errors?.[goal.id];
-    const behind = state?.current != null ? ` behind goal #${state.current}` : '';
+    const behind = formatBehindGoals(active);
     return { state: 'queued', text: `Queued${behind}: starts on a worker tick${lastError ? ` · last error: ${lastError}` : ''}` };
   } catch (err) {
     return stopped(`status unavailable (${err?.message ?? err})`);
