@@ -9,6 +9,7 @@ import {
   getConfigurableSettings,
   isBypassPermissionMode,
   normalizePermissionMode,
+  readMaxParallelGoals,
   readWorkspacePermissionMode,
   readWorkspaceSettings,
   writeWorkspaceSettings,
@@ -126,6 +127,39 @@ describe('workspace settings', () => {
       const res5 = runCli(['settings', 'set', '--worker-permission-mode', 'inherit'], { db, cwd: ws });
       assert.match(res5.output, /workerPermissionMode: inherit \(auto\)/);
       assert.equal(readWorkspaceSettings(ws).workerPermissionMode, '');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('reads maxParallelGoals clamped to 1..8 and defaults to 1 when missing or invalid', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'relie-settings-parallel-'));
+    try {
+      assert.equal(readMaxParallelGoals(null), 1);
+      assert.equal(readMaxParallelGoals(ws), 1);
+      writeFileSync(join(ws, 'settings.json'), JSON.stringify({}));
+      assert.equal(readMaxParallelGoals(ws), 1);
+
+      const cases = [
+        [0, 1],
+        [-3, 1],
+        ['3', 3],
+        [3, 3],
+        [3.7, 3],
+        [1, 1],
+        [8, 8],
+        [99, 8],
+        ['x', 1],
+        ['', 1],
+        ['Infinity', 1],
+        [null, 1],
+        [true, 1],
+        [[5], 1],
+      ];
+      for (const [value, expected] of cases) {
+        writeFileSync(join(ws, 'settings.json'), JSON.stringify({ maxParallelGoals: value }));
+        assert.equal(readMaxParallelGoals(ws), expected, `maxParallelGoals=${JSON.stringify(value)}`);
+      }
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }

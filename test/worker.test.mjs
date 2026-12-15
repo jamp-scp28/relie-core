@@ -8,6 +8,8 @@ import { addGoal, updateGoal } from '../src/infra/db/goals.mjs';
 import { addJob, getJob, updateJob } from '../src/infra/db/jobs.mjs';
 import { addTurn, createSession, setStatus } from '../src/infra/db/sessions.mjs';
 import { runWorker, waitFor } from '../src/app/worker.mjs';
+import { readWorkerStatus } from '../src/app/loop-status.mjs';
+import { workerWakePath } from '../src/infra/worker-wake.mjs';
 import { attachGoalLoop, createLoopTemplate, ensureLoopsSchema, getGoalLoop } from '../src/infra/db/loops.mjs';
 import { createStandaloneApi } from '../src/infra/standalone-api.mjs';
 
@@ -1442,6 +1444,408 @@ describe('app/worker waitFor session targeting', () => {
       );
       assert.equal(getJob(db, jobId).lastStatus, 'error');
     } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
+
+function setGoalSessionDirs(db, sessionId, dirs) {
+  db.prepare('UPDATE sessions SET dirs = ?1 WHERE id = ?2').run(JSON.stringify(dirs), sessionId);
+}
+
+describe('app/worker lane mode (maxParallelGoals > 1)', () => {
+  it('runs 2 goals with separate dirs concurrently', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace('relie-worker-lanes-');
+    try {
+      const g1 = seedAutopilotGoal(db, ['[Next] Alpha work'], { title: 'Alpha', sessionId: 's-alpha' });
+      const g2 = seedAutopilotGoal(db, ['[Next] Beta work'], { title: 'Beta', sessionId: 's-beta' });
+      setGoalSessionDirs(db, 's-alpha', ['C:\\repos\\alpha']);
+      setGoalSessionDirs(db, 's-beta', ['C:\\repos\\beta']);
+
+      let currentInSend = 0;
+      let resolveBoth = null;
+      const bothRunning = new Promise((resolve) => {
+        resolveBoth = resolve;
+      });
+      const gate = Promise.race([
+        bothRunning,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for concurrent goals')), 2000)),
+      ]);
+
+      const runner = makeFakeRunner({
+        delayMs: 5,
+        onSend: async ({ id }) => {
+          currentInSend += 1;
+          if (currentInSend >= 2) resolveBoth();
+          await gate;
+          setStatus(db, id, 'idle');
+        },
+      });
+
+      const res = await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        maxParallelGoals: 2,
+        runner,
+        whenIdleOpts: { pollMs: 2, settleMs: 10 },
+        stdout: { write: () => {} },
+      });
+
+      assert.equal(res.acquired, true);
+      assert.equal(runner.maxConcurrent, 2);
+      assert.equal(runner.sent.length, 2);
+      assert.equal(res.stepsByGoal.get(g1), 1);
+      assert.equal(res.stepsByGoal.get(g2), 1);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('serializes goals that share a directory', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace('relie-worker-shared-');
+    const ctrl = new AbortController();
+    const guard = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      const g1 = seedAutopilotGoal(db, ['[Next] Shared one'], { title: 'Shared 1', sessionId: 's-sh-1' });
+      const g2 = seedAutopilotGoal(db, ['[Next] Shared two'], { title: 'Shared 2', sessionId: 's-sh-2' });
+      setGoalSessionDirs(db, 's-sh-1', ['C:\\Repos\\Shared\\']);
+      setGoalSessionDirs(db, 's-sh-2', ['c:/repos/shared']);
+
+      const completed = [];
+      const runner = makeFakeRunner({
+        delayMs: 25,
+        onSend: async ({ id, prompt }) => {
+          completed.push(prompt);
+          setStatus(db, id, 'idle');
+          if (completed.length >= 2) {
+            ctrl.abort();
+          }
+        },
+      });
+
+      const res = await runWorker({
+        db,
+        workspace: ws,
+        once: false,
+        signal: ctrl.signal,
+        maxParallelGoals: 2,
+        tickMs: 5,
+        runner,
+        whenIdleOpts: { pollMs: 2, settleMs: 5 },
+        stdout: { write: () => {} },
+      });
+
+      assert.equal(res.acquired, true);
+      assert.equal(runner.maxConcurrent, 1);
+      assert.equal(runner.sent.length, 2);
+      assert.equal(res.stepsByGoal.get(g1), 1);
+      assert.equal(res.stepsByGoal.get(g2), 1);
+    } finally {
+      clearTimeout(guard);
+      ctrl.abort();
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces cap 2 with 3 goals using readMaxParallelGoals default from settings', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace('relie-worker-cap2-');
+    const ctrl = new AbortController();
+    const guard = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      writeFileSync(join(ws, 'settings.json'), JSON.stringify({ maxParallelGoals: 2 }));
+      const g1 = seedAutopilotGoal(db, ['[Next] Goal 1'], { title: 'G1', sessionId: 's-c1' });
+      const g2 = seedAutopilotGoal(db, ['[Next] Goal 2'], { title: 'G2', sessionId: 's-c2' });
+      const g3 = seedAutopilotGoal(db, ['[Next] Goal 3'], { title: 'G3', sessionId: 's-c3' });
+      setGoalSessionDirs(db, 's-c1', ['C:\\repos\\one']);
+      setGoalSessionDirs(db, 's-c2', ['C:\\repos\\two']);
+      setGoalSessionDirs(db, 's-c3', ['C:\\repos\\three']);
+
+      let firstWaveActive = 0;
+      let resolveFirstWave = null;
+      const firstWaveBothActive = new Promise((resolve) => {
+        resolveFirstWave = resolve;
+      });
+      const firstWaveGate = Promise.race([
+        firstWaveBothActive,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for cap 2 wave')), 2000)),
+      ]);
+
+      let finished = 0;
+      const runner = makeFakeRunner({
+        delayMs: 20,
+        onSend: async ({ id }) => {
+          firstWaveActive += 1;
+          if (firstWaveActive === 2) resolveFirstWave();
+          if (firstWaveActive <= 2) {
+            await firstWaveGate;
+          }
+          setStatus(db, id, 'idle');
+          finished += 1;
+          if (finished >= 3) {
+            ctrl.abort();
+          }
+        },
+      });
+
+      const res = await runWorker({
+        db,
+        workspace: ws,
+        once: false,
+        signal: ctrl.signal,
+        tickMs: 5,
+        runner,
+        whenIdleOpts: { pollMs: 2, settleMs: 5 },
+        stdout: { write: () => {} },
+      });
+
+      assert.equal(res.acquired, true);
+      assert.equal(runner.maxConcurrent, 2);
+      assert.equal(runner.sent.length, 3);
+      assert.equal(res.stepsByGoal.get(g1), 1);
+      assert.equal(res.stepsByGoal.get(g2), 1);
+      assert.equal(res.stepsByGoal.get(g3), 1);
+    } finally {
+      clearTimeout(guard);
+      ctrl.abort();
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('publishes active[] entries and current=first while goals run concurrently', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace('relie-worker-active-');
+    try {
+      const g1 = seedAutopilotGoal(db, ['[Next] Active 1'], { title: 'Active 1', sessionId: 's-act-1' });
+      const g2 = seedAutopilotGoal(db, ['[Next] Active 2'], { title: 'Active 2', sessionId: 's-act-2' });
+      setGoalSessionDirs(db, 's-act-1', ['C:\\repos\\act1']);
+      setGoalSessionDirs(db, 's-act-2', ['C:\\repos\\act2']);
+
+      let inFlight = 0;
+      let resolveBoth = null;
+      const bothInSend = new Promise((resolve) => {
+        resolveBoth = resolve;
+      });
+      const gate = Promise.race([
+        bothInSend,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for both active goals')), 2000)),
+      ]);
+
+      let snapshotState = null;
+      let snapshotStatus = null;
+      const runner = makeFakeRunner({
+        delayMs: 5,
+        onSend: async ({ id }) => {
+          inFlight += 1;
+          const isLeader = inFlight === 1;
+          if (inFlight >= 2) resolveBoth();
+          await gate;
+          // Allow the microtask after approveProposal() to publish each lane's step sessionId.
+          await new Promise((r) => setTimeout(r, 15));
+          if (isLeader) {
+            snapshotState = JSON.parse(readFileSync(join(ws, '.relie-core', 'worker-state.json'), 'utf8'));
+            snapshotStatus = readWorkerStatus(ws, { isAlive: () => true });
+          }
+          setStatus(db, id, 'idle');
+        },
+      });
+
+      await runWorker({
+        db,
+        workspace: ws,
+        once: true,
+        maxParallelGoals: 2,
+        runner,
+        whenIdleOpts: { pollMs: 2, settleMs: 10 },
+        stdout: { write: () => {} },
+      });
+
+      assert.ok(snapshotState, 'captured worker-state.json while both lanes were active');
+      assert.equal(snapshotState.active.length, 2);
+      assert.equal(snapshotState.current, snapshotState.active[0].goalId);
+      assert.deepEqual(
+        snapshotState.active.map((e) => e.goalId),
+        [g1, g2],
+      );
+      for (const entry of snapshotState.active) {
+        assert.equal(entry.phase, 'step');
+        assert.equal(typeof entry.sessionId, 'string');
+        assert.ok(entry.sessionId.length > 0);
+        assert.ok(Number.isFinite(Date.parse(entry.since)));
+      }
+
+      assert.equal(snapshotStatus.alive, true);
+      assert.equal(snapshotStatus.current, g1);
+      assert.equal(snapshotStatus.active.length, 2);
+      assert.equal(snapshotStatus.active[0].phaseSessionId, snapshotState.active[0].sessionId);
+      assert.equal(snapshotStatus.active[1].phaseSessionId, snapshotState.active[1].sessionId);
+
+      const finalState = JSON.parse(readFileSync(join(ws, '.relie-core', 'worker-state.json'), 'utf8'));
+      assert.deepEqual(finalState.active, []);
+      assert.equal(finalState.current, null);
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('runs jobs in a separate jobs lane concurrently with goals, skips reconcileGoalLoops for active lanes, and wakes via touchWorkerWake', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace('relie-worker-jobs-lane-');
+    const ctrl = new AbortController();
+    const guard = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      ensureLoopsSchema(db);
+      const tpl = createLoopTemplate(db, {
+        name: 'lane-reconcile-tpl',
+        steps: [{ id: 'work', prompt: 'Work' }],
+      });
+      const g1 = addGoal(db, { project: 'relie', title: 'Loop goal 1', doneWhen: 'done' });
+      updateGoal(db, g1, { autopilot: true });
+      attachGoalLoop(db, { goalId: g1, templateId: tpl.id });
+      createSession(db, { id: 's-lg1', title: 'LG1', engine: 'claude', project: 'relie', goalId: g1 });
+      setGoalSessionDirs(db, 's-lg1', ['C:\\repos\\shared-lane']);
+
+      const g2 = seedAutopilotGoal(db, ['[Next] Wait on shared lane'], {
+        title: 'Shared waiter',
+        sessionId: 's-lg2',
+      });
+      setGoalSessionDirs(db, 's-lg2', ['C:\\repos\\shared-lane']);
+
+      const jobId = addJob(db, {
+        name: 'lane-job',
+        kind: 'agent',
+        prompt: 'Run lane job',
+        everyMin: 15,
+        nextRunAt: 100,
+      });
+      updateJob(db, jobId, { approved: true });
+
+      const { addEvent } = await import('../src/infra/db/goals.mjs');
+      let coordRunCount = 0;
+      let jobOverlapWithGoal = false;
+      let sawG1UnpausedOnTick2 = false;
+      let coordDone = false;
+
+      const runner = makeFakeRunner({
+        delayMs: 15,
+        onSend: async ({ id, prompt }) => {
+          if (prompt.includes('You are the goal loop coordinator')) {
+            coordRunCount += 1;
+            // Insert a plan_deviation while g1's lane is still in flight; tick 2 must not reconcile g1 mid-lane.
+            addEvent(db, { goal: g1, kind: 'plan_deviation', data: 'Drifted while lane active' });
+            await new Promise((r) => setTimeout(r, 35));
+            sawG1UnpausedOnTick2 = getGoalLoop(db, g1).state?.paused !== true;
+            addTurn(db, {
+              session: id,
+              role: 'assistant',
+              text: '<loop-decision>{"action":"pause","step":0,"reason":"coord pause"}</loop-decision>',
+            });
+            coordDone = true;
+          } else if (prompt === 'Run lane job') {
+            if (!coordDone && runner.sessionIds().length >= 2) {
+              jobOverlapWithGoal = true;
+            }
+            addTurn(db, { session: id, role: 'assistant', text: 'job ok' });
+          } else {
+            // g2 ran after g1 finished
+            ctrl.abort();
+          }
+          setStatus(db, id, 'idle');
+        },
+      });
+
+      const res = await runWorker({
+        db,
+        workspace: ws,
+        once: false,
+        signal: ctrl.signal,
+        maxParallelGoals: 2,
+        tickMs: 5,
+        now: () => 2000 * 1000,
+        runner,
+        whenIdleOpts: { pollMs: 2, settleMs: 5 },
+        stdout: { write: () => {} },
+      });
+
+      assert.equal(res.acquired, true);
+      assert.equal(coordRunCount, 1);
+      assert.equal(sawG1UnpausedOnTick2, true, 'reconcileGoalLoops skipped g1 while its lane was in flight');
+      assert.equal(jobOverlapWithGoal, true, 'jobs lane ran concurrently with g1 lane');
+      assert.equal(res.jobsRun, 1);
+      assert.equal(res.stepsByGoal.get(g2), 1);
+      assert.equal(existsSync(workerWakePath(ws)), true, 'finishing lane touched worker-wake');
+      assert.equal(getJob(db, jobId).lastStatus, 'ok');
+    } finally {
+      clearTimeout(guard);
+      ctrl.abort();
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('runs settleAll(5000) before releasing worker.lock on abort', async () => {
+    const db = createFixture();
+    const ws = makeTempWorkspace('relie-worker-abort-settle-');
+    const ctrl = new AbortController();
+    const guard = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      seedAutopilotGoal(db, ['[Next] Slow proposal'], { title: 'Abort Settle', sessionId: 's-abort' });
+      const lockPath = join(ws, '.relie-core', 'worker.lock');
+
+      let markEntered = null;
+      const entered = new Promise((resolve) => {
+        markEntered = resolve;
+      });
+      let releaseProposal = null;
+      const proposalHold = new Promise((resolve) => {
+        releaseProposal = resolve;
+      });
+
+      const baseStandalone = createStandaloneApi;
+      const workerPromise = runWorker({
+        db,
+        workspace: ws,
+        once: false,
+        signal: ctrl.signal,
+        maxParallelGoals: 2,
+        tickMs: 5,
+        runner: makeFakeRunner({ delayMs: 5 }),
+        whenIdleOpts: { pollMs: 2, settleMs: 5 },
+        stdout: { write: () => {} },
+        createStandaloneApiImpl: (opts) => {
+          const inner = baseStandalone(opts);
+          return {
+            ...inner,
+            approveProposal: async (id) => {
+              markEntered();
+              await proposalHold;
+              return inner.approveProposal(id);
+            },
+          };
+        },
+      });
+
+      await entered;
+      ctrl.abort();
+      // Give the event loop a moment; lock must still be held while the lane is settling.
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(existsSync(lockPath), true, 'worker.lock stays held until in-flight lane settles');
+
+      releaseProposal();
+      const res = await workerPromise;
+      assert.equal(res.acquired, true);
+      assert.equal(existsSync(lockPath), false, 'worker.lock released after settleAll completes');
+    } finally {
+      clearTimeout(guard);
+      ctrl.abort();
       db.close();
       rmSync(ws, { recursive: true, force: true });
     }
