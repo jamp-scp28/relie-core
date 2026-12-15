@@ -103,7 +103,7 @@ import {
   deleteTask as deleteTaskDb,
   updateTask as updateTaskDb,
 } from './db/tasks.mjs';
-import { recordSessionOrigin } from './db/provenance.mjs';
+import { getSessionOrigins, recordSessionOrigin } from './db/provenance.mjs';
 import {
   createSession as createSessionDb,
   getSession,
@@ -854,22 +854,32 @@ export function createStandaloneApi({
       prevReplyTail = '';
     }
 
+    let sessionOrigin = null;
+    try {
+      sessionOrigin = getSessionOrigins(db, [id]).get(id)?.origin ?? null;
+    } catch {
+      sessionOrigin = null;
+    }
+
+    const skipBrainForOrigin = sessionOrigin === 'retro' || sessionOrigin === 'job';
     const resolvedBrainProject = project ?? (includeGoalContext ? goal?.project : null) ?? null;
     const allBrainRepos = [
       ...repos,
       ...(includeGoalContext && goal?.repo ? [goal.repo] : []),
     ];
-    const brainResult = assembleBrainForTurn(db, {
-      sessionId: id,
-      prompt,
-      prevReplyTail,
-      goal: includeGoalContext ? goal : null,
-      loop,
-      loopTemplate,
-      ledger,
-      project: resolvedBrainProject,
-      repos: allBrainRepos,
-    });
+    const brainResult = skipBrainForOrigin
+      ? { block: '', items: [], injectedIds: [], tokenEst: 0, confidence: 0 }
+      : assembleBrainForTurn(db, {
+          sessionId: id,
+          prompt,
+          prevReplyTail,
+          goal: includeGoalContext ? goal : null,
+          loop,
+          loopTemplate,
+          ledger,
+          project: resolvedBrainProject,
+          repos: allBrainRepos,
+        });
 
     const note = buildTurnNoteImpl({
       workspace,
@@ -1333,18 +1343,41 @@ export function createStandaloneApi({
         includeGoalContext: !existing.cliId,
       });
       const resolvedAuthor = author || (isUnattended ? 'system' : 'human');
+      let prevPrompt = '';
+      let prevReplyTail = '';
+      let prevTurnId = null;
+      let prevMaxTurnId = null;
       if (resolvedAuthor === 'human') {
-        let prevPrompt = '';
-        let prevReplyTail = '';
-        let prevTurnId = null;
         try {
           const turns = getTurns(db, id);
           if (Array.isArray(turns) && turns.length > 0) {
+            prevMaxTurnId = turns[turns.length - 1]?.id ?? null;
             const lastAssistant = [...turns].reverse().find((t) => t?.role === 'assistant');
             const lastUser = [...turns].reverse().find((t) => t?.role === 'user');
             prevTurnId = lastAssistant?.id ?? lastUser?.id ?? null;
             prevPrompt = String(lastUser?.text ?? lastUser?.prompt ?? '').slice(0, 600);
             prevReplyTail = String(lastAssistant?.text ?? lastAssistant?.reply ?? '').slice(-800);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      const opts = { dirs: resolved.dirs, author: resolvedAuthor };
+      if (queue != null) opts.queue = queue;
+      if (resolved.note) opts.note = resolved.note;
+      dispatchTurn(id, prompt, opts);
+      if (resolvedAuthor === 'human') {
+        let turnN1Id = null;
+        try {
+          const postTurns = getTurns(db, id);
+          if (Array.isArray(postTurns) && postTurns.length > 0) {
+            const newTurns = prevMaxTurnId == null
+              ? postTurns
+              : postTurns.filter((t) => Number(t.id) > Number(prevMaxTurnId));
+            const newUserTurn =
+              [...newTurns].reverse().find((t) => t?.role === 'user' && t.text === prompt) ??
+              [...newTurns].reverse().find((t) => t?.role === 'user');
+            turnN1Id = newUserTurn?.id ?? null;
           }
         } catch {
           // ignore
@@ -1358,13 +1391,10 @@ export function createStandaloneApi({
             goalId: existing.goalId ?? null,
             project: existing.project ?? null,
             turnNId: prevTurnId,
+            turnN1Id,
           });
         });
       }
-      const opts = { dirs: resolved.dirs, author: resolvedAuthor };
-      if (queue != null) opts.queue = queue;
-      if (resolved.note) opts.note = resolved.note;
-      dispatchTurn(id, prompt, opts);
       return { ok: true, id };
     },
 
