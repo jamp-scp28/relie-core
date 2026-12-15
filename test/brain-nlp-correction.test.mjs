@@ -16,6 +16,7 @@ describe('brain/nlp correction false-positive filtering', () => {
       'no, eso no es lo que te pedí',
       'stop, you are guessing, verify first',
       'mmm así no, hagalo bien desde cero',
+      "no, that's a hacky workaround",
     ];
 
     for (const prompt of mustFlag) {
@@ -34,6 +35,8 @@ describe('brain/nlp correction false-positive filtering', () => {
       'wait, also add the docs',
       'wait, and check the readme',
       'hazlo para el repo sin tocar los tests',
+      'use a workaround for the proxy',
+      'use X instead of Y',
     ];
 
     for (const prompt of mustNotFlag) {

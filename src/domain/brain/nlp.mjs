@@ -221,7 +221,7 @@ const CORRECTION_PATTERNS = [
     category: 'steering',
   },
   {
-    re: /\b(?:let'?s do it right|do it properly|do this properly|rethink|step back|from scratch|don'?t patch|stop patching|band-?aid|hacky|workaround|as[ií] no|h[aá]galo bien|hazlo bien|desde cero|no parche|no parches|mal hecho)\b/i,
+    re: /\b(?:rethink|step back|from scratch|don'?t patch|stop patching|band-?aid|hacky|as[ií] no|h[aá]galo bien|hazlo bien|desde cero|no parche|no parches|mal hecho)\b/i,
     weight: 0.55,
     reason: 'rethink_not_patch',
     category: 'patching_instead_of_rethinking',
@@ -239,7 +239,7 @@ const CORRECTION_PATTERNS = [
     category: 'building_before_validating',
   },
   {
-    re: /\b(?:that'?s not what i|not what i (?:asked|meant|wanted)|i (?:already )?told you|i said|you ignored|you forgot|why did you|instead of|mixing .* up|mix(?:ed|ing) up|confusing .* with|eso no es lo que|no es lo que (?:te |le )?ped[ií]|no ped[ií] eso|no dije eso|ya te dije|ya le dije|est[aá]s mezclando|est[aá] mezclando|confundiendo|te equivocaste|se equivoc[oó]|est[aá] mal)\b/i,
+    re: /\b(?:that'?s not what i|not what i (?:asked|meant|wanted)|i (?:already )?told you|i said|you ignored|you forgot|why did you|mixing .* up|mix(?:ed|ing) up|confusing .* with|eso no es lo que|no es lo que (?:te |le )?ped[ií]|no ped[ií] eso|no dije eso|ya te dije|ya le dije|est[aá]s mezclando|est[aá] mezclando|confundiendo|te equivocaste|se equivoc[oó]|est[aá] mal)\b/i,
     weight: 0.55,
     reason: 'misaligned_intent',
     category: 'model_mismatch',
@@ -283,6 +283,13 @@ const CORRECTION_PATTERNS = [
     re: /^\s*(?:(?:ok(?:ay)?|yeah|yes|sure|right|hmm+|mm+|fine|s[ií]|vale)[,.!\s]+)?(?:but|pero)\b/i,
     weight: 0.3,
     reason: 'contrastive_steer',
+    category: 'steering',
+  },
+  // Weak steering phrases that only indicate a correction when paired with a second signal.
+  {
+    re: /\b(?:workaround|do (?:it|this) properly|let'?s do it right|instead of)\b/i,
+    weight: 0.25,
+    reason: 'weak_steering_cue',
     category: 'steering',
   },
 ];
