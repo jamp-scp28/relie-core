@@ -32,6 +32,7 @@ import {
   listBrainCases,
   listBrainItems,
   listSessionInjectedIds,
+  recordBrainGateEvent,
   recordBrainInjections,
   retireBrainItem,
   recordTurnMetrics,
@@ -138,8 +139,7 @@ export function assembleBrainForTurn(
 
     const tpl = loopTemplate || loop?.template || null;
     const stepKey = loop ? resolveLoopStepKey({ loop, template: tpl, ledger }) : null;
-    const queryText = [prompt, prevReplyTail].filter(Boolean).join('\n');
-    const ftsScores = searchBrainFts(db, queryText, 30);
+    const ftsScores = searchBrainFts(db, prompt, 30);
     const alreadyInjectedIds = sessionId ? listSessionInjectedIds(db, sessionId) : [];
 
     const decision = decide(
@@ -259,7 +259,7 @@ export function captureCorrectionIfNeeded(
  */
 export function checkBrainGatesForTool(
   db,
-  { toolName = '', input = {}, command = null, goal = null, loop = null, ledger = null, goalFacts = null } = {},
+  { sessionId = null, toolName = '', input = {}, command = null, goal = null, loop = null, ledger = null, goalFacts = null } = {},
 ) {
   try {
     ensureCollapsedOnce(db);
@@ -274,7 +274,7 @@ export function checkBrainGatesForTool(
       if (c.project && goal?.project && c.project.toLowerCase() !== String(goal.project).toLowerCase()) return false;
       return true;
     });
-    return evaluateBrainGates({
+    const result = evaluateBrainGates({
       entries: scoped,
       toolName,
       input,
@@ -283,6 +283,20 @@ export function checkBrainGatesForTool(
       ledger,
       goalFacts,
     });
+    if (result?.blocked) {
+      try {
+        recordBrainGateEvent(db, {
+          sessionId,
+          itemId: result.entryId ?? null,
+          toolName,
+          blocked: true,
+          reason: result.reason ?? '',
+        });
+      } catch {
+        // fail-open: telemetry failure must not hinder gate evaluation
+      }
+    }
+    return result;
   } catch {
     return { blocked: false, reason: null, entryId: null };
   }
@@ -297,6 +311,7 @@ export function runBrainHook(db, { engine = 'claude', rawInput = {} } = {}) {
   try {
     if (normalized.event === 'gate') {
       const gate = checkBrainGatesForTool(db, {
+        sessionId: normalized.sessionId,
         toolName: normalized.toolName,
         input: normalized.toolInput,
       });

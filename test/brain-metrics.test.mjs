@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
+import { handleBrain } from '../src/api/cli/brain-commands.mjs';
+import { assembleBrainForTurn, checkBrainGatesForTool, runBrainHook } from '../src/app/brain.mjs';
 import { measureTurnContextSources } from '../src/domain/brain/assembler.mjs';
 import { estimateTokens } from '../src/domain/brain/nlp.mjs';
 import {
@@ -218,6 +220,138 @@ describe('getBrainEffectivenessMetrics baselineRate and lift', () => {
       assert.equal(eff.itemStats[0].correctionRate, 1);
       assert.equal(eff.itemStats[0].baselineRate, 0);
       assert.equal(eff.itemStats[0].lift, 0);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('assembleBrainForTurn FTS prompt-only query', () => {
+  it('builds the FTS query from prompt only and ignores prevReplyTail for FTS matching', () => {
+    const db = openMemDb();
+    try {
+      const item = addBrainItem(db, {
+        title: 'ZephyrMigration protocol',
+        body: 'Always snapshot before running zephyrmigration steps.',
+        kind: 'rule',
+        status: 'approved',
+      });
+
+      const fromReplyOnly = assembleBrainForTurn(db, {
+        sessionId: 'fts-sess-1',
+        prompt: 'Check status',
+        prevReplyTail: 'We finished zephyrmigration earlier.',
+      });
+      assert.equal(fromReplyOnly.items.some((i) => i.id === item.id), false);
+
+      const fromPrompt = assembleBrainForTurn(db, {
+        sessionId: 'fts-sess-2',
+        prompt: 'Run zephyrmigration now',
+        prevReplyTail: '',
+      });
+      assert.equal(fromPrompt.items.some((i) => i.id === item.id), true);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('checkBrainGatesForTool / runBrainHook gate logging', () => {
+  it('passes sessionId from runBrainHook and calls recordBrainGateEvent on every block', () => {
+    const db = openMemDb();
+    try {
+      const checkItem = addBrainItem(db, {
+        title: 'Block force push',
+        body: 'Never run git push --force',
+        kind: 'check',
+        status: 'approved',
+        triggers: { tools: ['Bash'], commandPattern: 'git\\s+push\\s+--force' },
+      });
+
+      const claudeDeny = runBrainHook(db, {
+        engine: 'claude',
+        rawInput: {
+          hook_event_name: 'PreToolUse',
+          session_id: 'claude-gate-sess',
+          tool_name: 'Bash',
+          tool_input: { command: 'git push --force origin main' },
+        },
+      });
+      assert.equal(claudeDeny.hookSpecificOutput?.permissionDecision, 'deny');
+
+      const agyAllow = runBrainHook(db, {
+        engine: 'agy',
+        rawInput: {
+          hook_event_name: 'PreToolUse',
+          conversationId: 'agy-gate-sess',
+          toolCall: { name: 'run_command', args: { CommandLine: 'git status' } },
+        },
+      });
+      assert.deepEqual(agyAllow, { decision: 'allow' });
+
+      const directBlock = checkBrainGatesForTool(db, {
+        sessionId: 'direct-gate-sess',
+        toolName: 'Bash',
+        input: { command: 'git push --force' },
+      });
+      assert.equal(directBlock.blocked, true);
+
+      const events = listBrainGateEvents(db);
+      assert.equal(events.length, 2);
+      assert.equal(events[0].sessionId, 'direct-gate-sess');
+      assert.equal(events[0].itemId, checkItem.id);
+      assert.equal(events[0].blocked, true);
+      assert.equal(events[1].sessionId, 'claude-gate-sess');
+      assert.equal(events[1].itemId, checkItem.id);
+      assert.equal(events[1].blocked, true);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('brain stats CLI output', () => {
+  it('prints per-rule lift and gate counts in text and json modes', async () => {
+    const db = openMemDb();
+    try {
+      const rule = addBrainItem(db, { title: 'Verify before edit', kind: 'rule', status: 'approved' });
+      const check = addBrainItem(db, {
+        title: 'Block force push',
+        kind: 'check',
+        status: 'approved',
+        triggers: { tools: ['Bash'], commandPattern: 'git\\s+push\\s+--force' },
+      });
+
+      recordTurnMetrics(db, { sessionId: 's1', totalTokens: 100, now: '2026-12-15T09:00:00.000Z' });
+      recordTurnMetrics(db, { sessionId: 's2', totalTokens: 100, now: '2026-12-15T09:05:00.000Z' });
+      recordBrainInjections(db, { sessionId: 's1', items: [rule], now: '2026-12-15T09:00:00.000Z' });
+      addBrainCase(db, { sessionId: 's2', correctionText: 'no, check first', now: '2026-12-15T09:06:00.000Z' });
+
+      checkBrainGatesForTool(db, {
+        sessionId: 's1',
+        toolName: 'Bash',
+        input: { command: 'git push --force' },
+      });
+      recordBrainGateEvent(db, {
+        sessionId: 's1',
+        itemId: check.id,
+        toolName: 'Bash',
+        blocked: false,
+        reason: 'allowed',
+      });
+
+      const textOut = await handleBrain(db, ['brain', 'stats'], {}, false);
+      assert.match(textOut, /Per-rule lift:/);
+      assert.match(textOut, new RegExp(`\\[B#${rule.id}\\] Verify before edit: lift \\+1 \\(rate=0, baseline=1, 0\\/1 corrected\\)`));
+      assert.match(textOut, /Gates: 1 blocked, 1 allowed \(2 total\)/);
+      assert.match(textOut, new RegExp(`\\[B#${check.id}\\] Block force push: 1 blocked / 2 total`));
+
+      const jsonOut = JSON.parse(await handleBrain(db, ['brain', 'stats'], {}, true));
+      assert.equal(jsonOut.gates.total, 2);
+      assert.equal(jsonOut.gates.blocked, 1);
+      assert.equal(jsonOut.gates.allowed, 1);
+      assert.equal(jsonOut.gates.byItem[0].itemId, check.id);
+      assert.equal(jsonOut.effectiveness.itemStats[0].lift, 1);
     } finally {
       db.close();
     }

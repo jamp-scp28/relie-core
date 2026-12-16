@@ -310,11 +310,46 @@ export async function handleBrain(db, positionals, values, json, ctx = {}) {
       const inboxCases = listBrainCases(db, { status: 'inbox', limit: 2000 }).length;
       const metrics = getTurnMetricsSummary(db, 100);
       const effectiveness = getBrainEffectivenessMetrics(db, 10);
+      const gateTotals = db
+        .prepare(
+          `SELECT
+             COUNT(*) AS total,
+             COALESCE(SUM(CASE WHEN blocked = 1 THEN 1 ELSE 0 END), 0) AS blocked,
+             COALESCE(SUM(CASE WHEN blocked = 0 THEN 1 ELSE 0 END), 0) AS allowed
+           FROM brain_gate_log`,
+        )
+        .get();
+      const gateByItem = db
+        .prepare(
+          `SELECT
+             g.item_id AS itemId,
+             i.title AS title,
+             COUNT(*) AS total,
+             COALESCE(SUM(CASE WHEN g.blocked = 1 THEN 1 ELSE 0 END), 0) AS blocked
+           FROM brain_gate_log g
+           LEFT JOIN brain_items i ON i.id = g.item_id
+           GROUP BY g.item_id, i.title
+           ORDER BY blocked DESC, total DESC, g.item_id ASC
+           LIMIT 10`,
+        )
+        .all();
+      const gates = {
+        total: Number(gateTotals?.total ?? 0),
+        blocked: Number(gateTotals?.blocked ?? 0),
+        allowed: Number(gateTotals?.allowed ?? 0),
+        byItem: gateByItem.map((r) => ({
+          itemId: r.itemId != null ? Number(r.itemId) : null,
+          title: r.title ?? null,
+          total: Number(r.total ?? 0),
+          blocked: Number(r.blocked ?? 0),
+        })),
+      };
       const summary = {
         items: { approved, inbox: inboxItems, retired },
         inboxCases,
         metrics,
         effectiveness,
+        gates,
       };
       if (json) return JSON.stringify(summary, null, 2) + '\n';
       const topLine =
@@ -327,12 +362,35 @@ export async function handleBrain(db, positionals, values, json, ctx = {}) {
               .join(', ') +
             '\n'
           : '';
+      const liftLines =
+        effectiveness.itemStats.length > 0
+          ? 'Per-rule lift:\n' +
+            effectiveness.itemStats
+              .map((s) => {
+                const sign = s.lift > 0 ? '+' : '';
+                return `  [B#${s.itemId}] ${s.title}: lift ${sign}${s.lift} (rate=${s.correctionRate}, baseline=${s.baselineRate}, ${s.correctedSessions}/${s.injectedSessions} corrected)`;
+              })
+              .join('\n') +
+            '\n'
+          : '';
+      const gatesLine =
+        `Gates: ${gates.blocked} blocked, ${gates.allowed} allowed (${gates.total} total)\n` +
+        (gates.byItem.length > 0
+          ? gates.byItem
+              .map((g) => {
+                const label = g.itemId != null ? `[B#${g.itemId}]${g.title ? ` ${g.title}` : ''}` : '[unattributed]';
+                return `  ${label}: ${g.blocked} blocked / ${g.total} total`;
+              })
+              .join('\n') + '\n'
+          : '');
       return (
         `Brain items: ${approved} approved, ${inboxItems} inbox, ${retired} retired\n` +
         `Correction inbox: ${inboxCases} pending case(s)\n` +
         `Turn metrics (last ${metrics.turns} turns): avg ${metrics.avgTotalTokens} tokens/turn, avg ${metrics.avgBrainItems} brain items/turn\n` +
         `Effectiveness: ${effectiveness.correctionsPerSession} corrections/session (${effectiveness.totalCases} cases across ${effectiveness.totalSessions} session(s))\n` +
-        topLine
+        topLine +
+        liftLines +
+        gatesLine
       );
     }
 
