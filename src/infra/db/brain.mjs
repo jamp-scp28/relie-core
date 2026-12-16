@@ -10,6 +10,7 @@
  *  - `brain_cases`: turn-N+1 correction inbox (strictly local, never exported)
  *  - `brain_injections`: per-session injection telemetry & once-per-session dedup
  *  - `brain_turn_metrics`: per-turn token instrumentation by context source
+ *  - `brain_gate_log`: per-tool gate evaluation telemetry (allowed & blocked)
  *  - `brain_meta`: migration & state metadata
  *
  * NEVER drops or modifies `goals`, `sessions`, `turns`, or `loop_*` work tables.
@@ -148,6 +149,19 @@ function caseFromRow(row) {
   };
 }
 
+function gateEventFromRow(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    sessionId: row.session_id ?? null,
+    itemId: row.item_id == null ? null : Number(row.item_id),
+    toolName: row.tool_name ?? '',
+    blocked: Boolean(row.blocked),
+    reason: row.reason ?? '',
+    createdAt: row.created_at,
+  };
+}
+
 function tableExists(db, name) {
   const row = db
     .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1")
@@ -254,6 +268,21 @@ export function ensureBrainSchema(db) {
 
     CREATE INDEX IF NOT EXISTS brain_turn_metrics_created
       ON brain_turn_metrics(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS brain_gate_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT,
+      item_id INTEGER,
+      tool_name TEXT NOT NULL DEFAULT '',
+      blocked INTEGER NOT NULL DEFAULT 0,
+      reason TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS brain_gate_log_session
+      ON brain_gate_log(session_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS brain_gate_log_item
+      ON brain_gate_log(item_id, created_at DESC);
 
     CREATE TABLE IF NOT EXISTS brain_meta (
       key TEXT PRIMARY KEY,
@@ -677,6 +706,62 @@ export function clearSessionInjections(db, sessionId) {
   db.prepare('DELETE FROM brain_injections WHERE session_id = ?1').run(String(sessionId));
 }
 
+export function recordBrainGateEvent(
+  db,
+  { sessionId = null, itemId = null, toolName = '', blocked = false, reason = '', now = new Date().toISOString() } = {},
+) {
+  ensureBrainSchema(db);
+  const row = db
+    .prepare(
+      `INSERT INTO brain_gate_log (session_id, item_id, tool_name, blocked, reason, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+       RETURNING *`,
+    )
+    .get(
+      normalizeOptional(sessionId),
+      normalizeOptionalInt(itemId, 'itemId'),
+      String(toolName ?? ''),
+      blocked ? 1 : 0,
+      String(reason ?? ''),
+      now,
+    );
+  return gateEventFromRow(row);
+}
+
+export function listBrainGateEvents(
+  db,
+  { sessionId = null, itemId = null, toolName = null, blocked = null, limit = 100 } = {},
+) {
+  ensureBrainSchema(db);
+  const where = [];
+  const params = [];
+  const normSession = normalizeOptional(sessionId);
+  if (normSession) {
+    params.push(normSession);
+    where.push(`session_id = ?${params.length}`);
+  }
+  const normItem = normalizeOptionalInt(itemId, 'itemId');
+  if (normItem != null) {
+    params.push(normItem);
+    where.push(`item_id = ?${params.length}`);
+  }
+  const normTool = normalizeOptional(toolName);
+  if (normTool) {
+    params.push(normTool);
+    where.push(`tool_name = ?${params.length}`);
+  }
+  if (blocked !== null && blocked !== undefined) {
+    params.push(blocked ? 1 : 0);
+    where.push(`blocked = ?${params.length}`);
+  }
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  params.push(Math.max(1, Math.trunc(Number(limit) || 100)));
+  const rows = db
+    .prepare(`SELECT * FROM brain_gate_log ${whereSql} ORDER BY created_at DESC, id DESC LIMIT ?${params.length}`)
+    .all(...params);
+  return rows.map(gateEventFromRow);
+}
+
 export function recordTurnMetrics(
   db,
   { sessionId = null, goalId = null, totalTokens = 0, bySource = {}, brainInjectedCount = 0, now = new Date().toISOString() } = {},
@@ -736,16 +821,51 @@ export function getBrainEffectivenessMetrics(db, limit = 20) {
     )
     .all(Math.max(1, Math.trunc(Number(limit) || 20)));
 
+  const baselineStmt = db.prepare(
+    `WITH turn_sessions AS (
+       SELECT DISTINCT session_id
+       FROM brain_turn_metrics
+       WHERE session_id IS NOT NULL AND session_id != ''
+     ),
+     corrected_sessions AS (
+       SELECT DISTINCT session_id
+       FROM brain_cases
+       WHERE session_id IS NOT NULL AND session_id != ''
+     )
+     SELECT
+       COUNT(*) AS baseline_sessions,
+       COUNT(CASE WHEN cs.session_id IS NOT NULL THEN 1 END) AS baseline_corrected_sessions
+     FROM turn_sessions ts
+     LEFT JOIN corrected_sessions cs ON cs.session_id = ts.session_id
+     WHERE NOT EXISTS (
+       SELECT 1 FROM brain_injections inj
+       WHERE inj.item_id = ?1 AND inj.session_id = ts.session_id
+     )`,
+  );
+
   const itemStats = itemRows.map((r) => {
+    const itemId = Number(r.item_id);
     const injectedSessions = Number(r.injected_sessions ?? 0);
     const correctedSessions = Number(r.corrected_sessions ?? 0);
+    const correctionRate =
+      injectedSessions > 0 ? Number((correctedSessions / injectedSessions).toFixed(2)) : 0;
+
+    const baseRow = baselineStmt.get(itemId);
+    const baselineSessions = Number(baseRow?.baseline_sessions ?? 0);
+    const baselineCorrectedSessions = Number(baseRow?.baseline_corrected_sessions ?? 0);
+    const baselineRate =
+      baselineSessions > 0 ? Number((baselineCorrectedSessions / baselineSessions).toFixed(2)) : 0;
+    const lift =
+      baselineSessions > 0 ? Number((baselineRate - correctionRate).toFixed(2)) : 0;
+
     return {
-      itemId: Number(r.item_id),
+      itemId,
       title: String(r.title ?? ''),
       injectedSessions,
       correctedSessions,
-      correctionRate:
-        injectedSessions > 0 ? Number((correctedSessions / injectedSessions).toFixed(2)) : 0,
+      correctionRate,
+      baselineRate,
+      lift,
     };
   });
 
