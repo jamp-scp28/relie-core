@@ -183,12 +183,9 @@ export function decide(context = {}, candidates = [], opts = {}) {
           : [],
     );
 
+    // Only the user's prompt drives matching: the agent's previous reply must never trigger rules.
     const promptText = String(context.prompt ?? '').trim();
-    const queryText = [context.prompt ?? '', context.prevReplyTail ?? '']
-      .map((s) => String(s).trim())
-      .filter(Boolean)
-      .join('\n');
-    const queryTok = tokenizeText(queryText);
+    const queryTok = tokenizeText(promptText);
     const ftsScores = opts.ftsScores instanceof Map ? opts.ftsScores : new Map();
 
     const coreItems = [];

@@ -424,6 +424,30 @@ describe('brain/decide & assembler', () => {
       [1, 14, 13, 12, 11, 10, 2],
     );
   });
+
+  it('ignores the previous assistant reply for semantic matching', () => {
+    const now = new Date('2026-12-12T12:00:00Z').toISOString();
+    const candidates = [
+      {
+        id: 201,
+        title: 'Grow one living document',
+        body: 'Add findings to the existing research document instead of starting another file.',
+        status: 'approved',
+        kind: 'rule',
+        triggers: {},
+        updatedAt: now,
+      },
+    ];
+    const res = decide(
+      {
+        prompt: 'ok go ahead',
+        prevReplyTail: 'I added the research findings to the existing document instead of another file.',
+      },
+      candidates,
+      { nowMs: Date.parse(now) },
+    );
+    assert.deepEqual(res.items.map((i) => i.id), []);
+  });
 });
 
 describe('brain/gates (Claude & agy deterministic checks)', () => {
