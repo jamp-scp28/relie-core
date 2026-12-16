@@ -17,7 +17,11 @@ import { buildTurnNote } from '../src/app/turn-note.mjs';
 import { dispatchCommand } from '../src/api/cli/commands.mjs';
 import { parseCliArgs } from '../src/api/cli/args.mjs';
 import { assembleBrainBlock, measureTurnContextSources } from '../src/domain/brain/assembler.mjs';
-import { decide } from '../src/domain/brain/decide.mjs';
+import {
+  decide,
+  DEFAULT_BRAIN_TOKEN_BUDGET,
+  DEFAULT_SCOPED_TOKEN_BUDGET,
+} from '../src/domain/brain/decide.mjs';
 import { evaluateBrainGates } from '../src/domain/brain/gates.mjs';
 import { buildFtsQuery, detectCorrectionSignal, tokenizeText } from '../src/domain/brain/nlp.mjs';
 import {
@@ -263,6 +267,162 @@ describe('brain/decide & assembler', () => {
     const idsNegDrop = resNegDrop.items.map((i) => i.id);
     assert.ok(!idsNegDrop.includes(103), 'non-always item with does_not_apply overlap >= 0.5 must be dropped');
     assert.ok(idsNegDrop.includes(104), 'always item must not be dropped by does_not_apply');
+  });
+
+  it('selects 13 loop rules plus 1 always rule under separate scopedTokenBudget without prompt similarity filtering', () => {
+    assert.equal(DEFAULT_BRAIN_TOKEN_BUDGET, 600);
+    assert.equal(DEFAULT_SCOPED_TOKEN_BUDGET, 1500);
+
+    const now = new Date('2026-12-12T12:00:00Z').toISOString();
+    const candidates = [
+      {
+        id: 1,
+        kind: 'rule',
+        status: 'approved',
+        title: 'Always core rule',
+        body: 'Always follow verification discipline.',
+        triggers: { always: true },
+        evidenceCount: 2,
+        tokenEst: 60,
+        updatedAt: now,
+      },
+      ...Array.from({ length: 13 }, (_, idx) => ({
+        id: 100 + idx,
+        kind: 'rule',
+        status: 'approved',
+        loopId: 42,
+        title: `Loop rule ${idx + 1}`,
+        body: `Unrelated loop guideline number ${idx + 1} about internal workflow.`,
+        applies: `obscure workflow topic ${idx + 1}`,
+        evidenceCount: 1,
+        tokenEst: 80,
+        updatedAt: now,
+      })),
+    ];
+
+    // 13 * 80 = 1040 scoped tokens (> 600 default brain budget, <= 1500 scopedTokenBudget)
+    // plus 60 tokens for the always rule. Prompt has zero overlap with loop rules.
+    const res = decide(
+      { prompt: 'ok', loopId: 42, alreadyInjectedIds: [] },
+      candidates,
+      { nowMs: Date.parse(now) },
+    );
+
+    assert.equal(res.items.length, 14);
+    assert.equal(res.items[0].id, 1);
+    for (let idx = 0; idx < 13; idx += 1) {
+      assert.ok(res.items.some((item) => item.id === 100 + idx), `expected loop rule ${100 + idx} to be selected`);
+    }
+    assert.equal(res.stats.budgetTokens, 600);
+    assert.equal(res.stats.scopedBudgetTokens, 1500);
+    assert.equal(res.stats.usedScopedTokens, 1040);
+  });
+
+  it('orders scoped items step > goal > loop > repo then by score, while keeping 600 budget for always and triggered items', () => {
+    const now = new Date('2026-12-12T12:00:00Z').toISOString();
+    const candidates = [
+      {
+        id: 1,
+        kind: 'rule',
+        status: 'approved',
+        title: 'Always rule',
+        body: 'Core rule.',
+        triggers: { always: true },
+        evidenceCount: 1,
+        tokenEst: 400,
+        updatedAt: now,
+      },
+      {
+        id: 2,
+        kind: 'rule',
+        status: 'approved',
+        title: 'Triggered rule fitting 600',
+        body: 'Matches keyword deploy.',
+        triggers: { keywords: ['deploy'] },
+        evidenceCount: 10,
+        tokenEst: 150,
+        updatedAt: now,
+      },
+      {
+        id: 3,
+        kind: 'rule',
+        status: 'approved',
+        title: 'Triggered rule exceeding 600',
+        body: 'Matches keyword deploy too.',
+        triggers: { keywords: ['deploy'] },
+        evidenceCount: 5,
+        tokenEst: 100,
+        updatedAt: now,
+      },
+      {
+        id: 10,
+        kind: 'rule',
+        status: 'approved',
+        repo: 'my-repo',
+        title: 'Repo rule high evidence',
+        body: 'Repo rule.',
+        evidenceCount: 500,
+        tokenEst: 100,
+        updatedAt: now,
+      },
+      {
+        id: 11,
+        kind: 'rule',
+        status: 'approved',
+        loopId: 7,
+        title: 'Loop rule low evidence',
+        body: 'Loop rule A.',
+        evidenceCount: 1,
+        tokenEst: 100,
+        updatedAt: now,
+      },
+      {
+        id: 12,
+        kind: 'rule',
+        status: 'approved',
+        loopId: 7,
+        title: 'Loop rule higher evidence',
+        body: 'Loop rule B.',
+        evidenceCount: 20,
+        tokenEst: 100,
+        updatedAt: now,
+      },
+      {
+        id: 13,
+        kind: 'rule',
+        status: 'approved',
+        goalId: 99,
+        title: 'Goal rule',
+        body: 'Goal rule.',
+        evidenceCount: 2,
+        tokenEst: 100,
+        updatedAt: now,
+      },
+      {
+        id: 14,
+        kind: 'rule',
+        status: 'approved',
+        stepKey: 'implement',
+        title: 'Step rule',
+        body: 'Step rule.',
+        evidenceCount: 1,
+        tokenEst: 100,
+        updatedAt: now,
+      },
+    ];
+
+    const res = decide(
+      { prompt: 'deploy now', stepKey: 'implement', goalId: 99, loopId: 7, repo: 'my-repo' },
+      candidates,
+      { nowMs: Date.parse(now) },
+    );
+
+    // Core (1) first, then scoped ordered step (14) > goal (13) > loop (12 > 11 by score) > repo (10),
+    // then triggered (2) fits in 600 (400 + 150 <= 600), while (3) (400 + 150 + 100 > 600) is excluded.
+    assert.deepEqual(
+      res.items.map((i) => i.id),
+      [1, 14, 13, 12, 11, 10, 2],
+    );
   });
 });
 
