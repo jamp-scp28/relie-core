@@ -1,11 +1,10 @@
 /**
  * React Flow orchestration pipeline view.
  * Uses vendored UMD globals (`React`, `ReactDOM`, `ReactFlow`) so relie-web needs no build step.
- * Cards are sized by tier (root / batch / session), rows get left-edge level labels, and the
- * canvas carries zoom controls bottom-left and a minimap card bottom-right.
+ * The default view keeps work grouped beneath its actual parent.
  */
 
-import { nodeSize, NODE_WIDTHS } from '../lib/flow-graph.mjs';
+
 
 export const KIND_STYLES = {
   orchestrator: {
@@ -284,101 +283,154 @@ export function normalizeEdges(edges = [], MarkerType) {
   return (Array.isArray(edges) ? edges : []).map((edge) => styleEdge(edge, MarkerType));
 }
 
-const ACTION_LABEL_OPEN = 'Open';
 
-export function OrchestratorNode({ id, data = {} }) {
+function nodeTone(data) {
+  if (/Failed|Blocked|Error/i.test(data.badge)) return 'danger';
+  if (/Needs You|Approve Batch/i.test(data.badge)) return 'apricot';
+  if (data.kind?.startsWith('batch') || data.kind==='side_session') return 'violet-text';
+  if (data.kind==='session_done') return 'emerald';
+  if (data.kind==='session_pending') return 'muted';
+  return 'azure-container';
+}
+
+// Keep the actual parent links. Each branch owns the height of its descendants.
+function constellation(nodes,edges) {
+  const children = new Map(nodes.map(n=>[n.id,[]]));
+  for (const edge of edges) children.get(edge.source)?.push(edge.target);
+  const originals = new Map(nodes.map(n=>[n.id,n]));
+  const heights = new Map();
+  function measure(id) {
+    if (heights.has(id)) return heights.get(id);
+    heights.set(id,96);
+    const kids = children.get(id) || [];
+    const node = originals.get(id);
+    const min = id==='main'?268:['plan','batch'].includes(node?.data.ref?.type)?194:96;
+    const height = Math.max(min,kids.reduce((sum,k)=>sum+measure(k),0));
+    heights.set(id,height);
+    return height;
+  }
+  measure('main');
+  const points = new Map();
+  const sides = new Map();
+  function place(id,x,y,side=1) {
+    if(points.has(id)) return;
+    points.set(id,{x,y});
+    sides.set(id,side);
+    const kids = children.get(id)||[];
+    const branches = id==='main' && kids.length>3 ? [kids.filter((_,i)=>i%2===0),kids.filter((_,i)=>i%2)] : [kids];
+    branches.forEach((group,index)=>{
+      const direction = index===1?-1:side;
+      let top = y-group.reduce((sum,k)=>sum+measure(k),0)/2;
+      for(const key of group) {
+        const height = measure(key);
+        place(key,x+direction*(id==='main'?320:340),top+height/2,direction);
+        top+=height;
+      }
+    });
+  }
+  place('main',0,0);
+  // A single shallow batch fans out around the center. Other graphs use
+  // the subtree layout so deeper branches retain their actual parent links.
+  const batches = nodes.filter(n=>['batch','plan'].includes(n.data.ref?.type));
+  const batchId = batches[0]?.id;
+  const radial = batches.length===1 && children.get('main')?.includes(batchId) &&
+    nodes.length<=10 && edges.every(e=>e.source==='main'||e.source===batchId);
+  if (radial) {
+    points.set('main',{x:0,y:61});
+    points.set(batchId,{x:0,y:-119});
+    const leaves = [...children.get(batchId),...children.get('main').filter(id=>id!==batchId)];
+    const split = Math.ceil(leaves.length/2);
+    [leaves.slice(0,split),leaves.slice(split)].forEach((group,i)=>{
+      const side = i===0?-1:1;
+      group.forEach((id,j)=>{
+        const offset = j-(group.length-1)/2;
+        points.set(id,{x:side*(415-Math.abs(offset)*54+(group.length===2?27:0)),y:offset*(group.length===4?94:125)});
+        sides.set(id,side);
+      });
+    });
+  }
+  const mapped = nodes.map(node=>{
+    const p = points.get(node.id);
+    if(!p) return node;
+    const main = node.id==='main';
+    const batch = ['batch','plan'].includes(node.data.ref?.type);
+    const width = main?210:batch?240:252;
+    const height = main?214:batch?101:76;
+    return {...node,position:{x:p.x-width/2,y:p.y-height/2},
+      ariaLabel: (main?'Main session · ':'')+node.data.title+' · '+node.data.badge};
+  });
+  const byId = new Map(mapped.map(n=>[n.id,n]));
+  return {nodes:mapped,edges:edges.map(edge=>{
+    const target = byId.get(edge.target);
+    if (!target) return edge;
+    const tone = nodeTone(target.data);
+    const vertical = radial && edge.target===batchId;
+    const right = sides.get(edge.target)!==-1;
+    const running = edge.animated || target.data.batchStatus==='running' && target.data.ref?.type==='batch';
+    return {...edge,type:'default',label:undefined,animated:!!running,
+      sourceHandle:vertical?'out-top':right?'out-r':'out-l',targetHandle:vertical?'in-bottom':right?'in-l':'in-r',
+      pathOptions:{curvature:.45},
+      style:{stroke:'var(--color-'+tone+')',strokeWidth:2,opacity:running?1:.72,
+        ...(tone==='muted'?{strokeDasharray:'3 6'}:{})}};
+  })};
+}
+
+function sessionSignal(e) {
+  return e('img', { className: 'nucleus', src: './icons/logo.svg', alt: '', draggable: false });
+}
+
+export function OrchestratorNode({ id, data = {}, yPos }) {
   const { React, rawRF } = getRuntime();
   const e = React.createElement;
   const { Handle, Position } = rawRF;
-  const ActionContext = getActionContext(React);
-  const ctxAction = React.useContext(ActionContext);
-  const onAction = data?.onAction ?? ctxAction;
-
-  const styleKind = data?.kind === 'gate' ? 'batch_approval' : data?.kind;
-  const st = KIND_STYLES[styleKind] || KIND_STYLES.session_running;
-  const accent = st.accent || st.border;
-  const size = nodeSize(styleKind);
-  const iconName = data?.icon || st.icon;
-  const actions = Array.isArray(data?.actions) ? data.actions : [];
-  const hasProgress = typeof data?.progress === 'number' && Number.isFinite(data.progress);
-  const pct = hasProgress ? Math.max(0, Math.min(100, data.progress)) : 0;
-  const iconSize = size === 'lg' ? 20 : size === 'md' ? 17 : 15;
-
-  const port = (key, type, position, extra = {}) =>
-    e(Handle, {
-      key,
-      type,
-      position,
-      className: `flow-node-handle${extra.id ? ' is-side' : ''}`,
-      style: { borderColor: accent },
-      ...extra,
-    });
-
-  return e(
-    'div',
-    {
-      className: `flow-node is-${size}`,
-      'data-node-id': id,
-      'data-node-kind': styleKind || 'session_running',
-      style: {
-        background: 'var(--color-sheet, #111A2B)',
-        border: `${size === 'lg' ? 2 : 1}px ${st.dashed ? 'dashed' : 'solid'} ${st.border}`,
-        boxShadow: st.glow,
-        width: `${NODE_WIDTHS[size]}px`,
-        '--flow-accent': accent,
-      },
-    },
-    [
-      port('t-top', 'target', Position.Top),
-      port('t-left', 'target', Position.Left, { id: 'left' }),
-      e('div', { key: 'row', className: 'flow-node-row' }, [
-        e(
-          'div',
-          {
-            key: 'ico',
-            className: 'flow-node-icon',
-            'data-icon': iconName,
-            style: {
-              background: `var(--flow-icon-bg, ${st.iconBg})`,
-              color: `var(--flow-icon-color, ${st.iconColor})`,
-            },
-          },
-          renderIcon(e, iconName, iconSize),
-        ),
-        e('div', { key: 'txt', className: 'flow-node-text' }, [
-          e('span', { key: 'title', className: 'flow-node-title', title: data?.title ?? '' }, data?.title ?? ''),
-          e('span', { key: 'sub', className: 'flow-node-subtitle', title: data?.subtitle ?? '' }, data?.subtitle ?? ''),
-        ]),
-      ]),
-      e('div', { key: 'foot', className: 'flow-node-footer' }, [
-        data?.badge
-          ? e(
-              'span',
-              {
-                key: 'badge',
-                className: 'flow-node-badge',
-                style: {
-                  background: `var(--flow-badge-bg, ${st.badgeBg})`,
-                  color: `var(--flow-badge-text, ${st.badgeText})`,
-                },
-              },
-              data.badge,
-            )
-          : e('span', { key: 'badge-gap' }),
-        data?.hint
-          ? e('span', { key: 'hint', className: 'flow-node-hint' }, data.hint)
-          : e('span', { key: 'open', className: 'flow-node-open', 'aria-hidden': 'true' }, ACTION_LABEL_OPEN),
-      ]),
-      hasProgress
-        ? e(
-            'div',
-            { key: 'bar-wrap', className: 'flow-node-progress' },
-            e('div', {
-              className: 'flow-node-progress-bar',
-              style: { width: `${pct}%`, height: '100%', background: accent },
-            }),
-          )
-        : null,
+  const ctxAction = React.useContext(getActionContext(React));
+  const onAction = data.onAction ?? ctxAction;
+  const main = id==='main';
+  const kind = data.kind;
+  const type = data.ref?.type;
+  const batch = type==='batch'||type==='plan';
+  const toggle = batch && data.actions?.find(a=>a.id==='toggle');
+  const actions = (data.actions||[]).filter(a=>a!==toggle && a.id!=='new_session');
+  const task = id.startsWith('task-') || id.startsWith('plan-');
+  const label = kind==='gate'?'Human gate':kind==='side_session'?'Side session':
+    data.loopStep?'Loop · '+data.loopStep:kind==='group'?'More sessions':
+    task ? (data.wave?'Wave '+data.wave+' · ':'')+(type==='session'?'Session':'Task'):'Independent';
+  const badge = data.badge==='100% ✓'?'Done':data.badge;
+  const port = (type,side,key)=>e(Handle,{type,position:side,id:key,key,
+    style:{opacity:0,...(main ? {top:side===Position.Top?'13%':'38%',left:side===Position.Left?'22%':side===Position.Right?'78%':'50%'} : {})},isConnectable:false});
+  const title = [data.title,data.subtitle,data.model,data.badge,data.loopStep].filter(Boolean).join(' · ');
+  const icon = kind==='gate'?'verified_user':kind==='side_session'?'forum':!task?'bolt':KIND_STYLES[kind]?.icon;
+  const category = main?'core':batch?'cluster':kind==='gate'?'checkpoint':task?'worker':'standalone';
+  return e('div',{className:category+(yPos>45?' lower':''),'data-node-id':id,'data-node-kind':kind,
+    title:main?(type==='goal'?'Start a session':'Chat with '+data.title):title,
+    ...(main ? {role:'button',tabIndex:0,'aria-label':type==='goal'?'Start session':'Chat with '+data.title,
+      onKeyDown:ev=>{
+        if(ev.target!==ev.currentTarget || !['Enter',' '].includes(ev.key)) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        onAction(data.ref,'open');
+      }} : {}),
+    style:{'--tone':'var(--color-'+nodeTone(data)+')'}},[
+      port('source',Position.Left,'out-l'),port('source',Position.Right,'out-r'),
+      port('target',Position.Left,'in-l'),port('target',Position.Right,'in-r'),
+      port('source',Position.Top,'out-top'),port('target',Position.Bottom,'in-bottom'),
+      main ? e('div',{key:'signal',className:'session-hub'},sessionSignal(e),
+        e('small',null,type==='goal'?'Start session':'Main session'),
+        e('strong',null,data.title),
+        e('span',null,type==='goal'?'Create a chat':data.model,renderIcon(e,'forum',14)))
+      : batch ? e('div',{key:'batch',className:'batch-body'},
+          e('div',{className:'batch-heading'},renderIcon(e,'layers',22),
+            type==='plan'?'Batch plan':'Batch #'+data.ref.id,
+            e('span',null,type==='plan'?'Review':data.batchStatus||badge)),
+          e('strong',null,data.title),
+          e('div',{className:'batch-detail'},data.subtitle,data.waves?' · '+data.waves+' waves':''),
+          e('div',{className:'batch-bar'},e('i',{style:{width:(data.progress||0)+'%'}})),
+          toggle ? e('button',{className:'fold nodrag nopan',onClick:ev=>{
+            ev.stopPropagation();onAction(toggle.ref,'toggle');
+          }},toggle.ref.expanded?'Collapse −':'Expand +') : null)
+      : e('div',{key:'info',className:'node-body'},
+          e('i',null,renderIcon(e,icon,18)),
+          e('div',null,e('div',{className:'node-line'},e('small',null,label),e('span',null,badge)),e('strong',null,data.title))),
       actions.length > 0
         ? e(
             'div',
@@ -408,8 +460,6 @@ export function OrchestratorNode({ id, data = {} }) {
             }),
           )
         : null,
-      port('s-bot', 'source', Position.Bottom),
-      port('s-right', 'source', Position.Right, { id: 'right' }),
     ],
   );
 }
@@ -497,7 +547,7 @@ function minimapColor(node) {
 }
 
 /** Fit the whole graph, but never blow a small one past 100%. */
-const FIT_OPTIONS = { padding: 0.14, maxZoom: 1 };
+const FIT_OPTIONS = { padding: 0.08, maxZoom: 1.14 };
 
 const NODE_TYPES = { orchestratorNode: OrchestratorNode, relie: OrchestratorNode, [TIER_LABEL_TYPE]: TierLabelNode };
 
@@ -532,18 +582,19 @@ function createFlowApp({ React, rawRF, ReactFlow }) {
   function AutoFit({ sig }) {
     const snapshot = useStore ? useStore(measuredSelector) : '0|';
     const rf = useReactFlow ? useReactFlow() : null;
+    const dimensions = useStore(state=>state.width+'x'+state.height);
     const lastRef = useRef('');
     useEffect(() => {
       const cut = String(snapshot).indexOf('|');
       const ready = snapshot.slice(0, cut) === '1';
-      if (!sig || !ready || snapshot.slice(cut + 1) !== sig || lastRef.current === sig) return;
-      lastRef.current = sig;
+      if (!sig || !ready || snapshot.slice(cut + 1) !== sig || lastRef.current === sig+dimensions) return;
+      lastRef.current = sig+dimensions;
       try {
         rf?.fitView?.(FIT_OPTIONS);
       } catch {
         // ignore in headless/mock environments
       }
-    }, [snapshot, sig, rf]);
+    }, [snapshot, sig, rf, dimensions]);
     return null;
   }
 
@@ -576,7 +627,8 @@ function createFlowApp({ React, rawRF, ReactFlow }) {
     ]);
   }
 
-  return function FlowApp({ nodes: rawNodes, edges: rawEdges, onNodeClick, onAction, resetKey = 0 }) {
+  return function FlowApp({ nodes: sourceNodes, edges: sourceEdges, onNodeClick, onAction, resetKey = 0 }) {
+    const {nodes:rawNodes,edges:rawEdges}=useMemo(()=>constellation(sourceNodes,sourceEdges),[sourceNodes,sourceEdges]);
     const initialNodes = useMemo(() => normalizeNodes(rawNodes), []);
     const initialEdges = useMemo(() => normalizeEdges(rawEdges, MarkerType), []);
     const [nodes, setNodes, onNodesChange] = useNodesState(initialNodes);
@@ -599,9 +651,7 @@ function createFlowApp({ React, rawRF, ReactFlow }) {
       onNodeClickRef.current?.(ev, node);
     }, []);
 
-    // Row labels follow the laid-out positions, not manual drags.
-    const labelNodes = useMemo(() => tierLabelNodes(normalizeNodes(rawNodes)), [rawNodes]);
-    const displayNodes = useMemo(() => (labelNodes.length ? [...nodes, ...labelNodes] : nodes), [nodes, labelNodes]);
+    const displayNodes = nodes;
     const cardCount = nodes.length;
     const nodeSig = useMemo(() => normalizeNodes(rawNodes).map((n) => n.id).join('|'), [rawNodes]);
 
@@ -697,15 +747,15 @@ function createFlowApp({ React, rawRF, ReactFlow }) {
               nodeTypes: NODE_TYPES,
               fitView: true,
               fitViewOptions: FIT_OPTIONS,
-              minZoom: 0.35,
+              minZoom: 0.55,
               maxZoom: 1.6,
               proOptions: { hideAttribution: true },
             },
             [
               e(Background, { key: 'bg', variant: 'dots', gap: 20, size: 1, color: 'var(--flow-dot, rgba(148,163,184,0.18))' }),
               e(Controls, { key: 'ctrl', showInteractive: false, position: 'bottom-left' }),
-              Panel ? e(MinimapCard, { key: 'minimap', count: cardCount }) : null,
-              e(AutoFit, { key: 'autofit', sig: nodeSig }),
+              Panel && isExpanded && cardCount>11 ? e(MinimapCard, { key: 'minimap', count: cardCount }) : null,
+              e(AutoFit, { sig: nodeSig, key: 'autofit-'+resetKey }),
             ],
           ),
         ],
