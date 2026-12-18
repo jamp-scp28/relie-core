@@ -964,7 +964,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   };
 
   // ---------- renderers ----------
-  const renderHeader = (st) => renderHeaderView(st, { goalAction, selectGoal, doc, openConfigModalFor, openOmnibar, openPalette, regions, savePrefs, store });
+  const renderHeader = (st) => renderHeaderView(st, { goalAction, selectGoal, doc, openConfigModalFor, openOmnibar, openPalette, regions, savePrefs, store, setLayout: (layout) => setLayout(layout) });
 
   const goalVisible = (st) => filterGoals(st.goals, st.filters);
   const goalTreeOpts = (st) => ({

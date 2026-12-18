@@ -86,6 +86,8 @@ function createDeck(dock, goalTools) {
     data.ctx.savePrefs();
   } });
   const actions = h('div', { class: 'deck-actions' },
+    h('button', { 'data-action': 'study-layout', 'aria-keyshortcuts': 'Control+Shift+L', 'aria-label': 'Switch to the new layout (Ctrl+Shift+L)',
+      onClick: () => data.ctx.setLayout?.('study') }, icon('spark', { size: 19 })),
     h('button', { 'aria-keyshortcuts': 'Control+P', 'aria-label': 'Search workspace', onClick: () => data.ctx.openPalette() }, icon('list', { size: 19 })),
     theme,
     h('button', { 'data-action': 'open-config', 'aria-keyshortcuts': 'Control+,', 'aria-label': 'Workspace configuration',
