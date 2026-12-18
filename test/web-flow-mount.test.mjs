@@ -493,7 +493,7 @@ describe('web/public/components/flow.mjs', () => {
     assert.equal(typeof OrchestratorNode, 'function');
   });
 
-  it('mounts vendored React Flow with OrchestratorNode, handles, badge, progress, Background, and Controls', async () => {
+  it('mounts vendored React Flow with OrchestratorNode, handles, badge, progress and Background, without zoom Controls', async () => {
     const host = shim.doc.createElement('div');
     shim.doc.body.appendChild(host);
     let flow;
@@ -539,7 +539,8 @@ describe('web/public/components/flow.mjs', () => {
       assert.match(host.querySelector('[data-node-id="k-side_session"]').textContent, /Side session/);
       assert.ok(host.querySelector('.standalone'));
       assert.ok(host.querySelector('.react-flow__background'));
-      assert.ok(host.querySelector('.react-flow__controls'));
+      // Zoom controls were replaced by the floating canvas toolbar (center.mjs).
+      assert.equal(host.querySelector('.react-flow__controls'), null);
       assert.equal(host.querySelector('.flow-minimap-card'), null);
       assert.equal(host.querySelector('.flow-tier-label'), null);
       assert.equal(host.querySelector('.react-flow__attribution'), null);

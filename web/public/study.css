@@ -1,0 +1,140 @@
+/* Study cockpit (components/study/*): the Relie-Study design on live data.
+   Colours are --study-* tokens read by svg.mjs `readPalette`, so the SVG follows the theme.
+   navy = the study's own dark palette; beige = the light palette of its specification sheets. */
+
+@font-face { font-family: "DM Sans"; font-weight: 400; font-display: swap; src: url(./fonts/DMSans-400.ttf) format("truetype"); }
+@font-face { font-family: "DM Sans"; font-weight: 700; font-display: swap; src: url(./fonts/DMSans-700.ttf) format("truetype"); }
+@font-face { font-family: "DM Mono"; font-weight: 400; font-display: swap; src: url(./fonts/DMMono-400.ttf) format("truetype"); }
+
+:root {
+  /* Aliases of the app's own theme tokens (app.css): navy = the relie-core dark blue. */
+  --study-bg: var(--color-paper);
+  --study-panel: var(--color-sheet);
+  --study-hover: var(--color-surface-low);
+  --study-ink: var(--color-ink);
+  --study-soft: color-mix(in srgb, var(--color-ink) 82%, var(--color-paper));
+  --study-sub: color-mix(in srgb, var(--color-ink) 70%, var(--color-paper));
+  --study-muted: var(--color-muted);
+  --study-dim: var(--color-faint);
+  --study-line: var(--color-line);
+  --study-rule: color-mix(in srgb, var(--color-ink) 16%, var(--color-paper));
+  --study-sep: color-mix(in srgb, var(--color-ink) 20%, var(--color-paper));
+  --study-tick: color-mix(in srgb, var(--color-ink) 30%, var(--color-paper));
+  --study-tick-on: var(--color-muted);
+  --study-tick-off: color-mix(in srgb, var(--color-ink) 22%, var(--color-paper));
+  --study-ice: var(--color-azure-text);
+  --study-amber: var(--color-apricot);
+  --study-coral: var(--color-danger);
+  --study-done: var(--color-emerald);
+  --study-paused: var(--color-violet-text);
+  --study-peak: color-mix(in srgb, var(--color-muted) 70%, var(--color-paper));
+  --study-check: var(--color-emerald);
+  --study-glow-ice: var(--color-azure-container);
+  --study-glow-sun: var(--color-apricot);
+  --study-glow-red: var(--color-danger);
+  --study-glow-fog: var(--color-azure-text);
+  --study-glow-alpha: 1;
+  --study-foot-bg: var(--color-sheet);
+  --study-foot-line: var(--color-line);
+}
+:root:not([data-theme="navy"]) {
+  --study-ice: var(--color-azure);
+  --study-paused: var(--color-violet);
+  --study-glow-alpha: 0.45;
+}
+
+.study-root {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--study-bg);
+  color: var(--study-ink);
+  font-family: "DM Sans", var(--font-sans);
+}
+
+.study-main { flex: 1; min-height: 0; display: flex; }
+.study-drawer { display: none; width: min(400px, 40vw); flex: none; padding: 12px 12px 12px 0; min-height: 0; }
+.study-root.drawer-open .study-drawer { display: flex; }
+.study-drawer .side-out { flex: 1; min-height: 0; overflow: auto; }
+
+/* Goal actions: the classic buttons, top-right over the map. */
+.study-toolbar { position: absolute; top: calc(5.8% - 17px); right: 2.4%; z-index: 2; }
+.study-toolbar-row { display: flex; align-items: center; gap: 8px; }
+.study-toolbar-sep { width: 1px; height: 22px; background: var(--color-line); margin: 0 4px; }
+.study-chip {
+  display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px;
+  font: 600 13px/1 "DM Sans", var(--font-sans); color: var(--color-muted);
+  background: transparent; border: 1px solid transparent; border-radius: var(--radius-md, 8px); cursor: pointer;
+}
+.study-chip:hover { color: var(--color-ink); border-color: var(--color-line); }
+.study-chip kbd { font: 12px "DM Mono", var(--font-mono); color: var(--color-ink); background: none; border: 0; padding: 0; }
+.study-chip-mark { width: 8px; height: 8px; transform: rotate(45deg); border: 1.5px solid currentColor; }
+.study-chip.is-hot { color: var(--color-apricot); }
+.study-chip.is-hot .study-chip-mark { background: currentColor; }
+.study-toolbar .btn.is-active { color: var(--color-azure-text); border-color: var(--color-azure-line); background: var(--color-azure-soft); }
+
+.study-frame {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.study-page { position: relative; width: 100%; }
+.study-page.arrive { animation: study-open 0.24s ease-out; }
+
+.study-art svg { width: 100%; display: block; overflow: visible; }
+.study-art svg text { user-select: none; white-space: pre; }
+.study-art [data-do] { cursor: pointer; outline: none; }
+.study-art [data-do] .hover { opacity: 0; transition: opacity 0.15s; }
+.study-art [data-do]:is(:hover, :focus-visible) .hover { opacity: 1; }
+.study-art [data-do]:focus-visible .hit { stroke: var(--study-ice); stroke-width: 1.5; stroke-dasharray: 4 4; }
+.study-art [data-do] .peak { pointer-events: none; transform-box: fill-box; transform-origin: bottom center; transition: transform 0.35s; }
+.study-art [data-do]:is(:hover, :focus-visible) .peak { transform: scaleY(1.4); }
+.study-art .flux { animation: study-flow 4s linear infinite; }
+.study-art .spin { transform-box: fill-box; transform-origin: center; animation: study-spin 1.2s linear infinite; }
+
+.study-search {
+  position: absolute;
+  top: 17.5%;
+  left: 6.25%;
+  width: 70%;
+  height: 6%;
+  font-family: "DM Sans", var(--font-sans);
+  font-size: calc(var(--study-page-w, 1200px) * 0.0215);
+  color: var(--study-ink);
+  background: none;
+  border: 0;
+  outline: none;
+  caret-color: var(--study-ice);
+}
+.study-search::placeholder { color: var(--study-muted); opacity: 0.8; }
+
+.study-foot { background: var(--study-foot-bg); border-top: 1px solid var(--study-foot-line); }
+.study-foot-row {
+  min-height: 47px;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 0 2.8vw;
+  font-size: 13px;
+  color: var(--study-muted);
+  white-space: nowrap;
+}
+.study-foot-row b { font: 11px "DM Mono", var(--font-mono); letter-spacing: 1.2px; color: var(--study-muted); padding-right: 6px; }
+.study-foot-row button { font: inherit; color: var(--study-sub); background: transparent; border: 0; padding: 12px 0; cursor: pointer; }
+.study-foot-row button:is(:hover, :focus-visible), .study-foot-row button.on { color: var(--study-ice); }
+.study-foot-row button:disabled { opacity: 0.4; cursor: default; }
+.study-guide { margin-left: auto; overflow: hidden; text-overflow: ellipsis; }
+.study-live { color: var(--study-ice); }
+.study-off { color: var(--study-muted); }
+.study-err { color: var(--study-coral); }
+
+@media (max-width: 1100px) { .study-guide, .study-foot-row b { display: none; } .study-foot-row { gap: 14px; } :is(.study-live, .study-off, .study-err) { margin-left: auto; } }
+
+@keyframes study-open { 0% { opacity: 0.36; transform: translateY(3px); } 100% { opacity: 1; transform: none; } }
+@keyframes study-flow { to { stroke-dashoffset: -150; } }
+@keyframes study-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .study-root * { animation: none !important; transition: none !important; } }

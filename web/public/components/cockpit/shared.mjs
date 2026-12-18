@@ -12,6 +12,30 @@ export const sessionTitle = (s) => s?.shortTitle || s?.title || s?.id || '';
 export const goalTitle = (g) => g?.shortTitle || g?.title || `Goal #${g?.id}`;
 
 const ICONS = {
+  loop: [
+    ['path', { d: 'M12 12C9 8 8 6.6 5.8 6.6a5.4 5.4 0 0 0 0 10.8c4.1 0 8.3-10.8 12.4-10.8a5.4 5.4 0 0 1 0 10.8C16 17.4 15 16 12 12Z', transform: 'translate(1 1) scale(.92)' }],
+  ],
+  review: [
+    ['path', { d: 'M6 3h12a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-7l-5 4v-4a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3Z' }],
+    ['path', { d: 'M12 7v4m0 3v.1', 'stroke-linecap': 'round' }],
+  ],
+  closed: [['circle', { cx: 12, cy: 12, r: 9 }], ['path', { d: 'M8 12l3 3 5-6' }]],
+  close: [['path', { d: 'M6 6l12 12M6 18 18 6' }]],
+  pause: [['path', { d: 'M8 5v14M16 5v14', 'stroke-width': 3.5 }]],
+  play: [['path', { d: 'M6 4l13 8-13 8z', fill: 'currentColor' }]],
+  outputs: [
+    ['rect', { x: 3, y: 4, width: 18, height: 16, rx: 3 }],
+    ['path', { d: 'M15 4v16' }],
+  ],
+  new_session: [
+    ['path', { d: 'M13 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7' }],
+    ['path', { d: 'M7 9l3 3-3 3m5 0h4M18 2v6m-3-3h6' }],
+  ],
+  sun: [
+    ['circle', { cx: 12, cy: 12, r: 4 }],
+    ['path', { d: 'M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5' }],
+  ],
+  moon: [['path', { d: 'M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10z' }]],
   search: [
     ['circle', { cx: 11, cy: 11, r: 7 }],
     ['line', { x1: 21, y1: 21, x2: 16.65, y2: 16.65 }],

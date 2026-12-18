@@ -3,18 +3,25 @@
  * `ctx` carries the app-scope pieces it needs (store, DOM regions, actions); main.mjs builds it.
  *
  * @param {object} st  store state
- * @param {{ answer, currentGoal, goalAction, isGoalMenuOpen, isResuming, openGateModalFor, openOmnibar, openPlanForReview, openSpawnForGoal, regions, setGoalMenuOpen, syncFlow, toast }} ctx
+ * @param {{ answer, currentGoal, goalAction, isGoalMenuOpen, isResuming, openGateModalFor, openOmnibar, openPlanForReview, openSpawnForGoal, regions, setGoalMenuOpen, syncFlow, toast, toggleRightPanel, openSession, openBatchModalFor, openPauseReviewModalFor }} ctx
  */
 import { isClosed, isRunning, statusLabel } from '../../lib/goals.mjs';
 import { describeLoopActivity, isResumeAfterPending } from '../../lib/loop-activity.mjs';
 import { h, mount } from '../../lib/h.mjs';
 import { goalTitle, svgIcon } from './shared.mjs';
-import { loopTracker } from './tracker.mjs';
+import { renderTracker } from './tracker.mjs';
 import { renderLoopActivity } from '../loop-panel.mjs';
 import { buildFlowGraph } from '../../lib/flow-graph.mjs';
 
 export function renderCenter(st, ctx, { forceFlow = false } = {}) {
-  const { answer, currentGoal, goalAction, isGoalMenuOpen, isResuming, openGateModalFor, openOmnibar, openPlanForReview, openSpawnForGoal, regions, setGoalMenuOpen, syncFlow, toast } = ctx;
+  const { answer, currentGoal, goalAction, isGoalMenuOpen, isResuming, openGateModalFor, openOmnibar, openPlanForReview, openSpawnForGoal, regions, setGoalMenuOpen, syncFlow, toast, toggleRightPanel } = ctx;
+  const outputs = h('button', {
+    type: 'button', class: 'btn btn-small btn-icon flow-outputs', 'aria-label': 'Outputs', title: 'Toggle outputs (Ctrl+.)',
+    'aria-expanded': String(st.rightOpen), onClick: toggleRightPanel,
+  }, svgIcon('outputs', 17));
+  const newSession = (label, onClick) => h('button', {
+    type: 'button', class: 'btn btn-primary btn-small btn-icon', title: label, 'aria-label': label, onClick,
+  }, svgIcon('new_session', 19));
   const g = currentGoal();
   const d = g && st.goalDetail?.goal?.id === g.id ? st.goalDetail : null;
   const dSessions = d?.sessions ?? [];
@@ -89,13 +96,12 @@ export function renderCenter(st, ctx, { forceFlow = false } = {}) {
               'button',
               {
                 type: 'button',
-                class: 'btn btn-small flow-head-side',
+                class: 'btn btn-small btn-icon flow-head-side',
                 title: 'Attach a side Q&A session to this goal',
                 'aria-label': 'Attach Side Session',
                 onClick: () => openSpawnForGoal(g, d),
               },
-              svgIcon('add_comment', 14),
-              h('span', { class: 'flow-head-btn-label' }, 'Side session'),
+              svgIcon('add_comment', 17),
             ),
             dPlans.length > 0
               ? h(
@@ -112,9 +118,14 @@ export function renderCenter(st, ctx, { forceFlow = false } = {}) {
             !closed
               ? paused && (resumingNow || isResumeAfterPending(d?.loop))
                 ? h('button', { type: 'button', class: 'btn btn-small is-busy', disabled: true, 'aria-busy': 'true' }, 'Resuming…')
-                : h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction(paused ? 'resume' : 'pause', g) }, paused ? 'Resume →' : 'Pause')
+                : h('button', {
+                    type: 'button', class: 'btn btn-small btn-icon',
+                    title: paused ? 'Resume' : 'Pause', 'aria-label': paused ? 'Resume' : 'Pause',
+                    onClick: () => void goalAction(paused ? 'resume' : 'pause', g),
+                  }, svgIcon(paused ? 'play' : 'pause', 16))
               : h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction('reopen', g) }, 'Reopen'),
-            h('button', { type: 'button', class: 'btn btn-primary btn-small', onClick: () => openOmnibar({ goalId: g.id }) }, '+ New Session', h('kbd', null, 'n')),
+            newSession('New session (N)', () => openOmnibar({ goalId: g.id })),
+            outputs,
             h(
               'div',
               { class: isGoalMenuOpen() ? 'flow-menu is-open' : 'flow-menu' },
@@ -147,7 +158,7 @@ export function renderCenter(st, ctx, { forceFlow = false } = {}) {
           'div',
           { class: 'header-row' },
           h('div', { class: 'flow-head-left' }, h('div', { class: 'flow-head-icon' }, svgIcon('memory', 18)), h('h1', { class: 'flow-head-title' }, 'Orchestration Workspace')),
-          h('button', { type: 'button', class: 'btn btn-primary btn-small', onClick: () => openOmnibar() }, 'New goal or chat', h('kbd', null, 'Ctrl+K')),
+          h('div', { class: 'flow-head-actions' }, newSession('New goal or chat (Ctrl+K)', () => openOmnibar()), outputs),
         ),
   );
 
@@ -190,12 +201,7 @@ export function renderCenter(st, ctx, { forceFlow = false } = {}) {
   );
 
   const steps = (d?.loop?.ledger ?? []).filter(step=>!step.retired);
-  // Keep hover, focus and the open checklist across unchanged polling responses.
-  const loopKey = JSON.stringify([g?.id,d?.loop?.name,steps]);
-  if (regions.flowLoop.loopKey !== loopKey) {
-    regions.flowLoop.loopKey = loopKey;
-    regions.flowLoop.replaceChildren(...(steps.length ? [loopTracker(d.loop,steps)] : []));
-  }
+  renderTracker(regions.flowLoop, g, d, steps, closed, resumingNow, ctx);
   const hasQuickItems = Boolean(g && (goalApprovals.length > 0 || dGates.length > 0 || dPlans.length > 0));
   mount(
     regions.flowQuickBar,

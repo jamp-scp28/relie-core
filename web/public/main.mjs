@@ -28,6 +28,7 @@ import { renderLeft as renderLeftView } from './components/cockpit/left.mjs';
 import { renderRight as renderRightView } from './components/cockpit/right.mjs';
 import { renderCenter as renderCenterView } from './components/cockpit/center.mjs';
 import { buildActivityStream, buildMilestones, computeGoalProgress, describeGoalProgress, goalTitle, paletteItems, sessionTitle } from './components/cockpit/shared.mjs';
+import { createStudyCockpit, STUDY_DEFAULT } from './components/study/cockpit.mjs';
 
 // Re-exported for callers and tests that import them from main.mjs.
 export { paletteItems, describeGoalProgress, computeGoalProgress, buildMilestones, buildActivityStream };
@@ -41,9 +42,17 @@ const loadPrefs = (win) => {
   }
 };
 
-export function createApp({ root, store = createStore(), doc = globalThis.document, win = globalThis.window } = {}) {
+/**
+ * @param {object} opts
+ * @param {'study'|'classic'} [opts.defaultLayout] layout when the user has no saved preference:
+ *   `study` = the Relie-Study cockpit (components/study), `classic` = the 3-column workspace.
+ */
+export function createApp({ root, store = createStore(), doc = globalThis.document, win = globalThis.window, defaultLayout = 'classic' } = {}) {
   const prefs = loadPrefs(win);
   store.setState({
+    layout: prefs.layout === 'study' || prefs.layout === 'classic' ? prefs.layout : defaultLayout,
+    studyCompact: Boolean(prefs.studyCompact),
+    study: { ...STUDY_DEFAULT },
     leftMode: prefs.leftMode ?? 'goals',
     leftOpen: false,
     rightOpen: prefs.rightOpen ?? false,
@@ -81,7 +90,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const st = store.getState();
     win?.localStorage?.setItem(
       'relie-web-prefs',
-      JSON.stringify({ leftMode: st.leftMode, filters: { ...st.filters, query: '' }, collapsed: st.collapsed ?? [], theme: st.theme, rightOpen: st.rightOpen }),
+      JSON.stringify({ leftMode: st.leftMode, filters: { ...st.filters, query: '' }, collapsed: st.collapsed ?? [], theme: st.theme, rightOpen: st.rightOpen, layout: st.layout, studyCompact: st.studyCompact }),
     );
   };
 
@@ -889,8 +898,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
 
   // ---------- 3-column Aether layout ----------
   const regions = {
+    goalTools: h('nav', { class: 'goal-tools-slot', 'aria-label': 'Goal filters and workspace controls' }),
     dock: h('nav', { class: 'dock', 'aria-label': 'Switch goals' }),
-    header: h('header', { class: 'app-header' }),
     leftHead: h('div', { class: 'left-head' }),
     leftList: h('div', { class: 'left-list' }),
     leftFoot: h('div', { class: 'left-foot' }),
@@ -926,11 +935,11 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   const searchField = h('label', { class: 'search-field' }, icon('search', { size: 14, className: 'search-icon' }), searchInput);
   const leftPane = h('nav', { class: 'pane-left', 'aria-label': 'Goals and sessions' }, regions.leftHead, searchField, leftScroll, regions.leftFoot);
   // The toolbar floats over the canvas (top-right), so it shares a positioned stage with the graph.
-  const flowStage = h('div', { class: 'flow-stage' }, regions.flowHost, regions.flowToolbar);
-  const centerPane = h('section', { class: 'flow-pane', 'aria-label': 'Orchestration pipeline' }, regions.flowHead, regions.flowLoop, regions.flowQuickBar, regions.flowEmpty, flowStage);
+  const flowStage = h('div', { class: 'flow-stage' }, regions.goalTools, regions.flowHost, regions.flowToolbar, regions.flowLoop);
+  const centerPane = h('section', { class: 'flow-pane', 'aria-label': 'Orchestration pipeline' }, regions.flowHead, regions.flowQuickBar, regions.flowEmpty, flowStage);
   const rightPane = h('aside', { class: 'side-out', 'aria-label': 'Outputs and activity' }, regions.rightHead, regions.rightOutputs, regions.rightActivity);
 
-  const shell = h('div', { class: 'shell-grid' }, regions.header, leftPane, centerPane, rightPane, regions.dock);
+  const shell = h('div', { class: 'shell-grid' }, leftPane, centerPane, rightPane, regions.dock);
   mount(root, shell);
   root.appendChild(regions.omni);
   root.appendChild(regions.palette);
@@ -955,7 +964,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   };
 
   // ---------- renderers ----------
-  const renderHeader = (st) => renderHeaderView(st, { goalAction, selectGoal, doc, openConfigModalFor, openOmnibar, openPalette, regions, savePrefs, store, toggleRightPanel });
+  const renderHeader = (st) => renderHeaderView(st, { goalAction, selectGoal, doc, openConfigModalFor, openOmnibar, openPalette, regions, savePrefs, store });
 
   const goalVisible = (st) => filterGoals(st.goals, st.filters);
   const goalTreeOpts = (st) => ({
@@ -1156,7 +1165,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
   };
 
-  const renderCenter = (st, opts) => renderCenterView(st, { answer, currentGoal, goalAction, isGoalMenuOpen, isResuming, openGateModalFor, openOmnibar, openPlanForReview, openSpawnForGoal, regions, setGoalMenuOpen, syncFlow, toast }, opts);
+  const renderCenter = (st, opts) => renderCenterView(st, { answer, currentGoal, goalAction, isGoalMenuOpen, isResuming, openGateModalFor, openOmnibar, openPlanForReview, openSpawnForGoal, regions, setGoalMenuOpen, syncFlow, toast, toggleRightPanel, openSession, openBatchModalFor, openPauseReviewModalFor }, opts);
 
   // ---------- right panel: outputs & activity ----------
   const renderRight = (st) => renderRightView(st, { addGoalNote, answer, confirmDeleteNote, confirmDetachLoop, contextInput, currentGoal, doc, goalAction, goalStatusChip, isResuming, noteEditInput, noteInput, openBatchModalFor, openChatModalForSession, openConfigModalFor, openPauseReviewModalFor, openSession, regions, rightPersistentInputs, saveEditedNote, saveGoalContext, saveGoalSpec, setGoalLoop, specDoneInput, specRulesInput, store, toggleRightPanel });
@@ -1231,6 +1240,47 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     );
   };
 
+  // ---------- study cockpit (Relie-Study design; docs/relie-study-migration.md) ----------
+  const setLayout = (layout) => {
+    store.setState({ layout });
+    savePrefs();
+    toast(layout === 'study' ? 'New layout' : 'Classic layout (Ctrl+Shift+L to switch back)');
+  };
+  const study = createStudyCockpit({
+    doc,
+    win,
+    store,
+    actions: {
+      currentGoal: () => currentGoal(),
+      selectGoal: (id) => selectGoal(id),
+      openSession: (id) => openSession(id),
+      openOmnibar: (opts) => openOmnibar(opts),
+      goalAction: (action, goal) => goalAction(action, goal),
+      answer: (approval, allow, always) => answer(approval, allow, always),
+      flowAction: (ref, actionId) => handleFlowAction(ref, actionId),
+      openGateModalFor: (gate) => openGateModalFor(gate),
+      openPlanForReview: (plan, goalId) => openPlanForReview(plan, goalId),
+      openPauseReviewModalFor: (goal, detail) => openPauseReviewModalFor(goal, detail),
+      openBatchModalFor: (opts) => openBatchModalFor(opts),
+      isResuming: (goalId) => isResuming(goalId),
+      toast: (text) => toast(text),
+      setLayout,
+      openSpawnForGoal: (goal, detail) => openSpawnForGoal(goal, detail),
+      toggleRightPanel: () => toggleRightPanel(),
+      openConfigModalFor: (section) => openConfigModalFor(section),
+      toggleTheme: () => {
+        store.setState((p) => ({ theme: p.theme === 'navy' ? 'beige' : 'navy' }));
+        savePrefs();
+      },
+      toggleCompact: () => {
+        store.setState((p) => ({ studyCompact: !p.studyCompact }));
+        savePrefs();
+      },
+    },
+  });
+  study.root.style.display = 'none';
+  root.insertBefore?.(study.root, regions.omni) ?? root.appendChild(study.root);
+
   // ---------- render loop ----------
   const memo = {};
   const changed = (key, ...deps) => {
@@ -1256,18 +1306,46 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     doc?.documentElement?.setAttribute?.('data-theme', st.theme);
     const activeGoalObj = (st.goals ?? []).find((g) => g.id === st.selectedGoalId) ?? null;
 
-    if (changed('header', st.pins, st.filters.project, st.connected, st.error, st.leftOpen, st.rightOpen, st.theme, st.approvals, st.goals, st.sessions, st.selectedGoalId)) {
-      renderHeader(st);
+    // Layout switch: show one of the two cockpits and re-render the newly shown one from scratch.
+    const studyOn = st.layout === 'study';
+    const layoutSwitched = changed('layout', st.layout);
+    if (layoutSwitched) {
+      for (const k of Object.keys(memo)) if (k !== 'layout') delete memo[k];
+      if (shell.style) shell.style.display = studyOn ? 'none' : '';
+      if (study.root.style) study.root.style.display = studyOn ? '' : 'none';
     }
-    if (changed('left', st.goals, st.projects, st.collapsed, st.sessions, st.pins, st.unseen, st.approvals, st.filters, st.leftMode, st.selectedGoalId, st.selectedSessionId, st.leftOpen, st.focus, st.goalDetail)) {
-      renderLeft(st);
-    }
-    shell.classList?.toggle('right-closed', !st.rightOpen);
-    if (changed('center', st.pins, st.selectedGoalId, st.goalDetail, st.approvals, activeGoalObj, st.flowExpanded, st.worker, st.resuming)) {
-      renderCenter(st);
-    }
-    if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy, st.worker, st.resuming, st.editingContextGoalId, st.editingSpecGoalId, st.editingNoteId, st.showAllNotes, st.savingGoalField)) {
-      renderRight(st);
+    if (studyOn) {
+      if (changed('study', st.goals, st.sessions, st.approvals, st.pins, st.goalDetail, st.selectedGoalId, st.study, st.theme, st.resuming, st.connected, st.error, st.studyCompact, st.rightOpen)) {
+        study.render(st);
+      }
+      // The outputs panel is the classic right pane, moved into the study drawer while it's open.
+      if (st.rightOpen) {
+        if (rightPane.parentNode !== study.drawer) {
+          study.drawer.appendChild(rightPane);
+          delete memo.right;
+        }
+        if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy, st.worker, st.resuming, st.editingContextGoalId, st.editingSpecGoalId, st.editingNoteId, st.showAllNotes, st.savingGoalField)) {
+          renderRight(st);
+        }
+      }
+    } else {
+      if (rightPane.parentNode !== shell) {
+        shell.insertBefore(rightPane, regions.dock);
+        delete memo.right;
+      }
+      if (changed('header', st.pins, st.filters.project, st.connected, st.error, st.leftOpen, st.rightOpen, st.theme, st.approvals, st.goals, st.sessions, st.selectedGoalId)) {
+        renderHeader(st);
+      }
+      if (changed('left', st.goals, st.projects, st.collapsed, st.sessions, st.pins, st.unseen, st.approvals, st.filters, st.leftMode, st.selectedGoalId, st.selectedSessionId, st.leftOpen, st.focus, st.goalDetail)) {
+        renderLeft(st);
+      }
+      shell.classList?.toggle('right-closed', !st.rightOpen);
+      if (changed('center', st.rightOpen, st.pins, st.selectedGoalId, st.goalDetail, st.approvals, activeGoalObj, st.flowExpanded, st.worker, st.resuming)) {
+        renderCenter(st, { forceFlow: layoutSwitched });
+      }
+      if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy, st.worker, st.resuming, st.editingContextGoalId, st.editingSpecGoalId, st.editingNoteId, st.showAllNotes, st.savingGoalField)) {
+        renderRight(st);
+      }
     }
     if (changed('omni', st.omniOpen, st.draft, st.models, st.loops, st.completionSources, st.omniSending, st.omniError, st.omniMatchIndex, st.omniOpen ? st.goals : null, st.omniOpen ? st.projects : null, st.selectedGoalId)) {
       omnibar.render({
@@ -1314,6 +1392,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const key = String(e.key ?? '');
     const lower = key.toLowerCase();
     if (e.defaultPrevented) return;
+    if (ctrl && e.shiftKey && lower === 'l') {
+      e.preventDefault();
+      setLayout(st.layout === 'study' ? 'classic' : 'study');
+      return;
+    }
+    if (st.layout === 'study' && study.handleKey(e)) return;
     if (ctrl && (lower === 'p' || (lower === 'k' && e.shiftKey))) {
       e.preventDefault();
       if (st.paletteOpen) store.setState({ paletteOpen: false });
@@ -1501,6 +1585,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     closeActiveModal();
     flowInstance?.destroy?.();
     flowInstance = null;
+    study.destroy();
     win?.removeEventListener?.('keydown', onKeyDown);
     doc?.removeEventListener?.('pointerdown', onDocPointerDown);
     store.disconnect();
@@ -1508,5 +1593,5 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
 }
 
 if (typeof globalThis.document !== 'undefined' && globalThis.document.getElementById?.('app')) {
-  createApp({ root: globalThis.document.getElementById('app') });
+  createApp({ root: globalThis.document.getElementById('app'), defaultLayout: 'study' });
 }

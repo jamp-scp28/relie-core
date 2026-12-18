@@ -554,7 +554,7 @@ const NODE_TYPES = { orchestratorNode: OrchestratorNode, relie: OrchestratorNode
 function createFlowApp({ React, rawRF, ReactFlow }) {
   const e = React.createElement;
   const { useState, useCallback, useEffect, useMemo, useRef } = React;
-  const { Background, Controls, MiniMap, Panel, useViewport, useStore, useReactFlow, MarkerType, useNodesState, useEdgesState } = rawRF;
+  const { Background, MiniMap, Panel, useViewport, useStore, useReactFlow, MarkerType, useNodesState, useEdgesState } = rawRF;
   const ActionContext = getActionContext(React);
 
   /**
@@ -753,7 +753,6 @@ function createFlowApp({ React, rawRF, ReactFlow }) {
             },
             [
               e(Background, { key: 'bg', variant: 'dots', gap: 20, size: 1, color: 'var(--flow-dot, rgba(148,163,184,0.18))' }),
-              e(Controls, { key: 'ctrl', showInteractive: false, position: 'bottom-left' }),
               Panel && isExpanded && cardCount>11 ? e(MinimapCard, { key: 'minimap', count: cardCount }) : null,
               e(AutoFit, { sig: nodeSig, key: 'autofit-'+resetKey }),
             ],
