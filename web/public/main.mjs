@@ -3,8 +3,9 @@ import { isEditableTarget } from './lib/keys.mjs';
 import { createStore } from './lib/store.mjs';
 import { mountFlow } from './components/flow.mjs';
 import { openChatModal, openSpawnModal } from './components/chat-modal.mjs';
-import { activeStepIndex, stepLabel } from './components/loop-panel.mjs';
-import { openConfirmModal } from './components/modal.mjs';
+import { activeStepIndex, renderLoopPanel, stepLabel } from './components/loop-panel.mjs';
+import { openConfirmModal, openModal } from './components/modal.mjs';
+import { describeLoopActivity } from './lib/loop-activity.mjs';
 import { openBatchModal, openGateModal } from './components/batch-modal.mjs';
 import { openConfigModal } from './components/config-modal.mjs';
 import { buildRequest, createOmnibar, loadDraft, saveDraft } from './components/omnibar.mjs';
@@ -243,9 +244,9 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     };
   };
 
-  const openChatModalForSession = (sessionId) => {
-    if (!sessionId) return;
-    closeActiveModal();
+  // All entry points (including spawn, outputs, batch and deep links) use the active layout.
+  const openChatModalForSession = (id) => openSession(id);
+  const mountSessionChat = (sessionId, panel = null) => {
     const st = store.getState();
     const sess =
       (st.sessions ?? []).find((x) => x.id === sessionId) ??
@@ -261,11 +262,28 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const detail = goalId != null && st.goalDetail?.goal?.id === goalId ? st.goalDetail : null;
     const initialPauseContext = buildPauseContextForSession(goalObj, detail);
 
-    store.setState({ selectedSessionId: sessionId, paletteOpen: false });
+    if (!panel) store.setState({ selectedSessionId: sessionId, paletteOpen: false });
     void call(`/api/sessions/${encodeURIComponent(sessionId)}/seen`).catch(() => {});
     const modal = openChatModal({
       sessionId,
-      fetchJson: store.fetchJson,
+      panel,
+      // Recorded kit worlds have session summaries but may omit the transcript endpoint.
+      // Keep real transport errors visible and never invent turns or action outcomes.
+      fetchJson: !panel ? store.fetchJson : async (path, opts) => {
+        try { return await store.fetchJson(path, opts); }
+        catch (err) {
+          if (opts?.method || !err.message.startsWith('not recorded in world "') ||
+              path !== `/api/sessions/${encodeURIComponent(sessionId)}`) throw err;
+          const snapshot = store.getState();
+          const session = snapshot.sessions.find((s) => s.id === sessionId) ?? sess;
+          if (!session) throw err;
+          return { session, approvals: snapshot.approvals, turns: [
+            session.firstPrompt && { role: 'user', text: session.firstPrompt, time: session.createdAt },
+            session.last && { role: 'assistant', text: session.last, time: session.updatedAt },
+          ].filter(Boolean) };
+        }
+      },
+      completionSources: panel ? st.completionSources : null,
       pauseContext: initialPauseContext,
       pollMs: POLL_MS,
       doc,
@@ -281,13 +299,13 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         await call(`/api/approvals/${encodeURIComponent(approval.id)}`, { allow, always });
         await Promise.all([loadSnapshot(), loadGoal()]);
       },
-      onClose: () => {
+      onClose: panel ? null : () => {
         if (activeModal === modal) activeModal = null;
         void loadSnapshot();
         void loadGoal();
       },
     });
-    activeModal = modal;
+    if (!panel) activeModal = modal;
     if (goalId != null && (initialPauseContext || !detail) && !isClosed(goalObj?.status)) {
       void store
         .fetchJson(`/api/goals/${goalId}/pause`)
@@ -299,6 +317,70 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         })
         .catch(() => {});
     }
+    return modal;
+  };
+
+  // In the Study layout, batch controls, plan review, gates, pause review and the loop open as a sheet
+  // inside the workspace (like the inline chat) instead of a floating modal. Same components, same handlers.
+  const sheetModal = () => (store.getState().layout === 'study'
+    ? (opts) => openModal({ ...opts, container: study.sheet, inline: true })
+    : undefined);
+
+  let loopSheet = null;
+  const renderLoopSheet = () => {
+    if (!loopSheet || loopSheet.modal.isClosed()) return;
+    const st = store.getState();
+    const g = currentGoal();
+    if (!g || g.id !== loopSheet.goalId) return closeActiveModal();
+    const d = st.goalDetail?.goal?.id === g.id ? st.goalDetail : null;
+    const batches = d?.batches ?? [];
+    loopSheet.modal.setTitle(d?.loop?.name || (d ? 'No loop attached' : 'Loop'));
+    loopSheet.modal.setSubtitle(`Goal #${g.id} · ${goalTitle(g)}`);
+    loopSheet.modal.setBody(d
+      ? renderLoopPanel(h, {
+        loop: d.loop,
+        loops: st.loops,
+        busy: st.loopBusy,
+        closed: isClosed(g.status),
+        activity: describeLoopActivity({ goal: g, detail: d, worker: st.worker, resuming: isResuming(g.id) }),
+        resuming: isResuming(g.id),
+      }, {
+        onAttach: (templateId) => void setGoalLoop(g, templateId),
+        onDetach: () => confirmDetachLoop(g, d.loop),
+        onPause: () => void goalAction('pause', g),
+        onReviewPause: () => openPauseReviewModalFor(g, d),
+        onResume: () => openPauseReviewModalFor(g, d),
+        onComplete: () => void goalAction('done', g),
+        onOpenSession: openSession,
+        onOpenBatch: (id) => openBatchModalFor({ batch: batches.find((b) => b.id === id) ?? { id } }),
+        onManageLoops: () => openConfigModalFor('loops'),
+      })
+      : h('p', { class: 'faint' }, 'Loading the loop…'));
+  };
+  /** Loop details: steps, refs, pause and controls. `step` scrolls to that step. */
+  const openLoopSheet = (step = -1) => {
+    const g = currentGoal();
+    if (!g) return null;
+    closeActiveModal();
+    if (!store.getState().loops) void loadLoops();
+    const open = sheetModal() ?? openModal;
+    const modal = open({
+      category: 'Loop',
+      title: '',
+      doc,
+      onClose: () => {
+        if (activeModal === modal) activeModal = null;
+        if (loopSheet?.modal === modal) loopSheet = null;
+      },
+    });
+    modal.dialog.classList?.add?.('loop-sheet');
+    activeModal = modal;
+    loopSheet = { modal, goalId: g.id };
+    renderLoopSheet();
+    // The range shows non-retired steps only, so index those.
+    const target = step >= 0 ? modal.bodyEl.querySelectorAll?.('.loop-panel-step:not(.is-retired)')?.[step] : null;
+    target?.classList?.add?.('is-focused');
+    target?.scrollIntoView?.({ block: 'center' });
     return modal;
   };
 
@@ -316,6 +398,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       fetchJson: store.fetchJson,
       call,
       doc,
+      openModal: sheetModal(),
       onOpenSession: (sid) => openChatModalForSession(sid),
       onAction: async (action) => {
         toast(`Batch ${action} completed`);
@@ -361,6 +444,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       fetchJson: store.fetchJson,
       call,
       doc,
+      openModal: sheetModal(),
       onAction: async (action) => {
         toast(`Gate ${action} completed`);
         await Promise.all([loadSnapshot(), loadGoal()]);
@@ -382,6 +466,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const parents = list.length
       ? list.map((s) => ({ id: s.id, title: `${sessionTitle(s)} (${statusLabel(s.status)})` }))
       : [{ id: '', title: `Goal #${goal.id}: ${goalTitle(goal)} (Root)` }];
+    if (store.getState().layout === 'study') return openOmnibar({ goalId: goal.id, parents });
     const modal = openSpawnModal({
       parents,
       subtitle: `Goal #${goal.id} • ${goalTitle(goal)}`,
@@ -407,10 +492,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   // ---------- navigation & actions ----------
   const setHash = (hash) => win?.history?.replaceState?.(null, '', hash);
   const selectGoal = (goalId, { focus } = {}) => {
-    const same = store.getState().selectedGoalId === goalId;
+    const { selectedGoalId, study: studyState } = store.getState();
+    const same = selectedGoalId === goalId;
     store.setState({
       selectedGoalId: goalId,
       paletteOpen: false,
+      ...(!same && studyState?.view === 'chat' ? { study: { ...STUDY_DEFAULT } } : {}),
       ...(same ? {} : { goalDetail: null, editingContextGoalId: null, editingSpecGoalId: null, editingNoteId: null, showAllNotes: false }),
       ...(focus ? { focus } : {}),
     });
@@ -419,13 +506,22 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   };
 
   const openSession = (id) => {
+    if (!id) return;
+    closeActiveModal();
     const st = store.getState();
     const s = (st.sessions ?? []).find((x) => x.id === id) ?? st.goalDetail?.sessions?.find((x) => x.id === id);
     if (s?.goalId != null && s.goalId !== st.selectedGoalId) {
       selectGoal(s.goalId);
     }
     setHash(`#s=${encodeURIComponent(id)}`);
-    openChatModalForSession(id);
+    if (st.layout === 'study') {
+      store.setState((p) => ({
+        selectedSessionId: id, paletteOpen: false,
+        study: { ...p.study, view: 'chat', chatId: id, node: null, phase: -1 },
+      }));
+      return;
+    }
+    return mountSessionChat(id);
   };
 
   const back = () => {
@@ -445,15 +541,20 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     store.setState({ draft, omniError: null });
   };
 
-  const openOmnibar = ({ goalId, type, project } = {}) => {
+  const openOmnibar = ({ goalId, type, project, parents = null } = {}) => {
     const st = store.getState();
     const patch = {};
     if (goalId != null) Object.assign(patch, { type: 'session', goalId });
     else if (type) Object.assign(patch, { type, ...(type === 'session' ? {} : { goalId: null }) });
     if (project !== undefined && goalId == null) patch.project = project;
-    else if (st.draft.type === 'session' && st.draft.goalId == null) patch.goalId = st.selectedGoalId ?? null;
+    else if (goalId == null && !type && st.draft.type === 'session') {
+      // An empty composer follows the active goal. Keep a saved draft on its original goal.
+      if (st.draft.goalId == null || !st.draft.message?.trim()) patch.goalId = st.selectedGoalId ?? null;
+    }
     updateDraft(patch);
-    store.setState({ omniOpen: true, paletteOpen: false, omniError: null, omniMatchIndex: -1 });
+    const active = st.study?.view === 'chat' ? st.study.chatId : null;
+    const parentId = parents?.find((p) => p.id === active)?.id ?? parents?.[0]?.id;
+    store.setState({ omniOpen: true, omniParents: parents, omniParentId: parentId, paletteOpen: false, omniError: null, omniMatchIndex: -1 });
     if (!st.models) store.fetchJson('/api/models').then((m) => store.setState({ models: m ?? {} })).catch(() => store.setState({ models: {} }));
     if (!st.loops) void loadLoops();
     if (!st.completionSources) void loadCompletionSources();
@@ -490,8 +591,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     try {
       if (action === 'pin') {
         const res = await call(`/api/pins/${goal.id}`);
-        store.setState({ pins: res.pins ?? [] });
-        toast(res.action === 'pinned' ? `#${goal.id} pinned to MAIN` : `#${goal.id} unpinned`);
+        // Preview writes return only an acknowledgement. Prefer the server's canonical order.
+        const current = store.getState().pins ?? [];
+        const pinned = current.some((id) => Number(id) === Number(goal.id));
+        const pins = res.pins ?? (pinned ? current.filter((id) => Number(id) !== Number(goal.id)) : [goal.id, ...current]);
+        store.setState({ pins });
+        toast(pins.some((id) => Number(id) === Number(goal.id)) ? `#${goal.id} pinned` : `#${goal.id} unpinned`);
         return;
       }
       if (action === 'autopilot') {
@@ -602,6 +707,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const modal = openPauseReviewModal({
       pause: latestPause,
       doc,
+      openModal: sheetModal(),
       onOpenSession: (sid) => openChatModalForSession(sid),
       onAnswer: async ({ answers, message, resumeAfter }) => {
         if (resumeAfter) setResuming(goal.id, true);
@@ -692,6 +798,10 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     if (st.omniSending) return;
     const draft = st.draft.type === 'session' && st.draft.goalId == null ? { ...st.draft, goalId: st.selectedGoalId } : st.draft;
     const req = buildRequest(draft);
+    if (st.omniParents && draft.type === 'session' && !req.error) {
+      if (!req.body.prompt) return store.setState({ omniError: 'Enter a side question first' });
+      if (st.omniParentId) req.body.parentId = st.omniParentId;
+    }
     if (req.error) return store.setState({ omniError: req.error });
     store.setState({ omniSending: true, omniError: null });
     try {
@@ -701,7 +811,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       await loadSnapshot();
       const id = res?.id ?? res?.session?.id ?? res?.sessionId;
       toast(draft.type === 'goal' ? 'Goal created' : 'Session started');
-      if (draft.goalId != null) selectGoal(draft.goalId, { focus: 'right' });
+      if (draft.type === 'session' && draft.goalId != null) selectGoal(draft.goalId, { focus: 'right' });
       if (id) openChatModalForSession(id);
     } catch (err) {
       store.setState({ omniError: err.message });
@@ -949,6 +1059,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     onDraft: (patch) => updateDraft(patch),
     onSubmit: () => void submitOmnibar(),
     onClose: () => store.setState({ omniOpen: false }),
+    onParent: (id) => store.setState({ omniParentId: id }),
     onMatchIndex: (i) => store.setState({ omniMatchIndex: i }),
     onOpenMatch: (it) => {
       store.setState({ omniOpen: false });
@@ -1252,6 +1363,11 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     store,
     actions: {
       currentGoal: () => currentGoal(),
+      mountSessionChat,
+      showGoalHash: () => {
+        const id = store.getState().selectedGoalId;
+        setHash(id == null ? '#' : `#g=${id}`);
+      },
       selectGoal: (id) => selectGoal(id),
       openSession: (id) => openSession(id),
       openOmnibar: (opts) => openOmnibar(opts),
@@ -1265,9 +1381,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       isResuming: (goalId) => isResuming(goalId),
       toast: (text) => toast(text),
       setLayout,
+      toggleCollapsed,
       openSpawnForGoal: (goal, detail) => openSpawnForGoal(goal, detail),
       toggleRightPanel: () => toggleRightPanel(),
       openConfigModalFor: (section) => openConfigModalFor(section),
+      openLoopSheet: (step) => openLoopSheet(step),
+      closeSheet: () => closeActiveModal(),
       toggleTheme: () => {
         store.setState((p) => ({ theme: p.theme === 'navy' ? 'beige' : 'navy' }));
         savePrefs();
@@ -1311,11 +1430,14 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const layoutSwitched = changed('layout', st.layout);
     if (layoutSwitched) {
       for (const k of Object.keys(memo)) if (k !== 'layout') delete memo[k];
+      if (!studyOn) study.suspend();
+      (studyOn ? study.composer : root).appendChild(regions.omni);
       if (shell.style) shell.style.display = studyOn ? 'none' : '';
       if (study.root.style) study.root.style.display = studyOn ? '' : 'none';
     }
+    if (loopSheet && changed('loopSheet', st.selectedGoalId, st.goalDetail, st.loops, st.loopBusy, st.worker, st.resuming)) renderLoopSheet();
     if (studyOn) {
-      if (changed('study', st.goals, st.sessions, st.approvals, st.pins, st.goalDetail, st.selectedGoalId, st.study, st.theme, st.resuming, st.connected, st.error, st.studyCompact, st.rightOpen)) {
+      if (changed('study', st.omniOpen, st.collapsed, st.goals, st.sessions, st.approvals, st.pins, st.goalDetail, st.selectedGoalId, st.study, st.theme, st.resuming, st.connected, st.error, st.studyCompact, st.rightOpen)) {
         study.render(st);
       }
       // The outputs panel is the classic right pane, moved into the study drawer while it's open.
@@ -1347,9 +1469,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         renderRight(st);
       }
     }
-    if (changed('omni', st.omniOpen, st.draft, st.models, st.loops, st.completionSources, st.omniSending, st.omniError, st.omniMatchIndex, st.omniOpen ? st.goals : null, st.omniOpen ? st.projects : null, st.selectedGoalId)) {
+    if (changed('omni', st.omniParents, st.omniParentId, st.omniOpen, st.draft, st.models, st.loops, st.completionSources, st.omniSending, st.omniError, st.omniMatchIndex, st.omniOpen ? st.goals : null, st.omniOpen ? st.projects : null, st.selectedGoalId)) {
       omnibar.render({
         open: st.omniOpen,
+        inline: studyOn,
+        parents: st.omniParents,
+        parentId: st.omniParentId,
         draft: st.draft,
         goals: st.goals,
         projects: knownProjects(st),

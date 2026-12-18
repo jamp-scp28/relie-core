@@ -184,7 +184,7 @@ function buildTurnBubble(turn, doc, isClosed) {
 
   return h(
     'div',
-    { class: ['chat-bubble', isUser ? 'chat-bubble--user' : 'chat-bubble--agent'] },
+    { role: 'group', 'aria-label': isUser ? 'You' : 'Agent', class: ['chat-bubble', isUser ? 'chat-bubble--user' : 'chat-bubble--agent'] },
     timeText || copyBtn
       ? h(
           'div',
@@ -245,6 +245,7 @@ function normalizePauseContext(raw, sessionId) {
  * @param {(approval: any, allow: boolean, always?: boolean) => any} [opts.onAnswer]
  * @param {() => void} [opts.onClose]
  * @param {number} [opts.pollMs=1500]
+ * @param {{host: Element, memory: object}} [opts.panel] Mount in the Study workspace.
  * @param {Node} [opts.container]
  * @param {Document} [opts.doc]
  */
@@ -260,6 +261,7 @@ export function openChatModal({
   onClose = null,
   pollMs = 1500,
   container = null,
+  panel = null,
   doc = globalThis.document,
 } = {}) {
   if (!sessionId) throw new Error('openChatModal requires sessionId');
@@ -446,7 +448,8 @@ export function openChatModal({
     const input = h('textarea', {
       class: 'chat-modal-input',
       rows: 2,
-      autofocus: true,
+      autofocus: !panel,
+      'aria-label': 'Message session',
       placeholder: 'Ask a follow-up… (Enter to send · Shift+Enter newline · / skills · @ mentions)',
       onInput: () => {
         completionSel = 0;
@@ -547,25 +550,36 @@ export function openChatModal({
 
     const bodyNode = h('div', { class: 'chat-modal-root' }, transcriptEl, activityEl, agentsEl, queueEl, approvalsEl, errorEl, pauseBarEl, composerEl);
 
-    const modal = openModal({
-      category: 'SESSION',
-      title: String(sessionId),
-      subtitle: 'loading…',
-      body: bodyNode,
-      container,
-      doc,
-      onClose: () => {
-        if (pollTimer !== null) {
-          clearInterval(pollTimer);
-          pollTimer = null;
-        }
-        if (liveTimer !== null) {
-          clearInterval(liveTimer);
-          liveTimer = null;
-        }
-        onClose?.();
-      },
+    const dispose = () => {
+      if (pollTimer !== null) clearInterval(pollTimer);
+      if (liveTimer !== null) clearInterval(liveTimer);
+      pollTimer = liveTimer = null;
+      onClose?.();
+    };
+    // Study owns the header and navigation. Both hosts share one chat controller.
+    const modal = panel ? mountPanel() : openModal({
+      category: 'SESSION', title: String(sessionId), subtitle: 'loading…',
+      body: bodyNode, container, doc, onClose: dispose,
     });
+    function mountPanel() {
+      let closed = false;
+      const { host, memory } = panel;
+      input.value = memory.draft ?? '';
+      input.placeholder = 'Message this session…';
+      input.addEventListener('input', () => { memory.draft = input.value; });
+      mount(host, bodyNode);
+      return {
+        isClosed: () => closed,
+        close() {
+          if (closed) return;
+          closed = true;
+          memory.draft = input.value;
+          if (!initialLoad) memory.scroll = isAtScrollBottom(transcriptEl) ? null : transcriptEl.scrollTop;
+          dispose();
+          bodyNode.remove();
+        },
+      };
+    }
 
     const syncLiveTimer = (active) => {
       if (active && Number(pollMs) > 0 && liveTimer === null && !modal.isClosed()) {
@@ -808,7 +822,7 @@ export function openChatModal({
         const subtitle = loading && !session ? 'loading…' : formatSubtitle(session, sessionId);
 
         const headerSig = `${category}\0${title}\0${subtitle}`;
-        if (headerSig !== lastHeaderSig) {
+        if (!panel && headerSig !== lastHeaderSig) {
           lastHeaderSig = headerSig;
           modal.setCategory(category);
           modal.setTitle(title);
@@ -890,10 +904,12 @@ export function openChatModal({
           if (!hasActiveSelectionIn(doc, transcriptEl)) {
             // Stick to the bottom on first paint and whenever the user is already there;
             // otherwise keep the exact scroll position so reading older turns isn't yanked down.
-            transcriptEl.scrollTop = atBottom || initialLoad ? transcriptEl.scrollHeight : prevScrollTop;
+            transcriptEl.scrollTop = initialLoad
+              ? (panel?.memory.scroll ?? transcriptEl.scrollHeight)
+              : atBottom ? transcriptEl.scrollHeight : prevScrollTop;
           }
         }
-        initialLoad = false;
+        if (!loading && session) initialLoad = false;
 
         renderActivity(liveModel);
 
@@ -931,7 +947,21 @@ export function openChatModal({
                 ...pending.map((a) =>
                   renderApprovalCard(h, a, {
                     className: 'chat-modal-approval',
-                    onAnswer: (ap, allow, always) => void answer(ap, allow, always),
+                    onAnswer: (ap, allow, always) => {
+                      if (!panel) return void answer(ap, allow, always);
+                      const card = [...approvalsEl.querySelectorAll('[data-approval-id]')]
+                        .find((el) => el.dataset.approvalId === String(ap.id));
+                      if (!card) return;
+                      card.querySelector('.sc-confirm')?.remove();
+                      const confirm = h('div', { class: 'sc-confirm' },
+                        h('span', null, !allow ? 'Deny this request?' : always ? 'Allow for the rest of this session?' : 'Allow this request once?'),
+                        h('button', { class: 'btn btn-small', onClick: () => confirm.remove() }, 'Cancel'),
+                        h('button', { class: 'btn btn-small btn-primary', onClick: () => {
+                          confirm.remove();
+                          void answer(ap, allow, always);
+                        } }, 'Confirm'));
+                      card.appendChild(confirm);
+                    },
                   }),
                 ),
               ),
@@ -1034,7 +1064,8 @@ export function openChatModal({
     };
 
     const send = async () => {
-      const text = String(input.value ?? '').trim();
+      const draft = String(input.value ?? '');
+      const text = draft.trim();
       if (!text || state.sending || modal.isClosed()) return;
       completionSel = 0;
       completionDismissedStart = -1;
@@ -1050,11 +1081,15 @@ export function openChatModal({
             body: JSON.stringify({ prompt: text }),
           });
         }
-        input.value = '';
-        input.setAttribute?.('value', '');
+        if (panel && panel.memory.draft === draft) panel.memory.draft = '';
+        if (modal.isClosed()) return;
+        if (input.value === draft) {
+          input.value = '';
+          input.setAttribute?.('value', '');
+        }
         state = { ...state, sending: false };
         renderView();
-        input.focus?.();
+        if (!panel || panel.host.contains(doc.activeElement)) input.focus?.();
         await refresh({ force: true });
       } catch (err) {
         state = { ...state, sending: false, error: err?.message ?? String(err) };

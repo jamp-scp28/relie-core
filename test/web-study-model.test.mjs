@@ -13,6 +13,7 @@ import {
   indexRows,
   attentionGoals,
 } from '../web/public/lib/study-model.mjs';
+import { filterGroups, projectGroups } from '../web/public/components/study/goals.mjs';
 
 const NOW = Date.parse('2026-12-17T12:00:00Z');
 const session = (id, goalId, status, extra = {}) => ({ id, goalId, status, title: id, createdAt: '2026-12-17T10:00:00Z', updatedAt: '2026-12-17T10:30:00Z', parentId: null, ...extra });
@@ -113,5 +114,51 @@ describe('web/public/lib/study-model.mjs', () => {
     assert.deepEqual(attentionGoals({ goals }).map((g) => g.id), [2]);
     assert.deepEqual(indexRows({ goals }, 'web').map((r) => r.goal.id), [3]);
     assert.equal(indexRows({ goals }).at(-1).goal.id, 4, 'closed goals last');
+  });
+
+  it('groups several batches with their waves and keys tasks by batch', () => {
+    const goal = { id: 6 };
+    const detail = {
+      goal,
+      sessions: [session('lead', 6, 'idle'), session('a', 6, 'idle'), session('b', 6, 'running')],
+      batches: [
+        { id: 1, status: 'done', sourceSessionId: 'lead', tasks: [task(1, 1, 'done', 'a')] },
+        { id: 2, status: 'running', sourceSessionId: 'lead', tasks: [task(1, 1, 'failed', 'b'), task(2, 2, 'queued')] },
+      ],
+    };
+    const map = goalMap(goal, detail, { now: NOW });
+    assert.equal(map.main.id, 'lead');
+    assert.deepEqual(map.groups.map((g) => [g.key, g.state, g.waves.length, g.desc]), [['b:1', 'done', 1, '1 of 1 done'], ['b:2', 'blocked', 2, '0 of 2 done']]);
+    // Task ids repeat across batches, so keys carry the batch.
+    assert.deepEqual(map.branches.map((b) => b.key), ['t:1:1', 't:2:1', 't:2:2']);
+    assert.deepEqual(map.targets.map((t) => t.key), ['b:1', 'b:2']);
+    assert.equal(mapSummary(map), '2 batches   /   1 of 3 done');
+    const failed = decisions(goal, detail).find((x) => x.kind === 'failed');
+    assert.equal(failed.branchKey, 't:2:1');
+    // A batch whose source is a task session does not become the main session.
+    const fromTask = goalMap(goal, { ...detail, batches: [{ ...detail.batches[0], sourceSessionId: 'a' }] });
+    assert.equal(fromTask.main.id, 'lead');
+  });
+
+  it('groups goals by project with pins first and filters by title, project, #id or session', () => {
+    const st = {
+      goals: [
+        { id: 1, title: 'Ship offline mode', project: 'Mobile', status: 'working' },
+        { id: 2, title: 'Billing', project: 'Payments', status: 'done' },
+        { id: 3, title: 'Settings', project: 'Payments', status: 'open' },
+        { id: 9, kind: 'group', title: 'Group' },
+      ],
+      pins: [3],
+      sessions: [session('s', 1, 'running', { title: 'Fix the importer' })],
+    };
+    const groups = projectGroups(st);
+    assert.deepEqual(groups.map((p) => [p.name, p.rows.map((r) => r.goal.id)]), [['Payments', [3, 2]], ['Mobile', [1]]]);
+    assert.equal(groups[0].rows[0].pinned, true);
+    const ids = (q) => filterGroups(groups, q, st.sessions).flatMap((p) => p.rows.map((r) => r.goal.id));
+    assert.deepEqual(ids('pay'), [3, 2]);
+    assert.deepEqual(ids('#2'), [2]);
+    assert.deepEqual(ids('importer'), [1]);
+    assert.deepEqual(ids('zzz'), []);
+    assert.equal(filterGroups(groups, '  '), groups);
   });
 });

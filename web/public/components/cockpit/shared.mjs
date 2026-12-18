@@ -12,6 +12,9 @@ export const sessionTitle = (s) => s?.shortTitle || s?.title || s?.id || '';
 export const goalTitle = (g) => g?.shortTitle || g?.title || `Goal #${g?.id}`;
 
 const ICONS = {
+  pin: [['path', { d: 'M15 3l6 6-3 1-4 5v4l-9-9h4l5-4zM9.5 14.5 3 21' }]],
+  plus: [['path', { d: 'M12 4v16M4 12h16' }]],
+  chevron: [['path', { d: 'M6 9l6 6 6-6' }]],
   loop: [
     ['path', { d: 'M12 12C9 8 8 6.6 5.8 6.6a5.4 5.4 0 0 0 0 10.8c4.1 0 8.3-10.8 12.4-10.8a5.4 5.4 0 0 1 0 10.8C16 17.4 15 16 12 12Z', transform: 'translate(1 1) scale(.92)' }],
   ],

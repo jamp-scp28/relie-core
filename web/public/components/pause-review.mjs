@@ -412,6 +412,7 @@ export function openPauseReviewModal({
   onClose = null,
   container = null,
   doc = globalThis.document,
+  openModal: openModalImpl = openModal,
 } = {}) {
   if (!doc) throw new Error('openPauseReviewModal requires a document');
 
@@ -502,7 +503,7 @@ export function openPauseReviewModal({
 
     const kickerEl = h('span', { class: 'pause-review-kicker' });
     const pillEl = h('span', { class: 'pause-review-pill' }, icon('pause', 12, true), h('span', null, 'Awaiting input'));
-    const modal = openModal({
+    const modal = openModalImpl({
       category: h('span', { class: 'pause-review-category' }, kickerEl, pillEl),
       title: '',
       subtitle: '',

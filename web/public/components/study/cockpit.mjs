@@ -6,39 +6,92 @@
  * actions (from main.mjs): currentGoal, selectGoal, openSession, openOmnibar, goalAction, answer,
  * flowAction, openGateModalFor, openPlanForReview, openPauseReviewModalFor, openBatchModalFor,
  * isResuming, toast, setLayout, toggleTheme, toggleCompact, openSpawnForGoal, toggleRightPanel,
- * openConfigModalFor. The outputs panel (classic `side-out`) is hosted in `drawer` by main.mjs.
+ * openConfigModalFor, toggleCollapsed. The outputs panel (classic `side-out`) is hosted in `drawer` by main.mjs.
+ * Layout: goal panel (goals.mjs: goals, search, workspace controls) | toolbar (goal heading, Map/Chat/Batch,
+ * goal actions) over the drawing or the inline chat. There is no bottom bar.
  */
-import { h, mount } from '../../lib/h.mjs';
-import { svgIcon } from '../cockpit/shared.mjs';
+import { h } from '../../lib/h.mjs';
+import { sessionTitle, svgIcon } from '../cockpit/shared.mjs';
+import { renderApprovalCard } from '../approval-card.mjs';
+import { createGoalRail, projectGroups } from './goals.mjs';
+import { createChatPanel } from './chat-panel.mjs';
 import { makeKit, readPalette } from './svg.mjs';
 import { renderFrame, LIST_PAGE } from './views.mjs';
-import { attentionGoals, decisions, goalMap, goalState, goalStateLabel, indexRows, isWaiting, loopTrack, stripGoals } from '../../lib/study-model.mjs';
+import { attentionGoals, decisions, goalMap, goalState, goalStateLabel, isWaiting, loopTrack } from '../../lib/study-model.mjs';
 
-export const STUDY_DEFAULT = Object.freeze({ view: 'map', node: null, phase: -1, choice: 0, decision: 0, query: '', cursor: 0, list: 0 });
-const VIEWS_LABEL = { map: 'Map', batch: 'Batch', index: 'All goals' };
+export const STUDY_DEFAULT = Object.freeze({ view: 'map', node: null, wave: null, phase: -1, choice: 0, decision: 0, list: 0 });
+const VIEWS = [['map', 'Map', 'home', 'Esc'], ['chat', 'Chat', 'chat', ''], ['batch', 'Batch', 'batch-view', 'B']];
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const isEditable = (el) => Boolean(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable));
 
 export function createStudyCockpit({ doc, win, store, actions }) {
   const art = h('div', { class: 'study-art' });
-  const search = h('input', {
-    class: 'study-search', type: 'text', 'aria-label': 'Search goals', placeholder: 'Find a goal or project', maxlength: '80', autocomplete: 'off', spellcheck: 'false',
-    onInput: (e) => set({ query: e.target.value, cursor: 0 }),
-  });
   const toolbar = h('div', { class: 'study-toolbar', role: 'toolbar', 'aria-label': 'Goal actions' });
-  const page = h('div', { class: 'study-page' }, art, search, toolbar);
+  const recenter = h('button', { type: 'button', class: 'study-recenter', hidden: true, title: 'Re-centre the canvas (0 or double-click)',
+    onClick: () => resetPan() }, 'Re-centre');
+  const page = h('div', { class: 'study-page' }, art, recenter);
   const frame = h('div', { class: 'study-frame' }, page);
   const drawer = h('div', { class: 'study-drawer' });
-  const main = h('div', { class: 'study-main' }, frame, drawer);
-  const foot = h('nav', { class: 'study-foot', 'aria-label': 'Views and settings' });
-  const root = h('div', { class: 'study-root' }, main, foot);
+  // "Needs you": the classic approval cards and quick decisions, as a column beside the canvas.
+  const dock = h('aside', { class: 'study-dock', 'aria-label': 'Needs you', hidden: true });
+  // Batch controls, plan review, gates, pause review and loop details open here (main.mjs `sheetModal`).
+  const sheet = h('div', { class: 'study-sheet' });
+  const main = h('div', { class: 'study-main' }, frame, dock, drawer, sheet);
+  const rail = createGoalRail({ act, actions, doc });
+  const composer = h('div', { class: 'study-compose' });
+  const workspace = h('div', { class: 'study-workspace' }, toolbar, main, composer);
+  const root = h('div', { class: 'study-root' }, h('div', { class: 'study-shell' }, rail.root, workspace));
+  const chat = createChatPanel({ doc, actions, act, drawer, resolveDecision });
+  main.appendChild(chat.root);
+  chat.root.hidden = true;
   let menuOpen = false;
+  const syncSheet = () => root.classList.toggle('has-sheet', sheet.childElementCount > 0);
+  if (win?.MutationObserver) new win.MutationObserver(syncSheet).observe(sheet, { childList: true });
+  let dockSig = null, dockFocus = null;
 
   let kit = null;
   let kitKey = '';
   let lastVm = null;
   let lastView = null;
   let lastHeight = 840;
+
+  // ------------------------------------------------------------ pan & zoom (the drawing only; loop and goals stay put)
+  const PAN_VIEWS = new Set(['map', 'detail']);
+  let pan = { x: 0, y: 0, s: 1 };
+  let panKey = null, drag = null, swallowClick = false;
+  const canPan = () => PAN_VIEWS.has(lastVm?.view);
+  const unit = () => 1600 / (art.querySelector('svg')?.getBoundingClientRect().width || 1600);
+  function applyPan() {
+    art.querySelector('.study-pan')?.setAttribute('transform', `translate(${pan.x} ${pan.y}) scale(${pan.s})`);
+    recenter.hidden = pan.x === 0 && pan.y === 0 && pan.s === 1;
+  }
+  function resetPan() { pan = { x: 0, y: 0, s: 1 }; applyPan(); }
+  art.addEventListener?.('pointerdown', (e) => {
+    if (!canPan() || e.button !== 0) return;
+    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, px: pan.x, py: pan.y, moved: false };
+  });
+  art.addEventListener?.('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.moved) {
+      if (Math.hypot(dx, dy) < 5) return;
+      // Capture only once it is a drag, so a plain click still reaches the node under the pointer.
+      drag.moved = true;
+      art.setPointerCapture?.(e.pointerId);
+      root.classList.add('is-panning');
+    }
+    const k = unit();
+    pan = { ...pan, x: drag.px + dx * k, y: drag.py + dy * k };
+    applyPan();
+  });
+  const endDrag = () => {
+    if (drag?.moved) { swallowClick = true; setTimeout(() => { swallowClick = false; }, 0); }
+    drag = null;
+    root.classList.remove('is-panning');
+  };
+  art.addEventListener?.('pointerup', endDrag);
+  art.addEventListener?.('pointercancel', endDrag);
+  art.addEventListener?.('dblclick', (e) => { if (canPan() && !e.target?.closest?.('[data-do]')) resetPan(); });
 
   const ui = (st = store.getState()) => ({ ...STUDY_DEFAULT, ...(st.study ?? {}) });
   const set = (patch) => store.setState((p) => ({ study: { ...STUDY_DEFAULT, ...(p.study ?? {}), ...patch } }));
@@ -70,35 +123,34 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     const map = goalMap(goal, detail, { approvals: st.approvals ?? [] });
     const decs = goal ? decisions(goal, detail, args) : [];
     const track = loopTrack(goal, detail);
-    const strip = stripGoals({ goals: st.goals ?? [], pins: st.pins ?? [], approvals: st.approvals ?? [], sessions: st.sessions ?? [], selectedGoalId: st.selectedGoalId, detail }).map((x) => ({ ...x, label: goalStateLabel(x.goal, x.state) }));
+    const projects = projectGroups(st);
+    const strip = projects.flatMap((p) => st.collapsed?.includes('study-project:' + p.name) ? [] : p.rows);
     const need = attentionGoals({ goals: st.goals ?? [], approvals: st.approvals ?? [], sessions: st.sessions ?? [], detail });
     const mainB = map.mainBranch ? { ...map.mainBranch, kind: 'Main' } : null;
     const all = [mainB, ...map.branches, ...map.others].filter(Boolean);
     const findBranch = (key) => all.find((b) => b.key === key) ?? null;
 
     let view = u.view;
-    if (view !== 'index' && view !== 'map' && !goal) view = 'map';
-    if (view === 'review' && !decs.length) view = 'map';
+    // 'index' (the old all-goals view) may still sit in saved state: the goal panel replaced it.
+    // 'review' (the old SVG decision lens) is now the "Needs you" column on the map.
+    if (view === 'index' || view === 'review' || (view !== 'chat' && view !== 'map' && !goal)) view = 'map';
     const branch = view === 'detail' ? findBranch(u.node) : null;
     if (view === 'detail' && !branch) view = 'map';
-    const decisionIdx = clamp(u.decision, 0, Math.max(0, decs.length - 1));
-    const decision = decs[decisionIdx] ?? null;
-    const choice = clamp(u.choice, 0, Math.max(0, (decision?.choices.length ?? 1) - 1));
 
     const phase = view === 'batch' && u.phase >= 0 && u.phase < track.stages.length ? u.phase : -1;
-    let listRows = all;
+    const group = view === 'batch' && phase < 0 ? map.groups.find((b) => b.key === u.node) : null;
+    const wave = group?.waves.find((w) => w.wave === u.wave);
+    let listRows = wave?.rows ?? group?.children ?? all;
     if (phase >= 0) {
       const stage = track.stages[phase];
       const ss = new Set((stage.refs?.sessions ?? []).map(String));
       const bs = new Set((stage.refs?.batches ?? []).map(String));
       listRows = all.filter((b) => ss.has(String(b.sessionId)) || bs.has(String(b.batchId)));
     }
-    const rows = view === 'index' ? indexRows({ goals: st.goals ?? [], approvals: st.approvals ?? [], sessions: st.sessions ?? [], detail }, u.query) : [];
     const height = win?.innerHeight ?? 900;
     return {
-      goal, detail, state, stateLabel: goal ? goalStateLabel(goal, state) : '', map, decisions: decs, decision, decisionIdx, choice, track, strip, need,
-      needCount: need.length, selectedId: st.selectedGoalId, view, branch, phase, listRows, listOffset: u.list, findBranch,
-      index: { rows, cursor: clamp(u.cursor, 0, Math.max(0, rows.length - 1)) },
+      goal, detail, state, stateLabel: goal ? goalStateLabel(goal, state) : '', map, decisions: decs, track, projects, strip, need, group, wave,
+      needCount: need.length, selectedId: st.selectedGoalId, view, branch, phase, all, listRows, listOffset: u.list, findBranch,
       control: loopControl(goal, state, decs, track),
       compact: Boolean(st.studyCompact) || height < 700,
       theme: st.theme, connected: st.connected, error: st.error,
@@ -108,7 +160,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
   // ------------------------------------------------------------ actions
   async function resolveDecision(vm, dec, choiceId) {
     const goal = vm.goal;
-    const backToMap = () => set({ view: 'map', choice: 0, decision: 0 });
+    const backToMap = () => { if (vm.view !== 'chat') set({ view: 'map', choice: 0, decision: 0 }); };
     if (dec.kind === 'approval') {
       backToMap();
       await actions.answer(dec.payload, choiceId !== 'deny', choiceId === 'always');
@@ -135,51 +187,82 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     const goal = vm.goal;
     let m;
     if (d === 'noop') return;
-    if (d === 'home') return set({ view: 'map', phase: -1, choice: 0, list: 0 });
-    if (d === 'index') {
-      const rows = indexRows({ goals: st.goals ?? [], approvals: st.approvals ?? [], sessions: st.sessions ?? [], detail: vm.detail }, '');
-      return set({ view: 'index', query: '', cursor: Math.max(0, rows.findIndex((r) => r.goal.id === st.selectedGoalId)) });
+    if (st.omniOpen) store.setState({ omniOpen: false });
+    // Moving somewhere else closes an open sheet (batch, gate, pause, loop).
+    if (sheet.childElementCount && /^(home|chat|batch-view|main|go:|node:|group:|new-session|new$|index|find)/.test(d)) actions.closeSheet();
+    if (d === 'loop' || d === 'attach-loop') return actions.openLoopSheet();
+    if ((m = /^stage(\d+)$/.exec(d))) return actions.openLoopSheet(Number(m[1]));
+    if (d.startsWith('group:')) {
+      const [, id, wave] = d.split(':');
+      return set({ view: 'batch', node: 'b:' + id, wave: Number(wave) || null, phase: -1, list: 0 });
     }
-    if (d === 'clear') { search.value = ''; set({ query: '', cursor: 0 }); search.focus?.(); return; }
-    if (d === 'new') return actions.openOmnibar();
-    if (d === 'attach-loop') return actions.openConfigModalFor('loops');
-    if (d === 'new-session') return actions.openOmnibar(goal ? { goalId: goal.id } : {});
+    if (d === 'home') {
+      if (vm.view === 'chat') actions.showGoalHash();
+      return set({ view: 'map', phase: -1, choice: 0, list: 0 });
+    }
+    // The header's Batch button always opens the batch view, also from the chat.
+    if (d === 'batch-view') {
+      if (vm.view === 'chat') actions.showGoalHash();
+      return set({ view: 'batch', node: null, phase: -1, list: 0 });
+    }
+    if (d === 'chat') {
+      if (vm.view === 'chat') return chat.show('graph');
+      const last = chat.recent.get(goal?.id);
+      const b = vm.all.find((x) => last && x.sessionId === last) ??
+        vm.all.find((x) => x.sessionId && isWaiting(x.state)) ??
+        vm.all.find((x) => x.sessionId && x.state === 'running') ?? vm.all[0];
+      return b ? act('node:' + b.key) : act('new-session');
+    }
+    if (vm.view === 'chat' && d === 'main') return chat.show('batch');
+    if (d === 'index' || d === 'find') return rail.openSearch();
+    if (d === 'new') return actions.openOmnibar({ type: 'goal' });
+    if (d === 'new-session') return actions.openOmnibar(goal ? { goalId: goal.id } : { type: 'goal' });
     if (d === 'pause' || d === 'resume' || d === 'reopen') return void actions.goalAction(d, goal);
+    if (d === 'review' && vm.view === 'chat' && vm.decisions.some((x) => x.sessionId === u.chatId)) return chat.revealDecision();
     if (d === 'attention') {
-      if (goal && isWaiting(vm.state) && vm.view !== 'review' && vm.decisions.length) return set({ view: 'review', decision: 0, choice: 0 });
+      // This goal first, then the next goal that needs you.
+      if (goal && vm.decisions.length && !(vm.view === 'map' && dockFocus === 0)) return showDecision(vm, 0);
       const list = vm.need;
       if (!list.length) return actions.toast('Nothing needs you right now.');
       const at = list.findIndex((g) => g.id === goal?.id);
       const next = list[(at + 1) % list.length];
-      if (next.id === goal?.id) return set({ view: 'review', decision: 0, choice: 0 });
-      actions.selectGoal(next.id);
-      return set({ view: 'review', decision: 0, choice: 0, node: null, phase: -1, list: 0 });
+      if (next.id !== goal?.id) actions.selectGoal(next.id);
+      dockFocus = 0;
+      return set({ view: 'map', decision: 0, node: null, phase: -1, list: 0 });
     }
     if (d === 'review') {
-      const at = vm.view === 'detail' && vm.branch ? vm.decisions.findIndex((x) => x.branchKey === vm.branch.key) : -1;
-      return set({ view: 'review', decision: Math.max(0, at), choice: 0 });
+      const at = vm.branch ? vm.decisions.findIndex((x) => x.branchKey === vm.branch.key) : -1;
+      return showDecision(vm, Math.max(0, at));
     }
-    if (d === 'main') return set({ view: 'batch', phase: -1, list: 0 });
-    if ((m = /^stage(\d+)$/.exec(d))) return set({ view: 'batch', phase: Number(m[1]), list: 0 });
+    if (d === 'main') return set({ view: 'batch', node: null, phase: -1, list: 0 });
     if (d.startsWith('node:')) {
       const key = d.slice(5);
       const b = vm.findBranch(key);
+      if (b?.sessionId) return actions.openSession(b.sessionId);
+      if (b?.state === 'queued') {
+        actions.showGoalHash();
+        return set({ view: 'chat', node: key, chatId: null });
+      }
       const at = b && isWaiting(b.state) ? vm.decisions.findIndex((x) => x.branchKey === key) : -1;
-      if (at >= 0) return set({ view: 'review', decision: at, choice: 0, node: key });
+      if (at >= 0) return showDecision(vm, at);
       return set({ view: 'detail', node: key });
     }
-    if ((m = /^opt(\d+)$/.exec(d))) return set({ choice: Number(m[1]) });
-    if (d === 'dec-prev' || d === 'dec-next') {
-      const n = vm.decisions.length || 1;
-      return set({ decision: (vm.decisionIdx + (d === 'dec-next' ? 1 : n - 1)) % n, choice: 0 });
-    }
-    if (d === 'approve' && vm.decision) return void resolveDecision(vm, vm.decision, vm.decision.choices[vm.choice]?.id);
     if (d.startsWith('go:')) {
       const id = Number(d.slice(3));
+      if (vm.view === 'chat') {
+        const sessions = (st.sessions ?? []).filter((s) => s.goalId === id);
+        const pick = sessions.find((s) => s.id === chat.recent.get(id)) ??
+          sessions.find((s) => !s.parentId) ?? sessions[0];
+        if (pick) return actions.openSession(pick.id);
+      }
       if (id !== st.selectedGoalId) actions.selectGoal(id);
+      else if (vm.view === 'chat') actions.showGoalHash();
       return set({ view: 'map', phase: -1, choice: 0, decision: 0, list: 0, node: null });
     }
-    if (d === 'list-prev' || d === 'list-next') return set({ list: Math.max(0, u.list + (d === 'list-next' ? LIST_PAGE : -LIST_PAGE)) });
+    if (d === 'list-prev' || d === 'list-next') {
+      const end = Math.floor(Math.max(0, vm.listRows.length - 1) / LIST_PAGE) * LIST_PAGE;
+      return set({ list: clamp(u.list + (d === 'list-next' ? LIST_PAGE : -LIST_PAGE), 0, end) });
+    }
     if (d.startsWith('open:')) return actions.openSession(d.slice(5));
     if (d.startsWith('stop:')) return void actions.flowAction({ type: 'session', id: d.slice(5) }, 'stop');
     if (d.startsWith('batch:')) {
@@ -191,19 +274,20 @@ export function createStudyCockpit({ doc, win, store, actions }) {
   // ------------------------------------------------------------ keyboard (returns true when handled)
   function handleKey(e) {
     const st = store.getState();
+    if (st.omniOpen && e.key === 'Escape') {
+      e.preventDefault();
+      store.setState({ omniOpen: false });
+      return true;
+    }
     if (st.omniOpen || st.paletteOpen) return false;
     const vm = lastVm ?? model(st);
     const key = String(e.key ?? '');
     const lower = key.toLowerCase();
     const ctrl = e.ctrlKey || e.metaKey;
-    if (ctrl && lower === 'p' && !e.shiftKey) { e.preventDefault(); act(vm.view === 'index' ? 'home' : 'index'); return true; }
-    if (e.target === search) {
-      const rows = vm.index.rows;
-      if (key === 'ArrowDown' || key === 'ArrowUp') { e.preventDefault(); set({ cursor: clamp(vm.index.cursor + (key === 'ArrowUp' ? -1 : 1), 0, Math.max(0, rows.length - 1)) }); return true; }
-      if (key === 'Enter') { e.preventDefault(); if (rows[vm.index.cursor]) act(`go:${rows[vm.index.cursor].goal.id}`); return true; }
-      if (key === 'Escape') { e.preventDefault(); search.blur?.(); act('home'); return true; }
-      return false;
-    }
+    if (ctrl && lower === 'p' && !e.shiftKey) { e.preventDefault(); rail.toggleSearch(); return true; }
+    if (rail.root.contains(e.target) && isEditable(e.target)) return false;
+    if (vm.view === 'chat' && chat.handleKey(e)) return true;
+    if (key === ' ' && e.target?.closest?.('button')) return true;
     if (ctrl || e.altKey) return false;
     if (isEditable(e.target)) return false;
     if (key === 'Escape') {
@@ -213,29 +297,16 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     }
     const focused = e.target?.closest?.('[data-do]');
     if ((key === 'Enter' || key === ' ') && focused && art.contains(focused)) { e.preventDefault(); act(focused.getAttribute('data-do')); return true; }
-    if (vm.view === 'index') {
-      const rows = vm.index.rows;
-      if (key === 'ArrowDown' || key === 'j') { e.preventDefault(); set({ cursor: clamp(vm.index.cursor + 1, 0, Math.max(0, rows.length - 1)) }); return true; }
-      if (key === 'ArrowUp' || key === 'k') { e.preventDefault(); set({ cursor: clamp(vm.index.cursor - 1, 0, Math.max(0, rows.length - 1)) }); return true; }
-      if (key === 'Enter' && rows[vm.index.cursor]) { act(`go:${rows[vm.index.cursor].goal.id}`); return true; }
-      if (key.length === 1 && !e.shiftKey && key !== ' ') { search.focus?.(); return false; }
-      return true;
-    }
+    if (lower === 'n') { e.preventDefault(); act('new-session'); return true; }
     if (key === '/') { e.preventDefault(); act('index'); return true; }
     if (/^[1-9]$/.test(key)) { const x = vm.strip[Number(key) - 1]; if (x) act(`go:${x.goal.id}`); return true; }
     if (key === ' ') { e.preventDefault(); act(vm.control.do); return true; }
-    if (vm.view === 'review' && vm.decision) {
-      const n = vm.decision.choices.length;
-      if (key === 'ArrowDown' || key === 'j') { e.preventDefault(); set({ choice: (vm.choice + 1) % n }); return true; }
-      if (key === 'ArrowUp' || key === 'k') { e.preventDefault(); set({ choice: (vm.choice + n - 1) % n }); return true; }
-      if (key === 'ArrowRight' || key === 'ArrowLeft') { act(key === 'ArrowRight' ? 'dec-next' : 'dec-prev'); return true; }
-      if (key === 'Enter') { act('approve'); return true; }
-    }
     if (vm.view === 'batch') {
       if (key === 'ArrowDown' || key === 'j') { act('list-next'); return true; }
       if (key === 'ArrowUp' || key === 'k') { act('list-prev'); return true; }
     }
     if (key === 'b') { act('main'); return true; }
+    if (key === '0' && canPan()) { resetPan(); return true; }
     if (['ArrowLeft', 'ArrowRight', 'h', 'l', 'j', 'k', 'ArrowDown', 'ArrowUp'].includes(key) && vm.strip.length) {
       const at = vm.strip.findIndex((x) => x.goal.id === st.selectedGoalId);
       const dir = ['ArrowLeft', 'h', 'k', 'ArrowUp'].includes(key) ? -1 : 1;
@@ -258,14 +329,78 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     page.style.setProperty('--study-page-w', `${Math.floor(w)}px`);
   }
 
-  /** The classic goal buttons (side session, pause/resume, new session, outputs, more) + attention and search. */
+  /** Show the map with decision `i` highlighted in the "Needs you" column. */
+  function showDecision(vm, i) {
+    dockFocus = i;
+    if (vm.view !== 'map') return set({ view: 'map', decision: i, node: null, phase: -1, list: 0 });
+    dockSig = null;
+    render();
+  }
+
+  // ------------------------------------------------------------ "Needs you" column
+  const KIND_LABEL = { failed: 'Failed task', gate: 'Human gate', plan: 'Batch plan', pause: 'Loop paused', blocked: 'Goal blocked' };
+  function quickCard(vm, dec) {
+    const tone = dec.kind === 'failed' || dec.kind === 'blocked' ? 'is-blocked' : 'is-review';
+    const buttons = dec.choices.map((c, i) => h('button', {
+      type: 'button', class: ['btn', 'btn-small', i === 0 ? (dec.kind === 'failed' ? 'btn-danger' : 'btn-primary') : ''],
+      title: c.desc, onClick: () => void resolveDecision(vm, dec, c.id),
+    }, dec.primary?.[c.id] || c.title));
+    return h('section', { class: ['study-dock-card', tone], dataset: { key: dec.key } },
+      h('div', { class: 'study-dock-kicker' }, KIND_LABEL[dec.kind] ?? dec.kind),
+      h('strong', { class: 'study-dock-title' }, dec.title),
+      dec.context ? h('p', { class: 'study-dock-context' }, dec.context) : null,
+      h('div', { class: 'study-dock-actions' }, buttons));
+  }
+  function renderDock(vm, st) {
+    const show = Boolean(vm.goal) && vm.decisions.length > 0 && vm.view !== 'chat' && !st.omniOpen;
+    dock.hidden = !show;
+    root.classList.toggle('has-dock', show);
+    if (!show) { dockSig = null; return; }
+    const sig = JSON.stringify([vm.goal.id, vm.decisions.map((x) => [x.key, x.title, x.context]), dockFocus]);
+    if (sig === dockSig) return;
+    dockSig = sig;
+    const sessions = st.sessions ?? [];
+    const cards = vm.decisions.map((dec) => {
+      if (dec.kind !== 'approval') return quickCard(vm, dec);
+      const a = dec.payload;
+      const owner = sessions.find((x) => x.id === a.sessionId);
+      // The real approval card from the classic layout: Allow / Allow for session / Deny, open the session.
+      const card = renderApprovalCard(h, a, {
+        className: 'study-dock-approval',
+        sessionLabel: owner ? sessionTitle(owner) : String(a.sessionId ?? '').slice(0, 13),
+        onAnswer: (ap, allow, always) => void actions.answer(ap, allow, always),
+        onOpen: a.sessionId ? () => actions.openSession(a.sessionId) : undefined,
+      });
+      card.dataset.key = dec.key;
+      return card;
+    });
+    dock.replaceChildren(
+      h('div', { class: 'study-dock-head' }, h('span', null, 'Needs you'), h('span', { class: 'study-dock-count' }, String(cards.length).padStart(2, '0'))),
+      h('div', { class: 'study-dock-list' }, cards));
+    if (dockFocus != null) {
+      const el = cards[clamp(dockFocus, 0, cards.length - 1)];
+      dockFocus = null;
+      el?.classList.add('is-focused');
+      el?.scrollIntoView?.({ block: 'nearest' });
+      el?.querySelector?.('button')?.focus?.({ preventScroll: true });
+    }
+  }
+
+  /** View switch, attention chip and the classic goal buttons (side session, pause/resume, new session, outputs, more). */
   function renderToolbar(vm, st) {
     const g = vm.goal;
     const btn = (label, icon, onClick, extra = {}) => h('button', { type: 'button', class: ['btn', 'btn-small', 'btn-icon', extra.cls ?? ''], title: label, 'aria-label': label, onClick, ...(extra.attrs ?? {}) }, svgIcon(icon, extra.size ?? 17));
     const n = vm.needCount;
+    const current = st.omniOpen ? null : ['review', 'detail'].includes(vm.view) ? 'map' : vm.view;
+    const views = h('div', { class: 'study-views', role: 'group', 'aria-label': 'View' },
+      VIEWS.map(([view, label, d, keys]) => h('button', {
+        type: 'button', class: current === view ? 'on' : '', 'aria-pressed': String(current === view),
+        'aria-keyshortcuts': keys || null, disabled: view !== 'map' && !g, onClick: () => act(d),
+      }, label)));
     const items = [
+      views,
+      h('span', { class: 'study-toolbar-sep', 'aria-hidden': 'true' }),
       h('button', { type: 'button', class: ['study-chip', n ? 'is-hot' : ''], title: n ? 'Open the next goal that needs you' : 'Nothing needs you', onClick: () => act('attention') }, h('span', { class: 'study-chip-mark', 'aria-hidden': 'true' }), n ? `${n} need${n === 1 ? 's' : ''} you` : 'All clear'),
-      h('button', { type: 'button', class: 'study-chip', title: 'Find a goal (Ctrl P)', onClick: () => act('index') }, svgIcon('search', 14), h('kbd', null, 'Ctrl P')),
       h('span', { class: 'study-toolbar-sep', 'aria-hidden': 'true' }),
     ];
     if (g) {
@@ -294,40 +429,43 @@ export function createStudyCockpit({ doc, win, store, actions }) {
           !closed ? h('div', { class: 'flow-menu-sep', role: 'separator' }) : null,
           !closed ? item('Drop goal', 'drop', 'is-danger') : null)));
     }
-    mount(toolbar, h('div', { class: 'study-toolbar-row' }, ...items));
-    toolbar.style.display = vm.view === 'index' ? 'none' : '';
-  }
-
-  function renderFoot(vm, st) {
-    const tab = (view, d, disabled = false) => h('button', { type: 'button', class: vm.view === view || (view === 'map' && ['review', 'detail'].includes(vm.view)) ? 'on' : '', disabled, onClick: () => act(d) }, VIEWS_LABEL[view]);
-    const guide = vm.view === 'index' ? 'Search across every project.'
-      : vm.view === 'review' ? 'Choose an option, then confirm. Esc leaves it open for later.'
-      : vm.view === 'batch' ? 'Select a row to inspect it.'
-      : vm.view === 'detail' ? 'Esc returns to the map.'
-      : isWaiting(vm.state) ? 'Open the highlighted branch to decide.'
-      : 'Select a branch to inspect it. 1–9 switch goals.';
-    mount(
-      foot,
-      h(
-        'div',
-        { class: 'study-foot-row' },
-        h('b', null, 'RELIE'),
-        tab('map', 'home'),
-        tab('batch', 'main', !vm.goal),
-        tab('index', 'index'),
-        h('span', { class: 'study-guide' }, guide),
-        st.error ? h('span', { class: 'study-err', title: String(st.error) }, '● error') : h('span', { class: st.connected ? 'study-live' : 'study-off' }, st.connected ? '● live' : '○ offline'),
-        h('button', { type: 'button', onClick: () => actions.toggleCompact(), title: 'Switch between loop mountains and a compact step line' }, vm.compact ? 'Show mountains' : 'Compact loop'),
-        h('button', { type: 'button', onClick: () => actions.toggleTheme(), title: 'Switch light / dark' }, st.theme === 'navy' ? 'Light' : 'Dark'),
-        h('button', { type: 'button', onClick: () => actions.setLayout('classic'), title: 'Back to the classic three-column layout (Ctrl+Shift+L)' }, 'Classic layout'),
-      ),
-    );
+    const label = g ? [g.project, 'Goal #' + g.id, vm.view === 'map' && g.autopilot && 'Autopilot'].filter(Boolean).join('  /  ') : 'Relie';
+    toolbar.replaceChildren(
+      h('button', { type: 'button', class: 'study-heading', title: g ? g.title + ' (Ctrl P finds another goal)' : 'Find a goal (Ctrl P)', onClick: () => act('find') },
+        h('small', null, label), h('strong', null, g?.title || 'Choose a goal')),
+      h('div', { class: 'study-toolbar-row' }, ...items));
+    toolbar.hidden = Boolean(st.omniOpen);
   }
 
   function render(st = store.getState()) {
     const vm = model(st);
     lastVm = vm;
     const K = kitFor();
+    rail.render(st, vm.projects, K, { compact: vm.compact, onMap: vm.view === 'map' });
+    root.classList.toggle('is-composing', Boolean(st.omniOpen));
+    root.classList.toggle('on-map', vm.view === 'map');
+    const inChat = vm.view === 'chat';
+    if (!inChat && lastView === 'chat') chat.suspend();
+    root.classList.toggle('is-chat', inChat);
+    chat.root.hidden = !inChat;
+    renderToolbar(vm, st);
+    renderDock(vm, st);
+    syncSheet();
+    root.classList.toggle('drawer-open', Boolean(st.rightOpen));
+    if (inChat) {
+      // The two maps share SVG gradient IDs. Only one set may exist in the document.
+      if (lastView !== 'chat') art.replaceChildren();
+      lastView = 'chat';
+      chat.render(vm, st, K);
+      return;
+    }
+    if (lastView === 'chat') {
+      main.appendChild(drawer);
+    }
+    const key = vm.view === 'map' || !PAN_VIEWS.has(vm.view) ? vm.view + ':' + st.selectedGoalId : 'inner:' + st.selectedGoalId;
+    if (key !== panKey) { panKey = key; pan = { x: 0, y: 0, s: 1 }; }
+    vm.pan = PAN_VIEWS.has(vm.view) ? pan : null;
+    root.classList.toggle('can-pan', PAN_VIEWS.has(vm.view));
     const { svg, height } = renderFrame(K, vm);
     const prevFocus = doc?.activeElement?.closest?.('[data-do]')?.getAttribute?.('data-do');
     art.innerHTML = svg;
@@ -336,6 +474,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
       el?.focus?.({ preventScroll: true });
     }
     if (height !== lastHeight) { lastHeight = height; }
+    recenter.hidden = !vm.pan || (pan.x === 0 && pan.y === 0 && pan.s === 1);
     fitPage();
     const entering = vm.view !== lastView;
     if (entering) {
@@ -343,27 +482,30 @@ export function createStudyCockpit({ doc, win, store, actions }) {
       void page.offsetWidth;
       page.classList.add('arrive');
     }
-    page.classList.toggle('is-index', vm.view === 'index');
-    search.style.display = vm.view === 'index' ? '' : 'none';
-    if (vm.view === 'index' && entering) {
-      search.value = ui(st).query;
-      setTimeout(() => search.focus?.(), 0);
-    }
     lastView = vm.view;
-    renderToolbar(vm, st);
-    root.classList.toggle('drawer-open', Boolean(st.rightOpen));
-    renderFoot(vm, st);
   }
 
   art.addEventListener?.('click', (e) => {
+    if (swallowClick) return;
     const b = e.target?.closest?.('[data-do]');
     if (b) act(b.getAttribute('data-do'));
   });
   art.addEventListener?.('wheel', (e) => {
-    if (lastVm?.view !== 'index' && lastVm?.view !== 'batch') return;
+    if (lastVm?.view === 'batch') {
+      e.preventDefault();
+      act(e.deltaY > 0 ? 'list-next' : 'list-prev');
+      return;
+    }
+    if (!canPan()) return;
     e.preventDefault();
-    if (lastVm.view === 'index') set({ cursor: clamp(lastVm.index.cursor + Math.sign(e.deltaY), 0, Math.max(0, lastVm.index.rows.length - 1)) });
-    else act(e.deltaY > 0 ? 'list-next' : 'list-prev');
+    // Zoom around the pointer.
+    const r = art.querySelector('svg')?.getBoundingClientRect();
+    if (!r) return;
+    const k = unit();
+    const px = (e.clientX - r.left) * k, py = (e.clientY - r.top) * k;
+    const s = clamp(pan.s * Math.exp(-e.deltaY * 0.0015), 0.5, 2.5);
+    pan = { s, x: px - (px - pan.x) * (s / pan.s), y: py - (py - pan.y) * (s / pan.s) };
+    applyPan();
   }, { passive: false });
 
   // Text is fitted with canvas measurements: redraw once the DM fonts are really loaded.
@@ -384,5 +526,5 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     if (menuOpen && !toolbar.contains(e.target)) { menuOpen = false; render(); }
   });
 
-  return { root, drawer, render, handleKey, act, destroy: () => clearInterval(tick) };
+  return { root, drawer, composer, sheet, render, handleKey, act, suspend: chat.suspend, destroy: () => { chat.suspend(); clearInterval(tick); } };
 }

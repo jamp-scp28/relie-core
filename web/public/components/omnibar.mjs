@@ -143,15 +143,17 @@ export function createOmnibar(host, handlers) {
     },
   });
   const headEl = h('div', { class: 'omni-head' });
+  const parent = h('select', { class: 'omni-parent', 'aria-label': 'Parent session', onChange: (e) => handlers.onParent(e.target.value) });
+  const attach = h('label', { class: 'omni-attach' }, 'Attach to', parent);
   const chipsEl = h('div', { class: 'omni-chips' });
   const completionsEl = h('div', { class: 'omni-completions', role: 'listbox' });
   const errorEl = h('div', { class: 'omni-error' });
   const footEl = h('div', { class: 'omni-foot' });
   const matchesEl = h('div', { class: 'omni-matches' });
-  const dialog = h('div', { class: 'omnibar', role: 'dialog', 'aria-label': 'New goal or chat' }, headEl, chipsEl, title, message, completionsEl, errorEl, footEl, matchesEl);
+  const dialog = h('div', { class: 'omnibar', role: 'dialog', 'aria-label': 'New goal or chat' }, headEl, chipsEl, attach, title, message, completionsEl, errorEl, footEl, matchesEl);
   const overlay = h('div', { class: 'palette-overlay', style: { display: 'none' } }, dialog);
   overlay.addEventListener?.('mousedown', (e) => {
-    if (e.target === overlay) handlers.onClose();
+    if (!ctx?.inline && e.target === overlay) handlers.onClose();
   });
   mount(host, overlay);
 
@@ -363,6 +365,8 @@ export function createOmnibar(host, handlers) {
     if (next.completionSources) {
       sources = { slash: next.completionSources.slash ?? [], at: next.completionSources.at ?? [] };
     }
+    overlay.className = ctx.inline ? 'omni-inline' : 'palette-overlay';
+    dialog.setAttribute('role', ctx.inline ? 'region' : 'dialog');
     overlay.style.display = ctx.open ? '' : 'none';
     if (!ctx.open) {
       wasOpen = false;
@@ -381,9 +385,18 @@ export function createOmnibar(host, handlers) {
     const loop = (ctx.loops ?? []).find((l) => l.id === d.loopId);
     const models = Array.isArray(ctx.models?.[d.engine]) ? ctx.models[d.engine] : [];
     const modelLabel = d.model ? (models.find((m) => (m.id ?? m) === d.model)?.label ?? d.model) : 'default';
-    const heading = d.type === 'session' ? `New session for #${goal?.id ?? '?'} ${goal?.title ?? ''}` : d.type === 'chat' ? 'New chat' : 'New goal + chat';
+    const side = Boolean(ctx.parents) && d.type === 'session';
+    attach.hidden = !side;
+    if (side) {
+      parent.replaceChildren(...ctx.parents.map((p) => h('option', { value: p.id }, p.title)));
+      parent.value = ctx.parentId;
+    }
+    const heading = side ? 'Side question · ' + (goal?.shortTitle || goal?.title || '')
+      : d.type === 'session' ? `New session for #${goal?.id ?? '?'} ${goal?.title ?? ''}`
+      : d.type === 'chat' ? 'New chat' : 'New goal + chat';
     const hasDraft = Boolean(String(d.message ?? '').trim() || String(d.title ?? '').trim());
 
+    dialog.setAttribute('aria-label', heading);
     mount(headEl, h('div', { class: 'omni-head-row' }, h('span', { class: 'omni-heading' }, heading), hasDraft ? h('span', { class: 'chip' }, 'draft kept') : null, h('span', { class: 'faint' }, 'Esc closes · draft is kept')));
     mount(
       chipsEl,
@@ -394,7 +407,7 @@ export function createOmnibar(host, handlers) {
         chip('Project', d.type === 'session' ? (goal?.project ?? '—') : (d.project ?? 'none'), 'Ctrl+P', 'project', d.type !== 'session'),
         chip('Engine', d.engine, 'Ctrl+E', 'engine'),
         chip('Model', modelLabel, 'Ctrl+M', 'model'),
-        chip('Loop', loop?.name ?? 'none', 'Ctrl+L', 'loop', d.type === 'goal'),
+        (!ctx.inline || d.type === 'goal') && chip('Loop', loop?.name ?? 'none', 'Ctrl+L', 'loop', d.type === 'goal'),
       ),
     );
     mount(errorEl, h('span', null, ctx.error ?? ''));
@@ -403,7 +416,7 @@ export function createOmnibar(host, handlers) {
       h(
         'div',
         { class: 'omni-foot-row' },
-        button(ctx.sending ? 'Creating…' : d.type === 'chat' ? 'Start chat' : d.type === 'session' ? 'Start session' : 'Create goal', 'btn-primary', () => handlers.onSubmit(), 'Enter'),
+        button(ctx.sending ? 'Creating…' : d.type === 'chat' ? 'Start chat' : side ? 'Attach session' : d.type === 'session' ? 'Start session' : 'Create goal', 'btn-primary', () => handlers.onSubmit(), 'Enter'),
         button('Close', '', () => handlers.onClose(), 'Esc'),
         hasDraft ? button('Clear draft', '', () => { handlers.onDraft({ title: '', message: '' }); keepFocus(); }) : null,
       ),

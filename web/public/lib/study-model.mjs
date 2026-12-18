@@ -117,6 +117,16 @@ function branchDesc(state, { session, task, approval, wave, now }) {
   return task ? 'Queued' : 'Idle';
 }
 
+// Some integrations number tasks locally within the batch.
+const taskKey = (detail, batch, task) =>
+  detail.batches.length > 1 ? 't:' + batch.id + ':' + task.id : 't:' + task.id;
+
+function groupState(rows, status) {
+  const states = new Set(rows.map((r) => r.state));
+  if (!rows.length || (status && itemState(status) !== 'queued')) states.add(itemState(status));
+  return ['blocked', 'review', 'paused', 'running', 'queued', 'done'].find((s) => states.has(s)) ?? 'queued';
+}
+
 /**
  * The map: main session + branches.
  * Branch: `{ key, ref:{type,id}, sessionId, taskId, batchId, name, state, desc, wave, kind, error, last, model }`.
@@ -129,7 +139,11 @@ export function goalMap(goal, detail, { approvals = [], now = Date.now() } = {})
   const batch = pickBatch(d);
   const plan = (d?.plans ?? [])[0] ?? null;
   const roots = sessions.filter((s) => !s.parentId).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
-  const mainId = batch?.sourceSessionId ?? plan?.sessionId ?? roots[0]?.id ?? null;
+  const taskSessions = new Set((d?.batches ?? []).flatMap((b) => (b.tasks ?? []).map((t) => t.sessionId).filter(Boolean)));
+  const sourceId = batch?.sourceSessionId ?? plan?.sessionId;
+  const sourceSession = sById.get(String(sourceId));
+  const mainId = sourceSession && !sourceSession.parentId && !taskSessions.has(sourceId)
+    ? sourceId : roots.find((s) => !taskSessions.has(s.id))?.id ?? null;
   const main = mainId != null ? sById.get(String(mainId)) ?? null : null;
 
   const sessionBranch = (s) => {
@@ -138,22 +152,41 @@ export function goalMap(goal, detail, { approvals = [], now = Date.now() } = {})
     return { key: `s:${s.id}`, ref: { type: 'session', id: s.id }, sessionId: s.id, name: s.shortTitle || s.title || s.id, state, desc: branchDesc(state, { session: s, approval, now }), wave: null, kind: 'Session', last: s.last ?? '', model: s.model || s.engine || '' };
   };
 
+  // Keep all tasks addressable by chat, approvals and loop references. The map draws
+  // their batch once and links its wave markers to the corresponding task lists.
+  const groups = [];
   let branches = [];
   let source = 'sessions';
   if (batch) {
     source = 'batch';
-    const tasks = [...(batch.tasks ?? [])].sort((a, b) => (Number(a.wave) || 1) - (Number(b.wave) || 1) || Number(a.ord ?? a.id) - Number(b.ord ?? b.id));
-    branches = tasks.map((t) => {
-      const s = t.sessionId != null ? sById.get(String(t.sessionId)) : null;
-      const approval = t.sessionId != null ? asking.get(String(t.sessionId)) : null;
-      const state = approval ? 'review' : itemState(t.status);
-      const wave = Number(t.wave) || 1;
-      return {
-        key: `t:${t.id}`, ref: s ? { type: 'session', id: s.id } : { type: 'task', id: t.id }, sessionId: s?.id ?? null, taskId: t.id, batchId: batch.id,
-        name: t.title || `Task ${t.id}`, state, desc: branchDesc(state, { session: s, task: t, approval, wave, now }), wave, kind: s ? 'Session' : 'Task',
-        error: t.error ?? null, last: s?.last ?? '', model: t.model || s?.model || t.engine || '', branchName: t.branchName ?? '',
-      };
-    });
+    for (const batch of d.batches) {
+      const tasks = [...(batch.tasks ?? [])].sort((a, b) => (Number(a.wave) || 1) - (Number(b.wave) || 1) || Number(a.ord ?? a.id) - Number(b.ord ?? b.id));
+      const children = tasks.map((t) => {
+        const s = t.sessionId != null ? sById.get(String(t.sessionId)) : null;
+        const approval = t.sessionId != null ? asking.get(String(t.sessionId)) : null;
+        const state = approval ? 'review' : itemState(t.status);
+        const wave = Number(t.wave) || 1;
+        return {
+          key: taskKey(d, batch, t), ref: s ? { type: 'session', id: s.id } : { type: 'task', id: t.id }, sessionId: s?.id ?? null, taskId: t.id, batchId: batch.id,
+          name: t.title || `Task ${t.id}`, state, desc: branchDesc(state, { session: s, task: t, approval, wave, now }), wave, kind: s ? 'Session' : 'Task',
+          error: t.error ?? null, last: s?.last ?? '', model: t.model || s?.model || t.engine || '', branchName: t.branchName ?? '',
+        };
+      });
+      const byWave = new Map();
+      for (const child of children) {
+        if (!byWave.has(child.wave)) byWave.set(child.wave, []);
+        byWave.get(child.wave).push(child);
+      }
+      const waves = [...byWave].map(([wave, rows]) => ({ wave, rows, state: groupState(rows) }));
+      const done = children.filter((b) => b.state === 'done').length;
+      const state = groupState(children, batch.status);
+      groups.push({
+        key: 'b:' + batch.id, batchId: batch.id, batch, kind: 'Batch', name: batch.title || 'Batch ' + batch.id,
+        state, waves, children, done, desc: done + ' of ' + children.length + ' done',
+        parent: sById.get(String(batch.sourceSessionId)),
+      });
+      branches.push(...children);
+    }
   } else if (plan) {
     source = 'plan';
     branches = (plan.tasks ?? []).map((t) => ({ key: `p:${t.id}`, ref: { type: 'plan', id: plan.id }, sessionId: null, taskId: t.id, planId: plan.id, name: t.title || `Task ${t.id}`, state: 'queued', desc: 'Draft / awaiting launch', wave: null, kind: 'Plan task', last: '', model: '' }));
@@ -166,7 +199,8 @@ export function goalMap(goal, detail, { approvals = [], now = Date.now() } = {})
   const others = sessions.filter((s) => String(s.id) !== String(mainId) && !inBranches.has(String(s.id))).map(sessionBranch);
   const mainBranch = main ? sessionBranch(main) : null;
   const done = branches.filter((b) => b.state === 'done').length;
-  return { main, mainBranch, batch, plan, branches, others, source, done, total: branches.length, sessionCount: sessions.length };
+  const targets = batch ? [...groups, ...others] : branches;
+  return { main, mainBranch, batch, plan, branches, groups, targets, others, source, done, total: branches.length, sessionCount: sessions.length };
 }
 
 /** Batch waves on the map: `{ total, current }` (current = first wave with unfinished work, else the last). */
@@ -179,6 +213,7 @@ export function batchWaves(map) {
 /** "Batch 30 / 3 of 5 done", "Plan / 3 tasks", "4 sessions" … the line under the core. */
 export function mapSummary(map) {
   if (map.source === 'batch') {
+    if (map.groups.length > 1) return map.groups.length + ' batches   /   ' + map.done + ' of ' + map.total + ' done';
     const w = batchWaves(map);
     return `Batch ${map.batch.id}   /   ${w.total > 1 ? `wave ${w.current} of ${w.total}   /   ` : ''}${map.done} of ${map.total} done`;
   }
@@ -218,7 +253,7 @@ export function decisions(goal, detail, { approvals = [], sessions = [] } = {}) 
   }
   for (const { batch, task } of failedTasks(d)) {
     out.push({
-      kind: 'failed', key: `ft:${task.id}`, sessionId: task.sessionId ?? null, branchKey: `t:${task.id}`,
+      kind: 'failed', key: 'f' + taskKey(d, batch, task), sessionId: task.sessionId ?? null, branchKey: taskKey(d, batch, task),
       eyebrow: `BATCH ${batch.id}   /   WAVE ${String(Number(task.wave) || 1).padStart(2, '0')}   /   ${String(task.title ?? '').toUpperCase()}`,
       title: conflictLike(task.error) ? `${task.title} hit a merge conflict` : `${task.title} failed`,
       context: task.error || 'The task stopped with an error.',

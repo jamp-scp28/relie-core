@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { h } from '../web/public/lib/h.mjs';
 import { renderMarkdown, stripHiddenTags } from '../web/public/lib/markdown.mjs';
 import { openPauseReviewModal, renderPauseQuestions } from '../web/public/components/pause-review.mjs';
+import { openModal } from '../web/public/components/modal.mjs';
 
 function createMockDocument() {
   class MockNode {
@@ -495,5 +496,39 @@ describe('pause-review.css and index.html integration', () => {
     ]) {
       assert.ok(css.includes(selector), `Expected ${selector} in web/public/pause-review.css`);
     }
+  });
+});
+
+describe('inline sheet (Study workspace)', () => {
+  it('mounts the pause review in a container without a backdrop, page-wide keys or focus trap', () => {
+    const doc = createMockDocument();
+    const sheet = doc.createElement('div');
+    const modal = openPauseReviewModal({
+      pause: { goalId: 7, goalTitle: 'Goal', reason: 'Paused', questions: [], followUp: [] },
+      onAnswer: async () => ({}),
+      doc,
+      openModal: (opts) => openModal({ ...opts, container: sheet, inline: true }),
+    });
+    assert.equal(sheet.childNodes.length, 1);
+    assert.equal(sheet.childNodes[0].className, 'modal-inline', 'not .modal-backdrop, so global shortcuts stay on');
+    assert.equal(doc.body.childNodes.length, 0);
+    assert.equal(modal.dialog.getAttribute('role'), 'region');
+    assert.equal(modal.dialog.getAttribute('aria-modal'), null);
+    assert.equal((doc.listeners.keydown ?? []).length, 0, 'no document keydown listener');
+    let prevented = false;
+    modal.dialog.dispatchEvent('keydown', { key: 'Tab', preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, false, 'Tab is not trapped');
+    modal.dialog.dispatchEvent('keydown', { key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    assert.equal(modal.isClosed(), true);
+    assert.equal(sheet.childNodes.length, 0);
+  });
+
+  it('keeps the overlay modal by default', () => {
+    const doc = createMockDocument();
+    const modal = openModal({ title: 'x', doc });
+    assert.equal(doc.body.childNodes[0].className, 'modal-backdrop');
+    assert.equal(modal.dialog.getAttribute('aria-modal'), 'true');
+    assert.equal(doc.listeners.keydown.length, 1);
+    modal.close();
   });
 });

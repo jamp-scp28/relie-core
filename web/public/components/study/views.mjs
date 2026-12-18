@@ -9,19 +9,6 @@ import { STATE_LABEL, isWaiting, mapSummary } from '../../lib/study-model.mjs';
 
 const linspace = (a, b, k) => (k === 1 ? [(a + b) / 2] : Array.from({ length: k }, (_, i) => a + ((b - a) * i) / (k - 1)));
 
-// ---------------------------------------------------------------- top bar
-/** Goal eyebrow + title (opens the goal index). Action buttons are HTML, see cockpit.mjs `renderToolbar`. */
-export function topBar(K, vm) {
-  const { P } = K;
-  const g = vm.goal;
-  const eyebrow = g ? `${String(g.project || 'No project').toUpperCase()}   /   GOAL #${g.id}${g.autopilot ? '   /   AUTOPILOT' : ''}` : 'RELIE CORE';
-  const full = g ? g.title : 'Pick a goal';
-  const title = K.fit(full, 780, 39, 700, -1.65);
-  const w = Math.min(780, K.measure(title, 39, 700, -1.65)) + 22;
-  const s = K.button('index', g ? `Find a goal (Ctrl P). Current: ${g.title}` : 'Find a goal (Ctrl P)', 40, 12, w + 40, 67, K.mono(48, 28, K.fit(eyebrow, 760, 13, 400, 0.6, true), 13, P.muted) + K.t(46, 69, title, 39, P.ink, 700, 'start', -1.65) + K.p(`M${54 + w} 49l7 7 7-7`, P.muted, 1.5));
-  return K.grp('goal_header', s);
-}
-
 // ---------------------------------------------------------------- map (main session + branches)
 const MAX_BRANCHES = 8;
 
@@ -35,9 +22,10 @@ export function visibleBranches(branches) {
 
 export function mapView(K, vm) {
   const { P } = K;
-  const CX = 800;
+  const items = visibleBranches(vm.map.targets);
+  const single = items.length === 1 && items[0].kind === 'Batch';
+  const CX = single ? 534 : 800;
   const CY = 358;
-  const items = visibleBranches(vm.map.branches);
   const nl = Math.floor(items.length / 2);
   const sides = [[items.slice(0, nl), -1], [items.slice(nl), 1]];
   let edges = '';
@@ -52,7 +40,7 @@ export function mapView(K, vm) {
       const Y = ys[i];
       const norm = k === 1 ? 0 : (2 * i) / (k - 1) - 1;
       const left = side < 0;
-      const X = left ? 446 - 35 * (1 - Math.abs(norm)) : 1156 + 58 * (1 - Math.abs(norm));
+      const X = single ? 984 : left ? 446 - 35 * (1 - Math.abs(norm)) : 1156 + 58 * (1 - Math.abs(norm));
       const st = b.state;
       const att = isWaiting(st);
       const col = K.stateColor(st);
@@ -68,12 +56,45 @@ export function mapView(K, vm) {
       else if (!att) viz += K.p(`M${X + 20} ${Y} l13 ${ty - Y - 7}h13`, P.muted, 1.2);
       else viz += K.p(`M${X + 38} ${Y}h9l10 -12h5`, col);
       const maxW = left ? tx - 40 : 1585 - tx;
+      if (b.kind === 'Batch') {
+        const x = left ? 40 : tx;
+        const target = 'group:' + b.batchId;
+        const y = Y - (single ? 34 : 9);
+        const size = single ? 34 : 24;
+        const eyebrow = 'BATCH ' + b.batchId + '   /   ' + b.desc.toUpperCase();
+        viz += K.mono(x, y - size - 6, K.fit(eyebrow, maxW, single ? 19 : 15, 400, 0.6, true), single ? 19 : 15, col);
+        viz += K.t(x, y, K.fit(b.name, maxW - 30, size, 700, -0.6), size, P.ink, 700, 'start', -0.6);
+        const w = single ? 78 : 46;
+        const limit = Math.floor((maxW - 88) / w);
+        const overflow = b.waves.length > limit;
+        const shown = b.waves.slice(0, overflow ? limit - 1 : limit);
+        const lineY = y + (single ? 57 : 34);
+        if (b.waves.length) viz += K.mono(x, lineY + 5, 'WAVES', single ? 19 : 15, P.muted);
+        if (single && b.parent && b.parent.id !== vm.map.main?.id) {
+          viz += K.t(x, lineY + 62, K.fit('From ' + (b.parent.shortTitle || b.parent.title || b.parent.id), maxW, 20), 20, P.sub);
+        }
+        const x0 = left ? 34 : X - 45;
+        nodes += K.button(target, 'Open batch ' + b.batchId + ' · ' + b.name, x0, y - size - 28,
+          left ? X + 40 - x0 : 1580 - x0, size + 41, viz, K.circ(X, Y, att ? 47 : 28, 'none', col));
+        shown.forEach((wave, index) => {
+          const cx = x + 80 + index * w;
+          const c = K.stateColor(wave.state);
+          const label = 'Batch ' + b.batchId + ', wave ' + wave.wave + ', ' + STATE_LABEL[wave.state] + ', ' + wave.rows.length + ' tasks';
+          nodes += K.button(target + ':' + wave.wave, label, cx, lineY - 18, w, 40,
+            K.line(cx + 3, lineY + 16, cx + w - 3, lineY + 16, c, wave.state === 'running' ? 4 : 2) +
+            K.mono(cx + w / 2, lineY + 5, pad(wave.wave), single ? 23 : 18, c, 'middle'));
+        });
+        if (overflow) {
+          const cx = x + 80 + shown.length * w;
+          nodes += K.button(target, 'See all waves', cx, lineY - 18, w, 40,
+            K.mono(cx + w / 2, lineY + 5, '+' + (b.waves.length - shown.length), 16, P.muted, 'middle'));
+        }
+        return;
+      }
       const size = att ? 24 : b.name.length > 18 ? 21 : 23;
       const name = K.fit(b.name, maxW, size, att ? 700 : 400, -0.55);
       const descSize = att ? 19 : 17;
       const desc = K.fit(b.desc, maxW - 30, descSize, 400, -0.16);
-      // Batch tasks carry their wave, so the batch structure reads on the map itself.
-      if (b.wave) viz += K.mono(tx, ty - 27, `WAVE ${pad(b.wave)}`, 12, att || st === 'running' ? col : P.dim, anch, 0.8);
       viz += K.t(tx, ty, name, size, P.ink, att ? 700 : 400, anch, -0.55) + K.t(tx, ty + 29, desc, descSize, att || st === 'running' ? col : P.muted, 400, anch, -0.16);
       const dw = K.measure(desc, descSize, 400, -0.16);
       if (st === 'done') viz += K.check(left ? tx + 14 : tx - 13, ty + 23, P.check, 0.65);
@@ -83,17 +104,17 @@ export function mapView(K, vm) {
     });
   }
 
-  const empty = !vm.map.main && !vm.map.branches.length;
+  const empty = !vm.map.main && !vm.map.targets.length;
   let label;
-  if (!vm.goal) label = K.t(CX, 556, 'Pick a goal', 36, P.ink, 700, 'middle', -1.45) + K.t(CX, 589, 'Choose one below, or press Ctrl K to start one.', 20, P.sub, 400, 'middle', -0.25);
+  if (!vm.goal) label = K.t(CX, 556, 'Pick a goal', 36, P.ink, 700, 'middle', -1.45) + K.t(CX, 589, 'Choose one on the left, or press Ctrl K to start one.', 20, P.sub, 400, 'middle', -0.25);
   else if (empty) label = K.t(CX, 556, 'No sessions yet', 36, P.ink, 700, 'middle', -1.45);
   else label = K.t(CX, 556, 'Main session', 36, P.ink, 700, 'middle', -1.45);
-  let core = K.button(empty ? 'new' : 'main', empty ? 'Start a session for this goal' : `Inspect the main session${vm.map.main ? `: ${vm.map.main.title}` : ''}`, 633, 184, 334, 380, K.core(CX, CY, 0.99, empty) + label, K.glow(CX, 356, 215, 'ice', 0.13) + K.line(742, 603, 858, 603, P.ice));
+  let core = K.button(empty ? 'new-session' : vm.map.mainBranch ? `node:${vm.map.mainBranch.key}` : 'main', empty ? 'Start a session for this goal' : `Inspect the main session${vm.map.main ? `: ${vm.map.main.title}` : ''}`, CX - 167, 184, 334, 380, K.core(CX, CY, 0.99, empty) + label, K.glow(CX, 356, 215, 'ice', 0.13) + K.line(CX - 58, 603, CX + 58, 603, P.ice));
   if (vm.goal) {
-    const waitingVisible = items.some((b) => isWaiting(b.state));
+    const waitingVisible = items.some((b) => b.kind !== 'Batch' && isWaiting(b.state));
     const dec = vm.decisions[0];
     if (empty) {
-      core += K.button('new', 'Start a session', 690, 566, 220, 36, K.t(CX - 10, 589, 'Start a session', 20, P.ice, 700, 'middle') + K.arrow(CX + 82, 584, P.ice, false, 0.9));
+      core += K.button('new-session', 'Start a session', 690, 566, 220, 36, K.t(CX - 10, 589, 'Start a session', 20, P.ice, 700, 'middle') + K.arrow(CX + 82, 584, P.ice, false, 0.9));
     } else if (dec && !waitingVisible) {
       const tone = dec.kind === 'failed' || dec.kind === 'blocked' ? 'blocked' : 'review';
       const col = K.stateColor(tone);
@@ -115,55 +136,15 @@ function textButton(K, d, name, x, y, label, col, w = 700) {
   return { s: K.button(d, name, x - 2, y, lw + 50, 48, K.t(x, y + 31, label, 20, col, w) + K.arrow(x + lw + 22, y + 25, col, false)), w: lw + 50 };
 }
 
-// ---------------------------------------------------------------- review lens
-export function lensView(K, vm) {
-  const { P } = K;
-  const dec = vm.decision;
-  const tone = dec.kind === 'failed' || dec.kind === 'blocked' ? 'blocked' : 'review';
-  const col = K.stateColor(tone);
-  let s = back(K, 1519, 183);
-  const total = vm.decisions.length;
-  if (total > 1) {
-    s += K.button('dec-prev', 'Previous decision', 1180, 160, 40, 46, K.p('M1206 176l-8 7 8 7', P.muted, 1.8));
-    s += K.mono(1240, 189, `${vm.decisionIdx + 1} / ${total}`, 15, P.ink, 'middle');
-    s += K.button('dec-next', 'Next decision', 1262, 160, 40, 46, K.p('M1276 176l8 7-8 7', P.muted, 1.8));
-  }
-  s += K.button('main', 'Inspect the main session', 108, 253, 306, 282, K.core(266, 375, 0.7) + K.t(266, 516, 'Main session', 25, P.ink, 700, 'middle', -0.7) + K.t(266, 543, K.fit(mapSummary(vm.map), 300, 17), 17, P.muted, 400, 'middle'), K.glow(265, 376, 140, 'ice', 0.16));
-  s += K.cable(339, 384, 584, 383, col, 1, 26, true) + K.symbol(584, 383, tone);
-  s += K.mono(673, 207, K.fit(dec.eyebrow, total > 1 ? 480 : 640, 15, 400, 0.6, true), 15, col);
-  let titleLines = K.wrap(dec.title, 800, 40, 700, 1, -1.4);
-  let tSize = 40;
-  if (K.measure(dec.title, 40, 700, -1.4) > 800) { tSize = 32; titleLines = K.wrap(dec.title, 800, 32, 700, 2, -1); }
-  titleLines.forEach((ln, i) => { s += K.t(670, 257 + i * 38, ln, tSize, P.ink, 700, 'start', tSize > 35 ? -1.4 : -1); });
-  let y = 257 + (titleLines.length - 1) * 38 + 36;
-  const ctx = K.wrap(dec.context, 800, 20, 400, 2, -0.28);
-  ctx.forEach((ln, i) => { s += K.t(673, y + i * 27, ln, 20, P.muted, 400, 'start', -0.28); });
-  y += (ctx.length - 1) * 27;
-  const n = dec.choices.length;
-  const spacing = n >= 3 ? 66 : 82;
-  let top = Math.max(353, y + 58);
-  top = Math.min(top, 544 - 46 - (n - 1) * spacing);
-  dec.choices.forEach((c, i) => {
-    const cy = top + i * spacing;
-    const on = i === vm.choice;
-    const cc = on ? col : P.dim;
-    s += K.p(`M620 383C655 383 644 ${cy} 691 ${cy}`, cc, on ? 2 : 1, 0.9);
-    s += K.button(`opt${i}`, c.title, 684, cy - 27, 796, spacing - 6, K.circ(703, cy, 11, P.bg, cc, 1.6) + (on ? K.circ(703, cy, 6, cc) : '') + K.t(736, cy + 6, c.title, n >= 3 ? 22 : 24, on ? P.ink : P.soft, 700, 'start', -0.5) + K.t(736, cy + 32, K.fit(c.desc, 740, 17), 17, P.muted), K.circ(703, cy, 17, 'none', cc, 1.25, 0.7));
-  });
-  const rl = top + (n - 1) * spacing + 46;
-  const choice = dec.choices[vm.choice] ?? dec.choices[0];
-  const action = dec.primary?.[choice?.id] ?? 'Confirm';
-  s += K.line(673, rl, 1480, rl, P.rule) + K.mono(674, rl + 36, 'ON RESUME', 13, col) + K.t(674, rl + 67, K.fit(dec.onResume, 460, 19), 19, P.ink);
-  s += K.button('approve', action, 1179, rl + 17, 301, 68, `<path d="M1180 ${rl + 20}H1479V${rl + 65}L1464 ${rl + 81}H1180Z" fill="${col}"/>` + K.t(1205, rl + 58, K.fit(action, 220, 21, 700), 21, P.bg, 700, 'start', -0.5) + K.arrow(1447, rl + 51, P.bg, false, 1.25), K.rect(1175, rl + 15, 309, 71, 'none', `stroke="${P.ink}"`));
-  return K.grp('review_path', s);
-}
 
 // ---------------------------------------------------------------- batch / branch list
 export const LIST_PAGE = 5;
 
 export function batchView(K, vm) {
   const { P } = K;
-  const { map } = vm;
+  const { group, wave } = vm;
+  const map = group ? { ...vm.map, batch: group.batch, done: group.done, total: group.children.length }
+    : vm.map.groups.length > 1 ? { ...vm.map, batch: null } : vm.map;
   const g = vm.goal;
   let s = back(K, 1518, 193);
   const phase = vm.phase >= 0 ? vm.track.stages[vm.phase] : null;
@@ -172,21 +153,32 @@ export function batchView(K, vm) {
   s += K.mono(432, 209, `GOAL #${g.id}   /   ${String(g.project || 'No project').toUpperCase()}`, 14, P.ice);
   const heading = phase ? `Stage ${pad(vm.phase + 1)}   /   ${phase.title}` : map.batch ? map.batch.title || `Batch ${map.batch.id}` : map.plan ? map.plan.title || 'Batch plan' : 'All sessions';
   s += K.t(430, 251, K.fit(heading, 760, 37, 700, -1.4), 37, P.ink, 700, 'start', -1.4);
-  const note = isWaiting(vm.state) ? 'The loop is waiting for your decision.' : vm.state === 'done' ? 'Everything here is complete.' : vm.state === 'paused' ? 'This loop is paused.' : vm.state === 'queued' ? 'Nothing is running right now.' : 'The main session is coordinating this work.';
-  s += K.t(432, 284, note, 19, P.muted);
+  let note = 'The main session is coordinating this work.';
+  if (group) {
+    const progress = wave ? 'Wave ' + pad(wave.wave) + '   /   ' + STATE_LABEL[wave.state]
+      : group.waves.length + (group.waves.length === 1 ? ' wave' : ' waves');
+    const parent = group.parent;
+    note = parent ? progress + '   /   From ' + (parent.shortTitle || parent.title || parent.id) : progress;
+  } else if (isWaiting(vm.state)) note = 'A decision is waiting for you.';
+  else if (vm.state === 'done') note = 'Everything here is complete.';
+  else if (vm.state === 'paused') note = 'This goal is paused.';
+  else if (vm.state === 'queued') note = 'Nothing is running right now.';
+  s += K.t(432, 284, K.fit(note, 738, 19), 19, P.muted);
+  if (wave) s += K.button('group:' + group.batchId, 'All waves', 1050, 163, 184, 46, K.t(1142, 194, 'All waves', 19, P.ice, 400, 'middle'));
   if (phase) s += K.button('main', 'Show every branch', 1220, 252, 270, 43, K.t(1460, 280, 'Show all', 18, P.ice, 400, 'end') + K.arrow(1481, 275, P.ice));
   else if (map.batch) s += K.button(`batch:${map.batch.id}`, 'Open the batch panel', 1220, 252, 270, 43, K.t(1460, 280, 'Open batch panel', 18, P.ice, 400, 'end') + K.arrow(1481, 275, P.ice));
   else if (map.plan) s += K.button('review', 'Review the plan', 1220, 252, 270, 43, K.t(1460, 280, 'Review plan', 18, P.amber, 400, 'end') + K.arrow(1481, 275, P.amber));
   const rows = vm.listRows;
   if (!rows.length) s += K.t(432, 360, phase ? 'Nothing recorded for this stage yet.' : 'No branches yet.', 22, P.muted);
-  const off = Math.min(vm.listOffset, Math.max(0, rows.length - LIST_PAGE));
+  const off = Math.min(vm.listOffset, Math.floor(Math.max(0, rows.length - 1) / LIST_PAGE) * LIST_PAGE);
   rows.slice(off, off + LIST_PAGE).forEach((b, j) => {
     const y = 341 + j * 58;
     const st = b.state;
     const c = K.stateColor(st);
     const q = st === 'queued';
     s += K.p(`M282 370C357 370 335 ${y} 439 ${y}`, q ? P.dim : c, 1.2, q ? 0.8 : 0.6, q ? 'stroke-dasharray="3 5"' : '');
-    const tag = b.wave ? `WAVE ${pad(b.wave)}` : b.kind === 'Plan task' ? 'PLAN' : b.kind === 'Main' ? 'MAIN' : 'SIDE';
+    let tag = b.kind === 'Plan task' ? 'PLAN' : b.kind === 'Main' ? 'MAIN' : 'SIDE';
+    if (b.wave) tag = !group && map.groups.length > 1 ? 'B' + b.batchId + ' / W' + pad(b.wave) : 'WAVE ' + pad(b.wave);
     s += K.button(`node:${b.key}`, `View ${b.name}`, 422, y - 27, 1068, 52, K.symbol(448, y, st, 0.55) + K.mono(491, y + 5, tag, 14, P.muted) + K.t(646, y + 7, K.fit(b.name, 370, 22, 400, -0.4), 22, P.ink, 400, 'start', -0.4) + K.t(1040, y + 6, b.kind, 17, P.muted) + K.t(1206, y + 6, K.fit(isWaiting(st) ? b.desc : STATE_LABEL[st], 220, 18), 18, c) + K.arrow(1459, y, c), K.line(492, y + 23, 1470, y + 23, c, 1, 0.7));
   });
   if (rows.length > LIST_PAGE) {
@@ -234,40 +226,6 @@ export function detailView(K, vm) {
   return K.grp('task_detail', s);
 }
 
-// ---------------------------------------------------------------- all goals
-export const INDEX_VISIBLE = 7;
-
-export function indexView(K, vm) {
-  const { P } = K;
-  const { rows, cursor } = vm.index;
-  let s = K.t(48, 68, 'All goals', 34, P.ink, 700, 'start', -1.2) + back(K, 1520, 57);
-  s += K.circ(63, 171, 11, 'none', P.ice, 2) + K.line(71, 179, 81, 189, P.ice, 2) + K.line(49, 213, 1548, 213, P.dim) + K.t(1548, 179, `${rows.length} goal${rows.length === 1 ? '' : 's'}`, 20, P.muted, 400, 'end');
-  s += K.mono(126, 253, 'GOAL', 13) + K.mono(592, 253, 'PROJECT', 13) + K.mono(825, 253, 'SESSIONS', 13) + K.mono(1273, 253, 'STATE', 13);
-  if (!rows.length) s += K.t(800, 436, 'No matching goals', 31, P.ink, 700, 'middle', -0.9) + K.button('clear', 'Clear search', 693, 461, 214, 48, K.t(800, 492, 'Clear search', 19, P.ice, 400, 'middle'));
-  const start = Math.max(0, Math.min(cursor - 3, rows.length - INDEX_VISIBLE));
-  rows.slice(start, start + INDEX_VISIBLE).forEach((r, j) => {
-    const gi = start + j;
-    const y = 299 + j * 70;
-    const on = gi === cursor;
-    const col = K.stateColor(r.state);
-    const marks = r.marks.slice(-8);
-    const k = marks.length;
-    const step = k > 1 ? Math.min(70, 290 / (k - 1)) : 0;
-    const scale = step && step < 50 ? 0.42 : 1;
-    const ms = marks.map((m, i) => {
-      const x = 832 + i * step;
-      return (i ? K.line(x - step + 10 * scale, y, x - 10 * scale, y, m === 'queued' ? P.dim : K.stateColor(m), 1.4, 1, m === 'queued' ? 'stroke-dasharray="3 5"' : '') : '') + K.symbol(x, y, m, (m === 'done' ? 0.49 : 0.57) * scale);
-    }).join('');
-    const title = K.fit(r.goal.title, 440, 23, on ? 700 : 400, -0.55);
-    const row = K.mono(55, y + 5, `#${r.goal.id}`, 15, on ? P.ice : P.muted) + K.t(126, y + 8, title, 23, on ? P.ice : P.ink, on ? 700 : 400, 'start', -0.55) + K.t(592, y + 7, K.fit(r.goal.project || '—', 210, 19), 19, P.muted) + (k ? ms : K.t(832, y + 6, 'None yet', 17, P.dim)) + K.t(1160, y + 6, k ? `${r.done}/${r.total}` : '', 17, P.muted) + K.t(1273, y + 7, r.label, 20, col) + (on ? K.arrow(1518, y, P.ice, false, 1.3) : '');
-    s += K.line(49, y + 35, 1547, y + 35, on ? P.ice : P.line, 1, on ? 0.8 : 1) + K.button(`go:${r.goal.id}`, r.goal.title, 48, y - 34, 1498, 68, row, K.rect(48, y - 34, 1498, 68, P.hover));
-  });
-  const shown = Math.min(rows.length, INDEX_VISIBLE);
-  s += K.t(52, 811, 'Up / down to select       Enter to open       Esc to return', 17, P.muted);
-  s += K.t(1548, 811, rows.length > shown ? `${start + 1}–${start + shown} of ${rows.length}` : 'Find a goal by name, project, state or #id', 17, P.muted, 400, 'end');
-  return K.grp('all_goals', s);
-}
-
 // ---------------------------------------------------------------- loop range (bottom)
 const stageTone = (vm, st, i, allDone) => {
   if (st.state === 'done') return 'done';
@@ -301,16 +259,19 @@ export function loopRange(K, vm) {
   if (!stages.length) {
     s += `<g opacity=".5">${K.landscape(800, 739, 1500, 22, false, 0, P.peak)}</g>`;
     s += K.t(800, 784, vm.goal ? 'No loop attached' : '', 21, P.soft, 400, 'middle', -0.5);
-    if (vm.goal) s += K.button('attach-loop', 'Attach a loop to this goal', 700, 790, 200, 34, K.t(790, 810, 'Attach a loop', 15, P.ice, 700, 'middle') + K.arrow(862, 805, P.ice, true, 0.75));
+    if (vm.goal) s += K.button('attach-loop', 'Attach a loop to this goal', 700, 790, 200, 34, K.t(790, 810, 'Attach a loop', 19, P.ice, 700, 'middle') + K.arrow(862, 805, P.ice, true, 0.75));
     return K.grp('loop_range', s);
   }
   const N = stages.length;
-  const gap = Math.min(220, 1480 / N);
+  const gap = Math.min(292, 1480 / N);
   const X = (i) => 800 + (i - (N - 1) / 2) * gap;
   const allDone = stages.every((st) => st.state === 'done');
   const doneCount = stages.filter((st) => st.state === 'done').length;
   const head = `LOOP   /   ${String(name ?? '').toUpperCase()}`;
-  s += K.mono(48, 652, K.fit(head, 700, 13, 400, 0.6, true), 13, P.muted) + K.mono(1552, 652, allDone ? 'COMPLETE' : `${doneCount} OF ${N} DONE`, 13, allDone ? P.done : P.muted, 'end');
+  const headText = K.fit(head, 560, 16, 400, 0.6, true);
+  const headW = K.measure(headText, 16, 400, 0.6, true);
+  // The loop header opens the loop details (steps, refs, pause, controls).
+  s += K.button('loop', 'Open loop details', 40, 628, headW + 150, 36, K.mono(48, 652, headText, 16, P.muted) + K.mono(headW + 72, 652, 'DETAILS', 13, P.ice) + K.arrow(headW + 140, 647, P.ice, true, 0.7)) + K.mono(1552, 652, allDone ? 'COMPLETE' : `${doneCount} OF ${N} DONE`, 16, allDone ? P.done : P.muted, 'end');
   // peaks: draw inactive first so the active one sits on top
   const order = stages.map((st, i) => i).sort((a, b) => (a === step && !allDone ? 1 : 0) - (b === step && !allDone ? 1 : 0));
   let peaks = '';
@@ -327,11 +288,11 @@ export function loopRange(K, vm) {
     peaks += K.button(`stage${i}`, `Inspect ${st.title}: ${STATE_LABEL[tone] ?? tone}`, cx - gap / 2 + 4, 660, gap - 8, 160,
       `<g class="peak"${tone === 'queued' ? ' opacity=".55"' : ''}>${wave}</g>` + (active ? K.line(cx, 739 - height + 6, cx, 728, col, 1, 0.7) : ''),
       K.glow(cx, 738, 82, K.glowId(tone), 0.2) + K.line(cx - 32, 828, cx + 32, 828, P.ice, 1.8));
-    const size = active ? 22 : 20;
+    const size = active ? 24 : 22;
     labels += stageMark(K, cx, 748, tone, col);
     labels += K.t(cx, 784, K.fit(st.title, gap - 14, size, active ? 700 : 400, -0.5), size, active || tone === 'done' ? P.ink : P.soft, active ? 700 : 400, 'middle', -0.5);
     const sub = `${pad(i + 1)}   /   ${active && tone === 'running' ? 'Running now' : STATE_LABEL[tone] ?? tone}`;
-    labels += K.t(cx, 808, K.fit(sub, gap - 14, 14.5), 14.5, tone === 'queued' ? P.muted : col, 400, 'middle');
+    labels += K.t(cx, 808, K.fit(sub, gap - 14, 17), 17, tone === 'queued' ? P.muted : col, 400, 'middle');
   }
   // progress rail
   const x0 = X(0);
@@ -366,13 +327,18 @@ export function numberedStages(K, vm) {
 
 // ---------------------------------------------------------------- frame
 export function renderFrame(K, vm) {
-  const h = vm.view !== 'index' && vm.compact ? 769 : 840;
-  let body;
-  if (vm.view === 'index') body = indexView(K, vm);
-  else {
-    const inner = vm.view === 'review' && vm.decision ? lensView(K, vm) : vm.view === 'batch' ? batchView(K, vm) : vm.view === 'detail' && vm.branch ? detailView(K, vm) : mapView(K, vm);
-    // The ruler is gone (the loop lives in the bottom range), so the inner view moves up into its band.
-    body = topBar(K, vm) + `<g transform="translate(0 -44)">${inner}</g>` + (vm.compact ? numberedStages(K, vm) : loopRange(K, vm));
-  }
+  const h = vm.view === 'map' ? (vm.compact ? 684 : 755) : 568;
+  const inner = vm.view === 'batch' ? batchView(K, vm) : vm.view === 'detail' && vm.branch ? detailView(K, vm) : mapView(K, vm);
+  const loop = vm.view === 'map' ? (vm.compact ? numberedStages(K, vm) : loopRange(K, vm)) : '';
+  // The drawing can be panned and zoomed (`vm.pan`); the loop range stays put. Panned content
+  // fades out before it reaches the loop instead of running over it.
+  const pan = vm.pan ?? { x: 0, y: 0, s: 1 };
+  const edge = loop ? (vm.compact ? 552 : 540) : h;
+  const fade = '<defs><linearGradient id="study-pan-fade" x1="0" y1="0" x2="0" y2="1">' +
+    `<stop offset="0" stop-color="#fff"/><stop offset="${((edge - 90) / edge).toFixed(3)}" stop-color="#fff"/><stop offset="1" stop-color="#000"/></linearGradient>` +
+    `<mask id="study-pan-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1600" height="${edge}"><rect width="1600" height="${edge}" fill="url(#study-pan-fade)"/></mask></defs>`;
+  // The HTML goal toolbar owns the space above the drawing.
+  const body = fade + '<g mask="url(#study-pan-mask)"><g class="study-pan" transform="translate(' + pan.x + ' ' + pan.y + ') scale(' + pan.s + ')">' +
+    '<g transform="translate(0 -129)">' + inner + '</g></g></g>' + (loop ? '<g transform="translate(0 -85)">' + loop + '</g>' : '');
   return { height: h, svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 ${h}" role="img" aria-label="Relie">${K.defs}${K.bg(h)}${body}</svg>` };
 }
