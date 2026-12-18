@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="-390 -390 780 780" width="512" height="512" role="img" aria-label="Relie">
   <style>
-    .ribbon { will-change: transform; animation: spin 32s linear infinite }
+    .ribbon { will-change: transform; animation: spin 72s linear infinite }
     @keyframes spin { to { transform:rotate(360deg) } }
   </style>
   <g class="ribbon" fill="none" stroke="#4D8EFF" stroke-width="7">

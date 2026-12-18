@@ -52,9 +52,224 @@
 }
 
 .study-main { flex: 1; min-width: 0; min-height: 0; display: flex; }
-.study-drawer { display: none; width: min(400px, 40vw); flex: none; padding: 12px 12px 12px 0; min-height: 0; }
+.study-root { --drawer-w: clamp(330px, 28vw, 430px); }
+.study-drawer {
+  display: none;
+  flex-direction: column;
+  width: var(--drawer-w);
+  flex: none;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  padding: 0;
+  border-left: 1px solid var(--study-rule);
+  background: var(--study-bg);
+  overflow: hidden;
+  z-index: 4;
+}
 .study-root.drawer-open .study-drawer { display: flex; }
-.study-drawer .side-out { flex: 1; min-height: 0; overflow: auto; }
+/* Override command.css `body .side-out` absolute positioning and classic card chrome inside Study. */
+.study-root .study-drawer .side-out {
+  position: static;
+  inset: auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  z-index: auto;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--study-rule) transparent;
+  overscroll-behavior: contain;
+  font-family: "DM Sans", var(--font-sans);
+  color: var(--study-soft);
+}
+.study-root .study-drawer .side-out-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  flex: none;
+  padding: 14px 20px 14px 22px;
+  background: var(--study-bg);
+  border-bottom: 1px solid var(--study-rule);
+}
+.study-root .study-drawer .side-out-head-row { align-items: center; gap: 12px; }
+.study-root .study-drawer .side-out-kicker {
+  display: block;
+  font: 10.5px/1.3 "DM Mono", var(--font-mono);
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  color: var(--study-muted);
+}
+.study-root .study-drawer .side-out-title {
+  margin: 4px 0 0;
+  font: 700 17px/1.25 "DM Sans", var(--font-sans);
+  letter-spacing: -.025em;
+  color: var(--study-ink);
+}
+.study-root .study-drawer .side-out-collapse {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--study-muted);
+  font-size: 16px;
+}
+.study-root .study-drawer .side-out-collapse:hover {
+  color: var(--study-ice);
+  background: var(--study-hover);
+  border-color: var(--study-rule);
+}
+.study-root .study-drawer .side-out-collapse:focus-visible {
+  outline: 1px dashed var(--study-ice);
+  outline-offset: 2px;
+}
+.study-root .study-drawer .side-out-outputs {
+  flex: none;
+  padding: 16px 20px 0 22px;
+}
+.study-root .study-drawer .side-out-outputs > div { gap: 18px !important; }
+.study-root .study-drawer .side-out-activity {
+  flex: none;
+  padding: 18px 20px 28px 22px;
+}
+.study-root .study-drawer .side-out-card {
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--study-rule);
+  border-radius: 0;
+  padding: 0 0 16px;
+  gap: 10px;
+  box-shadow: none;
+}
+.study-root .study-drawer .side-out-card.side-out-needs {
+  padding: 12px 14px;
+  border: 1px solid var(--study-rule);
+  border-left: 2px solid var(--study-amber);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--study-amber) 6%, var(--study-panel));
+}
+.study-root .study-drawer :is(.card-title, .side-out-section-title, .activity-title, .side-out-status .goal-progress-label) {
+  font: 11px/1.4 "DM Mono", var(--font-mono);
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  color: var(--study-muted);
+  margin: 0;
+}
+.study-root .study-drawer .side-out-status .goal-progress-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--study-rule);
+}
+.study-root .study-drawer .side-out-status .goal-progress-fill {
+  border-radius: 2px;
+  background: var(--study-done);
+}
+.study-root .study-drawer .side-out-progress-meta {
+  font: 12px/1.4 "DM Mono", var(--font-mono);
+  color: var(--study-muted);
+}
+.study-root .study-drawer .side-out-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 0 16px;
+  border-bottom: 1px solid var(--study-rule);
+}
+.study-root .study-drawer .side-out-item {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 8px 10px;
+  transition: background-color .15s, border-color .15s;
+}
+.study-root .study-drawer .side-out-item:hover {
+  background: var(--study-hover);
+  border-color: var(--study-rule);
+}
+.study-root .study-drawer .side-out-item-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--study-ink);
+}
+.study-root .study-drawer .side-out-item-sub {
+  font: 11.5px/1.35 "DM Mono", var(--font-mono);
+  color: var(--study-muted);
+}
+.study-root .study-drawer .side-out-session.is-tone-azure {
+  border-left: 2px solid var(--study-ice);
+  border-radius: 4px 8px 8px 4px;
+}
+.study-root .study-drawer .side-out-session.is-tone-azure .side-out-item-sub { color: var(--study-ice); }
+.study-root .study-drawer .side-out-session.is-tone-amber {
+  border-left: 2px solid var(--study-amber);
+  border-radius: 4px 8px 8px 4px;
+}
+.study-root .study-drawer .side-out-session.is-tone-amber .side-out-item-sub { color: var(--study-amber); }
+.study-root .study-drawer .side-out-session.is-tone-emerald .side-out-item-sub { color: var(--study-done); }
+.study-root .study-drawer .side-out-editor-input,
+.study-root .study-drawer .side-out-note-form input {
+  background: var(--study-panel);
+  border: 1px solid var(--study-rule);
+  border-radius: 8px;
+  color: var(--study-ink);
+}
+.study-root .study-drawer .side-out-editor-input:focus,
+.study-root .study-drawer .side-out-note-form input:focus {
+  border-color: var(--study-ice);
+  outline: none;
+}
+.study-root .study-drawer .side-out-note {
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--study-line);
+  border-radius: 0;
+  padding: 10px 0 0;
+}
+.study-root .study-drawer .side-out-note-head .faint,
+.study-root .study-drawer .activity-time {
+  font: 11px/1.3 "DM Mono", var(--font-mono);
+  color: var(--study-muted);
+}
+.study-root .study-drawer .side-out-note-toggle {
+  color: var(--study-ice);
+  font-size: 12.5px;
+}
+.study-root .study-drawer .loop-panel {
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--study-rule);
+  border-radius: 0;
+  padding: 0 0 16px;
+  box-shadow: none;
+}
+.study-root .study-drawer .activity {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  gap: 10px;
+}
+.study-root .study-drawer .activity-item {
+  font-size: 13px;
+  color: var(--study-sub);
+  padding: 5px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--study-line) 55%, transparent);
+}
+.study-root .study-drawer .activity-item:last-child { border-bottom: 0; }
+.study-root.drawer-open:not(.is-chat) .study-dock { right: var(--drawer-w); }
 
 /* Project navigation stays mounted while the workspace changes views. */
 #kit-root .study-root { bottom: 38px; }
@@ -160,17 +375,21 @@
 }
 .sg-sweep {
   position: absolute; z-index: -1; inset: 3px 0 3px calc(var(--rail) - 14px);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--signal) 10%, transparent), transparent);
   border-radius: 12px; overflow: hidden; pointer-events: none;
 }
 .sg-sweep::before {
   content: ""; position: absolute; inset: 0;
-  background: linear-gradient(105deg, transparent 22%, color-mix(in srgb, var(--signal) 16%, transparent) 50%, transparent 78%);
-  will-change: transform; animation: sg-sweep 3.6s ease-in-out infinite;
+  background: linear-gradient(105deg, transparent 18%, color-mix(in srgb, var(--signal) 22%, transparent) 50%, transparent 82%);
+  will-change: transform; animation: sg-sweep 3.2s ease-in-out infinite;
 }
 .sg-row.is-running .sg-marker::before {
-  content: ""; position: absolute; width: 18px; height: 18px; top: 50%; left: 50%; margin: -9px;
+  content: ""; position: absolute; box-sizing: border-box; width: 18px; height: 18px; top: 50%; left: 50%; margin: -9px;
   border: 1.5px solid; border-color: var(--study-ice) transparent;
   border-radius: 50%; will-change: transform; animation: study-spin 1.6s linear infinite;
+}
+.sg-row[data-state="blocked"].is-running .sg-marker::before {
+  width: 22px; height: 22px; margin: -11px;
 }
 .sg-row[data-state="blocked"] .sg-marker {
   width: 12px; height: 12px; margin: -6px 0 0 -2.5px; border-radius: 3px; transform: none;
@@ -291,7 +510,7 @@
 @keyframes study-open { 0% { opacity: 0.36; transform: translateY(3px); } 100% { opacity: 1; transform: none; } }
 @keyframes study-flow { to { stroke-dashoffset: -150; } }
 @keyframes study-spin { to { transform: rotate(360deg); } }
-.study-ribbon { transform-origin: 0 0; will-change: transform; animation: study-spin 32s linear infinite; }
+.study-ribbon { transform-origin: 0 0; will-change: transform; animation: study-spin 72s linear infinite; }
 /* Pause continuous animations inside hidden or sheet-covered views so off-screen SVGs use zero CPU/GPU. */
 .study-root.is-chat .study-frame *, .study-root.has-sheet .study-frame *, .study-chat[hidden] * { animation-play-state: paused; }
 
@@ -317,8 +536,10 @@
 .sc-bar, .sc-topic { justify-content: space-between; }
 .sc-body { flex: 1; min-height: 0; gap: var(--gap); align-items: stretch; padding-bottom: 2.4vh; }
 .sc-nav, .sc-thread, .sc-host { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
-.sc-nav, .is-chat.drawer-open .study-drawer { width: 33%; padding: 0; }
-.study-chat .study-drawer .side-out { position: static; width: auto; min-width: 0; z-index: auto; box-shadow: none; }
+.sc-nav, .is-chat.drawer-open .study-drawer { width: 33%; padding: 0; border-left: 0; }
+.study-chat .study-drawer .side-out-head { padding-left: 0; }
+.study-chat .study-drawer .side-out-outputs { padding-left: 0; }
+.study-chat .study-drawer .side-out-activity { padding-left: 0; }
 .sc-thread { flex: 1; padding: 0 1vw 0 var(--gap); border-left: 1px solid var(--study-rule); }
 .sc-focus .sc-thread { max-width: 960px; margin: 0 auto; border: none; padding: 0; }
 .sc-host, .sc-label { flex: 1; min-width: 0; }
