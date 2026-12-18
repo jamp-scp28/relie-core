@@ -434,8 +434,8 @@ describe('web/server/retro-routes & web/server/routes retro/revision endpoints',
         status: 'needs_repair',
         errors: ['Missing hard stop'],
       });
-      saveRetroIssues(db, retro.id, [{ title: 'Timeout gap', area: 'cli', severity: 'high', loopId: loop.id }]);
-      recordRetroAutoApply(db, { retroId: retro.id, loopId: loop.id, fromRevision: 1, toRevision: 2 });
+      saveRetroIssues(db, retro.id, [{ title: 'Timeout gap', area: 'cli', severity: 'high' }], { loopId: loop.id });
+      recordRetroAutoApply(db, { retroId: retro.id, loopId: loop.id, revisionBefore: 1, revisionAfter: 2 });
 
       const sent = [];
       const routes = createRetroRoutes({
@@ -450,7 +450,7 @@ describe('web/server/retro-routes & web/server/routes retro/revision endpoints',
       const call = async (method, url) => {
         const res = makeMockRes();
         await routes({ method, url, res, body: undefined });
-        return { status: res.status, json: JSON.parse(res.body) };
+        return res;
       };
 
       const getRes = await call('GET', `/api/retros/${retro.id}`);
@@ -468,7 +468,7 @@ describe('web/server/retro-routes & web/server/routes retro/revision endpoints',
       const autoRes = await call('GET', `/api/retros/auto-applies?loopId=${loop.id}`);
       assert.equal(autoRes.status, 200);
       assert.equal(autoRes.json.autoApplies.length, 1);
-      assert.equal(autoRes.json.autoApplies[0].toRevision, 2);
+      assert.equal(autoRes.json.autoApplies[0].revisionAfter, 2);
     } finally {
       db.close();
     }

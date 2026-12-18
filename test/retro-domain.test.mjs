@@ -469,18 +469,17 @@ describe('domain/retro', () => {
       assert.equal(validateProposal(current, { hardStops: [], steps: ['plan', 'verify'] }).ok, true);
     });
 
-    it('rejects breaking caps on steps, hardStops, summary/doneWhen, entries, and changes', () => {
+    it('accepts 2,000 characters per step prompt and rejects 2,001', () => {
       const base = { template: { steps: ['a'], hardStops: [] }, entries: [] };
+      const prompt = 'x'.repeat(2_000);
+      assert.equal(validateProposal(base, { steps: [{ id: 's1', prompt }] }).ok, true);
+      const over = validateProposal(base, { steps: [{ id: 's1', prompt: prompt + 'x' }] });
+      assert.equal(over.ok, false);
+      assert.match(over.reason, /step #1 length \(2001\) exceeds cap \(2000\)/);
+    });
 
-      // Too many steps
-      const tooManySteps = Array.from({ length: RETRO_CAPS.maxSteps + 1 }, (_, i) => `step-${i}`);
-      assert.equal(validateProposal(base, { steps: tooManySteps }).ok, false);
-
-      // Step prompt too long
-      assert.equal(
-        validateProposal(base, { steps: [{ id: 's1', prompt: 'x'.repeat(RETRO_CAPS.maxStepPromptChars + 1) }] }).ok,
-        false,
-      );
+    it('rejects breaking caps on hardStops, summary/doneWhen, entries, and changes', () => {
+      const base = { template: { steps: ['a'], hardStops: [] }, entries: [] };
 
       // Too many hard stops
       const tooManyStops = Array.from({ length: RETRO_CAPS.maxHardStops + 1 }, (_, i) => `stop-${i}`);
@@ -556,7 +555,7 @@ describe('domain/retro', () => {
 
       // Custom cap override
       assert.equal(
-        validateProposal(base, { steps: ['a', 'b', 'c'] }, { caps: { maxSteps: 2 } }).ok,
+        validateProposal(base, { steps: ['abc'] }, { caps: { maxStepPromptChars: 2 } }).ok,
         false,
       );
     });
@@ -574,6 +573,7 @@ describe('domain/retro', () => {
       assert.doesNotMatch(body, /^---/);
       assert.ok(body.includes('goal show <id>'));
       assert.ok(body.includes('session <id> --full'));
+      assert.match(body, /step prompt concise \(max 2000 characters\)/);
       assert.ok(body.includes('<loop-analysis>'));
       assert.ok(body.includes('<loop-revision>'));
 
@@ -582,6 +582,7 @@ describe('domain/retro', () => {
         skillText: body,
       });
       assert.match(prompt, /## Retro Skill/);
+      assert.match(prompt, /maxStepPromptChars=2000\b/);
       assert.ok(prompt.includes('relie session <id>'));
       assert.ok(prompt.includes('relie goal show <id>'));
     });

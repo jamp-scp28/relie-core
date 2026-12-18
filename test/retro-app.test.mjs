@@ -842,15 +842,17 @@ describe('app/retro', () => {
           now: '2026-12-05T00:00:00Z',
         });
 
+        // Collect and apply a full revision beyond the former 12-step limit.
+        const steps = Array.from({ length: 20 }, (_, i) => ({
+          id: `verify-${i + 1}`,
+          prompt: `Verify module ${i + 1}`,
+        }));
         addTurn(db, {
           session: retro.sessionId,
           role: 'assistant',
           text: `<loop-revision>${JSON.stringify({
             summary: 'Tighten verification and prune stale pitfall',
-            steps: [
-              { id: 'plan', prompt: 'Plan' },
-              { id: 'verify', prompt: 'Run node --test --test-timeout=300000' },
-            ],
+            steps,
             doneWhen: 'Proposed doneWhen',
             hardStops: [...DEFAULT_STOP_LABELS, 'force push'],
             entries: {
@@ -918,10 +920,7 @@ describe('app/retro', () => {
 
         // Verify template updated selectively + reviewedUntil set
         const updatedTpl = getLoopTemplate(db, tpl.id);
-        assert.deepEqual(updatedTpl.steps, [
-          { id: 'plan', prompt: 'Plan' },
-          { id: 'verify', prompt: 'Run node --test --test-timeout=300000' },
-        ]);
+        assert.deepEqual(updatedTpl.steps, steps);
         assert.equal(updatedTpl.doneWhen, 'Original doneWhen');
         assert.deepEqual(updatedTpl.hardStops, DEFAULT_STOP_LABELS);
         assert.equal(updatedTpl.reviewedUntil, '2026-12-04T10:00:00Z');
@@ -934,6 +933,7 @@ describe('app/retro', () => {
         assert.equal(revs[0].origin, 'retro');
         assert.equal(revs[0].retroId, retro.id);
         assert.equal(revs[0].summary, 'Tighten verification and prune stale pitfall');
+        assert.deepEqual(revs[0].steps, steps);
         assert.equal(revs[0].entries.length, 3);
         assert.equal(revs[1].revision, 1);
         assert.equal(revs[1].origin, 'initial');

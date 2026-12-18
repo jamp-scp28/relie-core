@@ -11,6 +11,7 @@ const REVISION_BLOCK_RE = /<loop-revision\b[^>]*>([\s\S]*?)<\/loop-revision>/gi;
 const CONSECUTIVE_FAILURE_EXPR_RE =
   /^consecutive[_\s-]*failures\s*(>=|>|=)\s*(\d+)$/i;
 const REMOVAL_PREFIX_RE = /^(?:!|-|remove\s+|drop\s+|disable\s+|skip\s+|no\s+)/i;
+const MAX_STEP_PROMPT_CHARS = 2_000;
 
 /**
  * Built-in instructions for the loop retrospective session (formerly the `/loop-retro` skill).
@@ -35,7 +36,7 @@ Focus on sessions that failed, paused on unexpected hard stops, retried repeated
 - **Default hard stops are immutable:** Never remove or weaken \`merge\`, \`prod release\`, \`coursework submit/post\`, \`delete\`, \`goal close\`, or \`2 consecutive failures\`.
 - **Loopless targets:** When no loop template is present, propose playbook \`entries\` only (do not propose template edits).
 - **Stay within caps:**
-  - \`steps\`: max 12 steps, max 600 chars per step prompt
+  - Keep each step prompt concise (max ${MAX_STEP_PROMPT_CHARS} characters). Preserve required conditions, approval rules, and verification details.
   - \`hardStops\`: max 20 stops
   - \`summary\` / \`doneWhen\`: max 500 chars each
   - \`entries\`: max 20 active entries total and max 4000 total chars across active entries; max 400 chars per entry; per retro max 5 \`add\`, 5 \`edit\`, 5 \`retire\`
@@ -92,8 +93,7 @@ First emit a \`<loop-analysis>\` block containing valid JSON with \`gaps\`, \`bu
 \`\`\``;
 
 export const RETRO_CAPS = Object.freeze({
-  maxSteps: 12,
-  maxStepPromptChars: 600,
+  maxStepPromptChars: MAX_STEP_PROMPT_CHARS,
   maxHardStops: 20,
   maxSummaryChars: 500,
   maxDoneWhenChars: 500,
@@ -503,7 +503,7 @@ export function buildRetroPrompt({
   const guardrailLines = [
     '## Guardrails & Caps',
     `- Never remove default hard stops: ${DEFAULT_HARD_STOPS.map((s) => s.label).join(', ')}.`,
-    `- Caps: maxSteps=${RETRO_CAPS.maxSteps}, maxStepPromptChars=${RETRO_CAPS.maxStepPromptChars}, maxHardStops=${RETRO_CAPS.maxHardStops}, maxSummaryChars=${RETRO_CAPS.maxSummaryChars}, maxDoneWhenChars=${RETRO_CAPS.maxDoneWhenChars}, maxEntries=${RETRO_CAPS.maxEntries}, maxEntryChars=${RETRO_CAPS.maxEntryChars}, maxEntriesChars=${RETRO_CAPS.maxEntriesChars}, maxEntryAdds=${RETRO_CAPS.maxEntryAdds}, maxEntryEdits=${RETRO_CAPS.maxEntryEdits}, maxEntryRetires=${RETRO_CAPS.maxEntryRetires}, maxChanges=${RETRO_CAPS.maxChanges}.`,
+    `- Caps: maxStepPromptChars=${RETRO_CAPS.maxStepPromptChars}, maxHardStops=${RETRO_CAPS.maxHardStops}, maxSummaryChars=${RETRO_CAPS.maxSummaryChars}, maxDoneWhenChars=${RETRO_CAPS.maxDoneWhenChars}, maxEntries=${RETRO_CAPS.maxEntries}, maxEntryChars=${RETRO_CAPS.maxEntryChars}, maxEntriesChars=${RETRO_CAPS.maxEntriesChars}, maxEntryAdds=${RETRO_CAPS.maxEntryAdds}, maxEntryEdits=${RETRO_CAPS.maxEntryEdits}, maxEntryRetires=${RETRO_CAPS.maxEntryRetires}, maxChanges=${RETRO_CAPS.maxChanges}.`,
   ];
   if (!hasTemplate) {
     guardrailLines.push(
@@ -1130,14 +1130,11 @@ export function validateProposal(current, proposal, opts = {}) {
     }
   }
 
-  // 2. Steps caps.
+  // 2. Step format and prompt length.
   if (proposal.steps !== undefined && proposal.steps !== null) {
     if (!Array.isArray(proposal.steps)) {
       errors.push('steps must be an array');
     } else {
-      if (proposal.steps.length > caps.maxSteps) {
-        errors.push(`steps count (${proposal.steps.length}) exceeds cap (${caps.maxSteps})`);
-      }
       proposal.steps.forEach((step, idx) => {
         const len = stepPromptLength(step);
         if (len > caps.maxStepPromptChars) {
