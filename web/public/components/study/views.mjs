@@ -327,18 +327,25 @@ export function numberedStages(K, vm) {
 
 // ---------------------------------------------------------------- frame
 export function renderFrame(K, vm) {
-  const h = vm.view === 'map' ? (vm.compact ? 684 : 755) : 568;
+  const h = vm.view === 'map' ? 500 : 568;
   const inner = vm.view === 'batch' ? batchView(K, vm) : vm.view === 'detail' && vm.branch ? detailView(K, vm) : mapView(K, vm);
-  const loop = vm.view === 'map' ? (vm.compact ? numberedStages(K, vm) : loopRange(K, vm)) : '';
-  // The drawing can be panned and zoomed (`vm.pan`); the loop range stays put. Panned content
-  // fades out before it reaches the loop instead of running over it.
+  // The drawing can be panned and zoomed (`vm.pan`); its edge fades so moved content never ends in a hard cut.
   const pan = vm.pan ?? { x: 0, y: 0, s: 1 };
-  const edge = loop ? (vm.compact ? 552 : 540) : h;
   const fade = '<defs><linearGradient id="study-pan-fade" x1="0" y1="0" x2="0" y2="1">' +
-    `<stop offset="0" stop-color="#fff"/><stop offset="${((edge - 90) / edge).toFixed(3)}" stop-color="#fff"/><stop offset="1" stop-color="#000"/></linearGradient>` +
-    `<mask id="study-pan-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1600" height="${edge}"><rect width="1600" height="${edge}" fill="url(#study-pan-fade)"/></mask></defs>`;
+    `<stop offset="0" stop-color="#fff"/><stop offset="${((h - 60) / h).toFixed(3)}" stop-color="#fff"/><stop offset="1" stop-color="#000"/></linearGradient>` +
+    `<mask id="study-pan-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1600" height="${h}"><rect width="1600" height="${h}" fill="url(#study-pan-fade)"/></mask></defs>`;
   // The HTML goal toolbar owns the space above the drawing.
   const body = fade + '<g mask="url(#study-pan-mask)"><g class="study-pan" transform="translate(' + pan.x + ' ' + pan.y + ') scale(' + pan.s + ')">' +
-    '<g transform="translate(0 -129)">' + inner + '</g></g></g>' + (loop ? '<g transform="translate(0 -85)">' + loop + '</g>' : '');
+    '<g transform="translate(0 -129)">' + inner + '</g></g></g>';
   return { height: h, svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 ${h}" role="img" aria-label="Relie">${K.defs}${K.bg(h)}${body}</svg>` };
+}
+
+/**
+ * The loop range as its own drawing, pinned to the bottom of the workspace (map view only).
+ * It uses the gradients defined by the main drawing, which is always shown with it.
+ */
+export function renderLoopBar(K, vm) {
+  if (vm.view !== 'map') return '';
+  const box = vm.compact ? '0 640 1600 116' : '0 616 1600 226';
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${box}" role="group" aria-label="Loop">${vm.compact ? numberedStages(K, vm) : loopRange(K, vm)}</svg>`;
 }

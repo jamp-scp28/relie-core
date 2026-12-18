@@ -204,15 +204,15 @@
 .study-recenter[hidden] { display: none; }
 
 .study-art svg { width: 100%; display: block; overflow: visible; }
-.study-art svg text { user-select: none; white-space: pre; }
-.study-art [data-do] { cursor: pointer; outline: none; }
-.study-art [data-do] .hover { opacity: 0; transition: opacity 0.15s; }
-.study-art [data-do]:is(:hover, :focus-visible) .hover { opacity: 1; }
-.study-art [data-do]:focus-visible .hit { stroke: var(--study-ice); stroke-width: 1.5; stroke-dasharray: 4 4; }
-.study-art [data-do] .peak { pointer-events: none; transform-box: fill-box; transform-origin: bottom center; transition: transform 0.35s; }
-.study-art [data-do]:is(:hover, :focus-visible) .peak { transform: scaleY(1.4); }
-.study-art .flux { animation: study-flow 4s linear infinite; }
-.study-art .spin { transform-box: fill-box; transform-origin: center; animation: study-spin 1.2s linear infinite; }
+:is(.study-art, .study-loopbar) svg text { user-select: none; white-space: pre; }
+:is(.study-art, .study-loopbar) [data-do] { cursor: pointer; outline: none; }
+:is(.study-art, .study-loopbar) [data-do] .hover { opacity: 0; transition: opacity 0.15s; }
+:is(.study-art, .study-loopbar) [data-do]:is(:hover, :focus-visible) .hover { opacity: 1; }
+:is(.study-art, .study-loopbar) [data-do]:focus-visible .hit { stroke: var(--study-ice); stroke-width: 1.5; stroke-dasharray: 4 4; }
+:is(.study-art, .study-loopbar) [data-do] .peak { pointer-events: none; transform-box: fill-box; transform-origin: bottom center; transition: transform 0.35s; }
+:is(.study-art, .study-loopbar) [data-do]:is(:hover, :focus-visible) .peak { transform: scaleY(1.4); }
+:is(.study-art, .study-loopbar) .flux { animation: study-flow 4s linear infinite; }
+:is(.study-art, .study-loopbar) .spin { transform-box: fill-box; transform-origin: center; animation: study-spin 1.2s linear infinite; }
 
 @keyframes study-open { 0% { opacity: 0.36; transform: translateY(3px); } 100% { opacity: 1; transform: none; } }
 @keyframes study-flow { to { stroke-dashoffset: -150; } }
@@ -439,3 +439,10 @@
 .study-dock .study-dock-approval { margin: 0; }
 @media (max-width: 1100px) { .study-dock { width: 280px; padding-right: 16px; } }
 @media (max-width: 820px) { .study-root.has-dock .study-frame { display: none; } .study-dock { flex: 1; width: auto; padding-left: 16px; } }
+
+/* The loop range is its own strip at the bottom of the workspace (map view), under the canvas and the
+   "Needs you" column, so it stays at the bottom whatever the screen height. */
+.study-loopbar { flex: none; display: flex; justify-content: center; padding: 0 2.4vw 12px; min-width: 0; }
+.study-loopbar[hidden], .study-root.has-sheet .study-loopbar, .is-composing .study-loopbar { display: none; }
+.study-loopbar svg { display: block; width: min(100%, 1440px); height: auto; overflow: visible; }
+.study-frame { padding-bottom: 4px; }

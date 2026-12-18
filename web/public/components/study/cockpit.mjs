@@ -16,7 +16,7 @@ import { renderApprovalCard } from '../approval-card.mjs';
 import { createGoalRail, projectGroups } from './goals.mjs';
 import { createChatPanel } from './chat-panel.mjs';
 import { makeKit, readPalette } from './svg.mjs';
-import { renderFrame, LIST_PAGE } from './views.mjs';
+import { renderFrame, renderLoopBar, LIST_PAGE } from './views.mjs';
 import { attentionGoals, decisions, goalMap, goalState, goalStateLabel, isWaiting, loopTrack } from '../../lib/study-model.mjs';
 
 export const STUDY_DEFAULT = Object.freeze({ view: 'map', node: null, wave: null, phase: -1, choice: 0, decision: 0, list: 0 });
@@ -39,7 +39,9 @@ export function createStudyCockpit({ doc, win, store, actions }) {
   const main = h('div', { class: 'study-main' }, frame, dock, drawer, sheet);
   const rail = createGoalRail({ act, actions, doc });
   const composer = h('div', { class: 'study-compose' });
-  const workspace = h('div', { class: 'study-workspace' }, toolbar, main, composer);
+  // The loop range sits at the bottom of the workspace, under the canvas and the "Needs you" column.
+  const loopBar = h('div', { class: 'study-loopbar', hidden: true });
+  const workspace = h('div', { class: 'study-workspace' }, toolbar, main, loopBar, composer);
   const root = h('div', { class: 'study-root' }, h('div', { class: 'study-shell' }, rail.root, workspace));
   const chat = createChatPanel({ doc, actions, act, drawer, resolveDecision });
   main.appendChild(chat.root);
@@ -296,7 +298,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
       return true;
     }
     const focused = e.target?.closest?.('[data-do]');
-    if ((key === 'Enter' || key === ' ') && focused && art.contains(focused)) { e.preventDefault(); act(focused.getAttribute('data-do')); return true; }
+    if ((key === 'Enter' || key === ' ') && focused && (art.contains(focused) || loopBar.contains(focused))) { e.preventDefault(); act(focused.getAttribute('data-do')); return true; }
     if (lower === 'n') { e.preventDefault(); act('new-session'); return true; }
     if (key === '/') { e.preventDefault(); act('index'); return true; }
     if (/^[1-9]$/.test(key)) { const x = vm.strip[Number(key) - 1]; if (x) act(`go:${x.goal.id}`); return true; }
@@ -321,10 +323,12 @@ export function createStudyCockpit({ doc, win, store, actions }) {
   }
 
   // ------------------------------------------------------------ render
+  // The drawing scales with the space, but not past this: on big screens its text would outgrow the HTML around it.
+  const MAX_PAGE = 1280;
   function fitPage() {
     const r = frame.getBoundingClientRect?.();
     if (!r || !r.width) return;
-    const w = Math.min(r.width, (r.height * 1600) / lastHeight);
+    const w = Math.min(r.width, (r.height * 1600) / lastHeight, MAX_PAGE);
     page.style.width = `${Math.floor(w)}px`;
     page.style.setProperty('--study-page-w', `${Math.floor(w)}px`);
   }
@@ -455,6 +459,8 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     if (inChat) {
       // The two maps share SVG gradient IDs. Only one set may exist in the document.
       if (lastView !== 'chat') art.replaceChildren();
+      loopBar.hidden = true;
+      loopBar.replaceChildren();
       lastView = 'chat';
       chat.render(vm, st, K);
       return;
@@ -469,8 +475,11 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     const { svg, height } = renderFrame(K, vm);
     const prevFocus = doc?.activeElement?.closest?.('[data-do]')?.getAttribute?.('data-do');
     art.innerHTML = svg;
-    if (prevFocus && art.contains(doc.activeElement) === false) {
-      const el = [...art.querySelectorAll('[data-do]')].find((x) => x.getAttribute('data-do') === prevFocus);
+    const loopSvg = renderLoopBar(K, vm);
+    loopBar.hidden = !loopSvg;
+    loopBar.innerHTML = loopSvg;
+    if (prevFocus && art.contains(doc.activeElement) === false && loopBar.contains(doc.activeElement) === false) {
+      const el = [...art.querySelectorAll('[data-do]'), ...loopBar.querySelectorAll('[data-do]')].find((x) => x.getAttribute('data-do') === prevFocus);
       el?.focus?.({ preventScroll: true });
     }
     if (height !== lastHeight) { lastHeight = height; }
@@ -487,6 +496,10 @@ export function createStudyCockpit({ doc, win, store, actions }) {
 
   art.addEventListener?.('click', (e) => {
     if (swallowClick) return;
+    const b = e.target?.closest?.('[data-do]');
+    if (b) act(b.getAttribute('data-do'));
+  });
+  loopBar.addEventListener?.('click', (e) => {
     const b = e.target?.closest?.('[data-do]');
     if (b) act(b.getAttribute('data-do'));
   });
