@@ -3,12 +3,12 @@
  * Pure functions of their arguments: titles, icons, progress and activity summaries.
  */
 import { h } from '../../lib/h.mjs';
-import { elapsedLabel, isClosed, isRunning, statusLabel, statusText } from '../../lib/goals.mjs';
+import { elapsedLabel, isClosed, isRunning, sessionDisplayTitle, statusLabel, statusText } from '../../lib/goals.mjs';
 import { ledgerCounts } from '../loop-panel.mjs';
 
 export const DONE_STATUSES = new Set(['done', 'completed', 'finished', 'merged', 'pr_open', 'approved', 'passed']);
 
-export const sessionTitle = (s) => s?.shortTitle || s?.title || s?.id || '';
+export const sessionTitle = (s, opts) => sessionDisplayTitle(s, opts);
 export const goalTitle = (g) => g?.shortTitle || g?.title || `Goal #${g?.id}`;
 
 const ICONS = {

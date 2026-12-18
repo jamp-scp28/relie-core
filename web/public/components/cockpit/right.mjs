@@ -117,7 +117,7 @@ export function renderRight(st, ctx) {
               const owner = sessions.find((s) => s.id === sid);
               return renderApprovalCard(h, a, {
                 className: 'side-out-approval',
-                sessionLabel: owner ? sessionTitle(owner) : sid ? String(sid).slice(0, 13) : '',
+                sessionLabel: owner ? sessionTitle(owner, { goal: g }) : sid ? String(sid).slice(0, 13) : '',
                 onAnswer: (ap, allow, always) => void answer(ap, allow, always),
                 onOpen: sid ? () => openChatModalForSession(sid) : undefined,
               });
@@ -191,7 +191,7 @@ export function renderRight(st, ctx) {
                   h(
                     'div',
                     { class: 'side-out-item-text' },
-                    h('span', { class: 'side-out-item-title' }, sessionTitle(s)),
+                    h('span', { class: 'side-out-item-title' }, sessionTitle(s, { goal: g })),
                     h(
                       'span',
                       { class: 'side-out-item-sub' },

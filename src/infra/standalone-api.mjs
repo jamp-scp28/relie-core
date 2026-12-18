@@ -220,7 +220,8 @@ function parseGoalPrompt(prompt) {
 
 function deriveTitle(prompt, fallback = 'New session') {
   const firstLine = String(prompt ?? '').trim().split(/\r?\n/)[0] ?? '';
-  const cleaned = firstLine.replace(GOAL_LINE_RE, '').trim();
+  const withoutImages = firstLine.replace(/\[image:[^\]]*\]/gi, ' ').replace(GOAL_LINE_RE, '').replace(/\s+/g, ' ').trim();
+  const cleaned = withoutImages || (/\[image:[^\]]*\]/i.test(firstLine) ? '[image]' : '');
   if (!cleaned) return fallback;
   return cleaned.length > 120 ? `${cleaned.slice(0, 117)}...` : cleaned;
 }
@@ -1007,10 +1008,14 @@ export function createStandaloneApi({
       }
     })();
 
+    const sessionTitle =
+      typeof prompt === 'string' && prompt.trim() !== ''
+        ? deriveTitle(prompt, goal.title)
+        : goal.title;
     createSessionDb(db, {
       id,
       effort: sessionEffort,
-      title: goal.title,
+      title: sessionTitle,
       engine: resolvedEngine,
       project: goal.project ?? null,
       goalId: goal.id,

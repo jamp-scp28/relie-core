@@ -261,4 +261,24 @@ describe('web/public/lib/study-model.mjs', () => {
     assert.equal(spin.startTime, 0);
     assert.equal(transition.startTime, 10);
   });
+
+  it('uses cleaned firstPrompt when sibling goal sessions inherit the goal title', () => {
+    const g = { id: 169, title: 'Relie-Core new UI', status: 'working' };
+    const detail = {
+      goal: g,
+      sessions: [
+        { id: 's1', title: 'Relie-Core new UI', firstPrompt: 'Work on goal #169: Relie-Core new UI', status: 'idle', createdAt: '2026-12-18T10:00:00Z' },
+        { id: 's2', title: 'Relie-Core new UI', firstPrompt: '[image: downloads/a.png] fix the outputs drawer scroll', status: 'done', createdAt: '2026-12-18T11:00:00Z' },
+        { id: 's3', title: 'Relie-Core new UI', shortTitle: 'Short summary', firstPrompt: 'something longer', status: 'done', createdAt: '2026-12-18T12:00:00Z' },
+        { id: 's4', title: 'Custom task title', firstPrompt: 'You are working on task #4...', status: 'done', createdAt: '2026-12-18T13:00:00Z' },
+      ],
+    };
+    const map = goalMap(g, detail);
+    assert.equal(map.mainBranch.name, 'Relie-Core new UI');
+    assert.deepEqual(map.branches.map((b) => b.name), [
+      'Custom task title',
+      'Short summary',
+      'fix the outputs drawer scroll',
+    ]);
+  });
 });

@@ -4,7 +4,7 @@
  * six display states, the loop track, the main session with its branches, pending decisions,
  * the goal strip and the all-goals index. Pure: no DOM, no fetch.
  */
-import { isClosed, isRunning, elapsedLabel } from './goals.mjs';
+import { isClosed, isRunning, elapsedLabel, sessionDisplayTitle } from './goals.mjs';
 
 export const STATES = Object.freeze(['done', 'running', 'review', 'blocked', 'paused', 'queued']);
 export const STATE_LABEL = Object.freeze({ done: 'Done', running: 'Running', review: 'Review', blocked: 'Blocked', paused: 'Paused', queued: 'Queued' });
@@ -165,7 +165,7 @@ export function goalMap(goal, detail, { approvals = [], now = Date.now() } = {})
   const sessionBranch = (s) => {
     const approval = asking.get(String(s.id));
     const state = approval ? 'review' : itemState(s.status);
-    return { key: `s:${s.id}`, ref: { type: 'session', id: s.id }, sessionId: s.id, name: s.shortTitle || s.title || s.id, state, desc: branchDesc(state, { session: s, approval, now }), wave: null, kind: 'Session', last: s.last ?? '', model: s.model || s.engine || '', activityAt: sessionTime(s) };
+    return { key: `s:${s.id}`, ref: { type: 'session', id: s.id }, sessionId: s.id, name: sessionDisplayTitle(s, { goal }), state, desc: branchDesc(state, { session: s, approval, now }), wave: null, kind: 'Session', last: s.last ?? '', model: s.model || s.engine || '', activityAt: sessionTime(s) };
   };
 
   // Keep all tasks addressable by chat, approvals and loop references. The map draws
@@ -267,7 +267,7 @@ export function decisions(goal, detail, { approvals = [], sessions = [] } = {}) 
     const s = sById.get(String(a.sessionId));
     out.push({
       kind: 'approval', key: `ap:${a.id}`, sessionId: a.sessionId, branchKey: `s:${a.sessionId}`,
-      eyebrow: `${(s?.shortTitle || s?.title || 'Session').toUpperCase()}   /   ${String(a.tool ?? 'TOOL').toUpperCase()}`,
+      eyebrow: `${(sessionDisplayTitle(s, { goal }) || 'Session').toUpperCase()}   /   ${String(a.tool ?? 'TOOL').toUpperCase()}`,
       title: `Allow ${a.tool ?? 'this tool'}?`,
       context: a.summary || JSON.stringify(a.input ?? {}).slice(0, 140),
       choices: [

@@ -6,6 +6,7 @@
  */
 import { pad } from './svg.mjs';
 import { STATE_LABEL, isWaiting, mapSummary } from '../../lib/study-model.mjs';
+import { sessionDisplayTitle } from '../../lib/goals.mjs';
 
 const linspace = (a, b, k) => (k === 1 ? [(a + b) / 2] : Array.from({ length: k }, (_, i) => a + ((b - a) * i) / (k - 1)));
 
@@ -79,7 +80,7 @@ export function mapView(K, vm) {
         const lineY = y + (single ? 57 : 34);
         if (b.waves.length) viz += K.mono(x, lineY + 5, 'WAVES', single ? 19 : 15, P.muted);
         if (single && b.parent && b.parent.id !== vm.map.main?.id) {
-          viz += K.t(x, lineY + 62, K.fit('From ' + (b.parent.shortTitle || b.parent.title || b.parent.id), maxW, 20), 20, P.sub);
+          viz += K.t(x, lineY + 62, K.fit('From ' + sessionDisplayTitle(b.parent, { goal: vm.goal }), maxW, 20), 20, P.sub);
         }
         const x0 = left ? 34 : X - 45;
         nodes += K.button(target, 'Open batch ' + b.batchId + ' · ' + b.name + suffix, x0, y - size - 28,
@@ -167,7 +168,7 @@ export function batchView(K, vm) {
     const progress = wave ? 'Wave ' + pad(wave.wave) + '   /   ' + STATE_LABEL[wave.state]
       : group.waves.length + (group.waves.length === 1 ? ' wave' : ' waves');
     const parent = group.parent;
-    note = parent ? progress + '   /   From ' + (parent.shortTitle || parent.title || parent.id) : progress;
+    note = parent ? progress + '   /   From ' + sessionDisplayTitle(parent, { goal: vm.goal }) : progress;
   } else if (isWaiting(vm.state)) note = 'A decision is waiting for you.';
   else if (vm.state === 'done') note = 'Everything here is complete.';
   else if (vm.state === 'paused') note = 'This goal is paused.';

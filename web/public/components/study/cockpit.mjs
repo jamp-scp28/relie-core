@@ -401,7 +401,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
       // The real approval card from the classic layout: Allow / Allow for session / Deny, open the session.
       const card = renderApprovalCard(h, a, {
         className: 'study-dock-approval',
-        sessionLabel: owner ? sessionTitle(owner) : String(a.sessionId ?? '').slice(0, 13),
+        sessionLabel: owner ? sessionTitle(owner, { goal: vm.goal }) : String(a.sessionId ?? '').slice(0, 13),
         onAnswer: (ap, allow, always) => void actions.answer(ap, allow, always),
         onOpen: a.sessionId ? () => actions.openSession(a.sessionId) : undefined,
       });

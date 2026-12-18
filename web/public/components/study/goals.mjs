@@ -42,7 +42,7 @@ export function filterGroups(groups, query, sessions = []) {
   const q = String(query ?? '').trim().toLowerCase();
   if (!q) return groups;
   const bySession = new Set(sessions
-    .filter((s) => [s.shortTitle, s.title].join(' ').toLowerCase().includes(q))
+    .filter((s) => [s.shortTitle, s.title, s.firstPrompt].join(' ').toLowerCase().includes(q))
     .map((s) => Number(s.goalId)));
   return groups.map((p) => ({ ...p, rows: p.rows.filter(({ goal, state, live }) =>
     [goal.title, goal.shortTitle, goal.project, p.name, '#' + goal.id, goal.status, state, goalStateLabel(goal, state), live ? 'running' : ''].join(' ').toLowerCase().includes(q) ||

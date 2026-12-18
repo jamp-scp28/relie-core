@@ -26,6 +26,45 @@ const STATUS_GLYPHS = {
 const RUNNING = new Set(['running', 'working', 'active', 'starting']);
 const TIMELESS = new Set(['idle', 'open', 'closed']);
 
+const AUTO_GOAL_PROMPT_RE = /^work on goal #\d+:/i;
+
+/**
+ * Cleans up a session's initial user message for a compact one-line label:
+ * strips attachment tags (keeping `[image]` only when no text follows), drops a leading `goal:`,
+ * and collapses whitespace.
+ */
+export function promptPreview(text) {
+  const raw = String(text ?? '');
+  const withoutImages = raw
+    .replace(/\[image:[^\]]*\]/gi, ' ')
+    .replace(/^\s*goal:\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (withoutImages) return withoutImages;
+  if (/\[image:[^\]]*\]/i.test(raw)) return '[image]';
+  return '';
+}
+
+/**
+ * Best human-readable label for a session.
+ * Prefers an explicit `shortTitle`; when a session's `title` is empty or simply duplicates its
+ * parent goal's title (as goal-spawned sessions historically did), falls back to the cleaned
+ * `firstPrompt` so sibling sessions in the same goal remain distinguishable.
+ */
+export function sessionDisplayTitle(s, { goal = null } = {}) {
+  if (!s) return '';
+  if (s.shortTitle) return s.shortTitle;
+  const title = String(s.title ?? '').trim();
+  const prompt = promptPreview(s.firstPrompt);
+  const usablePrompt = prompt && !AUTO_GOAL_PROMPT_RE.test(prompt) ? prompt : '';
+  const goalTitles = goal
+    ? new Set([goal.title, goal.shortTitle].map((t) => String(t ?? '').trim().toLowerCase()).filter(Boolean))
+    : null;
+  const echoesGoal = Boolean(title && goalTitles?.has(title.toLowerCase()));
+  if (usablePrompt && (!title || echoesGoal)) return usablePrompt;
+  return title || usablePrompt || String(s.id ?? '');
+}
+
 export const isClosed = (status) => CLOSED_STATUSES.has(String(status ?? '').toLowerCase());
 export const isRunning = (status) => RUNNING.has(String(status ?? '').toLowerCase());
 export const statusLabel = (status) => STATUS_LABELS[String(status ?? '').trim().toLowerCase()] ?? String(status ?? '');
@@ -208,7 +247,7 @@ export function goalRows(goals, pinnedIds = [], { grouped = true, projects = [],
 export function sessionRows(sessions, { query = '' } = {}) {
   const q = String(query ?? '').trim().toLowerCase();
   const list = (sessions ?? [])
-    .filter((s) => !q || `${s.title ?? ''} ${s.shortTitle ?? ''} ${s.project ?? ''} ${s.id}`.toLowerCase().includes(q))
+    .filter((s) => !q || `${s.title ?? ''} ${s.shortTitle ?? ''} ${s.firstPrompt ?? ''} ${s.project ?? ''} ${s.id}`.toLowerCase().includes(q))
     .sort((a, b) => {
       const al = isRunning(a.status) ? 0 : 1;
       const bl = isRunning(b.status) ? 0 : 1;

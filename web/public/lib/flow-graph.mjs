@@ -5,7 +5,7 @@
  * Pure: no DOM, no fetch, no Node built-ins.
  */
 
-import { isRunning, statusLabel } from './goals.mjs';
+import { isRunning, sessionDisplayTitle, statusLabel } from './goals.mjs';
 
 const TIER_Y = [10, 115, 230, 335];
 const CENTER_X = 250;
@@ -65,8 +65,8 @@ function tierY(tier) {
   return TIER_Y[3] + (tier - 3) * 105;
 }
 
-function sessionTitle(s) {
-  return clip(s?.shortTitle || s?.title || s?.id || 'Session', 48);
+function sessionTitle(s, goal = null) {
+  return clip(sessionDisplayTitle(s, { goal }) || 'Session', 48);
 }
 
 function goalTitle(g) {
@@ -317,7 +317,7 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [], exp
       position: { x: CENTER_X, y: TIER_Y[0] },
       data: {
         kind: 'orchestrator',
-        title: mainSession ? sessionTitle(mainSession) : goalTitle(resolvedGoal),
+        title: mainSession ? sessionTitle(mainSession, resolvedGoal) : goalTitle(resolvedGoal),
         subtitle: orchSubtitleParts.join(' • ') || 'Root Coordinator',
         badge: orchBadge,
         category: 'Main Orchestrator Session',
@@ -367,7 +367,7 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [], exp
         position: { x: 0, y: TIER_Y[1] },
         data: {
           kind,
-          title: sessionTitle(s),
+          title: sessionTitle(s, resolvedGoal),
           subtitle: s.model || s.engine ? `Independent • ${s.model || s.engine}` : 'No Batch • Independent',
           badge: sessionBadge(s.status, sApprovals.length > 0),
           category: 'Independent Session',
@@ -688,7 +688,7 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [], exp
           position: { x: 0, y: tierY(tier) },
           data: {
             kind: 'side_session',
-            title: sessionTitle(s),
+            title: sessionTitle(s, resolvedGoal),
             subtitle: parentEntry ? `Attached to ${clip(parentEntry.node.data.title, 26)}` : 'User Attached Q&A',
             badge: sApprovals.length > 0 ? 'Needs You' : running ? 'Side • Running' : 'Side Thread',
             category: 'User Side-Question Session',
@@ -731,7 +731,7 @@ export function buildFlowGraph({ goal = null, detail = null, approvals = [], exp
         position: { x: 0, y: TIER_Y[1] },
         data: {
           kind: 'side_session',
-          title: sessionTitle(s),
+          title: sessionTitle(s, resolvedGoal),
           subtitle: 'User Attached Q&A',
           badge: sApprovals.length > 0 ? 'Needs You' : running ? 'Side • Running' : 'Side Thread',
           category: 'User Side-Question Session',

@@ -1,6 +1,7 @@
 /** The map folds into a session switcher. Only changing session replaces the chat host. */
 import { h, mount } from '../../lib/h.mjs';
 import { STATE_LABEL, isWaiting, mapSummary } from '../../lib/study-model.mjs';
+import { sessionDisplayTitle } from '../../lib/goals.mjs';
 import { pad, syncMotion } from './svg.mjs';
 
 const div = (name, ...children) => h('div', { class: name }, ...children);
@@ -173,7 +174,7 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
     const id = st.study.chatId;
     const session = st.sessions.find((s) => s.id === id);
     current = (id ? vm.all.find((b) => b.sessionId === id) : vm.findBranch(st.study.node)) ??
-      (id ? { sessionId: id, key: 's:' + id, name: session?.shortTitle || session?.title || id, model: session?.model } : null);
+      (id ? { sessionId: id, key: 's:' + id, name: sessionDisplayTitle(session, { goal: vm.goal }) || id, model: session?.model } : null);
     if (current?.key !== lastKey) {
       if (current?.batchId != null) folded.delete('b:' + current.batchId);
       if (side !== 'batch') side = 'graph';
