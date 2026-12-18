@@ -482,7 +482,7 @@ describe('web/public/main.mjs pure helpers', () => {
   });
 });
 
-describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
+describe('web/public/main.mjs createApp command center', () => {
   let prevGlobals;
   let shim;
 
@@ -509,6 +509,73 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       if (v === undefined) delete globalThis[k];
       else globalThis[k] = v;
     }
+  });
+
+  it('shows live work independently of pinning and preserves higher-priority goal states', async () => {
+    const { renderSelector } = await import('../web/public/components/cockpit/selector.mjs');
+    const dock = shim.doc.createElement('nav');
+    // Search and filters live in the goal tools rail, the goal cards in the dock.
+    const tools = shim.doc.createElement('nav');
+    const goals = [
+      { id: 1, title: 'Index', status: 'working', liveSessions: 0 },
+      { id: 2, title: 'Deploy', status: 'working', liveSessions: 2 },
+      { id: 3, title: 'Review', status: 'blocked', liveSessions: 1 },
+      { id: 4, title: 'Prepare', status: 'waiting', liveSessions: 0 },
+    ];
+    const update = () => renderSelector({ filters: { project: 'all' }, pins: [1] },
+      { regions: { dock, goalTools: tools } }, goals, goals[2], new Set([2]));
+    update();
+    const states = () => dock.querySelectorAll('.mission').map(row => row.dataset.status);
+    assert.deepEqual(states(), ['active', 'approval', 'blocked', 'waiting']);
+    assert.equal(dock.querySelectorAll('.also-running').length, 2);
+    assert.equal(dock.querySelector('.current').dataset.status, 'blocked');
+    goals[0].liveSessions = 1;
+    goals[2].liveSessions = 0;
+    update();
+    assert.equal(dock.querySelector('.deck-pins .mission-state').textContent, 'Running');
+    assert.equal(dock.querySelectorAll('.also-running').length, 1);
+    tools.querySelectorAll('.deck-filters button')[1].click();
+    assert.deepEqual(states(), ['approval', 'blocked']);
+  });
+
+  it('keeps pinning distinct from attention and preserves inline search across snapshots', async () => {
+    const { renderSelector } = await import('../web/public/components/cockpit/selector.mjs');
+    const dock = shim.doc.createElement('nav');
+    const tools = shim.doc.createElement('nav');
+    const actions = [];
+    const ctx = {
+      regions: { dock, goalTools: tools },
+      goalAction: (action, g) => actions.push([action, g.id]),
+      selectGoal: id => actions.push(['select', id]),
+    };
+    const goals = [
+      { id: 1, title: 'Verify refunds', project: 'API', status: 'blocked' },
+      { id: 2, title: 'Index records', project: 'Mobile', status: 'working' },
+      { id: 3, title: 'Old project', status: 'done' },
+    ];
+    const update = pins => renderSelector({ filters: { project: 'all' }, pins }, ctx, goals, goals[0], new Set());
+    update([2]);
+    assert.deepEqual(dock.goalOrder.map(g => g.id), [2, 1]);
+    assert.ok(dock.querySelector('.deck-rest .current'));
+    dock.querySelector('.deck-rest .pin-goal').click();
+    assert.deepEqual(actions, [['pin', 1]]);
+    update([2, 1]);
+    assert.equal(dock.querySelectorAll('.deck-pins .mission').length, 2);
+    assert.equal(dock.querySelector('.deck-rest'), null);
+    const input = tools.querySelector('input');
+    input.value = 'mobile records';
+    input.dispatchEvent(new shim.DomEvent('input'));
+    update([]);
+    assert.equal(tools.querySelector('input'), input);
+    assert.deepEqual(dock.goalOrder.map(g => g.id), [2]);
+    input.dispatchEvent(new shim.DomEvent('keydown', { key: 'Enter' }));
+    assert.deepEqual(actions.at(-1), ['select', 2]);
+    input.dispatchEvent(new shim.DomEvent('keydown', { key: 'Escape' }));
+    const buttons = tools.querySelectorAll('.deck-filters button');
+    buttons[1].click();
+    assert.deepEqual(dock.goalOrder.map(g => g.id), [1]);
+    buttons[3].click();
+    assert.deepEqual(dock.goalOrder.map(g => g.id), [3]);
   });
 
   it('mounts header, left goal card/milestones, center React Flow + toolbar, right outputs/activity, and opens modals for nodes & actions', async () => {
@@ -598,12 +665,16 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
     try {
       await flush(40);
 
-      // 3-column Aether regions rendered (simplified left panel shows goals list without bottom summary)
-      assert.ok(root.querySelector('.app-header'));
-      assert.equal(root.querySelector('.brand-logo')?.getAttribute('src'), './icons/app-badge.svg');
+      // Pinned goal deck, quick actions and optional panels
+      // Goal rail (selector.mjs): actions column with the Relie beacon (new session).
+      assert.ok(root.querySelector('.deck-actions'));
+      assert.equal(root.querySelector('.beacon img')?.getAttribute('src'), './icons/app-badge.svg');
       assert.equal(shim.doc.title, '(1) Relie — #75 Aether Workspace');
-      assert.ok(root.querySelector('.app-header-search input'));
-      assert.ok(root.querySelector('.app-header-status'));
+      assert.match(root.querySelector('.beacon').getAttribute('aria-label'), /New session/);
+      assert.ok(root.querySelector('.deck-pins .current'));
+      assert.ok(root.querySelector('.current .pin-goal'));
+      assert.ok(root.querySelector('.project-filter select'));
+      assert.match(root.querySelector('.deck-connection')?.dataset.state ?? '', /^(online|offline)$/);
       assert.ok(root.querySelector('.pane-left .left-list'));
       assert.equal(root.querySelector('.pane-left .left-goal-panel'), null);
       assert.ok(root.querySelector('.flow-pane .flow-toolbar'));
@@ -729,8 +800,8 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       const headBtnLabels = root
         .querySelectorAll('.flow-head-actions button')
         .filter((b) => !String(b.className).includes('flow-menu-item'))
-        .map((b) => b.textContent);
-      assert.ok(headBtnLabels.some((t) => t.includes('New Session')));
+        .map((b) => b.textContent || b.getAttribute('title') || '');
+      assert.ok(headBtnLabels.some((t) => /new session/i.test(t)), 'icon-only New session button');
       assert.equal(headBtnLabels.some((t) => t === 'Drop' || t === 'Pin'), false, 'Drop/Pin moved into overflow menu');
       const menuTrigger = root.querySelector('.flow-menu-trigger');
       assert.ok(menuTrigger);
@@ -753,7 +824,11 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'p', ctrlKey: true }));
       assert.equal(store.getState().paletteOpen, false);
       shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'b', ctrlKey: true }));
+      assert.equal(store.getState().leftOpen, true);
+      shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'b', ctrlKey: true }));
       assert.equal(store.getState().leftOpen, false);
+      root.querySelector('.beacon').click();
+      assert.equal(store.getState().omniOpen, true);
     } finally {
       destroy();
       root.remove();
@@ -1180,10 +1255,10 @@ describe('web/public/main.mjs createApp 3-column Aether workspace', () => {
       await flush(40);
 
       // 1. Header Config button opens openConfigModal
-      const configBtn = root.querySelector('.app-header-controls [data-action="open-config"]');
+      const configBtn = root.querySelector('.deck-actions [data-action="open-config"]');
       assert.ok(configBtn, 'header Config button rendered');
-      assert.ok(configBtn.textContent.includes('Config'));
-      assert.ok(configBtn.textContent.includes('Ctrl+,'));
+      assert.match(configBtn.getAttribute('aria-label'), /configuration/i);
+      assert.equal(configBtn.getAttribute('aria-keyshortcuts'), 'Control+,');
       configBtn.click();
       await flush(40);
 

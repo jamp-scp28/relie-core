@@ -10,6 +10,7 @@ const list = (value) => (Array.isArray(value) ? value : []);
 
 const STATUS_ICON = {
   done: '✓',
+  running: '◐',
   in_progress: '◐',
   failed: '✕',
   interrupted: '!',
@@ -30,7 +31,7 @@ export function stepLabel(loop, ledger = []) {
 /** Index of the step the loop is on: the first one still in progress, else the first unfinished one. */
 export function activeStepIndex(ledger) {
   const live = list(ledger);
-  const running = live.findIndex((item) => !item.retired && item.status === 'in_progress');
+  const running = live.findIndex((item) => !item.retired && ['in_progress', 'running'].includes(item.status));
   if (running !== -1) return running;
   return live.findIndex((item) => !item.retired && !['done', 'skipped'].includes(item.status));
 }
@@ -54,12 +55,12 @@ export function ledgerCounts(ledger) {
   return { done: live.filter((item) => item.status === 'done' || item.status === 'skipped').length, total: live.length };
 }
 
-function renderRefs(h, refs, { onOpenSession, onOpenBatch }) {
+function renderRefs(h, refs, { onOpenSession, onOpenBatch, sessionLabel }) {
   const links = list(refs?.sessions).map((id) =>
     h(
       'button',
       { type: 'button', class: 'loop-panel-link', title: String(id), onClick: () => onOpenSession?.(id) },
-      `session ${String(id).slice(0, 13)}`,
+      sessionLabel?.(id) || `session ${String(id).slice(0, 13)}`,
     ),
   );
   for (const id of list(refs?.batches)) {
@@ -114,7 +115,7 @@ function renderNotes(h, notes) {
  * One checklist row. The active step expands into a highlighted card; when the loop is paused on
  * it, `checkpoint` (reason + Review pause button) renders inside that card.
  */
-function renderStep(h, item, index, active, handlers, checkpoint = null) {
+export function renderLoopStep(h, item, index, active, handlers, checkpoint = null) {
   const status = item.status || 'pending';
   return h(
     'li',
@@ -397,7 +398,7 @@ export function renderLoopPanel(
           { class: 'loop-panel-steps' },
           ledger.map((item, i) => {
             const isActive = phase !== 'closed' && i === active;
-            return renderStep(h, item, i, isActive, handlers, isActive && inlineCheckpoint ? checkpoint : null);
+            return renderLoopStep(h, item, i, isActive, handlers, isActive && inlineCheckpoint ? checkpoint : null);
           }),
         )
       : h('div', { class: 'faint' }, 'This loop has no steps yet.'),

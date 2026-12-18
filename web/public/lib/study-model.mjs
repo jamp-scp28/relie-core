@@ -1,0 +1,369 @@
+/**
+ * View-model for the "study" cockpit (see docs/relie-study-migration.md §2).
+ * Turns the store's goals/sessions/approvals and a goal's detail into what the SVG views draw:
+ * six display states, the loop track, the main session with its branches, pending decisions,
+ * the goal strip and the all-goals index. Pure: no DOM, no fetch.
+ */
+import { isClosed, isRunning, elapsedLabel } from './goals.mjs';
+
+export const STATES = Object.freeze(['done', 'running', 'review', 'blocked', 'paused', 'queued']);
+export const STATE_LABEL = Object.freeze({ done: 'Done', running: 'Running', review: 'Review', blocked: 'Blocked', paused: 'Paused', queued: 'Queued' });
+export const STATE_VERB = Object.freeze({ done: 'View output', running: 'Inspect work', review: 'Decide', blocked: 'Resolve issue', paused: 'Resume loop', queued: 'View dependency' });
+export const isWaiting = (state) => state === 'review' || state === 'blocked';
+
+const DONE = new Set(['done', 'completed', 'merged', 'approved', 'passed', 'pr_open', 'finished', 'closed', 'dropped', 'cancelled', 'canceled', 'skipped', 'idle']);
+const FAILED = new Set(['failed', 'error', 'blocked', 'conflict', 'conflicted']);
+const REVIEW = new Set(['review', 'reviewing', 'waiting', 'needs_review', 'awaiting_approval', 'approval']);
+
+/** Any task / session / ledger-step status → one of the six display states. */
+export function itemState(status) {
+  const s = String(status ?? '').toLowerCase();
+  if (isRunning(s) || s === 'in_progress') return 'running';
+  if (DONE.has(s)) return 'done';
+  if (FAILED.has(s)) return 'blocked';
+  if (REVIEW.has(s)) return 'review';
+  if (s === 'paused') return 'paused';
+  return 'queued';
+}
+
+const byId = (list) => new Map((list ?? []).map((x) => [String(x.id), x]));
+const detailFor = (goal, detail) => (goal && detail?.goal?.id === goal.id ? detail : null);
+const approvalSessions = (approvals) => new Set((approvals ?? []).map((a) => String(a.sessionId)));
+
+/** Session ids of a goal, from its detail when loaded, else from the snapshot's session list. */
+export function goalSessionIds(goal, { detail = null, sessions = [] } = {}) {
+  const d = detailFor(goal, detail);
+  const list = d?.sessions ?? (sessions ?? []).filter((s) => s.goalId === goal?.id);
+  return new Set(list.map((s) => String(s.id)));
+}
+
+const failedTasks = (d) => (d?.batches ?? []).flatMap((b) => (b.tasks ?? []).filter((t) => itemState(t.status) === 'blocked').map((t) => ({ batch: b, task: t })));
+
+/** The goal's display state. Uses the detail when it belongs to this goal, the snapshot fields otherwise. */
+export function goalState(goal, { detail = null, approvals = [], sessions = [] } = {}) {
+  if (!goal) return 'queued';
+  if (isClosed(goal.status)) return 'done';
+  const d = detailFor(goal, detail);
+  if (String(goal.status).toLowerCase() === 'blocked' || d?.blockedReason || failedTasks(d).length) return 'blocked';
+  const ids = goalSessionIds(goal, { detail: d, sessions });
+  const asking = (approvals ?? []).some((a) => ids.has(String(a.sessionId)));
+  const pauseAsks = Boolean(d?.pause?.paused && (d.pause.questions ?? []).length);
+  if (asking || goal.gates > 0 || goal.openProposals > 0 || (d?.gates ?? []).length || (d?.plans ?? []).length || pauseAsks) return 'review';
+  if (d?.loop?.state?.paused || d?.pause?.paused || String(goal.status).toLowerCase() === 'paused') return 'paused';
+  const live = goal.liveSessions > 0 || (d?.sessions ?? (sessions ?? []).filter((s) => s.goalId === goal.id)).some((s) => isRunning(s.status));
+  if (live) return 'running';
+  return 'queued';
+}
+
+/** Label for a goal's state; an un-started goal that already has sessions reads "Idle", not "Queued". */
+export function goalStateLabel(goal, state) {
+  if (state === 'done' && String(goal?.status).toLowerCase() === 'dropped') return 'Dropped';
+  if (state === 'queued' && (goal?.sessions ?? 0) > 0) return 'Idle';
+  return STATE_LABEL[state] ?? state;
+}
+
+/** The batch the map is about: an unfinished one first, else the newest. */
+export function pickBatch(detail) {
+  const list = [...(detail?.batches ?? [])].sort((a, b) => Number(b.id) - Number(a.id));
+  return list.find((b) => !['done', 'merged', 'closed', 'cancelled'].includes(String(b.status).toLowerCase())) ?? list[0] ?? null;
+}
+
+/**
+ * Loop track for the bottom range: `{ kind: 'loop'|'none', name, stages:[{key,title,state,refs}], step }`.
+ * Only a goal's loop ledger counts here; batches (and their waves) belong to the main session map.
+ * `step` is the index of the active stage (the last one when everything is done).
+ */
+export function loopTrack(goal, detail) {
+  const d = detailFor(goal, detail);
+  const ledger = (d?.loop?.ledger ?? []).filter((s) => !s.retired);
+  if (ledger.length) {
+    const stages = ledger.map((s, i) => ({ key: s.key ?? `step-${i}`, title: s.title || s.key || `Step ${i + 1}`, state: itemState(s.status === 'pending' ? 'queued' : s.status), refs: s.refs ?? {} }));
+    const firstOpen = stages.findIndex((s) => s.state !== 'done');
+    return { kind: 'loop', name: d.loop.name ?? 'loop', stages, step: firstOpen === -1 ? stages.length - 1 : firstOpen, paused: Boolean(d.loop.state?.paused) };
+  }
+  return { kind: 'none', name: null, stages: [], step: 0, paused: false };
+}
+
+const durationLabel = (from, to, now) => {
+  const a = Date.parse(String(from ?? ''));
+  const b = to == null ? now : Date.parse(String(to));
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return '';
+  return elapsedLabel(a, { now: b });
+};
+
+const conflictLike = (text) => /conflict/i.test(String(text ?? ''));
+const shortError = (text) => {
+  const s = String(text ?? '').trim();
+  if (!s) return 'Failed';
+  if (conflictLike(s)) return 'Merge conflict';
+  const first = s.split(/[.:\n]/)[0].trim();
+  return first.length > 34 ? `${first.slice(0, 33)}…` : first;
+};
+
+function branchDesc(state, { session, task, approval, wave, now }) {
+  if (approval) return `Allow ${approval.tool ?? 'tool'}?`;
+  if (state === 'done') {
+    const d = session ? durationLabel(session.createdAt, session.updatedAt, now) : '';
+    return d ? `Done / ${d}` : 'Done';
+  }
+  if (state === 'running') {
+    const d = session ? durationLabel(session.createdAt, null, now) : '';
+    return d ? `Running / ${d}` : 'Running';
+  }
+  if (state === 'blocked') return shortError(task?.error);
+  if (state === 'review') return 'Needs review';
+  if (state === 'paused') return 'Paused';
+  if (wave > 1) return `Waiting for wave ${wave - 1}`;
+  return task ? 'Queued' : 'Idle';
+}
+
+// Some integrations number tasks locally within the batch.
+const taskKey = (detail, batch, task) =>
+  detail.batches.length > 1 ? 't:' + batch.id + ':' + task.id : 't:' + task.id;
+
+function groupState(rows, status) {
+  const states = new Set(rows.map((r) => r.state));
+  if (!rows.length || (status && itemState(status) !== 'queued')) states.add(itemState(status));
+  return ['blocked', 'review', 'paused', 'running', 'queued', 'done'].find((s) => states.has(s)) ?? 'queued';
+}
+
+/**
+ * The map: main session + branches.
+ * Branch: `{ key, ref:{type,id}, sessionId, taskId, batchId, name, state, desc, wave, kind, error, last, model }`.
+ */
+export function goalMap(goal, detail, { approvals = [], now = Date.now() } = {}) {
+  const d = detailFor(goal, detail);
+  const sessions = d?.sessions ?? [];
+  const sById = byId(sessions);
+  const asking = new Map((approvals ?? []).map((a) => [String(a.sessionId), a]));
+  const batch = pickBatch(d);
+  const plan = (d?.plans ?? [])[0] ?? null;
+  const roots = sessions.filter((s) => !s.parentId).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  const taskSessions = new Set((d?.batches ?? []).flatMap((b) => (b.tasks ?? []).map((t) => t.sessionId).filter(Boolean)));
+  const sourceId = batch?.sourceSessionId ?? plan?.sessionId;
+  const sourceSession = sById.get(String(sourceId));
+  const mainId = sourceSession && !sourceSession.parentId && !taskSessions.has(sourceId)
+    ? sourceId : roots.find((s) => !taskSessions.has(s.id))?.id ?? null;
+  const main = mainId != null ? sById.get(String(mainId)) ?? null : null;
+
+  const sessionBranch = (s) => {
+    const approval = asking.get(String(s.id));
+    const state = approval ? 'review' : itemState(s.status);
+    return { key: `s:${s.id}`, ref: { type: 'session', id: s.id }, sessionId: s.id, name: s.shortTitle || s.title || s.id, state, desc: branchDesc(state, { session: s, approval, now }), wave: null, kind: 'Session', last: s.last ?? '', model: s.model || s.engine || '' };
+  };
+
+  // Keep all tasks addressable by chat, approvals and loop references. The map draws
+  // their batch once and links its wave markers to the corresponding task lists.
+  const groups = [];
+  let branches = [];
+  let source = 'sessions';
+  if (batch) {
+    source = 'batch';
+    for (const batch of d.batches) {
+      const tasks = [...(batch.tasks ?? [])].sort((a, b) => (Number(a.wave) || 1) - (Number(b.wave) || 1) || Number(a.ord ?? a.id) - Number(b.ord ?? b.id));
+      const children = tasks.map((t) => {
+        const s = t.sessionId != null ? sById.get(String(t.sessionId)) : null;
+        const approval = t.sessionId != null ? asking.get(String(t.sessionId)) : null;
+        const state = approval ? 'review' : itemState(t.status);
+        const wave = Number(t.wave) || 1;
+        return {
+          key: taskKey(d, batch, t), ref: s ? { type: 'session', id: s.id } : { type: 'task', id: t.id }, sessionId: s?.id ?? null, taskId: t.id, batchId: batch.id,
+          name: t.title || `Task ${t.id}`, state, desc: branchDesc(state, { session: s, task: t, approval, wave, now }), wave, kind: s ? 'Session' : 'Task',
+          error: t.error ?? null, last: s?.last ?? '', model: t.model || s?.model || t.engine || '', branchName: t.branchName ?? '',
+        };
+      });
+      const byWave = new Map();
+      for (const child of children) {
+        if (!byWave.has(child.wave)) byWave.set(child.wave, []);
+        byWave.get(child.wave).push(child);
+      }
+      const waves = [...byWave].map(([wave, rows]) => ({ wave, rows, state: groupState(rows) }));
+      const done = children.filter((b) => b.state === 'done').length;
+      const state = groupState(children, batch.status);
+      groups.push({
+        key: 'b:' + batch.id, batchId: batch.id, batch, kind: 'Batch', name: batch.title || 'Batch ' + batch.id,
+        state, waves, children, done, desc: done + ' of ' + children.length + ' done',
+        parent: sById.get(String(batch.sourceSessionId)),
+      });
+      branches.push(...children);
+    }
+  } else if (plan) {
+    source = 'plan';
+    branches = (plan.tasks ?? []).map((t) => ({ key: `p:${t.id}`, ref: { type: 'plan', id: plan.id }, sessionId: null, taskId: t.id, planId: plan.id, name: t.title || `Task ${t.id}`, state: 'queued', desc: 'Draft / awaiting launch', wave: null, kind: 'Plan task', last: '', model: '' }));
+  } else {
+    const rank = (b) => (isWaiting(b.state) ? 0 : b.state === 'running' ? 1 : 2);
+    branches = sessions.filter((s) => String(s.id) !== String(mainId)).map(sessionBranch)
+      .sort((a, b) => rank(a) - rank(b) || String(sById.get(String(b.sessionId))?.updatedAt ?? '').localeCompare(String(sById.get(String(a.sessionId))?.updatedAt ?? '')));
+  }
+  const inBranches = new Set(branches.map((b) => String(b.sessionId)));
+  const others = sessions.filter((s) => String(s.id) !== String(mainId) && !inBranches.has(String(s.id))).map(sessionBranch);
+  const mainBranch = main ? sessionBranch(main) : null;
+  const done = branches.filter((b) => b.state === 'done').length;
+  const targets = batch ? [...groups, ...others] : branches;
+  return { main, mainBranch, batch, plan, branches, groups, targets, others, source, done, total: branches.length, sessionCount: sessions.length };
+}
+
+/** Batch waves on the map: `{ total, current }` (current = first wave with unfinished work, else the last). */
+export function batchWaves(map) {
+  const waves = [...new Set(map.branches.map((b) => b.wave).filter(Boolean))].sort((x, y) => x - y);
+  const open = waves.find((w) => map.branches.some((b) => b.wave === w && b.state !== 'done'));
+  return { total: waves.length, current: open ?? waves.at(-1) ?? 0 };
+}
+
+/** "Batch 30 / 3 of 5 done", "Plan / 3 tasks", "4 sessions" … the line under the core. */
+export function mapSummary(map) {
+  if (map.source === 'batch') {
+    if (map.groups.length > 1) return map.groups.length + ' batches   /   ' + map.done + ' of ' + map.total + ' done';
+    const w = batchWaves(map);
+    return `Batch ${map.batch.id}   /   ${w.total > 1 ? `wave ${w.current} of ${w.total}   /   ` : ''}${map.done} of ${map.total} done`;
+  }
+  if (map.source === 'plan') return `Batch plan   /   ${map.total} task${map.total === 1 ? '' : 's'} to launch`;
+  if (!map.sessionCount) return 'No sessions yet';
+  const running = [map.mainBranch, ...map.branches, ...map.others].filter((b) => b?.state === 'running').length;
+  return `${map.sessionCount} session${map.sessionCount === 1 ? '' : 's'}   /   ${running} running`;
+}
+
+/**
+ * Pending human decisions for the goal, most urgent first.
+ * `{ kind, key, eyebrow, title, context, sessionId?, branchKey?, choices:[{id,title,desc}], onResume, primary, payload }`.
+ */
+export function decisions(goal, detail, { approvals = [], sessions = [] } = {}) {
+  if (!goal) return [];
+  const d = detailFor(goal, detail);
+  const ids = goalSessionIds(goal, { detail: d, sessions });
+  const sById = byId(d?.sessions ?? sessions);
+  const out = [];
+  for (const a of approvals ?? []) {
+    if (!ids.has(String(a.sessionId))) continue;
+    const s = sById.get(String(a.sessionId));
+    out.push({
+      kind: 'approval', key: `ap:${a.id}`, sessionId: a.sessionId, branchKey: `s:${a.sessionId}`,
+      eyebrow: `${(s?.shortTitle || s?.title || 'Session').toUpperCase()}   /   ${String(a.tool ?? 'TOOL').toUpperCase()}`,
+      title: `Allow ${a.tool ?? 'this tool'}?`,
+      context: a.summary || JSON.stringify(a.input ?? {}).slice(0, 140),
+      choices: [
+        { id: 'allow', title: 'Allow once', desc: 'Run this call. Ask again next time.' },
+        { id: 'always', title: 'Allow for this session', desc: `Run it and stop asking for ${a.tool ?? 'this tool'} in this session.` },
+        { id: 'deny', title: 'Deny', desc: 'Block the call. The session continues without it.' },
+      ],
+      onResume: 'The session continues from this tool call.',
+      primary: { allow: 'Allow & resume', always: 'Allow & resume', deny: 'Deny & resume' },
+      payload: a,
+    });
+  }
+  for (const { batch, task } of failedTasks(d)) {
+    out.push({
+      kind: 'failed', key: 'f' + taskKey(d, batch, task), sessionId: task.sessionId ?? null, branchKey: taskKey(d, batch, task),
+      eyebrow: `BATCH ${batch.id}   /   WAVE ${String(Number(task.wave) || 1).padStart(2, '0')}   /   ${String(task.title ?? '').toUpperCase()}`,
+      title: conflictLike(task.error) ? `${task.title} hit a merge conflict` : `${task.title} failed`,
+      context: task.error || 'The task stopped with an error.',
+      choices: [
+        { id: 'resolve', title: 'Resolve with an agent', desc: 'Start a session that fixes the failure, then retries the merge.' },
+        { id: 'batch', title: 'Open the batch', desc: 'Inspect tasks, branches and logs before deciding.' },
+        ...(task.sessionId ? [{ id: 'session', title: 'Open the session', desc: 'Read what the agent did and continue the chat.' }] : []),
+      ],
+      onResume: 'The batch continues with the next wave once this task passes.',
+      primary: { resolve: 'Resolve & retry', batch: 'Open batch', session: 'Open session' },
+      payload: { batch, task },
+    });
+  }
+  for (const gate of d?.gates ?? []) {
+    out.push({
+      kind: 'gate', key: `gate:${gate.id}`, sessionId: gate.session ?? null, branchKey: gate.session ? `s:${gate.session}` : null,
+      eyebrow: `HUMAN GATE   /   #${gate.id}`,
+      title: gate.text || `Gate #${gate.id}`,
+      context: 'A session stopped and asked a person to confirm before it continues.',
+      choices: [
+        { id: 'approve', title: 'Approve', desc: 'Confirm it. The waiting work continues.' },
+        { id: 'details', title: 'Review details first', desc: 'Open the gate with its full context.' },
+        { id: 'dismiss', title: 'Dismiss', desc: 'Close the gate without approving it.' },
+      ],
+      onResume: 'Approval lets the waiting session continue.',
+      primary: { approve: 'Approve & resume', details: 'Open gate', dismiss: 'Dismiss gate' },
+      payload: gate,
+    });
+  }
+  for (const plan of d?.plans ?? []) {
+    const n = (plan.tasks ?? []).length;
+    out.push({
+      kind: 'plan', key: `plan:${plan.id}`, sessionId: plan.sessionId ?? null, branchKey: null,
+      eyebrow: 'BATCH PLAN   /   AWAITING LAUNCH',
+      title: `Launch “${plan.title || 'batch plan'}”?`,
+      context: `${n} task${n === 1 ? '' : 's'} ready: ${(plan.tasks ?? []).slice(0, 3).map((t) => t.title).join(', ')}${n > 3 ? '…' : ''}`,
+      choices: [{ id: 'review', title: 'Review and launch', desc: 'Pick engines and models per task, then start the batch.' }],
+      onResume: 'The batch starts in waves; the main session coordinates it.',
+      primary: { review: 'Review plan' },
+      payload: plan,
+    });
+  }
+  if (d?.pause?.paused) {
+    const qs = d.pause.questions ?? [];
+    out.push({
+      kind: 'pause', key: 'pause', sessionId: d.pause.sessionId ?? null, branchKey: d.pause.sessionId ? `s:${d.pause.sessionId}` : null,
+      eyebrow: `LOOP PAUSED${d.pause.kind ? `   /   ${String(d.pause.kind).toUpperCase()}` : ''}`,
+      title: d.pause.summary || d.pause.reason || 'The loop paused',
+      context: qs.length ? `${qs.length} question${qs.length === 1 ? '' : 's'} to answer before it continues.` : (d.pause.reason || 'Resume when you are ready.'),
+      choices: [
+        ...(qs.length ? [{ id: 'answer', title: 'Answer the questions', desc: 'Reply in the pause review, then resume.' }] : []),
+        { id: 'resume', title: 'Resume as is', desc: 'Continue the loop from where it stopped.' },
+      ],
+      onResume: 'The loop continues from its current step.',
+      primary: { answer: 'Answer questions', resume: 'Resume loop' },
+      payload: d.pause,
+    });
+  } else if (d?.blockedReason && !out.some((x) => x.kind === 'failed' || x.kind === 'gate')) {
+    out.push({
+      kind: 'blocked', key: 'blocked', sessionId: null, branchKey: null,
+      eyebrow: 'GOAL BLOCKED', title: d.blockedReason, context: 'The goal cannot continue until this is cleared.',
+      choices: [{ id: 'resume', title: 'Resume the goal', desc: 'Try again from where it stopped.' }, { id: 'review', title: 'Review the pause', desc: 'See the full reason and answer any questions.' }],
+      onResume: 'The goal continues from its current step.', primary: { resume: 'Resume', review: 'Open review' }, payload: null,
+    });
+  }
+  return out;
+}
+
+/** Goals for the bottom strip: pins, then waiting, running and recent; max `max`; selected always in; stable order. */
+export function stripGoals({ goals = [], pins = [], approvals = [], sessions = [], selectedGoalId = null, detail = null } = {}, max = 7) {
+  const all = goals.filter((g) => g.kind !== 'group');
+  const pinOrder = (pins ?? []).map(Number);
+  const withState = all.map((g) => ({ goal: g, state: goalState(g, { detail, approvals, sessions }) }));
+  const prio = (x) => {
+    const pin = pinOrder.indexOf(Number(x.goal.id));
+    if (pin >= 0) return pin;
+    if (isClosed(x.goal.status)) return 1e6;
+    return 1000 + (isWaiting(x.state) ? 0 : x.state === 'running' ? 100 : 200);
+  };
+  const picked = withState.filter((x) => !isClosed(x.goal.status) || pinOrder.includes(Number(x.goal.id)))
+    .sort((a, b) => prio(a) - prio(b) || String(b.goal.lastActiveAt ?? '').localeCompare(String(a.goal.lastActiveAt ?? '')))
+    .slice(0, max);
+  if (selectedGoalId != null && !picked.some((x) => x.goal.id === selectedGoalId)) {
+    const sel = withState.find((x) => x.goal.id === selectedGoalId);
+    if (sel && picked.length >= max) picked[picked.length - 1] = sel;
+    else if (sel) picked.push(sel);
+  }
+  return picked.sort((a, b) => {
+    const pa = pinOrder.indexOf(Number(a.goal.id));
+    const pb = pinOrder.indexOf(Number(b.goal.id));
+    if (pa >= 0 || pb >= 0) return (pa < 0 ? 1e3 : pa) - (pb < 0 ? 1e3 : pb);
+    return Number(a.goal.id) - Number(b.goal.id);
+  }).map((x) => ({ ...x, pinned: pinOrder.includes(Number(x.goal.id)) }));
+}
+
+/** Rows for the all-goals index, filtered by `query` (title, project, state, #id). Open goals first. */
+export function indexRows({ goals = [], approvals = [], sessions = [], detail = null } = {}, query = '') {
+  const q = String(query ?? '').trim().toLowerCase();
+  const rows = goals.filter((g) => g.kind !== 'group').map((g) => {
+    const state = goalState(g, { detail, approvals, sessions });
+    const asking = approvalSessions(approvals);
+    const own = (sessions ?? []).filter((s) => s.goalId === g.id).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+    const marks = own.map((s) => (asking.has(String(s.id)) ? 'review' : itemState(s.status)));
+    return { goal: g, state, label: goalStateLabel(g, state), marks, done: marks.filter((m) => m === 'done').length, total: marks.length };
+  });
+  const hit = (r) => !q || [r.goal.title, r.goal.shortTitle, r.goal.project, r.label, `#${r.goal.id}`, String(r.goal.id)].join(' ').toLowerCase().includes(q);
+  return rows.filter(hit).sort((a, b) => Number(isClosed(a.goal.status)) - Number(isClosed(b.goal.status)) || Number(isWaiting(b.state)) - Number(isWaiting(a.state)) || Number(a.goal.id) - Number(b.goal.id));
+}
+
+/** Goals that need a person, in strip order then id: used by "N need you". */
+export function attentionGoals(args) {
+  return (args.goals ?? []).filter((g) => g.kind !== 'group' && isWaiting(goalState(g, args)));
+}

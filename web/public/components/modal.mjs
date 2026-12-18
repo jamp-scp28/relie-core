@@ -106,6 +106,8 @@ function buildActionNode(action) {
  * @param {boolean} [opts.closeOnBackdrop=true]
  * @param {boolean} [opts.closeOnEsc=true]
  * @param {Node} [opts.container]
+ * @param {boolean} [opts.inline=false] Part of the page (e.g. the Study workspace sheet): no backdrop,
+ *   no page-wide key listener and no focus trap. Esc still closes it while focus is inside.
  * @param {Document} [opts.doc]
  */
 export function openModal({
@@ -119,6 +121,7 @@ export function openModal({
   closeOnBackdrop = true,
   closeOnEsc = true,
   container = null,
+  inline = false,
   doc = globalThis.document,
 } = {}) {
   if (!doc) throw new Error('openModal requires a document');
@@ -154,8 +157,8 @@ export function openModal({
       'div',
       {
         class: ['modal-dialog', size === 'sm' ? 'modal-dialog--sm' : ''],
-        role: 'dialog',
-        'aria-modal': 'true',
+        role: inline ? 'region' : 'dialog',
+        'aria-modal': inline ? null : 'true',
         'aria-labelledby': titleId,
         tabindex: '-1',
         onClick: (ev) => ev?.stopPropagation?.(),
@@ -169,7 +172,8 @@ export function openModal({
     const backdrop = h(
       'div',
       {
-        class: 'modal-backdrop',
+        // Inline sheets use another class: global shortcuts stay on while one is open.
+        class: inline ? 'modal-inline' : 'modal-backdrop',
         role: 'presentation',
         onMousedown: (ev) => {
           mouseDownTarget = ev?.target ?? backdrop;
@@ -178,7 +182,7 @@ export function openModal({
           const target = ev?.target ?? backdrop;
           const downOk = mouseDownTarget === null || mouseDownTarget === backdrop;
           mouseDownTarget = null;
-          if (closeOnBackdrop && target === backdrop && downOk) close();
+          if (!inline && closeOnBackdrop && target === backdrop && downOk) close();
         },
       },
       dialog,
@@ -226,7 +230,7 @@ export function openModal({
         return;
       }
 
-      if (ev.key === 'Tab') {
+      if (ev.key === 'Tab' && !inline) {
         const focusables = findFocusable(dialog);
         if (focusables.length === 0) {
           ev.preventDefault?.();
@@ -249,7 +253,7 @@ export function openModal({
       }
     };
 
-    doc.addEventListener?.('keydown', onKeyDown);
+    if (!inline) doc.addEventListener?.('keydown', onKeyDown);
     dialog.addEventListener?.('keydown', onKeyDown);
 
     const targetContainer = container ?? doc.body ?? null;

@@ -1,23 +1,19 @@
 import { h, mount } from './lib/h.mjs';
 import { isEditableTarget } from './lib/keys.mjs';
-import { renderMarkdown } from './lib/markdown.mjs';
 import { createStore } from './lib/store.mjs';
-import { buildFlowGraph } from './lib/flow-graph.mjs';
 import { mountFlow } from './components/flow.mjs';
 import { openChatModal, openSpawnModal } from './components/chat-modal.mjs';
-import { renderApprovalCard } from './components/approval-card.mjs';
-import { activeStepIndex, ledgerCounts, renderLoopActivity, renderLoopPanel, stepLabel } from './components/loop-panel.mjs';
-import { describeLoopActivity, isResumeAfterPending } from './lib/loop-activity.mjs';
-import { openConfirmModal } from './components/modal.mjs';
+import { activeStepIndex, renderLoopPanel, stepLabel } from './components/loop-panel.mjs';
+import { openConfirmModal, openModal } from './components/modal.mjs';
+import { describeLoopActivity } from './lib/loop-activity.mjs';
 import { openBatchModal, openGateModal } from './components/batch-modal.mjs';
 import { openConfigModal } from './components/config-modal.mjs';
 import { buildRequest, createOmnibar, loadDraft, saveDraft } from './components/omnibar.mjs';
 import { openPauseReviewModal } from './components/pause-review.mjs';
 import { buildCompletionSources } from './lib/completions.mjs';
-import { icon, projectIconFor } from './lib/sidebar-icons.mjs';
+import { icon } from './lib/sidebar-icons.mjs';
 import {
   GOAL_STATUS_FILTERS,
-  elapsedLabel,
   filterGoals,
   goalRows,
   isClosed,
@@ -28,294 +24,17 @@ import {
   statusText,
   statusTone,
 } from './lib/goals.mjs';
+import { renderHeader as renderHeaderView } from './components/cockpit/header.mjs';
+import { renderLeft as renderLeftView } from './components/cockpit/left.mjs';
+import { renderRight as renderRightView } from './components/cockpit/right.mjs';
+import { renderCenter as renderCenterView } from './components/cockpit/center.mjs';
+import { buildActivityStream, buildMilestones, computeGoalProgress, describeGoalProgress, goalTitle, paletteItems, sessionTitle } from './components/cockpit/shared.mjs';
+import { createStudyCockpit, STUDY_DEFAULT } from './components/study/cockpit.mjs';
+
+// Re-exported for callers and tests that import them from main.mjs.
+export { paletteItems, describeGoalProgress, computeGoalProgress, buildMilestones, buildActivityStream };
 
 const POLL_MS = 1500;
-const DONE_STATUSES = new Set(['done', 'completed', 'finished', 'merged', 'pr_open', 'approved', 'passed']);
-
-const sessionTitle = (s) => s?.shortTitle || s?.title || s?.id || '';
-const goalTitle = (g) => g?.shortTitle || g?.title || `Goal #${g?.id}`;
-
-const ICONS = {
-  search: [
-    ['circle', { cx: 11, cy: 11, r: 7 }],
-    ['line', { x1: 21, y1: 21, x2: 16.65, y2: 16.65 }],
-  ],
-  memory: [
-    ['rect', { x: 6, y: 6, width: 12, height: 12, rx: 2 }],
-    ['rect', { x: 9, y: 9, width: 6, height: 6 }],
-    ['path', { d: 'M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4' }],
-  ],
-  target: [
-    ['circle', { cx: 12, cy: 12, r: 9 }],
-    ['circle', { cx: 12, cy: 12, r: 5 }],
-    ['circle', { cx: 12, cy: 12, r: 1.5 }],
-  ],
-  add_comment: [
-    ['path', { d: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z' }],
-    ['path', { d: 'M12 7v6M9 10h6' }],
-  ],
-  account_tree: [
-    ['rect', { x: 3, y: 3, width: 6, height: 6, rx: 1 }],
-    ['rect', { x: 15, y: 4, width: 6, height: 6, rx: 1 }],
-    ['rect', { x: 15, y: 14, width: 6, height: 6, rx: 1 }],
-    ['path', { d: 'M9 6h6M9 6v11h6' }],
-  ],
-  open_in_full: [
-    ['polyline', { points: '15 3 21 3 21 9' }],
-    ['polyline', { points: '9 21 3 21 3 15' }],
-    ['line', { x1: 21, y1: 3, x2: 14, y2: 10 }],
-    ['line', { x1: 3, y1: 21, x2: 10, y2: 14 }],
-  ],
-  layers: [
-    ['polygon', { points: '12 2 2 7 12 12 22 7 12 2' }],
-    ['polyline', { points: '2 12 12 17 22 12' }],
-    ['polyline', { points: '2 17 12 22 22 17' }],
-  ],
-  chat: [
-    ['path', { d: 'M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z' }],
-  ],
-  more: [
-    ['circle', { cx: 5, cy: 12, r: 1 }],
-    ['circle', { cx: 12, cy: 12, r: 1 }],
-    ['circle', { cx: 19, cy: 12, r: 1 }],
-  ],
-};
-
-function svgIcon(name, size = 14) {
-  const shapes = ICONS[name] ?? ICONS.layers;
-  return h(
-    'svg',
-    {
-      width: size,
-      height: size,
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 2,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': 'true',
-    },
-    ...shapes.map(([tag, attrs]) => h(tag, attrs)),
-  );
-}
-
-function fuzzyScore(query, text) {
-  const q = query.toLowerCase();
-  const t = String(text ?? '').toLowerCase();
-  if (!q) return 1;
-  const idx = t.indexOf(q);
-  if (idx >= 0) return 100 - idx;
-  let ti = 0;
-  for (const ch of q) {
-    ti = t.indexOf(ch, ti);
-    if (ti < 0) return 0;
-    ti += 1;
-  }
-  return 1;
-}
-
-/** Ctrl+P (jump) items: open goals and sessions, fuzzy-ranked; pinned and live work first on an empty query. */
-export function paletteItems(state, query) {
-  const pins = new Set((state.pins ?? []).map(Number));
-  const items = [
-    ...(state.goals ?? [])
-      .filter((g) => g.kind !== 'group' && !isClosed(g.status))
-      .map((g) => ({
-        kind: 'goal',
-        id: g.id,
-        label: `#${g.id} ${goalTitle(g)}`,
-        hint: g.project ? `@${g.project}` : statusLabel(g.status),
-        boost: pins.has(Number(g.id)) ? 1 : 0,
-      })),
-    ...(state.sessions ?? []).map((s) => ({
-      kind: 'session',
-      id: s.id,
-      label: sessionTitle(s),
-      hint: statusLabel(s.status),
-      boost: isRunning(s.status) ? 0.5 : 0,
-    })),
-  ];
-  return items
-    .map((it) => ({ ...it, score: fuzzyScore(query, it.label) + it.boost }))
-    .filter((it) => it.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 40);
-}
-
-/**
- * Overall progress for a goal and what it is measured on, so the Status & Progress card
- * never disagrees with the Loop card:
- * - a closed goal is 100%;
- * - a goal with a loop is measured on its loop steps (the loop is the plan);
- * - otherwise on batch + goal tasks, then on sessions that have finished.
- * @returns {{ percent: number, basis: string }}  `basis` reads e.g. "2/5 loop steps"
- */
-export function describeGoalProgress(goal, detail) {
-  if (!goal) return { percent: 0, basis: '' };
-  const gs = String(goal.status ?? '').toLowerCase();
-  if (DONE_STATUSES.has(gs) || gs === 'done') return { percent: 100, basis: 'goal closed' };
-  const pct = (done, total) => (total ? Math.round((done / total) * 100) : 0);
-
-  if (detail?.loop) {
-    const { done, total } = ledgerCounts(detail.loop.ledger);
-    if (total > 0) return { percent: pct(done, total), basis: `${done}/${total} loop steps` };
-  }
-
-  const batches = detail?.batches ?? [];
-  const batchTasks = batches.flatMap((b) => b?.tasks ?? []);
-  const goalTasks = detail?.tasks ?? [];
-  const total = batchTasks.length + goalTasks.length;
-  if (total > 0) {
-    const done =
-      batchTasks.filter((t) => DONE_STATUSES.has(String(t?.status ?? '').toLowerCase())).length +
-      goalTasks.filter((t) => Boolean(t?.doneAt) || DONE_STATUSES.has(String(t?.status ?? '').toLowerCase())).length;
-    return { percent: pct(done, total), basis: `${done}/${total} tasks` };
-  }
-  const sessions = detail?.sessions ?? [];
-  if (sessions.length > 0) {
-    const doneSessions = sessions.filter((s) => !isRunning(s.status) && ['idle', 'done', 'completed', 'closed'].includes(String(s.status ?? '').toLowerCase())).length;
-    return { percent: pct(doneSessions, sessions.length), basis: `${doneSessions}/${sessions.length} sessions finished` };
-  }
-  return { percent: 0, basis: '' };
-}
-
-/** Overall progress percentage (0-100); see `describeGoalProgress`. */
-export function computeGoalProgress(goal, detail) {
-  return describeGoalProgress(goal, detail).percent;
-}
-
-/** Builds milestone timeline entries for the left sidebar from batches, plans, gates, and tasks. */
-export function buildMilestones(goal, detail) {
-  if (!goal || !detail) return [];
-  const items = [];
-  const batches = Array.isArray(detail.batches) ? detail.batches : [];
-  const plans = Array.isArray(detail.plans) ? detail.plans : [];
-  const gates = Array.isArray(detail.gates) ? detail.gates : [];
-  const tasks = Array.isArray(detail.tasks) ? detail.tasks : [];
-
-  for (const b of batches) {
-    const bTasks = b?.tasks ?? [];
-    const done = bTasks.filter((t) => DONE_STATUSES.has(String(t?.status ?? '').toLowerCase())).length;
-    const st = String(b?.status ?? '').toLowerCase();
-    const isDone = DONE_STATUSES.has(st);
-    const isActive = isRunning(st) || st === 'reviewing';
-    items.push({
-      id: `batch-${b.id}`,
-      title: b.title || `Batch #${b.id}`,
-      meta: `${statusLabel(b.status)}${bTasks.length ? ` • ${done}/${bTasks.length} tasks` : ''}`,
-      state: isDone ? 'done' : isActive ? 'active' : 'pending',
-      ref: { type: 'batch', id: b.id },
-    });
-  }
-
-  for (const p of plans) {
-    items.push({
-      id: `plan-${p.id ?? p.sessionId}`,
-      title: p.title || 'Batch Plan',
-      meta: `Needs approval • ${(p.tasks ?? []).length} tasks`,
-      state: 'active',
-      ref: { type: 'plan', id: p.id ?? p.sessionId, plan: p },
-    });
-  }
-
-  for (const g of gates) {
-    items.push({
-      id: `gate-${g.id}`,
-      title: g.text || `Gate #${g.id}`,
-      meta: 'Human gate • blocked',
-      state: 'active',
-      ref: { type: 'gate', id: g.id, gate: g },
-    });
-  }
-
-  for (const t of tasks.slice(0, 6)) {
-    const isDone = Boolean(t?.doneAt) || DONE_STATUSES.has(String(t?.status ?? '').toLowerCase());
-    items.push({
-      id: `task-${t.id}`,
-      title: t.title ?? t.text ?? `Task #${t.id}`,
-      meta: isDone ? 'Completed' : statusLabel(t.status || 'open'),
-      state: isDone ? 'done' : isRunning(t.status) ? 'active' : 'pending',
-      ref: null,
-    });
-  }
-
-  if (items.length === 0) {
-    for (const s of (detail.sessions ?? []).slice(0, 5)) {
-      const running = isRunning(s.status);
-      const isDone = !running && ['idle', 'done', 'completed', 'closed'].includes(String(s.status ?? '').toLowerCase());
-      items.push({
-        id: `sess-${s.id}`,
-        title: sessionTitle(s),
-        meta: statusText(s.status, s.updatedAt, { backgroundAgents: s.backgroundAgents, backgroundCommands: s.backgroundCommands }),
-        state: isDone ? 'done' : running ? 'active' : 'pending',
-        ref: { type: 'session', id: s.id },
-      });
-    }
-  }
-
-  return items;
-}
-
-function formatClock(ts) {
-  if (!ts) return '';
-  if (typeof ts === 'number') {
-    const d = new Date(ts);
-    return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(11, 19);
-  }
-  const s = String(ts);
-  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) return s.slice(11, 19);
-  return elapsedLabel(ts, { ago: true });
-}
-
-/** Builds live activity stream entries for the right panel. */
-export function buildActivityStream({ detail, approvals = [], output = [] } = {}) {
-  const entries = [];
-  for (const a of approvals ?? []) {
-    entries.push({
-      tone: 'amber',
-      text: `Approval needed: ${a.tool ?? 'tool'}${a.summary ? ` — ${String(a.summary).slice(0, 80)}` : ''}`,
-      time: formatClock(a.createdAt) || 'now',
-    });
-  }
-  for (const g of detail?.gates ?? []) {
-    entries.push({
-      tone: 'amber',
-      text: `Gate: ${String(g.text ?? `Gate #${g.id}`).slice(0, 80)}`,
-      time: formatClock(g.createdAt) || 'gate',
-    });
-  }
-  for (const s of (detail?.sessions ?? []).slice(0, 6)) {
-    entries.push({
-      tone: isRunning(s.status) ? 'azure' : 'emerald',
-      text: `${sessionTitle(s)} • ${statusLabel(s.status)}`,
-      time: formatClock(s.updatedAt) || '',
-    });
-  }
-  for (const b of (detail?.batches ?? []).slice(0, 4)) {
-    entries.push({
-      tone: isRunning(b.status) ? 'azure' : 'emerald',
-      text: `Batch #${b.id} ${b.title ?? ''} (${statusLabel(b.status)})`.trim(),
-      time: formatClock(b.updatedAt ?? b.createdAt) || '',
-    });
-  }
-  for (const n of (detail?.notes ?? []).slice(0, 4)) {
-    entries.push({
-      tone: 'violet',
-      text: `Note: ${String(n.text ?? '').slice(0, 90)}`,
-      time: formatClock(n.at) || '',
-    });
-  }
-  for (const o of (output ?? []).slice(-5).reverse()) {
-    entries.push({
-      tone: 'violet',
-      text: String(o.text ?? '').slice(0, 90),
-      time: formatClock(o.ts) || '',
-    });
-  }
-  return entries.slice(0, 12);
-}
-
 const loadPrefs = (win) => {
   try {
     return JSON.parse(win?.localStorage?.getItem('relie-web-prefs') ?? '{}') ?? {};
@@ -324,12 +43,20 @@ const loadPrefs = (win) => {
   }
 };
 
-export function createApp({ root, store = createStore(), doc = globalThis.document, win = globalThis.window } = {}) {
+/**
+ * @param {object} opts
+ * @param {'study'|'classic'} [opts.defaultLayout] layout when the user has no saved preference:
+ *   `study` = the Relie-Study cockpit (components/study), `classic` = the 3-column workspace.
+ */
+export function createApp({ root, store = createStore(), doc = globalThis.document, win = globalThis.window, defaultLayout = 'classic' } = {}) {
   const prefs = loadPrefs(win);
   store.setState({
+    layout: prefs.layout === 'study' || prefs.layout === 'classic' ? prefs.layout : defaultLayout,
+    studyCompact: Boolean(prefs.studyCompact),
+    study: { ...STUDY_DEFAULT },
     leftMode: prefs.leftMode ?? 'goals',
-    leftOpen: true,
-    rightOpen: prefs.rightOpen ?? true,
+    leftOpen: false,
+    rightOpen: prefs.rightOpen ?? false,
     flowExpanded: {},
     focus: 'left',
     filters: { project: 'all', status: 'active', grouped: true, query: '', ...(prefs.filters ?? {}) },
@@ -364,7 +91,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const st = store.getState();
     win?.localStorage?.setItem(
       'relie-web-prefs',
-      JSON.stringify({ leftMode: st.leftMode, filters: { ...st.filters, query: '' }, collapsed: st.collapsed ?? [], theme: st.theme, rightOpen: st.rightOpen }),
+      JSON.stringify({ leftMode: st.leftMode, filters: { ...st.filters, query: '' }, collapsed: st.collapsed ?? [], theme: st.theme, rightOpen: st.rightOpen, layout: st.layout, studyCompact: st.studyCompact }),
     );
   };
 
@@ -517,9 +244,9 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     };
   };
 
-  const openChatModalForSession = (sessionId) => {
-    if (!sessionId) return;
-    closeActiveModal();
+  // All entry points (including spawn, outputs, batch and deep links) use the active layout.
+  const openChatModalForSession = (id) => openSession(id);
+  const mountSessionChat = (sessionId, panel = null) => {
     const st = store.getState();
     const sess =
       (st.sessions ?? []).find((x) => x.id === sessionId) ??
@@ -535,11 +262,28 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const detail = goalId != null && st.goalDetail?.goal?.id === goalId ? st.goalDetail : null;
     const initialPauseContext = buildPauseContextForSession(goalObj, detail);
 
-    store.setState({ selectedSessionId: sessionId, paletteOpen: false });
+    if (!panel) store.setState({ selectedSessionId: sessionId, paletteOpen: false });
     void call(`/api/sessions/${encodeURIComponent(sessionId)}/seen`).catch(() => {});
     const modal = openChatModal({
       sessionId,
-      fetchJson: store.fetchJson,
+      panel,
+      // Recorded kit worlds have session summaries but may omit the transcript endpoint.
+      // Keep real transport errors visible and never invent turns or action outcomes.
+      fetchJson: !panel ? store.fetchJson : async (path, opts) => {
+        try { return await store.fetchJson(path, opts); }
+        catch (err) {
+          if (opts?.method || !err.message.startsWith('not recorded in world "') ||
+              path !== `/api/sessions/${encodeURIComponent(sessionId)}`) throw err;
+          const snapshot = store.getState();
+          const session = snapshot.sessions.find((s) => s.id === sessionId) ?? sess;
+          if (!session) throw err;
+          return { session, approvals: snapshot.approvals, turns: [
+            session.firstPrompt && { role: 'user', text: session.firstPrompt, time: session.createdAt },
+            session.last && { role: 'assistant', text: session.last, time: session.updatedAt },
+          ].filter(Boolean) };
+        }
+      },
+      completionSources: panel ? st.completionSources : null,
       pauseContext: initialPauseContext,
       pollMs: POLL_MS,
       doc,
@@ -555,13 +299,13 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         await call(`/api/approvals/${encodeURIComponent(approval.id)}`, { allow, always });
         await Promise.all([loadSnapshot(), loadGoal()]);
       },
-      onClose: () => {
+      onClose: panel ? null : () => {
         if (activeModal === modal) activeModal = null;
         void loadSnapshot();
         void loadGoal();
       },
     });
-    activeModal = modal;
+    if (!panel) activeModal = modal;
     if (goalId != null && (initialPauseContext || !detail) && !isClosed(goalObj?.status)) {
       void store
         .fetchJson(`/api/goals/${goalId}/pause`)
@@ -573,6 +317,70 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         })
         .catch(() => {});
     }
+    return modal;
+  };
+
+  // In the Study layout, batch controls, plan review, gates, pause review and the loop open as a sheet
+  // inside the workspace (like the inline chat) instead of a floating modal. Same components, same handlers.
+  const sheetModal = () => (store.getState().layout === 'study'
+    ? (opts) => openModal({ ...opts, container: study.sheet, inline: true })
+    : undefined);
+
+  let loopSheet = null;
+  const renderLoopSheet = () => {
+    if (!loopSheet || loopSheet.modal.isClosed()) return;
+    const st = store.getState();
+    const g = currentGoal();
+    if (!g || g.id !== loopSheet.goalId) return closeActiveModal();
+    const d = st.goalDetail?.goal?.id === g.id ? st.goalDetail : null;
+    const batches = d?.batches ?? [];
+    loopSheet.modal.setTitle(d?.loop?.name || (d ? 'No loop attached' : 'Loop'));
+    loopSheet.modal.setSubtitle(`Goal #${g.id} · ${goalTitle(g)}`);
+    loopSheet.modal.setBody(d
+      ? renderLoopPanel(h, {
+        loop: d.loop,
+        loops: st.loops,
+        busy: st.loopBusy,
+        closed: isClosed(g.status),
+        activity: describeLoopActivity({ goal: g, detail: d, worker: st.worker, resuming: isResuming(g.id) }),
+        resuming: isResuming(g.id),
+      }, {
+        onAttach: (templateId) => void setGoalLoop(g, templateId),
+        onDetach: () => confirmDetachLoop(g, d.loop),
+        onPause: () => void goalAction('pause', g),
+        onReviewPause: () => openPauseReviewModalFor(g, d),
+        onResume: () => openPauseReviewModalFor(g, d),
+        onComplete: () => void goalAction('done', g),
+        onOpenSession: openSession,
+        onOpenBatch: (id) => openBatchModalFor({ batch: batches.find((b) => b.id === id) ?? { id } }),
+        onManageLoops: () => openConfigModalFor('loops'),
+      })
+      : h('p', { class: 'faint' }, 'Loading the loop…'));
+  };
+  /** Loop details: steps, refs, pause and controls. `step` scrolls to that step. */
+  const openLoopSheet = (step = -1) => {
+    const g = currentGoal();
+    if (!g) return null;
+    closeActiveModal();
+    if (!store.getState().loops) void loadLoops();
+    const open = sheetModal() ?? openModal;
+    const modal = open({
+      category: 'Loop',
+      title: '',
+      doc,
+      onClose: () => {
+        if (activeModal === modal) activeModal = null;
+        if (loopSheet?.modal === modal) loopSheet = null;
+      },
+    });
+    modal.dialog.classList?.add?.('loop-sheet');
+    activeModal = modal;
+    loopSheet = { modal, goalId: g.id };
+    renderLoopSheet();
+    // The range shows non-retired steps only, so index those.
+    const target = step >= 0 ? modal.bodyEl.querySelectorAll?.('.loop-panel-step:not(.is-retired)')?.[step] : null;
+    target?.classList?.add?.('is-focused');
+    target?.scrollIntoView?.({ block: 'center' });
     return modal;
   };
 
@@ -590,6 +398,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       fetchJson: store.fetchJson,
       call,
       doc,
+      openModal: sheetModal(),
       onOpenSession: (sid) => openChatModalForSession(sid),
       onAction: async (action) => {
         toast(`Batch ${action} completed`);
@@ -635,6 +444,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       fetchJson: store.fetchJson,
       call,
       doc,
+      openModal: sheetModal(),
       onAction: async (action) => {
         toast(`Gate ${action} completed`);
         await Promise.all([loadSnapshot(), loadGoal()]);
@@ -656,6 +466,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const parents = list.length
       ? list.map((s) => ({ id: s.id, title: `${sessionTitle(s)} (${statusLabel(s.status)})` }))
       : [{ id: '', title: `Goal #${goal.id}: ${goalTitle(goal)} (Root)` }];
+    if (store.getState().layout === 'study') return openOmnibar({ goalId: goal.id, parents });
     const modal = openSpawnModal({
       parents,
       subtitle: `Goal #${goal.id} • ${goalTitle(goal)}`,
@@ -681,10 +492,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   // ---------- navigation & actions ----------
   const setHash = (hash) => win?.history?.replaceState?.(null, '', hash);
   const selectGoal = (goalId, { focus } = {}) => {
-    const same = store.getState().selectedGoalId === goalId;
+    const { selectedGoalId, study: studyState } = store.getState();
+    const same = selectedGoalId === goalId;
     store.setState({
       selectedGoalId: goalId,
       paletteOpen: false,
+      ...(!same && studyState?.view === 'chat' ? { study: { ...STUDY_DEFAULT } } : {}),
       ...(same ? {} : { goalDetail: null, editingContextGoalId: null, editingSpecGoalId: null, editingNoteId: null, showAllNotes: false }),
       ...(focus ? { focus } : {}),
     });
@@ -693,13 +506,22 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   };
 
   const openSession = (id) => {
+    if (!id) return;
+    closeActiveModal();
     const st = store.getState();
     const s = (st.sessions ?? []).find((x) => x.id === id) ?? st.goalDetail?.sessions?.find((x) => x.id === id);
     if (s?.goalId != null && s.goalId !== st.selectedGoalId) {
       selectGoal(s.goalId);
     }
     setHash(`#s=${encodeURIComponent(id)}`);
-    openChatModalForSession(id);
+    if (st.layout === 'study') {
+      store.setState((p) => ({
+        selectedSessionId: id, paletteOpen: false,
+        study: { ...p.study, view: 'chat', chatId: id, node: null, phase: -1 },
+      }));
+      return;
+    }
+    return mountSessionChat(id);
   };
 
   const back = () => {
@@ -719,15 +541,20 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     store.setState({ draft, omniError: null });
   };
 
-  const openOmnibar = ({ goalId, type, project } = {}) => {
+  const openOmnibar = ({ goalId, type, project, parents = null } = {}) => {
     const st = store.getState();
     const patch = {};
     if (goalId != null) Object.assign(patch, { type: 'session', goalId });
     else if (type) Object.assign(patch, { type, ...(type === 'session' ? {} : { goalId: null }) });
     if (project !== undefined && goalId == null) patch.project = project;
-    else if (st.draft.type === 'session' && st.draft.goalId == null) patch.goalId = st.selectedGoalId ?? null;
+    else if (goalId == null && !type && st.draft.type === 'session') {
+      // An empty composer follows the active goal. Keep a saved draft on its original goal.
+      if (st.draft.goalId == null || !st.draft.message?.trim()) patch.goalId = st.selectedGoalId ?? null;
+    }
     updateDraft(patch);
-    store.setState({ omniOpen: true, paletteOpen: false, omniError: null, omniMatchIndex: -1 });
+    const active = st.study?.view === 'chat' ? st.study.chatId : null;
+    const parentId = parents?.find((p) => p.id === active)?.id ?? parents?.[0]?.id;
+    store.setState({ omniOpen: true, omniParents: parents, omniParentId: parentId, paletteOpen: false, omniError: null, omniMatchIndex: -1 });
     if (!st.models) store.fetchJson('/api/models').then((m) => store.setState({ models: m ?? {} })).catch(() => store.setState({ models: {} }));
     if (!st.loops) void loadLoops();
     if (!st.completionSources) void loadCompletionSources();
@@ -764,8 +591,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     try {
       if (action === 'pin') {
         const res = await call(`/api/pins/${goal.id}`);
-        store.setState({ pins: res.pins ?? [] });
-        toast(res.action === 'pinned' ? `#${goal.id} pinned to MAIN` : `#${goal.id} unpinned`);
+        // Preview writes return only an acknowledgement. Prefer the server's canonical order.
+        const current = store.getState().pins ?? [];
+        const pinned = current.some((id) => Number(id) === Number(goal.id));
+        const pins = res.pins ?? (pinned ? current.filter((id) => Number(id) !== Number(goal.id)) : [goal.id, ...current]);
+        store.setState({ pins });
+        toast(pins.some((id) => Number(id) === Number(goal.id)) ? `#${goal.id} pinned` : `#${goal.id} unpinned`);
         return;
       }
       if (action === 'autopilot') {
@@ -876,6 +707,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const modal = openPauseReviewModal({
       pause: latestPause,
       doc,
+      openModal: sheetModal(),
       onOpenSession: (sid) => openChatModalForSession(sid),
       onAnswer: async ({ answers, message, resumeAfter }) => {
         if (resumeAfter) setResuming(goal.id, true);
@@ -966,6 +798,10 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     if (st.omniSending) return;
     const draft = st.draft.type === 'session' && st.draft.goalId == null ? { ...st.draft, goalId: st.selectedGoalId } : st.draft;
     const req = buildRequest(draft);
+    if (st.omniParents && draft.type === 'session' && !req.error) {
+      if (!req.body.prompt) return store.setState({ omniError: 'Enter a side question first' });
+      if (st.omniParentId) req.body.parentId = st.omniParentId;
+    }
     if (req.error) return store.setState({ omniError: req.error });
     store.setState({ omniSending: true, omniError: null });
     try {
@@ -975,7 +811,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       await loadSnapshot();
       const id = res?.id ?? res?.session?.id ?? res?.sessionId;
       toast(draft.type === 'goal' ? 'Goal created' : 'Session started');
-      if (draft.goalId != null) selectGoal(draft.goalId, { focus: 'right' });
+      if (draft.type === 'session' && draft.goalId != null) selectGoal(draft.goalId, { focus: 'right' });
       if (id) openChatModalForSession(id);
     } catch (err) {
       store.setState({ omniError: err.message });
@@ -1172,12 +1008,14 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
 
   // ---------- 3-column Aether layout ----------
   const regions = {
-    header: h('header', { class: 'app-header' }),
+    goalTools: h('nav', { class: 'goal-tools-slot', 'aria-label': 'Goal filters and workspace controls' }),
+    dock: h('nav', { class: 'dock', 'aria-label': 'Switch goals' }),
     leftHead: h('div', { class: 'left-head' }),
     leftList: h('div', { class: 'left-list' }),
     leftFoot: h('div', { class: 'left-foot' }),
     flowHead: h('div', { class: 'flow-head' }),
     flowToolbar: h('div', { class: 'flow-toolbar' }),
+    flowLoop: h('div', {class:'loop-slot'}),
     flowQuickBar: h('div', { class: 'flow-quick-slot' }),
     flowEmpty: h('div', { class: 'flow-empty-slot' }),
     flowHost: h('div', { class: 'flow-host relie-dots-bg', 'aria-label': 'Orchestration Pipeline' }),
@@ -1191,6 +1029,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
 
   // Goal overflow menu (Pin / Autopilot / Done / Drop). Open state lives here so re-renders keep it.
   let goalMenuOpen = false;
+  const isGoalMenuOpen = () => goalMenuOpen;
   const setGoalMenuOpen = (open) => {
     goalMenuOpen = open;
     const menu = regions.flowHead.querySelector?.('.flow-menu');
@@ -1206,11 +1045,11 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   const searchField = h('label', { class: 'search-field' }, icon('search', { size: 14, className: 'search-icon' }), searchInput);
   const leftPane = h('nav', { class: 'pane-left', 'aria-label': 'Goals and sessions' }, regions.leftHead, searchField, leftScroll, regions.leftFoot);
   // The toolbar floats over the canvas (top-right), so it shares a positioned stage with the graph.
-  const flowStage = h('div', { class: 'flow-stage' }, regions.flowHost, regions.flowToolbar);
+  const flowStage = h('div', { class: 'flow-stage' }, regions.goalTools, regions.flowHost, regions.flowToolbar, regions.flowLoop);
   const centerPane = h('section', { class: 'flow-pane', 'aria-label': 'Orchestration pipeline' }, regions.flowHead, regions.flowQuickBar, regions.flowEmpty, flowStage);
   const rightPane = h('aside', { class: 'side-out', 'aria-label': 'Outputs and activity' }, regions.rightHead, regions.rightOutputs, regions.rightActivity);
 
-  const shell = h('div', { class: 'shell-grid' }, regions.header, leftPane, centerPane, rightPane);
+  const shell = h('div', { class: 'shell-grid' }, leftPane, centerPane, rightPane, regions.dock);
   mount(root, shell);
   root.appendChild(regions.omni);
   root.appendChild(regions.palette);
@@ -1220,6 +1059,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     onDraft: (patch) => updateDraft(patch),
     onSubmit: () => void submitOmnibar(),
     onClose: () => store.setState({ omniOpen: false }),
+    onParent: (id) => store.setState({ omniParentId: id }),
     onMatchIndex: (i) => store.setState({ omniMatchIndex: i }),
     onOpenMatch: (it) => {
       store.setState({ omniOpen: false });
@@ -1235,116 +1075,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   };
 
   // ---------- renderers ----------
-  const renderHeader = (st) => {
-    const runningCount = (st.sessions ?? []).filter((s) => isRunning(s.status)).length;
-    const openGoals = (st.goals ?? []).filter((g) => g.kind !== 'group' && !isClosed(g.status)).length;
-    const approvalsCount = (st.approvals ?? []).length;
-    const dotClass = !st.connected ? 'status-dot is-muted' : approvalsCount > 0 ? 'status-dot is-amber' : 'status-dot';
-    const statusLine = !st.connected
-      ? 'Offline • Reconnecting…'
-      : runningCount > 0
-        ? `Main Session Active • ${runningCount} running`
-        : 'Live • Ready';
-    const telemetry = `${openGoals} goal${openGoals === 1 ? '' : 's'} • ${(st.sessions ?? []).length} session${(st.sessions ?? []).length === 1 ? '' : 's'}${approvalsCount ? ` • ${approvalsCount} approval${approvalsCount === 1 ? '' : 's'}` : ''}`;
-    const activeTitleGoal = (st.goals ?? []).find((x) => x.id === st.selectedGoalId) ?? null;
-    if (doc) {
-      const prefix = approvalsCount > 0 ? `(${approvalsCount}) ` : '';
-      doc.title = activeTitleGoal ? `${prefix}Relie — #${activeTitleGoal.id} ${goalTitle(activeTitleGoal)}` : `${prefix}Relie`;
-    }
-
-    mount(
-      regions.header,
-      h(
-        'div',
-        { class: 'header-row' },
-        h(
-          'div',
-          { class: 'brand-pill' },
-          h('img', { class: 'brand-logo', src: './icons/app-badge.svg', alt: '', width: 24, height: 24, 'aria-hidden': 'true' }),
-          h('span', null, 'Relie'),
-          approvalsCount ? h('span', { class: 'badge badge-apricot' }, `${approvalsCount} need you`) : null,
-          st.error
-            ? h(
-                'span',
-                {
-                  class: 'badge badge-danger',
-                  title: st.error,
-                  onClick: () => store.setState({ error: null }),
-                },
-                `⚠ ${String(st.error).slice(0, 72)}  ✕`,
-              )
-            : null,
-        ),
-        h(
-          'div',
-          { class: 'app-header-search' },
-          h('span', { class: 'app-header-search-icon' }, svgIcon('search', 14)),
-          h('input', {
-            type: 'text',
-            readonly: true,
-            value: '',
-            placeholder: 'New goal, agent session, or jump to work…',
-            'aria-label': 'Open omnibar (Ctrl+K)',
-            onClick: () => openOmnibar(),
-          }),
-          h('kbd', null, 'Ctrl+K'),
-        ),
-        h(
-          'div',
-          { class: 'app-header-right' },
-          h(
-            'div',
-            { class: 'app-header-status' },
-            h(
-              'div',
-              { class: 'app-header-status-row' },
-              h('span', { class: dotClass, 'aria-hidden': 'true' }),
-              h('span', null, statusLine),
-            ),
-            h('span', { class: 'app-header-telemetry' }, telemetry),
-          ),
-          h(
-            'div',
-            { class: 'app-header-controls' },
-            h('button', { type: 'button', class: 'btn btn-primary', onClick: () => openOmnibar() }, '＋ New', h('kbd', null, 'Ctrl+K')),
-            h('button', { type: 'button', class: 'btn', onClick: () => openPalette() }, 'Jump', h('kbd', null, 'Ctrl+P')),
-            h('button', { type: 'button', class: 'btn', onClick: () => store.setState({ leftOpen: !st.leftOpen }) }, 'List', h('kbd', null, 'Ctrl+B')),
-            h(
-              'button',
-              { type: 'button', class: ['btn', st.rightOpen ? '' : 'is-active'], title: st.rightOpen ? 'Hide outputs panel' : 'Show outputs panel', 'aria-pressed': String(!st.rightOpen), onClick: toggleRightPanel },
-              'Outputs',
-              h('kbd', null, 'Ctrl+.'),
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                class: 'btn',
-                title: 'Workspace configuration (Ctrl+,)',
-                'data-action': 'open-config',
-                onClick: () => openConfigModalFor(),
-              },
-              'Config',
-              h('kbd', null, 'Ctrl+,'),
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                class: 'btn',
-                title: 'Toggle theme',
-                onClick: () => {
-                  store.setState({ theme: st.theme === 'navy' ? 'beige' : 'navy' });
-                  savePrefs();
-                },
-              },
-              st.theme === 'navy' ? '☀' : '☾',
-            ),
-          ),
-        ),
-      ),
-    );
-  };
+  const renderHeader = (st) => renderHeaderView(st, { goalAction, selectGoal, doc, openConfigModalFor, openOmnibar, openPalette, regions, savePrefs, store, setLayout: (layout) => setLayout(layout) });
 
   const goalVisible = (st) => filterGoals(st.goals, st.filters);
   const goalTreeOpts = (st) => ({
@@ -1353,8 +1084,11 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     collapsed: st.collapsed ?? [],
     includeEmpty: !String(st.filters.query ?? '').trim(),
   });
-  const leftOrder = (st) =>
-    st.leftMode === 'goals' ? goalRows(goalVisible(st), st.pins, goalTreeOpts(st)).order : sessionRows(st.sessions, { query: st.filters.query }).order;
+  const leftOrder = (st) => {
+    if (st.leftMode === 'sessions') return sessionRows(st.sessions, { query: st.filters.query }).order;
+    if (!st.leftOpen && regions.dock.goalOrder) return regions.dock.goalOrder;
+    return goalRows(goalVisible(st), st.pins, goalTreeOpts(st)).order;
+  };
   const toggleCollapsed = (key) => {
     store.setState((p) => {
       const cur = new Set(p.collapsed ?? []);
@@ -1380,287 +1114,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       ? h('span', { class: 'status status-active' }, '● active')
       : statusChip(g.status, g.lastActiveAt);
 
-  const renderLeft = (st) => {
-    shell.classList?.toggle('left-closed', !st.leftOpen);
-    leftPane.classList?.toggle('is-focused', st.focus === 'left');
-    const projects = projectOptions((st.goals ?? []).filter((g) => g.kind !== 'group'));
-    const visibleGoals = goalVisible(st);
-    const setFilter = (patch) => {
-      store.setState((p) => ({ filters: { ...p.filters, ...patch } }));
-      savePrefs();
-    };
-
-    mount(
-      regions.leftHead,
-      h(
-        'div',
-        null,
-        h(
-          'div',
-          { class: 'left-tabs' },
-          h(
-            'button',
-            {
-              type: 'button',
-              class: ['tab', st.leftMode === 'goals' ? 'is-active' : ''],
-              onClick: () => {
-                store.setState({ leftMode: 'goals' });
-                savePrefs();
-              },
-            },
-            'Goals',
-            h('span', { class: 'tab-count' }, String(visibleGoals.length)),
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              class: ['tab', st.leftMode === 'sessions' ? 'is-active' : ''],
-              onClick: () => {
-                store.setState({ leftMode: 'sessions' });
-                savePrefs();
-              },
-            },
-            'Sessions',
-            h('span', { class: 'tab-count' }, String((st.sessions ?? []).length)),
-          ),
-          h('kbd', { class: 'tab-hint', title: 'Switch Goals / Sessions (m)' }, 'm'),
-        ),
-        st.leftMode === 'goals'
-          ? h(
-              'div',
-              { class: 'filter-row' },
-              h(
-                'div',
-                { class: 'select-wrap select-wrap--project' },
-                h(
-                  'select',
-                  { class: 'select', title: 'Project (p)', 'aria-label': 'Project filter', onChange: (e) => setFilter({ project: e.target.value }) },
-                  ...projects.map((p) => h('option', { value: p, ...(p === st.filters.project ? { selected: true } : {}) }, p === 'all' ? 'All projects' : p)),
-                ),
-                icon('chevron', { size: 14, className: 'select-chevron' }),
-              ),
-              h(
-                'div',
-                { class: 'select-wrap select-wrap--status' },
-                h(
-                  'select',
-                  { class: 'select', title: 'Status (s)', 'aria-label': 'Status filter', onChange: (e) => setFilter({ status: e.target.value }) },
-                  ...GOAL_STATUS_FILTERS.map((s) => h('option', { value: s, ...(s === st.filters.status ? { selected: true } : {}) }, s)),
-                ),
-                icon('chevron', { size: 14, className: 'select-chevron' }),
-              ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  class: ['group-toggle', st.filters.grouped ? 'is-on' : ''],
-                  title: 'Group by project (g)',
-                  'aria-pressed': String(Boolean(st.filters.grouped)),
-                  onClick: () => setFilter({ grouped: !st.filters.grouped }),
-                },
-                icon(st.filters.grouped ? 'tree' : 'list', { size: 14 }),
-                st.filters.grouped ? 'grouped' : 'flat',
-              ),
-            )
-          : null,
-      ),
-    );
-
-    const pins = new Set((st.pins ?? []).map(Number));
-    const unseen = new Set(st.unseen ?? []);
-    const needsYou = new Set((st.approvals ?? []).map((a) => a.sessionId));
-    const approvalsByGoal = new Set();
-    for (const a of st.approvals ?? []) {
-      const sid = a?.sessionId ?? a?.session;
-      if (sid == null) continue;
-      const s = (st.sessions ?? []).find((x) => x.id === sid);
-      if (s?.goalId != null) approvalsByGoal.add(s.goalId);
-    }
-    const cursorId = st.leftMode === 'goals' ? st.selectedGoalId : st.selectedSessionId;
-
-    let rows;
-    if (st.leftMode === 'goals') {
-      const unseenByGoal = new Map();
-      for (const s of st.sessions ?? []) {
-        if (s.goalId != null && unseen.has(s.id)) unseenByGoal.set(s.goalId, (unseenByGoal.get(s.goalId) ?? 0) + 1);
-      }
-      rows = goalRows(visibleGoals, st.pins, goalTreeOpts(st)).rows.map((row) => {
-        if (row.type === 'header') {
-          return h(
-            'div',
-            { class: ['group-header', row.isMain ? 'is-main' : ''] },
-            h(
-              'span',
-              { class: 'tree-label' },
-              row.isMain ? icon('chevron', { size: 12, className: 'tree-chevron' }) : null,
-              row.isMain ? icon('star', { size: 12, className: 'main-star' }) : null,
-              row.isMain ? 'MAIN' : row.label,
-            ),
-            h('span', { class: 'count-badge' }, String(row.count)),
-          );
-        }
-        if (row.type === 'category') {
-          return h(
-            'button',
-            {
-              type: 'button',
-              class: ['group-header', 'tree-category', row.collapsed ? 'is-collapsed' : ''],
-              'aria-expanded': String(!row.collapsed),
-              title: row.collapsed ? 'Expand category' : 'Collapse category',
-              onClick: () => toggleCollapsed(row.key),
-            },
-            h('span', { class: 'tree-label' }, icon('chevron', { size: 12, className: 'tree-chevron' }), row.label),
-            h('span', { class: 'tree-sub' }, `${row.count} project${row.count === 1 ? '' : 's'}`),
-          );
-        }
-        if (row.type === 'project') {
-          const pIcon = projectIconFor(row.project);
-          return h(
-            'div',
-            { class: ['tree-project', row.collapsed ? 'is-collapsed' : ''], dataset: { project: row.project ?? '' } },
-            h(
-              'button',
-              {
-                type: 'button',
-                class: 'tree-project-toggle',
-                'aria-expanded': String(!row.collapsed),
-                title: row.collapsed ? 'Expand project' : 'Collapse project',
-                onClick: () => toggleCollapsed(row.key),
-              },
-              icon('chevron', { size: 12, className: 'tree-chevron' }),
-              h('span', { class: ['project-icon', `tone-${pIcon.tone}`] }, icon(pIcon.icon, { size: 13 })),
-              h('span', { class: 'tree-project-name' }, row.label),
-              h('span', { class: 'tree-sub' }, `(${row.count})`),
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                class: 'tree-add',
-                title: row.project ? `New goal in ${row.project}` : 'New goal without a project',
-                'aria-label': row.project ? `New goal in ${row.project}` : 'New goal without a project',
-                onClick: (e) => {
-                  e.stopPropagation();
-                  openOmnibar({ type: 'goal', project: row.project ?? null });
-                },
-              },
-              icon('plus', { size: 14 }),
-            ),
-          );
-        }
-        const g = row.goal;
-        const pinned = pins.has(Number(g.id));
-        const finished = unseenByGoal.get(g.id) ?? 0;
-        const pendingApproval = approvalsByGoal.has(g.id);
-        const loopStep = g.loop ? stepLabel(g.loop) : null;
-        const isPinCard = Boolean(row.pinned);
-        return h(
-          'div',
-          {
-            class: [
-              'goal-row',
-              row.nested ? 'is-nested' : '',
-              isPinCard ? 'is-pin-card' : '',
-              g.id === cursorId ? 'is-active' : '',
-              isClosed(g.status) ? 'is-closed' : '',
-              pendingApproval ? 'needs-attention' : '',
-            ],
-            dataset: { id: g.id },
-            onClick: () => selectGoal(g.id),
-            onDblclick: () => selectGoal(g.id, { focus: 'right' }),
-          },
-          isPinCard ? h('span', { class: 'pin-star', 'aria-hidden': 'true' }, icon('star', { size: 13 })) : null,
-          h(
-            'div',
-            { class: 'goal-main' },
-            h('div', { class: 'goal-title' }, h('span', { class: 'goal-id' }, `#${g.id}`), h('span', { class: 'goal-name' }, goalTitle(g))),
-            h(
-              'div',
-              { class: 'goal-meta' },
-              goalStatusChip(g),
-              loopStep ? h('span', { class: 'chip', title: 'Loop progress' }, loopStep) : null,
-              (pinned || !st.filters.grouped || st.filters.project !== 'all') && g.project ? h('span', { class: 'chip' }, `@${g.project}`) : null,
-              g.liveSessions > 0 ? h('span', { class: 'chip chip-run' }, `${g.liveSessions} live`) : null,
-              pendingApproval ? h('span', { class: 'chip chip-wait' }, 'needs you') : null,
-              finished > 0 ? h('span', { class: 'chip chip-done' }, `✦ ${finished} finished`) : null,
-              g.gates > 0 ? h('span', { class: 'chip chip-wait' }, `${g.gates} gate${g.gates === 1 ? '' : 's'}`) : null,
-              g.autopilot ? h('span', { class: 'chip chip-mono', title: 'Autopilot on' }, 'auto') : null,
-            ),
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              class: ['pin', pinned ? 'is-pinned' : ''],
-              title: pinned ? 'Unpin from MAIN (P)' : 'Pin to MAIN (P)',
-              'aria-label': pinned ? `Unpin goal #${g.id}` : `Pin goal #${g.id} to MAIN`,
-              'aria-pressed': String(pinned),
-              onClick: (e) => {
-                e.stopPropagation();
-                void goalAction('pin', g);
-              },
-            },
-            icon('pin', { size: 13 }),
-          ),
-        );
-      });
-    } else {
-      rows = sessionRows(st.sessions, { query: st.filters.query }).rows.map((row) => {
-        if (row.type === 'header') {
-          return h('div', { class: 'group-header' }, h('span', { class: 'tree-label' }, row.label), h('span', { class: 'count-badge' }, String(row.count)));
-        }
-        const s = row.session;
-        return h(
-          'div',
-          {
-            class: ['goal-row', s.id === cursorId ? 'is-active' : ''],
-            dataset: { id: s.id },
-            onClick: () => openSession(s.id),
-          },
-          h('span', { class: ['session-dot', isRunning(s.status) ? 'is-live' : ''], 'aria-hidden': 'true' }),
-          h(
-            'div',
-            { class: 'goal-main' },
-            h('div', { class: 'goal-title' }, sessionTitle(s)),
-            h(
-              'div',
-              { class: 'goal-meta' },
-              statusChip(s.status, s.updatedAt, { unseen: unseen.has(s.id), backgroundAgents: s.backgroundAgents, backgroundCommands: s.backgroundCommands }),
-              needsYou.has(s.id) ? h('span', { class: 'chip chip-wait' }, 'needs you') : null,
-              s.model || s.engine ? h('span', { class: 'chip' }, s.model || s.engine) : null,
-              s.goalId != null ? h('span', { class: 'chip' }, `#${s.goalId}`) : null,
-            ),
-          ),
-        );
-      });
-    }
-
-    mount(regions.leftList, h('div', null, ...(rows.length ? rows : [h('div', { class: 'empty' }, 'Nothing matches the current filter.')])));
-    regions.leftList.querySelector?.('.goal-row.is-active')?.scrollIntoView?.({ block: 'nearest' });
-
-    mount(
-      regions.leftFoot,
-      h(
-        'div',
-        null,
-        h(
-          'div',
-          { class: 'left-foot-actions' },
-          h('button', { type: 'button', class: 'foot-btn foot-btn--ghost', onClick: () => openPalette() }, 'Jump ', h('kbd', null, 'Ctrl+P')),
-          h('button', { type: 'button', class: 'foot-btn foot-btn--primary', onClick: () => openOmnibar({ type: 'goal' }) }, icon('plus', { size: 14 }), 'Add Goal'),
-        ),
-        h(
-          'div',
-          { class: 'left-hints' },
-          ...(st.leftMode === 'goals'
-            ? [['j/k', 'move'], ['Enter', 'open'], ['P', 'pin'], ['n', 'new'], ['a', 'auto'], ['m', 'sessions'], ['/', 'filter']]
-            : [['j/k', 'move'], ['Enter', 'open'], ['m', 'goals'], ['/', 'filter']]
-          ).map(([k, label]) => h('span', { class: 'hint' }, h('kbd', null, k), ` ${label}`)),
-        ),
-      ),
-    );
-  };
+  const renderLeft = (st) => renderLeftView(st, { goalAction, goalStatusChip, goalTreeOpts, goalVisible, leftPane, openOmnibar, openPalette, openSession, regions, savePrefs, selectGoal, shell, statusChip, store, toggleCollapsed });
 
   // ---------- center panel: React Flow + toolbar ----------
   let flowInstance = null;
@@ -1822,630 +1276,10 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
   };
 
-  const renderCenter = (st, { forceFlow = false } = {}) => {
-    const g = currentGoal();
-    const d = g && st.goalDetail?.goal?.id === g.id ? st.goalDetail : null;
-    const dSessions = d?.sessions ?? [];
-    const dPlans = d?.plans ?? [];
-    const dGates = d?.gates ?? [];
-    const runningCount = dSessions.filter((s) => isRunning(s.status)).length;
-    const goalSessionIds = new Set(dSessions.map((s) => s.id));
-    const goalApprovals = (st.approvals ?? []).filter((a) => !a.sessionId || goalSessionIds.has(a.sessionId));
-
-    const closed = g ? isClosed(g.status) : false;
-    const resumingNow = g ? isResuming(g.id) : false;
-    const headActivity = g ? describeLoopActivity({ goal: g, detail: d, worker: st.worker, resuming: resumingNow }) : null;
-    const pinned = g ? (st.pins ?? []).map(Number).includes(Number(g.id)) : false;
-    const paused = Boolean(d?.loop?.state?.paused) || g?.status === 'blocked';
-    const menuItem = (label, action, extraClass = '') =>
-      h(
-        'button',
-        {
-          type: 'button',
-          role: 'menuitem',
-          class: `flow-menu-item${extraClass ? ` ${extraClass}` : ''}`,
-          onClick: () => {
-            setGoalMenuOpen(false);
-            void goalAction(action, g);
-          },
-        },
-        label,
-      );
-
-    mount(
-      regions.flowHead,
-      g
-        ? h(
-            'div',
-            { class: 'header-row' },
-            h(
-              'div',
-              { class: 'flow-head-left' },
-              h('div', { class: 'flow-head-icon' }, svgIcon('memory', 15)),
-              h(
-                'div',
-                { class: 'flow-head-meta' },
-                h(
-                  'div',
-                  { class: 'flow-head-title-row' },
-                  h('h1', { class: 'flow-head-title', title: `#${g.id} ${goalTitle(g)}` }, h('span', { class: 'flow-head-id' }, `#${g.id}`), ` ${goalTitle(g)}`),
-                  g.autopilot ? h('span', { class: 'flow-head-pill', title: 'Autopilot on' }, 'autopilot') : null,
-                ),
-                h(
-                  'div',
-                  { class: 'flow-head-sub' },
-                  // Between loop sessions, say what the loop is doing instead of a static status.
-                  headActivity?.busy
-                    ? renderLoopActivity(h, headActivity, 'is-inline')
-                    : h(
-                        'span',
-                        { class: ['flow-head-state', runningCount > 0 ? 'is-running' : g.status === 'blocked' ? 'is-blocked' : closed ? 'is-closed' : 'is-idle'] },
-                        h('span', { class: 'flow-head-state-dot', 'aria-hidden': 'true' }),
-                        runningCount > 0 ? `${runningCount} running` : statusLabel(g.status),
-                      ),
-                  h('span', { class: 'flow-head-sep', 'aria-hidden': 'true' }, '•'),
-                  h('span', { class: 'flow-head-status' }, `${dSessions.length} session${dSessions.length === 1 ? '' : 's'}`),
-                  g.project ? h('span', { class: 'flow-head-sep', 'aria-hidden': 'true' }, '•') : null,
-                  g.project ? h('span', { class: 'flow-head-project' }, `@${g.project}`) : null,
-                ),
-              ),
-            ),
-            h(
-              'div',
-              { class: 'flow-head-actions' },
-              h(
-                'button',
-                {
-                  type: 'button',
-                  class: 'btn btn-small flow-head-side',
-                  title: 'Attach a side Q&A session to this goal',
-                  'aria-label': 'Attach Side Session',
-                  onClick: () => openSpawnForGoal(g, d),
-                },
-                svgIcon('add_comment', 14),
-                h('span', { class: 'flow-head-btn-label' }, 'Side session'),
-              ),
-              dPlans.length > 0
-                ? h(
-                    'button',
-                    {
-                      type: 'button',
-                      class: 'btn btn-small btn-warn-soft',
-                      title: 'Review engine/model configuration and launch batch plan',
-                      onClick: () => openPlanForReview(dPlans[0], g.id),
-                    },
-                    `Launch Plan${dPlans.length > 1 ? ` (${dPlans.length})` : ''}`,
-                  )
-                : null,
-              !closed
-                ? paused && (resumingNow || isResumeAfterPending(d?.loop))
-                  ? h('button', { type: 'button', class: 'btn btn-small is-busy', disabled: true, 'aria-busy': 'true' }, 'Resuming…')
-                  : h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction(paused ? 'resume' : 'pause', g) }, paused ? 'Resume' : 'Pause')
-                : h('button', { type: 'button', class: 'btn btn-small', onClick: () => void goalAction('reopen', g) }, 'Reopen'),
-              h('button', { type: 'button', class: 'btn btn-primary btn-small', onClick: () => openOmnibar({ goalId: g.id }) }, '+ New Session', h('kbd', null, 'n')),
-              h(
-                'div',
-                { class: goalMenuOpen ? 'flow-menu is-open' : 'flow-menu' },
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    class: 'btn btn-small btn-icon flow-menu-trigger',
-                    title: 'More goal actions',
-                    'aria-label': 'More goal actions',
-                    'aria-haspopup': 'menu',
-                    'aria-expanded': String(goalMenuOpen),
-                    onClick: () => setGoalMenuOpen(!goalMenuOpen),
-                  },
-                  svgIcon('more', 15),
-                ),
-                h(
-                  'div',
-                  { class: 'flow-menu-list', role: 'menu' },
-                  menuItem(pinned ? 'Unpin' : 'Pin', 'pin'),
-                  !closed ? menuItem(g.autopilot ? 'Autopilot off' : 'Autopilot on', 'autopilot') : null,
-                  !closed ? menuItem('Mark done', 'done') : null,
-                  !closed ? h('div', { class: 'flow-menu-sep', role: 'separator' }) : null,
-                  !closed ? menuItem('Drop goal', 'drop', 'is-danger') : null,
-                ),
-              ),
-            ),
-          )
-        : h(
-            'div',
-            { class: 'header-row' },
-            h('div', { class: 'flow-head-left' }, h('div', { class: 'flow-head-icon' }, svgIcon('memory', 18)), h('h1', { class: 'flow-head-title' }, 'Orchestration Workspace')),
-            h('button', { type: 'button', class: 'btn btn-primary btn-small', onClick: () => openOmnibar() }, 'New goal or chat', h('kbd', null, 'Ctrl+K')),
-          ),
-    );
-
-    // Floating canvas toolbar (top-right of the graph): layout reset and full-screen view.
-    regions.flowToolbar.style.display = g ? '' : 'none';
-    mount(
-      regions.flowToolbar,
-      h(
-        'div',
-        { class: 'flow-toolbar-actions', role: 'toolbar', 'aria-label': 'Diagram tools' },
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'flow-tool-btn',
-            title: 'Auto layout',
-            'aria-label': 'Auto layout',
-            disabled: !g,
-            onClick: () => {
-              if (!g) return;
-              syncFlow(buildFlowGraph({ goal: g, detail: d, approvals: st.approvals, expanded: st.flowExpanded }), true);
-              toast('Layout reset');
-            },
-          },
-          svgIcon('account_tree', 14),
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'flow-tool-btn',
-            title: 'Expand diagram',
-            'aria-label': 'Expand Diagram',
-            disabled: !g,
-            onClick: () => regions.flowHost.querySelector?.('[data-flow-expand="true"]')?.click?.(),
-          },
-          svgIcon('open_in_full', 14),
-        ),
-      ),
-    );
-
-    const hasQuickItems = Boolean(g && (goalApprovals.length > 0 || dGates.length > 0 || dPlans.length > 0));
-    mount(
-      regions.flowQuickBar,
-      hasQuickItems
-        ? h(
-            'div',
-            { class: 'flow-quick-bar' },
-            ...goalApprovals.slice(0, 2).map((a) =>
-              h(
-                'div',
-                { class: 'flow-quick-item' },
-                h('span', { class: 'flow-quick-label' }, `⚠ ${a.tool ?? 'Approval'}:`),
-                h('span', { class: 'flow-quick-text' }, a.summary || JSON.stringify(a.input ?? {}).slice(0, 120)),
-                h('button', { type: 'button', class: 'btn btn-small btn-ok', onClick: () => void answer(a, true, false) }, 'Allow'),
-                h('button', { type: 'button', class: 'btn btn-small', onClick: () => void answer(a, true, true) }, 'Allow session'),
-                h('button', { type: 'button', class: 'btn btn-small btn-danger', onClick: () => void answer(a, false, false) }, 'Deny'),
-              ),
-            ),
-            ...dGates.slice(0, 2).map((gate) =>
-              h(
-                'div',
-                { class: 'flow-quick-item' },
-                h('span', { class: 'flow-quick-label' }, 'Gate:'),
-                h('span', { class: 'flow-quick-text' }, gate.text || `Gate #${gate.id}`),
-                h('button', { type: 'button', class: 'btn btn-small', onClick: () => openGateModalFor(gate) }, 'Review Gate'),
-              ),
-            ),
-            ...dPlans.slice(0, 1).map((plan) =>
-              h(
-                'div',
-                { class: 'flow-quick-item' },
-                h('span', { class: 'flow-quick-label' }, 'Batch Plan:'),
-                h('span', { class: 'flow-quick-text' }, plan.title || `${(plan.tasks ?? []).length} tasks ready`),
-                h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => openPlanForReview(plan, g.id) }, 'Review & Launch'),
-              ),
-            ),
-          )
-        : h('div', null),
-    );
-
-    if (!g) {
-      regions.flowHost.style.display = 'none';
-      mount(
-        regions.flowEmpty,
-        h(
-          'div',
-          { class: 'empty big-empty' },
-          h('img', { class: 'empty-brand-logo', src: './icons/logo.svg', alt: 'Relie', width: 64, height: 64 }),
-          h('h2', null, 'Pick a goal'),
-          h('p', null, 'Choose a goal on the left, Ctrl+P to jump, or Ctrl+K to start a new goal or chat. Pin core goals with ★ so they stay on top as MAIN.'),
-          h('button', { type: 'button', class: 'btn btn-primary', onClick: () => openOmnibar() }, 'New goal or chat', h('kbd', null, 'Ctrl+K')),
-        ),
-      );
-      return;
-    }
-
-    regions.flowHost.style.display = 'flex';
-    mount(regions.flowEmpty, h('div', null));
-    const graph = buildFlowGraph({ goal: g, detail: d, approvals: st.approvals, expanded: st.flowExpanded });
-    syncFlow(graph, forceFlow);
-  };
+  const renderCenter = (st, opts) => renderCenterView(st, { answer, currentGoal, goalAction, isGoalMenuOpen, isResuming, openGateModalFor, openOmnibar, openPlanForReview, openSpawnForGoal, regions, setGoalMenuOpen, syncFlow, toast, toggleRightPanel, openSession, openBatchModalFor, openPauseReviewModalFor }, opts);
 
   // ---------- right panel: outputs & activity ----------
-  const renderRight = (st) => {
-    const g = currentGoal();
-    const d = g && st.goalDetail?.goal?.id === g.id ? st.goalDetail : null;
-
-    mount(
-      regions.rightHead,
-      h(
-        'div',
-        { class: 'side-out-head-row' },
-        h(
-          'div',
-          null,
-          h('span', { class: 'side-out-kicker' }, 'GENERATED OUTPUTS & ARTIFACTS'),
-          h('h2', { class: 'side-out-title' }, 'Outputs & Activity'),
-        ),
-        h('button', { type: 'button', class: 'side-out-collapse', title: 'Hide panel (Ctrl+.)', 'aria-label': 'Hide outputs panel', onClick: toggleRightPanel }, '»'),
-      ),
-    );
-
-    if (!g) {
-      mount(regions.rightOutputs, h('div', { class: 'empty' }, 'Select a goal to inspect outputs, sessions, and notes.'));
-      mount(regions.rightActivity, h('div', null));
-      return;
-    }
-
-    const batches = d?.batches ?? [];
-    const sessions = d?.sessions ?? [];
-    const notes = d?.notes ?? [];
-    const totalNotes = d?.totalNotes ?? notes.length;
-    const specGoal = d?.goal?.id === g.id ? { ...g, ...d.goal } : g;
-    const editingContext = st.editingContextGoalId === g.id;
-    const editingSpec = st.editingSpecGoalId === g.id;
-    const visibleNotes = st.showAllNotes ? notes : notes.slice(0, 4);
-    const activityItems = buildActivityStream({ detail: d, approvals: st.approvals, output: st.output });
-    const goalSessionIds = new Set(sessions.map((s) => s.id));
-    const goalApprovals = (st.approvals ?? []).filter((a) => !a.sessionId || goalSessionIds.has(a.sessionId));
-    const approvalSessions = new Set(goalApprovals.map((a) => a.sessionId ?? a.session));
-    const { percent: progress, basis: progressBasis } = describeGoalProgress(g, d);
-
-    const activeEl = doc?.activeElement;
-    const savedFocus = rightPersistentInputs.includes(activeEl)
-      ? { el: activeEl, start: activeEl.selectionStart, end: activeEl.selectionEnd }
-      : null;
-
-    mount(
-      regions.rightOutputs,
-      h(
-        'div',
-        { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
-        h(
-          'section',
-          { class: 'side-out-card side-out-status' },
-          h('div', { class: 'goal-progress' },
-            h('div', { class: 'goal-progress-head' },
-              h('span', { class: 'goal-progress-label' }, 'Status & Progress'),
-              goalStatusChip(g),
-            ),
-            h('div', { class: 'goal-progress-track', role: 'progressbar', 'aria-valuenow': String(progress), 'aria-valuemin': '0', 'aria-valuemax': '100' },
-              h('div', { class: 'goal-progress-fill', style: { width: `${progress}%` } }),
-            ),
-            h('div', { class: 'side-out-progress-meta' },
-              h('span', { class: 'faint', title: 'What the percentage is measured on' }, `${progress}% complete${progressBasis ? ` · ${progressBasis}` : ''}`),
-              g.liveSessions > 0 ? h('span', { class: 'chip chip-run' }, `${g.liveSessions} live`) : null,
-              g.autopilot ? h('span', { class: 'chip' }, 'auto') : null,
-            ),
-          ),
-        ),
-        // Wait for the detail so a goal with a loop never flashes the attach picker.
-        d && (d.loop || !isClosed(g.status))
-          ? renderLoopPanel(
-              h,
-              // Closed goals keep their ledger visible, with the controls disabled.
-              {
-                loop: d.loop,
-                loops: st.loops,
-                busy: st.loopBusy,
-                closed: isClosed(g.status),
-                activity: describeLoopActivity({ goal: g, detail: d, worker: st.worker, resuming: isResuming(g.id) }),
-                resuming: isResuming(g.id),
-              },
-              {
-                onAttach: (templateId) => void setGoalLoop(g, templateId),
-                onDetach: () => confirmDetachLoop(g, d.loop),
-                onPause: () => void goalAction('pause', g),
-                onReviewPause: () => openPauseReviewModalFor(g, d),
-                onResume: () => openPauseReviewModalFor(g, d),
-                onComplete: () => void goalAction('done', g),
-                onOpenSession: openSession,
-                onOpenBatch: (id) => openBatchModalFor({ batch: batches.find((b) => b.id === id) ?? { id } }),
-                onManageLoops: () => openConfigModalFor('loops'),
-              },
-            )
-          : null,
-        goalApprovals.length
-          ? h(
-              'section',
-              { class: ['side-out-card', 'side-out-needs', 'needs-attention'] },
-              h('div', { class: 'card-title' }, `⚠ Needs you (${goalApprovals.length})`),
-              ...goalApprovals.map((a) => {
-                const sid = a.sessionId ?? a.session;
-                const owner = sessions.find((s) => s.id === sid);
-                return renderApprovalCard(h, a, {
-                  className: 'side-out-approval',
-                  sessionLabel: owner ? sessionTitle(owner) : sid ? String(sid).slice(0, 13) : '',
-                  onAnswer: (ap, allow, always) => void answer(ap, allow, always),
-                  onOpen: sid ? () => openChatModalForSession(sid) : undefined,
-                });
-              }),
-            )
-          : null,
-        // A goal with a loop shows its pause in the Loop card; this banner is for loop-less goals.
-        d?.blockedReason && !d.loop
-          ? h(
-              'div',
-              { class: 'banner banner-wait' },
-              h('strong', null, '◐ Paused: '),
-              d.blockedReason,
-              d.pending ? h('div', { class: 'banner-sub' }, `Pending ${d.pending.kind}: ${String(d.pending.text ?? '').slice(0, 160)}`) : null,
-              h('div', null, h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => openPauseReviewModalFor(g, d) }, 'Resume…', h('kbd', null, 'u'))),
-            )
-          : null,
-        batches.length
-          ? h(
-              'section',
-              { class: 'side-out-list' },
-              h('h3', { class: 'side-out-section-title' }, `Batch Outputs (${batches.length})`),
-              ...batches.slice(0, 6).map((b) => {
-                const tasks = b.tasks ?? [];
-                const done = tasks.filter((t) => DONE_STATUSES.has(String(t.status ?? '').toLowerCase())).length;
-                const toneCls = isRunning(b.status) ? '' : DONE_STATUSES.has(String(b.status ?? '').toLowerCase()) ? 'is-cyan' : 'is-amber';
-                return h(
-                  'div',
-                  {
-                    class: 'side-out-item is-clickable',
-                    onClick: () => openBatchModalFor({ batch: b }),
-                  },
-                  h(
-                    'div',
-                    { class: 'side-out-item-main' },
-                    h('div', { class: ['side-out-item-icon', toneCls] }, svgIcon('layers', 15)),
-                    h(
-                      'div',
-                      { class: 'side-out-item-text' },
-                      h('span', { class: 'side-out-item-title' }, `#${b.id} ${b.title || 'Work Batch'}`),
-                      h(
-                        'span',
-                        { class: 'side-out-item-sub' },
-                        `${statusLabel(b.status)}${tasks.length ? ` • ${done}/${tasks.length} tasks` : ''}${b.integrationBranch ? ` • ${b.integrationBranch}` : ''}`,
-                      ),
-                    ),
-                  ),
-                  h('span', { class: 'btn btn-small' }, 'Inspect'),
-                );
-              }),
-            )
-          : null,
-        h(
-          'section',
-          { class: 'side-out-list' },
-          h('h3', { class: 'side-out-section-title' }, `Sessions (${sessions.length})`),
-          ...(sessions.length
-            ? sessions.slice(0, 6).map((s) => {
-                const needsYou = approvalSessions.has(s.id);
-                const tone = needsYou ? 'amber' : isRunning(s.status) ? 'azure' : DONE_STATUSES.has(String(s.status ?? '').toLowerCase()) ? 'emerald' : 'muted';
-                return h(
-                  'div',
-                  {
-                    class: ['side-out-item', 'side-out-session', `is-tone-${tone}`, 'is-clickable', needsYou ? 'needs-attention' : ''],
-                    onClick: () => openChatModalForSession(s.id),
-                  },
-                  h(
-                    'div',
-                    { class: 'side-out-item-main' },
-                    h('div', { class: ['side-out-item-icon', s.parentId ? 'is-violet' : isRunning(s.status) ? '' : 'is-emerald'] }, svgIcon('chat', 15)),
-                    h(
-                      'div',
-                      { class: 'side-out-item-text' },
-                      h('span', { class: 'side-out-item-title' }, sessionTitle(s)),
-                      h(
-                        'span',
-                        { class: 'side-out-item-sub' },
-                        `${statusText(s.status, s.updatedAt, { backgroundAgents: s.backgroundAgents, backgroundCommands: s.backgroundCommands })}${s.model || s.engine ? ` • ${s.model || s.engine}` : ''}${needsYou ? ' • needs you' : ''}`,
-                      ),
-                    ),
-                  ),
-                  h('span', { class: 'btn btn-small' }, needsYou ? 'Reply' : 'Chat'),
-                );
-              })
-            : [h('div', { class: 'empty' }, 'No sessions yet. Press n to start one.')]),
-        ),
-        h(
-          'article',
-          { class: 'side-out-card side-out-refs' },
-          h(
-            'div',
-            { class: 'side-out-card-head' },
-            h('div', { class: 'card-title' }, 'References & Release'),
-            !editingContext
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    class: 'btn btn-small',
-                    disabled: st.savingGoalField,
-                    onClick: () => {
-                      contextInput.value = specGoal.context ?? '';
-                      store.setState({ editingContextGoalId: g.id });
-                      setTimeout(() => contextInput.focus?.(), 0);
-                    },
-                  },
-                  String(specGoal.context ?? '').trim() ? 'Edit' : 'Add',
-                )
-              : null,
-          ),
-          editingContext
-            ? h(
-                'div',
-                { class: 'side-out-editor' },
-                contextInput,
-                h(
-                  'div',
-                  { class: 'side-out-editor-actions' },
-                  h('button', { type: 'button', class: 'btn btn-small btn-primary', disabled: st.savingGoalField, onClick: () => void saveGoalContext(g) }, st.savingGoalField ? 'Saving…' : 'Save'),
-                  h('button', { type: 'button', class: 'btn btn-small', disabled: st.savingGoalField, onClick: () => store.setState({ editingContextGoalId: null }) }, 'Cancel'),
-                  h('span', { class: 'faint' }, 'Markdown & links supported · Ctrl+Enter'),
-                ),
-              )
-            : String(specGoal.context ?? '').trim()
-              ? h('div', { class: 'md side-out-refs-body', html: renderMarkdown(specGoal.context) })
-              : h('div', { class: 'faint' }, 'No references or release links yet — add QA links, build URLs, or release notes.'),
-        ),
-        h(
-          'article',
-          { class: 'side-out-card side-out-spec' },
-          h(
-            'div',
-            { class: 'side-out-card-head' },
-            h('div', { class: 'card-title' }, 'Goal Spec & Notes'),
-            !editingSpec
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    class: 'btn btn-small',
-                    disabled: st.savingGoalField,
-                    onClick: () => {
-                      specDoneInput.value = specGoal.doneWhen ?? '';
-                      specRulesInput.value = specGoal.rules ?? '';
-                      store.setState({ editingSpecGoalId: g.id });
-                      setTimeout(() => specDoneInput.focus?.(), 0);
-                    },
-                  },
-                  'Edit spec',
-                )
-              : null,
-          ),
-          editingSpec
-            ? h(
-                'div',
-                { class: 'side-out-editor' },
-                h('label', { class: 'side-out-editor-label' }, 'Done when'),
-                specDoneInput,
-                h('label', { class: 'side-out-editor-label' }, 'Rules'),
-                specRulesInput,
-                h(
-                  'div',
-                  { class: 'side-out-editor-actions' },
-                  h('button', { type: 'button', class: 'btn btn-small btn-primary', disabled: st.savingGoalField, onClick: () => void saveGoalSpec(g) }, st.savingGoalField ? 'Saving…' : 'Save'),
-                  h('button', { type: 'button', class: 'btn btn-small', disabled: st.savingGoalField, onClick: () => store.setState({ editingSpecGoalId: null }) }, 'Cancel'),
-                ),
-              )
-            : h(
-                'div',
-                { class: 'side-out-spec-body' },
-                h('div', { class: 'md', html: renderMarkdown(specGoal.doneWhen || '_Done criteria not set._') }),
-                specGoal.rules ? h('div', { class: 'md', html: renderMarkdown(`**Rules:** ${specGoal.rules}`) }) : null,
-              ),
-          h(
-            'div',
-            { class: 'side-out-note-form' },
-            noteInput,
-            h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => void addGoalNote(noteInput.value) }, 'Add'),
-          ),
-          ...visibleNotes.map((n) => {
-            const editingThisNote = n.id != null && st.editingNoteId === n.id;
-            return h(
-              'div',
-              { class: 'side-out-note' },
-              h(
-                'div',
-                { class: 'side-out-note-head' },
-                h('span', { class: 'faint' }, elapsedLabel(n.at, { ago: true })),
-                n.id != null && !editingThisNote
-                  ? h(
-                      'div',
-                      { class: 'side-out-note-actions' },
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          class: 'side-out-note-btn',
-                          disabled: st.savingGoalField,
-                          onClick: () => {
-                            noteEditInput.value = n.text ?? '';
-                            store.setState({ editingNoteId: n.id });
-                            setTimeout(() => noteEditInput.focus?.(), 0);
-                          },
-                        },
-                        'Edit',
-                      ),
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          class: 'side-out-note-btn is-danger',
-                          disabled: st.savingGoalField,
-                          onClick: () => confirmDeleteNote(g, n),
-                        },
-                        'Delete',
-                      ),
-                    )
-                  : null,
-              ),
-              editingThisNote
-                ? h(
-                    'div',
-                    { class: 'side-out-editor' },
-                    noteEditInput,
-                    h(
-                      'div',
-                      { class: 'side-out-editor-actions' },
-                      h('button', { type: 'button', class: 'btn btn-small btn-primary', disabled: st.savingGoalField, onClick: () => void saveEditedNote(g, n.id) }, st.savingGoalField ? 'Saving…' : 'Save'),
-                      h('button', { type: 'button', class: 'btn btn-small', disabled: st.savingGoalField, onClick: () => store.setState({ editingNoteId: null }) }, 'Cancel'),
-                    ),
-                  )
-                : h('div', { class: 'md side-out-note-body', html: renderMarkdown(String(n.text ?? '')) }),
-            );
-          }),
-          notes.length > 4
-            ? h(
-                'button',
-                {
-                  type: 'button',
-                  class: 'side-out-note-toggle',
-                  onClick: () => store.setState({ showAllNotes: !st.showAllNotes }),
-                },
-                st.showAllNotes
-                  ? 'Show fewer notes'
-                  : `Show all ${notes.length} notes${totalNotes > notes.length ? ` (${totalNotes} total)` : ''}`,
-              )
-            : null,
-        ),
-      ),
-    );
-
-    if (savedFocus?.el?.parentNode && doc?.activeElement !== savedFocus.el) {
-      savedFocus.el.focus?.();
-      if (typeof savedFocus.start === 'number' && typeof savedFocus.end === 'number') {
-        savedFocus.el.setSelectionRange?.(savedFocus.start, savedFocus.end);
-      }
-    }
-
-    mount(
-      regions.rightActivity,
-      h(
-        'section',
-        { class: 'activity' },
-        h('h3', { class: 'activity-title' }, 'Live Activity Stream'),
-        activityItems.length
-          ? h(
-              'ul',
-              { class: 'activity-list' },
-              ...activityItems.map((it) =>
-                h(
-                  'li',
-                  { class: 'activity-item' },
-                  h('span', { class: ['activity-dot', it.tone !== 'emerald' ? `is-${it.tone}` : ''], 'aria-hidden': 'true' }),
-                  h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' } }, it.text),
-                  it.time ? h('span', { class: 'activity-time' }, it.time) : null,
-                ),
-              ),
-            )
-          : h('div', { class: 'faint' }, 'Waiting for activity events…'),
-      ),
-    );
-  };
+  const renderRight = (st) => renderRightView(st, { addGoalNote, answer, confirmDeleteNote, confirmDetachLoop, contextInput, currentGoal, doc, goalAction, goalStatusChip, isResuming, noteEditInput, noteInput, openBatchModalFor, openChatModalForSession, openConfigModalFor, openPauseReviewModalFor, openSession, regions, rightPersistentInputs, saveEditedNote, saveGoalContext, saveGoalSpec, setGoalLoop, specDoneInput, specRulesInput, store, toggleRightPanel });
 
   // ---------- palette (Ctrl+P) ----------
   const openPalette = () => store.setState({ paletteOpen: true, paletteQuery: '', paletteIndex: 0 });
@@ -2517,6 +1351,55 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     );
   };
 
+  // ---------- study cockpit (Relie-Study design; docs/relie-study-migration.md) ----------
+  const setLayout = (layout) => {
+    store.setState({ layout });
+    savePrefs();
+    toast(layout === 'study' ? 'New layout' : 'Classic layout (Ctrl+Shift+L to switch back)');
+  };
+  const study = createStudyCockpit({
+    doc,
+    win,
+    store,
+    actions: {
+      currentGoal: () => currentGoal(),
+      mountSessionChat,
+      showGoalHash: () => {
+        const id = store.getState().selectedGoalId;
+        setHash(id == null ? '#' : `#g=${id}`);
+      },
+      selectGoal: (id) => selectGoal(id),
+      openSession: (id) => openSession(id),
+      openOmnibar: (opts) => openOmnibar(opts),
+      goalAction: (action, goal) => goalAction(action, goal),
+      answer: (approval, allow, always) => answer(approval, allow, always),
+      flowAction: (ref, actionId) => handleFlowAction(ref, actionId),
+      openGateModalFor: (gate) => openGateModalFor(gate),
+      openPlanForReview: (plan, goalId) => openPlanForReview(plan, goalId),
+      openPauseReviewModalFor: (goal, detail) => openPauseReviewModalFor(goal, detail),
+      openBatchModalFor: (opts) => openBatchModalFor(opts),
+      isResuming: (goalId) => isResuming(goalId),
+      toast: (text) => toast(text),
+      setLayout,
+      toggleCollapsed,
+      openSpawnForGoal: (goal, detail) => openSpawnForGoal(goal, detail),
+      toggleRightPanel: () => toggleRightPanel(),
+      openConfigModalFor: (section) => openConfigModalFor(section),
+      openLoopSheet: (step) => openLoopSheet(step),
+      closeSheet: () => closeActiveModal(),
+      toggleTheme: () => {
+        store.setState((p) => ({ theme: p.theme === 'navy' ? 'beige' : 'navy' }));
+        savePrefs();
+      },
+      toggleCompact: () => {
+        store.setState((p) => ({ studyCompact: !p.studyCompact }));
+        savePrefs();
+      },
+    },
+  });
+  study.root.style.display = 'none';
+  root.insertBefore?.(study.root, regions.omni) ?? root.appendChild(study.root);
+
   // ---------- render loop ----------
   const memo = {};
   const changed = (key, ...deps) => {
@@ -2542,22 +1425,56 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     doc?.documentElement?.setAttribute?.('data-theme', st.theme);
     const activeGoalObj = (st.goals ?? []).find((g) => g.id === st.selectedGoalId) ?? null;
 
-    if (changed('header', st.connected, st.error, st.leftOpen, st.rightOpen, st.theme, st.approvals, st.goals, st.sessions, st.selectedGoalId)) {
-      renderHeader(st);
+    // Layout switch: show one of the two cockpits and re-render the newly shown one from scratch.
+    const studyOn = st.layout === 'study';
+    const layoutSwitched = changed('layout', st.layout);
+    if (layoutSwitched) {
+      for (const k of Object.keys(memo)) if (k !== 'layout') delete memo[k];
+      if (!studyOn) study.suspend();
+      (studyOn ? study.composer : root).appendChild(regions.omni);
+      if (shell.style) shell.style.display = studyOn ? 'none' : '';
+      if (study.root.style) study.root.style.display = studyOn ? '' : 'none';
     }
-    if (changed('left', st.goals, st.projects, st.collapsed, st.sessions, st.pins, st.unseen, st.approvals, st.filters, st.leftMode, st.selectedGoalId, st.selectedSessionId, st.leftOpen, st.focus, st.goalDetail)) {
-      renderLeft(st);
+    if (loopSheet && changed('loopSheet', st.selectedGoalId, st.goalDetail, st.loops, st.loopBusy, st.worker, st.resuming)) renderLoopSheet();
+    if (studyOn) {
+      if (changed('study', st.omniOpen, st.collapsed, st.goals, st.sessions, st.approvals, st.pins, st.goalDetail, st.selectedGoalId, st.study, st.theme, st.resuming, st.connected, st.error, st.studyCompact, st.rightOpen)) {
+        study.render(st);
+      }
+      // The outputs panel is the classic right pane, moved into the study drawer while it's open.
+      if (st.rightOpen) {
+        if (rightPane.parentNode !== study.drawer) {
+          study.drawer.appendChild(rightPane);
+          delete memo.right;
+        }
+        if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy, st.worker, st.resuming, st.editingContextGoalId, st.editingSpecGoalId, st.editingNoteId, st.showAllNotes, st.savingGoalField)) {
+          renderRight(st);
+        }
+      }
+    } else {
+      if (rightPane.parentNode !== shell) {
+        shell.insertBefore(rightPane, regions.dock);
+        delete memo.right;
+      }
+      if (changed('header', st.pins, st.filters.project, st.connected, st.error, st.leftOpen, st.rightOpen, st.theme, st.approvals, st.goals, st.sessions, st.selectedGoalId)) {
+        renderHeader(st);
+      }
+      if (changed('left', st.goals, st.projects, st.collapsed, st.sessions, st.pins, st.unseen, st.approvals, st.filters, st.leftMode, st.selectedGoalId, st.selectedSessionId, st.leftOpen, st.focus, st.goalDetail)) {
+        renderLeft(st);
+      }
+      shell.classList?.toggle('right-closed', !st.rightOpen);
+      if (changed('center', st.rightOpen, st.pins, st.selectedGoalId, st.goalDetail, st.approvals, activeGoalObj, st.flowExpanded, st.worker, st.resuming)) {
+        renderCenter(st, { forceFlow: layoutSwitched });
+      }
+      if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy, st.worker, st.resuming, st.editingContextGoalId, st.editingSpecGoalId, st.editingNoteId, st.showAllNotes, st.savingGoalField)) {
+        renderRight(st);
+      }
     }
-    shell.classList?.toggle('right-closed', !st.rightOpen);
-    if (changed('center', st.selectedGoalId, st.goalDetail, st.approvals, activeGoalObj, st.flowExpanded, st.worker, st.resuming)) {
-      renderCenter(st);
-    }
-    if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy, st.worker, st.resuming, st.editingContextGoalId, st.editingSpecGoalId, st.editingNoteId, st.showAllNotes, st.savingGoalField)) {
-      renderRight(st);
-    }
-    if (changed('omni', st.omniOpen, st.draft, st.models, st.loops, st.completionSources, st.omniSending, st.omniError, st.omniMatchIndex, st.omniOpen ? st.goals : null, st.omniOpen ? st.projects : null, st.selectedGoalId)) {
+    if (changed('omni', st.omniParents, st.omniParentId, st.omniOpen, st.draft, st.models, st.loops, st.completionSources, st.omniSending, st.omniError, st.omniMatchIndex, st.omniOpen ? st.goals : null, st.omniOpen ? st.projects : null, st.selectedGoalId)) {
       omnibar.render({
         open: st.omniOpen,
+        inline: studyOn,
+        parents: st.omniParents,
+        parentId: st.omniParentId,
         draft: st.draft,
         goals: st.goals,
         projects: knownProjects(st),
@@ -2589,6 +1506,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   };
 
   const onKeyDown = (e) => {
+    if (e.key === 'Enter' && e.target?.closest?.('button, select')) return;
     if (goalMenuOpen && e.key === 'Escape') {
       setGoalMenuOpen(false);
       return;
@@ -2599,6 +1517,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const key = String(e.key ?? '');
     const lower = key.toLowerCase();
     if (e.defaultPrevented) return;
+    if (ctrl && e.shiftKey && lower === 'l') {
+      e.preventDefault();
+      setLayout(st.layout === 'study' ? 'classic' : 'study');
+      return;
+    }
+    if (st.layout === 'study' && study.handleKey(e)) return;
     if (ctrl && (lower === 'p' || (lower === 'k' && e.shiftKey))) {
       e.preventDefault();
       if (st.paletteOpen) store.setState({ paletteOpen: false });
@@ -2656,6 +1580,15 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
     if (isEditableTarget(e.target) || ctrl || e.altKey) return;
 
+    if (lower === 'f' && !e.shiftKey) {
+      e.preventDefault();
+      regions.dock.deck?.focus();
+      return;
+    }
+    if (key === 's' && !st.leftOpen) {
+      regions.dock.deck?.cycle();
+      return;
+    }
     if (key === '/') {
       e.preventDefault();
       store.setState({ focus: 'left', leftOpen: true });
@@ -2663,7 +1596,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       return;
     }
     if (key === 'm') {
-      store.setState({ leftMode: st.leftMode === 'goals' ? 'sessions' : 'goals' });
+      store.setState({ leftOpen: true, leftMode: st.leftMode === 'goals' ? 'sessions' : 'goals' });
       savePrefs();
       return;
     }
@@ -2777,6 +1710,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     closeActiveModal();
     flowInstance?.destroy?.();
     flowInstance = null;
+    study.destroy();
     win?.removeEventListener?.('keydown', onKeyDown);
     doc?.removeEventListener?.('pointerdown', onDocPointerDown);
     store.disconnect();
@@ -2784,5 +1718,5 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
 }
 
 if (typeof globalThis.document !== 'undefined' && globalThis.document.getElementById?.('app')) {
-  createApp({ root: globalThis.document.getElementById('app') });
+  createApp({ root: globalThis.document.getElementById('app'), defaultLayout: 'study' });
 }

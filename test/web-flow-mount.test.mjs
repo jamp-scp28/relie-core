@@ -493,7 +493,7 @@ describe('web/public/components/flow.mjs', () => {
     assert.equal(typeof OrchestratorNode, 'function');
   });
 
-  it('mounts vendored React Flow with OrchestratorNode, handles, badge, progress, Background, and Controls', async () => {
+  it('mounts vendored React Flow with OrchestratorNode, handles, badge, progress and Background, without zoom Controls', async () => {
     const host = shim.doc.createElement('div');
     shim.doc.body.appendChild(host);
     let flow;
@@ -503,57 +503,46 @@ describe('web/public/components/flow.mjs', () => {
       const allKinds = Object.keys(KIND_STYLES);
       flow = mountFlow(host, {
         nodes: allKinds.map((kind, idx) => ({
-          id: `k-${kind}`,
+          id: kind === 'orchestrator' ? 'main' : `k-${kind}`,
           position: { x: idx * 20, y: idx * 80 },
           data: {
             kind,
+            ref: kind.startsWith('batch') ? { type:'batch', id:idx } : { type:'session', id:idx },
             title: `Title ${kind}`,
             subtitle: `Sub ${kind}`,
             badge: kind === 'side_session' ? undefined : `Badge ${kind}`,
-            progress: kind === 'orchestrator' ? 74 : kind === 'session_done' ? 120 : kind === 'session_pending' ? 0 : undefined,
+            progress: kind === 'batch_approved' ? 74 : kind === 'session_done' ? 120 : kind === 'session_pending' ? 0 : undefined,
           },
         })),
         edges: [
-          { id: 'e-main-side', source: 'k-orchestrator', target: 'k-side_session', kind: 'side_session', label: 'side-question' },
+          { id: 'e-main-side', source: 'main', target: 'k-side_session', kind: 'side_session', label: 'side-question' },
         ],
       });
       await flush();
 
-      const renderedNodes = host.querySelectorAll('.flow-node');
-      assert.equal(renderedNodes.length, allKinds.length);
-
-      const mainEl = host.querySelector('[data-node-id="k-orchestrator"]');
-      assert.ok(mainEl);
-      assert.ok(mainEl.style.border.includes('#8B5CF6'));
-      assert.equal(mainEl.querySelector('.flow-node-title').textContent, 'Title orchestrator');
-      assert.equal(mainEl.querySelector('.flow-node-subtitle').textContent, 'Sub orchestrator');
-      assert.equal(mainEl.querySelector('.flow-node-badge').textContent, 'Badge orchestrator');
-      assert.equal(mainEl.querySelector('.flow-node-hint'), null);
-      assert.equal(mainEl.querySelector('.flow-node-open').textContent, 'Open', 'cards show an Open affordance');
-      assert.ok(mainEl.className.includes('is-lg'), 'root card uses the large size');
-      assert.ok(host.querySelector('[data-node-id="k-batch_approved"]').className.includes('is-md'));
-      assert.ok(host.querySelector('[data-node-id="k-session_done"]').className.includes('is-sm'));
-      assert.equal(mainEl.querySelector('.flow-node-progress-bar').style.width, '74%');
-      assert.equal(mainEl.querySelector('.flow-node-icon').getAttribute('data-icon'), 'memory');
-      // 4 handles (2 target + 2 source)
-      assert.equal(mainEl.querySelectorAll('.react-flow__handle').length, 4);
-
-      assert.equal(host.querySelector('[data-node-id="k-session_done"] .flow-node-progress-bar').style.width, '100%');
-      assert.equal(host.querySelector('[data-node-id="k-session_pending"] .flow-node-progress-bar').style.width, '0%');
-
-      const sideEl = host.querySelector('[data-node-id="k-side_session"]');
-      assert.ok(sideEl.style.border.includes('dashed'));
-      assert.equal(sideEl.querySelector('.flow-node-badge'), null);
-      assert.equal(sideEl.querySelector('.flow-node-progress'), null);
-
-      // Dot background & Controls rendered, attribution hidden via proOptions
+      for (const kind of allKinds) {
+        assert.ok(host.querySelector('[data-node-kind="'+kind+'"]'), kind);
+      }
+      const mainEl = host.querySelector('[data-node-id="main"]');
+      assert.equal(mainEl.querySelector('.nucleus').getAttribute('src'), './icons/logo.svg');
+      assert.equal(mainEl.getAttribute('role'), 'button');
+      assert.match(mainEl.getAttribute('aria-label'), /Chat with Title orchestrator/);
+      assert.match(mainEl.textContent, /Main session/);
+      assert.equal(mainEl.querySelector('.flow-node-open'), null);
+      assert.equal(mainEl.querySelectorAll('.react-flow__handle').length, 6);
+      const batch = host.querySelector('[data-node-id="k-batch_approved"]');
+      assert.ok(batch.classList.contains('cluster'));
+      assert.match(batch.querySelector('.batch-heading').textContent, /Batch #/);
+      assert.equal(batch.querySelector('.batch-bar i').style.width, '74%');
+      assert.match(batch.textContent, /Sub batch_approved/);
+      assert.match(batch.textContent, /Badge batch_approved/);
+      assert.match(host.querySelector('[data-node-id="k-side_session"]').textContent, /Side session/);
+      assert.ok(host.querySelector('.standalone'));
       assert.ok(host.querySelector('.react-flow__background'));
-      assert.ok(host.querySelector('.react-flow__controls'));
-      assert.ok(host.querySelector('.flow-minimap-card'), 'minimap card rendered');
-      assert.match(host.querySelector('.flow-minimap-head').textContent, /Minimap • 10 nodes/);
-      const tierLabels = host.querySelectorAll('.flow-tier-label');
-      assert.ok(tierLabels.length >= 2, 'one level label per row');
-      assert.match(tierLabels[0].textContent, /^L1 • Root$/);
+      // Zoom controls were replaced by the floating canvas toolbar (center.mjs).
+      assert.equal(host.querySelector('.react-flow__controls'), null);
+      assert.equal(host.querySelector('.flow-minimap-card'), null);
+      assert.equal(host.querySelector('.flow-tier-label'), null);
       assert.equal(host.querySelector('.react-flow__attribution'), null);
     } finally {
       flow?.destroy();
@@ -649,7 +638,7 @@ describe('web/public/components/flow.mjs', () => {
       });
       await flush();
 
-      assert.equal(host.querySelectorAll('.flow-node').length, 1);
+      assert.equal(host.querySelectorAll('.node-body').length, 1);
       assert.equal(host.querySelector('.flow-expanded-backdrop'), null);
 
       // Expand modal opens
@@ -659,7 +648,7 @@ describe('web/public/components/flow.mjs', () => {
       assert.ok(modal);
       assert.equal(modal.querySelector('.flow-expanded-title').textContent, 'Orchestration Pipeline — Full Graph');
       assert.ok(modal.querySelector('.flow-canvas.is-expanded'));
-      assert.equal(host.querySelectorAll('.flow-node').length, 2);
+      assert.equal(host.querySelectorAll('.node-body').length, 2);
 
       // Clicking modal body keeps it open; clicking backdrop closes it
       modal.querySelector('.flow-expanded-modal').click();
@@ -694,8 +683,8 @@ describe('web/public/components/flow.mjs', () => {
         edges: [{ id: 'e-u', source: 'n1', target: 'n2', kind: 'independent' }],
       });
       await flush();
-      assert.equal(host.querySelectorAll('.flow-node').length, 2);
-      assert.equal(host.querySelector('[data-node-id="n1"] .flow-node-title').textContent, 'Updated Node');
+      assert.equal(host.querySelectorAll('.node-body').length, 2);
+      assert.equal(host.querySelector('[data-node-id="n1"] strong').textContent, 'Updated Node');
 
       // destroy() unmounts cleanly and is idempotent
       flow.destroy();
