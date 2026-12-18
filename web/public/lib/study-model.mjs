@@ -69,7 +69,8 @@ export function pickBatch(detail) {
 }
 
 /**
- * Loop track for the ruler: `{ kind: 'loop'|'waves'|'none', name, stages:[{key,title,state,refs}], step }`.
+ * Loop track for the bottom range: `{ kind: 'loop'|'none', name, stages:[{key,title,state,refs}], step }`.
+ * Only a goal's loop ledger counts here; batches (and their waves) belong to the main session map.
  * `step` is the index of the active stage (the last one when everything is done).
  */
 export function loopTrack(goal, detail) {
@@ -79,18 +80,6 @@ export function loopTrack(goal, detail) {
     const stages = ledger.map((s, i) => ({ key: s.key ?? `step-${i}`, title: s.title || s.key || `Step ${i + 1}`, state: itemState(s.status === 'pending' ? 'queued' : s.status), refs: s.refs ?? {} }));
     const firstOpen = stages.findIndex((s) => s.state !== 'done');
     return { kind: 'loop', name: d.loop.name ?? 'loop', stages, step: firstOpen === -1 ? stages.length - 1 : firstOpen, paused: Boolean(d.loop.state?.paused) };
-  }
-  const batch = pickBatch(d);
-  const waves = [...new Set((batch?.tasks ?? []).map((t) => Number(t.wave) || 1))].sort((a, b) => a - b);
-  if (waves.length) {
-    const stages = waves.map((w) => {
-      const tasks = batch.tasks.filter((t) => (Number(t.wave) || 1) === w);
-      const states = tasks.map((t) => itemState(t.status));
-      const state = states.every((s) => s === 'done') ? 'done' : states.find((s) => s === 'blocked' || s === 'review') ?? (states.includes('running') ? 'running' : 'queued');
-      return { key: `wave-${w}`, title: `Wave ${w}`, state, wave: w, refs: {} };
-    });
-    const firstOpen = stages.findIndex((s) => s.state !== 'done');
-    return { kind: 'waves', name: batch.title ?? `Batch ${batch.id}`, stages, step: firstOpen === -1 ? stages.length - 1 : firstOpen, paused: false };
   }
   return { kind: 'none', name: null, stages: [], step: 0, paused: false };
 }
@@ -180,9 +169,19 @@ export function goalMap(goal, detail, { approvals = [], now = Date.now() } = {})
   return { main, mainBranch, batch, plan, branches, others, source, done, total: branches.length, sessionCount: sessions.length };
 }
 
+/** Batch waves on the map: `{ total, current }` (current = first wave with unfinished work, else the last). */
+export function batchWaves(map) {
+  const waves = [...new Set(map.branches.map((b) => b.wave).filter(Boolean))].sort((x, y) => x - y);
+  const open = waves.find((w) => map.branches.some((b) => b.wave === w && b.state !== 'done'));
+  return { total: waves.length, current: open ?? waves.at(-1) ?? 0 };
+}
+
 /** "Batch 30 / 3 of 5 done", "Plan / 3 tasks", "4 sessions" … the line under the core. */
 export function mapSummary(map) {
-  if (map.source === 'batch') return `Batch ${map.batch.id}   /   ${map.done} of ${map.total} done`;
+  if (map.source === 'batch') {
+    const w = batchWaves(map);
+    return `Batch ${map.batch.id}   /   ${w.total > 1 ? `wave ${w.current} of ${w.total}   /   ` : ''}${map.done} of ${map.total} done`;
+  }
   if (map.source === 'plan') return `Batch plan   /   ${map.total} task${map.total === 1 ? '' : 's'} to launch`;
   if (!map.sessionCount) return 'No sessions yet';
   const running = [map.mainBranch, ...map.branches, ...map.others].filter((b) => b?.state === 'running').length;

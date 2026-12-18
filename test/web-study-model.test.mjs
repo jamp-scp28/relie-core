@@ -7,6 +7,7 @@ import {
   loopTrack,
   goalMap,
   mapSummary,
+  batchWaves,
   decisions,
   stripGoals,
   indexRows,
@@ -46,17 +47,16 @@ describe('web/public/lib/study-model.mjs', () => {
     assert.equal(goalStateLabel({ status: 'dropped' }, 'done'), 'Dropped');
   });
 
-  it('builds the loop track from the ledger, falling back to batch waves', () => {
+  it('builds the loop track from the loop ledger only (batches stay on the map)', () => {
     const goal = { id: 1 };
     const loop = { name: 'ship', state: {}, ledger: [{ key: 'a', title: 'Plan', status: 'done' }, { key: 'x', title: 'Old', status: 'done', retired: true }, { key: 'b', title: 'Build', status: 'running' }, { key: 'c', title: 'Ship', status: 'pending' }] };
     const t = loopTrack(goal, { goal, loop });
     assert.equal(t.kind, 'loop');
     assert.deepEqual(t.stages.map((s) => `${s.title}:${s.state}`), ['Plan:done', 'Build:running', 'Ship:queued']);
     assert.equal(t.step, 1);
-    const waves = loopTrack(goal, { goal, batches: [{ id: 3, status: 'running', tasks: [task(1, 1, 'done'), task(2, 2, 'failed'), task(3, 3, 'queued')] }] });
-    assert.equal(waves.kind, 'waves');
-    assert.deepEqual(waves.stages.map((s) => s.state), ['done', 'blocked', 'queued']);
-    assert.equal(waves.step, 1);
+    const batchOnly = loopTrack(goal, { goal, batches: [{ id: 3, status: 'running', tasks: [task(1, 1, 'done'), task(2, 2, 'failed')] }] });
+    assert.equal(batchOnly.kind, 'none', 'a batch is not a loop');
+    assert.deepEqual(batchOnly.stages, []);
     assert.equal(loopTrack(goal, { goal }).kind, 'none');
   });
 
@@ -74,7 +74,8 @@ describe('web/public/lib/study-model.mjs', () => {
     assert.equal(map.branches[1].desc, 'Allow Bash?');
     assert.equal(map.branches[2].desc, 'Waiting for wave 2');
     assert.equal(map.branches[2].kind, 'Task');
-    assert.equal(mapSummary(map), 'Batch 30   /   1 of 3 done');
+    assert.deepEqual(batchWaves(map), { total: 3, current: 2 });
+    assert.equal(mapSummary(map), 'Batch 30   /   wave 2 of 3   /   1 of 3 done');
     const empty = goalMap(goal, { goal, sessions: [] });
     assert.equal(empty.main, null);
     assert.equal(mapSummary(empty), 'No sessions yet');

@@ -72,6 +72,8 @@ export function mapView(K, vm) {
       const name = K.fit(b.name, maxW, size, att ? 700 : 400, -0.55);
       const descSize = att ? 19 : 17;
       const desc = K.fit(b.desc, maxW - 30, descSize, 400, -0.16);
+      // Batch tasks carry their wave, so the batch structure reads on the map itself.
+      if (b.wave) viz += K.mono(tx, ty - 27, `WAVE ${pad(b.wave)}`, 12, att || st === 'running' ? col : P.dim, anch, 0.8);
       viz += K.t(tx, ty, name, size, P.ink, att ? 700 : 400, anch, -0.55) + K.t(tx, ty + 29, desc, descSize, att || st === 'running' ? col : P.muted, 400, anch, -0.16);
       const dw = K.measure(desc, descSize, 400, -0.16);
       if (st === 'done') viz += K.check(left ? tx + 14 : tx - 13, ty + 23, P.check, 0.65);
@@ -294,7 +296,7 @@ function stageMark(K, x, y, tone, col) {
  */
 export function loopRange(K, vm) {
   const { P } = K;
-  const { stages, step, kind, name } = vm.track;
+  const { stages, step, name } = vm.track;
   let s = '';
   if (!stages.length) {
     s += `<g opacity=".5">${K.landscape(800, 739, 1500, 22, false, 0, P.peak)}</g>`;
@@ -307,7 +309,7 @@ export function loopRange(K, vm) {
   const X = (i) => 800 + (i - (N - 1) / 2) * gap;
   const allDone = stages.every((st) => st.state === 'done');
   const doneCount = stages.filter((st) => st.state === 'done').length;
-  const head = kind === 'loop' ? `LOOP   /   ${String(name ?? '').toUpperCase()}` : `${String(name ?? 'BATCH').toUpperCase()}   /   WAVES`;
+  const head = `LOOP   /   ${String(name ?? '').toUpperCase()}`;
   s += K.mono(48, 652, K.fit(head, 700, 13, 400, 0.6, true), 13, P.muted) + K.mono(1552, 652, allDone ? 'COMPLETE' : `${doneCount} OF ${N} DONE`, 13, allDone ? P.done : P.muted, 'end');
   // peaks: draw inactive first so the active one sits on top
   const order = stages.map((st, i) => i).sort((a, b) => (a === step && !allDone ? 1 : 0) - (b === step && !allDone ? 1 : 0));

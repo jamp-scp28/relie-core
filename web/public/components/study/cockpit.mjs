@@ -89,12 +89,9 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     let listRows = all;
     if (phase >= 0) {
       const stage = track.stages[phase];
-      if (track.kind === 'waves') listRows = all.filter((b) => b.wave === stage.wave);
-      else {
-        const ss = new Set((stage.refs?.sessions ?? []).map(String));
-        const bs = new Set((stage.refs?.batches ?? []).map(String));
-        listRows = all.filter((b) => ss.has(String(b.sessionId)) || bs.has(String(b.batchId)));
-      }
+      const ss = new Set((stage.refs?.sessions ?? []).map(String));
+      const bs = new Set((stage.refs?.batches ?? []).map(String));
+      listRows = all.filter((b) => ss.has(String(b.sessionId)) || bs.has(String(b.batchId)));
     }
     const rows = view === 'index' ? indexRows({ goals: st.goals ?? [], approvals: st.approvals ?? [], sessions: st.sessions ?? [], detail }, u.query) : [];
     const height = win?.innerHeight ?? 900;
