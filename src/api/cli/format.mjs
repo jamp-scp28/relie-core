@@ -532,15 +532,21 @@ export function formatResult(result, { json = false } = {}) {
       const agyVal = data.agyPermissionMode
         ? data.agyPermissionMode
         : `inherit (${data.effectiveAgyPermissionMode})`;
+      const codexVal = data.codexPermissionMode
+        ? data.codexPermissionMode
+        : `inherit (${data.effectiveCodexPermissionMode ?? data.permissionMode})`;
       const workerVal = data.workerPermissionMode
         ? data.workerPermissionMode
         : `inherit (${data.effectiveWorkerPermissionMode})`;
       const lines = [
         `permissionMode: ${data.permissionMode}`,
         `agyPermissionMode: ${agyVal}`,
+        `codexPermissionMode: ${codexVal}`,
         `workerPermissionMode: ${workerVal}`,
         `claudeModel: ${data.claudeModel || '(CLI default)'}`,
         `agyModel: ${data.agyModel || '(CLI default)'}`,
+        `codexModel: ${data.codexModel || '(CLI default)'}`,
+        `codexReasoningEffort: ${data.codexReasoningEffort || '(CLI default)'}`,
       ];
       return kind === 'settings:set'
         ? `Updated settings:\n${lines.map((l) => `  ${l}`).join('\n')}`

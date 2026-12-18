@@ -783,7 +783,7 @@ export function renderBatchView({
  * Returns `{ state, intent }` where `intent` describes batch or task actions.
  */
 /** Engines `E` cycles through in the Batch Detail view ('' = each task's own engine). */
-export const RELAUNCH_ENGINES = Object.freeze(['', 'claude', 'agy', 'deepseek']);
+export const RELAUNCH_ENGINES = Object.freeze(['', 'claude', 'agy', 'codex', 'deepseek']);
 
 export function batchViewKey(state = {}, key) {
   const batch = state?.batch ?? null;

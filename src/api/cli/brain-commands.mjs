@@ -1,5 +1,5 @@
 /**
- * CLI handlers for `relie brain ...` and `relie hook --engine <claude|agy>`.
+ * CLI handlers for `relie brain ...` and `relie hook --engine <claude|agy|codex>`.
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -11,7 +11,7 @@ import {
   runBrainHook,
 } from '../../app/brain.mjs';
 import { getSession, getTurns } from '../../infra/db/sessions.mjs';
-import { buildDistillPrompt } from '../../domain/brain/hooks.mjs';
+import { buildDistillPrompt, normalizeHookEngine } from '../../domain/brain/hooks.mjs';
 import {
   addBrainCase,
   addBrainItem,
@@ -437,13 +437,13 @@ export async function handleBrain(db, positionals, values, json, ctx = {}) {
 }
 
 /**
- * Unified hook command for Claude Code and Antigravity CLI (`agy`):
- *   `relie hook --engine claude|agy`
+ * Unified hook command for Claude Code, Antigravity CLI (`agy`), and OpenAI Codex CLI (`codex`):
+ *   `relie hook --engine claude|agy|codex`
  * Reads JSON payload from stdin, runs PRE/GATE/POST brain logic, writes engine JSON to stdout.
  * Always fails open.
  */
 export async function handleHook(db, _positionals, values, _json, ctx = {}) {
-  const engine = String(values.engine || 'claude').trim().toLowerCase() === 'agy' ? 'agy' : 'claude';
+  const engine = normalizeHookEngine(values.engine || 'claude');
   const rawText = await readStdinText(ctx);
   let parsed = {};
   if (rawText.trim()) {

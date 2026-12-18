@@ -13,11 +13,11 @@
 import { h } from '../../lib/h.mjs';
 import { sessionTitle, svgIcon } from '../cockpit/shared.mjs';
 import { renderApprovalCard } from '../approval-card.mjs';
-import { createGoalRail, projectGroups } from './goals.mjs';
+import { createGoalRail } from './goals.mjs';
 import { createChatPanel } from './chat-panel.mjs';
-import { makeKit, readPalette } from './svg.mjs';
-import { renderFrame, renderLoopBar, LIST_PAGE } from './views.mjs';
-import { attentionGoals, decisions, goalMap, goalState, goalStateLabel, isWaiting, loopTrack } from '../../lib/study-model.mjs';
+import { makeKit, readPalette, syncMotion } from './svg.mjs';
+import { renderFrame, renderLoopBar, LIST_PAGE, STAGES_PER_PAGE } from './views.mjs';
+import { attentionGoals, decisions, goalMap, goalState, goalStateLabel, isWaiting, loopTrack, recentBranches } from '../../lib/study-model.mjs';
 
 export const STUDY_DEFAULT = Object.freeze({ view: 'map', node: null, wave: null, phase: -1, choice: 0, decision: 0, list: 0 });
 const VIEWS = [['map', 'Map', 'home', 'Esc'], ['chat', 'Chat', 'chat', ''], ['batch', 'Batch', 'batch-view', 'B']];
@@ -60,6 +60,8 @@ export function createStudyCockpit({ doc, win, store, actions }) {
   let kitKey = '';
   let lastVm = null;
   let lastView = null;
+  let lastArt = null, lastLoop = null;
+  let stageStart = 0;
   let lastHeight = 840;
 
   // ------------------------------------------------------------ pan & zoom (the drawing only; loop and goals stay put)
@@ -82,6 +84,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     return { x: vb.x + (clientX - r.left) * k, y: vb.y + (clientY - r.top) * k };
   };
   function applyPan() {
+    lastArt = null;
     art.querySelector('.study-pan')?.setAttribute('transform', `translate(${pan.x} ${pan.y}) scale(${pan.s})`);
     recenter.hidden = pan.x === 0 && pan.y === 0 && pan.s === 1;
   }
@@ -143,8 +146,10 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     const map = goalMap(goal, detail, { approvals: st.approvals ?? [] });
     const decs = goal ? decisions(goal, detail, args) : [];
     const track = loopTrack(goal, detail);
-    const projects = projectGroups(st);
-    const strip = projects.flatMap((p) => st.collapsed?.includes('study-project:' + p.name) ? [] : p.rows);
+    if (lastVm?.goal?.id !== goal?.id || lastVm?.track.name !== track.name ||
+        lastVm?.track.step !== track.step || stageStart >= track.stages.length) {
+      stageStart = Math.floor(track.step / STAGES_PER_PAGE) * STAGES_PER_PAGE;
+    }
     const need = attentionGoals({ goals: st.goals ?? [], approvals: st.approvals ?? [], sessions: st.sessions ?? [], detail });
     const mainB = map.mainBranch ? { ...map.mainBranch, kind: 'Main' } : null;
     const all = [mainB, ...map.branches, ...map.others].filter(Boolean);
@@ -160,7 +165,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     const phase = view === 'batch' && u.phase >= 0 && u.phase < track.stages.length ? u.phase : -1;
     const group = view === 'batch' && phase < 0 ? map.groups.find((b) => b.key === u.node) : null;
     const wave = group?.waves.find((w) => w.wave === u.wave);
-    let listRows = wave?.rows ?? group?.children ?? all;
+    let listRows = wave?.rows ?? group?.children ?? recentBranches(all);
     if (phase >= 0) {
       const stage = track.stages[phase];
       const ss = new Set((stage.refs?.sessions ?? []).map(String));
@@ -169,7 +174,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     }
     const height = win?.innerHeight ?? 900;
     return {
-      goal, detail, state, stateLabel: goal ? goalStateLabel(goal, state) : '', map, decisions: decs, track, projects, strip, need, group, wave,
+      goal, detail, state, stateLabel: goal ? goalStateLabel(goal, state) : '', map, decisions: decs, track, stageStart, need, group, wave,
       needCount: need.length, selectedId: st.selectedGoalId, view, branch, phase, all, listRows, listOffset: u.list, findBranch,
       control: loopControl(goal, state, decs, track),
       compact: Boolean(st.studyCompact) || height < 700,
@@ -211,6 +216,10 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     // Moving somewhere else closes an open sheet (batch, gate, pause, loop).
     if (sheet.childElementCount && /^(home|chat|batch-view|main|go:|node:|group:|new-session|new$|index|find)/.test(d)) actions.closeSheet();
     if (d === 'loop' || d === 'attach-loop') return actions.openLoopSheet();
+    if (d === 'stages-prev' || d === 'stages-next') {
+      stageStart += d === 'stages-prev' ? -STAGES_PER_PAGE : STAGES_PER_PAGE;
+      return render();
+    }
     if ((m = /^stage(\d+)$/.exec(d))) return actions.openLoopSheet(Number(m[1]));
     if (d.startsWith('group:')) {
       const [, id, wave] = d.split(':');
@@ -305,6 +314,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     const lower = key.toLowerCase();
     const ctrl = e.ctrlKey || e.metaKey;
     if (ctrl && lower === 'p' && !e.shiftKey) { e.preventDefault(); rail.toggleSearch(); return true; }
+    if (e.target?.closest?.('.sg-menu, .sl-reader')) return true;
     if (rail.root.contains(e.target) && isEditable(e.target)) return false;
     if (vm.view === 'chat' && chat.handleKey(e)) return true;
     if (key === ' ' && e.target?.closest?.('button')) return true;
@@ -319,7 +329,8 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     if ((key === 'Enter' || key === ' ') && focused && (art.contains(focused) || loopBar.contains(focused))) { e.preventDefault(); act(focused.getAttribute('data-do')); return true; }
     if (lower === 'n') { e.preventDefault(); act('new-session'); return true; }
     if (key === '/') { e.preventDefault(); act('index'); return true; }
-    if (/^[1-9]$/.test(key)) { const x = vm.strip[Number(key) - 1]; if (x) act(`go:${x.goal.id}`); return true; }
+    const strip = rail.visible;
+    if (/^[1-9]$/.test(key)) { const x = strip[Number(key) - 1]; if (x) act(`go:${x.goal.id}`); return true; }
     if (key === ' ') { e.preventDefault(); act(vm.control.do); return true; }
     if (vm.view === 'batch') {
       if (key === 'ArrowDown' || key === 'j') { act('list-next'); return true; }
@@ -327,10 +338,10 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     }
     if (key === 'b') { act('main'); return true; }
     if (key === '0' && canPan()) { resetPan(); return true; }
-    if (['ArrowLeft', 'ArrowRight', 'h', 'l', 'j', 'k', 'ArrowDown', 'ArrowUp'].includes(key) && vm.strip.length) {
-      const at = vm.strip.findIndex((x) => x.goal.id === st.selectedGoalId);
+    if (['ArrowLeft', 'ArrowRight', 'h', 'l', 'j', 'k', 'ArrowDown', 'ArrowUp'].includes(key) && strip.length) {
+      const at = strip.findIndex((x) => x.goal.id === st.selectedGoalId);
       const dir = ['ArrowLeft', 'h', 'k', 'ArrowUp'].includes(key) ? -1 : 1;
-      const next = vm.strip[(at + dir + vm.strip.length) % vm.strip.length];
+      const next = at < 0 ? strip.at(dir < 0 ? -1 : 0) : strip[(at + dir + strip.length) % strip.length];
       e.preventDefault();
       act(`go:${next.goal.id}`);
       return true;
@@ -456,9 +467,18 @@ export function createStudyCockpit({ doc, win, store, actions }) {
           !closed ? item('Drop goal', 'drop', 'is-danger') : null)));
     }
     const label = g ? [g.project, 'Goal #' + g.id, vm.view === 'map' && g.autopilot && 'Autopilot'].filter(Boolean).join('  /  ') : 'Relie';
+    const latest = vm.view === 'map' && vm.map.latest;
+    const origin = latest && (latest.kind === 'Batch' ? 'Batch #' + latest.batchId :
+      latest === vm.map.mainBranch ? 'Main session' : 'Session');
+    const jump = latest && h('button', { type: 'button', class: 'study-latest',
+      title: [origin, latest.name, new Date(latest.activityAt).toLocaleString()].join(' · '),
+      onClick: () => act(latest.kind === 'Batch' ? 'group:' + latest.batchId : 'node:' + latest.key) },
+      h('small', null, 'Latest activity  /  ' + latest.age),
+      h('strong', null, origin + ' · ' + latest.name));
     toolbar.replaceChildren(
-      h('button', { type: 'button', class: 'study-heading', title: g ? g.title + ' (Ctrl P finds another goal)' : 'Find a goal (Ctrl P)', onClick: () => act('find') },
-        h('small', null, label), h('strong', null, g?.title || 'Choose a goal')),
+      h('div', { class: 'study-headings' }, jump,
+        h('button', { type: 'button', class: 'study-heading', title: g ? g.title + ' (Ctrl P finds another goal)' : 'Find a goal (Ctrl P)', onClick: () => act('find') },
+          h('small', null, label), h('strong', null, g?.title || 'Choose a goal'))),
       h('div', { class: 'study-toolbar-row' }, ...items));
     toolbar.hidden = Boolean(st.omniOpen);
   }
@@ -467,7 +487,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     const vm = model(st);
     lastVm = vm;
     const K = kitFor();
-    rail.render(st, vm.projects, K, { compact: vm.compact, onMap: vm.view === 'map' });
+    rail.render(st, K, { compact: vm.compact, onMap: vm.view === 'map' });
     root.classList.toggle('is-composing', Boolean(st.omniOpen));
     root.classList.toggle('on-map', vm.view === 'map');
     const inChat = vm.view === 'chat';
@@ -481,6 +501,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     if (inChat) {
       // The two maps share SVG gradient IDs. Only one set may exist in the document.
       if (lastView !== 'chat') art.replaceChildren();
+      lastArt = lastLoop = null;
       loopBar.hidden = true;
       loopBar.replaceChildren();
       lastView = 'chat';
@@ -496,10 +517,17 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     root.classList.toggle('can-pan', PAN_VIEWS.has(vm.view));
     const { svg, height } = renderFrame(K, vm, canvasBox());
     const prevFocus = doc?.activeElement?.closest?.('[data-do]')?.getAttribute?.('data-do');
-    art.innerHTML = svg;
+    if (svg !== lastArt) {
+      art.innerHTML = lastArt = svg;
+    }
     const loopSvg = renderLoopBar(K, vm);
     loopBar.hidden = !loopSvg;
-    loopBar.innerHTML = loopSvg;
+    if (loopSvg !== lastLoop) {
+      loopBar.innerHTML = lastLoop = loopSvg;
+    }
+    // Closing a sheet or composer can restart CSS animations even when the markup is identical.
+    syncMotion(art);
+    syncMotion(loopBar);
     if (prevFocus && art.contains(doc.activeElement) === false && loopBar.contains(doc.activeElement) === false) {
       const el = [...art.querySelectorAll('[data-do]'), ...loopBar.querySelectorAll('[data-do]')].find((x) => x.getAttribute('data-do') === prevFocus);
       el?.focus?.({ preventScroll: true });

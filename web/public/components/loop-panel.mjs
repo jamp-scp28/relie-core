@@ -101,13 +101,13 @@ function renderSubtasks(h, subtasks) {
   );
 }
 
-function renderNotes(h, notes) {
+function renderNotes(h, notes, limit = 5) {
   const items = list(notes);
   if (!items.length) return null;
   return h(
     'ul',
     { class: 'loop-panel-notes' },
-    items.slice(-5).map((note) => h('li', null, note)),
+    items.slice(-limit).map((note) => h('li', null, note)),
   );
 }
 
@@ -270,9 +270,73 @@ function renderSegments(h, ledger, active, pct) {
   );
 }
 
+// Study's full-width sheet keeps the outline and the selected step independently scrollable.
+// The narrower outputs panel below still uses its inline checklist.
+function renderReader(h, { reader, ledger, active, phase, actions, checkpoint, banner, activity, handlers }) {
+  const live = ledger.filter((s) => !s.retired);
+  const steps = [...live, ...ledger.filter((s) => s.retired)];
+  const current = phase === 'closed' || phase === 'finished' ? null : ledger[active];
+  const selected = steps.find((s) => s.key === reader.key) ?? current ?? live.at(-1) ?? steps[0];
+  const index = steps.indexOf(selected);
+  const { done, total } = ledgerCounts(ledger);
+  const status = (s) => s.retired ? 'Retired' : s === current && phase === 'paused' ? 'Paused'
+    : s === current && s.status === 'pending' ? 'Next' : (s.status || 'pending').replaceAll('_', ' ');
+  const number = (i) => String(i + 1).padStart(2, '0');
+  const name = (s) => s.title || s.key;
+  const select = (i) => { if (steps[i]) reader.onSelect(steps[i].key); };
+  const row = (s, i) => h('button', {
+    type: 'button', class: ['sl-step', 'is-' + s.status, s === current && 'is-current'],
+    'aria-current': s === selected ? 'step' : null,
+    'aria-label': [s.retired ? 'Retired' : 'Step ' + (i + 1), name(s), status(s)].join(', '),
+    onClick: () => select(i),
+    onKeyDown: (e) => {
+      const target = { ArrowUp: i - 1, ArrowDown: i + 1, Home: 0, End: steps.length - 1 }[e.key];
+      if (target == null) return;
+      e.preventDefault();
+      select(target);
+    },
+  }, h('span', { class: 'sl-number' }, s.retired ? '–' : number(i)),
+    h('span', null, name(s)), h('span', { class: 'sl-mark', 'aria-hidden': 'true' },
+      s === current && phase === 'paused' ? 'Ⅱ' : STATUS_ICON[s.status] ?? '○'));
+  const pause = selected === current ? checkpoint : null;
+  const detail = selected && h('article', { class: 'sl-detail', 'data-step': selected.key, tabindex: '0', 'aria-label': name(selected) },
+    h('div', { class: 'sl-meta' },
+      h('span', null, selected.retired ? 'History' : 'Step ' + number(index) + ' / ' + number(total)),
+      h('span', { class: 'is-' + selected.status }, status(selected)),
+      selected.source === 'orchestrator' ? h('span', null, 'Added by AI') : null,
+      selected.attempts > 1 ? h('span', null, selected.attempts + ' attempts') : null),
+    h('h2', null, name(selected)),
+    pause,
+    selected.summary ? h('p', { class: 'sl-summary' }, selected.summary) : null,
+    selected.prompt ? h('details', { class: 'sl-prompt', open: !selected.summary && !pause },
+      h('summary', null, 'Instructions'), h('p', null, selected.prompt)) : null,
+    renderSubtasks(h, selected.subtasks),
+    list(selected.notes).length ? h('section', null, h('h3', null, 'Notes'), renderNotes(h, selected.notes, Infinity)) : null,
+    renderRefs(h, selected.refs, handlers),
+    !selected.summary && !selected.prompt && !list(selected.notes).length && !list(selected.subtasks).length && !pause
+      ? h('p', { class: 'sl-empty' }, 'No step details recorded yet.') : null);
+  return h('section', { class: 'sl-reader' },
+    h('div', { class: 'sl-tools' },
+      h('div', { class: 'sl-progress' },
+        h('div', { class: 'sl-meta' }, h('strong', { class: 'is-' + phase }, PHASE_PILL[phase].label),
+          total ? h('span', null, done + ' / ' + total + ' done') : null),
+        total ? h('progress', { max: total, value: done, 'aria-label': 'Completed steps' }) : null),
+      current && current !== selected ? h('button', { type: 'button', class: 'sl-current',
+        onClick: () => reader.onSelect(null) }, 'Current step ↗') : null,
+      actions),
+    banner, activity,
+    selected ? h('div', { class: 'sl-content' },
+      h('nav', { class: 'sl-outline', 'aria-label': 'Loop steps' },
+        steps.map((s, i) => [i === total ? h('h3', null, 'Retired steps') : null, row(s, i)])),
+      h('select', { class: 'sl-picker', 'aria-label': 'Loop step', onChange: (e) => select(Number(e.target.value)) },
+        steps.map((s, i) => h('option', { value: i, selected: selected === s },
+          (s.retired ? 'Retired' : number(i)) + ' · ' + name(s) + ' · ' + status(s)))),
+      detail) : h('p', { class: 'sl-empty' }, 'This loop has no steps yet.'));
+}
+
 export function renderLoopPanel(
   h,
-  { loop = null, loops = null, busy = false, closed = false, activity = null, resuming = false } = {},
+  { loop = null, loops = null, busy = false, closed = false, activity = null, resuming = false, reader = null } = {},
   handlers = {},
 ) {
   if (!loop) return renderAttach(h, loops, busy, handlers.onAttach, handlers.onManageLoops);
@@ -304,7 +368,7 @@ export function renderLoopPanel(
         h('p', { class: 'loop-panel-reason' }, `Paused: ${reason || 'no reason recorded'}`),
         // The Review pause dialog holds the answers and the Resume controls, so a paused loop needs
         // no separate Resume button here (the header's Resume still resumes in one click).
-        h('div', { class: 'loop-panel-checkpoint-actions' }, button('Review pause', reviewHandler, 'btn-primary')),
+        reader ? null : h('div', { class: 'loop-panel-checkpoint-actions' }, button('Review pause', reviewHandler, 'btn-primary')),
       )
     : null;
 
@@ -338,7 +402,7 @@ export function renderLoopPanel(
         phase === 'resuming'
           ? resumingBtn()
           : paused
-            ? (inlineCheckpoint ? null : button('Review pause', reviewHandler, 'btn-primary'))
+            ? (inlineCheckpoint && !reader ? null : button('Review pause', reviewHandler, 'btn-primary'))
             : button('Pause', handlers.onPause),
         manageBtn,
       ),
@@ -346,6 +410,10 @@ export function renderLoopPanel(
     );
   }
 
+  if (reader) return renderReader(h, {
+    reader, ledger, active, phase, actions, checkpoint, banner, handlers,
+    activity: phase === 'running' || phase === 'resuming' ? renderLoopActivity(h, activity) : null,
+  });
   const pill = PHASE_PILL[phase] ?? PHASE_PILL.running;
   const progressHint = paused ? 'checkpoint active' : phase === 'resuming' ? 'resuming' : phase === 'finished' ? 'all steps reached' : phase === 'closed' ? 'history' : activity?.busy ? 'working' : 'in progress';
 

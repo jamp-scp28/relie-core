@@ -214,6 +214,8 @@ describe('infra/db/batches', () => {
       assert.deepEqual(batch, {
         id: batchId,
         goalId: 108,
+        createdAt: '2026-12-01T00:00:00Z',
+        updatedAt: '2026-12-01T00:00:00Z',
         sourceSessionId: 'sess-src',
         title: 'Wire batches',
         project: 'Engineering',
@@ -262,6 +264,7 @@ describe('infra/db/batches', () => {
         tasks: [
           {
             id: tWave1A,
+            updatedAt: '2026-12-01T00:00:00Z',
             batchId,
             ord: 1,
             wave: 1,
@@ -280,6 +283,7 @@ describe('infra/db/batches', () => {
           },
           {
             id: tWave1B,
+            updatedAt: '2026-12-01T00:00:00Z',
             batchId,
             ord: 2,
             wave: 1,
@@ -298,6 +302,7 @@ describe('infra/db/batches', () => {
           },
           {
             id: tWave2,
+            updatedAt: '2026-12-01T00:00:00Z',
             batchId,
             ord: 0,
             wave: 2,

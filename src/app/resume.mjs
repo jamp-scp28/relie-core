@@ -1,4 +1,6 @@
 import { spawn as nodeSpawn } from 'node:child_process';
+import { normalizeEngineId } from '../domain/engines.mjs';
+import { resolveCodexBin } from '../infra/codex-config.mjs';
 import { cleanChildEnv } from './windows.mjs';
 
 /** `--add-dir <dir>` for every non-empty string in `dirs`. */
@@ -14,23 +16,32 @@ function addDirArgs(dirs) {
 
 /**
  * Returns the CLI command, args, and cwd to resume a session, or null if not resumable.
- * Supports `claude` and `agy` sessions with a non-empty `cliId`.
+ * Supports `claude`, `agy`, and `codex` sessions with a non-empty `cliId`.
  */
-export function resumeCommand(session, { workspace = null } = {}) {
+export function resumeCommand(session, { workspace = null, env = process.env } = {}) {
   if (!session || !session.cliId) {
     return null;
   }
 
   const cwd = workspace ?? null;
+  const engine = normalizeEngineId(session.engine);
 
-  if (session.engine === 'claude') {
+  if (engine === 'claude') {
     return { cmd: 'claude', args: ['--resume', session.cliId, ...addDirArgs(session.dirs)], cwd };
   }
 
-  if (session.engine === 'agy') {
+  if (engine === 'agy') {
     return {
       cmd: 'agy',
       args: ['--conversation', session.cliId, ...addDirArgs(session.dirs)],
+      cwd,
+    };
+  }
+
+  if (engine === 'codex') {
+    return {
+      cmd: resolveCodexBin(env),
+      args: ['resume', session.cliId, ...addDirArgs(session.dirs)],
       cwd,
     };
   }
@@ -44,7 +55,7 @@ export function resumeCommand(session, { workspace = null } = {}) {
  * Returns null if the session cannot be resumed, or { code, signal } once exited.
  */
 export async function runResume(session, { spawn = nodeSpawn, workspace = null, env = process.env } = {}) {
-  const spec = resumeCommand(session, { workspace });
+  const spec = resumeCommand(session, { workspace, env });
   if (!spec) return null;
 
   const spawnOpts = {

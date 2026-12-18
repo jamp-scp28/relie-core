@@ -98,9 +98,10 @@ export function getGoal(db, id) {
 }
 
 /**
- * Goals not closed (and the 20 most recently closed) plus groups, with progress counts.
+ * Active goals and groups with progress counts. Limit closed goals to the latest 20
+ * for snapshots unless the caller explicitly requests the full history.
  */
-export function listGoals(db) {
+export function listGoals(db, { all = false } = {}) {
   ensureGoalRulesColumn(db);
   const rows = db
     .prepare(
@@ -126,11 +127,11 @@ export function listGoals(db) {
        WHERE g.status NOT IN ('done', 'dropped')
           OR (g.kind = 'goal' AND g.id IN (
               SELECT id FROM goals WHERE kind = 'goal' AND status IN ('done', 'dropped')
-              ORDER BY closed_at DESC LIMIT 20
+              ORDER BY closed_at DESC LIMIT ?
           ))
        ORDER BY g.status IN ('done', 'dropped'), g.kind = 'group', lastActiveAt DESC, g.id DESC`,
     )
-    .all();
+    .all(all ? -1 : 20);
 
   return rows.map((r) => ({
     id: r.id,

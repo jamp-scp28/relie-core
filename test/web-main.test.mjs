@@ -511,6 +511,109 @@ describe('web/public/main.mjs createApp command center', () => {
     }
   });
 
+  it('filters the study rail, keeps pins above collapsed projects and navigates only visible goals', async () => {
+    const { createGoalRail } = await import('../web/public/components/study/goals.mjs');
+    const { doc, DomEvent } = shim;
+    const actions = { loadGoalHistory: async () => [
+      { id: 1, title: 'Already reopened', project: 'A', status: 'done' },
+      { id: 3, title: 'Finish', project: 'B', status: 'done' },
+      { id: 4, title: 'Older work', project: 'C', status: 'done' },
+    ] };
+    const rail = createGoalRail({ doc, actions, act() {} });
+    const st = {
+      goals: [
+        { id: 1, title: 'Index', project: 'A', status: 'open' },
+        { id: 2, title: 'Deploy', project: 'A', status: 'blocked', liveSessions: 1 },
+        { id: 3, title: 'Finish', project: 'B', status: 'done' },
+      ],
+      pins: [2], collapsed: ['study-project:A'], sessions: [], theme: 'navy',
+    };
+    const kit = { stateColor: () => 'blue' };
+    rail.render(st, kit);
+    const ids = () => rail.visible.map((r) => r.goal.id);
+    const trigger = rail.root.querySelector('[aria-haspopup="menu"]');
+    const menu = rail.root.querySelector('.sg-menu');
+    const choose = (status) => {
+      trigger.click();
+      assert.equal(menu.hidden, false);
+      menu.querySelectorAll('button').find((el) => el.dataset.value === status).click();
+      assert.equal(menu.hidden, true);
+      assert.equal(doc.activeElement, trigger);
+    };
+    assert.deepEqual(ids(), [2]);
+    const pin = rail.root.querySelector('.sg-pins').querySelector('.sg-row');
+    assert.equal(pin.dataset.state, 'blocked');
+    assert.equal(pin.classList.contains('is-running'), true);
+    assert.match(pin.querySelector('.sg-link').getAttribute('aria-label'), /Blocked · Session running/);
+    trigger.click();
+    assert.equal(doc.activeElement.dataset.value, 'active');
+    doc.activeElement.dispatchEvent(new DomEvent('keydown', { key: 'ArrowDown' }));
+    assert.equal(doc.activeElement.dataset.value, 'all');
+    doc.activeElement.dispatchEvent(new DomEvent('keydown', { key: 'Escape' }));
+    assert.equal(menu.hidden, true);
+    choose('done');
+    assert.deepEqual(ids(), [3]);
+    await Promise.resolve();
+    rail.render({ ...st }, kit);
+    assert.deepEqual(ids(), [3, 4]);
+    choose('running');
+    assert.deepEqual(ids(), [2]);
+    rail.root.querySelector('.sg-reset').click();
+    const input = rail.root.querySelector('.sg-search');
+    input.value = 'Index';
+    input.dispatchEvent(new DomEvent('input'));
+    assert.deepEqual(ids(), [1]);
+    rail.closeSearch();
+    assert.deepEqual(ids(), [2]);
+    trigger.blur();
+  });
+
+  it('opens the latest batch and preserves the selected loop step across refreshes', async () => {
+    const goal = { id: 1, title: 'Ship', status: 'working' };
+    const ledger = [
+      { key: 'old', title: 'Legacy', retired: true, status: 'done' },
+      { key: 'plan', title: 'Plan', status: 'done', summary: 'Ready', prompt: 'Get ready', refs: { sessions: ['lead'] } },
+      { key: 'build', title: 'Build', status: 'running', notes: ['One', 'Two', 'Three', 'Four', 'Five', 'Six'] },
+    ];
+    const detail = { goal, loop: { name: 'Release', ledger }, sessions: [
+      { id: 'lead', goalId: 1, title: 'Coordinator', status: 'idle', updatedAt: '2026-12-10T11:00:00Z' },
+    ], batches: [{ id: 7, title: 'Packaging', status: 'running', updatedAt: '2026-12-11T11:00:00Z', tasks: [] }] };
+    const fetchImpl = async (url) => ({ ok: true, text: async () => JSON.stringify(
+      url === '/api/snapshot' ? { goals: [goal], sessions: detail.sessions } :
+        url === '/api/goals/1/detail' ? detail : { loops: [] }) });
+    const store = createStore({ fetchImpl, EventSourceImpl: class { close() {} } });
+    const root = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root);
+    const destroy = createApp({ root, store, doc: shim.doc, win: shim.win, defaultLayout: 'study' });
+    try {
+      await flush();
+      assert.match(root.querySelector('.study-latest').textContent, /Batch #7 · Packaging/);
+      root.querySelector('.study-latest').click();
+      assert.equal(store.getState().study.node, 'b:7');
+      store.setState({ study: { view: 'map' } });
+      // The shim stores SVG as markup. Dispatch the same delegated action as the first peak.
+      const bar = root.querySelector('.study-loopbar');
+      assert.match(bar.innerHTML, /data-do="stage0"/);
+      const peak = shim.doc.createElement('g');
+      peak.setAttribute('data-do', 'stage0');
+      bar.appendChild(peak);
+      peak.click();
+      const sheet = root.querySelector('.loop-sheet');
+      const reading = () => sheet.querySelector('.sl-detail');
+      assert.equal(reading().querySelector('h2').textContent, 'Plan');
+      assert.equal(reading().querySelector('.loop-panel-link').textContent, 'Coordinator');
+      reading().scrollTop = 42;
+      reading().querySelector('.sl-prompt').open = true;
+      store.setState({ goalDetail: { ...detail, loop: { ...detail.loop, ledger: [...ledger, { key: 'qa', title: 'Test' }] } } });
+      assert.equal(reading().scrollTop, 42);
+      assert.equal(reading().querySelector('.sl-prompt').open, true);
+      sheet.querySelector('.sl-current').click();
+      assert.equal(reading().querySelector('h2').textContent, 'Build');
+      assert.equal(reading().querySelectorAll('li').length, 6);
+      assert.equal(sheet.querySelectorAll('.sl-step').at(-1).textContent.includes('Legacy'), true);
+    } finally { destroy(); root.remove(); }
+  });
+
   it('shows live work independently of pinning and preserves higher-priority goal states', async () => {
     const { renderSelector } = await import('../web/public/components/cockpit/selector.mjs');
     const dock = shim.doc.createElement('nav');

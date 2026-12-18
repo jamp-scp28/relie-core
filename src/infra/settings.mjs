@@ -24,6 +24,22 @@ export const AGY_PERMISSION_MODES = Object.freeze([
   'plan',
 ]);
 
+export const CODEX_PERMISSION_MODES = Object.freeze([
+  '',
+  'bypassPermissions',
+  'acceptEdits',
+  'auto',
+  'plan',
+]);
+
+export const CODEX_REASONING_EFFORTS = Object.freeze([
+  '',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+]);
+
 export const ACP_MODES = Object.freeze(['off', 'on']);
 
 export const WORKER_PERMISSION_MODES = Object.freeze([
@@ -72,6 +88,19 @@ export function normalizePermissionMode(value, { allowEmpty = false, allowBypass
   const baseModes = allowBypass ? PERMISSION_MODES : WORKER_PERMISSION_MODES.filter(Boolean);
   const allowed = allowEmpty ? ['inherit', ...baseModes] : baseModes;
   throw new Error(`Invalid permission mode "${raw}". Expected one of: ${allowed.join(', ')}`);
+}
+
+/**
+ * Normalizes a Codex reasoning effort setting (`''` for CLI default, or `low|medium|high|xhigh`).
+ */
+export function normalizeCodexReasoningEffort(value) {
+  if (value === null || value === undefined) return '';
+  const raw = String(value).trim().toLowerCase();
+  if (raw === '' || raw === 'default' || raw === 'inherit') return '';
+  if (CODEX_REASONING_EFFORTS.includes(raw)) return raw;
+  throw new Error(
+    `Invalid Codex reasoning effort "${raw}". Expected one of: default, ${CODEX_REASONING_EFFORTS.filter(Boolean).join(', ')}`,
+  );
 }
 
 /**
@@ -239,8 +268,20 @@ export function readWorkspacePermissionMode(workspace, engine = null) {
       return 'bypassPermissions';
     }
   }
+  if (engine === 'codex') {
+    if (typeof parsed.codexPermissionMode === 'string' && parsed.codexPermissionMode.trim().length > 0) {
+      return parsed.codexPermissionMode.trim();
+    }
+  }
   const mode = parsed.permissionMode;
   return typeof mode === 'string' && mode.trim().length > 0 ? mode.trim() : null;
+}
+
+export function readWorkspaceCodexReasoningEffort(workspace) {
+  const raw = readWorkspaceSettings(workspace);
+  if (typeof raw.codexReasoningEffort !== 'string') return '';
+  const clean = raw.codexReasoningEffort.trim().toLowerCase();
+  return CODEX_REASONING_EFFORTS.includes(clean) ? clean : '';
 }
 
 /**
@@ -343,6 +384,14 @@ export function getConfigurableSettings(workspace) {
   } else if (raw.agyDangerouslySkipPermissions === true) {
     agyPermissionMode = 'bypassPermissions';
   }
+  const codexPermissionMode =
+    typeof raw.codexPermissionMode === 'string' && raw.codexPermissionMode.trim().length > 0
+      ? raw.codexPermissionMode.trim()
+      : '';
+  const codexReasoningEffort =
+    typeof raw.codexReasoningEffort === 'string' && CODEX_REASONING_EFFORTS.includes(raw.codexReasoningEffort.trim().toLowerCase())
+      ? raw.codexReasoningEffort.trim().toLowerCase()
+      : '';
   const workerPermissionMode =
     typeof raw.workerPermissionMode === 'string' && raw.workerPermissionMode.trim().length > 0
       ? raw.workerPermissionMode.trim()
@@ -351,13 +400,17 @@ export function getConfigurableSettings(workspace) {
   return {
     permissionMode,
     agyPermissionMode,
+    codexPermissionMode,
     workerPermissionMode,
     effectiveClaudePermissionMode: permissionMode,
     effectiveAgyPermissionMode: agyPermissionMode || permissionMode,
+    effectiveCodexPermissionMode: codexPermissionMode || permissionMode,
     effectiveWorkerPermissionMode,
     acpMode: raw.acpMode === 'on' ? 'on' : 'off',
     claudeModel: typeof raw.claudeModel === 'string' ? raw.claudeModel : '',
     agyModel: typeof raw.agyModel === 'string' ? raw.agyModel : '',
+    codexModel: typeof raw.codexModel === 'string' ? raw.codexModel : '',
+    codexReasoningEffort,
     deepseekModel: typeof raw.deepseekModel === 'string' ? raw.deepseekModel : '',
     stackedPrs: stack.enabled,
     stackMaxFiles: stack.maxFiles,
@@ -380,7 +433,7 @@ export function buildSettingsItems(workspace) {
       options: PERMISSION_MODES,
       hint: isBypassPermissionMode(s.permissionMode)
         ? 'auto-approves all tools (dangerous)'
-        : 'default for claude & agy sessions',
+        : 'default for claude, agy & codex sessions',
     },
     {
       key: 'agyPermissionMode',
@@ -393,6 +446,23 @@ export function buildSettingsItems(workspace) {
         ? 'passes --dangerously-skip-permissions to agy'
         : s.agyPermissionMode
           ? `passes --mode ${s.agyPermissionMode === 'acceptEdits' ? 'accept-edits' : s.agyPermissionMode} to agy`
+          : `inherits Permission mode (${s.permissionMode})`,
+    },
+    {
+      key: 'codexPermissionMode',
+      label: 'Codex permission mode',
+      kind: 'enum',
+      value: s.codexPermissionMode,
+      options: CODEX_PERMISSION_MODES,
+      effective: s.effectiveCodexPermissionMode,
+      hint: isBypassPermissionMode(s.effectiveCodexPermissionMode)
+        ? 'passes --dangerously-bypass-approvals-and-sandbox to codex'
+        : s.codexPermissionMode
+          ? s.codexPermissionMode === 'plan'
+            ? 'passes -s read-only to codex'
+            : s.codexPermissionMode === 'acceptEdits'
+              ? 'passes -s workspace-write to codex'
+              : 'passes --approve-for-me to codex'
           : `inherits Permission mode (${s.permissionMode})`,
     },
     {
@@ -421,6 +491,23 @@ export function buildSettingsItems(workspace) {
       kind: 'string',
       value: s.agyModel,
       hint: 'default model for new agy sessions',
+    },
+    {
+      key: 'codexModel',
+      label: 'Codex model',
+      kind: 'string',
+      value: s.codexModel,
+      hint: 'default model for new codex (ChatGPT) sessions',
+    },
+    {
+      key: 'codexReasoningEffort',
+      label: 'Codex reasoning effort',
+      kind: 'enum',
+      value: s.codexReasoningEffort,
+      options: CODEX_REASONING_EFFORTS,
+      hint: s.codexReasoningEffort
+        ? `passes model_reasoning_effort="${s.codexReasoningEffort}" to codex`
+        : 'uses codex config.toml default',
     },
     {
       key: 'deepseekModel',

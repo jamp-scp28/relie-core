@@ -3,10 +3,9 @@
  */
 
 export const SESSION_COLS = `
-  id, title, engine, status, model, cli_id, dirs, created_at, updated_at, project,
+  s.*,
   (SELECT text FROM turns t WHERE t.session_id = s.id AND t.role != 'user' ORDER BY t.id DESC LIMIT 1) AS last,
   (SELECT substr(text, 1, 400) FROM turns t WHERE t.session_id = s.id AND t.role = 'user' ORDER BY t.id LIMIT 1) AS first_prompt,
-  permission_mode, goal_id, parent_id,
   (SELECT short FROM titles tt WHERE tt.kind = 'session' AND tt.ref_id = s.id) AS short_title
 `.trim();
 
@@ -30,6 +29,7 @@ export function mapSession(row) {
     engine: row.engine,
     status: row.status,
     model: row.model ?? null,
+    ...(row.effort ? { effort: row.effort } : {}),
     cliId: row.cli_id ?? null,
     dirs: parseDirs(row.dirs),
     createdAt: row.created_at,
@@ -55,13 +55,18 @@ export function createSession(
     goalId = null,
     parentId = null,
     permissionMode = null,
+    effort = null,
     now = new Date().toISOString(),
   },
 ) {
+  // Older shared databases lack this optional column. Only migrate on an explicit choice.
+  if (effort && !db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'effort'").get()) {
+    db.exec('ALTER TABLE sessions ADD COLUMN effort TEXT');
+  }
   db.prepare(
-    `INSERT INTO sessions (id, title, engine, status, created_at, updated_at, project, goal_id, parent_id, permission_mode)
-     VALUES (?1, ?2, ?3, 'idle', ?4, ?4, ?5, ?6, ?7, ?8)`,
-  ).run(id, title, engine, now, project ?? null, goalId ?? null, parentId ?? null, permissionMode ?? null);
+    `INSERT INTO sessions (id, title, engine, status, created_at, updated_at, project, goal_id, parent_id, permission_mode${effort ? ", effort" : ""})
+     VALUES (?1, ?2, ?3, 'idle', ?4, ?4, ?5, ?6, ?7, ?8${effort ? ", ?9" : ""})`,
+  ).run(id, title, engine, now, project ?? null, goalId ?? null, parentId ?? null, permissionMode ?? null, ...(effort ? [effort] : []));
 }
 
 /** Returns a single session by id, or null if not found. */
@@ -85,11 +90,16 @@ export function listSessions(db, { open = true, q = '', limit = 50 } = {}) {
 export function listGoalSessions(db, goalId, { includeClosed = true } = {}) {
   const clause = includeClosed ? '' : "AND status != 'closed'";
   const rows = db.prepare(
-    `SELECT ${SESSION_COLS} FROM sessions s
+    `SELECT ${SESSION_COLS},
+       CASE WHEN s.status = 'closed' THEN (
+         SELECT t.created_at FROM turns t WHERE t.session_id = s.id ORDER BY t.id DESC LIMIT 1
+       ) END AS last_turn_at
+     FROM sessions s
      WHERE goal_id = ?1 ${clause}
      ORDER BY (status = 'running') DESC, updated_at DESC, created_at DESC`
   ).all(goalId);
-  return rows.map(mapSession);
+  // Closing a goal stamps every session with the same updated_at. Preserve its last turn for the map.
+  return rows.map((row) => row.status === 'closed' ? { ...mapSession(row), lastTurnAt: row.last_turn_at } : mapSession(row));
 }
 
 /** Returns all turns for a session in chronological order. */

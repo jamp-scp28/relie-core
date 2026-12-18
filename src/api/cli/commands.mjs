@@ -11,6 +11,7 @@ import { applyRunOptions, buildBatchDraft } from '../../domain/batches.mjs';
 import { ensureClaudeAcpInstalled } from '../../infra/acp-deps.mjs';
 import { selectRouteForTask } from '../../infra/quota-router.mjs';
 import { ENGINES } from '../../app/compose.mjs';
+import { normalizeEngineId } from '../../domain/engines.mjs';
 import { GOAL_STATUSES, isValidStatus } from '../../domain/goals.mjs';
 import { buildBrief } from '../../app/brief.mjs';
 import { runChat } from '../../app/chat.mjs';
@@ -524,7 +525,7 @@ async function finishLocalWork(api, ctx, json, out) {
 
 /** `--engine` / `--model` flags as `{ engine, model }`, leaving out the ones not given. */
 function routeFlags(values) {
-  const engine = typeof values?.engine === 'string' ? values.engine.trim() : '';
+  const engine = typeof values?.engine === 'string' ? normalizeEngineId(values.engine) : '';
   const model = typeof values?.model === 'string' ? values.model.trim() : '';
   return { ...(engine ? { engine } : {}), ...(model ? { model } : {}) };
 }
@@ -566,7 +567,7 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
 
   if (sub === 'start') {
     if (values.goal == null) {
-      throw new CliError('Usage: relie batch start --goal <id> [--concurrency 3] [--engine claude|agy] [--model <id>] [--auto] [--pr]');
+      throw new CliError('Usage: relie batch start --goal <id> [--concurrency 3] [--engine claude|agy|codex|deepseek] [--model <id>] [--auto] [--pr]');
     }
     const goalId = parsePositiveInt(values.goal, 'goal id');
     const maxConcurrency =
@@ -576,7 +577,7 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
     }
     const goal = getGoal(db, goalId);
     if (!goal) throw new CliError(`Goal #${goalId} not found`);
-    const engine = values.engine != null ? String(values.engine).trim().toLowerCase() : '';
+    const engine = values.engine != null ? normalizeEngineId(String(values.engine)) : '';
     if (engine && !ENGINES.includes(engine)) {
       throw new CliError(`Invalid engine: ${values.engine} (use ${ENGINES.join(' or ')})`);
     }
@@ -852,7 +853,10 @@ async function handleDelegate(db, positionals, values, json, ctx) {
     throw new CliError('Usage: relie delegate [--role <search|plan|execute>] [--goal <id>] "<question>"');
   }
   const role = values.role ? String(values.role).trim().toLowerCase() : 'search';
-  const route = selectRouteForTask({ db, task: { role, engine: values.engine || '', model: values.model || '' } });
+  const route = selectRouteForTask({
+    db,
+    task: { role, engine: normalizeEngineId(values.engine || ''), model: values.model || '' },
+  });
   const goalId = values.goal != null ? parsePositiveInt(values.goal, 'goal id') : null;
   const parentId = (ctx.env?.RELIE_SESSION_ID ?? process.env.RELIE_SESSION_ID ?? '').trim() || null;
   const api = await resolveApi(db, ctx);

@@ -1,5 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { createFixture } from './fixtures/schema.mjs';
+import { addGoal, closeGoal } from '../src/infra/db/goals.mjs';
+import { addTurn, createSession, listGoalSessions } from '../src/infra/db/sessions.mjs';
 import {
   itemState,
   goalState,
@@ -14,6 +17,8 @@ import {
   attentionGoals,
 } from '../web/public/lib/study-model.mjs';
 import { filterGroups, projectGroups } from '../web/public/components/study/goals.mjs';
+import { makeKit, readPalette, syncMotion } from '../web/public/components/study/svg.mjs';
+import { mapView, visibleBranches, renderLoopBar } from '../web/public/components/study/views.mjs';
 
 const NOW = Date.parse('2026-12-17T12:00:00Z');
 const session = (id, goalId, status, extra = {}) => ({ id, goalId, status, title: id, createdAt: '2026-12-17T10:00:00Z', updatedAt: '2026-12-17T10:30:00Z', parentId: null, ...extra });
@@ -128,10 +133,10 @@ describe('web/public/lib/study-model.mjs', () => {
     };
     const map = goalMap(goal, detail, { now: NOW });
     assert.equal(map.main.id, 'lead');
-    assert.deepEqual(map.groups.map((g) => [g.key, g.state, g.waves.length, g.desc]), [['b:1', 'done', 1, '1 of 1 done'], ['b:2', 'blocked', 2, '0 of 2 done']]);
+    assert.deepEqual(map.groups.map((g) => [g.key, g.state, g.waves.length, g.desc]), [['b:2', 'blocked', 2, '0 of 2 done'], ['b:1', 'done', 1, '1 of 1 done']]);
     // Task ids repeat across batches, so keys carry the batch.
     assert.deepEqual(map.branches.map((b) => b.key), ['t:1:1', 't:2:1', 't:2:2']);
-    assert.deepEqual(map.targets.map((t) => t.key), ['b:1', 'b:2']);
+    assert.deepEqual(map.targets.map((t) => t.key), ['b:2', 'b:1']);
     assert.equal(mapSummary(map), '2 batches   /   1 of 3 done');
     const failed = decisions(goal, detail).find((x) => x.kind === 'failed');
     assert.equal(failed.branchKey, 't:2:1');
@@ -140,25 +145,120 @@ describe('web/public/lib/study-model.mjs', () => {
     assert.equal(fromTask.main.id, 'lead');
   });
 
-  it('groups goals by project with pins first and filters by title, project, #id or session', () => {
+  it('orders mixed targets by activity and marks the latest even when the map overflows', () => {
+    const goal = { id: 1 };
+    const at = (minutes) => new Date(NOW - minutes * 60000).toISOString();
+    const detail = {
+      goal, sessions: [
+        session('lead', 1, 'idle'), session('side', 1, 'idle', { updatedAt: at(2) }),
+        session('worker', 1, 'idle', { updatedAt: at(1) }),
+      ],
+      batches: [
+        { id: 90, status: 'done', updatedAt: at(5), tasks: [] },
+        { id: 15, status: 'done', sourceSessionId: 'lead', tasks: [task(1, 1, 'done', 'worker')] },
+        { id: 32, status: 'done', reviews: [{ updatedAt: at(3) }] },
+      ],
+    };
+    const make = () => goalMap(goal, detail, { now: NOW });
+    const map = make();
+    assert.deepEqual(map.targets.map((b) => b.key), ['b:15', 's:side', 'b:32', 'b:90']);
+    assert.equal(map.latest.age, '1m ago');
+    assert.equal(map.latest.key, 'b:15');
+    const crowded = visibleBranches([...map.targets, ...Array.from({ length: 10 }, () => ({ state: 'review' }))]);
+    assert.equal(crowded[0], map.latest);
+    assert.ok(crowded.at(-1).more);
+    detail.sessions[1].updatedAt = at(0.5);
+    assert.equal(make().latest.key, 's:side');
+    detail.sessions[0].updatedAt = at(0);
+    assert.equal(make().latest.key, 's:lead');
+    const svg = mapView(makeKit(readPalette()), { goal, map: make(), decisions: [] });
+    assert.equal(svg.match(/>LATEST</g).length, 1);
+    assert.equal(goalMap(goal, { goal, plans: [{ tasks: [{ id: 1 }] }] }).latest, null);
+  });
+
+  it('uses the last turn when closing a goal stamps every session with one timestamp', () => {
+    const db = createFixture();
+    try {
+      const goal = { id: addGoal(db, { title: 'Ship' }) };
+      for (const id of ['lead', 'side']) {
+        createSession(db, { id, title: id, goalId: goal.id, parentId: id === 'side' ? 'lead' : null,
+          engine: 'codex', now: '2026-12-17T09:00:00Z' });
+        addTurn(db, { session: id, role: 'assistant', text: 'Done', now: id === 'lead' ? '2026-12-17T10:00:00Z' : '2026-12-17T11:00:00Z' });
+      }
+      closeGoal(db, goal.id, 'done', '2026-12-17T12:00:00Z');
+      const sessions = listGoalSessions(db, goal.id);
+      const { latest } = goalMap(goal, { goal, sessions }, { now: NOW });
+      assert.equal(latest.key, 's:side');
+      assert.equal(latest.age, '1h ago');
+    } finally { db.close(); }
+  });
+
+  it('keeps dense loop labels readable and stage links absolute in both sizes', () => {
+    const goal = { id: 1 };
+    const ledger = Array.from({ length: 16 }, (_, i) => ({ title: 'Long step ' + i, status: i === 8 ? 'running' : 'pending' }));
+    const track = loopTrack(goal, { goal, loop: { ledger } });
+    assert.equal(track.step, 8);
+    for (const compact of [true, false]) {
+      const bar = renderLoopBar(makeKit(readPalette()), { goal, view: 'map', track, state: 'running', stageStart: 6, compact });
+      assert.match(bar, /data-do="stage8"/);
+      assert.equal(bar.match(/data-do="stage\d+"/g).length, 6);
+      assert.match(bar, /data-do="stages-prev"/);
+      assert.match(bar, /data-do="stages-next"/);
+      assert.match(bar, /data-do="loop"/);
+      assert.match(bar, /0 OF 16 DONE/);
+    }
+  });
+
+  it('keeps pins across projects in pin order, searchable by their original project', () => {
     const st = {
       goals: [
         { id: 1, title: 'Ship offline mode', project: 'Mobile', status: 'working' },
         { id: 2, title: 'Billing', project: 'Payments', status: 'done' },
         { id: 3, title: 'Settings', project: 'Payments', status: 'open' },
+        { id: 4, title: 'Sync', project: 'Mobile', status: 'open' },
         { id: 9, kind: 'group', title: 'Group' },
       ],
-      pins: [3],
+      pins: ['3', 4, 2],
       sessions: [session('s', 1, 'running', { title: 'Fix the importer' })],
     };
-    const groups = projectGroups(st);
-    assert.deepEqual(groups.map((p) => [p.name, p.rows.map((r) => r.goal.id)]), [['Payments', [3, 2]], ['Mobile', [1]]]);
-    assert.equal(groups[0].rows[0].pinned, true);
+    const byGroup = (status) => projectGroups(st, status).map((p) => [p.name, p.rows.map((r) => r.goal.id)]);
+    assert.deepEqual(byGroup(), [['Pinned', [3, 4]], ['Mobile', [1]]]);
+    assert.deepEqual(byGroup('done'), [['Pinned', [2]]]);
+    assert.deepEqual(byGroup('running'), [['Mobile', [1]]]);
+    const groups = projectGroups(st, 'all');
+    assert.deepEqual(byGroup('all'), [['Pinned', [3, 4, 2]], ['Mobile', [1]]]);
     const ids = (q) => filterGroups(groups, q, st.sessions).flatMap((p) => p.rows.map((r) => r.goal.id));
     assert.deepEqual(ids('pay'), [3, 2]);
     assert.deepEqual(ids('#2'), [2]);
     assert.deepEqual(ids('importer'), [1]);
     assert.deepEqual(ids('zzz'), []);
     assert.equal(filterGroups(groups, '  '), groups);
+  });
+
+  it('sorts live and blocked rows before recency, distinguishing working from running', () => {
+    const st = { goals: [
+      { id: 1, status: 'open', lastActiveAt: '2026-12-17' },
+      { id: 2, status: 'working', lastActiveAt: '2026-12-12' },
+      { id: 3, status: 'blocked' }, { id: 4, status: 'working', liveSessions: 1 },
+      { id: 5, status: 'dropped' }, { id: 6, status: 'open', gates: 1 },
+    ] };
+    const ids = (status) => projectGroups(st, status).flatMap((p) => p.rows.map((r) => r.goal.id));
+    assert.deepEqual(ids(), [4, 3, 6, 1, 2]);
+    assert.deepEqual(ids('working'), [4, 2]);
+    assert.deepEqual(ids('running'), [4]);
+    assert.deepEqual(ids('review'), [6]);
+    assert.deepEqual(ids('closed'), [5]);
+    st.goalDetail = { goal: { id: 1 }, blockedReason: 'Needs input' };
+    assert.deepEqual(ids('blocked'), [1, 3]);
+  });
+
+  it('anchors replacement animations to the document clock without restarting transitions', () => {
+    const logo = makeKit(readPalette()).core(0, 0);
+    assert.match(logo, /class="study-ribbon"><use href="\.\/icons\/logo\.svg#relie-ribbon"\/><\/g><use href="\.\/icons\/logo\.svg#relie-prompt"/);
+    const spin = { animationName: 'study-spin', startTime: 12345 };
+    const transition = { startTime: 10 };
+    syncMotion({ getAnimations: ({ subtree }) => subtree ? [spin, transition] : [] });
+    assert.equal(spin.startTime, 0);
+    assert.equal(transition.startTime, 10);
   });
 });

@@ -167,6 +167,7 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
       engine = null,
       project = null,
       model = null,
+      effort = null,
       goalId = null,
       permissionMode = null,
       parentId = null,
@@ -178,6 +179,7 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
         engine,
         project,
         ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
         ...(goalId != null ? { goalId } : {}),
         ...(permissionMode ? { permissionMode } : {}),
         ...(parentId ? { parentId } : {}),
@@ -190,12 +192,13 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     /** Starts a new agent chat working toward an existing open goal. Returns { id, project }. */
     startForGoal: async (
       goalId,
-      { prompt = '', engine = null, model = null, parentId = null, origin = null, stepKey = null, author = null } = {},
+      { prompt = '', engine = null, model = null, effort = null, parentId = null, origin = null, stepKey = null, author = null } = {},
     ) => {
       const v = await call('POST', `/goals/${encodeURIComponent(goalId)}/start`, {
         prompt,
         ...(engine ? { engine } : {}),
         ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
         ...(parentId ? { parentId } : {}),
         ...(origin ? { origin } : {}),
         ...(stepKey ? { stepKey } : {}),

@@ -80,7 +80,9 @@ describe('resumeCommand', () => {
     assert.equal(resumeCommand({ engine: 'claude', cliId: '' }, { workspace: '/ws' }), null);
     assert.equal(resumeCommand({ engine: 'agy', cliId: null }, { workspace: '/ws' }), null);
     assert.equal(resumeCommand({ engine: 'agy', cliId: '' }, { workspace: '/ws' }), null);
-    assert.equal(resumeCommand({ engine: 'codex', cliId: 'c1' }, { workspace: '/ws' }), null);
+    assert.equal(resumeCommand({ engine: 'codex', cliId: null }, { workspace: '/ws' }), null);
+    assert.equal(resumeCommand({ engine: 'codex', cliId: '' }, { workspace: '/ws' }), null);
+    assert.equal(resumeCommand({ engine: 'deepseek', cliId: 'c1' }, { workspace: '/ws' }), null);
   });
 });
 

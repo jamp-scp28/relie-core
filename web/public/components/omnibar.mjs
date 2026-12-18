@@ -1,6 +1,6 @@
 /**
  * Omnibar (Ctrl+K): create-first. Type (goal + chat / chat / session for a goal), project, engine,
- * model, loop and title are set with Ctrl+hotkeys, then the message; Enter creates. The draft survives
+ * model, effort, loop and title are set with Ctrl+hotkeys, then the message; Enter creates. The draft survives
  * closing and is only cleared after a successful create. Matching goals/sessions are listed under the
  * box so a typed phrase can still jump to existing work.
  *
@@ -14,8 +14,14 @@ import { handleImagePasteEvent } from '../lib/paste-image.mjs';
 export const DRAFT_KEY = 'relie-web-omnibar';
 export const TYPE_LABELS = { goal: 'Goal + chat', chat: 'Chat only', session: 'Session for goal' };
 
+function effortChoices(engine) {
+  if (engine === 'codex') return [null, 'low', 'medium', 'high', 'xhigh'];
+  if (engine === 'claude') return [null, 'low', 'medium', 'high', 'xhigh', 'max'];
+  return [];
+}
+
 export function emptyDraft() {
-  return { type: 'goal', goalId: null, project: null, engine: 'claude', model: null, loopId: null, title: '', message: '' };
+  return { type: 'goal', goalId: null, project: null, engine: 'claude', model: null, effort: null, loopId: null, title: '', message: '' };
 }
 
 export function loadDraft(storage) {
@@ -54,6 +60,7 @@ export function buildRequest(draft) {
   const message = String(draft.message ?? '').trim();
   const title = String(draft.title ?? '').trim();
   const pick = { ...(draft.engine ? { engine: draft.engine } : {}), ...(draft.model ? { model: draft.model } : {}) };
+  if (draft.effort && effortChoices(draft.engine).includes(draft.effort)) pick.effort = draft.effort;
   if (draft.type === 'session') {
     if (draft.goalId == null) return { error: 'Pick a goal first' };
     return { path: `/api/goals/${draft.goalId}/start`, body: { prompt: message, ...pick } };
@@ -77,6 +84,7 @@ export const OMNIBAR_KEYS = Object.freeze({
   KeyP: 'project',
   KeyE: 'engine',
   KeyM: 'model',
+  KeyU: 'effort',
   KeyL: 'loop',
   KeyD: 'title',
   KeyI: 'message',
@@ -304,7 +312,7 @@ export function createOmnibar(host, handlers) {
     const models = ctx.models ?? {};
     // `/api/models` also carries metadata keys (e.g. `agyRefreshedAt`); engines are the array-valued ones.
     const listed = Object.keys(models).filter((k) => Array.isArray(models[k]));
-    const engines = listed.length ? listed : ['claude', 'agy', 'deepseek'];
+    const engines = listed.length ? listed : ['claude', 'agy', 'codex', 'deepseek'];
     const modelIds = [null, ...(Array.isArray(models[d.engine]) ? models[d.engine] : []).map((m) => m.id ?? m)];
     return {
       type: typeChoices(d.goalId ?? ctx.selectedGoalId ?? null),
@@ -329,9 +337,12 @@ export function createOmnibar(host, handlers) {
     } else if (field === 'project') {
       if (d.type !== 'session') handlers.onDraft({ project: cycle(opts.project, d.project, delta) });
     } else if (field === 'engine') {
-      handlers.onDraft({ engine: cycle(opts.engine, d.engine, delta), model: null });
+      handlers.onDraft({ engine: cycle(opts.engine, d.engine, delta), model: null, effort: null });
     } else if (field === 'model') {
       handlers.onDraft({ model: cycle(opts.model, d.model, delta) });
+    } else if (field === 'effort') {
+      const choices = effortChoices(d.engine);
+      if (choices.length) handlers.onDraft({ effort: cycle(choices, d.effort ?? null, delta) });
     } else if (field === 'loop') {
       handlers.onDraft({ type: 'goal', loopId: cycle(opts.loop, d.loopId, delta) });
     } else if (field === 'match') {
@@ -407,6 +418,7 @@ export function createOmnibar(host, handlers) {
         chip('Project', d.type === 'session' ? (goal?.project ?? '—') : (d.project ?? 'none'), 'Ctrl+P', 'project', d.type !== 'session'),
         chip('Engine', d.engine, 'Ctrl+E', 'engine'),
         chip('Model', modelLabel, 'Ctrl+M', 'model'),
+        effortChoices(d.engine).length > 0 && chip('Effort', d.effort || 'default', 'Ctrl+U', 'effort'),
         (!ctx.inline || d.type === 'goal') && chip('Loop', loop?.name ?? 'none', 'Ctrl+L', 'loop', d.type === 'goal'),
       ),
     );

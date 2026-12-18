@@ -6,7 +6,7 @@
 
 const BATCH_COLS = `id, goal_id, source_session_id, title, project, repo_root,
   base_branch, integration_branch, integration_worktree, status,
-  max_concurrency, expected_result, preflight_json, risk_tier`;
+  max_concurrency, expected_result, preflight_json, risk_tier, created_at, updated_at`;
 
 /** How a batch finishes: `manual` stops for you at merge/conflicts; `auto` resolves and merges itself. */
 export const BATCH_AUTONOMY = Object.freeze(['manual', 'auto']);
@@ -140,7 +140,7 @@ function batchCols(db) {
 
 const TASK_COLS = `id, batch_id, ord, wave, title, prompt, extra_context,
   engine, model, status, session_id, worktree_path, branch_name,
-  error, owned_files, expected_outcome`;
+  error, owned_files, expected_outcome, updated_at`;
 
 const REVIEW_COLS = `id, batch_id, round, profile, session_id, status,
   verdict, summary, result_json, created_at, updated_at`;
@@ -212,6 +212,7 @@ function taskToJson(row) {
     error: row.error ?? null,
     ownedFiles: parseJsonArray(row.owned_files),
     expectedOutcome: row.expected_outcome,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -261,6 +262,8 @@ function batchToJson(db, row) {
   return {
     id: row.id,
     goalId: row.goal_id ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
     sourceSessionId: row.source_session_id,
     title: row.title,
     project: row.project ?? null,

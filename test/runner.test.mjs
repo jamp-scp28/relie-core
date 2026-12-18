@@ -72,6 +72,12 @@ function finishChild(child, lines = [], code = 0) {
 }
 
 describe('buildClaudeArgs', () => {
+  it('passes an explicit session effort and otherwise keeps the CLI default', () => {
+    const args = buildClaudeArgs({ effort: 'high' });
+    assert.equal(args[args.indexOf('--effort') + 1], 'high');
+    assert.ok(!buildClaudeArgs().includes('--effort'));
+  });
+
   it('builds base flags and optional --resume, --model, and --add-dir args', () => {
     assert.deepEqual(
       buildClaudeArgs({

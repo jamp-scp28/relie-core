@@ -182,7 +182,10 @@ describe('batchViewKey', () => {
     assert.deepEqual(batchViewKey(state, 'T').intent, { type: 'retryBatch', batch: BASE_BATCH, engine: 'claude' });
     assert.deepEqual(batchViewKey(state, 'R').intent, { type: 'resolveBatch', batch: BASE_BATCH, engine: 'claude' });
     assert.deepEqual(batchViewKey(state, 'F').intent, { type: 'fixBatch', batch: BASE_BATCH, engine: 'claude' });
-    state = batchViewKey(batchViewKey(batchViewKey(state, 'E').state, 'E').state, 'E').state;
+    state = batchViewKey(
+      batchViewKey(batchViewKey(batchViewKey(state, 'E').state, 'E').state, 'E').state,
+      'E',
+    ).state;
     assert.equal(state.relaunchEngine, '');
   });
 
@@ -262,6 +265,8 @@ describe('Batch Draft agent and model', () => {
     assert.equal(state.draft.model, '');
     state = batchDraftKey(state, 'm').state;
     assert.equal(state.draft.model, 'gemini-pro');
+    state = batchDraftKey(state, 'e').state;
+    assert.equal(state.draft.engine, 'codex');
     state = batchDraftKey(state, 'e').state;
     assert.equal(state.draft.engine, 'deepseek');
     state = batchDraftKey(state, 'e').state;

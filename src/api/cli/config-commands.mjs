@@ -9,6 +9,7 @@ import { listNotes, addNote, updateNote, deleteNote } from '../../infra/db/notes
 import { listTasks, addTask, updateTask, deleteTask } from '../../infra/db/tasks.mjs';
 import {
   getConfigurableSettings,
+  normalizeCodexReasoningEffort,
   normalizePermissionMode,
   writeWorkspaceSettings,
 } from '../../infra/settings.mjs';
@@ -631,6 +632,9 @@ function runSettingsCommand(subcommand, parsed, ctx) {
           patch.agyDangerouslySkipPermissions = false;
         }
       }
+      if (options.codexPermissionMode !== undefined) {
+        patch.codexPermissionMode = normalizePermissionMode(options.codexPermissionMode, { allowEmpty: true });
+      }
       if (options.workerPermissionMode !== undefined) {
         patch.workerPermissionMode = normalizePermissionMode(options.workerPermissionMode, {
           allowEmpty: true,
@@ -642,6 +646,12 @@ function runSettingsCommand(subcommand, parsed, ctx) {
       }
       if (options.agyModel !== undefined) {
         patch.agyModel = String(options.agyModel).trim();
+      }
+      if (options.codexModel !== undefined) {
+        patch.codexModel = String(options.codexModel).trim();
+      }
+      if (options.codexReasoningEffort !== undefined) {
+        patch.codexReasoningEffort = normalizeCodexReasoningEffort(options.codexReasoningEffort);
       }
       if (options.deepseekModel !== undefined) {
         patch.deepseekModel = String(options.deepseekModel).trim();

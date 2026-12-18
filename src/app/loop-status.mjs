@@ -164,9 +164,11 @@ export function loopStatus({ db, workspace, goal, now = Date.now(), isAlive = pi
     if (state?.desktop) return stopped('Relie Desktop is open, so this worker is standing by');
 
     const waiting = new Set(listPendingApprovals(workspace).map((a) => a.sessionId));
+    const wsSettings = readWorkspaceSettings(workspace);
     const plan = planGoal(db, goal.id, goal.status, {
       waiting: (sid) => waiting.has(sid),
-      allowAgy: readWorkspaceSettings(workspace).agyUnattended === true,
+      allowAgy: wsSettings.agyUnattended === true,
+      allowCodex: wsSettings.codexUnattended === true,
     });
     if (plan.type === 'pause') return stopped(`${plan.reason}${nextAction(plan.reason)}`);
     if (plan.type === 'idle') {

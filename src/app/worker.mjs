@@ -1232,8 +1232,14 @@ export async function runWorker({
 
   const settings = readWorkspaceSettings(workspace);
   const allowAgy = settings.agyUnattended === true;
+  const allowCodex = settings.codexUnattended === true;
+  const configuredEngine = String(settings.engine || '').trim().toLowerCase();
   const workerEngine =
-    allowAgy && String(settings.engine || '').toLowerCase() === 'agy' ? 'agy' : 'claude';
+    allowAgy && configuredEngine === 'agy'
+      ? 'agy'
+      : allowCodex && (configuredEngine === 'codex' || configuredEngine === 'chatgpt')
+        ? 'codex'
+        : 'claude';
   writeLog(stdout, `worker: started (pid=${pid}, engine=${workerEngine})`);
   const desktopApi = createApiImpl({ workspace });
   const api = createStandaloneApiImpl({
@@ -1241,7 +1247,11 @@ export async function runWorker({
     workspace,
     runner,
     env,
-    unattended: { allowCommand: isRoutineCommand, ...(allowAgy ? { allowAgy } : {}) },
+    unattended: {
+      allowCommand: isRoutineCommand,
+      ...(allowAgy ? { allowAgy } : {}),
+      ...(allowCodex ? { allowCodex } : {}),
+    },
   });
 
   const parsedMaxParallel = Number(maxParallelGoals);
@@ -1526,7 +1536,7 @@ export async function runWorker({
     const waitingSessions = new Set(
       workspace ? listPendingApprovals(workspace).map((a) => a.sessionId) : [],
     );
-    const plans = planGoals(db, { waiting: (sid) => waitingSessions.has(sid), allowAgy });
+    const plans = planGoals(db, { waiting: (sid) => waitingSessions.has(sid), allowAgy, allowCodex });
     let startedAny = false;
 
     for (const plan of plans) {

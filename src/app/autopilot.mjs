@@ -68,7 +68,7 @@ function batchAwaitingYou(db, goalId) {
  * @returns {{ goalId: number, type: 'run' | 'pause' | 'idle' | 'batch', proposalId: number | null, reason: string | null, planSessionId?: string }}
  *   `batch` (loop goals only): launch the batch plan written by `planSessionId`.
  */
-export function planGoal(db, goalId, status, { live = () => false, waiting = () => false, allowAgy = false } = {}) {
+export function planGoal(db, goalId, status, { live = () => false, waiting = () => false, allowAgy = false, allowCodex = false } = {}) {
   if (status === 'blocked') {
     return { goalId, type: 'pause', proposalId: null, reason: 'the goal is blocked' };
   }
@@ -241,7 +241,11 @@ export function planGoal(db, goalId, status, { live = () => false, waiting = () 
   }
 
   const stepEngine = String(nextStep.engine ?? '').toLowerCase();
-  if (stepEngine !== 'claude' && !(allowAgy && stepEngine === 'agy')) {
+  const allowedStep =
+    stepEngine === 'claude' ||
+    (allowAgy && stepEngine === 'agy') ||
+    (allowCodex && (stepEngine === 'codex' || stepEngine === 'chatgpt'));
+  if (!allowedStep) {
     return {
       goalId,
       type: 'pause',

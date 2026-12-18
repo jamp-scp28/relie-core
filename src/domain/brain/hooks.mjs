@@ -1,5 +1,5 @@
 /**
- * Unified hook adapter for Claude Code and Antigravity CLI (`agy`),
+ * Unified hook adapter for Claude Code, Antigravity CLI (`agy`), and OpenAI Codex CLI (`codex`),
  * plus portable approved-only export/import and in-session distillation prompt builder.
  *
  * Critical differences handled here:
@@ -8,17 +8,26 @@
  *  - Antigravity (`agy`): PreInvocation -> `systemMessage` (omitted when empty to prevent history bloat);
  *                         PreToolUse -> explicit `{ decision: 'allow' | 'deny', reason }`
  *                         (because `{}` denies in `agy` CLI).
+ *  - OpenAI Codex (`codex` / `chatgpt`): Claude-compatible UserPromptSubmit/PreToolUse/Stop events,
+ *                         reading `session_id` or `thread_id`.
  */
 
 export const EXPORT_SCHEMA_VERSION = 2;
 
+export function normalizeHookEngine(engine) {
+  const raw = String(engine ?? 'claude').trim().toLowerCase();
+  if (raw === 'agy') return 'agy';
+  if (raw === 'codex' || raw === 'chatgpt' || raw === 'openai') return 'codex';
+  return 'claude';
+}
+
 /**
- * Normalizes raw stdin JSON from Claude Code or Antigravity CLI hooks.
- * @param {'claude' | 'agy'} engine
+ * Normalizes raw stdin JSON from Claude Code, Antigravity CLI, or Codex CLI hooks.
+ * @param {'claude' | 'agy' | 'codex'} engine
  * @param {object} raw
  */
 export function normalizeHookInput(engine, raw = {}) {
-  const eng = String(engine ?? 'claude').trim().toLowerCase() === 'agy' ? 'agy' : 'claude';
+  const eng = normalizeHookEngine(engine);
   const payload = raw && typeof raw === 'object' ? raw : {};
 
   if (eng === 'agy') {
@@ -54,9 +63,9 @@ export function normalizeHookInput(engine, raw = {}) {
           ? 'post'
           : rawEvent.toLowerCase();
   return {
-    engine: 'claude',
+    engine: eng,
     event,
-    sessionId: payload.session_id ?? null,
+    sessionId: payload.session_id ?? payload.thread_id ?? null,
     prompt: String(payload.prompt ?? ''),
     toolName: String(payload.tool_name ?? ''),
     toolInput: payload.tool_input ?? {},
@@ -66,10 +75,10 @@ export function normalizeHookInput(engine, raw = {}) {
 }
 
 /**
- * Formats a brain hook decision into the exact JSON schema expected by Claude Code or `agy`.
+ * Formats a brain hook decision into the exact JSON schema expected by Claude Code, `agy`, or `codex`.
  */
 export function formatHookOutput(engine, event, { block = '', blocked = false, reason = null } = {}) {
-  const eng = String(engine ?? 'claude').trim().toLowerCase() === 'agy' ? 'agy' : 'claude';
+  const eng = normalizeHookEngine(engine);
 
   if (event === 'gate') {
     if (eng === 'agy') {
@@ -77,6 +86,20 @@ export function formatHookOutput(engine, event, { block = '', blocked = false, r
       return blocked
         ? { decision: 'deny', reason: reason || 'Blocked by Relie brain gate' }
         : { decision: 'allow' };
+    }
+    if (eng === 'codex') {
+      const denyReason = reason || 'Blocked by Relie brain gate';
+      return blocked
+        ? {
+            decision: 'block',
+            reason: denyReason,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: denyReason,
+            },
+          }
+        : {};
     }
     return blocked
       ? {

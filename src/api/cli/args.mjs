@@ -40,7 +40,7 @@ Commands:
   decide <id> accept|decline|park        Act on a proposal
   batch list [--goal <id>]               List parallel batches
   batch show <id>                        Show batch details, tasks, and reviews
-  batch start --goal <id> [--plan <file>] [--branch <name>] [--concurrency <n>] [--engine <claude|agy|deepseek>] [--model <id>] [--auto] [--pr]
+  batch start --goal <id> [--plan <file>] [--branch <name>] [--concurrency <n>] [--engine <claude|agy|codex|deepseek>] [--model <id>] [--auto] [--pr]
                                          Start a batch from a goal's batch plan (--auto: resolve conflicts and land without stopping;
                                          --pr: land by pushing the branch and opening a GitHub PR instead of merging into base)
   batch auto <id> on|off                 Switch a batch between auto (resolves and lands itself) and manual
@@ -67,7 +67,7 @@ Commands:
   postmortem list|add|edit|evaluate|rm   Alias for playbook (writes to Playbook)
   brain list|add|approve|retire|inbox|log|dismiss|distill [--run]|redistill --goal <id>|rescan <session>|collapse|stats|export [file] [--all]|import <file> [--dry-run]
                                          Manage local learning brain, correction inbox, and portable rules
-  hook --engine <claude|agy>             Unified stdin/stdout hook adapter for Claude Code and Antigravity CLI
+  hook --engine <claude|agy|codex>       Unified stdin/stdout hook adapter for Claude Code, Antigravity CLI, and Codex CLI
   worker [--once]                        Run unattended autopilot and scheduled jobs
   brief [--project <p>] [--goal <id>]    Print the agent brief
         [--only <list>] [--since <days>] [--all] [--tldr]

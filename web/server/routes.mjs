@@ -130,7 +130,7 @@ const ROUTES = [
   ['GET', '/api/approvals', ({ api }) => api.listApprovals()],
   ['POST', /^\/api\/approvals\/([^/]+)$/, ({ api, body }, [id]) => api.answerApproval(id, body ?? {})],
 
-  ['GET', '/api/goals', ({ db }) => ({ goals: listGoals(db) })],
+  ['GET', '/api/goals', ({ db, url }) => ({ goals: listGoals(db, { all: url.searchParams.get('all') === 'true' }) })],
   [
     'POST',
     /^\/api\/goals\/([^/]+)\/start$/,

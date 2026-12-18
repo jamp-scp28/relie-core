@@ -10,7 +10,7 @@ const FAILED_STATUSES = new Set(['failed', 'error', 'blocked', 'conflict']);
 const DONE_TASK_STATUSES = new Set(['done', 'completed', 'merged', 'pr_open']);
 const RUNNING_STATUSES = new Set(['running', 'working']);
 
-const DEFAULT_ENGINES = Object.freeze(['claude', 'agy', 'deepseek']);
+const DEFAULT_ENGINES = Object.freeze(['claude', 'agy', 'codex', 'deepseek']);
 const DEFAULT_MODELS = Object.freeze({
   claude: Object.freeze([
     Object.freeze({ id: 'sonnet', label: 'Sonnet' }),
@@ -18,6 +18,7 @@ const DEFAULT_MODELS = Object.freeze({
     Object.freeze({ id: 'haiku', label: 'Haiku' }),
   ]),
   agy: Object.freeze([]),
+  codex: Object.freeze([]),
   deepseek: Object.freeze([
     Object.freeze({ id: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash' }),
     Object.freeze({ id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' }),

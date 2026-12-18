@@ -1,26 +1,40 @@
 import { h } from '../../lib/h.mjs';
 import { icon } from '../../lib/sidebar-icons.mjs';
+import { filterGoals, GOAL_STATUS_FILTERS, isClosed } from '../../lib/goals.mjs';
 import { goalTitle, svgIcon } from '../cockpit/shared.mjs';
-import { goalState, goalStateLabel } from '../../lib/study-model.mjs';
+import { goalState, goalStateLabel, hasLiveSession } from '../../lib/study-model.mjs';
+import { syncMotion } from './svg.mjs';
 
-// Keep a pinned goal inside its project, moving both to the top of their lists.
-export function projectGroups(st) {
+const liveFilters = ['running', 'blocked', 'review', 'paused'];
+const filters = [...new Set(['active', 'all', ...liveFilters, ...GOAL_STATUS_FILTERS])];
+const includesHistory = (filter) => filter === 'all' || filter === 'closed' || isClosed(filter);
+const titleCase = (s) => s[0].toUpperCase() + s.slice(1);
+const priority = { running: 0, blocked: 1, review: 2, paused: 3, queued: 3, done: 4 };
+
+// Filter before separating pins. Within each activity tier filterGoals supplies newest-first order.
+export function projectGroups(st, status = 'active') {
   const pins = new Map((st.pins ?? []).map((id, i) => [Number(id), i]));
+  const pinned = [];
   const projects = new Map();
-  for (const goal of st.goals ?? []) {
-    if (goal.kind === 'group') continue;
+  const byState = liveFilters.includes(status);
+  const context = { detail: st.goalDetail, sessions: st.sessions, approvals: st.approvals };
+  for (const goal of filterGoals(st.goals, { status: byState ? 'active' : status })) {
+    const state = goalState(goal, context);
+    const live = state === 'running' || (state !== 'queued' && hasLiveSession(goal, context));
+    if (byState && (status === 'running' ? !live : state !== status)) continue;
+    const rank = pins.get(Number(goal.id));
+    if (rank != null) {
+      pinned.push({ goal, state, live, rank, pinned: true });
+      continue;
+    }
     const name = goal.project || 'No project';
-    if (!projects.has(name)) projects.set(name, { name, rows: [], rank: Infinity });
-    const project = projects.get(name);
-    const rank = pins.get(Number(goal.id)) ?? Infinity;
-    const state = goalState(goal, { detail: st.goalDetail, sessions: st.sessions, approvals: st.approvals });
-    project.rank = Math.min(rank, project.rank);
-    project.rows.push({ goal, state, rank, pinned: rank < Infinity });
+    if (!projects.has(name)) projects.set(name, { name, rows: [] });
+    projects.get(name).rows.push({ goal, state, live, pinned: false });
   }
-  for (const p of projects.values()) {
-    p.rows.sort((a, b) => a.rank - b.rank || Number(a.state === 'done') - Number(b.state === 'done'));
-  }
-  return [...projects.values()].sort((a, b) => a.rank - b.rank || a.name.localeCompare(b.name));
+  const groups = [...projects.values()].sort((a, b) => a.name.localeCompare(b.name));
+  for (const p of groups) p.rows.sort((a, b) => priority[a.state] - priority[b.state]);
+  if (pinned.length) groups.unshift({ name: 'Pinned', pinned: true, rows: pinned.sort((a, b) => a.rank - b.rank) });
+  return groups;
 }
 
 /** Goals whose title, project, #id, state or one of their sessions' titles contain `query`. */
@@ -30,8 +44,8 @@ export function filterGroups(groups, query, sessions = []) {
   const bySession = new Set(sessions
     .filter((s) => [s.shortTitle, s.title].join(' ').toLowerCase().includes(q))
     .map((s) => Number(s.goalId)));
-  return groups.map((p) => ({ ...p, rows: p.rows.filter(({ goal, state }) =>
-    [goal.title, goal.shortTitle, p.name, '#' + goal.id, state].join(' ').toLowerCase().includes(q) ||
+  return groups.map((p) => ({ ...p, rows: p.rows.filter(({ goal, state, live }) =>
+    [goal.title, goal.shortTitle, goal.project, p.name, '#' + goal.id, goal.status, state, goalStateLabel(goal, state), live ? 'running' : ''].join(' ').toLowerCase().includes(q) ||
     bySession.has(Number(goal.id))) })).filter((p) => p.rows.length);
 }
 
@@ -40,11 +54,64 @@ export function filterGroups(groups, query, sessions = []) {
  * workspace controls (connection, compact loop, theme, classic layout, configuration).
  */
 export function createGoalRail({ act, actions, doc }) {
-  const list = h('div', { class: 'sg-list' });
+  const pins = h('section', { class: 'sg-pins', hidden: true });
+  const projects = h('div', { class: 'sg-projects' });
+  const list = h('div', { class: 'sg-list' }, pins, projects);
   const control = (name, ico, onClick, keys) => h('button', {
     type: 'button', class: 'sg-tool', title: name, 'aria-label': name, 'aria-keyshortcuts': keys, onClick,
   }, ico);
-  let query = '', cursor = 0, searching = false;
+  let query = '', cursor = 0, searching = false, filter = 'active', visible = [];
+  let history = [], loadingHistory = false;
+  const trigger = control('Filter by status', icon('filter', { size: 17 }), () => toggleMenu(menu.hidden));
+  trigger.setAttribute('aria-haspopup', 'menu');
+  trigger.setAttribute('aria-expanded', 'false');
+  const options = filters.map((value) => h('button', {
+    type: 'button', role: 'menuitemradio', tabindex: '-1', dataset: { value },
+    onClick: () => chooseFilter(value),
+  }, titleCase(value)));
+  const menu = h('div', { class: 'sg-menu', role: 'menu', 'aria-label': 'Goal status', hidden: true }, options);
+  const picker = h('div', { class: 'sg-filter',
+    onFocusOut: (e) => { if (!picker.contains(e.relatedTarget)) toggleMenu(false); },
+    onKeyDown: (e) => {
+      if (menu.hidden && !['ArrowDown', 'ArrowUp'].includes(e.key)) return;
+      const i = options.indexOf(e.target);
+      if (e.key === 'Escape') toggleMenu(false, true);
+      else if (menu.hidden) toggleMenu(true);
+      else if (e.key === 'Home') options[0].focus();
+      else if (e.key === 'End') options.at(-1).focus();
+      else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        options[(i + (e.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length].focus();
+      } else return;
+      e.preventDefault();
+      e.stopPropagation();
+    },
+  }, trigger, menu);
+  const reset = h('button', { type: 'button', class: 'sg-reset', hidden: true,
+    title: 'Show active goals', onClick: () => chooseFilter('active') });
+
+  function toggleMenu(open, returnFocus = false) {
+    menu.hidden = !open;
+    trigger.setAttribute('aria-expanded', String(open));
+    if (open) options[filters.indexOf(filter)].focus();
+    else if (returnFocus) trigger.focus();
+  }
+  async function chooseFilter(value) {
+    filter = value;
+    cursor = pins.scrollTop = projects.scrollTop = 0;
+    toggleMenu(false, true);
+    const load = includesHistory(value) && !loadingHistory;
+    if (load) loadingHistory = true;
+    draw();
+    if (!load) return;
+    try {
+      history = (await actions.loadGoalHistory()).filter((goal) => isClosed(goal.status));
+    } catch {
+      actions.toast('Could not load older goals. Showing recent history.');
+    } finally {
+      loadingHistory = false;
+      draw();
+    }
+  }
   const input = h('input', {
     type: 'search', class: 'sg-search', placeholder: 'Filter goals or sessions', 'aria-label': 'Filter goals',
     autocomplete: 'off', spellcheck: 'false',
@@ -62,8 +129,8 @@ export function createGoalRail({ act, actions, doc }) {
   const root = h('nav', { class: 'study-goals', 'aria-label': 'Goals by project' },
     h('div', { class: 'sg-head' }, h('span', { class: 'sg-title' }, 'Goals', count),
       control('Find a goal (Ctrl P)', svgIcon('search', 17), () => openSearch(), 'Control+P'),
-      control('New goal (Ctrl K)', svgIcon('plus', 17), () => actions.openOmnibar({ type: 'goal' }), 'Control+K')),
-    searchRow, list,
+      control('New goal (Ctrl K)', svgIcon('plus', 17), () => actions.openOmnibar({ type: 'goal' }), 'Control+K'), picker),
+    reset, searchRow, list,
     h('div', { class: 'sg-foot' }, status, toggles));
   let previousId, palette, signature, last;
 
@@ -121,30 +188,57 @@ export function createGoalRail({ act, actions, doc }) {
   }
 
   function draw() {
-    const { st, groups, K } = last;
-    const shown = filterGroups(groups, query, st.sessions ?? []);
+    const { st, K } = last;
+    // The live snapshot wins over archived rows, especially if a goal has reopened.
+    let source = st;
+    if (includesHistory(filter) && history.length) {
+      const goals = new Map(history.map((goal) => [goal.id, goal]));
+      for (const goal of st.goals ?? []) goals.set(goal.id, goal);
+      source = { ...st, goals: [...goals.values()] };
+    }
+    const shown = filterGroups(projectGroups(source, filter), query, st.sessions ?? []);
+    const loading = includesHistory(filter) && loadingHistory;
+    const next = JSON.stringify([st.selectedGoalId, st.collapsed, query, filter, loading, shown.map((p) =>
+      [p.name, p.rows.map(({ goal, state, pinned, live }) => [goal.id, goal.project, goal.title, goal.shortTitle, goal.status, goal.sessions, state, pinned, live])])]);
+    if (palette === K && signature === next) return;
+    signature = next;
+    palette = K;
+    const label = titleCase(filter);
+    trigger.title = 'Filter goal status · ' + label;
+    trigger.setAttribute('aria-label', trigger.title);
+    options.forEach((el) => el.setAttribute('aria-checked', String(el.dataset.value === filter)));
+    reset.hidden = filter === 'active';
+    reset.replaceChildren(h('span', null, label), svgIcon('close', 12));
+    count.textContent = String(shown.reduce((n, p) => n + p.rows.length, 0)).padStart(2, '0');
     const active = list.contains(doc.activeElement) ? doc.activeElement.dataset.key : null;
     const changed = previousId !== st.selectedGoalId;
     previousId = st.selectedGoalId;
-    const row = ({ goal, state, pinned }) => {
+    const row = ({ goal, state, pinned, live }) => {
       const selected = goal.id === st.selectedGoalId;
-      const label = goalStateLabel(goal, state);
+      const label = goalStateLabel(goal, state) + (live && state !== 'running' ? ' · Session running' : '');
       const pin = (pinned ? 'Unpin ' : 'Pin ') + goalTitle(goal);
-      return h('div', { class: ['sg-row', selected && 'is-selected'], dataset: { state } },
+      return h('div', { class: ['sg-row', selected && 'is-selected', live && 'is-running'], dataset: { state } },
+        state === 'running' ? h('span', { class: 'sg-sweep', 'aria-hidden': 'true' }) : null,
         h('button', { type: 'button', class: 'sg-link', dataset: { key: 'goal-' + goal.id },
           'aria-current': selected ? 'page' : null, 'aria-label': goalTitle(goal) + ', ' + label,
-          title: '#' + goal.id + ' · ' + goal.title + ' · ' + label, onClick: () => { closeSearch(); act('go:' + goal.id); } },
+          title: ['#' + goal.id, goal.project, goal.title, label].filter(Boolean).join(' · '), onClick: () => { closeSearch(); act('go:' + goal.id); } },
           h('span', { class: 'sg-marker', 'aria-hidden': 'true', style: { color: K.stateColor(state) } }),
           h('span', { class: 'sg-name' }, goalTitle(goal))),
         h('button', { type: 'button', class: 'sg-pin', dataset: { key: 'pin-' + goal.id },
           title: pin, 'aria-label': pin, 'aria-pressed': String(pinned),
           onClick: () => void actions.goalAction('pin', goal) }, svgIcon('pin', 14)));
     };
-    const scroll = list.scrollTop;
-    list.replaceChildren(...shown.map(({ name, rows }) => {
+    const scroll = projects.scrollTop, pinScroll = pins.scrollTop;
+    const pinned = shown[0]?.pinned ? shown[0].rows : [];
+    visible = [...pinned];
+    pins.hidden = !pinned.length;
+    pins.replaceChildren(h('header', { class: 'sg-group' }, h('span', null, 'Pinned'),
+      h('small', null, String(pinned.length).padStart(2, '0'))), ...pinned.map(row));
+    projects.replaceChildren(...shown.filter((p) => !p.pinned).map(({ name, rows }) => {
       const key = 'study-project:' + name;
       // A filter shows every match, even inside a collapsed project.
       const closed = !query && st.collapsed?.includes(key);
+      if (!closed) visible.push(...rows);
       const selected = rows.some((r) => r.goal.id === st.selectedGoalId);
       return h('section', { class: 'sg-project' },
         h('button', { type: 'button', class: ['sg-group', selected && 'current'], title: name,
@@ -152,8 +246,13 @@ export function createGoalRail({ act, actions, doc }) {
           svgIcon('chevron', 13), h('span', null, name), h('small', null, String(rows.length).padStart(2, '0'))),
         closed ? null : rows.map(row));
     }));
-    list.scrollTop = scroll;
-    if (!shown.length) list.appendChild(h('p', { class: 'sg-empty' }, query ? 'No goal matches “' + query.trim() + '”' : 'No goals yet'));
+    syncMotion(list);
+    pins.scrollTop = pinScroll;
+    projects.scrollTop = scroll;
+    cursor = Math.min(cursor, Math.max(0, visible.length - 1));
+    if (loading) projects.appendChild(h('p', { class: 'sg-empty', role: 'status' }, 'Loading history…'));
+    else if (!shown.length) projects.appendChild(h('p', { class: 'sg-empty' },
+      query ? 'No goal matches “' + query.trim() + '”' : filter === 'all' ? 'No goals yet' : 'No goals under ' + label));
     const focus = active && [...list.querySelectorAll('button')].find((el) => el.dataset.key === active);
     if (focus) focus.focus({ preventScroll: true });
     if (changed || active?.startsWith('pin-')) {
@@ -163,18 +262,11 @@ export function createGoalRail({ act, actions, doc }) {
     highlight();
   }
 
-  function render(st, groups, K, view = {}) {
+  function render(st, K, view = {}) {
     drawTools({ st, ...view });
-    const next = JSON.stringify([st.selectedGoalId, st.collapsed, query, groups.map((p) =>
-      [p.name, p.rows.map(({ goal, state, pinned }) => [goal.id, goal.title, goal.shortTitle, goal.status, goal.sessions, state, pinned])])]);
-    last = { st, groups, K };
-    if (palette === K && signature === next) return;
-    signature = next;
-    if (palette !== K) palette = K;
-    const total = groups.reduce((n, p) => n + p.rows.length, 0);
-    count.textContent = String(total).padStart(2, '0');
+    last = { st, K };
     draw();
   }
   const toggleSearch = () => (searching && doc.activeElement === input ? (closeSearch(), input.blur?.()) : openSearch());
-  return { root, render, openSearch, toggleSearch, closeSearch };
+  return { root, render, openSearch, toggleSearch, closeSearch, get visible() { return visible; } };
 }

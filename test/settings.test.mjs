@@ -56,7 +56,7 @@ describe('workspace settings', () => {
       assert.equal(readWorkspacePermissionMode(ws, 'agy'), 'bypassPermissions');
 
       const items = buildSettingsItems(ws);
-      assert.equal(items.length, 11);
+      assert.equal(items.length, 14);
       const agyItem = items.find((i) => i.key === 'agyPermissionMode');
       assert.equal(agyItem.value, 'bypassPermissions');
       assert.match(agyItem.hint, /--dangerously-skip-permissions/);

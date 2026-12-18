@@ -333,7 +333,25 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const g = currentGoal();
     if (!g || g.id !== loopSheet.goalId) return closeActiveModal();
     const d = st.goalDetail?.goal?.id === g.id ? st.goalDetail : null;
-    const batches = d?.batches ?? [];
+    const { modal } = loopSheet;
+    const body = modal.bodyEl;
+    const reader = loopSheet.reader;
+    if (reader && d?.loop && reader.stage >= 0) {
+      reader.key = d.loop.ledger?.filter((s) => !s.retired)[reader.stage]?.key;
+      reader.stage = -1;
+    }
+    const activity = describeLoopActivity({ goal: g, detail: d, worker: st.worker, resuming: isResuming(g.id) });
+    const sessions = new Map((d?.sessions ?? []).map((s) => [String(s.id), sessionTitle(s)]));
+    // Polling should leave an open instruction, scroll position and keyboard focus intact.
+    const signature = JSON.stringify([goalTitle(g), g.status, d?.loop, Boolean(d), d?.loop ? null : st.loops,
+      st.loopBusy, activity, isResuming(g.id), reader?.key, [...sessions]]);
+    if (loopSheet.signature === signature) return;
+    loopSheet.signature = signature;
+    const outline = body.querySelector('.sl-outline');
+    const detail = body.querySelector('.sl-detail');
+    const prompt = body.querySelector('.sl-prompt');
+    const focus = doc.activeElement;
+    const outlineTop = outline?.scrollTop ?? 0, detailTop = detail?.scrollTop ?? 0;
     loopSheet.modal.setTitle(d?.loop?.name || (d ? 'No loop attached' : 'Loop'));
     loopSheet.modal.setSubtitle(`Goal #${g.id} · ${goalTitle(g)}`);
     loopSheet.modal.setBody(d
@@ -342,7 +360,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         loops: st.loops,
         busy: st.loopBusy,
         closed: isClosed(g.status),
-        activity: describeLoopActivity({ goal: g, detail: d, worker: st.worker, resuming: isResuming(g.id) }),
+        activity, reader,
         resuming: isResuming(g.id),
       }, {
         onAttach: (templateId) => void setGoalLoop(g, templateId),
@@ -351,13 +369,30 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         onReviewPause: () => openPauseReviewModalFor(g, d),
         onResume: () => openPauseReviewModalFor(g, d),
         onComplete: () => void goalAction('done', g),
+        sessionLabel: (id) => sessions.get(String(id)),
         onOpenSession: openSession,
-        onOpenBatch: (id) => openBatchModalFor({ batch: batches.find((b) => b.id === id) ?? { id } }),
+        onOpenBatch: (id) => openBatchModalFor({ batch: store.getState().goalDetail?.batches?.find((b) => b.id === id) ?? { id } }),
         onManageLoops: () => openConfigModalFor('loops'),
       })
       : h('p', { class: 'faint' }, 'Loading the loop…'));
+    if (!reader || !d?.loop) return;
+    const nextOutline = body.querySelector('.sl-outline');
+    const nextDetail = body.querySelector('.sl-detail');
+    const changedStep = detail?.dataset.step !== nextDetail?.dataset.step;
+    const nextPrompt = body.querySelector('.sl-prompt');
+    const current = body.querySelector('[aria-current="step"]');
+    if (nextOutline) nextOutline.scrollTop = outlineTop;
+    if (nextDetail && !changedStep) {
+      if (prompt && nextPrompt) nextPrompt.open = prompt.open;
+      nextDetail.scrollTop = detailTop;
+    }
+    // The initial sheet becomes visible after the cockpit's mutation observer runs.
+    if (!outline || changedStep) queueMicrotask(() => current?.scrollIntoView?.({ block: 'nearest' }));
+    if (outline?.contains(focus) || focus?.classList?.contains('sl-current')) current?.focus?.({ preventScroll: true });
+    else if (focus?.classList?.contains('sl-picker')) body.querySelector('.sl-picker')?.focus?.({ preventScroll: true });
+    else if (detail?.contains(focus)) nextDetail?.focus?.({ preventScroll: true });
   };
-  /** Loop details: steps, refs, pause and controls. `step` scrolls to that step. */
+  /** A peak selects its non-retired step by key. Opening the whole loop follows current work. */
   const openLoopSheet = (step = -1) => {
     const g = currentGoal();
     if (!g) return null;
@@ -375,12 +410,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     });
     modal.dialog.classList?.add?.('loop-sheet');
     activeModal = modal;
-    loopSheet = { modal, goalId: g.id };
+    const reader = store.getState().layout === 'study' ? {
+      stage: step, key: null,
+      onSelect(key) { reader.key = key; renderLoopSheet(); },
+    } : null;
+    loopSheet = { modal, goalId: g.id, reader };
     renderLoopSheet();
-    // The range shows non-retired steps only, so index those.
-    const target = step >= 0 ? modal.bodyEl.querySelectorAll?.('.loop-panel-step:not(.is-retired)')?.[step] : null;
-    target?.classList?.add?.('is-focused');
-    target?.scrollIntoView?.({ block: 'center' });
     return modal;
   };
 
@@ -1363,6 +1398,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     store,
     actions: {
       currentGoal: () => currentGoal(),
+      loadGoalHistory: async () => (await store.fetchJson('/api/goals?all=true')).goals,
       mountSessionChat,
       showGoalHash: () => {
         const id = store.getState().selectedGoalId;

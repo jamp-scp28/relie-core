@@ -397,7 +397,7 @@ export const HELP = [
   ['→ / v', 'read the transcript (expands a collapsed project)'],
   ['Enter', 'Enter chat here: send, queue, /stop, approvals (default)'],
   ['w', 'same chat in its own window'],
-  ['R / W', 'R raw CLI here / W in its own window (claude/agy itself: no queue or status)'],
+  ['R / W', 'R raw CLI here / W in its own window (claude/agy/codex itself: no queue or status)'],
   ['/', 'filter (words match title, project, #goal, engine, status)'],
   ['Esc', 'clear the filter, else back to Goals'],
   ['green ●', 'finished since you last opened it (opening it clears it)'],
@@ -1143,7 +1143,7 @@ export async function runCockpit({
 
   const resumeSession = async (selected) => {
     if (!resumeCommand(selected, { workspace })) {
-      statusMessage = `Cannot resume ${selected.id}: requires claude/agy session with cliId`;
+      statusMessage = `Cannot resume ${selected.id}: requires claude/agy/codex session with cliId`;
       draw();
       return;
     }
@@ -1319,7 +1319,7 @@ export async function runCockpit({
       if (resume) {
         const spec = resumeCommand(session, { workspace });
         if (!spec) {
-          statusMessage = `Cannot resume ${session.id}: requires claude/agy session with cliId`;
+          statusMessage = `Cannot resume ${session.id}: requires claude/agy/codex session with cliId`;
           return draw();
         }
         opened = (openWindow ?? openInNewWindow)(

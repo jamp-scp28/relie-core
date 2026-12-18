@@ -130,6 +130,23 @@ describe('web/public/components/loop-panel', () => {
     assert.deepEqual(fallbackCalls, ['resume']);
   });
 
+  it('keeps pause review accessible while reading another step in Study', () => {
+    const calls = [];
+    const loop = { ...LOOP, state: { paused: true, pauseReason: 'Confirm release' } };
+    const reader = { key: 'plan', onSelect: (key) => { reader.key = key; } };
+    const open = () => renderLoopPanel(h, { loop, reader }, { onReviewPause: () => calls.push('review') });
+    const plan = open();
+    assert.equal(text(byTag(plan, 'H2')[0]), 'Plan');
+    assert.match(text(plan), /Plan agreed/);
+    button(plan, 'Review pause').listeners.click();
+    assert.deepEqual(calls, ['review']);
+    button(plan, 'Current step ↗').listeners.click();
+    const current = open();
+    assert.equal(text(byTag(current, 'H2')[0]), 'Build');
+    assert.match(text(current), /Confirm release/);
+    assert.equal(byTag(current, 'BUTTON').filter((b) => text(b) === 'Review pause').length, 1);
+  });
+
   it('shows a finished loop as finished with Close goal, not as an amber pause', () => {
     const calls = [];
     const loop = { ...LOOP, state: { paused: true, lastDecision: 'done', pauseReason: 'All steps reached.' } };

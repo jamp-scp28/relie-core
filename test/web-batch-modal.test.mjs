@@ -277,7 +277,7 @@ describe('batch-modal pure helpers', () => {
     assert.deepEqual(catalog.models['custom-eng'], [{ id: 'custom-mod', label: 'custom-mod' }]);
 
     const fallback = normalizeModelsCatalog(null);
-    assert.deepEqual(fallback.engines, ['claude', 'agy', 'deepseek']);
+    assert.deepEqual(fallback.engines, ['claude', 'agy', 'codex', 'deepseek']);
 
     const plan = {
       goalId: 9,
@@ -785,7 +785,7 @@ describe('openBatchModal', () => {
     assert.equal(collectText(modal.elements.error).trim(), '');
     const engSel = findAll(modal.dialog, (n) => hasClass(n, 'batch-default-engine-select'))[0];
     const modSel = findAll(modal.dialog, (n) => hasClass(n, 'batch-default-model-select'))[0];
-    assert.deepEqual((engSel?.childNodes ?? []).map((o) => o.value), ['', 'claude', 'agy', 'deepseek']);
+    assert.deepEqual((engSel?.childNodes ?? []).map((o) => o.value), ['', 'claude', 'agy', 'codex', 'deepseek']);
     assert.deepEqual((modSel?.childNodes ?? []).map((o) => o.value), ['', 'sonnet', 'opus', 'haiku']);
     modal.close();
   });

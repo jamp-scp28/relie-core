@@ -56,8 +56,10 @@ Commands:
     show
     set [--permission-mode <auto|acceptEdits|bypassPermissions|plan>]
         [--agy-permission-mode <inherit|auto|acceptEdits|bypassPermissions|plan>]
+        [--codex-permission-mode <inherit|auto|acceptEdits|bypassPermissions|plan>]
         [--worker-permission-mode <inherit|auto|acceptEdits|plan>]
-        [--claude-model <model>] [--agy-model <model>]
+        [--claude-model <model>] [--agy-model <model>] [--codex-model <model>]
+        [--codex-reasoning-effort <default|low|medium|high|xhigh>]
 
   memory
     list [--project <name>] [--repo <name>] [--kind <kind>]
@@ -126,10 +128,11 @@ Subcommands:
 
 Subcommands:
   show
-      Show workspace runner settings (permissionMode, agyPermissionMode, workerPermissionMode, models).
+      Show workspace runner settings (permissionMode, agyPermissionMode, codexPermissionMode, workerPermissionMode, models).
   set [--permission-mode <mode>] [--agy-permission-mode <mode|inherit>]
-      [--worker-permission-mode <mode|inherit>]
-      [--claude-model <model>] [--agy-model <model>]
+      [--codex-permission-mode <mode|inherit>] [--worker-permission-mode <mode|inherit>]
+      [--claude-model <model>] [--agy-model <model>] [--codex-model <model>]
+      [--codex-reasoning-effort <default|low|medium|high|xhigh>]
       Update workspace settings in <workspace>/settings.json.
 `,
   memory: `Usage: relie memory <subcommand> [options] [args]
@@ -175,9 +178,12 @@ const VALUE_FLAGS = new Set([
   'title',
   'permission-mode',
   'agy-permission-mode',
+  'codex-permission-mode',
   'worker-permission-mode',
   'claude-model',
   'agy-model',
+  'codex-model',
+  'codex-reasoning-effort',
   'repo',
   'id',
 ]);
@@ -578,27 +584,36 @@ function parseCommandArgs(command, subcommand, rest, flags) {
     case 'settings:set': {
       const permissionMode = flags['permission-mode'];
       const agyPermissionMode = flags['agy-permission-mode'];
+      const codexPermissionMode = flags['codex-permission-mode'];
       const workerPermissionMode = flags['worker-permission-mode'];
       const claudeModel = flags['claude-model'];
       const agyModel = flags['agy-model'];
+      const codexModel = flags['codex-model'];
+      const codexReasoningEffort = flags['codex-reasoning-effort'];
       if (
         permissionMode === undefined &&
         agyPermissionMode === undefined &&
+        codexPermissionMode === undefined &&
         workerPermissionMode === undefined &&
         claudeModel === undefined &&
-        agyModel === undefined
+        agyModel === undefined &&
+        codexModel === undefined &&
+        codexReasoningEffort === undefined
       ) {
         throw new Error(
-          'Usage: relie settings set [--permission-mode <mode>] [--agy-permission-mode <mode|inherit>] [--worker-permission-mode <mode|inherit>] [--claude-model <model>] [--agy-model <model>]',
+          'Usage: relie settings set [--permission-mode <mode>] [--agy-permission-mode <mode|inherit>] [--codex-permission-mode <mode|inherit>] [--worker-permission-mode <mode|inherit>] [--claude-model <model>] [--agy-model <model>] [--codex-model <model>] [--codex-reasoning-effort <default|low|medium|high|xhigh>]',
         );
       }
       return {
         options: {
           permissionMode,
           agyPermissionMode,
+          codexPermissionMode,
           workerPermissionMode,
           claudeModel,
           agyModel,
+          codexModel,
+          codexReasoningEffort,
         },
         args: {},
       };

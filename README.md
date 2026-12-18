@@ -1,6 +1,6 @@
 # relie-core
 
-**Relie's brain as a dependency-free Node.js CLI and local web UI.** Manage Claude Code, Antigravity (`agy`) and DeepSeek sessions, goals, loops, proposals, live chats, and parallel batches from any terminal or browser—using the exact same `relie.db` as [Relie Desktop](https://github.com/jamp-scp28/relie), or completely standalone.
+**Relie's brain as a dependency-free Node.js CLI and local web UI.** Manage Claude Code, Antigravity (`agy`), OpenAI Codex / ChatGPT (`codex`), and DeepSeek sessions, goals, loops, proposals, live chats, and parallel batches from any terminal or browser—using the exact same `relie.db` as [Relie Desktop](https://github.com/jamp-scp28/relie), or completely standalone.
 
 > [!WARNING]
 > **Deprecated: the terminal UIs.** Both terminal UIs (`relie cockpit` and `relie-ui`, the Ink version) are deprecated and receive no new features; they will be removed in a future release. Use **`relie-web`** for the interactive UI and the plain `relie <command>` CLI for scripting. The CLI itself is **not** deprecated. See [Terminal UIs (deprecated)](#terminal-uis-deprecated).
@@ -28,7 +28,7 @@
 `relie-core` and **Relie Desktop** share the same SQLite database (`relie.db`) and domain model:
 
 - **Shared `relie.db`:** Both tools read and write the same workspace database (opened with `busy_timeout = 5000`). Relie Desktop owns schema migrations; `relie-core` never alters the schema and refuses to write if `PRAGMA user_version` is newer than its `SUPPORTED_SCHEMA` (`1`).
-- **Desktop-connected or standalone:** When the Relie Desktop server is running, mutations (starting batches, approving steps, sending chat turns) can route through its local HTTP API. When the desktop app is **not** installed or running, `relie-core` automatically falls back to its built-in standalone engine (`standalone-api.mjs` + `runner.mjs`), spawning `claude` / `agy` directly (or talking to DeepSeek / ACP agents) and updating `relie.db` itself.
+- **Desktop-connected or standalone:** When the Relie Desktop server is running, mutations (starting batches, approving steps, sending chat turns) can route through its local HTTP API. When the desktop app is **not** installed or running, `relie-core` automatically falls back to its built-in standalone engine (`standalone-api.mjs` + `runner.mjs`), spawning `claude` / `agy` / `codex` directly (or talking to DeepSeek / ACP agents) and updating `relie.db` itself.
 - **Standalone grants, approvals & turn context:** In standalone mode, `createSession`, `startForGoal`, and `sendMessage` automatically resolve `@mentions`, plain-text link names, project-linked repositories (`project_items`), and `ref:<Project>` into `sessions.dirs` (`--add-dir`), persist them on the session, and append the approved-folders, project, brief, and `/skill` note to headless `claude -p` turns (with `--permission-mode acceptEdits`, `--input-format stream-json`, and `--permission-prompt-tool stdio` by default). Interactive `can_use_tool` permission requests and `AskUserQuestion` prompts are surfaced as pending approvals (persisted under `<workspace>/.relie-core/approvals/`) so you can allow once, allow for the session (`Shift+A`), or deny directly from Cockpit or Chat.
 
 | Capability | Relie Desktop | `relie-core` |
@@ -40,7 +40,7 @@
 | **Live Chat, Queue & Approvals** | Console & Island | Terminal Chat (`Enter` / `relie chat <id>`) with `/queue`, `/stop`, `/approvals` (`Ctrl+A`) and standalone tool approvals |
 | **Parallel Batches** | Worktrees, preflight security/codemap, Decision Packets | Batch orchestration with auto, PR and stacked-PR landing (`relie batch ...`) |
 | **Loops, Retros & Playbook** | Full support | Loop templates, cycles, retros and playbook rules (`relie loop`, `retro`, `playbook`) |
-| **CLI Resume** | Integrated | Direct handoff (`claude --resume`, `agy --conversation`) |
+| **CLI Resume** | Integrated | Direct handoff (`claude --resume`, `agy --conversation`, `codex resume`) |
 | **Local GPU Voice, Tray & Hotkeys** | Built-in (Parakeet STT, Kokoro TTS, `Ctrl+Alt+K/S`) | Not included (terminal-only) |
 
 ---
@@ -49,7 +49,7 @@
 
 - **Zero-install core:** Uses Node.js built-ins (`node:sqlite`, `node:util` `parseArgs`, `node:test`). Nothing to compile or install.
 - **Local web UI (`relie-web`):** Serves the Relie UI (tree, flow canvas, omnibar, chat, batch, config and retro modals, loop panel, approvals) on `http://127.0.0.1`, installable as a PWA. See [Web UI](#web-ui-relie-web).
-- **Multiple engines:** `claude`, `agy` and `deepseek` (DeepSeek or any OpenAI-compatible endpoint via the bundled ACP server). A quota-aware router (`src/infra/quota-router.mjs`) picks an engine and model per role (plan, review, heavy, search) from `usage_limits`, falling back to another engine when a pool is exhausted. Optional ACP transport for Claude (`acpMode`, `relie acp install`).
+- **Multiple engines:** `claude`, `agy`, `codex` (OpenAI Codex / ChatGPT CLI, auto-discovered from `PATH`, `~/.codex/config.toml`, or WindowsApps MSIX, with live ChatGPT models read from `~/.codex/models_cache.json` and workspace `.mcp.json` injection) and `deepseek` (DeepSeek or any OpenAI-compatible endpoint via the bundled ACP server). A quota-aware router (`src/infra/quota-router.mjs`) picks an engine and model per role (plan, review, heavy, search) from `usage_limits`, falling back to another engine when a pool is exhausted. Optional ACP transport for Claude/AGY (`acpMode`, `relie acp install`).
 - **Loops, retros & playbook:** Loop templates with steps, review cycles (capped rounds, exit conditions), hard stops and pause review (`relie loop ...`, `relie goal pause|resume|step|wait|rounds`); retrospectives with evidence and auto-apply (`relie retro ...`); playbook rules and pitfalls (`relie playbook ...`, alias `postmortem`). A ready-made `ticket-to-prod` loop lives in [`docs/loops/`](docs/loops/README.md).
 - **Plugins:** `plugins/github-pr` (`pr-watch`) and `plugins/jira` (`jira-watch`) emit goal signals the loops read to advance a goal (PR merged/approved/checks passed; Jira status and replies). Jira credentials are read from `<workspace>/secrets/plugins/jira-api.json`.
 - **Delegation:** `relie delegate [--role search|plan|execute] [--goal <id>] "<question>"` lets an agent hand a sub-question to another session (depth limit 1).
@@ -72,6 +72,7 @@
   - Spawns the underlying CLI directly (`stdio: 'inherit'`, `shell: false`, `cwd` set to the workspace):
     - `claude` sessions with a `cli_id` run `claude --resume <cliId>` with `--add-dir <dir>` for each granted directory.
     - `agy` sessions with a `cli_id` run `agy --conversation <cliId>`.
+    - `codex` sessions with a `cli_id` run `codex resume <cliId>` with `--add-dir <dir>` for each granted directory.
   - When the resumed CLI exits, the cockpit reloads `relie.db` and returns control to the TUI.
 - **Goals, Proposals & Briefs:**
   - Create and transition goals (`goal add`, `goal status`, `goal note`, `goal pause|resume|step|facts|wait|rounds|rules`), track goal PRs (`goal prs`, `goal pr add|supersede`), review open proposals and parked items (`board`, `decide`, `step approve|dismiss`), and print compact project briefs (`relie brief`) built directly from `relie.db`.
@@ -124,9 +125,9 @@ See [`docs/ux/`](docs/ux/README.md) for a UX audit of both.
 ## Requirements
 
 - **Node.js `>= 22.13`** (required for built-in `node:sqlite`).
-- **`claude` and/or `agy` CLI** installed on `PATH` if you plan to run, chat with, or resume agent sessions.
+- **`claude`, `agy`, and/or `codex` CLI** installed if you plan to run, chat with, or resume agent sessions.
 - A **Relie workspace** containing `relie.db` (created by Relie Desktop or initialized in your workspace).
-- Optional: `gh` for PR landing (`batch pr`/`stack`) and the `github-pr` plugin; `RELIE_AGY_BIN` overrides the `agy` binary.
+- Optional: `gh` for PR landing (`batch pr`/`stack`) and the `github-pr` plugin; `RELIE_AGY_BIN` / `RELIE_CODEX_BIN` override the `agy` / `codex` binaries.
 
 ---
 
@@ -179,14 +180,14 @@ Run `relie --help` for the full, current list. Highlights:
 | `ls` | Show category → project → session tree |
 | `sessions [--open\|--closed] [-q <text>]` | List sessions |
 | `session <id> [--full]` | Show session details and turns |
-| `chat <id>` / `resume <id>` | Live chat window (deprecated TUI) / resume a `claude` or `agy` session directly |
+| `chat <id>` / `resume <id>` | Live chat window (deprecated TUI) / resume a `claude`, `agy`, or `codex` session directly |
 | `cockpit [--snapshot] [--tab <goals\|sessions\|config\|files>]` | Terminal cockpit (deprecated), or print one frame |
 | `goal list\|show\|add\|status\|note` | List, inspect, create, transition and annotate goals |
 | `goal pause\|resume\|step\|wait\|rules <id>` | Control a goal's loop / autopilot |
 | `goal facts\|rounds\|prs <id>`, `goal pr add\|supersede <id>` | Goal facts, review rounds and tracked PRs |
 | `board`, `decide <id> accept\|decline\|park`, `step approve\|dismiss <id>` | Proposals and parked items |
 | `batch list\|show` | List / inspect parallel batches |
-| `batch start --goal <id> [--plan <file>] [--branch <name>] [--concurrency <n>] [--engine <claude\|agy\|deepseek>] [--model <id>] [--auto] [--pr]` | Start a batch from a goal's batch plan |
+| `batch start --goal <id> [--plan <file>] [--branch <name>] [--concurrency <n>] [--engine <claude\|agy\|codex\|deepseek>] [--model <id>] [--auto] [--pr]` | Start a batch from a goal's batch plan |
 | `batch auto <id> on\|off` | Switch a batch between auto and manual |
 | `batch finish <id> merge\|pr\|stack`, `batch restack <id>` | Choose how a batch lands; update stacked PRs |
 | `batch merge\|pr\|cancel <id>` | Merge, open a PR for, or cancel a batch |
@@ -224,7 +225,7 @@ Press `?` inside `relie cockpit` at any time for the full shortcut reference.
 | **Sessions** | `↑` `↓` / `k` `j` / `PgUp` `PgDn` | Move selection / page |
 | | `Enter` / `w` | Open live chat here / in its own window |
 | | `→` / `v` | View transcript (expands collapsed project) |
-| | `R` / `W` | Resume raw CLI (`claude`/`agy`) here / in its own window |
+| | `R` / `W` | Resume raw CLI (`claude`/`agy`/`codex`) here / in its own window |
 | | `/` / `Esc` | Filter sessions / clear filter (or return to Goals) |
 | | `F` / `b` | Cycle goal filter (`all` → `goals` → `no-goal`) / group by goal |
 | | `←` / `z` / `Z` | Fold goal's older chats or collapse project / collapse all |
@@ -250,6 +251,7 @@ Press `?` inside `relie cockpit` at any time for the full shortcut reference.
 | `RELIE_NO_AUTO_INSTALL=1` | Never auto-install `ui/` or `acp/` dependencies |
 | `RELIE_WEB_PORT`, `RELIE_WEB_TOKEN` | Port and auth token for `relie-web` |
 | `RELIE_AGY_BIN` | Path of the `agy` binary |
+| `RELIE_CODEX_BIN` | Path of the `codex` binary (auto-discovered from `PATH`, `~/.codex/config.toml`, or WindowsApps MSIX if unset) |
 | `RELIE_ACP=1`, `RELIE_CLAUDE_ACP_ENTRY` | Force the ACP transport / point to a custom Claude ACP entry |
 | `RELIE_APPROVAL_TIMEOUT_MS` | How long a standalone tool approval waits before denying |
 
@@ -271,7 +273,8 @@ relie-core/
 │   │   ├── db/                SQLite adapters (goals, sessions, batches, loops, retros, playbook, memories, ...)
 │   │   ├── api.mjs            Relie Desktop HTTP API client
 │   │   ├── standalone-api.mjs Standalone fallback engine when Desktop isn't running
-│   │   ├── runner.mjs         Direct CLI process spawner (claude / agy / ACP)
+│   │   ├── runner.mjs         Direct CLI process spawner (claude / agy / codex / ACP)
+│   │   ├── codex-config.mjs   Codex CLI discovery, models_cache.json reader, and MCP config translation
 │   │   ├── quota-router.mjs   Quota-aware engine/model router
 │   │   └── deepseek-acp.mjs   Zero-dependency ACP server for DeepSeek / OpenAI-compatible APIs
 │   ├── app/                   Use cases & terminal UIs (cockpit, chat, worker, brief, resume, views/)

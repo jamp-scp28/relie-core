@@ -88,9 +88,7 @@ body .shell-grid .side-out {overflow:auto}
   grid-auto-rows:var(--goal-row);gap:var(--goal-gap) 8px;height:var(--goal-window);align-content:start;
   overflow-x:hidden;overflow-y:auto;scrollbar-width:thin;overscroll-behavior:contain;scroll-snap-type:y mandatory;
 }
-@media(prefers-reduced-motion:no-preference) {
-  .deck-scroll button {transition:background-color var(--ease-state)}
-}
+.deck-scroll button {transition:background-color var(--ease-state)}
 .mission {
   position:relative;min-width:0;container-type:inline-size;scroll-snap-align:start;border-radius:9px;
   border:1px solid color-mix(in srgb,var(--tone) 17%,transparent);
@@ -237,10 +235,8 @@ body .shell-grid .side-out {overflow:auto}
 .loop-alert:after {content:'';position:absolute;left:100%;width:14px;height:1px;background:currentColor}
 .loop-rail .loop-alert[hidden] {display:none}
 .loop-rail .loop-alert:hover {background:var(--color-surface-highest)}
-@media(prefers-reduced-motion:no-preference) {
-  .loop-alert {animation:loop-review 2s ease-out infinite}
-  @keyframes loop-review {from{box-shadow:0 0 0 0 var(--color-danger-line)}75%,to{box-shadow:0 0 0 9px transparent}}
-}
+.loop-alert {animation:loop-review 2s ease-out infinite}
+@keyframes loop-review {from{box-shadow:0 0 0 0 var(--color-danger-line)}75%,to{box-shadow:0 0 0 9px transparent}}
 .loop-tip,.loop-dialog {
   font:13px/1.45 var(--font-sans);color:var(--color-ink);border:1px solid var(--rim);border-radius:15px;
   background:color-mix(in srgb,var(--color-sheet) 94%,transparent);backdrop-filter:blur(20px) saturate(145%);
@@ -280,7 +276,7 @@ body .shell-grid .side-out {overflow:auto}
 .flow-stage .react-flow__node {cursor:pointer}
 .flow-root .react-flow__node:focus-visible {outline:2px solid var(--color-azure)}
 .flow-root .react-flow__node:is(:hover,:focus-within) {z-index:5!important}
-.flow-root .react-flow__edge.animated path.react-flow__edge-path {stroke-dasharray:9 5 1 5;animation:signal 1.5s linear infinite;filter:drop-shadow(0 0 4px var(--color-azure-line))}
+.flow-root .react-flow__edge.animated path.react-flow__edge-path {stroke-dasharray:9 5 1 5;shape-rendering:optimizeSpeed;animation:signal 1.5s linear infinite;filter:drop-shadow(0 0 4px var(--color-azure-line))}
 @keyframes signal {to{stroke-dashoffset:-40}}
 .core {width:210px;height:214px;position:relative;text-align:center}
 .session-hub {display:flex;flex-direction:column;align-items:center}
@@ -325,7 +321,6 @@ body .shell-grid .side-out {overflow:auto}
   .flow-pane .flow-head-title {font-size:17px}
   .flow-pane .flow-head-pill {display:none}
 }
-@media(prefers-reduced-motion:reduce) {.flow-root .react-flow__edge.animated path.react-flow__edge-path {animation:none}}
 
 
 .origin .tone-azure,.origin .tone-sky {--sb-tone:var(--color-azure-text)}

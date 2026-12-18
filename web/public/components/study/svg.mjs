@@ -13,6 +13,14 @@ export const seq = (k, cb) => Array.from({ length: k }, (_, i) => cb(i)).join(''
 export const pad = (i) => String(i).padStart(2, '0');
 export const safe = (s) => String(s ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 
+// Redrawn SVG and goal rows must pick up the current phase, even if a snapshot arrives mid-turn.
+const continuous = new Set(['study-spin', 'study-flow', 'sg-sweep', 'sg-alert']);
+export function syncMotion(container) {
+  for (const animation of container.getAnimations?.({ subtree: true }) ?? []) {
+    if (animation.startTime !== 0 && continuous.has(animation.animationName)) animation.startTime = 0;
+  }
+}
+
 /** CSS custom properties read by `readPalette` (from `study.css`), with the study's dark values as fallback. */
 export const PALETTE_VARS = {
   bg: ['--study-bg', '#070908'], panel: ['--study-panel', '#101715'], hover: ['--study-hover', '#101a18'],
@@ -119,7 +127,10 @@ export function makeKit(P) {
 
   /** Main session: the Relie nucleus logo (icons/logo.svg, same as the classic canvas) on a soft halo. */
   function core(x, y, k = 1, dim = false) {
-    const art = glow(0, 0, 200, 'ice', 0.16) + glow(0, 0, 120, 'ice', 0.22) + '<image href="./icons/logo.svg" x="-118" y="-118" width="236" height="236" preserveAspectRatio="xMidYMid meet"/>';
+    // Reference the static layers so the document controls rotation and the prompt stays upright.
+    const logo = '<g class="study-ribbon"><use href="./icons/logo.svg#relie-ribbon"/></g>' +
+      '<use href="./icons/logo.svg#relie-prompt"/>';
+    const art = glow(0, 0, 200, 'ice', 0.16) + glow(0, 0, 120, 'ice', 0.22) + g(0, 0, logo, 236 / 880);
     return g(x, y, art, k, dim ? 'opacity=".35"' : '');
   }
 

@@ -3,7 +3,7 @@
  * batch views, API clients, and the quota router.
  */
 
-export const DEFAULT_ENGINES = Object.freeze(['claude', 'agy', 'deepseek']);
+export const DEFAULT_ENGINES = Object.freeze(['claude', 'agy', 'codex', 'deepseek']);
 
 export const DEFAULT_MODELS = Object.freeze({
   claude: Object.freeze([
@@ -12,6 +12,7 @@ export const DEFAULT_MODELS = Object.freeze({
     Object.freeze({ id: 'haiku', label: 'Haiku' }),
   ]),
   agy: Object.freeze([]),
+  codex: Object.freeze([]),
   deepseek: Object.freeze([
     Object.freeze({ id: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash' }),
     Object.freeze({ id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' }),
@@ -21,8 +22,22 @@ export const DEFAULT_MODELS = Object.freeze({
 export const DEFAULT_MODEL_LABELS = Object.freeze({
   claude: 'Default (CLI)',
   agy: 'Default (CLI)',
+  codex: 'Default (CLI)',
   deepseek: 'Default (deepseek-v4-flash)',
 });
+
+const ENGINE_ALIASES = Object.freeze({
+  chatgpt: 'codex',
+  openai: 'codex',
+});
+
+/** Normalizes user-facing engine names/aliases (e.g. `chatgpt` -> `codex`). */
+export function normalizeEngineId(engine) {
+  if (typeof engine !== 'string') return '';
+  const clean = engine.trim().toLowerCase();
+  if (!clean) return '';
+  return ENGINE_ALIASES[clean] ?? clean;
+}
 
 /** Normalizes a raw `[{ id, label }]` list, cloning objects and falling back cleanly. */
 export function normalizeModelList(list, fallback = []) {
@@ -66,15 +81,17 @@ export function listEngineIds(modelsOrEngines = null) {
 /** Resolves an engine ID against `listEngineIds(models)`, falling back safely. */
 export function resolveEngine(engine, { models = null, fallback = 'claude' } = {}) {
   const valid = listEngineIds(models);
-  return typeof engine === 'string' && valid.includes(engine) ? engine : fallback;
+  const normalized = normalizeEngineId(engine);
+  return normalized && valid.includes(normalized) ? normalized : fallback;
 }
 
 /** Returns the settings key Relie uses for an engine's default model. */
 export function modelSettingKey(engine) {
-  if (typeof engine !== 'string' || !engine.trim()) return null;
-  const clean = engine.trim();
+  const clean = normalizeEngineId(engine);
+  if (!clean) return null;
   if (clean === 'claude') return 'claudeModel';
   if (clean === 'agy') return 'agyModel';
+  if (clean === 'codex') return 'codexModel';
   return `${clean}Model`;
 }
 

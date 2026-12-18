@@ -19,9 +19,11 @@ import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import {
   buildDistillPrompt,
   formatHookOutput,
+  normalizeHookEngine,
   normalizeHookInput,
   parseDistillResponse,
 } from '../domain/brain/hooks.mjs';
+import { resolveCodexBin } from '../infra/codex-config.mjs';
 import { detectCorrectionSignal, tokenizeText } from '../domain/brain/nlp.mjs';
 import {
   addBrainCase,
@@ -402,20 +404,65 @@ export function readLastTurnFromTranscript(transcriptPath, maxBytes = 65536) {
   }
 }
 
+function extractCodexOneShotText(rawStdout) {
+  const lines = String(rawStdout ?? '').split(/\r?\n/);
+  let finalAnswer = '';
+  let fallbackText = '';
+  let sawJson = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    try {
+      const event = JSON.parse(trimmed);
+      if (event && typeof event === 'object') {
+        sawJson = true;
+        if (event.type === 'item.completed' && event.item?.type === 'agent_message' && typeof event.item.text === 'string') {
+          if (event.item.phase === 'commentary') {
+            fallbackText = event.item.text;
+          } else {
+            finalAnswer = event.item.text;
+          }
+        }
+      }
+    } catch {
+      // Ignore non-JSON lines.
+    }
+  }
+  if (finalAnswer) return finalAnswer;
+  if (fallbackText) return fallbackText;
+  return sawJson ? '' : String(rawStdout ?? '');
+}
+
 function runCliOneShot(engine, prompt, { cwd = process.cwd(), timeoutMs = 120_000 } = {}) {
   return new Promise((resolve, reject) => {
-    const eng = String(engine ?? 'claude').trim().toLowerCase() === 'agy' ? 'agy' : 'claude';
-    const cmd = eng === 'agy' ? (process.env.RELIE_AGY_BIN || 'agy') : (process.env.RELIE_CLAUDE_BIN || 'claude');
-    // Pipe the prompt over stdin for Claude so Windows never mangles multi-line prompts or quotes,
-    // and keep shell: false (matching runner.mjs and EDR guardrails).
-    const args = eng === 'agy'
-      ? ['-p', String(prompt), '--output-format', 'text']
-      : ['-p', '--output-format', 'text'];
+    const eng = normalizeHookEngine(engine);
     const env = { ...process.env };
     delete env.CLAUDECODE;
     delete env.CLAUDE_CODE_ENTRYPOINT;
+    let cmd;
+    let args;
     if (eng === 'agy') {
+      cmd = process.env.RELIE_AGY_BIN || 'agy';
+      args = ['-p', String(prompt), '--output-format', 'text'];
       env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
+    } else if (eng === 'codex') {
+      cmd = resolveCodexBin(env);
+      args = [
+        'exec',
+        '--json',
+        '--ephemeral',
+        '--skip-git-repo-check',
+        '-s',
+        'read-only',
+        '-c',
+        'approval_policy="never"',
+        '-',
+      ];
+    } else {
+      cmd = process.env.RELIE_CLAUDE_BIN || 'claude';
+      // Pipe the prompt over stdin for Claude so Windows never mangles multi-line prompts or quotes,
+      // and keep shell: false (matching runner.mjs and EDR guardrails).
+      args = ['-p', '--output-format', 'text'];
     }
     const child = spawn(cmd, args, {
       cwd,
@@ -451,11 +498,12 @@ function runCliOneShot(engine, prompt, { cwd = process.cwd(), timeoutMs = 120_00
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (code !== 0 && !stdout.trim()) {
+      const output = eng === 'codex' ? extractCodexOneShotText(stdout) : stdout;
+      if (code !== 0 && !output.trim()) {
         reject(new Error(stderr.trim() || `${cmd} exited with code ${code}`));
         return;
       }
-      resolve(stdout);
+      resolve(output);
     });
   });
 }

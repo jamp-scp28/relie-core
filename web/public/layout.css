@@ -1597,6 +1597,7 @@ button.pin:hover { color: var(--color-sun); }
   background: transparent;
   border: 2px solid currentColor;
   border-right-color: transparent;
+  will-change: transform;
   animation: loop-activity-spin 0.8s linear infinite;
 }
 .loop-activity.is-stopped {
@@ -1611,9 +1612,6 @@ button.pin:hover { color: var(--color-sun); }
 }
 @keyframes loop-activity-spin {
   to { transform: rotate(360deg); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .loop-activity.is-busy .loop-activity-dot { animation: none; border-right-color: currentColor; }
 }
 .loop-panel-steps { margin: 0; padding: 0; list-style: none; }
 .loop-panel-step { padding: 6px 0; border-top: 1px solid var(--color-line); overflow-wrap: anywhere; }

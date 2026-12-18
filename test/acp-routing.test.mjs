@@ -408,7 +408,7 @@ describe('domain/engines registry', () => {
     assert.ok(Array.isArray(map.agy));
     assert.equal(map.deepseek.length, 2);
     assert.deepEqual(map.groq, [{ id: 'llama-3.3-70b', label: 'Llama 3.3 70B' }]);
-    assert.deepEqual(listEngineIds(map), ['claude', 'agy', 'deepseek', 'groq']);
+    assert.deepEqual(listEngineIds(map), ['claude', 'agy', 'codex', 'deepseek', 'groq']);
     assert.equal(modelSettingKey('deepseek'), 'deepseekModel');
     assert.equal(modelSettingKey('groq'), 'groqModel');
 

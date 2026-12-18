@@ -105,6 +105,24 @@ describe('createStandaloneApi', () => {
     await assert.rejects(() => api.createSession({ prompt: '   ' }), RelieApiError);
   });
 
+  it('persists and dispatches effort for chats and goal sessions', async () => {
+    const db = createFixture();
+    try {
+      const runner = makeFakeRunner();
+      const api = createStandaloneApi({ db, runner });
+      const chat = await api.createSession({ prompt: 'hello', engine: 'codex', effort: 'xhigh' });
+      assert.equal(getSession(db, chat.id).effort, 'xhigh');
+      assert.equal(runner.sent[0].opts.reasoningEffort, 'xhigh');
+      const goalId = addGoal(db, { title: 'Build runner' });
+      const started = await api.startForGoal(goalId, { engine: 'claude', effort: 'high' });
+      assert.equal(getSession(db, started.id).effort, 'high');
+      assert.equal(runner.sent[1].opts.effort, 'high');
+      await assert.rejects(api.startForGoal(goalId, { engine: 'codex', effort: 'max' }), RelieApiError);
+    } finally {
+      db.close();
+    }
+  });
+
   it('startForGoal creates a session for an open goal and rejects closed or missing goals', async () => {
     const db = createFixture();
     const runner = makeFakeRunner();

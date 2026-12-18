@@ -508,6 +508,11 @@ describe('web/public/components/omnibar.mjs', () => {
       path: '/api/goals/154/start',
       body: { prompt: '', engine: 'claude', model: 'opus' },
     });
+    for (const type of ['goal', 'chat', 'session']) {
+      const draft = { type, goalId: 1, message: 'hi', engine: 'codex', effort: 'xhigh' };
+      assert.equal(buildRequest(draft).body.effort, 'xhigh');
+      assert.equal(buildRequest({ ...draft, engine: 'agy' }).body.effort, undefined);
+    }
     assert.ok(buildRequest({ ...base, type: 'goal', message: '  ' }).error);
     assert.ok(buildRequest({ ...base, type: 'session', goalId: null }).error);
   });
@@ -561,7 +566,9 @@ describe('web/public/components/omnibar.mjs', () => {
       key({ key: 'e', code: 'KeyE', ctrlKey: true });
       key({ key: 'E', code: 'KeyE', ctrlKey: true, shiftKey: true });
       // Ctrl+Shift+E wraps backwards past metadata keys like agyRefreshedAt.
-      assert.deepEqual(calls, [['close'], ['submit'], ['draft', { engine: 'agy', model: null }], ['draft', { engine: 'agy', model: null }]]);
+      assert.deepEqual(calls, [['close'], ['submit'], ['draft', { engine: 'agy', model: null, effort: null }], ['draft', { engine: 'agy', model: null, effort: null }]]);
+      key({ key: 'u', code: 'KeyU', ctrlKey: true });
+      assert.deepEqual(calls.pop(), ['draft', { effort: 'low' }]);
       // Re-rendering while typing must keep the very same input elements attached (focus would drop otherwise).
       const { message, title } = bar.elements;
       const parentOf = (root, target) => { for (const c of root.childNodes ?? []) { if (c === target) return root; const p = parentOf(c, target); if (p) return p; } return null; };

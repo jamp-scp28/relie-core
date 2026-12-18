@@ -35,9 +35,12 @@ const VALID_SECTIONS = new Set([
 const EDITABLE_SETTINGS = new Set([
   'permissionMode',
   'agyPermissionMode',
+  'codexPermissionMode',
   'workerPermissionMode',
   'claudeModel',
   'agyModel',
+  'codexModel',
+  'codexReasoningEffort',
   'deepseekModel',
   'acpMode',
   'deepseekApiKey',

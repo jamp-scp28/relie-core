@@ -27,12 +27,14 @@ import { formatQuestionAnswers } from '../domain/loop-questions.mjs';
 import { formatPlaybookBlock } from '../domain/playbook.mjs';
 import { clearActivity, clearActivityBackgroundAgents, readActivity, writeActivity } from './activity.mjs';
 import { touchWorkerWake } from './worker-wake.mjs';
-import { buildModelsMap } from '../domain/engines.mjs';
+import { buildModelsMap, normalizeEngineId } from '../domain/engines.mjs';
 import { createApi, modelSettingKey, RelieApiError } from './api.mjs';
+import { readCodexModelsCache } from './codex-config.mjs';
 import {
   DEFAULT_PERMISSION_MODE,
   getConfigurableSettings,
   isBypassPermissionMode,
+  normalizeCodexReasoningEffort,
   normalizePermissionMode,
   readWorkspacePermissionMode,
   resolveUnattendedClaudePermissionMode,
@@ -128,9 +130,13 @@ function extractShellCommand(toolName, input) {
   return null;
 }
 
-function assertUnattendedEngine(engine, allowAgy = false) {
-  const resolved = engine || 'claude';
-  if (resolved !== 'claude' && !(allowAgy && resolved === 'agy')) {
+function assertUnattendedEngine(engine, { allowAgy = false, allowCodex = false } = {}) {
+  const resolved = normalizeEngineId(engine) || 'claude';
+  const ok =
+    resolved === 'claude' ||
+    (allowAgy && resolved === 'agy') ||
+    (allowCodex && resolved === 'codex');
+  if (!ok) {
     throw new RelieApiError(
       `Engine "${resolved}" is not allowed in unattended mode (only "claude" is supported)`,
       400,
@@ -181,21 +187,29 @@ function buildPermissionDecision(answer, input, request) {
   return decision;
 }
 
-export function loadWorkspaceModels(workspace) {
+export function loadWorkspaceModels(workspace, { readCodexModels = readCodexModelsCache } = {}) {
+  let overrides = null;
   if (workspace) {
     const file = join(workspace, 'models.json');
     if (existsSync(file)) {
       try {
         const parsed = JSON.parse(readFileSync(file, 'utf8'));
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return buildModelsMap(parsed);
+          overrides = parsed;
         }
       } catch {
         // Fall back to built-in defaults if models.json is unreadable or malformed.
       }
     }
   }
-  return buildModelsMap();
+  const hasExplicitCodex = Boolean(overrides && Object.prototype.hasOwnProperty.call(overrides, 'codex'));
+  if (!hasExplicitCodex && typeof readCodexModels === 'function') {
+    const cached = readCodexModels();
+    if (Array.isArray(cached) && cached.length > 0) {
+      overrides = { ...(overrides || {}), codex: cached };
+    }
+  }
+  return buildModelsMap(overrides);
 }
 
 function parseGoalPrompt(prompt) {
@@ -405,6 +419,12 @@ export function createStandaloneApi({
   const isUnattended = Boolean(unattended);
   const allowCommand = typeof unattended?.allowCommand === 'function' ? unattended.allowCommand : null;
   const allowAgy = unattended?.allowAgy === true;
+  const allowCodex = unattended?.allowCodex === true;
+  const unattendedEngines = { allowAgy, allowCodex };
+  const unattendedBypassEngines = [
+    ...(allowAgy ? ['agy'] : []),
+    ...(allowCodex ? ['codex'] : []),
+  ];
   const pendingWaiters = new Map();
   const sessionEffects = new Map();
   const approvalTimeoutMs = resolveApprovalTimeoutMs(env);
@@ -584,15 +604,28 @@ export function createStandaloneApi({
       workspace,
       env,
       onPermissionRequest,
-      ...(isUnattended ? { allowBypass: allowAgy ? 'agy' : false } : {}),
+      ...(isUnattended
+        ? {
+            allowBypass:
+              unattendedBypassEngines.length === 0
+                ? false
+                : unattendedBypassEngines.length === 1
+                  ? unattendedBypassEngines[0]
+                  : unattendedBypassEngines,
+          }
+        : {}),
     });
 
   const dispatchTurn = (id, prompt, opts = {}) => {
-    // Opted-in agy turns keep the workspace's agy permission mode; claude uses workerPermissionMode (or inherits permissionMode, clamping bypass).
-    const freeAgy = allowAgy && getSession(db, id)?.engine === 'agy';
+    // Opted-in agy/codex turns keep their workspace permission mode; claude uses workerPermissionMode (or inherits permissionMode, clamping bypass).
+    const sessionEngine = normalizeEngineId(getSession(db, id)?.engine);
+    const freeAgy = allowAgy && sessionEngine === 'agy';
+    const freeCodex = allowCodex && sessionEngine === 'codex';
     const unattendedMode = freeAgy
       ? readWorkspacePermissionMode(workspace, 'agy') || DEFAULT_PERMISSION_MODE
-      : effectiveWorkerMode();
+      : freeCodex
+        ? readWorkspacePermissionMode(workspace, 'codex') || DEFAULT_PERMISSION_MODE
+        : effectiveWorkerMode();
     const turnOpts = isUnattended
       ? {
           ...opts,
@@ -688,8 +721,11 @@ export function createStandaloneApi({
   const settings = {
     claudeModel: initialSettings.claudeModel,
     agyModel: initialSettings.agyModel,
+    codexModel: initialSettings.codexModel,
+    codexReasoningEffort: initialSettings.codexReasoningEffort,
     permissionMode: initialSettings.permissionMode,
     agyPermissionMode: initialSettings.agyPermissionMode,
+    codexPermissionMode: initialSettings.codexPermissionMode,
     workerPermissionMode: initialSettings.workerPermissionMode,
   };
 
@@ -698,6 +734,19 @@ export function createStandaloneApi({
     const candidate = settings.workerPermissionMode || settings.permissionMode || DEFAULT_PERMISSION_MODE;
     return isBypassPermissionMode(candidate) ? DEFAULT_PERMISSION_MODE : candidate;
   };
+
+  function validateEffort(engine, effort) {
+    if (effort == null || effort === '') return null;
+    if (engine === 'claude' && ['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) return effort;
+    if (engine === 'codex' && typeof effort === 'string') {
+      try {
+        return normalizeCodexReasoningEffort(effort) || null;
+      } catch (err) {
+        throw new RelieApiError(err.message, 400);
+      }
+    }
+    throw new RelieApiError('Invalid effort for ' + engine, 400);
+  }
 
   const resolveModelFor = (engine, explicitModel = null) => {
     if (typeof explicitModel === 'string') return explicitModel || null;
@@ -922,6 +971,7 @@ export function createStandaloneApi({
       prompt = '',
       engine = null,
       model = null,
+      effort = null,
       stepEffects = null,
       parentId = null,
       origin = null,
@@ -929,8 +979,9 @@ export function createStandaloneApi({
       author = null,
     } = {},
   ) => {
-    const resolvedEngine = engine || 'claude';
-    if (isUnattended) assertUnattendedEngine(resolvedEngine, allowAgy);
+    const resolvedEngine = normalizeEngineId(engine) || 'claude';
+    if (isUnattended) assertUnattendedEngine(resolvedEngine, unattendedEngines);
+    const sessionEffort = validateEffort(resolvedEngine, effort);
     const goal = requireGoal(db, goalId);
     if (!isOpen(goal)) {
       throw new RelieApiError(`Goal #${goal.id} is not open (${goal.status})`, 400);
@@ -958,6 +1009,7 @@ export function createStandaloneApi({
 
     createSessionDb(db, {
       id,
+      effort: sessionEffort,
       title: goal.title,
       engine: resolvedEngine,
       project: goal.project ?? null,
@@ -992,6 +1044,7 @@ export function createStandaloneApi({
       author || (resolvedOrigin === 'user' ? 'human' : resolvedOrigin === 'agent' ? 'agent' : 'system');
     const sendOpts = { dirs, author: resolvedAuthor };
     if (resolvedModel) sendOpts.model = resolvedModel;
+    if (sessionEffort) sendOpts[resolvedEngine === 'codex' ? 'reasoningEffort' : 'effort'] = sessionEffort;
     if (note) sendOpts.note = note;
     dispatchTurn(id, effectivePrompt, sendOpts);
 
@@ -1146,6 +1199,7 @@ export function createStandaloneApi({
             ...settings,
             effectiveClaudePermissionMode: settings.permissionMode,
             effectiveAgyPermissionMode: settings.agyPermissionMode || settings.permissionMode,
+            effectiveCodexPermissionMode: settings.codexPermissionMode || settings.permissionMode,
             effectiveWorkerPermissionMode: effectiveWorkerMode(),
           };
       if (!isUnattended) return base;
@@ -1169,6 +1223,19 @@ export function createStandaloneApi({
           settings.agyModel = patch.agyModel;
           toPersist.agyModel = patch.agyModel;
         }
+        if (typeof patch.codexModel === 'string') {
+          settings.codexModel = patch.codexModel;
+          toPersist.codexModel = patch.codexModel;
+        }
+        if (patch.codexReasoningEffort !== undefined) {
+          try {
+            const normalized = normalizeCodexReasoningEffort(patch.codexReasoningEffort);
+            settings.codexReasoningEffort = normalized;
+            toPersist.codexReasoningEffort = normalized;
+          } catch (err) {
+            throw new RelieApiError(err.message, 400);
+          }
+        }
         if (patch.permissionMode !== undefined) {
           try {
             const normalized = normalizePermissionMode(patch.permissionMode);
@@ -1186,6 +1253,15 @@ export function createStandaloneApi({
             if (normalized !== 'bypassPermissions') {
               toPersist.agyDangerouslySkipPermissions = false;
             }
+          } catch (err) {
+            throw new RelieApiError(err.message, 400);
+          }
+        }
+        if (patch.codexPermissionMode !== undefined) {
+          try {
+            const normalized = normalizePermissionMode(patch.codexPermissionMode, { allowEmpty: true });
+            settings.codexPermissionMode = normalized;
+            toPersist.codexPermissionMode = normalized;
           } catch (err) {
             throw new RelieApiError(err.message, 400);
           }
@@ -1219,6 +1295,7 @@ export function createStandaloneApi({
             ...settings,
             effectiveClaudePermissionMode: settings.permissionMode,
             effectiveAgyPermissionMode: settings.agyPermissionMode || settings.permissionMode,
+            effectiveCodexPermissionMode: settings.codexPermissionMode || settings.permissionMode,
             effectiveWorkerPermissionMode: effectiveWorkerMode(),
           };
       const workerMode = isUnattended ? effectiveWorkerMode() : null;
@@ -1240,6 +1317,7 @@ export function createStandaloneApi({
       engine = null,
       project = null,
       model = null,
+      effort = null,
       dirs = null,
       loopId = null,
       chrome = false,
@@ -1252,8 +1330,9 @@ export function createStandaloneApi({
       if (typeof prompt !== 'string' || prompt.trim() === '') {
         throw new RelieApiError('Prompt must be a non-empty string', 400);
       }
-      const resolvedEngine = engine || 'claude';
-      if (isUnattended) assertUnattendedEngine(resolvedEngine, allowAgy);
+      const resolvedEngine = normalizeEngineId(engine) || 'claude';
+      if (isUnattended) assertUnattendedEngine(resolvedEngine, unattendedEngines);
+      const sessionEffort = validateEffort(resolvedEngine, effort);
       const now = new Date().toISOString();
       const goalTitle = parseGoalPrompt(prompt);
       let resolvedGoalId = null;
@@ -1287,6 +1366,7 @@ export function createStandaloneApi({
 
       createSessionDb(db, {
         id,
+        effort: sessionEffort,
         title,
         engine: resolvedEngine,
         project,
@@ -1318,6 +1398,7 @@ export function createStandaloneApi({
       });
       const sendOpts = { dirs: resolved.dirs, author: resolvedAuthor };
       if (resolvedModel) sendOpts.model = resolvedModel;
+      if (sessionEffort) sendOpts[resolvedEngine === 'codex' ? 'reasoningEffort' : 'effort'] = sessionEffort;
       if (cleanPermissionMode) sendOpts.permissionMode = cleanPermissionMode;
       if (resolved.note) sendOpts.note = resolved.note;
       if (chrome === true) sendOpts.chrome = true;
@@ -1331,7 +1412,7 @@ export function createStandaloneApi({
 
     sendMessage: async (id, prompt, { queue = null, author = null } = {}) => {
       const existing = requireSession(db, id);
-      if (isUnattended) assertUnattendedEngine(existing.engine, allowAgy);
+      if (isUnattended) assertUnattendedEngine(existing.engine, unattendedEngines);
       if (typeof prompt !== 'string' || prompt.trim() === '') {
         throw new RelieApiError('Prompt must be a non-empty string', 400);
       }
@@ -1782,7 +1863,7 @@ export function createStandaloneApi({
     },
 
     approveProposal: async (id, { details = null, engine = null } = {}) => {
-      if (isUnattended && engine) assertUnattendedEngine(engine, allowAgy);
+      if (isUnattended && engine) assertUnattendedEngine(engine, unattendedEngines);
       const taken = takeProposalOrThrow(db, id);
       const session = taken.session ? getSession(db, taken.session) : null;
       const prompt =
@@ -1822,7 +1903,7 @@ export function createStandaloneApi({
     startBatch: (body) => {
       if (isUnattended && Array.isArray(body?.tasks)) {
         for (const task of body.tasks) {
-          if (task?.engine) assertUnattendedEngine(task.engine, allowAgy);
+          if (task?.engine) assertUnattendedEngine(task.engine, unattendedEngines);
         }
       }
       return batchRunner.startBatch(body);
@@ -1839,13 +1920,13 @@ export function createStandaloneApi({
     cancelBatch: (id) => batchRunner.cancelBatch(id),
 
     resolveBatch: (id, opts = {}) => {
-      if (isUnattended && opts?.engine) assertUnattendedEngine(opts.engine, allowAgy);
+      if (isUnattended && opts?.engine) assertUnattendedEngine(opts.engine, unattendedEngines);
       return batchRunner.resolveBatch(id, opts ?? {});
     },
 
     /** Relaunches a batch's failed tasks, optionally on another engine/model (`{ engine, model, taskIds }`). */
     retryBatchTasks: (id, opts = {}) => {
-      if (isUnattended && opts?.engine) assertUnattendedEngine(opts.engine, allowAgy);
+      if (isUnattended && opts?.engine) assertUnattendedEngine(opts.engine, unattendedEngines);
       return batchRunner.retryTasks(id, opts ?? {});
     },
 
@@ -1872,7 +1953,7 @@ export function createStandaloneApi({
     // Same call shape as the desktop client (`fixWave(id, reviewId)`); an options object also works.
     fixWave: (id, opts = null) => {
       const o = opts != null && typeof opts === 'object' ? opts : { reviewId: opts };
-      if (isUnattended && o?.engine) assertUnattendedEngine(o.engine, allowAgy);
+      if (isUnattended && o?.engine) assertUnattendedEngine(o.engine, unattendedEngines);
       return batchRunner.fixWave(id, o);
     },
 

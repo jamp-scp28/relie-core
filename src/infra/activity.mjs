@@ -243,6 +243,30 @@ function extractToolUses(event) {
     }
     return [];
   }
+  if (event.type === 'item.started' || event.type === 'item.completed') {
+    const item = event.item;
+    if (!item || typeof item !== 'object') return [];
+    if (event.type === 'item.started' && item.type === 'command_execution') {
+      return [{ type: 'tool_use', name: 'shell', input: { command: item.command ?? '' } }];
+    }
+    if (item.type === 'file_change' && Array.isArray(item.changes) && item.changes.length > 0) {
+      return item.changes
+        .filter((c) => typeof c?.path === 'string' && c.path.trim() !== '')
+        .map((c) => ({
+          type: 'tool_use',
+          name: c.kind === 'add' ? 'write' : 'edit',
+          input: { path: c.path },
+        }));
+    }
+    if (event.type === 'item.started' && item.type === 'mcp_tool_call') {
+      const name = item.tool || item.server || 'mcp';
+      return [{ type: 'tool_use', name: String(name), input: item.arguments && typeof item.arguments === 'object' ? item.arguments : {} }];
+    }
+    if (event.type === 'item.started' && item.type === 'web_search') {
+      return [{ type: 'tool_use', name: 'websearch', input: { query: item.query ?? '' } }];
+    }
+    return [];
+  }
   if (event.type === 'tool_use' && typeof event.name === 'string' && event.name.trim() !== '') {
     return [event];
   }
@@ -287,6 +311,15 @@ function extractRetryOrThinking(event) {
       return { kind: 'thinking', label: 'Thinking…' };
     }
     return extractRetryOrThinking(se);
+  }
+
+  if (event.type === 'item.started' && event.item?.type === 'reasoning') {
+    return { kind: 'thinking', label: 'Thinking…' };
+  }
+
+  if (event.type === 'turn.failed') {
+    const msg = summarizeErrorText(event.error?.message ?? event.error ?? event.message);
+    if (msg) return { kind: 'waiting', label: `Error (${msg})` };
   }
 
   if (event.type === 'ERROR_MESSAGE' || event.type === 'error') {

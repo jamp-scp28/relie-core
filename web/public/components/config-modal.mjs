@@ -2636,6 +2636,7 @@ export function openConfigModal({
             [
               { value: 'claude', label: 'Claude CLI' },
               { value: 'agy', label: 'Agy CLI' },
+              { value: 'codex', label: 'Codex CLI (ChatGPT)' },
             ],
             brainEngine,
           );

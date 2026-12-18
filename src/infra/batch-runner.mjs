@@ -879,7 +879,7 @@ export function createBatchRunner({
         handBack(
           batch,
           `${failed.length} task(s) failed on an engine provider error (out of credit or rate limited); ` +
-            `relaunch them on another engine: relie batch retry ${batch.id} --engine <claude|agy|deepseek>`,
+            `relaunch them on another engine: relie batch retry ${batch.id} --engine <claude|agy|codex|deepseek>`,
         );
         return;
       }

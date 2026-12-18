@@ -12,12 +12,18 @@ const linspace = (a, b, k) => (k === 1 ? [(a + b) / 2] : Array.from({ length: k 
 // ---------------------------------------------------------------- map (main session + branches)
 const MAX_BRANCHES = 8;
 
-/** Branches drawn on the map: waiting and running first when there are too many, "+N more" last. */
+/** Reserve a slot for the latest activity even on a crowded map, then keep urgent work visible. */
 export function visibleBranches(branches) {
   if (branches.length <= MAX_BRANCHES) return branches;
-  const rank = (b) => (isWaiting(b.state) ? 0 : b.state === 'running' ? 1 : 2);
+  const rank = (b) => (b.latest ? -1 : isWaiting(b.state) ? 0 : b.state === 'running' ? 1 : 2);
   const kept = branches.map((b, i) => ({ b, i })).sort((a, z) => rank(a.b) - rank(z.b) || a.i - z.i).slice(0, MAX_BRANCHES - 1).sort((a, z) => a.i - z.i).map((x) => x.b);
   return [...kept, { key: 'more', more: true, name: `${branches.length - kept.length} more`, state: 'queued', desc: 'Show every branch', kind: '' }];
+}
+
+function latestMark(K, x, y) {
+  return K.rect(x - 46, y - 15, 92, 30, K.P.bg, 'rx="15"') +
+    K.rect(x - 46, y - 15, 92, 30, K.P.ice, 'rx="15" opacity=".13"') +
+    K.mono(x, y + 5, 'LATEST', 16, K.P.ice, 'middle');
 }
 
 export function mapView(K, vm) {
@@ -26,7 +32,7 @@ export function mapView(K, vm) {
   const single = items.length === 1 && items[0].kind === 'Batch';
   const CX = single ? 534 : 800;
   const CY = 358;
-  const nl = Math.floor(items.length / 2);
+  const nl = items.length === 1 ? 0 : Math.ceil(items.length / 2);
   const sides = [[items.slice(0, nl), -1], [items.slice(nl), 1]];
   let edges = '';
   let nodes = '';
@@ -56,6 +62,8 @@ export function mapView(K, vm) {
       else if (!att) viz += K.p(`M${X + 20} ${Y} l13 ${ty - Y - 7}h13`, P.muted, 1.2);
       else viz += K.p(`M${X + 38} ${Y}h9l10 -12h5`, col);
       const maxW = left ? tx - 40 : 1585 - tx;
+      if (b.latest) viz += latestMark(K, X - side * 108, Y + (CY - Y) * 0.15);
+      const suffix = b.latest ? ' · Latest activity ' + b.age : '';
       if (b.kind === 'Batch') {
         const x = left ? 40 : tx;
         const target = 'group:' + b.batchId;
@@ -74,7 +82,7 @@ export function mapView(K, vm) {
           viz += K.t(x, lineY + 62, K.fit('From ' + (b.parent.shortTitle || b.parent.title || b.parent.id), maxW, 20), 20, P.sub);
         }
         const x0 = left ? 34 : X - 45;
-        nodes += K.button(target, 'Open batch ' + b.batchId + ' · ' + b.name, x0, y - size - 28,
+        nodes += K.button(target, 'Open batch ' + b.batchId + ' · ' + b.name + suffix, x0, y - size - 28,
           left ? X + 40 - x0 : 1580 - x0, size + 41, viz, K.circ(X, Y, att ? 47 : 28, 'none', col));
         shown.forEach((wave, index) => {
           const cx = x + 80 + index * w;
@@ -100,7 +108,7 @@ export function mapView(K, vm) {
       if (st === 'done') viz += K.check(left ? tx + 14 : tx - 13, ty + 23, P.check, 0.65);
       if (att) viz += K.arrow(left ? tx + 18 : tx + dw + 22, ty + 23, col);
       const x0 = left ? 35 : X - 48;
-      nodes += K.button(b.more ? 'main' : `node:${b.key}`, b.more ? 'Show every branch' : `Open ${b.name}`, x0, Y - hitH / 2, left ? X + 30 - x0 : 1580 - x0, hitH, viz, K.circ(X, Y, att ? 47 : 27, 'none', col, 1.2, 0.75));
+      nodes += K.button(b.more ? 'main' : `node:${b.key}`, b.more ? 'Show every branch' : `Open ${b.name}${suffix}`, x0, Y - hitH / 2, left ? X + 30 - x0 : 1580 - x0, hitH, viz, K.circ(X, Y, att ? 47 : 27, 'none', col, 1.2, 0.75));
     });
   }
 
@@ -109,6 +117,7 @@ export function mapView(K, vm) {
   if (!vm.goal) label = K.t(CX, 556, 'Pick a goal', 36, P.ink, 700, 'middle', -1.45) + K.t(CX, 589, 'Choose one on the left, or press Ctrl K to start one.', 20, P.sub, 400, 'middle', -0.25);
   else if (empty) label = K.t(CX, 556, 'No sessions yet', 36, P.ink, 700, 'middle', -1.45);
   else label = K.t(CX, 556, 'Main session', 36, P.ink, 700, 'middle', -1.45);
+  if (vm.map.mainBranch?.latest) label += latestMark(K, CX, 501);
   let core = K.button(empty ? 'new-session' : vm.map.mainBranch ? `node:${vm.map.mainBranch.key}` : 'main', empty ? 'Start a session for this goal' : `Inspect the main session${vm.map.main ? `: ${vm.map.main.title}` : ''}`, CX - 167, 184, 334, 380, K.core(CX, CY, 0.99, empty) + label, K.glow(CX, 356, 215, 'ice', 0.13) + K.line(CX - 58, 603, CX + 58, 603, P.ice));
   if (vm.goal) {
     const waitingVisible = items.some((b) => b.kind !== 'Batch' && isWaiting(b.state));
@@ -246,15 +255,35 @@ function stageMark(K, x, y, tone, col) {
   return K.circ(x, y, 5, K.P.bg, col, 1.3);
 }
 
+// Keep titles legible on long loops. Stage actions always use the full ledger's live indices.
+export const STAGES_PER_PAGE = 6;
+function loopHeader(K, vm) {
+  const { stages, name } = vm.track;
+  const { P } = K;
+  const start = vm.stageStart ?? 0;
+  const end = Math.min(stages.length, start + STAGES_PER_PAGE);
+  const done = stages.filter((s) => s.state === 'done').length;
+  const head = K.fit('LOOP   /   ' + String(name ?? '').toUpperCase(), 560, 17, 400, 0.6, true);
+  const w = K.measure(head, 17, 400, 0.6, true);
+  let s = K.button('loop', 'Open loop details', 40, 620, w + 162, 44,
+    K.mono(48, 649, head, 17, P.muted) + K.mono(w + 72, 649, 'DETAILS', 16, P.ice) + K.arrow(w + 152, 643, P.ice, true, 0.8));
+  if (stages.length > STAGES_PER_PAGE) {
+    s += K.mono(1120, 649, `STEPS ${start + 1}–${end}`, 17, P.sub, 'middle');
+    if (start) s += K.button('stages-prev', 'Previous steps', 970, 619, 58, 44, K.p('M1005 634l-9 9 9 9', P.ice, 2));
+    if (end < stages.length) s += K.button('stages-next', 'Next steps', 1212, 619, 58, 44, K.p('M1235 634l9 9-9 9', P.ice, 2));
+  }
+  return s + K.mono(1552, 649, done === stages.length ? 'COMPLETE' : `${done} OF ${stages.length} DONE`, 17, done === stages.length ? P.done : P.muted, 'end');
+}
+
 /**
- * The loop as a mountain range: one peak per step (or per batch wave when there is no loop).
+ * The loop as a mountain range: one peak per step.
  * Height and colour carry the state: done = settled green, active = tallest and lit, blocked /
  * review = raised warning, paused = violet, queued = low and faint. A rail underneath fills with
  * progress. Each peak opens that stage's work (`stage<i>`).
  */
 export function loopRange(K, vm) {
   const { P } = K;
-  const { stages, step, name } = vm.track;
+  const { stages, step } = vm.track;
   let s = '';
   if (!stages.length) {
     s += `<g opacity=".5">${K.landscape(800, 739, 1500, 22, false, 0, P.peak)}</g>`;
@@ -262,18 +291,14 @@ export function loopRange(K, vm) {
     if (vm.goal) s += K.button('attach-loop', 'Attach a loop to this goal', 700, 790, 200, 34, K.t(790, 810, 'Attach a loop', 19, P.ice, 700, 'middle') + K.arrow(862, 805, P.ice, true, 0.75));
     return K.grp('loop_range', s);
   }
-  const N = stages.length;
+  const start = vm.stageStart ?? 0;
+  const page = stages.slice(start, start + STAGES_PER_PAGE);
+  const N = page.length;
   const gap = Math.min(292, 1480 / N);
-  const X = (i) => 800 + (i - (N - 1) / 2) * gap;
+  const X = (i) => 800 + (i - start - (N - 1) / 2) * gap;
   const allDone = stages.every((st) => st.state === 'done');
-  const doneCount = stages.filter((st) => st.state === 'done').length;
-  const head = `LOOP   /   ${String(name ?? '').toUpperCase()}`;
-  const headText = K.fit(head, 560, 16, 400, 0.6, true);
-  const headW = K.measure(headText, 16, 400, 0.6, true);
-  // The loop header opens the loop details (steps, refs, pause, controls).
-  s += K.button('loop', 'Open loop details', 40, 628, headW + 150, 36, K.mono(48, 652, headText, 16, P.muted) + K.mono(headW + 72, 652, 'DETAILS', 13, P.ice) + K.arrow(headW + 140, 647, P.ice, true, 0.7)) + K.mono(1552, 652, allDone ? 'COMPLETE' : `${doneCount} OF ${N} DONE`, 16, allDone ? P.done : P.muted, 'end');
   // peaks: draw inactive first so the active one sits on top
-  const order = stages.map((st, i) => i).sort((a, b) => (a === step && !allDone ? 1 : 0) - (b === step && !allDone ? 1 : 0));
+  const order = page.map((st, i) => start + i).sort((a, b) => (a === step && !allDone ? 1 : 0) - (b === step && !allDone ? 1 : 0));
   let peaks = '';
   let labels = '';
   for (const i of order) {
@@ -295,11 +320,11 @@ export function loopRange(K, vm) {
     labels += K.t(cx, 808, K.fit(sub, gap - 14, 17), 17, tone === 'queued' ? P.muted : col, 400, 'middle');
   }
   // progress rail
-  const x0 = X(0);
-  const x1 = X(N - 1);
-  const xp = allDone ? x1 : X(step);
+  const x0 = X(start);
+  const x1 = X(start + N - 1);
+  const xp = allDone ? x1 : Math.max(x0, Math.min(x1, X(step)));
   s += K.line(x0, 822, x1, 822, P.line, 2) + (N > 1 ? K.line(x0, 822, xp, 822, allDone ? P.done : P.ice, 2) : '');
-  stages.forEach((st, i) => { const tone = stageTone(vm, st, i, allDone); s += K.circ(X(i), 822, 3, tone === 'queued' ? P.bg : tone === 'done' ? P.done : K.stateColor(tone), tone === 'queued' ? P.dim : 'none', 1.2); });
+  page.forEach((st, j) => { const i = j + start; const tone = stageTone(vm, st, i, allDone); s += K.circ(X(i), 822, 3, tone === 'queued' ? P.bg : tone === 'done' ? P.done : K.stateColor(tone), tone === 'queued' ? P.dim : 'none', 1.2); });
   return K.grp('loop_range', s + peaks + `<g pointer-events="none">${labels}</g>`);
 }
 
@@ -309,10 +334,13 @@ export function numberedStages(K, vm) {
   const { stages, step } = vm.track;
   if (!stages.length) return K.grp('loop_steps', K.line(42, 711, 1558, 711, P.rule) + K.t(42, 690, vm.goal ? 'No loop attached' : '', 19, P.muted));
   const allDone = stages.every((st) => st.state === 'done');
-  const slot = 1516 / Math.max(stages.length, 4);
+  const start = vm.stageStart ?? 0;
+  const page = stages.slice(start, start + STAGES_PER_PAGE);
+  const slot = 1516 / Math.max(page.length, 4);
   let s = K.line(42, 711, 1558, 711, P.rule);
-  stages.forEach((st, i) => {
-    const x0 = 42 + i * slot;
+  page.forEach((st, j) => {
+    const i = start + j;
+    const x0 = 42 + j * slot;
     const w = slot - 7;
     const tone = stageTone(vm, st, i, allDone);
     const active = i === step && !allDone;
@@ -359,6 +387,7 @@ export function renderFrame(K, vm, box = null) {
  */
 export function renderLoopBar(K, vm) {
   if (vm.view !== 'map') return '';
-  const box = vm.compact ? '0 640 1600 116' : '0 616 1600 226';
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${box}" role="group" aria-label="Loop">${vm.compact ? numberedStages(K, vm) : loopRange(K, vm)}</svg>`;
+  const box = vm.compact ? '0 616 1600 140' : '0 616 1600 226';
+  const header = vm.track.stages.length ? loopHeader(K, vm) : '';
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${box}" role="group" aria-label="Loop">${vm.compact ? numberedStages(K, vm) : loopRange(K, vm)}${header}</svg>`;
 }

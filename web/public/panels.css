@@ -290,13 +290,11 @@
 }
 .loop-panel-phase.is-resuming .loop-panel-phase-icon {
   display: inline-block;
+  will-change: transform;
   animation: loop-phase-spin 1.2s linear infinite;
 }
 @keyframes loop-phase-spin {
   to { transform: rotate(360deg); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .loop-panel-phase.is-resuming .loop-panel-phase-icon { animation: none; }
 }
 .loop-panel-phase.is-closed {
   color: var(--color-faint);

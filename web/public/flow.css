@@ -427,12 +427,6 @@
   color: var(--color-danger, #F87171);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .flow-node,
-  .flow-node-progress-bar { transition: none; }
-  .react-flow__edge.animated path { animation: none; }
-}
-
 /* Light (beige) theme overrides for flow node semantic icons & badges */
 :root:not([data-theme="navy"]) [data-node-kind="orchestrator"] {
   --flow-icon-bg: rgba(107, 56, 212, 0.12);

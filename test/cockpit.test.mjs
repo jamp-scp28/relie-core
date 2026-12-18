@@ -34,14 +34,14 @@ describe('resume', () => {
     });
     assert.equal(resumeCommand({ engine: 'claude', cliId: null }), null);
     assert.equal(resumeCommand({ engine: 'claude', cliId: '' }), null);
-    assert.equal(resumeCommand({ engine: 'codex', cliId: 'abc-123' }), null);
+    assert.equal(resumeCommand({ engine: 'deepseek', cliId: 'abc-123' }), null);
     assert.equal(resumeCommand(null), null);
   });
 
   it('runResume spawns with stdio inherit, no shell, and no hidden window', async () => {
     const { spawn, calls } = makeFakeSpawn(0);
 
-    const skipped = await runResume({ engine: 'codex', cliId: 'x' }, { spawn });
+    const skipped = await runResume({ engine: 'deepseek', cliId: 'x' }, { spawn });
     assert.equal(skipped, null);
     assert.equal(calls.length, 0);
 

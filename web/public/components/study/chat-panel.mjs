@@ -1,7 +1,7 @@
 /** The map folds into a session switcher. Only changing session replaces the chat host. */
 import { h, mount } from '../../lib/h.mjs';
 import { STATE_LABEL, isWaiting, mapSummary } from '../../lib/study-model.mjs';
-import { pad } from './svg.mjs';
+import { pad, syncMotion } from './svg.mjs';
 
 const div = (name, ...children) => h('div', { class: name }, ...children);
 const button = (cls, title, onClick, ...children) =>
@@ -112,6 +112,7 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
       side === 'graph' ? button('sc-icon', 'Full map', () => act('home'), '⛶') :
         button('sc-icon', 'Back to sessions', () => show('graph'), '×'),
       button('sc-icon sc-mobile', 'Return to chat', () => show('graph'), '↩')), content);
+    syncMotion(nav);
     if (offset != null) content.scrollTop = offset;
     if (current?.key !== lastKey) content.querySelector('.sc-row.selected')?.scrollIntoView({ block: 'nearest' });
   }

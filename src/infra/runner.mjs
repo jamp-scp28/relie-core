@@ -5,8 +5,15 @@ import { fileURLToPath } from 'node:url';
 import { createAcpBackgroundTracker } from './acp-background.mjs';
 import { createAcpClient } from './acp-client.mjs';
 import { ensureClaudeAcpInstalled, resolveClaudeAcpEntry } from './acp-deps.mjs';
+import {
+  buildCodexMcpConfigArgs,
+  formatTomlString,
+  formatTomlStringArray,
+  resolveCodexBin,
+} from './codex-config.mjs';
 import { readMcpServers, resolveMcpConfigPath } from './mcp-config.mjs';
 import { cleanChildEnv } from '../app/windows.mjs';
+import { normalizeEngineId } from '../domain/engines.mjs';
 import {
   clearActivity,
   createInitialActivity,
@@ -24,6 +31,7 @@ import {
   isBypassPermissionMode,
   readProviderSecrets,
   readWorkspaceAcpMode,
+  readWorkspaceCodexReasoningEffort,
   readWorkspacePermissionMode,
 } from './settings.mjs';
 
@@ -107,6 +115,7 @@ export const CLAUDE_EFFICIENCY_SYSTEM_PROMPT =
 export function buildClaudeArgs({
   cliId = null,
   model = null,
+  effort = null,
   dirs = [],
   permissionMode = null,
   mcpConfig = null,
@@ -151,6 +160,7 @@ export function buildClaudeArgs({
   if (typeof model === 'string' && model.length > 0) {
     args.push('--model', model);
   }
+  if (effort) args.push('--effort', effort);
   if (Array.isArray(dirs)) {
     for (const dir of dirs) {
       if (typeof dir === 'string' && dir.length > 0) {
@@ -195,6 +205,80 @@ export function buildAgyArgs({ prompt, cliId = null, model = null, dirs = [], pe
   return args;
 }
 
+/**
+ * Builds the `codex` CLI argument list for a headless JSONL turn (`codex exec` / `codex exec resume`).
+ * Always passes `--skip-git-repo-check` (so non-git workspaces like relie-workspace work)
+ * and `-` so the prompt + injected Relie context streams over stdin without Windows argv limits.
+ */
+export function buildCodexArgs({
+  cliId = null,
+  model = null,
+  dirs = [],
+  permissionMode = null,
+  mcpConfig = null,
+  cwd = null,
+  reasoningEffort = null,
+} = {}) {
+  const isResume = typeof cliId === 'string' && cliId.length > 0;
+  const args = isResume
+    ? ['exec', 'resume', '--json', '--skip-git-repo-check']
+    : ['exec', '--json', '--skip-git-repo-check'];
+
+  if (isBypassPermissionMode(permissionMode)) {
+    args.push('--dangerously-bypass-approvals-and-sandbox');
+  } else if (permissionMode === 'plan') {
+    if (isResume) {
+      args.push('-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"');
+    } else {
+      args.push('-s', 'read-only', '-c', 'approval_policy="never"');
+    }
+  } else if (permissionMode === 'acceptEdits' || permissionMode === 'accept-edits') {
+    if (isResume) {
+      args.push('-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"');
+    } else {
+      args.push('-s', 'workspace-write', '-c', 'approval_policy="never"');
+    }
+  } else if (isResume) {
+    args.push('-c', 'approvals_reviewer="auto_review"', '-c', 'sandbox_mode="workspace-write"');
+  } else {
+    args.push('--approve-for-me');
+  }
+
+  if (!isResume && typeof cwd === 'string' && cwd.length > 0) {
+    args.push('-C', cwd);
+  }
+  if (typeof model === 'string' && model.length > 0) {
+    args.push('-m', model);
+  }
+  if (typeof reasoningEffort === 'string' && reasoningEffort.trim().length > 0) {
+    args.push('-c', `model_reasoning_effort=${formatTomlString(reasoningEffort.trim())}`);
+  }
+
+  const cleanDirs = Array.isArray(dirs)
+    ? dirs.filter((dir) => typeof dir === 'string' && dir.length > 0)
+    : [];
+  if (cleanDirs.length > 0) {
+    if (isResume) {
+      args.push('-c', `sandbox_workspace_write.writable_roots=${formatTomlStringArray(cleanDirs)}`);
+    } else {
+      for (const dir of cleanDirs) {
+        args.push('--add-dir', dir);
+      }
+    }
+  }
+
+  if (typeof mcpConfig === 'string' && mcpConfig.length > 0) {
+    args.push(...buildCodexMcpConfigArgs(mcpConfig));
+  }
+
+  if (isResume) {
+    args.push(cliId, '-');
+  } else {
+    args.push('-');
+  }
+  return args;
+}
+
 const DEEPSEEK_ACP_ENTRY = join(dirname(fileURLToPath(import.meta.url)), 'deepseek-acp.mjs');
 
 export function buildAcpCommand(engine, { env: targetEnv = process.env, autoInstall = false, permissionMode = null } = {}) {
@@ -216,11 +300,15 @@ export function buildAcpCommand(engine, { env: targetEnv = process.env, autoInst
 }
 
 export function buildRunnerCommand(engine, opts) {
-  if (opts?.transport === 'acp') {
-    return buildAcpCommand(engine, opts);
+  const eng = normalizeEngineId(engine) || 'claude';
+  if (opts?.transport === 'acp' && eng !== 'codex') {
+    return buildAcpCommand(eng, opts);
   }
-  if (engine === 'agy') {
-    return { cmd: 'agy', args: buildAgyArgs(opts) };
+  if (eng === 'agy') {
+    return { cmd: opts?.env?.RELIE_AGY_BIN || 'agy', args: buildAgyArgs(opts) };
+  }
+  if (eng === 'codex') {
+    return { cmd: resolveCodexBin(opts?.env), args: buildCodexArgs(opts) };
   }
   return { cmd: 'claude', args: buildClaudeArgs(opts) };
 }
@@ -1252,7 +1340,7 @@ export function createRunner({
     const rawCliId = opts.cliId !== undefined ? opts.cliId : session.cliId;
     const model = opts.model !== undefined ? opts.model : getSessionModel(db, id);
     const dirs = opts.dirs !== undefined ? opts.dirs : session.dirs;
-    const engine = session.engine || 'claude';
+    const engine = normalizeEngineId(session.engine) || 'claude';
     let cliId = rawCliId;
     if (engine === 'claude' && opts.cliId === undefined && typeof rawCliId === 'string' && rawCliId.length > 0) {
       const prevCtx = lastContextBySession.get(id);
@@ -1269,7 +1357,10 @@ export function createRunner({
     const permissionMode = opts.permissionMode !== undefined
       ? opts.permissionMode
       : session.permissionMode || readWorkspacePermissionMode(workspace, engine) || DEFAULT_PERMISSION_MODE;
-    const bypassOk = allowBypass === true || allowBypass === engine;
+    const bypassOk =
+      allowBypass === true ||
+      allowBypass === engine ||
+      (Array.isArray(allowBypass) && allowBypass.includes(engine));
       if (!bypassOk && isBypassPermissionMode(permissionMode)) {
       reject(new Error(`Bypass permission mode is not allowed (${permissionMode})`));
       drainNext(id);
@@ -1283,13 +1374,16 @@ export function createRunner({
       dirs,
     });
     const effectivePrompt = typeof opts.note === 'string' && opts.note.length > 0 ? `${prompt}${opts.note}` : prompt;
-    const useAcp = engine === 'deepseek' || opts.transport === 'acp' || env?.RELIE_ACP === '1' || readWorkspaceAcpMode(workspace) === 'on';
+    const useAcp =
+      engine !== 'codex' &&
+      (engine === 'deepseek' || opts.transport === 'acp' || env?.RELIE_ACP === '1' || readWorkspaceAcpMode(workspace) === 'on');
+    const effort = opts.effort ?? session.effort;
     if (useAcp) {
       runAcpTurn({
         id,
         prompt,
         effectivePrompt,
-        opts,
+        opts: { ...opts, effort },
         engine,
         cwd,
         cliId,
@@ -1303,6 +1397,12 @@ export function createRunner({
       });
       return;
     }
+    const reasoningEffort =
+      opts.reasoningEffort !== undefined
+        ? opts.reasoningEffort
+        : engine === 'codex'
+          ? session.effort || readWorkspaceCodexReasoningEffort(workspace)
+          : null;
     const { cmd, args } = buildRunnerCommand(engine, {
       prompt: effectivePrompt,
       cliId,
@@ -1310,6 +1410,10 @@ export function createRunner({
       dirs,
       permissionMode,
       mcpConfig,
+      cwd,
+      env,
+      reasoningEffort,
+      effort,
       chrome: opts.chrome === true,
     });
 
@@ -1360,6 +1464,7 @@ export function createRunner({
     let stdinEnded = false;
     let agyStepIndex = null;
     let agyResponseBuf = '';
+    let codexLastCommentary = '';
     let streamTextBuf = '';
     let lastPartialWriteAt = 0;
     let lastStderrActivityAt = 0;
@@ -1398,6 +1503,11 @@ export function createRunner({
     };
 
     if (engine === 'agy') {
+      endStdin();
+    } else if (engine === 'codex') {
+      if (!settled && !stdinEnded && !state.stopped) {
+        child.stdin?.write?.(String(effectivePrompt));
+      }
       endStdin();
     } else {
       writeStdinLine({
@@ -1519,6 +1629,7 @@ export function createRunner({
 
       const eventCliId =
         (typeof event.session_id === 'string' && event.session_id) ||
+        (typeof event.thread_id === 'string' && event.thread_id) ||
         (typeof event.conversation_id === 'string' && event.conversation_id) ||
         (typeof event.step_update?.conversation_id === 'string' && event.step_update.conversation_id) ||
         (typeof event.result?.conversation_id === 'string' && event.result.conversation_id) ||
@@ -1640,6 +1751,47 @@ export function createRunner({
             resultError = resultError || (actions ? `denied permission for: ${actions}` : 'tool permission denied');
           }
         }
+      } else if (event.type === 'item.completed' && event.item && typeof event.item === 'object') {
+        const item = event.item;
+        if (item.type === 'agent_message') {
+          const text = typeof item.text === 'string' ? item.text : '';
+          if (text.trim() !== '') {
+            if (item.phase === 'commentary') {
+              codexLastCommentary = text;
+              writePartialActivity(text, true);
+            } else {
+              codexLastCommentary = '';
+              if (currentActivity?.partialText) {
+                writePartialActivity('', true);
+              }
+              recordAssistantTurn(text);
+            }
+          }
+        } else if (item.type === 'error') {
+          hadError = true;
+          const msg = typeof item.message === 'string' ? item.message.trim() : '';
+          if (msg) resultError = msg;
+        }
+      } else if (event.type === 'turn.completed') {
+        if (!hasAssistantTurn && codexLastCommentary.trim() !== '') {
+          recordAssistantTurn(codexLastCommentary);
+        }
+        codexLastCommentary = '';
+        if (currentActivity?.partialText) {
+          writePartialActivity('', true);
+        }
+        const usage = event.usage && typeof event.usage === 'object' ? event.usage : null;
+        if (usage && typeof usage.input_tokens === 'number' && usage.input_tokens > 0) {
+          lastTurnContextTokens = usage.input_tokens;
+        }
+      } else if (event.type === 'turn.failed' || event.type === 'error') {
+        hadError = true;
+        const msg =
+          (typeof event.error?.message === 'string' && event.error.message.trim()) ||
+          (typeof event.error === 'string' && event.error.trim()) ||
+          (typeof event.message === 'string' && event.message.trim()) ||
+          '';
+        if (msg) resultError = msg;
       }
     };
 
@@ -1649,6 +1801,10 @@ export function createRunner({
       }
       stdoutBuf = '';
       flushAgyResponse();
+      if (!hasAssistantTurn && codexLastCommentary.trim() !== '') {
+        recordAssistantTurn(codexLastCommentary);
+        codexLastCommentary = '';
+      }
     };
 
     child.stdout?.on?.('data', (chunk) => {
@@ -1667,7 +1823,7 @@ export function createRunner({
         const lastLine = text
           .split(/\r?\n/)
           .map((l) => l.trim())
-          .filter(Boolean)
+          .filter((l) => Boolean(l) && !(engine === 'codex' && /\b(?:codex_mcp_startup|rmcp::transport::worker)\b/.test(l)))
           .pop();
         const now = Date.now();
         if (lastLine && now - lastStderrActivityAt >= 500) {

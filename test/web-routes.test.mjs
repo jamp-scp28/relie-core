@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createApi, RelieApiError } from '../src/infra/api.mjs';
-import { addGoal } from '../src/infra/db/goals.mjs';
+import { addGoal, closeGoal } from '../src/infra/db/goals.mjs';
 import { addTurn, createSession, setStatus } from '../src/infra/db/sessions.mjs';
 import { createFixture } from './fixtures/schema.mjs';
 import { createRoutes } from '../web/server/routes.mjs';
@@ -270,6 +270,19 @@ describe('web/server/routes', () => {
     } finally {
       db.close();
     }
+  });
+
+  it('returns older closed goals on request without growing the default list', async () => {
+    const db = createFixture();
+    try {
+      for (let i = 0; i < 23; i++) closeGoal(db, addGoal(db, { title: 'Finished ' + i }));
+      const handle = createRoutes({ api: {}, db });
+      for (const [query, expected] of [['', 20], ['?all=true', 23]]) {
+        const res = makeMockRes();
+        await handle({ method: 'GET' }, res, new URL('http://localhost/api/goals' + query));
+        assert.equal(res.json.goals.length, expected);
+      }
+    } finally { db.close(); }
   });
 
   it('serves GET /api/sessions, GET /api/sessions/:id, and GET /api/goals from db', async () => {
