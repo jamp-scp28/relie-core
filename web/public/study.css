@@ -371,7 +371,7 @@
 .sg-row[data-state="blocked"] .sg-link::before {
   content: ""; position: absolute; z-index: -1; inset: 3px 0 3px calc(var(--rail) - 14px);
   background: linear-gradient(90deg, color-mix(in srgb, var(--signal) 12%, transparent), transparent);
-  border-radius: 12px; will-change: opacity; animation: sg-alert 3.2s ease-in-out infinite;
+  border-radius: 12px; will-change: opacity; animation: sg-alert 5.2s ease-in-out infinite;
 }
 .sg-sweep {
   position: absolute; z-index: -1; inset: 3px 0 3px calc(var(--rail) - 14px);
@@ -381,12 +381,12 @@
 .sg-sweep::before {
   content: ""; position: absolute; inset: 0;
   background: linear-gradient(105deg, transparent 18%, color-mix(in srgb, var(--signal) 22%, transparent) 50%, transparent 82%);
-  will-change: transform; animation: sg-sweep 3.2s ease-in-out infinite;
+  will-change: transform; animation: sg-sweep 6.5s ease-in-out infinite;
 }
 .sg-row.is-running .sg-marker::before {
   content: ""; position: absolute; box-sizing: border-box; width: 18px; height: 18px; top: 50%; left: 50%; margin: -9px;
   border: 1.5px solid; border-color: var(--study-ice) transparent;
-  border-radius: 50%; will-change: transform; animation: study-spin 1.6s linear infinite;
+  border-radius: 50%; will-change: transform; animation: study-spin 3.4s linear infinite;
 }
 .sg-row[data-state="blocked"].is-running .sg-marker::before {
   width: 22px; height: 22px; margin: -11px;
