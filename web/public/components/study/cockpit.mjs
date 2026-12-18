@@ -47,9 +47,14 @@ export function createStudyCockpit({ doc, win, store, actions }) {
   main.appendChild(chat.root);
   chat.root.hidden = true;
   let menuOpen = false;
-  const syncSheet = () => root.classList.toggle('has-sheet', sheet.childElementCount > 0);
+  const syncSheet = () => {
+    const had = root.classList.contains('has-sheet');
+    const has = root.classList.toggle('has-sheet', sheet.childElementCount > 0);
+    // The canvas was hidden behind the sheet; size it again now that it shows.
+    if (had && !has && lastVm) queueMicrotask(() => render());
+  };
   if (win?.MutationObserver) new win.MutationObserver(syncSheet).observe(sheet, { childList: true });
-  let dockSig = null, dockFocus = null;
+  let dockSig = null, dockFocus = null, dockCollapsed = false, dockKeys = '';
 
   let kit = null;
   let kitKey = '';
@@ -62,7 +67,20 @@ export function createStudyCockpit({ doc, win, store, actions }) {
   let pan = { x: 0, y: 0, s: 1 };
   let panKey = null, drag = null, swallowClick = false;
   const canPan = () => PAN_VIEWS.has(lastVm?.view);
-  const unit = () => 1600 / (art.querySelector('svg')?.getBoundingClientRect().width || 1600);
+  // Board units per screen px, and the board point under a screen point (the viewBox fills the canvas).
+  const unit = () => {
+    const svg = art.querySelector('svg');
+    const w = svg?.getBoundingClientRect().width;
+    return w ? (svg.viewBox?.baseVal?.width || 1600) / w : 1;
+  };
+  const boardPoint = (clientX, clientY) => {
+    const svg = art.querySelector('svg');
+    const r = svg?.getBoundingClientRect();
+    if (!r) return null;
+    const vb = svg.viewBox?.baseVal ?? { x: 0, y: 0 };
+    const k = unit();
+    return { x: vb.x + (clientX - r.left) * k, y: vb.y + (clientY - r.top) * k };
+  };
   function applyPan() {
     art.querySelector('.study-pan')?.setAttribute('transform', `translate(${pan.x} ${pan.y}) scale(${pan.s})`);
     recenter.hidden = pan.x === 0 && pan.y === 0 && pan.s === 1;
@@ -323,14 +341,10 @@ export function createStudyCockpit({ doc, win, store, actions }) {
   }
 
   // ------------------------------------------------------------ render
-  // The drawing scales with the space, but not past this: on big screens its text would outgrow the HTML around it.
-  const MAX_PAGE = 1280;
-  function fitPage() {
+  /** Canvas size in px. The "Needs you" cards float over it and never change its layout. */
+  function canvasBox() {
     const r = frame.getBoundingClientRect?.();
-    if (!r || !r.width) return;
-    const w = Math.min(r.width, (r.height * 1600) / lastHeight, MAX_PAGE);
-    page.style.width = `${Math.floor(w)}px`;
-    page.style.setProperty('--study-page-w', `${Math.floor(w)}px`);
+    return r?.width ? { w: r.width, h: r.height } : null;
   }
 
   /** Show the map with decision `i` highlighted in the "Needs you" column. */
@@ -360,7 +374,12 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     dock.hidden = !show;
     root.classList.toggle('has-dock', show);
     if (!show) { dockSig = null; return; }
-    const sig = JSON.stringify([vm.goal.id, vm.decisions.map((x) => [x.key, x.title, x.context]), dockFocus]);
+    // Something new needs you, or a decision was asked for: open the cards again.
+    const keys = vm.goal.id + ':' + vm.decisions.map((x) => x.key).join(',');
+    if (keys !== dockKeys || dockFocus != null) dockCollapsed = false;
+    dockKeys = keys;
+    dock.classList.toggle('is-collapsed', dockCollapsed);
+    const sig = JSON.stringify([vm.goal.id, vm.decisions.map((x) => [x.key, x.title, x.context]), dockFocus, dockCollapsed]);
     if (sig === dockSig) return;
     dockSig = sig;
     const sessions = st.sessions ?? [];
@@ -379,7 +398,10 @@ export function createStudyCockpit({ doc, win, store, actions }) {
       return card;
     });
     dock.replaceChildren(
-      h('div', { class: 'study-dock-head' }, h('span', null, 'Needs you'), h('span', { class: 'study-dock-count' }, String(cards.length).padStart(2, '0'))),
+      h('button', { type: 'button', class: 'study-dock-head', 'aria-expanded': String(!dockCollapsed),
+        title: dockCollapsed ? 'Show what needs you' : 'Collapse to see the canvas',
+        onClick: () => { dockCollapsed = !dockCollapsed; dockSig = null; render(); } },
+        h('span', null, 'Needs you'), h('span', { class: 'study-dock-count' }, String(cards.length).padStart(2, '0'), dockCollapsed ? '  +' : '  −')),
       h('div', { class: 'study-dock-list' }, cards));
     if (dockFocus != null) {
       const el = cards[clamp(dockFocus, 0, cards.length - 1)];
@@ -472,7 +494,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     if (key !== panKey) { panKey = key; pan = { x: 0, y: 0, s: 1 }; }
     vm.pan = PAN_VIEWS.has(vm.view) ? pan : null;
     root.classList.toggle('can-pan', PAN_VIEWS.has(vm.view));
-    const { svg, height } = renderFrame(K, vm);
+    const { svg, height } = renderFrame(K, vm, canvasBox());
     const prevFocus = doc?.activeElement?.closest?.('[data-do]')?.getAttribute?.('data-do');
     art.innerHTML = svg;
     const loopSvg = renderLoopBar(K, vm);
@@ -484,7 +506,6 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     }
     if (height !== lastHeight) { lastHeight = height; }
     recenter.hidden = !vm.pan || (pan.x === 0 && pan.y === 0 && pan.s === 1);
-    fitPage();
     const entering = vm.view !== lastView;
     if (entering) {
       page.classList.remove('arrive');
@@ -512,10 +533,9 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     if (!canPan()) return;
     e.preventDefault();
     // Zoom around the pointer.
-    const r = art.querySelector('svg')?.getBoundingClientRect();
-    if (!r) return;
-    const k = unit();
-    const px = (e.clientX - r.left) * k, py = (e.clientY - r.top) * k;
+    const p = boardPoint(e.clientX, e.clientY);
+    if (!p) return;
+    const px = p.x, py = p.y;
     const s = clamp(pan.s * Math.exp(-e.deltaY * 0.0015), 0.5, 2.5);
     pan = { s, x: px - (px - pan.x) * (s / pan.s), y: py - (py - pan.y) * (s / pan.s) };
     applyPan();

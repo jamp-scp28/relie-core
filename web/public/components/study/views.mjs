@@ -326,18 +326,31 @@ export function numberedStages(K, vm) {
 }
 
 // ---------------------------------------------------------------- frame
-export function renderFrame(K, vm) {
+// The drawing is laid out on a 1600-wide board. It is drawn at most this many px per board unit, so text
+// keeps its size next to the HTML on big screens; the rest of the canvas is open space, not a frame.
+export const MAX_SCALE = 0.85;
+
+/**
+ * The drawing fills the whole canvas: its viewBox matches the canvas size (`box` in px), with the board
+ * centred in it. `box.right` (px) can keep a strip on the right free; the Study cockpit passes none.
+ */
+export function renderFrame(K, vm, box = null) {
   const h = vm.view === 'map' ? 500 : 568;
   const inner = vm.view === 'batch' ? batchView(K, vm) : vm.view === 'detail' && vm.branch ? detailView(K, vm) : mapView(K, vm);
-  // The drawing can be panned and zoomed (`vm.pan`); its edge fades so moved content never ends in a hard cut.
+  let view = `0 0 1600 ${h}`;
+  if (box?.w > 0 && box?.h > 0) {
+    const free = Math.max(box.w - (box.right || 0), box.w * 0.5);
+    // A small margin: crowded maps put labels right up to the board edge.
+    const s = Math.min(free / 1660, box.h / h, MAX_SCALE);
+    const vw = box.w / s, vh = box.h / s;
+    const x = -(free / s - 1600) / 2, y = -(vh - h) / 2;
+    view = `${x.toFixed(1)} ${y.toFixed(1)} ${vw.toFixed(1)} ${vh.toFixed(1)}`;
+  }
+  // The drawing can be panned and zoomed (`vm.pan`). The HTML goal toolbar owns the space above it.
   const pan = vm.pan ?? { x: 0, y: 0, s: 1 };
-  const fade = '<defs><linearGradient id="study-pan-fade" x1="0" y1="0" x2="0" y2="1">' +
-    `<stop offset="0" stop-color="#fff"/><stop offset="${((h - 60) / h).toFixed(3)}" stop-color="#fff"/><stop offset="1" stop-color="#000"/></linearGradient>` +
-    `<mask id="study-pan-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1600" height="${h}"><rect width="1600" height="${h}" fill="url(#study-pan-fade)"/></mask></defs>`;
-  // The HTML goal toolbar owns the space above the drawing.
-  const body = fade + '<g mask="url(#study-pan-mask)"><g class="study-pan" transform="translate(' + pan.x + ' ' + pan.y + ') scale(' + pan.s + ')">' +
-    '<g transform="translate(0 -129)">' + inner + '</g></g></g>';
-  return { height: h, svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 ${h}" role="img" aria-label="Relie">${K.defs}${K.bg(h)}${body}</svg>` };
+  const body = '<g class="study-pan" transform="translate(' + pan.x + ' ' + pan.y + ') scale(' + pan.s + ')">' +
+    '<g transform="translate(0 -129)">' + inner + '</g></g>';
+  return { height: h, svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${view}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Relie">${K.defs}${body}</svg>` };
 }
 
 /**

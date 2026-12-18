@@ -182,16 +182,16 @@
 .study-chip.is-hot .study-chip-mark { background: currentColor; }
 .study-toolbar .btn.is-active { color: var(--color-azure-text); border-color: var(--color-azure-line); background: var(--color-azure-soft); }
 
-.study-frame {
-  min-width: 0;
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
+/* The canvas fills the whole area between the toolbar and the loop: the SVG viewBox is sized to it
+   (views.mjs renderFrame), so there is no inner frame and nothing is cut at a box edge. */
+.study-main { position: relative; }
+.study-frame { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+.study-page { position: absolute; inset: 0; }
+.study-art {
+  position: absolute; inset: 0;
+  /* Soft top and bottom edges instead of a hard cut when the drawing is panned. */
+  mask-image: linear-gradient(transparent, #000 28px, #000 calc(100% - 28px), transparent);
 }
-.study-page { position: relative; width: 100%; }
 .study-page.arrive { animation: study-open 0.24s ease-out; }
 .study-root.can-pan .study-art { cursor: grab; touch-action: none; }
 .study-root.is-panning .study-art, .study-root.is-panning .study-art [data-do] { cursor: grabbing; }
@@ -203,7 +203,7 @@
 .study-recenter:hover { border-color: var(--study-ice); }
 .study-recenter[hidden] { display: none; }
 
-.study-art svg { width: 100%; display: block; overflow: visible; }
+.study-art svg { width: 100%; height: 100%; display: block; }
 :is(.study-art, .study-loopbar) svg text { user-select: none; white-space: pre; }
 :is(.study-art, .study-loopbar) [data-do] { cursor: pointer; outline: none; }
 :is(.study-art, .study-loopbar) [data-do] .hover { opacity: 0; transition: opacity 0.15s; }
@@ -383,8 +383,6 @@
   .study-toolbar { padding: 10px; }
   .study-toolbar-row { gap: 4px; }
   .study-chat { padding-inline: 10px; }
-  .study-frame { overflow: auto; justify-content: flex-start; }
-  .study-page { min-width: 760px; --study-page-w: 760px !important; }
   .study-compose .omni-head .chip { display: none; }
   .study-root.drawer-open:not(.is-chat) .study-frame { display: none; }
   .study-root.drawer-open:not(.is-chat) .study-drawer { width: 100%; }
@@ -411,10 +409,11 @@
 .study-sheet .loop-sheet .loop-panel { background: transparent; border: 0; box-shadow: none; padding: 0; }
 .study-sheet .loop-panel-step.is-focused { outline: 1px solid var(--study-ice); outline-offset: 4px; border-radius: 6px; }
 
-/* "Needs you": the classic approval card and quick decisions, as a column beside the canvas. */
+/* "Needs you": the classic approval card and quick decisions, floating over the top-right of the canvas.
+   It takes no width from the canvas and never changes its layout; its header collapses it to one line. */
 .study-dock {
-  flex: none; width: clamp(300px, 24vw, 380px); display: flex; flex-direction: column; min-height: 0;
-  padding: 2px 2.4vw 18px 0;
+  position: absolute; top: 0; right: 0; z-index: 3; width: clamp(300px, 24vw, 380px); max-height: 100%;
+  display: flex; flex-direction: column; min-height: 0; padding: 2px 2.4vw 12px 0;
 }
 .study-dock[hidden], .study-root.is-chat .study-dock { display: none; }
 .study-dock-head {
@@ -426,7 +425,7 @@
 .study-dock-card {
   display: flex; flex-direction: column; gap: 6px; padding: 12px 14px;
   border: 1px solid var(--study-rule); border-left: 2px solid var(--study-amber); border-radius: 8px;
-  background: color-mix(in srgb, var(--study-panel) 55%, transparent);
+  background: color-mix(in srgb, var(--study-panel) 94%, var(--study-bg)); box-shadow: 0 12px 32px -20px rgba(0, 0, 0, .55);
 }
 .study-dock-card.is-blocked { border-left-color: var(--study-coral); }
 .study-dock-kicker { font: 10.5px/1.4 "DM Mono", var(--font-mono); letter-spacing: .12em; text-transform: uppercase; color: var(--study-amber); }
@@ -438,11 +437,21 @@
 .study-dock :is(.study-dock-card, .study-dock-approval).is-focused { box-shadow: 0 0 0 1px var(--study-ice), 0 0 22px -6px var(--study-ice); }
 .study-dock .study-dock-approval { margin: 0; }
 @media (max-width: 1100px) { .study-dock { width: 280px; padding-right: 16px; } }
-@media (max-width: 820px) { .study-root.has-dock .study-frame { display: none; } .study-dock { flex: 1; width: auto; padding-left: 16px; } }
+@media (max-width: 820px) { .study-dock { left: 16px; width: auto; max-height: 60%; } }
 
 /* The loop range is its own strip at the bottom of the workspace (map view), under the canvas and the
    "Needs you" column, so it stays at the bottom whatever the screen height. */
 .study-loopbar { flex: none; display: flex; justify-content: center; padding: 0 2.4vw 12px; min-width: 0; }
 .study-loopbar[hidden], .study-root.has-sheet .study-loopbar, .is-composing .study-loopbar { display: none; }
 .study-loopbar svg { display: block; width: min(100%, 1440px); height: auto; overflow: visible; }
-.study-frame { padding-bottom: 4px; }
+.study-dock .study-dock-head {
+  width: 100%; border: 0; background: transparent; cursor: pointer; text-align: left;
+  font: 11px/1.4 "DM Mono", var(--font-mono); letter-spacing: .12em; text-transform: uppercase; color: var(--study-amber);
+}
+.study-dock .study-dock-head:focus-visible { outline: 1px dashed var(--study-ice); outline-offset: 2px; }
+.study-dock.is-collapsed .study-dock-list { display: none; }
+.study-dock.is-collapsed .study-dock-head {
+  justify-content: flex-end; gap: 14px; padding: 7px 12px; border: 1px solid var(--study-rule); border-left: 2px solid var(--study-amber);
+  border-radius: 8px; background: color-mix(in srgb, var(--study-panel) 94%, var(--study-bg));
+}
+.study-dock.is-collapsed { width: auto; }
