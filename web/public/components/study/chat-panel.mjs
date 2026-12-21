@@ -171,7 +171,8 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
         reveal(focused ? thread : nav, { x: focused ? 5 : -5, opacity: .65 });
       }, focused ? '↙' : '⛶'),
     ].filter(Boolean));
-    const pending = vm.decisions.filter((x) => x.kind !== 'approval' &&
+    const pending = vm.decisions.filter((x) =>
+      x.kind !== 'approval' && x.kind !== 'pause' && x.kind !== 'blocked' && x.kind !== 'resuming' &&
       (x.branchKey === b?.key || (sid && x.sessionId === sid)));
     notice.replaceChildren(...pending.map(decision));
   }
@@ -241,7 +242,10 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
   }
   function revealDecision() {
     const el = root.querySelector('.sc-notice:not(:empty), .chat-modal-approvals:not(:empty), .chat-modal-pause:not(:empty)');
-    if (el) el.scrollIntoView({ block: 'nearest' });
+    if (el) {
+      el.scrollIntoView({ block: 'nearest' });
+      el.querySelector?.('.chat-modal-pause-review:not(:disabled)')?.focus?.({ preventScroll: true });
+    }
     else void controller?.refresh({ force: true });
   }
   /** Redraw the switcher art on the next render (e.g. once the logo is available locally). */

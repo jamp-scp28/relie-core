@@ -13,8 +13,8 @@ import {
   nextToolSteps,
 } from '../lib/live-activity.mjs';
 import { renderApprovalCard } from './approval-card.mjs';
+import { svgIcon } from './cockpit/shared.mjs';
 import { openModal } from './modal.mjs';
-import { renderPauseQuestions } from './pause-review.mjs';
 
 function withDoc(doc, fn) {
   if (!doc || globalThis.document === doc) return fn();
@@ -203,11 +203,14 @@ function normalizePauseContext(raw, sessionId) {
   if (!val || typeof val !== 'object') return null;
   const loopState = val.loop?.state;
   const pauseObj = val.pause && typeof val.pause === 'object' ? val.pause : val;
+  const resuming = Boolean(val.resuming ?? pauseObj.resuming);
+  const hasAnswer = Boolean(val.hasAnswer ?? pauseObj.hasAnswer);
+  const blocked = Boolean(val.blocked ?? pauseObj.blocked ?? (val.kind === 'blocked' || pauseObj.kind === 'blocked'));
   const explicitPaused =
     val.paused ?? val.isPaused ?? pauseObj.paused ?? pauseObj.isPaused ?? loopState?.paused;
-  if (explicitPaused === false) return null;
-  if (loopState?.lastDecision === 'done' && val.paused !== true && pauseObj.paused !== true) return null;
-  if (val.pause === null && explicitPaused !== true) return null;
+  if (explicitPaused === false && !resuming) return null;
+  if (loopState?.lastDecision === 'done' && val.paused !== true && pauseObj.paused !== true && !resuming) return null;
+  if (val.pause === null && explicitPaused !== true && !resuming) return null;
   const reason = pauseObj.reason ?? pauseObj.pauseReason ?? loopState?.pauseReason ?? '';
   const questions = Array.isArray(pauseObj.questions) ? pauseObj.questions : [];
   const summary = pauseObj.summary ?? pauseObj.questionsSummary ?? '';
@@ -215,7 +218,7 @@ function normalizePauseContext(raw, sessionId) {
     pauseObj.sessionId ?? val.sessionId ?? val.loop?.coordinatorSessionId ?? loopState?.sessionId ?? null;
   const goalId = pauseObj.goalId ?? val.goalId ?? null;
   const hasPauseData = Boolean(
-    explicitPaused === true || reason || summary || questions.length > 0 || causeSessionId || goalId != null,
+    explicitPaused === true || resuming || blocked || reason || summary || questions.length > 0 || causeSessionId || goalId != null,
   );
   if (!hasPauseData) return null;
   return {
@@ -225,6 +228,10 @@ function normalizePauseContext(raw, sessionId) {
     reason,
     summary,
     questions,
+    resuming,
+    hasAnswer,
+    blocked,
+    onReview: val.onReview ?? pauseObj.onReview ?? null,
     onAnswer: val.onAnswer ?? pauseObj.onAnswer ?? null,
     isCauseSession: Boolean(causeSessionId && sessionId === causeSessionId),
   };
@@ -255,6 +262,7 @@ export function openChatModal({
   fetchJson = defaultFetchJson,
   completionSources = null,
   pauseContext = null,
+  onReviewPause = null,
   onSend = null,
   onStop = null,
   onStopAgents = null,
@@ -277,15 +285,10 @@ export function openChatModal({
       approvals: [],
       loading: true,
       sending: false,
-      pauseBusy: false,
       error: null,
       activityExpanded: false,
     };
     let currentPauseSource = pauseContext;
-    let pauseExpanded = true;
-    let pauseBarWrapper = null;
-    let pauseBodyEl = null;
-    let pauseToggleBtn = null;
     let lastPauseSig = '';
     let sources = completionSources
       ? { slash: completionSources.slash ?? [], at: completionSources.at ?? [] }
@@ -1198,50 +1201,6 @@ export function openChatModal({
       }
     };
 
-    const syncPauseExpanded = () => {
-      if (!pauseBarWrapper || !pauseBodyEl || !pauseToggleBtn) return;
-      pauseBarWrapper.className = pauseExpanded ? 'chat-modal-pause-bar' : 'chat-modal-pause-bar is-collapsed';
-      pauseBodyEl.hidden = !pauseExpanded;
-      pauseBodyEl.style.display = pauseExpanded ? '' : 'none';
-      pauseToggleBtn.setAttribute?.('aria-expanded', pauseExpanded ? 'true' : 'false');
-      pauseToggleBtn.replaceChildren?.(doc.createTextNode(pauseExpanded ? 'Collapse' : 'Expand'));
-    };
-
-    const handlePauseAnswer = async ({ answers, message, resumeAfter }) => {
-      const ctx = normalizePauseContext(currentPauseSource, sessionId);
-      if (!ctx || state.pauseBusy || modal.isClosed()) return;
-      state = { ...state, pauseBusy: true, error: null };
-      renderView();
-      try {
-        let res = null;
-        if (typeof ctx.onAnswer === 'function') {
-          res = await ctx.onAnswer({ answers, message, resumeAfter }, { sessionId, pause: ctx });
-        } else if (ctx.goalId != null) {
-          res = await fetchJson(`/api/goals/${encodeURIComponent(ctx.goalId)}/pause/answer`, {
-            method: 'POST',
-            body: JSON.stringify({ answers, message, resumeAfter }),
-          });
-        }
-        if (modal.isClosed()) return;
-        if (res?.resumed === true || res?.close === true || res?.pause?.paused === false) {
-          currentPauseSource = null;
-        } else if (res?.pause && typeof res.pause === 'object' && typeof currentPauseSource !== 'function') {
-          currentPauseSource = {
-            ...(typeof currentPauseSource === 'object' && currentPauseSource ? currentPauseSource : {}),
-            ...res.pause,
-          };
-        }
-        state = { ...state, pauseBusy: false };
-        renderView();
-        await refresh({ force: true });
-      } catch (err) {
-        if (!modal.isClosed()) {
-          state = { ...state, pauseBusy: false, error: err?.message ?? String(err) };
-          renderView();
-        }
-      }
-    };
-
     const renderPauseBar = () => {
       if (modal.isClosed()) return;
       withDoc(doc, () => {
@@ -1250,59 +1209,57 @@ export function openChatModal({
           ? JSON.stringify({
               goalId: ctx.goalId,
               sessionId: ctx.sessionId,
-              isCauseSession: ctx.isCauseSession,
               reason: ctx.reason,
               summary: ctx.summary,
-              questions: ctx.questions,
-              busy: state.pauseBusy,
+              questions: ctx.questions.length,
+              resuming: ctx.resuming,
+              hasAnswer: ctx.hasAnswer,
+              blocked: ctx.blocked,
             })
           : '';
         if (pauseSig === lastPauseSig) return;
         lastPauseSig = pauseSig;
         if (!ctx) {
-          pauseBarWrapper = null;
-          pauseBodyEl = null;
-          pauseToggleBtn = null;
           pauseBarEl.replaceChildren?.();
           return;
         }
-        pauseToggleBtn = h(
+        const n = ctx.questions.length;
+        const tone = ctx.resuming ? 'is-resuming' : ctx.blocked ? 'is-blocked' : 'is-review';
+        const label = ctx.resuming
+          ? (ctx.hasAnswer ? 'Agent operating…' : 'Resuming loop…')
+          : (n ? `Answer ${n} question${n === 1 ? '' : 's'}` : ctx.blocked ? 'Loop stopped' : 'Needs your review');
+        const hint = ctx.resuming
+          ? (ctx.hasAnswer ? 'processing your answer' : 'starting next step')
+          : (n ? 'then resume' : ctx.blocked ? 'review & resume' : 'resume');
+        const reason = [ctx.summary, ctx.reason].filter(Boolean).join('\n');
+        const reviewBtn = h(
           'button',
           {
             type: 'button',
-            class: 'btn btn-small chat-modal-pause-toggle',
-            'aria-expanded': pauseExpanded ? 'true' : 'false',
+            class: ['study-resume', 'chat-modal-pause-review', tone],
+            disabled: ctx.resuming,
+            'aria-busy': ctx.resuming ? 'true' : null,
+            title: reason || label,
+            'aria-label': `${label}, ${hint}`,
             onClick: () => {
-              pauseExpanded = !pauseExpanded;
-              syncPauseExpanded();
+              if (ctx.resuming) return;
+              const open = ctx.onReview ?? onReviewPause;
+              open?.(ctx);
             },
           },
-          pauseExpanded ? 'Collapse' : 'Expand',
-        );
-        const pauseHeadEl = h(
-          'div',
-          { class: 'chat-modal-pause-head' },
           h(
-            'div',
-            { class: 'chat-modal-pause-title-wrap' },
-            h('span', { class: 'chat-modal-pause-badge' }, 'Loop paused'),
-            ctx.reason ? h('span', { class: 'chat-modal-pause-reason' }, String(ctx.reason)) : null,
+            'span',
+            { class: 'study-resume-icon', 'aria-hidden': 'true' },
+            ctx.resuming ? h('span', { class: 'study-resume-spinner' }) : svgIcon('play', 11),
           ),
-          pauseToggleBtn,
-        );
-        pauseBodyEl = h(
-          'div',
-          { class: 'chat-modal-pause-body' },
-          renderPauseQuestions(
-            h,
-            ctx,
-            { onAnswer: handlePauseAnswer, busy: state.pauseBusy },
-            { compact: true, busy: state.pauseBusy },
+          h(
+            'span',
+            { class: 'study-resume-text' },
+            h('strong', null, label),
+            h('small', null, hint),
           ),
         );
-        pauseBarWrapper = h('div', { class: 'chat-modal-pause-bar' }, pauseHeadEl, pauseBodyEl);
-        syncPauseExpanded();
-        mount(pauseBarEl, pauseBarWrapper);
+        mount(pauseBarEl, h('div', { class: 'chat-modal-pause-bar' }, reviewBtn));
       });
     };
 

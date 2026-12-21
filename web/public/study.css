@@ -709,8 +709,11 @@
 .sc-host .chat-modal-activity { background: transparent; border: none; padding: 0; }
 .sc-host .chat-modal-activity-logs:not(.is-expanded) { display: none; }
 .sc-host .chat-modal-activity-logs.is-expanded { max-height: 18vh; }
-.sc-host :is(.chat-modal-approvals,.chat-modal-pause,.chat-modal-agents), .sc-notice {
+.sc-host :is(.chat-modal-approvals,.chat-modal-agents), .sc-notice {
   overflow: auto; max-height: 30vh; flex: none;
+}
+.sc-host .chat-modal-pause {
+  overflow: visible; flex: none; padding: 2px 0;
 }
 .sc-host .chat-modal-reply { display: grid; grid-template-columns: 1fr auto auto; gap: 5px 10px; padding: 10px 14px; border: 1px solid var(--study-sep); border-radius: var(--radius-lg); background: var(--study-panel); }
 .sc-host .chat-modal-reply { transition: border-color var(--ease-state), box-shadow var(--ease-surface); }

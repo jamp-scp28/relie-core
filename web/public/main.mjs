@@ -30,6 +30,7 @@ import { renderRight as renderRightView } from './components/cockpit/right.mjs';
 import { renderCenter as renderCenterView } from './components/cockpit/center.mjs';
 import { buildActivityStream, buildMilestones, computeGoalProgress, describeGoalProgress, goalTitle, paletteItems, sessionTitle } from './components/cockpit/shared.mjs';
 import { createStudyCockpit, STUDY_DEFAULT } from './components/study/cockpit.mjs';
+import { isResumePending } from './lib/study-model.mjs';
 
 // Re-exported for callers and tests that import them from main.mjs.
 export { paletteItems, describeGoalProgress, computeGoalProgress, buildMilestones, buildActivityStream };
@@ -206,9 +207,28 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const loop = detail?.loop;
     const closed = isClosed(goal?.status);
     if (closed) return null;
+    const goalId = goal?.id ?? detail?.goal?.id ?? pauseData?.goalId ?? null;
+    const resuming = Boolean(goal && isResumePending(goal, { detail, resuming: isResuming(goal.id) }));
+    if (resuming) {
+      const ra = loop?.state?.resumeAfter;
+      const hasAnswer = Boolean((ra && typeof ra === 'object' && ra.sessionId) || goal?.attention?.kind === 'resuming' || detail?.pause?.resumeAfter);
+      return {
+        goalId,
+        goalTitle: goal ? goalTitle(goal) : '',
+        loopName: loop?.name ?? '',
+        reason: hasAnswer ? 'Processing your answer; the loop resumes when the reply finishes.' : 'Starting the next step…',
+        sessionId: ra?.sessionId ?? goal?.attention?.sessionId ?? detail?.pause?.sessionId ?? null,
+        summary: hasAnswer ? 'Agent operating…' : 'Resuming loop…',
+        questions: [],
+        paused: true,
+        resuming: true,
+        hasAnswer,
+      };
+    }
     const loopPaused = Boolean(loop?.state?.paused) && loop?.state?.lastDecision !== 'done';
+    const blocked = Boolean(detail?.blockedReason && !loopPaused);
     const raw = pauseData?.pause && typeof pauseData.pause === 'object' ? pauseData.pause : pauseData;
-    if (raw && typeof raw === 'object' && raw.paused === false) return null;
+    if (raw && typeof raw === 'object' && raw.paused === false && !blocked) return null;
     const dataPaused =
       raw &&
       typeof raw === 'object' &&
@@ -218,32 +238,33 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
           raw.pauseReason ||
           (Array.isArray(raw.questions) && raw.questions.length > 0),
       );
-    if (!loopPaused && !dataPaused) return null;
-    const goalId = goal?.id ?? detail?.goal?.id ?? raw?.goalId ?? null;
+    if (!loopPaused && !dataPaused && !blocked) return null;
+    const questions = Array.isArray(raw?.questions)
+      ? raw.questions
+      : Array.isArray(detail?.pause?.questions)
+        ? detail.pause.questions
+        : [];
     return {
       ...(raw ?? {}),
       goalId,
       goalTitle: goal ? goalTitle(goal) : (raw?.goalTitle ?? ''),
       loopName: loop?.name ?? raw?.loopName ?? '',
-      reason: raw?.reason ?? raw?.pauseReason ?? loop?.state?.pauseReason ?? '',
-      sessionId: raw?.sessionId ?? loop?.coordinatorSessionId ?? loop?.state?.sessionId ?? null,
-      summary: raw?.summary ?? raw?.questionsSummary ?? '',
-      questions: Array.isArray(raw?.questions) ? raw.questions : [],
+      reason: raw?.reason ?? raw?.pauseReason ?? detail?.pause?.reason ?? loop?.state?.pauseReason ?? detail?.blockedReason ?? '',
+      sessionId: raw?.sessionId ?? detail?.pause?.sessionId ?? loop?.coordinatorSessionId ?? loop?.state?.sessionId ?? null,
+      summary: raw?.summary ?? raw?.questionsSummary ?? detail?.pause?.summary ?? '',
+      questions,
       followUp: Array.isArray(raw?.followUp) ? raw.followUp : [],
       paused: true,
-      onAnswer: async ({ answers, message, resumeAfter }) => {
-        if (goalId == null) return null;
-        if (resumeAfter) setResuming(goalId, true);
-        let res;
-        try {
-          res = await call(`/api/goals/${goalId}/pause/answer`, { answers, message, resumeAfter });
-        } catch (err) {
-          if (resumeAfter) setResuming(goalId, false);
-          throw err;
-        }
-        toast(resumeAfter ? `#${goalId} answer sent; the loop resumes when the reply finishes` : `#${goalId} reply sent`);
-        await Promise.all([loadSnapshot(), loadGoal()]);
-        return res;
+      blocked,
+      onReview: () => {
+        const cur = store.getState();
+        const latestGoal =
+          goalId != null
+            ? ((cur.goals ?? []).find((g) => g.id === goalId) ??
+                (cur.goalDetail?.goal?.id === goalId ? cur.goalDetail.goal : goal))
+            : goal;
+        const latestDetail = goalId != null && cur.goalDetail?.goal?.id === goalId ? cur.goalDetail : detail;
+        openPauseReviewModalFor(latestGoal, latestDetail);
       },
     };
   };
@@ -258,13 +279,19 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const goalId =
       sess?.goalId ??
       (st.goalDetail?.sessions?.some((x) => x.id === sessionId) ? st.goalDetail?.goal?.id : null);
-    const goalObj =
-      goalId != null
-        ? ((st.goals ?? []).find((g) => g.id === goalId) ??
-            (st.goalDetail?.goal?.id === goalId ? st.goalDetail.goal : null))
-        : null;
-    const detail = goalId != null && st.goalDetail?.goal?.id === goalId ? st.goalDetail : null;
+    const resolveGoal = (snapshot) => {
+      const g =
+        goalId != null
+          ? ((snapshot.goals ?? []).find((x) => x.id === goalId) ??
+              (snapshot.goalDetail?.goal?.id === goalId ? snapshot.goalDetail.goal : null))
+          : null;
+      const d = goalId != null && snapshot.goalDetail?.goal?.id === goalId ? snapshot.goalDetail : null;
+      return { goalObj: g, detail: d };
+    };
+    const { goalObj, detail } = resolveGoal(st);
     const initialPauseContext = buildPauseContextForSession(goalObj, detail);
+    let fetchedPauseData = null;
+    let unsubPause = null;
 
     if (!panel) store.setState({ selectedSessionId: sessionId, paletteOpen: false });
     void call(`/api/sessions/${encodeURIComponent(sessionId)}/seen`).catch(() => {});
@@ -304,23 +331,53 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         await call(`/api/approvals/${encodeURIComponent(approval.id)}`, { allow, always });
         await Promise.all([loadSnapshot(), loadGoal()]);
       },
-      onClose: panel ? null : () => {
-        if (activeModal === modal) activeModal = null;
-        void loadSnapshot();
-        void loadGoal();
+      onClose: () => {
+        unsubPause?.();
+        unsubPause = null;
+        if (!panel) {
+          if (activeModal === modal) activeModal = null;
+          void loadSnapshot();
+          void loadGoal();
+        }
       },
     });
     if (!panel) activeModal = modal;
-    if (goalId != null && (initialPauseContext || !detail) && !isClosed(goalObj?.status)) {
-      void store
-        .fetchJson(`/api/goals/${goalId}/pause`)
-        .then((res) => {
-          if (modal.isClosed()) return;
-          const nextCtx = buildPauseContextForSession(goalObj, detail, res);
-          if (nextCtx) modal.setPauseContext?.(nextCtx);
-          else if (res?.paused === false) modal.setPauseContext?.(null);
-        })
-        .catch(() => {});
+    if (goalId != null) {
+      let fetchingPause = false;
+      const syncPause = (snapshot) => {
+        if (modal.isClosed()) return;
+        const { goalObj: g, detail: d } = resolveGoal(snapshot);
+        if (d?.loop && !d.loop.state?.paused) fetchedPauseData = null;
+        const nextCtx = buildPauseContextForSession(g, d, fetchedPauseData);
+        modal.setPauseContext?.(nextCtx);
+        if (nextCtx && !nextCtx.resuming && !fetchedPauseData && !fetchingPause && !isClosed(g?.status)) {
+          fetchingPause = true;
+          void store
+            .fetchJson(`/api/goals/${goalId}/pause`)
+            .then((res) => {
+              fetchingPause = false;
+              if (modal.isClosed()) return;
+              fetchedPauseData = res?.paused === false ? null : res;
+              const cur = resolveGoal(store.getState());
+              modal.setPauseContext?.(buildPauseContextForSession(cur.goalObj, cur.detail, fetchedPauseData));
+            })
+            .catch(() => { fetchingPause = false; });
+        }
+      };
+      unsubPause = store.subscribe(syncPause);
+      if ((initialPauseContext || !detail) && !isClosed(goalObj?.status)) {
+        fetchingPause = true;
+        void store
+          .fetchJson(`/api/goals/${goalId}/pause`)
+          .then((res) => {
+            fetchingPause = false;
+            if (modal.isClosed()) return;
+            fetchedPauseData = res?.paused === false ? null : res;
+            const cur = resolveGoal(store.getState());
+            modal.setPauseContext?.(buildPauseContextForSession(cur.goalObj, cur.detail, fetchedPauseData));
+          })
+          .catch(() => { fetchingPause = false; });
+      }
     }
     return modal;
   };

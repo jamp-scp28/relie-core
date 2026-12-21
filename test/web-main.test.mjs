@@ -1803,21 +1803,25 @@ describe('web/public/main.mjs createApp command center', () => {
       await flush(15);
 
       const sessionRows = root.querySelectorAll('.side-out-item');
-      // Cause session: isCauseSession true -> resume checkbox checked
+      // Cause session: shows neat review button instead of inline questions, and clicking it opens pause review
       sessionRows.find((r) => r.textContent.includes('Coordinator')).click();
       await flush(40);
-      const causeCheckbox = shim.doc.body.querySelector('.chat-modal-pause .pause-resume-after-checkbox');
-      assert.ok(causeCheckbox, 'pause bar rendered in cause session chat modal');
-      assert.equal(causeCheckbox.checked, true);
+      const causeReviewBtn = shim.doc.body.querySelector('.chat-modal-pause .chat-modal-pause-review');
+      assert.ok(causeReviewBtn, 'review button rendered in cause session chat modal');
+      assert.equal(shim.doc.body.querySelector('.chat-modal-pause .pause-questions'), null);
+      assert.ok(causeReviewBtn.textContent.includes('Answer 1 question'));
+      causeReviewBtn.click();
+      await flush(40);
+      assert.ok(shim.doc.body.querySelector('.pause-review-root'), 'clicking review button opens pause review modal');
       shim.doc.body.querySelector('.modal-close').click();
       await flush(15);
 
-      // Side session: isCauseSession false -> resume checkbox unchecked
+      // Side session: also shows neat review button
       sessionRows.find((r) => r.textContent.includes('Side Session')).click();
       await flush(40);
-      const sideCheckbox = shim.doc.body.querySelector('.chat-modal-pause .pause-resume-after-checkbox');
-      assert.ok(sideCheckbox, 'pause bar rendered in side session chat modal');
-      assert.equal(sideCheckbox.checked, false);
+      const sideReviewBtn = shim.doc.body.querySelector('.chat-modal-pause .chat-modal-pause-review');
+      assert.ok(sideReviewBtn, 'review button rendered in side session chat modal');
+      assert.ok(sideReviewBtn.textContent.includes('Answer 1 question'));
       shim.doc.body.querySelector('.modal-close').click();
       await flush(15);
 
