@@ -30,7 +30,6 @@ const isEditable = (el) => Boolean(el && (el.tagName === 'INPUT' || el.tagName =
 
 export function createStudyCockpit({ doc, win, store, actions }) {
   const art = h('div', { class: 'study-art' });
-  const loading = h('div', { class: 'study-loading', role: 'status' }, 'Loading goal…');
   // Keep the switch mounted across snapshots so its indicator can travel and focus stays put.
   const viewButtons = VIEWS.map(([, label, d, keys]) => h('button', {
     type: 'button', 'aria-keyshortcuts': keys || null, onClick: () => act(d),
@@ -242,6 +241,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     const goal = vm.goal;
     let m;
     if (d === 'noop') return;
+    if (main.inert && !/^(go:|open:|index$|find$|new$|new-session$)/.test(d)) return;
     if (st.omniOpen) store.setState({ omniOpen: false });
     // Moving somewhere else closes an open sheet (batch, gate, pause, loop).
     if (sheet.childElementCount && /^(home|chat|batch-view|main|go:|node:|group:|new-session|new$|index|find)/.test(d)) actions.closeSheet();
@@ -577,7 +577,6 @@ export function createStudyCockpit({ doc, win, store, actions }) {
         h('small', null, label), h('strong', null, g?.title || (standalone ? 'Standalone session' : 'Choose a goal'))),
     ].filter(Boolean));
     controls.replaceChildren(...items);
-    toolbar.hidden = Boolean(st.omniOpen);
   }
 
   // Only navigation changes this key. Detail fetches, timers and streamed output
@@ -595,29 +594,59 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     const sameView = previous?.view === view;
     const sameGoal = previous?.selectedId === selectedId;
     if (sameView && sameGoal && previous.item === item) {
-      if (previous.drawer && !st.rightOpen) reveal(view === 'chat' ? chat.nav : page, { x: -5, opacity: .65 });
+      if (previous.drawer && !st.rightOpen) reveal(view === 'chat' ? chat.nav : page, { x: -6, opacity: .75, duration: 180 });
       return;
     }
-    if (!loopBar.hidden) reveal(loopBar, { y: 4, opacity: .5 });
-    const surface = view === 'chat' ? (sameView && sameGoal ? chat.thread : chat.root) : page;
-    if (!previous || sameView) reveal(surface, { y: 5 });
-    else reveal(surface, { x: viewOrder(view) > viewOrder(previous.view) ? 8 : -8 });
+    if (sameView && view === 'chat') return;
+    if (sameView && view === 'map') {
+      // Stagger each component neatly from the center outward so the new goal settles in cleanly.
+      reveal(headings, { y: 6, duration: 220 });
+      const core = art.querySelector('#session_core');
+      if (core) {
+        reveal(core, { scale: 0.96, duration: 240, delay: 20 });
+        reveal(art.querySelector('#session_links'), { duration: 240, delay: 55 });
+        reveal(art.querySelector('#session_targets'), { y: 8, duration: 260, delay: 80 });
+      } else {
+        reveal(page, { y: 6, duration: 240, delay: 20 });
+      }
+      if (!loopBar.hidden) reveal(loopStage, { y: 8, duration: 260, delay: 110 });
+      if (!dock.hidden) reveal(dock, { x: 8, duration: 240, delay: 130 });
+      return;
+    }
+    if (sameView && view === 'batch') {
+      reveal(headings, { y: 6, duration: 220 });
+      reveal(page, { y: 8, duration: 240, delay: 35 });
+      if (!loopBar.hidden) reveal(loopStage, { y: 8, duration: 240, delay: 75 });
+      return;
+    }
+    const surface = view === 'chat' ? chat.root : page;
+    const x = !previous || sameView ? 0 : viewOrder(view) > viewOrder(previous.view) ? 10 : -10;
+    reveal(surface, { x, y: x ? 0 : 6, duration: 230 });
+    if (view === 'map') {
+      if (!loopBar.hidden) reveal(loopStage, { y: 6, duration: 230, delay: 60 });
+      if (!dock.hidden) reveal(dock, { x: 6, duration: 230, delay: 80 });
+    }
   }
 
   function render(st = store.getState()) {
     const vm = model(st);
-    const goalChanged = lastVm && lastVm.selectedId !== vm.selectedId;
     lastVm = vm;
     const K = kitFor();
     rail.render(st, K, { compact: vm.compact, onMap: vm.view === 'map' });
     root.classList.toggle('is-composing', Boolean(st.omniOpen));
+    // The selected row updates immediately. Leave the previous complete workspace
+    // visible but non-interactive until the heading, branches and loop can swap together.
+    const pending = Boolean(vm.goalLoading && vm.view !== 'chat');
+    workspace.setAttribute('aria-busy', String(pending));
+    main.inert = toolbar.inert = loopBar.inert = pending;
+    toolbar.hidden = Boolean(st.omniOpen);
+    if (pending) return;
     root.classList.toggle('on-map', vm.view === 'map');
     const inChat = vm.view === 'chat';
     if (!inChat && lastView === 'chat') chat.suspend();
     root.classList.toggle('is-chat', inChat);
     chat.root.hidden = !inChat;
     renderToolbar(vm, st);
-    if (goalChanged && !st.omniOpen) reveal(headings, { y: 3, opacity: .6, duration: 160 });
     renderDock(vm, st);
     syncSheet();
     root.classList.toggle('drawer-open', Boolean(st.rightOpen));
@@ -638,15 +667,6 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     const key = vm.view === 'map' || !PAN_VIEWS.has(vm.view) ? vm.view + ':' + st.selectedGoalId : 'inner:' + st.selectedGoalId;
     if (key !== panKey) { panKey = key; pan = { x: 0, y: 0, s: 1 }; }
     root.classList.toggle('can-pan', canPan());
-    // A newly selected goal has no detail yet. Never flash the empty map or
-    // offer to attach a loop while its real branches and stages are in flight.
-    if (vm.goalLoading) {
-      if (!art.contains(loading)) art.replaceChildren(loading);
-      recenter.hidden = loopBar.hidden = true;
-      lastArt = null;
-      lastView = vm.view;
-      return;
-    }
     const prevFocus = doc?.activeElement?.closest?.('[data-do]')?.getAttribute?.('data-do');
     // The loop bar first: showing or hiding it changes the canvas height, which the drawing is sized to.
     const loopSvg = renderLoopBar(K, vm);
@@ -750,5 +770,6 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     if (menuOpen && !toolbar.contains(e.target)) { menuOpen = false; render(); }
   });
 
-  return { root, drawer, composer, sheet, render, handleKey, act, suspend: chat.suspend, destroy: () => { chat.suspend(); clearInterval(tick); } };
+  const suspend = () => { chat.suspend(); };
+  return { root, drawer, composer, sheet, render, handleKey, act, suspend, destroy: () => { suspend(); clearInterval(tick); } };
 }

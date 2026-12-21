@@ -262,9 +262,18 @@ export function createGoalRail({ act, actions, doc }) {
     }
     const shown = filterGroups(projectGroups(source, filter), query, st.sessions ?? []);
     const loading = includesHistory(filter) && loadingHistory;
-    const next = JSON.stringify([mode, st.selectedGoalId, st.collapsed, query, filter, loading, shown.map((p) =>
+    const next = JSON.stringify([mode, st.collapsed, query, filter, loading, shown.map((p) =>
       [p.name, p.rows.map(({ goal, state, pinned, live }) => [goal.id, goal.project, goal.title, goal.shortTitle, goal.status, goal.sessions, state, pinned, live])])]);
-    if (!beginDraw(next, shown.reduce((n, p) => n + p.rows.length, 0))) return;
+    const groups = shown.filter((p) => !p.pinned);
+    if (!beginDraw(next, shown.reduce((n, p) => n + p.rows.length, 0))) {
+      if (previousId !== st.selectedGoalId) {
+        // A collapsed project can be current even though its goal has no mounted row.
+        projects.querySelectorAll('.sg-group').forEach((el, i) => {
+          el.classList.toggle('current', groups[i].rows.some((r) => r.goal.id === st.selectedGoalId));
+        });
+      }
+      return;
+    }
     const label = titleCase(filter);
     const row = ({ goal, state, pinned, live }) => {
       const selected = goal.id === st.selectedGoalId;
@@ -286,7 +295,7 @@ export function createGoalRail({ act, actions, doc }) {
     pins.hidden = !pinned.length;
     pins.replaceChildren(h('header', { class: 'sg-group' }, h('span', null, 'Pinned'),
       h('small', null, String(pinned.length).padStart(2, '0'))), ...pinned.map(row));
-    projects.replaceChildren(...shown.filter((p) => !p.pinned).map(({ name, rows }) => {
+    projects.replaceChildren(...groups.map(({ name, rows }) => {
       const key = 'study-project:' + name;
       // A filter shows every match, even inside a collapsed project.
       const closed = !query && st.collapsed?.includes(key);
@@ -335,7 +344,7 @@ export function createGoalRail({ act, actions, doc }) {
       if (position >= limit) limit = (Math.floor(position / pageSize) + 1) * pageSize;
     }
     const page = rows.slice(0, limit);
-    const next = JSON.stringify([mode, selected, query, filter, noGoal, jobs, loadingIndex, failed,
+    const next = JSON.stringify([mode, query, filter, noGoal, jobs, loadingIndex, failed,
       rows.length, Math.floor(Date.now() / 30000), page.map(({ session: s, title, label, project, live, time }) =>
         [s.id, s.goalId, s.origin, title, label, project, live, time])]);
     if (!beginDraw(next, rows.length)) return;
@@ -359,12 +368,23 @@ export function createGoalRail({ act, actions, doc }) {
     const selected = isSessions() ? (st.study?.view === 'chat' ? st.study.chatId : null) : st.selectedGoalId;
     const active = list.contains(doc.activeElement) ? doc.activeElement.dataset.key : null;
     const scroll = projects.scrollTop, pinScroll = pins.scrollTop;
-    if (!(isSessions() ? drawSessions(selected) : drawGoals())) return;
+    const rebuilt = isSessions() ? drawSessions(selected) : drawGoals();
     const changed = previousId !== selected;
-    if (changed && previousId !== undefined && selected != null) {
-      reveal(list.querySelector('.is-selected .sg-name'), { x: -3, opacity: .6, duration: 150 });
-    }
     previousId = selected;
+    if (!rebuilt) {
+      if (!changed) return;
+      // Keep the focused button, running indicators and scroll position across selections.
+      const key = (isSessions() ? 'session-' : 'goal-') + selected;
+      for (const link of list.querySelectorAll('.sg-link')) {
+        const current = selected != null && link.dataset.key === key;
+        if (current === (link.getAttribute('aria-current') === 'page')) continue;
+        link.closest('.sg-row').classList.toggle('is-selected', current);
+        if (current) link.setAttribute('aria-current', 'page');
+        else link.removeAttribute('aria-current');
+      }
+      list.querySelector('[aria-current], .sg-group.current[aria-expanded="false"]')?.scrollIntoView?.({ block: 'nearest' });
+      return;
+    }
     syncMotion(list);
     pins.scrollTop = pinScroll;
     projects.scrollTop = scroll;

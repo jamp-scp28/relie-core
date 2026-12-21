@@ -131,24 +131,27 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
   };
 
+  let goalRequest = 0;
   const loadGoal = async () => {
     const id = store.getState().selectedGoalId;
     if (id == null) return;
+    const request = ++goalRequest;
+    const current = () => request === goalRequest && store.getState().selectedGoalId === id;
     try {
       const detail = await store.fetchJson(`/api/goals/${id}/detail`);
-      if (store.getState().selectedGoalId !== id) return;
+      if (!current()) return;
       const resuming = store.getState().resuming ?? {};
       const stillPaused = Boolean(detail?.loop?.state?.paused) || detail?.goal?.status === 'blocked';
+      const patch = { goalDetail: detail, goalLoading: false };
       if (resuming[id] != null && !stillPaused) {
         const { [id]: _done, ...rest } = resuming;
-        store.setState({ goalDetail: detail, goalLoading: false, resuming: rest });
-      } else {
-        store.setState({ goalDetail: detail, goalLoading: false });
+        patch.resuming = rest;
       }
+      store.setState(patch);
       // The attach picker needs the templates.
       if (!detail?.loop && !store.getState().loops) void loadLoops();
     } catch (err) {
-      if (store.getState().selectedGoalId === id) store.setState({ goalLoading: false, error: err.message });
+      if (current()) store.setState({ goalLoading: false, error: err.message });
     }
   };
 
@@ -1497,7 +1500,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         study.render(st);
       }
       // The outputs panel is the classic right pane, moved into the study drawer while it's open.
-      if (st.rightOpen) {
+      if (st.rightOpen && !st.goalLoading) {
         if (rightPane.parentNode !== study.drawer) {
           study.drawer.appendChild(rightPane);
           delete memo.right;
@@ -1749,7 +1752,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   let lastGoalActive = null;
   const poll = setInterval(() => {
     const st = store.getState();
-    if (st.selectedGoalId != null) {
+    if (st.selectedGoalId != null && !st.goalLoading) {
       const g = (st.goals ?? []).find((x) => x.id === st.selectedGoalId);
       const hasLive = (st.sessions ?? []).some(
         (s) =>

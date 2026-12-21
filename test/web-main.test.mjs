@@ -689,7 +689,7 @@ describe('web/public/main.mjs createApp command center', () => {
     try {
       await flush();
       const played = [], cancelled = [];
-      for (const name of ['study-page', 'study-chat', 'sc-thread', 'sg-list']) {
+      for (const name of ['study-headings', 'study-page', 'study-chat', 'sc-topic', 'sg-list']) {
         root.querySelector('.' + name).animate = () => {
           played.push(name);
           return { cancel: () => cancelled.push(name) };
@@ -700,19 +700,25 @@ describe('web/public/main.mjs createApp command center', () => {
       assert.equal(store.getState().selectedGoalId, 1);
       open('goal-2');
       assert.equal(store.getState().goalLoading, true);
-      assert.ok(root.querySelector('.study-loading'));
+      assert.equal(root.querySelector('.study-workspace').getAttribute('aria-busy'), 'true');
+      assert.equal(root.querySelector('.study-loading'), null);
+      assert.deepEqual(played, []);
       await flush();
       assert.equal(store.getState().goalLoading, false);
-      assert.deepEqual(played.splice(0), ['study-page']);
+      assert.deepEqual(played.splice(0), ['study-headings', 'study-page']);
       root.querySelectorAll('.sg-switch button')[1].click();
       open('session-one');
+      assert.deepEqual(played.splice(0), ['sg-list', 'study-chat']);
+      await flush();
       open('session-two');
+      await flush();
+      assert.deepEqual(played.splice(0), ['sc-topic']);
       open('session-one');
-      assert.deepEqual(played.splice(0), ['sg-list', 'study-chat', 'sc-thread', 'sc-thread']);
-      assert.ok(cancelled.includes('sc-thread'));
+      await flush();
+      assert.deepEqual(played.splice(0), ['sc-topic']);
       open('session-three');
       await flush();
-      assert.deepEqual(played.splice(0), ['study-chat']);
+      assert.deepEqual(played.splice(0), ['sc-topic']);
       assert.equal(store.getState().selectedGoalId, 2);
       store.setState({ sessions: [...sessions], goalDetail: { ...store.getState().goalDetail } });
       assert.equal(root.querySelectorAll('.study-toolbar .study-views button')[1], chat);

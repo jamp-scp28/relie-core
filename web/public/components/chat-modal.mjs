@@ -246,7 +246,7 @@ function normalizePauseContext(raw, sessionId) {
  * @param {(approval: any, allow: boolean, always?: boolean) => any} [opts.onAnswer]
  * @param {() => void} [opts.onClose]
  * @param {number} [opts.pollMs=1500]
- * @param {{host: Element, memory: object}} [opts.panel] Mount in the Study workspace.
+ * @param {{host: Element, memory: object, onSwap?: Function}} [opts.panel] Mount in the Study workspace.
  * @param {Node} [opts.container]
  * @param {Document} [opts.doc]
  */
@@ -585,16 +585,18 @@ export function openChatModal({
       input.value = memory.draft ?? '';
       input.placeholder = 'Message this session…';
       input.addEventListener('input', () => { memory.draft = input.value; });
-      mount(host, bodyNode);
+      // On a switch, leave the disposed, inert thread and its title together
+      // until the new transcript (or error) can be measured and shown.
+      if (!host.firstChild) mount(host, bodyNode);
       return {
         isClosed: () => closed,
-        close() {
+        close({ retain = false } = {}) {
           if (closed) return;
           closed = true;
           memory.draft = input.value;
           if (!initialLoad) memory.scroll = isAtScrollBottom(transcriptEl) ? null : transcriptEl.scrollTop;
           dispose();
-          bodyNode.remove();
+          if (!retain) bodyNode.remove();
         },
       };
     }
@@ -836,6 +838,10 @@ export function openChatModal({
       if (modal.isClosed()) return;
       withDoc(doc, () => {
         const { session, turns, queue, approvals, loading, sending, error } = state;
+        if (panel && !loading && bodyNode.parentNode !== panel.host) {
+          mount(panel.host, bodyNode);
+          panel.onSwap?.();
+        }
         const category = session?.category ?? (session?.engine ? String(session.engine).toUpperCase() : 'SESSION');
         const title = session?.shortTitle || session?.title || String(sessionId);
         const subtitle = loading && !session ? 'loading…' : formatSubtitle(session, sessionId);
@@ -1027,7 +1033,10 @@ export function openChatModal({
             }
           }
         }
-        if (!loading && session) initialLoad = false;
+        if (!loading && session) {
+          if (panel && initialLoad) reveal(transcriptEl, { y: 6, duration: 220, delay: 25 });
+          initialLoad = false;
+        }
       });
     };
 

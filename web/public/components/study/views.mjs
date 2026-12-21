@@ -135,7 +135,7 @@ export function mapView(K, vm) {
       core += K.t(CX, 589, mapSummary(vm.map), 20, P.sub, 400, 'middle', -0.25);
     }
   }
-  return K.grp('spatial_map', K.grp('session_links', edges) + core + K.grp('session_targets', nodes));
+  return K.grp('spatial_map', K.grp('session_links', edges) + K.grp('session_core', core) + K.grp('session_targets', nodes));
 }
 
 // ---------------------------------------------------------------- shared bits for the inner views

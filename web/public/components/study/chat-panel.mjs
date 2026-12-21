@@ -28,10 +28,12 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
   let side = 'graph', focused = false, mobileNav = false;
   let choice = null, lastKey = null, palette = null, navPalette = null;
 
-  function close() {
-    controller?.close();
+  function close(retain = false) {
+    controller?.close({ retain });
     controller = null;
     active = null;
+    if (!retain) host.replaceChildren();
+    thread.inert = retain;
   }
   function suspend() {
     close();
@@ -149,15 +151,10 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
       selected ? div('sc-confirm', selected.desc, button('btn btn-small btn-primary', 'Confirm ' + selected.title,
         () => { choice = null; void resolveDecision(vm, d, selected.id); draw(); }, d.primary?.[selected.id] || 'Confirm')) : null);
   }
-  function draw() {
+  function drawHeading() {
     const b = current;
     const g = vm.goal;
     const sid = b?.sessionId;
-    const isList = Boolean(g) && !focused && !st.rightOpen;
-    root.classList.toggle('sc-focus', !g || (focused && !st.rightOpen));
-    root.classList.toggle('sc-browse', Boolean(g) && (mobileNav || st.rightOpen));
-    nav.hidden = !isList;
-    if (isList) drawNav();
     topic.replaceChildren(...[
       g && button('sc-icon sc-mobile', 'Show sessions', () => {
         mobileNav = true;
@@ -177,7 +174,19 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
     const pending = vm.decisions.filter((x) => x.kind !== 'approval' &&
       (x.branchKey === b?.key || (sid && x.sessionId === sid)));
     notice.replaceChildren(...pending.map(decision));
-    if (active !== sid) close();
+  }
+  function draw() {
+    const b = current;
+    const g = vm.goal;
+    const sid = b?.sessionId;
+    const isList = Boolean(g) && !focused && !st.rightOpen;
+    root.classList.toggle('sc-focus', !g || (focused && !st.rightOpen));
+    root.classList.toggle('sc-browse', Boolean(g) && (mobileNav || st.rightOpen));
+    nav.hidden = !isList;
+    nav.inert = Boolean(vm.goalLoading);
+    if (isList && (!nav.inert || !nav.firstChild)) drawNav();
+    if (active !== sid) close(Boolean(active && sid && host.firstChild));
+    if (!thread.inert) drawHeading();
     if (!sid) {
       const deps = vm.all.filter((x) => x.batchId === b?.batchId && x.wave && x.wave === b?.wave - 1 && x.state !== 'done');
       mount(host, div('sc-items', h('h3', null, b?.desc || 'No session yet'),
@@ -187,7 +196,14 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
       active = sid;
       if (g) recent.set(g.id, sid);
       if (!memory.has(sid)) memory.set(sid, {});
-      controller = actions.mountSessionChat(sid, { host, memory: memory.get(sid) });
+      controller = actions.mountSessionChat(sid, {
+        host, memory: memory.get(sid),
+        onSwap() {
+          thread.inert = false;
+          drawHeading();
+          reveal(topic, { y: 4, duration: 200 });
+        },
+      });
     }
   }
   function render(model, state, kit) {

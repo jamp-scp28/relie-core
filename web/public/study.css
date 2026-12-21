@@ -389,18 +389,22 @@
 .study-goals .sg-more { margin: 8px 0 8px var(--rail); font-size: 13px; color: var(--study-ice); }
 .sg-row:hover .sg-name { color: var(--study-ink); }
 .sg-row.is-selected { color: var(--study-ink); }
-.sg-row.is-selected .sg-name { font-weight: 700; }
+/* Emphasize the selection without changing glyph advances and rewrapping rows. */
+.sg-row.is-selected .sg-name { -webkit-text-stroke: .35px; }
 .sg-marker {
   position: absolute; left: calc(var(--rail) - 3px); top: 50%; margin-top: -3.5px;
   width: 7px; height: 7px; border: 1.3px solid; border-radius: 50%; background: var(--study-bg);
+  transition: box-shadow .18s ease-out;
 }
 .sg-row:not([data-state="queued"]) .sg-marker { background: currentColor; }
 .sg-row:is([data-state="blocked"],[data-state="review"]) .sg-marker { border-radius: 1px; transform: rotate(45deg); }
 .sg-row.is-selected .sg-marker { box-shadow: 0 0 0 4px var(--study-bg), 0 0 0 5px currentColor, 0 0 14px 4px color-mix(in srgb, currentColor 35%, transparent); }
-.sg-row.is-selected::after {
+.sg-row::after {
   content: ""; position: absolute; left: calc(var(--rail) + 9px); top: 50%; width: 9px; height: 1px;
   background: var(--signal, var(--study-ice)); pointer-events: none;
+  opacity: 0; transform: scaleX(0); transform-origin: left; transition: opacity .14s, transform .18s ease-out;
 }
+.sg-row.is-selected::after { opacity: 1; transform: scaleX(1); }
 /* The light moves under the title, leaving its contrast and position stable. */
 .sg-row[data-state="running"] { --signal: var(--study-ice); }
 .sg-row[data-state="blocked"] { --signal: var(--study-coral); }
@@ -541,9 +545,7 @@
 .study-main { position: relative; }
 .study-frame { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .study-page { position: absolute; inset: 0; }
-.study-loading {
-  height: 100%; display: grid; place-items: center; font-size: 14px; color: var(--study-muted);
-}
+#session_core { transform-box: fill-box; transform-origin: center; }
 .study-art {
   position: absolute; inset: 0;
   /* Soft top and bottom edges instead of a hard cut when the drawing is panned. */
@@ -896,11 +898,11 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   padding: 12px 12px 12px 16px;
   border-top: 1px solid color-mix(in srgb, var(--study-rule) 70%, transparent);
 }
-.study-compose .omni-tray .omni-chips { flex: 1 1 320px; min-width: 0; }
+.study-compose .omni-tray .omni-chips { display: block; flex: 1 1 0; min-width: 0; }
 .study-compose .omni-hints { display: block; animation: omni-rise var(--ease-surface) 55ms backwards; }
 .omni-hints-row {
   display: flex;
@@ -976,8 +978,13 @@
   white-space: nowrap;
 }
 .study-compose .omni-chips { gap: 5px; }
-.study-compose .omni-chip-row { gap: 5px; }
+/* One line, always on desktop: a longer model name or the engine's Effort chip shrinks the
+   values (ellipsis) instead of wrapping the row and moving chips under the pointer. */
+.study-compose .omni-chip-row { gap: 5px; flex-wrap: nowrap; min-width: 0; max-width: 100%; }
 .study-compose .omni-chip {
+  position: relative;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 100%;
   gap: 5px;
   padding: 5px 9px;
@@ -1004,28 +1011,36 @@
   text-transform: uppercase;
   color: var(--study-muted);
 }
+.study-compose .omni-chip-label { flex: none; }
 .study-compose .omni-chip-value {
+  min-width: 0;
+  max-width: 20ch;
   font-weight: 600;
   color: var(--study-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* The hotkey stays in the tooltip and slides in on hover, so the tray reads as settings, not a cheat sheet. */
+/* The hotkey floats above the chip on hover. It never takes layout space: a chip
+   that grew on hover would wrap the row and move away from the pointer (hover flicker). */
 .study-compose .omni-chip kbd {
-  max-width: 0;
-  margin-left: -6px;
-  overflow: hidden;
-  opacity: 0;
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 6px);
+  z-index: 2;
+  padding: 3px 6px;
+  border-radius: 5px;
   font: 10px/1 "DM Mono", var(--font-mono);
-  color: var(--study-dim);
-  background: transparent;
-  border: 0;
-  padding: 0;
+  color: var(--study-ink);
+  background: var(--study-panel);
+  border: 1px solid var(--study-rule);
   white-space: nowrap;
-  transition: max-width .2s ease, opacity .2s ease, margin .2s ease;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, 3px);
+  transition: opacity .14s ease, transform .14s ease;
 }
-.study-compose .omni-chip:hover kbd { max-width: 64px; margin-left: 0; opacity: 1; }
+.study-compose .omni-chip:hover kbd { opacity: 1; transform: translate(-50%, 0); transition-delay: .25s; }
 .study-compose .omni-attach:not([hidden]) {
   display: flex;
   align-items: center;
@@ -1274,6 +1289,9 @@
   .omni-hero-logo { width: 54px; height: 54px; }
   .omni-hero-line { font-size: 14px; }
   .study-compose .omni-hint:not(.omni-hint-close) { display: none; }
+  .study-compose .omni-tray { flex-wrap: wrap; }
+  .study-compose .omni-tray .omni-chips { flex: 1 1 100%; }
+  .study-compose .omni-chip-row { flex-wrap: wrap; }
   .study-compose .omni-foot, .study-compose .omni-foot-row { width: 100%; }
   .study-compose .omni-foot-row .btn.btn-primary { flex: 1; justify-content: center; }
   .study-root.drawer-open:not(.is-chat) .study-frame { display: none; }
