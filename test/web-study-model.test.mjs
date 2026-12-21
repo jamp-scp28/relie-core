@@ -235,15 +235,23 @@ describe('web/public/lib/study-model.mjs', () => {
     assert.equal(filterGroups(groups, '  '), groups);
   });
 
-  it('sorts live and blocked rows before recency, distinguishing working from running', () => {
-    const st = { goals: [
-      { id: 1, status: 'open', lastActiveAt: '2026-12-17' },
-      { id: 2, status: 'working', lastActiveAt: '2026-12-12' },
-      { id: 3, status: 'blocked' }, { id: 4, status: 'working', liveSessions: 1 },
-      { id: 5, status: 'dropped' }, { id: 6, status: 'open', gates: 1 },
-    ] };
+  it('sorts goals and project groups strictly by last active, modified, or active session recency', () => {
+    const st = {
+      goals: [
+        { id: 1, status: 'open', lastActiveAt: '2026-12-17T10:00:00Z' },
+        { id: 2, status: 'working', updatedAt: '2026-12-18T10:00:00Z', lastActiveAt: '2026-12-12T10:00:00Z' },
+        { id: 3, status: 'blocked', lastActiveAt: '2026-12-15T10:00:00Z' },
+        { id: 4, status: 'working', liveSessions: 1, lastActiveAt: '2026-12-14T10:00:00Z' },
+        { id: 5, status: 'dropped', lastActiveAt: '2026-12-19T10:00:00Z' },
+        { id: 6, status: 'open', gates: 1, lastActiveAt: '2026-12-16T10:00:00Z' },
+      ],
+      sessions: [
+        session('s4', 4, 'running', { updatedAt: '2026-12-20T10:00:00Z' }),
+      ],
+    };
     const ids = (status) => projectGroups(st, status).flatMap((p) => p.rows.map((r) => r.goal.id));
-    assert.deepEqual(ids(), [4, 3, 6, 1, 2]);
+    // Pure recency: #4 (session 12-20) > #2 (updatedAt 12-18) > #1 (12-17) > #6 (12-16) > #3 (12-15).
+    assert.deepEqual(ids(), [4, 2, 1, 6, 3]);
     assert.deepEqual(ids('working'), [4, 2]);
     assert.deepEqual(ids('running'), [4]);
     assert.deepEqual(ids('review'), [6]);
@@ -251,7 +259,7 @@ describe('web/public/lib/study-model.mjs', () => {
     // Selecting a goal loads its detail; that must not move or recolour its row.
     st.goalDetail = { goal: { id: 1 }, blockedReason: 'Needs input', pause: { paused: false } };
     assert.deepEqual(ids('blocked'), [3]);
-    assert.deepEqual(ids(), [4, 3, 6, 1, 2]);
+    assert.deepEqual(ids(), [4, 2, 1, 6, 3]);
   });
 
   it('anchors the resume capsule on the summit of the step the loop stopped on', () => {

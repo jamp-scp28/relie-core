@@ -12,30 +12,51 @@ const goalFilters = [...new Set(['active', 'all', ...liveFilters, ...GOAL_STATUS
 const pageSize = 80;
 const includesHistory = (filter) => filter === 'all' || filter === 'closed' || isClosed(filter);
 const titleCase = (s) => s[0].toUpperCase() + s.slice(1);
-const priority = { running: 0, blocked: 1, review: 2, paused: 3, queued: 3, done: 4 };
+const toMs = (v) => {
+  const t = typeof v === 'number' ? v : Date.parse(String(v ?? ''));
+  return Number.isFinite(t) ? t : 0;
+};
 
-// Filter before separating pins. Within each activity tier filterGoals supplies newest-first order.
+// Filter before separating pins. Sort strictly by last active / last modified / last active session.
 export function projectGroups(st, status = 'active') {
   const pins = new Map((st.pins ?? []).map((id, i) => [Number(id), i]));
   const pinned = [];
   const projects = new Map();
   const byState = liveFilters.includes(status);
   const context = { detail: st.goalDetail, sessions: st.sessions, approvals: st.approvals };
+  const sessionLast = new Map();
+  for (const s of st.sessions ?? []) {
+    if (s?.goalId == null) continue;
+    const gid = Number(s.goalId);
+    const t = Math.max(toMs(s.updatedAt), toMs(s.lastTurnAt), toMs(s.createdAt));
+    if (t > (sessionLast.get(gid) ?? 0)) sessionLast.set(gid, t);
+  }
+  const recencyOf = (goal) => Math.max(
+    toMs(goal?.lastActiveAt),
+    toMs(goal?.updatedAt),
+    toMs(goal?.lastEventAt),
+    toMs(goal?.closedAt),
+    toMs(goal?.createdAt),
+    sessionLast.get(Number(goal?.id)) ?? 0,
+  );
   for (const goal of filterGoals(st.goals, { status: byState ? 'active' : status })) {
     const state = goalState(goal, { ...context, resuming: Boolean(st.resuming?.[goal.id]) });
     const live = state === 'running' || (state !== 'queued' && hasLiveSession(goal, context));
     if (byState && (status === 'running' ? !live : state !== status)) continue;
+    const recency = recencyOf(goal);
     const rank = pins.get(Number(goal.id));
     if (rank != null) {
-      pinned.push({ goal, state, live, rank, pinned: true });
+      pinned.push({ goal, state, live, recency, rank, pinned: true });
       continue;
     }
     const name = goal.project || 'No project';
     if (!projects.has(name)) projects.set(name, { name, rows: [] });
-    projects.get(name).rows.push({ goal, state, live, pinned: false });
+    projects.get(name).rows.push({ goal, state, live, recency, pinned: false });
   }
-  const groups = [...projects.values()].sort((a, b) => a.name.localeCompare(b.name));
-  for (const p of groups) p.rows.sort((a, b) => priority[a.state] - priority[b.state]);
+  const byRecency = (a, b) => (b.recency - a.recency) || (Number(b.goal.id) - Number(a.goal.id));
+  const groups = [...projects.values()];
+  for (const p of groups) p.rows.sort(byRecency);
+  groups.sort((a, b) => ((b.rows[0]?.recency ?? 0) - (a.rows[0]?.recency ?? 0)) || a.name.localeCompare(b.name));
   if (pinned.length) groups.unshift({ name: 'Pinned', pinned: true, rows: pinned.sort((a, b) => a.rank - b.rank) });
   return groups;
 }
