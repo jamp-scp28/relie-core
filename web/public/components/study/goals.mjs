@@ -22,7 +22,7 @@ export function projectGroups(st, status = 'active') {
   const byState = liveFilters.includes(status);
   const context = { detail: st.goalDetail, sessions: st.sessions, approvals: st.approvals };
   for (const goal of filterGoals(st.goals, { status: byState ? 'active' : status })) {
-    const state = goalState(goal, context);
+    const state = goalState(goal, { ...context, resuming: Boolean(st.resuming?.[goal.id]) });
     const live = state === 'running' || (state !== 'queued' && hasLiveSession(goal, context));
     if (byState && (status === 'running' ? !live : state !== status)) continue;
     const rank = pins.get(Number(goal.id));

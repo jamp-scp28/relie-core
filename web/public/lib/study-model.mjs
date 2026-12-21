@@ -67,16 +67,30 @@ export function hasLiveSession(goal, { detail, sessions } = {}) {
   return (sessions ?? []).some((s) => s.goalId === goal.id && isRunning(s.status));
 }
 
+/** The user already answered or clicked Resume and the agent/worker is taking over. */
+export function isResumePending(goal, { detail = null, resuming = false } = {}) {
+  if (!goal || isClosed(goal.status)) return false;
+  if (resuming) return true;
+  if (goal.attention?.kind === 'resuming') return true;
+  const d = detailFor(goal, detail);
+  if (d?.attention?.kind === 'resuming') return true;
+  const ra = d?.loop?.state?.resumeAfter;
+  return Boolean(d?.loop?.state?.paused && ra && typeof ra === 'object' && String(ra.sessionId ?? '').trim());
+}
+
 /** The goal's display state. Uses the detail when it belongs to this goal, the snapshot fields otherwise. */
-export function goalState(goal, { detail = null, approvals = [], sessions = [] } = {}) {
+export function goalState(goal, { detail = null, approvals = [], sessions = [], resuming = false } = {}) {
   if (!goal) return 'queued';
   if (isClosed(goal.status)) return 'done';
   const d = detailFor(goal, detail);
+  const ids = goalSessionIds(goal, { detail: d, sessions });
+  const asking = (approvals ?? []).some((a) => ids.has(String(a.sessionId)));
+  if (isResumePending(goal, { detail: d, resuming })) {
+    return asking || goal.gates > 0 || goal.openProposals > 0 ? 'review' : 'running';
+  }
   // Only a process stops a goal: a failed loop or batch is blocked, a loop asking for input is review.
   const stop = goalAttention(goal, d)?.kind;
   if (stop === 'failed') return 'blocked';
-  const ids = goalSessionIds(goal, { detail: d, sessions });
-  const asking = (approvals ?? []).some((a) => ids.has(String(a.sessionId)));
   if (asking || goal.gates > 0 || goal.openProposals > 0 || stop === 'input') return 'review';
   if (stop === 'paused' || String(goal.status).toLowerCase() === 'paused') return 'paused';
   if (hasLiveSession(goal, { detail: d, sessions })) return 'running';
@@ -276,7 +290,7 @@ export function mapSummary(map) {
  * Pending human decisions for the goal, most urgent first.
  * `{ kind, key, eyebrow, title, context, sessionId?, branchKey?, choices:[{id,title,desc}], onResume, primary, payload }`.
  */
-export function decisions(goal, detail, { approvals = [], sessions = [] } = {}) {
+export function decisions(goal, detail, { approvals = [], sessions = [], resuming = false } = {}) {
   if (!goal) return [];
   const d = detailFor(goal, detail);
   const ids = goalSessionIds(goal, { detail: d, sessions });
@@ -345,7 +359,8 @@ export function decisions(goal, detail, { approvals = [], sessions = [] } = {}) 
       payload: plan,
     });
   }
-  if (d?.pause?.paused) {
+  const resumePending = isResumePending(goal, { detail: d, resuming });
+  if (d?.pause?.paused && !resumePending) {
     const qs = d.pause.questions ?? [];
     out.push({
       kind: 'pause', key: 'pause', sessionId: d.pause.sessionId ?? null, branchKey: d.pause.sessionId ? `s:${d.pause.sessionId}` : null,
@@ -360,7 +375,7 @@ export function decisions(goal, detail, { approvals = [], sessions = [] } = {}) 
       primary: { answer: 'Answer questions', resume: 'Resume loop' },
       payload: d.pause,
     });
-  } else if (d?.blockedReason && !out.some((x) => x.kind === 'failed' || x.kind === 'gate')) {
+  } else if (d?.blockedReason && !resumePending && !out.some((x) => x.kind === 'failed' || x.kind === 'gate')) {
     out.push({
       kind: 'blocked', key: 'blocked', sessionId: null, branchKey: null,
       eyebrow: 'GOAL BLOCKED', title: d.blockedReason, context: 'The goal cannot continue until this is cleared.',
@@ -414,5 +429,6 @@ export function indexRows({ goals = [], approvals = [], sessions = [], detail = 
 
 /** Goals that need a person, in strip order then id: used by "N need you". */
 export function attentionGoals(args) {
-  return (args.goals ?? []).filter((g) => g.kind !== 'group' && isWaiting(goalState(g, args)));
+  const resumingMap = args.resuming ?? {};
+  return (args.goals ?? []).filter((g) => g.kind !== 'group' && isWaiting(goalState(g, { ...args, resuming: Boolean(resumingMap[g.id]) })));
 }

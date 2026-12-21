@@ -59,11 +59,16 @@ function loadLoop(db, goalId) {
 /**
  * Whether a goal needs a person, from the processes that can stop it: its loop (failed, asked
  * questions, paused for a decision, paused by the user) and its batches (a batch stops as `blocked`
- * when a task fails). `{ kind: 'failed'|'input'|'paused', reason, questions?, batches? }` or `null`.
+ * when a task fails). `{ kind: 'failed'|'input'|'paused'|'resuming', reason, questions?, batches?, sessionId? }` or `null`.
  * The goal list needs this for every goal so a goal's state never depends on which one is selected.
  */
 export function goalAttention(db, goal, goalLoop = safe(() => getGoalLoop(db, goal.id), null)) {
   if (!goal || isClosed(goal.status) || goal.kind === 'group') return null;
+  // User already answered with auto-resume: the agent is processing the reply and the loop resumes next.
+  const ra = goalLoop?.state?.resumeAfter;
+  if (goalLoop?.state?.paused && ra && typeof ra === 'object' && String(ra.sessionId ?? '').trim()) {
+    return { kind: 'resuming', reason: 'Agent is processing your answer…', sessionId: String(ra.sessionId).trim() };
+  }
   const loopFailed = (goalLoop?.consecutiveFailures ?? 0) >= 2;
   const marked = goal.status === 'blocked';
   // `state.pause` outlives a resume (see readGoalPause), so only `paused` counts.

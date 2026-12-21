@@ -23,6 +23,15 @@ describe('web/server/goal-routes goalAttention', () => {
     assert.equal(att().kind, 'paused');
     setLoop(db, id, { paused: true, pauseReason: 'coordinator asked', pause: { kind: 'coordinator', reason: 'coordinator asked' } });
     assert.equal(att().kind, 'input');
+    // Once the user answers with resumeAfter, the agent is operating — not waiting on a person.
+    setLoop(db, id, {
+      paused: true,
+      pauseReason: 'coordinator asked',
+      pause: { kind: 'coordinator', reason: 'coordinator asked', questions: [{ key: 'q1', question: 'Pick one' }] },
+      resumeAfter: { sessionId: 'sess-42', at: '2026-12-21T15:00:00Z' },
+    });
+    assert.equal(att().kind, 'resuming');
+    assert.equal(att().sessionId, 'sess-42');
     // A resumed loop keeps `state.pause` as history; that alone neither flags the goal nor blocks its detail.
     setLoop(db, id, { pause: { kind: 'coordinator', reason: 'old' } });
     assert.equal(att(), null);

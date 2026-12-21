@@ -277,6 +277,23 @@ describe('web/public/lib/study-model.mjs', () => {
     assert.equal(goalState({ ...g, attention: { kind: 'failed' } }), 'blocked');
     assert.equal(goalState({ ...g, attention: { kind: 'input', questions: 2 } }), 'review');
     assert.equal(goalState({ ...g, attention: { kind: 'paused' } }), 'paused');
+    assert.equal(goalState({ ...g, attention: { kind: 'resuming', sessionId: 's1' } }), 'running');
+    // A real tool approval still surfaces as review even while resuming.
+    assert.equal(goalState({ ...g, attention: { kind: 'resuming', sessionId: 's1' } }, {
+      sessions: [{ id: 's1', goalId: 7, status: 'running' }],
+      approvals: [{ id: 'ap1', sessionId: 's1', tool: 'Bash' }],
+    }), 'review');
+    // While resumeAfter is pending or resuming=true, stale pause decisions are suppressed and attentionGoals drops it.
+    const pausedDetail = {
+      goal: g,
+      sessions: [{ id: 's1', goalId: 7, status: 'running' }],
+      pause: { paused: true, sessionId: 's1', reason: 'Need input', questions: [{ key: 'q1', question: 'Continue?' }] },
+      loop: { state: { paused: true, resumeAfter: { sessionId: 's1', at: '2026-12-21T15:00:00Z' } } },
+      blockedReason: 'Need input',
+    };
+    assert.equal(goalState(g, { detail: pausedDetail }), 'running');
+    assert.deepEqual(decisions(g, pausedDetail), []);
+    assert.deepEqual(attentionGoals({ goals: [{ ...g, attention: { kind: 'input', questions: 1 } }], resuming: { 7: Date.now() } }), []);
     // Without the snapshot field, a failed task in a finished batch is history, not a block.
     assert.equal(goalState(g, { detail: stale }), 'queued');
     assert.equal(goalState(g, { detail: { ...stale, batches: [{ id: 2, status: 'blocked', tasks: [task(1, 1, 'failed')] }] } }), 'blocked');

@@ -1760,7 +1760,11 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
           (isRunning(s.status) ||
             (Array.isArray(s.backgroundAgents) ? s.backgroundAgents.length : Number(s.backgroundAgents) || 0) > 0),
       );
-      const sig = `${g?.lastActiveAt}|${g?.status}|${g?.autopilot}|${hasLive ? Date.now() : ''}`;
+      const isResumingNow =
+        isResuming(st.selectedGoalId) ||
+        g?.attention?.kind === 'resuming' ||
+        Boolean(st.goalDetail?.loop?.state?.resumeAfter);
+      const sig = `${g?.lastActiveAt}|${g?.status}|${g?.autopilot}|${g?.attention?.kind ?? ''}|${hasLive || isResumingNow ? Date.now() : ''}`;
       if (g && sig !== lastGoalActive) {
         lastGoalActive = sig;
         void loadGoal();

@@ -1476,6 +1476,16 @@
   transition: transform .18s ease, border-color .18s ease, box-shadow .18s ease, background-color .18s ease;
 }
 :is(.study-resume, .study-loopstop).is-blocked { --tone: var(--study-coral); }
+:is(.study-resume, .study-loopstop).is-resuming { --tone: var(--study-ice); }
+.study-resume.is-resuming .study-resume-icon { padding-left: 0; }
+.study-resume.is-resuming .study-resume-spinner {
+  width: 12px; height: 12px; border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--study-bg) 35%, transparent);
+  border-top-color: var(--study-bg);
+  animation: study-spin .9s linear infinite;
+}
+.study-resume:disabled { cursor: default; }
+.study-resume:disabled:hover { transform: none; box-shadow: none; }
 .study-resume:hover, .study-resume:focus-visible {
   transform: translateY(-2px); border-color: var(--tone);
   background: color-mix(in srgb, var(--study-panel) 84%, var(--tone));

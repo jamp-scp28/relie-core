@@ -18,14 +18,14 @@ import { createGoalRail } from './goals.mjs';
 import { createChatPanel } from './chat-panel.mjs';
 import { ensureLogoSprite, makeKit, readPalette, syncMotion } from './svg.mjs';
 import { renderFrame, renderLoopBar, loopStopAnchor, LIST_PAGE, STAGES_PER_PAGE } from './views.mjs';
-import { attentionGoals, decisions, goalMap, goalState, goalStateLabel, isWaiting, loopTrack, recentBranches } from '../../lib/study-model.mjs';
+import { attentionGoals, decisions, goalMap, goalState, goalStateLabel, isResumePending, isWaiting, loopTrack, recentBranches } from '../../lib/study-model.mjs';
 
 export const STUDY_DEFAULT = Object.freeze({ view: 'map', node: null, wave: null, phase: -1, choice: 0, decision: 0, list: 0 });
 const VIEWS = [['map', 'Map', 'home', 'Esc'], ['chat', 'Chat', 'chat', ''], ['batch', 'Batch', 'batch-view', 'B']];
 const viewOrder = (name) => VIEWS.findIndex(([key]) => key === (name === 'detail' ? 'chat' : name));
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-// A paused or blocked loop: resumed from the pause review, shown as one resume control.
-const isLoopStop = (dec) => dec.kind === 'pause' || dec.kind === 'blocked';
+// A paused, blocked, or actively resuming loop hangs one capsule on its step in the loop bar.
+const isLoopStop = (dec) => dec.kind === 'pause' || dec.kind === 'blocked' || dec.kind === 'resuming';
 const isEditable = (el) => Boolean(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable));
 
 export function createStudyCockpit({ doc, win, store, actions }) {
@@ -150,11 +150,11 @@ export function createStudyCockpit({ doc, win, store, actions }) {
   };
 
   // ------------------------------------------------------------ view-model
-  function loopControl(goal, state, decs, track) {
+  function loopControl(goal, state, decs, track, resuming = false) {
     if (!goal) return { do: 'new', label: 'New goal', icon: 'plus', title: 'Start a new goal (Ctrl K)' };
     if (state === 'done') return { do: 'reopen', label: 'Reopen goal', icon: 'reopen', tone: 'done' };
+    if (resuming) return { do: 'noop', label: 'Resuming…', icon: 'busy', tone: 'running' };
     if (isWaiting(state)) return { do: 'review', label: decs.length ? 'Needs decision' : 'Loop waiting', icon: 'wait', tone: state, title: 'Open the decision (Space)' };
-    if (actions.isResuming(goal.id)) return { do: 'noop', label: 'Resuming…', icon: 'busy', tone: 'running' };
     const noun = track.kind === 'loop' ? 'loop' : 'goal';
     if (state === 'paused') return { do: 'resume', label: `Resume ${noun}`, icon: 'play', tone: 'paused', title: `Resume (Space)` };
     if (state === 'running') return { do: 'pause', label: `Pause ${noun}`, icon: 'pause', tone: 'running', title: `Pause (Space)` };
@@ -165,7 +165,8 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     const u = ui(st);
     const goal = actions.currentGoal() ?? null;
     const detail = goal && st.goalDetail?.goal?.id === goal.id ? st.goalDetail : null;
-    const args = { detail, approvals: st.approvals ?? [], sessions: st.sessions ?? [] };
+    const resuming = Boolean(goal && isResumePending(goal, { detail, resuming: actions.isResuming(goal.id) }));
+    const args = { detail, approvals: st.approvals ?? [], sessions: st.sessions ?? [], resuming };
     const state = goal ? goalState(goal, args) : 'queued';
     const map = goalMap(goal, detail, { approvals: st.approvals ?? [] });
     const decs = goal ? decisions(goal, detail, args) : [];
@@ -174,7 +175,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
         lastVm?.track.step !== track.step || stageStart >= track.stages.length) {
       stageStart = Math.floor(track.step / STAGES_PER_PAGE) * STAGES_PER_PAGE;
     }
-    const need = attentionGoals({ goals: st.goals ?? [], approvals: st.approvals ?? [], sessions: st.sessions ?? [], detail });
+    const need = attentionGoals({ goals: st.goals ?? [], approvals: st.approvals ?? [], sessions: st.sessions ?? [], detail, resuming: st.resuming });
     const mainB = map.mainBranch ? { ...map.mainBranch, kind: 'Main' } : null;
     const all = [mainB, ...map.branches, ...map.others].filter(Boolean);
     const findBranch = (key) => all.find((b) => b.key === key) ?? null;
@@ -198,14 +199,28 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     }
     const height = win?.innerHeight ?? 900;
     const compact = Boolean(st.studyCompact) || height < 700;
-    // A stopped loop hangs its resume control from the step it stopped on (see loopStopAnchor).
-    const loopStop = decs.find(isLoopStop) ?? null;
-    const anchor = loopStop ? loopStopAnchor({ view, track, stageStart, state, compact }) : null;
+    // A stopped loop hangs its resume control from the step it stopped on; once answered/resumed,
+    // it turns into an active "Agent operating…" capsule until the loop unpauses.
+    let loopStop = decs.find(isLoopStop) ?? null;
+    if (!loopStop && resuming && track.kind === 'loop') {
+      const ra = detail?.loop?.state?.resumeAfter;
+      const hasAnswer = Boolean((ra && typeof ra === 'object' && ra.sessionId) || goal?.attention?.kind === 'resuming' || detail?.pause?.resumeAfter);
+      const sessionId = ra?.sessionId ?? goal?.attention?.sessionId ?? detail?.pause?.sessionId ?? null;
+      loopStop = {
+        kind: 'resuming',
+        key: 'resuming',
+        sessionId,
+        hasAnswer,
+        title: hasAnswer ? 'Agent operating…' : 'Resuming loop…',
+        context: hasAnswer ? 'Processing your answer; the loop resumes when the reply finishes.' : 'Starting the next step…',
+      };
+    }
+    const anchor = loopStop ? loopStopAnchor({ view, track, stageStart, state: loopStop.kind === 'resuming' ? 'running' : state, compact }) : null;
     return {
-      loopStop, anchor, goalLoading: st.goalLoading,
+      loopStop, anchor, resuming, goalLoading: st.goalLoading,
       goal, detail, state, stateLabel: goal ? goalStateLabel(goal, state) : '', map, decisions: decs, track, stageStart, need, group, wave,
       needCount: need.length, selectedId: st.selectedGoalId, view, branch, phase, all, listRows, listOffset: u.list, findBranch,
-      control: loopControl(goal, state, decs, track),
+      control: loopControl(goal, state, decs, track, resuming),
       compact,
       theme: st.theme, connected: st.connected, error: st.error,
     };
@@ -419,23 +434,38 @@ export function createStudyCockpit({ doc, win, store, actions }) {
    * and resumes the loop.
    */
   function resumeCopy(vm, dec) {
+    if (dec.kind === 'resuming') {
+      return {
+        tone: 'is-resuming',
+        resuming: true,
+        label: dec.hasAnswer ? 'Agent operating…' : 'Resuming loop…',
+        hint: dec.hasAnswer ? 'processing your answer' : 'starting next step',
+        reason: [dec.title, dec.context].filter(Boolean).join('\n'),
+      };
+    }
     const n = (dec.payload?.questions ?? []).length;
     const failed = dec.kind === 'blocked' || vm.state === 'blocked';
     return {
-      failed,
+      tone: failed ? 'is-blocked' : 'is-review',
+      resuming: false,
       label: n ? `Answer ${n} question${n === 1 ? '' : 's'}` : failed ? 'Loop stopped' : 'Needs your review',
       hint: n ? 'then resume' : failed ? 'review & resume' : 'resume',
       reason: [dec.title, dec.context].filter(Boolean).join('\n'),
     };
   }
   function resumePill(vm, dec) {
-    const { failed, label, hint, reason } = resumeCopy(vm, dec);
+    const { tone, resuming, label, hint, reason } = resumeCopy(vm, dec);
+    const openable = resuming && Boolean(dec.sessionId);
     return h('button', {
-      type: 'button', class: ['study-resume', failed ? 'is-blocked' : 'is-review'], dataset: { key: dec.key },
-      title: reason || label, 'aria-label': `${label}, ${hint}`,
-      onClick: () => actions.openPauseReviewModalFor(vm.goal, vm.detail),
+      type: 'button', class: ['study-resume', tone], dataset: { key: dec.key },
+      disabled: resuming && !openable,
+      'aria-busy': resuming ? 'true' : null,
+      title: openable ? `${reason || label} · Click to open session` : (reason || label),
+      'aria-label': `${label}, ${hint}`,
+      onClick: () => (resuming ? (dec.sessionId && actions.openSession(dec.sessionId)) : actions.openPauseReviewModalFor(vm.goal, vm.detail)),
     },
-    h('span', { class: 'study-resume-icon', 'aria-hidden': 'true' }, svgIcon('play', 11)),
+    h('span', { class: 'study-resume-icon', 'aria-hidden': 'true' },
+      resuming ? h('span', { class: 'study-resume-spinner' }) : svgIcon('play', 11)),
     h('span', { class: 'study-resume-text' }, h('strong', null, label), h('small', null, hint)));
   }
 
@@ -443,15 +473,15 @@ export function createStudyCockpit({ doc, win, store, actions }) {
   let stopSig = null;
   function renderLoopStop(vm, stage) {
     const a = vm.anchor;
-    const sig = a ? JSON.stringify([vm.goal?.id, vm.loopStop.key, vm.loopStop.title, vm.loopStop.context, a, vm.state]) : null;
+    const sig = a ? JSON.stringify([vm.goal?.id, vm.loopStop.key, vm.loopStop.kind, vm.loopStop.hasAnswer, vm.loopStop.sessionId, vm.loopStop.title, vm.loopStop.context, a, vm.state, vm.resuming]) : null;
     let el = stage.querySelector(':scope > .study-loopstop');
     if (sig === stopSig && (el || !a)) return;
     stopSig = sig;
     el?.remove();
     if (!a) return;
-    const { failed } = resumeCopy(vm, vm.loopStop);
+    const { tone } = resumeCopy(vm, vm.loopStop);
     el = h('div', {
-      class: ['study-loopstop', failed ? 'is-blocked' : 'is-review'],
+      class: ['study-loopstop', tone],
       style: { left: `${(a.x / 1600) * 100}%`, top: `${((a.y - a.top) / a.height) * 100}%` },
     },
     resumePill(vm, vm.loopStop),
