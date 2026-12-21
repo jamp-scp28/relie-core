@@ -21,6 +21,44 @@ export function syncMotion(container) {
   }
 }
 
+/*
+ * The logo's layers, copied into the page once. A `<use>` pointing at an external file
+ * (./icons/logo.svg#relie-ribbon) is resolved again every time its SVG is re-inserted, and the
+ * browser paints it empty for a frame: the logo blinked on each redraw while a session streamed.
+ * A local reference (#relie-ribbon) draws at once. Until the copy is in, keep the external one.
+ */
+const LOGO_SPRITE = 'relie-logo-sprite';
+let logoLocal = false;
+let logoLoading = null;
+export const logoRef = () => (logoLocal ? '' : './icons/logo.svg');
+
+/** Copies icons/logo.svg into `doc` as a hidden sprite. Resolves true once local references work. */
+export function ensureLogoSprite(doc = globalThis.document, fetchFn = globalThis.fetch) {
+  if (logoLocal && doc?.getElementById?.(LOGO_SPRITE)) return Promise.resolve(true);
+  if (logoLoading) return logoLoading;
+  if (!doc?.body || typeof fetchFn !== 'function') return Promise.resolve(false);
+  logoLoading = Promise.resolve()
+    .then(() => fetchFn('./icons/logo.svg'))
+    .then((res) => (res?.ok ? res.text() : ''))
+    .then((text) => {
+      // Drop the file's own spin: the study spins `.study-ribbon` itself.
+      const markup = String(text).replace(/<style[\s\S]*?<\/style>/, '').replace(/\sclass="ribbon"/, '');
+      if (!/id="relie-ribbon"/.test(markup) || !/id="relie-prompt"/.test(markup)) return false;
+      const box = doc.createElement('div');
+      box.id = LOGO_SPRITE;
+      box.setAttribute('aria-hidden', 'true');
+      // Not display:none: referenced content inside it must stay renderable.
+      box.setAttribute('style', 'position:absolute;width:0;height:0;overflow:hidden;pointer-events:none');
+      box.innerHTML = markup.replace(/<svg\b[^>]*>/, '<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" focusable="false">');
+      doc.body.appendChild(box);
+      logoLocal = true;
+      return true;
+    })
+    .catch(() => false)
+    .finally(() => { logoLoading = null; });
+  return logoLoading;
+}
+
 /** CSS custom properties read by `readPalette` (from `study.css`), with the study's dark values as fallback. */
 export const PALETTE_VARS = {
   bg: ['--study-bg', '#070908'], panel: ['--study-panel', '#101715'], hover: ['--study-hover', '#101a18'],
@@ -128,8 +166,9 @@ export function makeKit(P) {
   /** Main session: the Relie nucleus logo (icons/logo.svg, same as the classic canvas) on a soft halo. */
   function core(x, y, k = 1, dim = false) {
     // Reference the static layers so the document controls rotation and the prompt stays upright.
-    const logo = '<g class="study-ribbon"><use href="./icons/logo.svg#relie-ribbon"/></g>' +
-      '<use href="./icons/logo.svg#relie-prompt"/>';
+    const ref = logoRef();
+    const logo = `<g class="study-ribbon"><use href="${ref}#relie-ribbon"/></g>` +
+      `<use href="${ref}#relie-prompt"/>`;
     const art = glow(0, 0, 200, 'ice', 0.16) + glow(0, 0, 120, 'ice', 0.22) + g(0, 0, logo, 236 / 880);
     return g(x, y, art, k, dim ? 'opacity=".35"' : '');
   }

@@ -17,7 +17,7 @@ import { createStore } from '../web/public/lib/store.mjs';
 import { paletteItems } from '../web/public/main.mjs';
 import { flattenBranches } from '../web/public/components/canvas.mjs';
 import { backgroundLabel, filterGoals, goalRows, projectOptions, sessionRows, statusText } from '../web/public/lib/goals.mjs';
-import { buildRequest, createOmnibar, cycle, emptyDraft, loadDraft, resolveOmnibarKey, saveDraft, typeChoices } from '../web/public/components/omnibar.mjs';
+import { buildRequest, createOmnibar, cycle, emptyDraft, heroCopy, loadDraft, resolveOmnibarKey, saveDraft, typeChoices } from '../web/public/components/omnibar.mjs';
 
 function createMockDocument() {
   class MockNode {
@@ -578,6 +578,23 @@ describe('web/public/components/omnibar.mjs', () => {
       assert.equal(parentOf(host, message), before);
       assert.ok(parentOf(host, title));
       assert.equal(message.value, 'half typed more');
+    });
+  });
+
+  it('inline composer hero names what you are about to start and matches the primary action', () => {
+    const goal = { id: 169, title: 'Relie-Core new UI', project: 'engineering' };
+    const session = heroCopy({ ...emptyDraft(), type: 'session', goalId: 169 }, goal);
+    assert.deepEqual(session.eyebrow, ['New session', 'Goal #169', 'engineering']);
+    assert.equal(session.title, 'Relie-Core new UI');
+    assert.equal(session.action, 'Start session');
+    assert.equal(heroCopy({ ...emptyDraft(), type: 'session' }, goal, true).action, 'Attach session');
+    assert.equal(heroCopy({ ...emptyDraft(), type: 'chat' }, null).action, 'Start chat');
+    assert.equal(heroCopy(emptyDraft(), null).action, 'Create goal');
+    withMockDocument(() => {
+      const host = document.createElement('div');
+      const bar = createOmnibar(host, { onDraft() {}, onSubmit() {}, onClose() {}, onOpenMatch() {}, onMatchIndex() {} });
+      bar.render({ open: true, inline: true, draft: { ...emptyDraft(), type: 'session', goalId: 169 }, goals: [goal], models: {}, projects: [], loops: [] });
+      assert.equal(bar.elements.message.placeholder, session.placeholder);
     });
   });
 

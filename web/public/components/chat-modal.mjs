@@ -2,6 +2,7 @@
  * Session detail (chat + approvals + live polling) modal and side-session spawn modal.
  */
 import { h, mount } from '../lib/h.mjs';
+import { reveal } from '../lib/motion.mjs';
 import { backgroundLabel, isRunning, statusLabel } from '../lib/goals.mjs';
 import { renderMarkdown } from '../lib/markdown.mjs';
 import { applyCompletion, buildCompletionSources, getSuggestions } from '../lib/completions.mjs';
@@ -322,7 +323,7 @@ export function openChatModal({
 
     const turnsListEl = h('div', { class: 'chat-modal-turns' });
     const liveTurnsEl = h('div', { class: 'chat-modal-turns chat-modal-live-turns' });
-    const transcriptEl = h('div', { class: 'chat-modal-transcript' }, h('div', { class: 'empty' }, 'Loading…'));
+    const transcriptEl = h('div', { class: 'chat-modal-transcript' }, h('div', { class: 'empty chat-loading' }, 'Loading…'));
     const activitySpinnerEl = h('span', { class: 'chat-modal-activity-spinner', 'aria-hidden': 'true' }, SPINNER_FRAMES[0]);
     const activityStatusEl = h('span', { class: 'chat-modal-activity-status' });
     const activityStepEl = h('div', { class: 'chat-modal-activity-step' }, activitySpinnerEl, activityStatusEl);
@@ -335,7 +336,7 @@ export function openChatModal({
         'aria-expanded': 'false',
         onClick: () => {
           state = { ...state, activityExpanded: !state.activityExpanded };
-          renderActivity();
+          renderView();
         },
       },
       'Expand',
@@ -550,7 +551,24 @@ export function openChatModal({
 
     const bodyNode = h('div', { class: 'chat-modal-root' }, transcriptEl, activityEl, agentsEl, queueEl, approvalsEl, errorEl, pauseBarEl, composerEl);
 
+    // Focus mode and the drawer rewrap the same thread without a data refresh.
+    // Follow the last line only if the reader was already there before the resize.
+    let followBottom = panel?.memory.scroll == null;
+    const Observer = doc.defaultView?.ResizeObserver;
+    const resize = Observer && new Observer(() => {
+      if (followBottom && !initialLoad && transcriptEl.clientHeight && !hasActiveSelectionIn(doc, transcriptEl)) {
+        transcriptEl.scrollTop = transcriptEl.scrollHeight;
+      }
+    });
+    if (resize) {
+      transcriptEl.addEventListener('scroll', () => {
+        if (transcriptEl.clientHeight) followBottom = isAtScrollBottom(transcriptEl, 40);
+      });
+      resize.observe(transcriptEl);
+    }
+
     const dispose = () => {
+      resize?.disconnect?.();
       if (pollTimer !== null) clearInterval(pollTimer);
       if (liveTimer !== null) clearInterval(liveTimer);
       pollTimer = liveTimer = null;
@@ -581,11 +599,12 @@ export function openChatModal({
       };
     }
 
+    const reducedMotion = doc.defaultView?.matchMedia?.('(prefers-reduced-motion: reduce)');
     const syncLiveTimer = (active) => {
       if (active && Number(pollMs) > 0 && liveTimer === null && !modal.isClosed()) {
         liveTimer = setInterval(() => {
           if (modal.isClosed()) return;
-          spinnerFrame = (spinnerFrame + 1) % SPINNER_FRAMES.length;
+          if (!reducedMotion?.matches) spinnerFrame = (spinnerFrame + 1) % SPINNER_FRAMES.length;
           renderActivity();
         }, 200);
         liveTimer.unref?.();
@@ -830,7 +849,10 @@ export function openChatModal({
         }
 
         const atBottom = isAtScrollBottom(transcriptEl, 40);
+        const prevHeight = transcriptEl.clientHeight;
         const prevScrollTop = typeof transcriptEl.scrollTop === 'number' ? transcriptEl.scrollTop : 0;
+        const hadStream = liveTurnsEl.childNodes.length > 0;
+        const previousCount = renderedTurnNodes.length;
         const liveModel = currentLiveModel();
         const hasStreamingContent = Boolean(
           liveModel && (liveModel.notes.length > 0 || liveModel.partialText),
@@ -845,7 +867,7 @@ export function openChatModal({
             lastLiveSig = '';
             turnsListEl.replaceChildren?.();
             liveTurnsEl.replaceChildren?.();
-            mount(transcriptEl, h('div', { class: 'empty' }, 'Loading…'));
+            mount(transcriptEl, h('div', { class: 'empty chat-loading' }, 'Loading…'));
             transcriptChanged = true;
           }
         } else if (turns.length === 0 && !hasStreamingContent) {
@@ -900,21 +922,11 @@ export function openChatModal({
           }
         }
 
-        if ((transcriptChanged || initialLoad) && typeof transcriptEl.scrollHeight === 'number') {
-          if (!hasActiveSelectionIn(doc, transcriptEl)) {
-            // Stick to the bottom on first paint and whenever the user is already there;
-            // otherwise keep the exact scroll position so reading older turns isn't yanked down.
-            transcriptEl.scrollTop = initialLoad
-              ? (panel?.memory.scroll ?? transcriptEl.scrollHeight)
-              : atBottom ? transcriptEl.scrollHeight : prevScrollTop;
-          }
-        }
-        if (!loading && session) initialLoad = false;
-
         renderActivity(liveModel);
 
         const queueSig = Array.isArray(queue) && queue.length > 0 ? JSON.stringify(queue) : '';
         if (queueSig !== lastQueueSig) {
+          const newlyQueued = queueSig && !lastQueueSig;
           lastQueueSig = queueSig;
           if (queueSig) {
             const preview = String(queue[0]?.prompt ?? queue[0] ?? '').trim();
@@ -927,6 +939,7 @@ export function openChatModal({
                 preview ? h('span', { class: 'chat-modal-queue-preview' }, preview) : null,
               ),
             );
+            if (!initialLoad && newlyQueued) reveal(queueEl, { y: 4 });
           } else {
             queueEl.replaceChildren?.();
           }
@@ -979,6 +992,7 @@ export function openChatModal({
 
         const running = Boolean(session && isRunning(session.status));
         if (running !== lastRunning) {
+          if (!initialLoad && running) reveal(activityEl, { y: 4, opacity: 0, delay: 40, duration: 160 });
           lastRunning = running;
           stopSlot.replaceChildren?.(...(running ? [stopBtn] : []));
         }
@@ -986,10 +1000,34 @@ export function openChatModal({
         if (isSending !== lastSending) {
           lastSending = isSending;
           sendBtn.disabled = isSending;
+          sendBtn.setAttribute('aria-busy', String(isSending));
           sendBtn.replaceChildren?.(doc.createTextNode(isSending ? 'Sending…' : 'Send'));
           if (isSending) sendBtn.setAttribute?.('disabled', '');
           else sendBtn.removeAttribute?.('disabled');
         }
+
+        // Measure after activity, queue and approvals have taken their space. A new
+        // status bar alone can move the last line out of view without adding a turn.
+        if (!hasActiveSelectionIn(doc, transcriptEl)) {
+          if ((initialLoad || transcriptChanged || prevHeight !== transcriptEl.clientHeight)
+              && typeof transcriptEl.scrollHeight === 'number') {
+            transcriptEl.scrollTop = initialLoad
+              ? (panel?.memory.scroll ?? transcriptEl.scrollHeight)
+              : atBottom ? transcriptEl.scrollHeight : prevScrollTop;
+          }
+          if (!initialLoad && atBottom) {
+            // Animate the leading edge of a reply once. Subsequent partials replace
+            // the children, and committing a live reply must not replay it.
+            if (!hadStream && liveTurnsEl.childNodes.length) {
+              reveal(liveTurnsEl, { y: 4 });
+            }
+            if (turns.length === previousCount + 1) {
+              const user = turns.at(-1)?.role === 'user';
+              if (user || !hadStream) reveal(renderedTurnNodes.at(-1), { y: user ? 8 : 4, opacity: .15 });
+            }
+          }
+        }
+        if (!loading && session) initialLoad = false;
       });
     };
 

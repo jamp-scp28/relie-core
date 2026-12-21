@@ -11,24 +11,40 @@
  * goal actions) over the drawing or the inline chat. There is no bottom bar.
  */
 import { h } from '../../lib/h.mjs';
+import { reveal } from '../../lib/motion.mjs';
 import { sessionTitle, svgIcon } from '../cockpit/shared.mjs';
 import { renderApprovalCard } from '../approval-card.mjs';
 import { createGoalRail } from './goals.mjs';
 import { createChatPanel } from './chat-panel.mjs';
-import { makeKit, readPalette, syncMotion } from './svg.mjs';
-import { renderFrame, renderLoopBar, LIST_PAGE, STAGES_PER_PAGE } from './views.mjs';
+import { ensureLogoSprite, makeKit, readPalette, syncMotion } from './svg.mjs';
+import { renderFrame, renderLoopBar, loopStopAnchor, LIST_PAGE, STAGES_PER_PAGE } from './views.mjs';
 import { attentionGoals, decisions, goalMap, goalState, goalStateLabel, isWaiting, loopTrack, recentBranches } from '../../lib/study-model.mjs';
 
 export const STUDY_DEFAULT = Object.freeze({ view: 'map', node: null, wave: null, phase: -1, choice: 0, decision: 0, list: 0 });
 const VIEWS = [['map', 'Map', 'home', 'Esc'], ['chat', 'Chat', 'chat', ''], ['batch', 'Batch', 'batch-view', 'B']];
+const viewOrder = (name) => VIEWS.findIndex(([key]) => key === (name === 'detail' ? 'chat' : name));
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+// A paused or blocked loop: resumed from the pause review, shown as one resume control.
+const isLoopStop = (dec) => dec.kind === 'pause' || dec.kind === 'blocked';
 const isEditable = (el) => Boolean(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable));
 
 export function createStudyCockpit({ doc, win, store, actions }) {
   const art = h('div', { class: 'study-art' });
-  const toolbar = h('div', { class: 'study-toolbar', role: 'toolbar', 'aria-label': 'Goal actions' });
-  const recenter = h('button', { type: 'button', class: 'study-recenter', hidden: true, title: 'Re-centre the canvas (0 or double-click)',
-    onClick: () => resetPan() }, 'Re-centre');
+  const loading = h('div', { class: 'study-loading', role: 'status' }, 'Loading goal…');
+  // Keep the switch mounted across snapshots so its indicator can travel and focus stays put.
+  const viewButtons = VIEWS.map(([, label, d, keys]) => h('button', {
+    type: 'button', 'aria-keyshortcuts': keys || null, onClick: () => act(d),
+  }, label));
+  const views = h('div', { class: 'study-views', role: 'group', 'aria-label': 'View' }, viewButtons);
+  const headings = h('div', { class: 'study-headings' });
+  const controls = h('div', { class: 'study-controls' });
+  const toolbar = h('div', { class: 'study-toolbar', role: 'toolbar', 'aria-label': 'Goal actions' },
+    headings, h('div', { class: 'study-toolbar-row' }, views, controls));
+  // Shown only once the canvas is moved or zoomed: an icon, plus the zoom level when it is not 100%.
+  const zoomLabel = h('span', { class: 'study-recenter-zoom', 'aria-hidden': 'true' });
+  const recenter = h('button', { type: 'button', class: 'study-recenter', hidden: true,
+    title: 'Re-centre the canvas (0 or double-click)', 'aria-label': 'Re-centre the canvas', 'aria-keyshortcuts': '0',
+    onClick: () => resetPan() }, svgIcon('recenter', 16), zoomLabel);
   const page = h('div', { class: 'study-page' }, art, recenter);
   const frame = h('div', { class: 'study-frame' }, page);
   const drawer = h('div', { class: 'study-drawer' });
@@ -41,6 +57,9 @@ export function createStudyCockpit({ doc, win, store, actions }) {
   const composer = h('div', { class: 'study-compose' });
   // The loop range sits at the bottom of the workspace, under the canvas and the "Needs you" column.
   const loopBar = h('div', { class: 'study-loopbar', hidden: true });
+  // The drawing and the resume capsule share one box, so the capsule's % position tracks the SVG scale.
+  const loopDraw = h('div', { class: 'study-loopdraw' });
+  const loopStage = h('div', { class: 'study-loopstage' }, loopDraw);
   const workspace = h('div', { class: 'study-workspace' }, toolbar, main, loopBar, composer);
   const root = h('div', { class: 'study-root' }, h('div', { class: 'study-shell' }, rail.root, workspace));
   const chat = createChatPanel({ doc, actions, act, drawer, resolveDecision });
@@ -50,6 +69,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
   const syncSheet = () => {
     const had = root.classList.contains('has-sheet');
     const has = root.classList.toggle('has-sheet', sheet.childElementCount > 0);
+    if (has) lastRoute = null;
     // The canvas was hidden behind the sheet; size it again now that it shows.
     if (had && !has && lastVm) queueMicrotask(() => render());
   };
@@ -60,15 +80,17 @@ export function createStudyCockpit({ doc, win, store, actions }) {
   let kitKey = '';
   let lastVm = null;
   let lastView = null;
+  let lastRoute = null;
   let lastArt = null, lastLoop = null;
   let stageStart = 0;
   let lastHeight = 840;
+  let lastBox = null;
 
   // ------------------------------------------------------------ pan & zoom (the drawing only; loop and goals stay put)
   const PAN_VIEWS = new Set(['map', 'detail']);
   let pan = { x: 0, y: 0, s: 1 };
   let panKey = null, drag = null, swallowClick = false;
-  const canPan = () => PAN_VIEWS.has(lastVm?.view);
+  const canPan = () => !lastVm?.goalLoading && PAN_VIEWS.has(lastVm?.view);
   // Board units per screen px, and the board point under a screen point (the viewBox fills the canvas).
   const unit = () => {
     const svg = art.querySelector('svg');
@@ -83,10 +105,13 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     const k = unit();
     return { x: vb.x + (clientX - r.left) * k, y: vb.y + (clientY - r.top) * k };
   };
+  // Pan lives on the DOM only, never in the drawing's markup: a pan must not make the next snapshot
+  // rebuild the whole SVG (that rebuild was the flicker after moving the canvas).
   function applyPan() {
-    lastArt = null;
-    art.querySelector('.study-pan')?.setAttribute('transform', `translate(${pan.x} ${pan.y}) scale(${pan.s})`);
-    recenter.hidden = pan.x === 0 && pan.y === 0 && pan.s === 1;
+    const p = PAN_VIEWS.has(lastVm?.view) ? pan : { x: 0, y: 0, s: 1 };
+    art.querySelector('.study-pan')?.setAttribute('transform', `translate(${p.x} ${p.y}) scale(${p.s})`);
+    recenter.hidden = p.x === 0 && p.y === 0 && p.s === 1;
+    zoomLabel.textContent = Math.abs(p.s - 1) < 0.005 ? '' : Math.round(p.s * 100) + '%';
   }
   function resetPan() { pan = { x: 0, y: 0, s: 1 }; applyPan(); }
   art.addEventListener?.('pointerdown', (e) => {
@@ -173,11 +198,16 @@ export function createStudyCockpit({ doc, win, store, actions }) {
       listRows = all.filter((b) => ss.has(String(b.sessionId)) || bs.has(String(b.batchId)));
     }
     const height = win?.innerHeight ?? 900;
+    const compact = Boolean(st.studyCompact) || height < 700;
+    // A stopped loop hangs its resume control from the step it stopped on (see loopStopAnchor).
+    const loopStop = decs.find(isLoopStop) ?? null;
+    const anchor = loopStop ? loopStopAnchor({ view, track, stageStart, state, compact }) : null;
     return {
+      loopStop, anchor, goalLoading: st.goalLoading,
       goal, detail, state, stateLabel: goal ? goalStateLabel(goal, state) : '', map, decisions: decs, track, stageStart, need, group, wave,
       needCount: need.length, selectedId: st.selectedGoalId, view, branch, phase, all, listRows, listOffset: u.list, findBranch,
       control: loopControl(goal, state, decs, track),
-      compact: Boolean(st.studyCompact) || height < 700,
+      compact,
       theme: st.theme, connected: st.connected, error: st.error,
     };
   }
@@ -205,7 +235,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     }
   }
 
-  function act(d) {
+  function act(d, session) {
     const st = store.getState();
     const vm = lastVm ?? model(st);
     const u = ui(st);
@@ -245,7 +275,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     if (vm.view === 'chat' && d === 'main') return chat.show('batch');
     if (d === 'index' || d === 'find') return rail.openSearch();
     if (d === 'new') return actions.openOmnibar({ type: 'goal' });
-    if (d === 'new-session') return actions.openOmnibar(goal ? { goalId: goal.id } : { type: 'goal' });
+    if (d === 'new-session') return actions.openOmnibar(goal ? { goalId: goal.id } : { type: vm.view === 'chat' ? 'chat' : 'goal' });
     if (d === 'pause' || d === 'resume' || d === 'reopen') return void actions.goalAction(d, goal);
     if (d === 'review' && vm.view === 'chat' && vm.decisions.some((x) => x.sessionId === u.chatId)) return chat.revealDecision();
     if (d === 'attention') {
@@ -292,7 +322,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
       const end = Math.floor(Math.max(0, vm.listRows.length - 1) / LIST_PAGE) * LIST_PAGE;
       return set({ list: clamp(u.list + (d === 'list-next' ? LIST_PAGE : -LIST_PAGE), 0, end) });
     }
-    if (d.startsWith('open:')) return actions.openSession(d.slice(5));
+    if (d.startsWith('open:')) return actions.openSession(d.slice(5), session);
     if (d.startsWith('stop:')) return void actions.flowAction({ type: 'session', id: d.slice(5) }, 'stop');
     if (d.startsWith('batch:')) {
       const batch = (vm.detail?.batches ?? []).find((b) => String(b.id) === d.slice(6));
@@ -316,7 +346,8 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     if (ctrl && lower === 'p' && !e.shiftKey) { e.preventDefault(); rail.toggleSearch(); return true; }
     if (e.target?.closest?.('.sg-menu, .sl-reader')) return true;
     if (rail.root.contains(e.target) && isEditable(e.target)) return false;
-    if (vm.view === 'chat' && chat.handleKey(e)) return true;
+    const sessionKeys = st.leftMode === 'sessions' && ['j', 'k'].includes(key);
+    if (vm.view === 'chat' && !sessionKeys && chat.handleKey(e)) return true;
     if (key === ' ' && e.target?.closest?.('button')) return true;
     if (ctrl || e.altKey) return false;
     if (isEditable(e.target)) return false;
@@ -330,7 +361,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     if (lower === 'n') { e.preventDefault(); act('new-session'); return true; }
     if (key === '/') { e.preventDefault(); act('index'); return true; }
     const strip = rail.visible;
-    if (/^[1-9]$/.test(key)) { const x = strip[Number(key) - 1]; if (x) act(`go:${x.goal.id}`); return true; }
+    if (/^[1-9]$/.test(key)) { rail.openRow(strip[Number(key) - 1]); return true; }
     if (key === ' ') { e.preventDefault(); act(vm.control.do); return true; }
     if (vm.view === 'batch') {
       if (key === 'ArrowDown' || key === 'j') { act('list-next'); return true; }
@@ -339,11 +370,13 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     if (key === 'b') { act('main'); return true; }
     if (key === '0' && canPan()) { resetPan(); return true; }
     if (['ArrowLeft', 'ArrowRight', 'h', 'l', 'j', 'k', 'ArrowDown', 'ArrowUp'].includes(key) && strip.length) {
-      const at = strip.findIndex((x) => x.goal.id === st.selectedGoalId);
+      const at = strip.findIndex((x) => x.session
+        ? vm.view === 'chat' && x.session.id === st.study.chatId
+        : x.goal.id === st.selectedGoalId);
       const dir = ['ArrowLeft', 'h', 'k', 'ArrowUp'].includes(key) ? -1 : 1;
       const next = at < 0 ? strip.at(dir < 0 ? -1 : 0) : strip[(at + dir + strip.length) % strip.length];
       e.preventDefault();
-      act(`go:${next.goal.id}`);
+      rail.openRow(next);
       return true;
     }
     // Keys that drive hidden parts of the classic layout (list mode, dock, filters) do nothing here.
@@ -380,7 +413,57 @@ export function createStudyCockpit({ doc, win, store, actions }) {
       dec.context ? h('p', { class: 'study-dock-context' }, dec.context) : null,
       h('div', { class: 'study-dock-actions' }, buttons));
   }
+  /**
+   * A stopped loop (paused for a person, or blocked) is one pulsing resume capsule, not a card of raw
+   * pause text. The full reason stays in the tooltip; the pause review it opens shows the questions
+   * and resumes the loop.
+   */
+  function resumeCopy(vm, dec) {
+    const n = (dec.payload?.questions ?? []).length;
+    const failed = dec.kind === 'blocked' || vm.state === 'blocked';
+    return {
+      failed,
+      label: n ? `Answer ${n} question${n === 1 ? '' : 's'}` : failed ? 'Loop stopped' : 'Needs your review',
+      hint: n ? 'then resume' : failed ? 'review & resume' : 'resume',
+      reason: [dec.title, dec.context].filter(Boolean).join('\n'),
+    };
+  }
+  function resumePill(vm, dec) {
+    const { failed, label, hint, reason } = resumeCopy(vm, dec);
+    return h('button', {
+      type: 'button', class: ['study-resume', failed ? 'is-blocked' : 'is-review'], dataset: { key: dec.key },
+      title: reason || label, 'aria-label': `${label}, ${hint}`,
+      onClick: () => actions.openPauseReviewModalFor(vm.goal, vm.detail),
+    },
+    h('span', { class: 'study-resume-icon', 'aria-hidden': 'true' }, svgIcon('play', 11)),
+    h('span', { class: 'study-resume-text' }, h('strong', null, label), h('small', null, hint)));
+  }
+
+  /** The resume capsule hung from the stopped step's summit in the loop bar, joined by a tether. */
+  let stopSig = null;
+  function renderLoopStop(vm, stage) {
+    const a = vm.anchor;
+    const sig = a ? JSON.stringify([vm.goal?.id, vm.loopStop.key, vm.loopStop.title, vm.loopStop.context, a, vm.state]) : null;
+    let el = stage.querySelector(':scope > .study-loopstop');
+    if (sig === stopSig && (el || !a)) return;
+    stopSig = sig;
+    el?.remove();
+    if (!a) return;
+    const { failed } = resumeCopy(vm, vm.loopStop);
+    el = h('div', {
+      class: ['study-loopstop', failed ? 'is-blocked' : 'is-review'],
+      style: { left: `${(a.x / 1600) * 100}%`, top: `${((a.y - a.top) / a.height) * 100}%` },
+    },
+    resumePill(vm, vm.loopStop),
+    h('span', { class: 'study-loopstop-tether', 'aria-hidden': 'true' }),
+    h('span', { class: 'study-loopstop-dot', 'aria-hidden': 'true' }));
+    stage.appendChild(el);
+  }
+
   function renderDock(vm, st) {
+    // Anchored on its loop step, a loop stop does not repeat in the column.
+    const decs = vm.anchor ? vm.decisions.filter((x) => !isLoopStop(x)) : vm.decisions;
+    vm = { ...vm, decisions: decs };
     const show = Boolean(vm.goal) && vm.decisions.length > 0 && vm.view !== 'chat' && !st.omniOpen;
     dock.hidden = !show;
     root.classList.toggle('has-dock', show);
@@ -394,7 +477,12 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     if (sig === dockSig) return;
     dockSig = sig;
     const sessions = st.sessions ?? [];
+    // Only a loop stop: no "Needs you" header or card, just the resume pill.
+    const slim = vm.decisions.every(isLoopStop);
+    dock.classList.toggle('is-slim', slim);
+    if (slim) dockCollapsed = false;
     const cards = vm.decisions.map((dec) => {
+      if (isLoopStop(dec)) return resumePill(vm, dec);
       if (dec.kind !== 'approval') return quickCard(vm, dec);
       const a = dec.payload;
       const owner = sessions.find((x) => x.id === a.sessionId);
@@ -408,6 +496,12 @@ export function createStudyCockpit({ doc, win, store, actions }) {
       card.dataset.key = dec.key;
       return card;
     });
+    dock.classList.toggle('is-collapsed', dockCollapsed);
+    if (slim) {
+      dock.replaceChildren(h('div', { class: 'study-dock-list' }, cards));
+      if (dockFocus != null) { dockFocus = null; cards[0]?.focus?.({ preventScroll: true }); }
+      return;
+    }
     dock.replaceChildren(
       h('button', { type: 'button', class: 'study-dock-head', 'aria-expanded': String(!dockCollapsed),
         title: dockCollapsed ? 'Show what needs you' : 'Collapse to see the canvas',
@@ -426,16 +520,17 @@ export function createStudyCockpit({ doc, win, store, actions }) {
   /** View switch, attention chip and the classic goal buttons (side session, pause/resume, new session, outputs, more). */
   function renderToolbar(vm, st) {
     const g = vm.goal;
+    const standalone = !g && vm.view === 'chat';
     const btn = (label, icon, onClick, extra = {}) => h('button', { type: 'button', class: ['btn', 'btn-small', 'btn-icon', extra.cls ?? ''], title: label, 'aria-label': label, onClick, ...(extra.attrs ?? {}) }, svgIcon(icon, extra.size ?? 17));
     const n = vm.needCount;
     const current = st.omniOpen ? null : ['review', 'detail'].includes(vm.view) ? 'map' : vm.view;
-    const views = h('div', { class: 'study-views', role: 'group', 'aria-label': 'View' },
-      VIEWS.map(([view, label, d, keys]) => h('button', {
-        type: 'button', class: current === view ? 'on' : '', 'aria-pressed': String(current === view),
-        'aria-keyshortcuts': keys || null, disabled: view !== 'map' && !g, onClick: () => act(d),
-      }, label)));
+    viewButtons.forEach((button, i) => {
+      const [view] = VIEWS[i];
+      button.classList.toggle('on', current === view);
+      button.setAttribute('aria-pressed', String(current === view));
+      button.disabled = view !== 'map' && (!g || vm.goalLoading);
+    });
     const items = [
-      views,
       h('span', { class: 'study-toolbar-sep', 'aria-hidden': 'true' }),
       h('button', { type: 'button', class: ['study-chip', n ? 'is-hot' : ''], title: n ? 'Open the next goal that needs you' : 'Nothing needs you', onClick: () => act('attention') }, h('span', { class: 'study-chip-mark', 'aria-hidden': 'true' }), n ? `${n} need${n === 1 ? 's' : ''} you` : 'All clear'),
       h('span', { class: 'study-toolbar-sep', 'aria-hidden': 'true' }),
@@ -449,10 +544,12 @@ export function createStudyCockpit({ doc, win, store, actions }) {
       else if (c.do === 'review') items.push(h('button', { type: 'button', class: 'btn btn-small btn-warn-soft', title: 'Open the decision (Space)', onClick: () => act('review') }, 'Decide'));
       else if (c.do === 'reopen') items.push(h('button', { type: 'button', class: 'btn btn-small', onClick: () => act('reopen') }, 'Reopen'));
       items.push(btn('New session (N)', 'new_session', () => actions.openOmnibar({ goalId: g.id }), { cls: 'btn-primary', size: 19 }));
+    } else if (standalone) {
+      items.push(btn('New session without a goal (N)', 'new_session', () => act('new-session'), { cls: 'btn-primary', size: 19 }));
     } else {
-      items.push(btn('New goal or chat (Ctrl+K)', 'new_session', () => actions.openOmnibar(), { cls: 'btn-primary', size: 19 }));
+      items.push(btn('New goal (Ctrl+K) · quick chat (Ctrl+J)', 'new_session', () => actions.openOmnibar(), { cls: 'btn-primary', size: 19 }));
     }
-    items.push(btn('Toggle outputs (Ctrl+.)', 'outputs', () => actions.toggleRightPanel(), { attrs: { 'aria-expanded': String(Boolean(st.rightOpen)) }, cls: st.rightOpen ? 'is-active' : '' }));
+    if (!standalone) items.push(btn('Toggle outputs (Ctrl+.)', 'outputs', () => actions.toggleRightPanel(), { attrs: { 'aria-expanded': String(Boolean(st.rightOpen)) }, cls: st.rightOpen ? 'is-active' : '' }));
     if (g) {
       const closed = vm.state === 'done';
       const pinned = (st.pins ?? []).map(Number).includes(Number(g.id));
@@ -475,16 +572,41 @@ export function createStudyCockpit({ doc, win, store, actions }) {
       onClick: () => act(latest.kind === 'Batch' ? 'group:' + latest.batchId : 'node:' + latest.key) },
       h('small', null, 'Latest activity  /  ' + latest.age),
       h('strong', null, origin + ' · ' + latest.name));
-    toolbar.replaceChildren(
-      h('div', { class: 'study-headings' }, jump,
-        h('button', { type: 'button', class: 'study-heading', title: g ? g.title + ' (Ctrl P finds another goal)' : 'Find a goal (Ctrl P)', onClick: () => act('find') },
-          h('small', null, label), h('strong', null, g?.title || 'Choose a goal'))),
-      h('div', { class: 'study-toolbar-row' }, ...items));
+    headings.replaceChildren(...[jump,
+      h('button', { type: 'button', class: 'study-heading', title: st.leftMode === 'sessions' ? 'Find a session (Ctrl P)' : 'Find a goal (Ctrl P)', onClick: () => act('find') },
+        h('small', null, label), h('strong', null, g?.title || (standalone ? 'Standalone session' : 'Choose a goal'))),
+    ].filter(Boolean));
+    controls.replaceChildren(...items);
     toolbar.hidden = Boolean(st.omniOpen);
+  }
+
+  // Only navigation changes this key. Detail fetches, timers and streamed output
+  // redraw the contents in place, even while an entrance is in progress.
+  function transitionTo(vm, st) {
+    if (st.omniOpen || sheet.childElementCount) {
+      lastRoute = null;
+      return;
+    }
+    const previous = lastRoute;
+    const { view, selectedId } = vm;
+    const u = ui(st);
+    const item = view === 'chat' ? u.chatId ?? u.node : view === 'map' ? null : u.node;
+    lastRoute = { view, selectedId, item, drawer: st.rightOpen };
+    const sameView = previous?.view === view;
+    const sameGoal = previous?.selectedId === selectedId;
+    if (sameView && sameGoal && previous.item === item) {
+      if (previous.drawer && !st.rightOpen) reveal(view === 'chat' ? chat.nav : page, { x: -5, opacity: .65 });
+      return;
+    }
+    if (!loopBar.hidden) reveal(loopBar, { y: 4, opacity: .5 });
+    const surface = view === 'chat' ? (sameView && sameGoal ? chat.thread : chat.root) : page;
+    if (!previous || sameView) reveal(surface, { y: 5 });
+    else reveal(surface, { x: viewOrder(view) > viewOrder(previous.view) ? 8 : -8 });
   }
 
   function render(st = store.getState()) {
     const vm = model(st);
+    const goalChanged = lastVm && lastVm.selectedId !== vm.selectedId;
     lastVm = vm;
     const K = kitFor();
     rail.render(st, K, { compact: vm.compact, onMap: vm.view === 'map' });
@@ -495,6 +617,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     root.classList.toggle('is-chat', inChat);
     chat.root.hidden = !inChat;
     renderToolbar(vm, st);
+    if (goalChanged && !st.omniOpen) reveal(headings, { y: 3, opacity: .6, duration: 160 });
     renderDock(vm, st);
     syncSheet();
     root.classList.toggle('drawer-open', Boolean(st.rightOpen));
@@ -506,6 +629,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
       loopBar.replaceChildren();
       lastView = 'chat';
       chat.render(vm, st, K);
+      transitionTo(vm, st);
       return;
     }
     if (lastView === 'chat') {
@@ -513,18 +637,32 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     }
     const key = vm.view === 'map' || !PAN_VIEWS.has(vm.view) ? vm.view + ':' + st.selectedGoalId : 'inner:' + st.selectedGoalId;
     if (key !== panKey) { panKey = key; pan = { x: 0, y: 0, s: 1 }; }
-    vm.pan = PAN_VIEWS.has(vm.view) ? pan : null;
-    root.classList.toggle('can-pan', PAN_VIEWS.has(vm.view));
-    const { svg, height } = renderFrame(K, vm, canvasBox());
+    root.classList.toggle('can-pan', canPan());
+    // A newly selected goal has no detail yet. Never flash the empty map or
+    // offer to attach a loop while its real branches and stages are in flight.
+    if (vm.goalLoading) {
+      if (!art.contains(loading)) art.replaceChildren(loading);
+      recenter.hidden = loopBar.hidden = true;
+      lastArt = null;
+      lastView = vm.view;
+      return;
+    }
     const prevFocus = doc?.activeElement?.closest?.('[data-do]')?.getAttribute?.('data-do');
+    // The loop bar first: showing or hiding it changes the canvas height, which the drawing is sized to.
+    const loopSvg = renderLoopBar(K, vm);
+    loopBar.hidden = !loopSvg;
+    if (loopStage.parentNode !== loopBar) loopBar.replaceChildren(loopStage);
+    if (loopSvg !== lastLoop) {
+      loopDraw.innerHTML = lastLoop = loopSvg;
+    }
+    renderLoopStop(loopSvg ? vm : { ...vm, anchor: null }, loopStage);
+    const box = canvasBox();
+    lastBox = box ? box.w + 'x' + box.h : null;
+    const { svg, height } = renderFrame(K, { ...vm, pan: null }, box);
     if (svg !== lastArt) {
       art.innerHTML = lastArt = svg;
     }
-    const loopSvg = renderLoopBar(K, vm);
-    loopBar.hidden = !loopSvg;
-    if (loopSvg !== lastLoop) {
-      loopBar.innerHTML = lastLoop = loopSvg;
-    }
+    applyPan();
     // Closing a sheet or composer can restart CSS animations even when the markup is identical.
     syncMotion(art);
     syncMotion(loopBar);
@@ -533,13 +671,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
       el?.focus?.({ preventScroll: true });
     }
     if (height !== lastHeight) { lastHeight = height; }
-    recenter.hidden = !vm.pan || (pan.x === 0 && pan.y === 0 && pan.s === 1);
-    const entering = vm.view !== lastView;
-    if (entering) {
-      page.classList.remove('arrive');
-      void page.offsetWidth;
-      page.classList.add('arrive');
-    }
+    transitionTo(vm, st);
     lastView = vm.view;
   }
 
@@ -560,11 +692,20 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     }
     if (!canPan()) return;
     e.preventDefault();
-    // Zoom around the pointer.
+    // Lines / pages → px, so every device moves the same distance.
+    const step = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? (canvasBox()?.h ?? 800) : 1;
+    const dx = e.deltaX * step, dy = e.deltaY * step;
+    // A two-finger touchpad swipe is a wheel event too: it pans, as in any map or design tool.
+    // Pinch (reported with ctrlKey) and Ctrl/⌘ + wheel zoom around the pointer.
+    if (!e.ctrlKey && !e.metaKey) {
+      const k = unit();
+      pan = { ...pan, x: pan.x - dx * k, y: pan.y - dy * k };
+      return applyPan();
+    }
     const p = boardPoint(e.clientX, e.clientY);
     if (!p) return;
     const px = p.x, py = p.y;
-    const s = clamp(pan.s * Math.exp(-e.deltaY * 0.0015), 0.5, 2.5);
+    const s = clamp(pan.s * Math.exp(-clamp(dy, -60, 60) * 0.01), 0.5, 2.5);
     pan = { s, x: px - (px - pan.x) * (s / pan.s), y: py - (py - pan.y) * (s / pan.s) };
     applyPan();
   }, { passive: false });
@@ -574,11 +715,33 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     .then(() => { kit = null; kitKey = ''; if (root.style.display !== 'none') render(); })
     .catch(() => {});
 
+  // Redraw the logo from the page's own copy once it is in (see ensureLogoSprite).
+  ensureLogoSprite(doc).then((ok) => {
+    if (!ok) return;
+    lastArt = null;
+    chat.refreshArt?.();
+    if (root.style.display !== 'none') render();
+  });
+
   let resizeTimer = null;
   win?.addEventListener?.('resize', () => {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => { if (root.style.display !== 'none') render(); }, 120);
   });
+  // The canvas also changes size without a window resize (drawer, sheet, loop bar, compact mode).
+  // Redraw on the next frame only when the measured size really changed, so the drawing never sits
+  // at a stale scale until some later snapshot "zooms" it.
+  let sizeFrame = 0;
+  const Observer = win?.ResizeObserver;
+  if (Observer) new Observer(() => {
+    if (sizeFrame) return;
+    sizeFrame = (win.requestAnimationFrame ?? setTimeout)(() => {
+      sizeFrame = 0;
+      const box = canvasBox();
+      if (!box || root.style.display === 'none' || lastVm?.view === 'chat') return;
+      if (box.w + 'x' + box.h !== lastBox) render();
+    });
+  }).observe(frame);
   // Durations ("Running / 4m") age; refresh twice a minute while visible.
   const tick = setInterval(() => { if (root.style.display !== 'none' && !doc?.hidden) render(); }, 30_000);
   tick.unref?.();

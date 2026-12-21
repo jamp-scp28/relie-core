@@ -98,6 +98,37 @@ describe('infra/codex-config discovery, models cache, and MCP translation', () =
         join(newPkg, 'codex.exe'),
       );
 
+      // Stale CODEX_CLI_PATH: fall back to a package root referenced elsewhere in config.toml.
+      const staleHome = join(tmp, 'stale-home');
+      mkdirSync(staleHome, { recursive: true });
+      const notifyExe = join(appsDir, 'OpenAI.Codex_2.0.0_x64__abc', 'app', 'resources', 'cua', 'notify.exe');
+      writeFileSync(
+        join(staleHome, 'config.toml'),
+        `notify = [ "${notifyExe.replace(/\\/g, '\\\\')}", "turn-ended" ]\n` +
+          `CODEX_CLI_PATH = '${join(appsDir, 'OpenAI.Codex_0.9.0_x64__abc', 'app', 'resources', 'codex.exe')}'\n`,
+        'utf8',
+      );
+      assert.equal(
+        resolveCodexBin(
+          { PATH: '', CODEX_HOME: staleHome },
+          { platform: 'win32', homeDir: tmp, windowsAppsDir: join(tmp, 'none') },
+        ),
+        join(newPkg, 'codex.exe'),
+      );
+
+      // WindowsApps unreadable (EPERM for non-admins): use the Desktop sandbox copy.
+      const sandboxHome = join(tmp, 'sandbox-home');
+      mkdirSync(join(sandboxHome, '.sandbox-bin'), { recursive: true });
+      const sandboxBin = join(sandboxHome, '.sandbox-bin', 'codex.exe');
+      writeFileSync(sandboxBin, '');
+      assert.equal(
+        resolveCodexBin(
+          { PATH: '', CODEX_HOME: sandboxHome },
+          { platform: 'win32', homeDir: tmp, windowsAppsDir: join(tmp, 'none') },
+        ),
+        sandboxBin,
+      );
+
       assert.equal(
         resolveCodexBin(
           { PATH: '', CODEX_HOME: join(tmp, 'empty-home') },

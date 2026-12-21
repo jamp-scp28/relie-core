@@ -4,9 +4,12 @@ import { filterGoals, GOAL_STATUS_FILTERS, isClosed } from '../../lib/goals.mjs'
 import { goalTitle, svgIcon } from '../cockpit/shared.mjs';
 import { goalState, goalStateLabel, hasLiveSession } from '../../lib/study-model.mjs';
 import { syncMotion } from './svg.mjs';
+import { reveal } from '../../lib/motion.mjs';
+import { sessionFilters, sessionList, sessionRow } from './sessions.mjs';
 
 const liveFilters = ['running', 'blocked', 'review', 'paused'];
-const filters = [...new Set(['active', 'all', ...liveFilters, ...GOAL_STATUS_FILTERS])];
+const goalFilters = [...new Set(['active', 'all', ...liveFilters, ...GOAL_STATUS_FILTERS])];
+const pageSize = 80;
 const includesHistory = (filter) => filter === 'all' || filter === 'closed' || isClosed(filter);
 const titleCase = (s) => s[0].toUpperCase() + s.slice(1);
 const priority = { running: 0, blocked: 1, review: 2, paused: 3, queued: 3, done: 4 };
@@ -50,7 +53,7 @@ export function filterGroups(groups, query, sessions = []) {
 }
 
 /**
- * Left panel of the study layout: goals by project, a search that filters them in place, and the
+ * Left panel of the study layout: goals by project or sessions by recency, search, and the
  * workspace controls (connection, compact loop, theme, classic layout, configuration).
  */
 export function createGoalRail({ act, actions, doc }) {
@@ -62,14 +65,26 @@ export function createGoalRail({ act, actions, doc }) {
   }, ico);
   let query = '', cursor = 0, searching = false, filter = 'active', visible = [];
   let history = [], loadingHistory = false;
+  let mode, options, limit = pageSize, noGoal = false, jobs = false;
+  let index = [], indexKey, request = 0, loadingIndex = false, failed = false;
+  const savedFilters = { goals: 'active', sessions: 'active' };
+  const isSessions = () => mode === 'sessions';
+  const modes = ['goals', 'sessions'].map((value) => h('button', {
+    type: 'button', dataset: { mode: value }, onClick: () => actions.setLeftMode(value),
+  }, titleCase(value)));
+  const standalone = h('button', { type: 'button', title: 'Only sessions without a goal',
+    onClick: () => { noGoal = !noGoal; resetList(); draw(); } }, 'No goal');
+  const job = h('button', { type: 'button', title: 'Only sessions started by scheduled jobs',
+    onClick: () => { jobs = !jobs; resetList(); draw(); } }, 'Jobs');
+  const sources = h('div', { class: 'sg-sources', role: 'group', 'aria-label': 'Session filters' }, standalone, job);
   const trigger = control('Filter by status', icon('filter', { size: 17 }), () => toggleMenu(menu.hidden));
   trigger.setAttribute('aria-haspopup', 'menu');
   trigger.setAttribute('aria-expanded', 'false');
-  const options = filters.map((value) => h('button', {
+  const option = (value) => h('button', {
     type: 'button', role: 'menuitemradio', tabindex: '-1', dataset: { value },
     onClick: () => chooseFilter(value),
-  }, titleCase(value)));
-  const menu = h('div', { class: 'sg-menu', role: 'menu', 'aria-label': 'Goal status', hidden: true }, options);
+  }, titleCase(value));
+  const menu = h('div', { class: 'sg-menu', role: 'menu', hidden: true });
   const picker = h('div', { class: 'sg-filter',
     onFocusOut: (e) => { if (!picker.contains(e.relatedTarget)) toggleMenu(false); },
     onKeyDown: (e) => {
@@ -92,14 +107,18 @@ export function createGoalRail({ act, actions, doc }) {
   function toggleMenu(open, returnFocus = false) {
     menu.hidden = !open;
     trigger.setAttribute('aria-expanded', String(open));
-    if (open) options[filters.indexOf(filter)].focus();
+    if (open) options.find((el) => el.dataset.value === filter).focus();
     else if (returnFocus) trigger.focus();
   }
-  async function chooseFilter(value) {
-    filter = value;
+  function resetList() {
     cursor = pins.scrollTop = projects.scrollTop = 0;
+    limit = pageSize;
+  }
+  async function chooseFilter(value) {
+    filter = savedFilters[mode] = value;
+    resetList();
     toggleMenu(false, true);
-    const load = includesHistory(value) && !loadingHistory;
+    const load = !isSessions() && includesHistory(value) && !loadingHistory;
     if (load) loadingHistory = true;
     draw();
     if (!load) return;
@@ -115,7 +134,7 @@ export function createGoalRail({ act, actions, doc }) {
   const input = h('input', {
     type: 'search', class: 'sg-search', placeholder: 'Filter goals or sessions', 'aria-label': 'Filter goals',
     autocomplete: 'off', spellcheck: 'false',
-    onInput: (e) => { query = e.target.value; cursor = 0; draw(); },
+    onInput: (e) => { query = e.target.value; resetList(); draw(); },
     onKeyDown: (e) => onSearchKey(e),
   });
   const searchRow = h('div', { class: 'sg-search-row', hidden: true }, input);
@@ -126,13 +145,60 @@ export function createGoalRail({ act, actions, doc }) {
   const toggles = h('div', { class: 'sg-tools' }, compactBtn, themeBtn,
     control('Classic layout (Ctrl+Shift+L)', icon('layout', { size: 17 }), () => actions.setLayout('classic'), 'Control+Shift+L'),
     control('Workspace configuration (Ctrl+,)', icon('sliders', { size: 17 }), () => actions.openConfigModalFor(), 'Control+,'));
-  const root = h('nav', { class: 'study-goals', 'aria-label': 'Goals by project' },
-    h('div', { class: 'sg-head' }, h('span', { class: 'sg-title' }, 'Goals', count),
-      control('Find a goal (Ctrl P)', svgIcon('search', 17), () => openSearch(), 'Control+P'),
-      control('New goal (Ctrl K)', svgIcon('plus', 17), () => actions.openOmnibar({ type: 'goal' }), 'Control+K'), picker),
-    reset, searchRow, list,
+  const caption = h('span');
+  const find = control('Find', svgIcon('search', 17), openSearch, 'Control+P');
+  const add = control('New', svgIcon('plus', 17), () => actions.openOmnibar({ type: isSessions() ? 'chat' : 'goal' }));
+  const root = h('nav', { class: 'study-goals', 'aria-label': 'Goals and sessions' },
+    h('div', { class: 'study-views sg-switch', role: 'group', 'aria-label': 'Browse' }, modes),
+    h('div', { class: 'sg-head' }, h('span', { class: 'sg-title' }, caption, count), find, add, picker),
+    sources, reset, searchRow, list,
     h('div', { class: 'sg-foot' }, status, toggles));
   let previousId, palette, signature, last;
+
+  function changeMode(value) {
+    if (mode) reveal(list, { x: value === 'sessions' ? 6 : -6, duration: 180 });
+    mode = value;
+    filter = savedFilters[mode];
+    toggleMenu(false);
+    resetList();
+    searching = false;
+    query = input.value = '';
+    searchRow.hidden = true;
+    const sessions = isSessions();
+    sources.hidden = !sessions;
+    options = (sessions ? sessionFilters : goalFilters).map(option);
+    menu.replaceChildren(...options);
+    menu.setAttribute('aria-label', sessions ? 'Session status' : 'Goal status');
+    modes.forEach((el) => {
+      const on = el.dataset.mode === mode;
+      el.classList.toggle('on', on);
+      el.setAttribute('aria-pressed', String(on));
+    });
+    find.title = sessions ? 'Find a session (Ctrl P)' : 'Find a goal (Ctrl P)';
+    add.title = sessions ? 'New session without a goal' : 'New goal (Ctrl K)';
+    for (const el of [find, add]) el.setAttribute('aria-label', el.title);
+    input.placeholder = sessions ? 'Filter sessions' : 'Filter goals or sessions';
+    input.setAttribute('aria-label', sessions ? 'Filter sessions' : 'Filter goals');
+    reset.title = 'Show active ' + mode;
+    previousId = indexKey = undefined;
+    request++;
+  }
+
+  // Refetch on entry or a change in membership (including closure), never on streaming text.
+  async function loadIndex() {
+    const id = ++request;
+    loadingIndex = true;
+    failed = false;
+    try {
+      const rows = await actions.loadSessionIndex();
+      if (!Array.isArray(rows)) throw new Error('Session history unavailable');
+      if (id === request) index = rows;
+    } catch {
+      if (id === request) failed = true;
+    } finally {
+      if (id === request) { loadingIndex = false; draw(); }
+    }
+  }
 
   function openSearch() {
     searching = true;
@@ -155,9 +221,7 @@ export function createGoalRail({ act, actions, doc }) {
       highlight();
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      const id = rows[cursor]?.dataset.key?.slice(5);
-      closeSearch();
-      if (id) act('go:' + id);
+      rows[cursor]?.click();
     } else if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -187,7 +251,7 @@ export function createGoalRail({ act, actions, doc }) {
     }
   }
 
-  function draw() {
+  function drawGoals() {
     const { st, K } = last;
     // The live snapshot wins over archived rows, especially if a goal has reopened.
     let source = st;
@@ -198,21 +262,10 @@ export function createGoalRail({ act, actions, doc }) {
     }
     const shown = filterGroups(projectGroups(source, filter), query, st.sessions ?? []);
     const loading = includesHistory(filter) && loadingHistory;
-    const next = JSON.stringify([st.selectedGoalId, st.collapsed, query, filter, loading, shown.map((p) =>
+    const next = JSON.stringify([mode, st.selectedGoalId, st.collapsed, query, filter, loading, shown.map((p) =>
       [p.name, p.rows.map(({ goal, state, pinned, live }) => [goal.id, goal.project, goal.title, goal.shortTitle, goal.status, goal.sessions, state, pinned, live])])]);
-    if (palette === K && signature === next) return;
-    signature = next;
-    palette = K;
+    if (!beginDraw(next, shown.reduce((n, p) => n + p.rows.length, 0))) return;
     const label = titleCase(filter);
-    trigger.title = 'Filter goal status · ' + label;
-    trigger.setAttribute('aria-label', trigger.title);
-    options.forEach((el) => el.setAttribute('aria-checked', String(el.dataset.value === filter)));
-    reset.hidden = filter === 'active';
-    reset.replaceChildren(h('span', null, label), svgIcon('close', 12));
-    count.textContent = String(shown.reduce((n, p) => n + p.rows.length, 0)).padStart(2, '0');
-    const active = list.contains(doc.activeElement) ? doc.activeElement.dataset.key : null;
-    const changed = previousId !== st.selectedGoalId;
-    previousId = st.selectedGoalId;
     const row = ({ goal, state, pinned, live }) => {
       const selected = goal.id === st.selectedGoalId;
       const label = goalStateLabel(goal, state) + (live && state !== 'running' ? ' · Session running' : '');
@@ -228,7 +281,6 @@ export function createGoalRail({ act, actions, doc }) {
           title: pin, 'aria-label': pin, 'aria-pressed': String(pinned),
           onClick: () => void actions.goalAction('pin', goal) }, svgIcon('pin', 14)));
     };
-    const scroll = projects.scrollTop, pinScroll = pins.scrollTop;
     const pinned = shown[0]?.pinned ? shown[0].rows : [];
     visible = [...pinned];
     pins.hidden = !pinned.length;
@@ -246,13 +298,77 @@ export function createGoalRail({ act, actions, doc }) {
           svgIcon('chevron', 13), h('span', null, name), h('small', null, String(rows.length).padStart(2, '0'))),
         closed ? null : rows.map(row));
     }));
+    if (loading) projects.appendChild(h('p', { class: 'sg-empty', role: 'status' }, 'Loading history…'));
+    else if (!shown.length) projects.appendChild(h('p', { class: 'sg-empty' },
+      query ? 'No goal matches “' + query.trim() + '”' : filter === 'all' ? 'No goals yet' : 'No goals under ' + label));
+    return true;
+  }
+
+  function beginDraw(next, total) {
+    if (palette === last.K && signature === next) return false;
+    signature = next;
+    palette = last.K;
+    const label = titleCase(filter);
+    trigger.title = 'Filter ' + (isSessions() ? 'session' : 'goal') + ' status · ' + label;
+    trigger.setAttribute('aria-label', trigger.title);
+    options.forEach((el) => el.setAttribute('aria-checked', String(el.dataset.value === filter)));
+    reset.hidden = filter === 'active';
+    reset.replaceChildren(h('span', null, label), svgIcon('close', 12));
+    caption.textContent = filter === 'active' ? 'Active' : 'Shown';
+    count.textContent = String(total).padStart(2, '0');
+    return true;
+  }
+
+  function openRow(row) {
+    if (!row) return;
+    closeSearch();
+    if (row.session) act('open:' + row.session.id, row.session);
+    else act('go:' + row.goal.id);
+  }
+
+  function drawSessions(selected) {
+    const { st, K } = last;
+    const rows = sessionList(st, index, { filter, query, noGoal, jobs });
+    // Searching can open a session far below the first page. Keep that selection reachable.
+    if (selected && selected !== previousId) {
+      const position = rows.findIndex((row) => row.session.id === selected);
+      if (position >= limit) limit = (Math.floor(position / pageSize) + 1) * pageSize;
+    }
+    const page = rows.slice(0, limit);
+    const next = JSON.stringify([mode, selected, query, filter, noGoal, jobs, loadingIndex, failed,
+      rows.length, Math.floor(Date.now() / 30000), page.map(({ session: s, title, label, project, live, time }) =>
+        [s.id, s.goalId, s.origin, title, label, project, live, time])]);
+    if (!beginDraw(next, rows.length)) return;
+    visible = page;
+    standalone.setAttribute('aria-pressed', String(noGoal));
+    job.setAttribute('aria-pressed', String(jobs));
+    pins.hidden = true;
+    pins.replaceChildren();
+    projects.replaceChildren(...page.map((row) => sessionRow(row, selected === row.session.id, K, () => openRow(row))));
+    if (rows.length > limit) projects.appendChild(h('button', { type: 'button', class: 'sg-more',
+      onClick: () => { limit += pageSize; draw(); } }, 'Show more · ' + (rows.length - limit)));
+    if (failed) projects.insertBefore(h('button', { type: 'button', class: 'sg-more',
+      onClick: () => { void loadIndex(); draw(); } }, 'History unavailable · Retry'), projects.firstChild);
+    else if (!rows.length) projects.appendChild(h('p', { class: 'sg-empty', role: 'status' },
+      loadingIndex ? 'Loading sessions…' : query ? 'No session matches “' + query.trim() + '”' : 'No matching sessions'));
+    return true;
+  }
+
+  function draw() {
+    const { st } = last;
+    const selected = isSessions() ? (st.study?.view === 'chat' ? st.study.chatId : null) : st.selectedGoalId;
+    const active = list.contains(doc.activeElement) ? doc.activeElement.dataset.key : null;
+    const scroll = projects.scrollTop, pinScroll = pins.scrollTop;
+    if (!(isSessions() ? drawSessions(selected) : drawGoals())) return;
+    const changed = previousId !== selected;
+    if (changed && previousId !== undefined && selected != null) {
+      reveal(list.querySelector('.is-selected .sg-name'), { x: -3, opacity: .6, duration: 150 });
+    }
+    previousId = selected;
     syncMotion(list);
     pins.scrollTop = pinScroll;
     projects.scrollTop = scroll;
     cursor = Math.min(cursor, Math.max(0, visible.length - 1));
-    if (loading) projects.appendChild(h('p', { class: 'sg-empty', role: 'status' }, 'Loading history…'));
-    else if (!shown.length) projects.appendChild(h('p', { class: 'sg-empty' },
-      query ? 'No goal matches “' + query.trim() + '”' : filter === 'all' ? 'No goals yet' : 'No goals under ' + label));
     const focus = active && [...list.querySelectorAll('button')].find((el) => el.dataset.key === active);
     if (focus) focus.focus({ preventScroll: true });
     if (changed || active?.startsWith('pin-')) {
@@ -265,8 +381,17 @@ export function createGoalRail({ act, actions, doc }) {
   function render(st, K, view = {}) {
     drawTools({ st, ...view });
     last = { st, K };
+    const value = st.leftMode === 'sessions' ? 'sessions' : 'goals';
+    if (value !== mode) changeMode(value);
+    if (isSessions()) {
+      const key = JSON.stringify((st.sessions ?? []).map((s) => s.id).sort());
+      if (indexKey !== key) {
+        indexKey = key;
+        void loadIndex();
+      }
+    }
     draw();
   }
   const toggleSearch = () => (searching && doc.activeElement === input ? (closeSearch(), input.blur?.()) : openSearch());
-  return { root, render, openSearch, toggleSearch, closeSearch, get visible() { return visible; } };
+  return { root, render, openSearch, toggleSearch, closeSearch, openRow, get visible() { return visible; } };
 }

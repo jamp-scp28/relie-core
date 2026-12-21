@@ -568,6 +568,161 @@ describe('web/public/main.mjs createApp command center', () => {
     trigger.blur();
   });
 
+  it('keeps live sessions on history failure and searches beyond the first page after retry', async () => {
+    const { createGoalRail } = await import('../web/public/components/study/goals.mjs');
+    let attempts = 0;
+    const actions = { loadSessionIndex: async () => {
+      if (++attempts === 1) throw new Error('Offline');
+      return Array.from({ length: 100 }, (_, i) => ({
+        id: 'old-' + i, firstPrompt: 'Run check ' + i, status: 'idle', createdAt: '2024-01-01',
+      }));
+    } };
+    const rail = createGoalRail({ act() {}, doc: shim.doc, actions });
+    const kit = { stateColor: () => 'blue' };
+    const live = { id: 'live', status: 'running', updatedAt: '2026-12-01' };
+    const st = { leftMode: 'sessions', sessions: [live] };
+    rail.render(st, kit);
+    await flush();
+    assert.deepEqual(rail.visible.map((r) => r.session.id), ['live']);
+    rail.root.querySelector('.sg-more').click();
+    await flush();
+    assert.ok(rail.visible.length < 101);
+    rail.root.querySelector('.sg-more').click();
+    assert.equal(rail.visible.length, 101);
+    rail.render({ ...st, sessions: [{ ...live, last: 'streaming' }] }, kit);
+    assert.equal(attempts, 2);
+    const input = rail.root.querySelector('.sg-search');
+    input.value = 'check 99';
+    input.dispatchEvent(new shim.DomEvent('input'));
+    assert.deepEqual(rail.visible.map((r) => r.session.id), ['old-99']);
+  });
+
+  it('browses all sessions by latest activity, combines filters and opens standalone and historical chats', async () => {
+    const { doc, DomEvent } = shim;
+    const win = { ...shim.win, localStorage: createDomShim().win.localStorage };
+    const goal = { id: 1, title: 'Ship', status: 'working' };
+    const linked = { id: 'lead', title: 'Coordinator', goalId: 1, status: 'running', updatedAt: '2026-12-01' };
+    const job = { id: 'job', title: 'Report', goalId: null, status: 'idle', updatedAt: '2026-12-03' };
+    const old = { id: 'old', title: 'Older', goalId: 1, status: 'closed', updatedAt: '2026-11-01' };
+    const index = [old, linked, { ...job, status: 'running', origin: 'job' },
+      { id: 'free', goalId: null, firstPrompt: 'Check results', status: 'error', updatedAt: '2026-12-02' }];
+    const fetchImpl = async (url) => ({ ok: true, text: async () => JSON.stringify(
+      url === '/api/snapshot' ? { goals: [goal], sessions: [linked, job] } :
+      url === '/api/session-index' ? { sessions: index } :
+      url === '/api/goals/1/detail' ? { goal, sessions: [linked, old] } :
+      { session: index.find((s) => url.endsWith('/' + s.id)), turns: [] }) });
+    const store = createStore({ fetchImpl, EventSourceImpl: class { close() {} } });
+    const root = doc.createElement('div');
+    doc.body.appendChild(root);
+    const destroy = createApp({ root, store, doc, win, defaultLayout: 'study' });
+    try {
+      await flush();
+      const rail = root.querySelector('.study-goals');
+      const [goals, sessions] = rail.querySelectorAll('.sg-switch button');
+      const ids = () => rail.querySelectorAll('.sg-link').map((el) => el.dataset.key);
+      const choose = (value) => {
+        rail.querySelector('.sg-filter button').click();
+        rail.querySelectorAll('.sg-menu button').find((el) => el.dataset.value === value).click();
+      };
+      sessions.click();
+      await flush();
+      assert.deepEqual(ids(), ['session-job', 'session-free', 'session-lead']);
+      const [noGoal, jobs] = rail.querySelectorAll('.sg-sources button');
+      noGoal.click();
+      assert.deepEqual(ids(), ['session-job', 'session-free']);
+      choose('running');
+      assert.deepEqual(ids(), []);
+      choose('active');
+      jobs.click();
+      assert.deepEqual(ids(), ['session-job']);
+      rail.querySelector('.sg-link').click();
+      assert.equal(store.getState().study.chatId, 'job');
+      assert.equal(store.getState().selectedGoalId, null);
+      assert.equal(root.querySelector('.sc-nav').hidden, true);
+      jobs.click();
+      noGoal.click();
+      store.setState({ approvals: [{ id: 'a', sessionId: 'lead' }] });
+      choose('review');
+      assert.deepEqual(ids(), ['session-lead']);
+      choose('closed');
+      assert.deepEqual(ids(), ['session-old']);
+      choose('active');
+      store.setState({ approvals: [] });
+      store.setState({ sessions: [{ ...linked, updatedAt: '2026-12-05' }, job] });
+      assert.equal(ids()[0], 'session-lead');
+      win.dispatchEvent(new DomEvent('keydown', { key: '1' }));
+      assert.equal(store.getState().study.chatId, 'lead');
+      choose('all');
+      const input = rail.querySelector('.sg-search');
+      input.value = 'older';
+      input.dispatchEvent(new DomEvent('input'));
+      assert.deepEqual(ids(), ['session-old']);
+      input.dispatchEvent(new DomEvent('keydown', { key: 'Enter' }));
+      assert.equal(store.getState().study.chatId, 'old');
+      assert.equal(store.getState().selectedGoalId, 1);
+      goals.click();
+      assert.deepEqual(ids(), ['goal-1']);
+      sessions.click();
+      assert.equal(ids().length, 4);
+      rail.querySelectorAll('.sg-head .sg-tool')[1].click();
+      assert.equal(store.getState().draft.type, 'chat');
+      assert.equal(store.getState().draft.goalId, null);
+    } finally { destroy(); root.remove(); }
+  });
+
+  it('animates only the changing Study surface and keeps the view switch across rapid navigation', async () => {
+    const { doc } = shim;
+    const win = { ...shim.win, location: { hash: '#g=1' }, localStorage: createDomShim().win.localStorage };
+    const goals = [1, 2].map((id) => ({ id, title: 'Goal ' + id, status: 'working' }));
+    const sessions = ['one', 'two', 'three'].map((id, i) => ({
+      id, title: id, goalId: i < 2 ? 1 : 2, status: 'idle',
+    }));
+    const fetchImpl = async (url) => ({ ok: true, text: async () => {
+      const goal = goals.find((g) => url === '/api/goals/' + g.id + '/detail');
+      return JSON.stringify(goal ? { goal, sessions: sessions.filter((s) => s.goalId === goal.id) }
+        : { goals, sessions, approvals: [], session: sessions.find((s) => url.endsWith('/' + s.id)) });
+    } });
+    const store = createStore({ fetchImpl, EventSourceImpl: class { close() {} } });
+    const root = doc.createElement('div');
+    doc.body.appendChild(root);
+    const destroy = createApp({ root, store, doc, win, defaultLayout: 'study' });
+    try {
+      await flush();
+      const played = [], cancelled = [];
+      for (const name of ['study-page', 'study-chat', 'sc-thread', 'sg-list']) {
+        root.querySelector('.' + name).animate = () => {
+          played.push(name);
+          return { cancel: () => cancelled.push(name) };
+        };
+      }
+      const [map, chat] = root.querySelectorAll('.study-toolbar .study-views button');
+      const open = (id) => root.querySelectorAll('.sg-link').find((el) => el.dataset.key === id).click();
+      assert.equal(store.getState().selectedGoalId, 1);
+      open('goal-2');
+      assert.equal(store.getState().goalLoading, true);
+      assert.ok(root.querySelector('.study-loading'));
+      await flush();
+      assert.equal(store.getState().goalLoading, false);
+      assert.deepEqual(played.splice(0), ['study-page']);
+      root.querySelectorAll('.sg-switch button')[1].click();
+      open('session-one');
+      open('session-two');
+      open('session-one');
+      assert.deepEqual(played.splice(0), ['sg-list', 'study-chat', 'sc-thread', 'sc-thread']);
+      assert.ok(cancelled.includes('sc-thread'));
+      open('session-three');
+      await flush();
+      assert.deepEqual(played.splice(0), ['study-chat']);
+      assert.equal(store.getState().selectedGoalId, 2);
+      store.setState({ sessions: [...sessions], goalDetail: { ...store.getState().goalDetail } });
+      assert.equal(root.querySelectorAll('.study-toolbar .study-views button')[1], chat);
+      assert.equal(chat.getAttribute('aria-pressed'), 'true');
+      assert.deepEqual(played, []);
+      map.click();
+      assert.deepEqual(played, ['study-page']);
+    } finally { destroy(); root.remove(); }
+  });
+
   it('opens the latest batch and preserves the selected loop step across refreshes', async () => {
     const goal = { id: 1, title: 'Ship', status: 'working' };
     const ledger = [
@@ -593,7 +748,7 @@ describe('web/public/main.mjs createApp command center', () => {
       store.setState({ study: { view: 'map' } });
       // The shim stores SVG as markup. Dispatch the same delegated action as the first peak.
       const bar = root.querySelector('.study-loopbar');
-      assert.match(bar.innerHTML, /data-do="stage0"/);
+      assert.match(bar.querySelector('.study-loopdraw').innerHTML, /data-do="stage0"/);
       const peak = shim.doc.createElement('g');
       peak.setAttribute('data-do', 'stage0');
       bar.appendChild(peak);
@@ -930,6 +1085,23 @@ describe('web/public/main.mjs createApp command center', () => {
       assert.equal(store.getState().leftOpen, true);
       shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'b', ctrlKey: true }));
       assert.equal(store.getState().leftOpen, false);
+
+      // Ctrl+J opens a plain chat (no goal); Ctrl+K afterwards goes back to its own mode.
+      const key = (k) => shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: k, ctrlKey: true }));
+      const before = store.getState().draft.type;
+      assert.notEqual(before, 'chat');
+      key('j');
+      assert.equal(store.getState().omniOpen, true);
+      assert.equal(store.getState().draft.type, 'chat');
+      assert.equal(store.getState().draft.goalId, null);
+      key('j');
+      assert.equal(store.getState().omniOpen, false, 'Ctrl+J again closes the quick chat');
+      key('k');
+      assert.equal(store.getState().omniOpen, true);
+      assert.notEqual(store.getState().draft.type, 'chat', 'Ctrl+K does not stay on the quick chat');
+      key('j');
+      assert.equal(store.getState().draft.type, 'chat', 'Ctrl+J switches an open composer to chat');
+      store.setState({ omniOpen: false });
       root.querySelector('.beacon').click();
       assert.equal(store.getState().omniOpen, true);
     } finally {

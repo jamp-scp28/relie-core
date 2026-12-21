@@ -53,6 +53,10 @@ describe('relie-web end to end', () => {
       const js = await fetch(`${web.url}/components/canvas.mjs`, { headers: { cookie } });
       assert.equal(js.status, 200);
       assert.match(js.headers.get('content-type'), /javascript/);
+
+      const sky = await fetch(`${web.url}/constellations.svg`, { headers: { cookie } });
+      assert.equal(sky.status, 200);
+      assert.match(sky.headers.get('content-type'), /^image\/svg\+xml/);
     } finally {
       await web?.close();
       db.close();

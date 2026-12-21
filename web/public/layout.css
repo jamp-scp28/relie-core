@@ -12,7 +12,7 @@
   height: 100vh;
   width: 100vw;
   overflow: hidden;
-  background: var(--color-paper);
+  background: var(--sky);
 }
 .shell-grid.left-closed {
   grid-template-columns: minmax(0, 1fr) 370px;
@@ -222,7 +222,7 @@ kbd {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--color-sheet);
+  background: var(--sky-panel);
   border: 1px solid var(--color-line);
   border-radius: var(--radius-lg);
   box-shadow: var(--glow-panel);
@@ -950,7 +950,6 @@ button.pin:hover { color: var(--color-sun); }
   width: 100%;
   border-radius: var(--radius-md);
   border: 1px solid var(--color-line);
-  background: var(--color-paper);
   overflow: hidden;
   position: relative;
 }
@@ -958,7 +957,7 @@ button.pin:hover { color: var(--color-sun); }
 /* ---------- right panel: artifacts & output (.side-out) ---------- */
 .side-out {
   grid-area: side;
-  background: var(--color-sheet);
+  background: var(--sky-panel);
   border: 1px solid var(--color-line);
   border-radius: var(--radius-lg);
   padding: var(--space-lg);
@@ -1299,7 +1298,7 @@ button.pin:hover { color: var(--color-sun); }
   flex-direction: column;
   gap: 10px;
   padding: 14px 16px;
-  background: var(--color-sheet);
+  background: var(--sky-panel);
   border: 1px solid var(--color-line);
   border-radius: var(--radius-lg);
   box-shadow: var(--glow-panel), 0 24px 60px -18px var(--color-shadow);
@@ -1342,6 +1341,10 @@ button.pin:hover { color: var(--color-sun); }
 .omni-title:focus, .omni-message:focus { border-color: var(--color-violet); box-shadow: var(--glow-composer); }
 .omni-error { color: var(--color-danger); font-size: var(--text-body-sm); font-weight: 600; }
 .omni-foot { display: flex; gap: 6px; flex-wrap: wrap; }
+.omni-foot-row { justify-content: flex-end; }
+/* Hero, hints and the card/tray grouping only shape the inline Study composer; the overlay stays a flat stack. */
+.omni-hero, .omni-hints { display: none; }
+.omni-card, .omni-tray { display: contents; }
 .omni-matches { border-top: 1px solid var(--color-line); padding-top: 8px; }
 
 /* ---------- omnibar completions ( / \ @ ) ---------- */

@@ -312,7 +312,7 @@ export function loopRange(K, vm) {
     const cx = X(i);
     const wave = K.landscape(cx, 739, width, height, active, i % 7, col);
     peaks += K.button(`stage${i}`, `Inspect ${st.title}: ${STATE_LABEL[tone] ?? tone}`, cx - gap / 2 + 4, 660, gap - 8, 160,
-      `<g class="peak"${tone === 'queued' ? ' opacity=".55"' : ''}>${wave}</g>` + (active ? K.line(cx, 739 - height + 6, cx, 728, col, 1, 0.7) : ''),
+      `<g class="peak${active ? ' peak-active' : ''}"${tone === 'queued' ? ' opacity=".55"' : ''}>${wave}</g>` + (active ? K.line(cx, 739 - height + 6, cx, 728, col, 1, 0.7) : ''),
       K.glow(cx, 738, 82, K.glowId(tone), 0.2) + K.line(cx - 32, 828, cx + 32, 828, P.ice, 1.8));
     const size = active ? 24 : 22;
     labels += stageMark(K, cx, 748, tone, col);
@@ -380,6 +380,28 @@ export function renderFrame(K, vm, box = null) {
   const body = '<g class="study-pan" transform="translate(' + pan.x + ' ' + pan.y + ') scale(' + pan.s + ')">' +
     '<g transform="translate(0 -129)">' + inner + '</g></g>';
   return { height: h, svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${view}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Relie">${K.defs}${body}</svg>` };
+}
+
+/**
+ * Where the stopped loop step sits in the loop bar, so the resume control can hang from it:
+ * `{ x, y, top, height, tone }` in loop-bar board units (the summit of the active peak, or the top of
+ * the active numbered step), or null when the step is not on the shown page or nothing stopped.
+ * Uses the same geometry as loopRange / numberedStages.
+ */
+export function loopStopAnchor(vm) {
+  const { stages = [], step = 0 } = vm.track ?? {};
+  if (vm.view !== 'map' || !stages.length || stages.every((st) => st.state === 'done')) return null;
+  const start = vm.stageStart ?? 0;
+  const N = Math.min(STAGES_PER_PAGE, stages.length - start);
+  if (step < start || step >= start + N) return null;
+  const tone = stageTone(vm, stages[step], step, false);
+  if (vm.compact) {
+    const slot = 1516 / Math.max(N, 4);
+    return { x: 42 + (step - start) * slot + (slot - 7) / 2, y: 662, top: 616, height: 140, tone };
+  }
+  const gap = Math.min(292, 1480 / N);
+  // The active peak is 105 high on the 739 baseline (loopRange).
+  return { x: 800 + (step - start - (N - 1) / 2) * gap, y: 739 - 105, top: 616, height: 226, tone };
 }
 
 /**

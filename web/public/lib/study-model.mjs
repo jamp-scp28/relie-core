@@ -37,7 +37,26 @@ export function goalSessionIds(goal, { detail = null, sessions = [] } = {}) {
   return new Set(list.map((s) => String(s.id)));
 }
 
-const failedTasks = (d) => (d?.batches ?? []).flatMap((b) => (b.tasks ?? []).filter((t) => itemState(t.status) === 'blocked').map((t) => ({ batch: b, task: t })));
+// A failed task only stops the goal while its batch is still open; a finished batch is history.
+const SETTLED_BATCH = new Set(['completed', 'done', 'merged', 'closed', 'cancelled', 'canceled', 'pr_open']);
+const failedTasks = (d) => (d?.batches ?? []).filter((b) => !SETTLED_BATCH.has(String(b.status ?? '').toLowerCase()))
+  .flatMap((b) => (b.tasks ?? []).filter((t) => itemState(t.status) === 'blocked').map((t) => ({ batch: b, task: t })));
+
+/**
+ * What stopped the goal: `{ kind: 'failed'|'input'|'paused' }` or null. The server sends it for every
+ * goal in the snapshot (web/server/goal-routes.mjs goalAttention), so the rail shows the same state
+ * whichever goal is selected. Without it (older server), fall back to the goal's own detail.
+ */
+export function goalAttention(goal, detail = null) {
+  if (!goal) return null;
+  if (goal.attention !== undefined) return goal.attention;
+  const d = detailFor(goal, detail);
+  if (d?.attention !== undefined) return d.attention;
+  if (String(goal.status).toLowerCase() === 'blocked' || failedTasks(d).length) return { kind: 'failed' };
+  if (d?.pause?.paused) return { kind: (d.pause.questions ?? []).length ? 'input' : 'paused', questions: (d.pause.questions ?? []).length };
+  if (d?.loop?.state?.paused) return { kind: 'paused' };
+  return null;
+}
 
 /** Work can continue in a second session while the goal needs a decision. */
 export function hasLiveSession(goal, { detail, sessions } = {}) {
@@ -53,12 +72,13 @@ export function goalState(goal, { detail = null, approvals = [], sessions = [] }
   if (!goal) return 'queued';
   if (isClosed(goal.status)) return 'done';
   const d = detailFor(goal, detail);
-  if (String(goal.status).toLowerCase() === 'blocked' || d?.blockedReason || failedTasks(d).length) return 'blocked';
+  // Only a process stops a goal: a failed loop or batch is blocked, a loop asking for input is review.
+  const stop = goalAttention(goal, d)?.kind;
+  if (stop === 'failed') return 'blocked';
   const ids = goalSessionIds(goal, { detail: d, sessions });
   const asking = (approvals ?? []).some((a) => ids.has(String(a.sessionId)));
-  const pauseAsks = Boolean(d?.pause?.paused && (d.pause.questions ?? []).length);
-  if (asking || goal.gates > 0 || goal.openProposals > 0 || (d?.gates ?? []).length || (d?.plans ?? []).length || pauseAsks) return 'review';
-  if (d?.loop?.state?.paused || d?.pause?.paused || String(goal.status).toLowerCase() === 'paused') return 'paused';
+  if (asking || goal.gates > 0 || goal.openProposals > 0 || stop === 'input') return 'review';
+  if (stop === 'paused' || String(goal.status).toLowerCase() === 'paused') return 'paused';
   if (hasLiveSession(goal, { detail: d, sessions })) return 'running';
   return 'queued';
 }

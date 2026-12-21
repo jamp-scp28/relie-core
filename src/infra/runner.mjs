@@ -1851,7 +1851,11 @@ export function createRunner({
 
       if (err) {
         if (!hasAssistantTurn) {
-          const detail = stderrBuf.trim();
+          const notFoundHint =
+            err?.code === 'ENOENT' && engine === 'codex'
+              ? 'Codex CLI not found. Install it on PATH, open Codex Desktop once, or set RELIE_CODEX_BIN to codex.exe.'
+              : '';
+          const detail = [notFoundHint, stderrBuf.trim()].filter(Boolean).join('\n');
           const msg = detail ? `[error] ${err.message ?? err}\n${detail}` : `[error] ${err.message ?? err}`;
           appendTurn(id, 'assistant', msg, 'system');
         }

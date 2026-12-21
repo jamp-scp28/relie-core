@@ -312,6 +312,71 @@ describe('web/public/components/modal.mjs', () => {
 });
 
 describe('web/public/components/chat-modal.mjs — openChatModal', () => {
+  it('reveals new turns once, without replay on history, partials, finalization or background reads', async () => {
+    const doc = createMockDocument();
+    const create = doc.createElement;
+    const reveals = [];
+    const media = { matches: false };
+    doc.defaultView = { matchMedia: () => media };
+    doc.createElement = (tag) => {
+      const el = create(tag);
+      el.ownerDocument = doc;
+      el.animate = () => { reveals.push(el); return { cancel() {} }; };
+      return el;
+    };
+    const session = { id: 'chat', status: 'idle' };
+    const turns = [{ role: 'user', text: 'Earlier prompt' }, { role: 'assistant', text: 'History' }];
+    const detail = { session, turns, approvals: [] };
+    const modal = openChatModal({
+      doc, sessionId: session.id, pollMs: 0, completionSources: {},
+      fetchJson: async () => detail,
+      onSend: async (text) => { turns.push({ role: 'user', text }); session.status = 'running'; },
+    });
+    try {
+      await modal.ready;
+      assert.deepEqual(reveals, []);
+      const { input, sendBtn, transcript, activity, queue } = modal.elements;
+      input.value = 'Next prompt';
+      const sending = modal.send();
+      assert.equal(sendBtn.getAttribute('aria-busy'), 'true');
+      await sending;
+      assert.equal(sendBtn.getAttribute('aria-busy'), 'false');
+      assert.equal(reveals.shift(), activity);
+      assert.ok(hasClass(reveals.shift(), 'chat-bubble--user'));
+      detail.activity = { partialText: 'First' };
+      await modal.refresh();
+      assert.ok(hasClass(reveals.shift(), 'chat-modal-live-turns'));
+      detail.activity.partialText = 'First reply';
+      await modal.refresh();
+      turns.push({ role: 'assistant', text: 'First reply' });
+      session.status = 'idle';
+      await modal.refresh();
+      await modal.refresh();
+      assert.deepEqual(reveals, []);
+
+      detail.queue = ['Pending'];
+      await modal.refresh();
+      detail.queue.push('Second');
+      await modal.refresh();
+      assert.equal(reveals.shift(), queue);
+      Object.assign(transcript, { scrollTop: 100, scrollHeight: 900, clientHeight: 300 });
+      turns.push({ role: 'assistant', text: 'While reading' });
+      await modal.refresh();
+      assert.equal(transcript.scrollTop, 100);
+      assert.deepEqual(reveals, []);
+      transcript.scrollTop = 600;
+      turns.push({ role: 'assistant', text: 'New reply' });
+      await modal.refresh();
+      assert.ok(hasClass(reveals.shift(), 'chat-bubble--agent'));
+      media.matches = true;
+      turns.push({ role: 'user', text: 'Quiet' });
+      await modal.refresh();
+      assert.deepEqual(reveals, []);
+    } finally {
+      modal.close();
+    }
+  });
+
   it('polls /api/sessions/:id, renders markdown transcript bubbles, approvals, Ctrl+Enter send, and Stop', async () => {
     await withMockDocument(async (doc) => {
       let pollCount = 0;

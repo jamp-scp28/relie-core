@@ -10,7 +10,6 @@ body .shell-grid:has(> .dock):has(> .flow-pane) {
   gap:0; padding:0;position:relative;
   --rim:color-mix(in srgb,var(--color-muted) 29%,var(--color-line));
   --signal:color-mix(in srgb,var(--color-azure-container) 68%,var(--color-emerald));
-  background:var(--color-paper);
 }
 body .shell-grid:has(> .dock.compact):has(> .flow-pane) {--goal-window:var(--goal-row)}
 /* Keep the mock action log clear of the dock in the preview. */
@@ -269,7 +268,6 @@ body .shell-grid .side-out {overflow:auto}
 
 /* Graph */
 .flow-stage .flow-root,.flow-stage .flow-canvas:not(.is-expanded) {min-height:0}
-.flow-stage .flow-canvas {background:radial-gradient(ellipse at 50% 55%,var(--color-azure-soft),transparent 52%),var(--color-paper)}
 .flow-stage .flow-toolbar {right:8px;top:8px}
 .flow-stage .react-flow__controls {display:flex;flex-direction:column;left:0;bottom:0;margin:5px}
 .flow-stage .react-flow__controls-button {width:23px;height:23px}

@@ -86,6 +86,17 @@ export function listSessions(db, { open = true, q = '', limit = 50 } = {}) {
   return rows.map(mapSession);
 }
 
+/** Searchable sidebar history, without transcripts, CLI settings or per-session runner calls. */
+export function listSessionIndex(db) {
+  return db.prepare(`
+    SELECT s.id, s.title, s.project, s.goal_id AS goalId, s.status, s.model, s.engine,
+           s.created_at AS createdAt, s.updated_at AS updatedAt, tt.short AS shortTitle,
+           (SELECT substr(t.text, 1, 400) FROM turns t
+            WHERE t.session_id = s.id AND t.role = 'user' ORDER BY t.id LIMIT 1) AS firstPrompt
+    FROM sessions s LEFT JOIN titles tt ON tt.kind = 'session' AND tt.ref_id = s.id
+  `).all();
+}
+
 /** Lists all sessions linked to a goal, running first then newest updated. */
 export function listGoalSessions(db, goalId, { includeClosed = true } = {}) {
   const clause = includeClosed ? '' : "AND status != 'closed'";

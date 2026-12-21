@@ -24,7 +24,7 @@
   flex-direction: column;
   gap: 16px;
   padding: 20px;
-  background: var(--color-sheet);
+  background: var(--sky-panel);
   border: 1px solid var(--color-line);
   border-radius: 12px;
   color: var(--color-ink);
@@ -39,6 +39,17 @@
   width: min(448px, 94vw);
   max-width: 448px;
   gap: 12px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .modal-backdrop, .palette-overlay { animation: backdrop-in 140ms ease-out; }
+  .modal-backdrop > .modal-dialog, .palette-overlay > :is(.palette-dialog, .omnibar) {
+    animation: dialog-in var(--ease-surface);
+  }
+  @keyframes backdrop-in { from { opacity: 0; } }
+  @keyframes dialog-in { from { translate: 0 6px; scale: .992; } }
+  /* Fast local session reads should never flash a loading message. */
+  .chat-loading, .study-loading { animation: backdrop-in 120ms ease-out 140ms backwards; }
 }
 
 .modal-header {
@@ -155,6 +166,8 @@
   overflow-anchor: none;
   flex: 1 1 auto;
   min-height: 0;
+  /* Leave room for the last bubble to rise without extending the scroll range. */
+  padding-bottom: 8px;
   padding-right: 2px;
   -webkit-user-select: text;
   user-select: text;
@@ -780,6 +793,16 @@
   background: linear-gradient(to right, var(--color-violet), var(--color-azure));
   border-color: transparent;
   color: #ffffff;
+}
+
+/* Reserve the longer sending label so the input and Stop stay in place. */
+.chat-modal-send {
+  min-width: calc(8ch + 2 * var(--space-md) + 2px);
+  transition: opacity var(--ease-state), filter var(--ease-state);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .chat-modal-send[aria-busy="true"] { animation: send-press 180ms ease-out; }
+  @keyframes send-press { 35% { scale: .96; } }
 }
 
 .chat-modal-send:hover:not(:disabled),

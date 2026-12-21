@@ -18,7 +18,7 @@ import {
 } from '../web/public/lib/study-model.mjs';
 import { filterGroups, projectGroups } from '../web/public/components/study/goals.mjs';
 import { makeKit, readPalette, syncMotion } from '../web/public/components/study/svg.mjs';
-import { mapView, visibleBranches, renderLoopBar } from '../web/public/components/study/views.mjs';
+import { mapView, visibleBranches, renderLoopBar, loopStopAnchor, STAGES_PER_PAGE } from '../web/public/components/study/views.mjs';
 
 const NOW = Date.parse('2026-12-17T12:00:00Z');
 const session = (id, goalId, status, extra = {}) => ({ id, goalId, status, title: id, createdAt: '2026-12-17T10:00:00Z', updatedAt: '2026-12-17T10:30:00Z', parentId: null, ...extra });
@@ -248,8 +248,38 @@ describe('web/public/lib/study-model.mjs', () => {
     assert.deepEqual(ids('running'), [4]);
     assert.deepEqual(ids('review'), [6]);
     assert.deepEqual(ids('closed'), [5]);
-    st.goalDetail = { goal: { id: 1 }, blockedReason: 'Needs input' };
-    assert.deepEqual(ids('blocked'), [1, 3]);
+    // Selecting a goal loads its detail; that must not move or recolour its row.
+    st.goalDetail = { goal: { id: 1 }, blockedReason: 'Needs input', pause: { paused: false } };
+    assert.deepEqual(ids('blocked'), [3]);
+    assert.deepEqual(ids(), [4, 3, 6, 1, 2]);
+  });
+
+  it('anchors the resume capsule on the summit of the step the loop stopped on', () => {
+    const stages = ['Plan', 'Build', 'Ship'].map((title, i) => ({ key: title, title, state: i === 0 ? 'done' : 'queued', refs: {} }));
+    const vm = { view: 'map', track: { stages, step: 1 }, stageStart: 0, state: 'review', compact: false };
+    const a = loopStopAnchor(vm);
+    assert.equal(a.x, 800);
+    assert.equal(a.y, 739 - 105);
+    assert.equal(a.tone, 'review');
+    assert.ok(renderLoopBar(makeKit(readPalette()), vm).includes('peak peak-active'));
+    assert.equal(loopStopAnchor({ ...vm, view: 'batch' }), null);
+    assert.equal(loopStopAnchor({ ...vm, stageStart: STAGES_PER_PAGE }), null);
+    assert.equal(loopStopAnchor({ ...vm, track: { stages: [], step: 0 } }), null);
+    const c = loopStopAnchor({ ...vm, compact: true });
+    assert.equal(c.height, 140);
+    assert.ok(c.x > 42 && c.x < 1558);
+  });
+
+  it('takes a goal state from the snapshot attention, whichever goal is selected', () => {
+    const g = { id: 7, status: 'working', liveSessions: 0, sessions: 2 };
+    const stale = { goal: { id: 7 }, sessions: [], blockedReason: 'old pause', loop: { state: { pause: { reason: 'old' } } }, batches: [{ id: 1, status: 'completed', tasks: [task(1, 1, 'failed')] }] };
+    assert.equal(goalState({ ...g, attention: null }, { detail: stale }), 'queued');
+    assert.equal(goalState({ ...g, attention: { kind: 'failed' } }), 'blocked');
+    assert.equal(goalState({ ...g, attention: { kind: 'input', questions: 2 } }), 'review');
+    assert.equal(goalState({ ...g, attention: { kind: 'paused' } }), 'paused');
+    // Without the snapshot field, a failed task in a finished batch is history, not a block.
+    assert.equal(goalState(g, { detail: stale }), 'queued');
+    assert.equal(goalState(g, { detail: { ...stale, batches: [{ id: 2, status: 'blocked', tasks: [task(1, 1, 'failed')] }] } }), 'blocked');
   });
 
   it('anchors replacement animations to the document clock without restarting transitions', () => {

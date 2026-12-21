@@ -56,13 +56,42 @@ function loadLoop(db, goalId) {
   };
 }
 
-/** Adds `loop: {currentStep, stepsCount}` to each goal that has one, for the goal list. */
+/**
+ * Whether a goal needs a person, from the processes that can stop it: its loop (failed, asked
+ * questions, paused for a decision, paused by the user) and its batches (a batch stops as `blocked`
+ * when a task fails). `{ kind: 'failed'|'input'|'paused', reason, questions?, batches? }` or `null`.
+ * The goal list needs this for every goal so a goal's state never depends on which one is selected.
+ */
+export function goalAttention(db, goal, goalLoop = safe(() => getGoalLoop(db, goal.id), null)) {
+  if (!goal || isClosed(goal.status) || goal.kind === 'group') return null;
+  const loopFailed = (goalLoop?.consecutiveFailures ?? 0) >= 2;
+  const marked = goal.status === 'blocked';
+  // `state.pause` outlives a resume (see readGoalPause), so only `paused` counts.
+  if (goalLoop?.state?.paused || loopFailed || marked) {
+    const pause = safe(() => readGoalPause(db, goal.id), null);
+    const reason = pause?.reason ?? null;
+    const questions = pause?.questions?.length ?? 0;
+    if (questions) return { kind: 'input', reason, questions };
+    if (loopFailed || marked) return { kind: 'failed', reason };
+    // Paused on purpose: by a person, or waiting for an outside event (`relie loop wait`).
+    const kind = pause?.kind ?? (/^paused by user/i.test(String(goalLoop?.state?.pauseReason ?? '')) ? 'user' : null);
+    if (kind === 'user' || kind === 'wait') return { kind: 'paused', reason };
+    // The loop stopped itself for a person (coordinator decision, batch gate, step review).
+    return { kind: 'input', reason, questions: 0 };
+  }
+  const batches = safe(() => db.prepare("SELECT COUNT(*) AS n FROM batches WHERE goal_id = ?1 AND status = 'blocked'").get(goal.id)?.n ?? 0, 0);
+  if (batches) return { kind: 'failed', reason: batches === 1 ? 'a batch is blocked' : `${batches} batches are blocked`, batches };
+  return null;
+}
+
+/** Adds `loop: {currentStep, stepsCount}` and `attention` (see goalAttention) to each goal, for the goal list. */
 export function withLoopSteps(db, goals) {
   return goals.map((goal) => {
     const goalLoop = safe(() => getGoalLoop(db, goal.id), null);
-    if (!goalLoop) return goal;
+    const attention = goalAttention(db, goal, goalLoop);
+    if (!goalLoop) return { ...goal, attention };
     const stepsCount = safe(() => getLoopTemplate(db, goalLoop.templateId)?.steps.length, 0) ?? 0;
-    return { ...goal, loop: { currentStep: goalLoop.currentStep, stepsCount } };
+    return { ...goal, attention, loop: { currentStep: goalLoop.currentStep, stepsCount } };
   });
 }
 
@@ -80,8 +109,9 @@ export function loadGoalDetail(db, goalId) {
   let blockedReason = null;
   // A closed goal is not waiting on anyone, whatever its loop last said.
   if (isClosed(goal.status)) blockedReason = null;
-  else if (loop?.state?.paused || loop?.state?.pause) {
-    blockedReason = loop.state.pause?.reason || loop.state.pauseReason || 'loop is paused';
+  // `state.pause` alone is history: it stays after a resume, so it must not block the goal.
+  else if (pause?.paused) {
+    blockedReason = pause.reason || loop?.state?.pauseReason || 'loop is paused';
   } else if (goal.status === 'blocked') {
     blockedReason = safe(
       () => db.prepare("SELECT text FROM goal_events WHERE goal_id = ?1 AND kind = 'status' ORDER BY id DESC LIMIT 1").get(goalId)?.text,
@@ -103,6 +133,7 @@ export function loadGoalDetail(db, goalId) {
     pause,
     pending,
     blockedReason,
+    attention: safe(() => goalAttention(db, goal), null),
   };
 }
 

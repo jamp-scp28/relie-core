@@ -24,6 +24,8 @@ const ICONS = {
   ],
   closed: [['circle', { cx: 12, cy: 12, r: 9 }], ['path', { d: 'M8 12l3 3 5-6' }]],
   close: [['path', { d: 'M6 6l12 12M6 18 18 6' }]],
+  // Focus frame: four corners around a centre dot (re-centre the canvas).
+  recenter: [['path', { d: 'M4 9V6a2 2 0 0 1 2-2h3M15 4h3a2 2 0 0 1 2 2v3M20 15v3a2 2 0 0 1-2 2h-3M9 20H6a2 2 0 0 1-2-2v-3' }], ['circle', { cx: 12, cy: 12, r: 2.4, fill: 'currentColor', stroke: 'none' }]],
   pause: [['path', { d: 'M8 5v14M16 5v14', 'stroke-width': 3.5 }]],
   play: [['path', { d: 'M6 4l13 8-13 8z', fill: 'currentColor' }]],
   outputs: [

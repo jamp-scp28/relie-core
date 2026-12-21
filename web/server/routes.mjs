@@ -1,5 +1,6 @@
 import { listGoals } from '../../src/infra/db/goals.mjs';
-import { getSession, getTurns, listSessions } from '../../src/infra/db/sessions.mjs';
+import { getSession, getTurns, listSessionIndex, listSessions } from '../../src/infra/db/sessions.mjs';
+import { getSessionOrigins } from '../../src/infra/db/provenance.mjs';
 import { RETRO_ROUTES } from './retro-routes.mjs';
 
 function sendJson(res, status, data) {
@@ -68,6 +69,11 @@ const ROUTES = [
   ['GET', '/api/settings', ({ api }) => api.getSettings()],
   ['PATCH', '/api/settings', ({ api, body }) => api.patchSettings(body ?? {})],
 
+  ['GET', '/api/session-index', ({ db }) => {
+    const sessions = listSessionIndex(db);
+    const origins = getSessionOrigins(db, sessions.map((s) => s.id));
+    return { sessions: sessions.map((s) => ({ ...s, origin: origins.get(s.id)?.origin })) };
+  }],
   [
     'GET',
     '/api/sessions',

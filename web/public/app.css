@@ -1,5 +1,6 @@
 :root {
   /* Light (beige) theme mapped from Aether light-* tokens */
+  color-scheme: light;
   --color-paper: #F9F9FF;
   --color-sheet: #F1F3FF;
   --color-surface-low: #F1F3FF;
@@ -177,19 +178,26 @@ button:not(:disabled) {
   font-variant-numeric: tabular-nums;
 }
 
-.relie-dots-bg {
-  background-color: var(--color-paper);
-  background-image:
-    radial-gradient(rgba(0, 88, 190, 0.16) 1.25px, transparent 1.25px),
-    radial-gradient(ellipse 80% 60% at 50% -10%, var(--color-sheet), var(--color-paper));
-  background-size: 24px 24px, 100% 100%;
+/* Both layouts paint the sky on the full shell. Keep it outside the drawings
+   that pan, zoom, or get replaced when switching views. */
+:root {
+  --sky-stars: url(./constellations.svg) center / 100% 100% no-repeat;
+  --sky-light: 5%;
+  --sky-edge: color-mix(in srgb, var(--color-paper) 60%, transparent);
+  --sky:
+    linear-gradient(var(--sky-edge), transparent 17% 78%, var(--sky-edge)),
+    var(--sky-stars),
+    radial-gradient(ellipse 44% 48% at 27% 19%, color-mix(in srgb, var(--color-azure-container) var(--sky-light), transparent), transparent),
+    radial-gradient(ellipse 39% 55% at 86% 72%, color-mix(in srgb, var(--color-violet) var(--sky-light), transparent), transparent),
+    radial-gradient(ellipse 50% 44% at 50% 98%, color-mix(in srgb, var(--color-azure) var(--sky-light), transparent), transparent),
+    var(--color-paper);
+  --sky-panel-shade: color-mix(in srgb, var(--color-sheet) 85%, transparent);
+  --sky-panel: linear-gradient(var(--sky-panel-shade), var(--sky-panel-shade)), var(--sky-stars) fixed var(--color-sheet);
 }
+:root[data-theme="navy"] { --sky-light: 10%; }
 
-[data-theme="navy"] .relie-dots-bg {
-  background-color: #0B1220;
-  background-image:
-    radial-gradient(rgba(148, 163, 184, 0.16) 1.25px, transparent 1.25px),
-    radial-gradient(ellipse 80% 60% at 50% -10%, rgba(17, 26, 43, 0.9), #0B1220);
+@media (forced-colors: active), print {
+  :root { --sky: var(--color-paper); --sky-panel: var(--color-sheet); }
 }
 
 /* React Flow controls & edges aligned to Aether tokens */
@@ -424,7 +432,7 @@ button:not(:disabled) {
   max-height: 70vh;
   display: flex;
   flex-direction: column;
-  background: var(--color-sheet);
+  background: var(--sky-panel);
   border: 1px solid var(--color-line);
   border-radius: var(--radius-lg);
   box-shadow: var(--glow-panel), 0 24px 60px -18px var(--color-shadow);

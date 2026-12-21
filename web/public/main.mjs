@@ -64,6 +64,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     pins: [],
     unseen: [],
     goalDetail: null,
+    goalLoading: false,
     editingContextGoalId: null,
     editingSpecGoalId: null,
     editingNoteId: null,
@@ -140,14 +141,14 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       const stillPaused = Boolean(detail?.loop?.state?.paused) || detail?.goal?.status === 'blocked';
       if (resuming[id] != null && !stillPaused) {
         const { [id]: _done, ...rest } = resuming;
-        store.setState({ goalDetail: detail, resuming: rest });
+        store.setState({ goalDetail: detail, goalLoading: false, resuming: rest });
       } else {
-        store.setState({ goalDetail: detail });
+        store.setState({ goalDetail: detail, goalLoading: false });
       }
       // The attach picker needs the templates.
       if (!detail?.loop && !store.getState().loops) void loadLoops();
     } catch (err) {
-      store.setState({ error: err.message });
+      if (store.getState().selectedGoalId === id) store.setState({ goalLoading: false, error: err.message });
     }
   };
 
@@ -289,7 +290,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       doc,
       onSend: async (prompt) => {
         await call(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, { prompt });
-        await Promise.all([loadSnapshot(), loadGoal()]);
+        // Refresh the conversation immediately, in parallel with the surrounding workspace.
+        void Promise.all([loadSnapshot(), loadGoal()]);
       },
       onStop: async (sid) => {
         await call(`/api/sessions/${encodeURIComponent(sid)}/stop`);
@@ -526,34 +528,47 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
 
   // ---------- navigation & actions ----------
   const setHash = (hash) => win?.history?.replaceState?.(null, '', hash);
+  const goalSelection = (goalId) => ({
+    selectedGoalId: goalId, goalDetail: null, goalLoading: goalId != null, editingContextGoalId: null,
+    editingSpecGoalId: null, editingNoteId: null, showAllNotes: false,
+  });
+
   const selectGoal = (goalId, { focus } = {}) => {
     const { selectedGoalId, study: studyState } = store.getState();
     const same = selectedGoalId === goalId;
     store.setState({
-      selectedGoalId: goalId,
       paletteOpen: false,
       ...(!same && studyState?.view === 'chat' ? { study: { ...STUDY_DEFAULT } } : {}),
-      ...(same ? {} : { goalDetail: null, editingContextGoalId: null, editingSpecGoalId: null, editingNoteId: null, showAllNotes: false }),
+      ...(same ? {} : goalSelection(goalId)),
       ...(focus ? { focus } : {}),
     });
-    setHash(`#g=${goalId}`);
+    setHash(goalId == null ? '#' : `#g=${goalId}`);
     void loadGoal();
   };
 
-  const openSession = (id) => {
+  const openSession = (id, summary) => {
     if (!id) return;
     closeActiveModal();
     const st = store.getState();
-    const s = (st.sessions ?? []).find((x) => x.id === id) ?? st.goalDetail?.sessions?.find((x) => x.id === id);
-    if (s?.goalId != null && s.goalId !== st.selectedGoalId) {
-      selectGoal(s.goalId);
-    }
+    const s = (st.sessions ?? []).find((x) => x.id === id) ?? summary ?? st.goalDetail?.sessions?.find((x) => x.id === id);
+    // A standalone chat must not inherit another goal's map, outputs or actions.
+    const standalone = st.layout === 'study' && s?.goalId === null;
+    const changeGoal = (standalone || s?.goalId != null) && s.goalId !== st.selectedGoalId;
+    if (changeGoal && st.layout !== 'study') selectGoal(s.goalId);
     setHash(`#s=${encodeURIComponent(id)}`);
     if (st.layout === 'study') {
+      // Publish the destination in one render. Going via selectGoal would briefly
+      // mount the map and tear down the session switcher on cross-goal jumps.
       store.setState((p) => ({
-        selectedSessionId: id, paletteOpen: false,
-        study: { ...p.study, view: 'chat', chatId: id, node: null, phase: -1 },
+        ...(changeGoal ? goalSelection(s.goalId) : {}),
+        selectedSessionId: id, paletteOpen: false, omniOpen: false,
+        ...(standalone ? { rightOpen: false } : {}),
+        study: {
+          ...p.study, view: 'chat', chatId: id, node: null, phase: -1,
+          chatSummary: s && { id, title: s.title, shortTitle: s.shortTitle, firstPrompt: s.firstPrompt, model: s.model },
+        },
       }));
+      if (changeGoal) void loadGoal();
       return;
     }
     return mountSessionChat(id);
@@ -841,13 +856,16 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     store.setState({ omniSending: true, omniError: null });
     try {
       const res = await store.fetchJson(req.path, { method: 'POST', body: JSON.stringify(req.body) });
-      updateDraft({ title: '', message: '' });
-      store.setState({ omniOpen: false });
+      // Keep the prompt visible in its starting state until we can show the new chat.
       await loadSnapshot();
       const id = res?.id ?? res?.session?.id ?? res?.sessionId;
-      toast(draft.type === 'goal' ? 'Goal created' : 'Session started');
+      if (!id || store.getState().layout !== 'study') {
+        store.setState({ omniOpen: false });
+        toast(draft.type === 'goal' ? 'Goal created' : 'Session started');
+      }
       if (draft.type === 'session' && draft.goalId != null) selectGoal(draft.goalId, { focus: 'right' });
       if (id) openChatModalForSession(id);
+      if (store.getState().draft === st.draft) updateDraft({ title: '', message: '' });
     } catch (err) {
       store.setState({ omniError: err.message });
     } finally {
@@ -1053,7 +1071,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     flowLoop: h('div', {class:'loop-slot'}),
     flowQuickBar: h('div', { class: 'flow-quick-slot' }),
     flowEmpty: h('div', { class: 'flow-empty-slot' }),
-    flowHost: h('div', { class: 'flow-host relie-dots-bg', 'aria-label': 'Orchestration Pipeline' }),
+    flowHost: h('div', { class: 'flow-host', 'aria-label': 'Orchestration Pipeline' }),
     rightHead: h('div', { class: 'side-out-head' }),
     rightOutputs: h('div', { class: 'side-out-outputs' }),
     rightActivity: h('div', { class: 'side-out-activity' }),
@@ -1399,13 +1417,15 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     actions: {
       currentGoal: () => currentGoal(),
       loadGoalHistory: async () => (await store.fetchJson('/api/goals?all=true')).goals,
+      loadSessionIndex: async () => (await store.fetchJson('/api/session-index')).sessions,
+      setLeftMode: (leftMode) => { store.setState({ leftMode }); savePrefs(); },
       mountSessionChat,
       showGoalHash: () => {
         const id = store.getState().selectedGoalId;
         setHash(id == null ? '#' : `#g=${id}`);
       },
       selectGoal: (id) => selectGoal(id),
-      openSession: (id) => openSession(id),
+      openSession,
       openOmnibar: (opts) => openOmnibar(opts),
       goalAction: (action, goal) => goalAction(action, goal),
       answer: (approval, allow, always) => answer(approval, allow, always),
@@ -1473,7 +1493,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
     if (loopSheet && changed('loopSheet', st.selectedGoalId, st.goalDetail, st.loops, st.loopBusy, st.worker, st.resuming)) renderLoopSheet();
     if (studyOn) {
-      if (changed('study', st.omniOpen, st.collapsed, st.goals, st.sessions, st.approvals, st.pins, st.goalDetail, st.selectedGoalId, st.study, st.theme, st.resuming, st.connected, st.error, st.studyCompact, st.rightOpen)) {
+      if (changed('study', st.leftMode, st.omniOpen, st.collapsed, st.goals, st.sessions, st.approvals, st.pins, st.goalDetail, st.goalLoading, st.selectedGoalId, st.study, st.theme, st.resuming, st.connected, st.error, st.studyCompact, st.rightOpen)) {
         study.render(st);
       }
       // The outputs panel is the classic right pane, moved into the study drawer while it's open.
@@ -1541,6 +1561,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     else store.setState({ selectedSessionId: next.id });
   };
 
+  // The composer type before Ctrl+J switched it to a quick chat (restored by Ctrl+K).
+  let quickChatFrom = null;
   const onKeyDown = (e) => {
     if (e.key === 'Enter' && e.target?.closest?.('button, select')) return;
     if (goalMenuOpen && e.key === 'Escape') {
@@ -1570,7 +1592,25 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
     if (ctrl && lower === 'k') {
       e.preventDefault();
-      st.omniOpen ? store.setState({ omniOpen: false }) : openOmnibar();
+      if (st.omniOpen) store.setState({ omniOpen: false });
+      // Ctrl+K keeps its own mode: a quick chat from Ctrl+J does not stick to it.
+      else if (quickChatFrom && st.draft?.type === 'chat') {
+        openOmnibar(quickChatFrom === 'session' && st.selectedGoalId != null ? { goalId: st.selectedGoalId }
+          : { type: quickChatFrom === 'session' ? 'goal' : quickChatFrom });
+      }
+      else openOmnibar();
+      if (!st.omniOpen) quickChatFrom = null;
+      return;
+    }
+    // Ctrl+J: a plain chat (no goal, no loop) for a quick question. Open as another type, it switches
+    // the composer to chat; open as a chat, it closes. `code` keeps it on J for any keyboard layout.
+    if (ctrl && !e.shiftKey && !e.altKey && (lower === 'j' || e.code === 'KeyJ')) {
+      e.preventDefault();
+      if (st.omniOpen && st.draft?.type === 'chat') store.setState({ omniOpen: false });
+      else {
+        if (st.draft?.type !== 'chat') quickChatFrom = st.draft?.type ?? 'goal';
+        openOmnibar({ type: 'chat' });
+      }
       return;
     }
     if (ctrl && key === ',') {

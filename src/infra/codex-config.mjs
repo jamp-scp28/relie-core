@@ -44,6 +44,17 @@ function readCodexCliPathFromConfig(codexHome, { existsSync = fsExistsSync, read
     const match = raw.match(/^\s*CODEX_CLI_PATH\s*=\s*(?:'([^'\r\n]+)'|"([^"\r\n]+)")/m);
     const candidate = (match?.[1] ?? match?.[2] ?? '').trim();
     if (candidate && existsSync(candidate)) return candidate;
+    // CODEX_CLI_PATH can be missing or stale (Codex Desktop rewrites config.toml and
+    // MSIX updates remove old package dirs). Other entries (notify, node_repl) also
+    // embed the package root, so try `<root>\app\resources\codex.exe` for each.
+    const roots = new Set();
+    for (const m of raw.matchAll(/([A-Za-z]:[\\/]+[^'"\r\n]*?[\\/]+OpenAI\.Codex_[^\\/'"\r\n]+)/g)) {
+      roots.add(m[1].replace(/[\\/]+/g, '\\'));
+    }
+    for (const root of [...roots].sort().reverse()) {
+      const fromRoot = join(root, 'app', 'resources', 'codex.exe');
+      if (existsSync(fromRoot)) return fromRoot;
+    }
   } catch {
     // Ignore unreadable config.toml.
   }
@@ -73,8 +84,10 @@ function findWindowsAppsCodex({ existsSync = fsExistsSync, readdirSync = fsReadd
  *  1. `RELIE_CODEX_BIN` or `CODEX_CLI_PATH` env vars
  *  2. `codex` / `codex.exe` on `PATH`
  *  3. `CODEX_CLI_PATH` inside `$CODEX_HOME/config.toml` (set by Codex Desktop)
+ *     (or any `OpenAI.Codex_*` package root referenced there, when that entry is stale)
  *  4. Latest `OpenAI.Codex_*` MSIX package under `C:\Program Files\WindowsApps` (Windows)
- *  5. Fallback `'codex'`
+ *  5. `$CODEX_HOME/.sandbox-bin/codex(.exe)` (Codex Desktop's user-space CLI copy)
+ *  6. Fallback `'codex'`
  */
 export function resolveCodexBin(
   env = process.env,
@@ -104,8 +117,16 @@ export function resolveCodexBin(
   if (fromConfig) return fromConfig;
 
   if (platform === 'win32') {
+    // Listing WindowsApps needs admin rights (EPERM for normal users), so this mostly
+    // helps elevated runs; the user-space sandbox copy below is the reliable fallback.
     const fromApps = findWindowsAppsCodex({ existsSync, readdirSync, windowsAppsDir });
     if (fromApps) return fromApps;
+  }
+
+  // Codex Desktop keeps a user-space copy of the CLI for its sandbox.
+  if (codexHome) {
+    const sandboxBin = join(codexHome, '.sandbox-bin', platform === 'win32' ? 'codex.exe' : 'codex');
+    if (existsSync(sandboxBin)) return sandboxBin;
   }
 
   return 'codex';

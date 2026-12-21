@@ -493,7 +493,7 @@ describe('web/public/components/flow.mjs', () => {
     assert.equal(typeof OrchestratorNode, 'function');
   });
 
-  it('mounts vendored React Flow with OrchestratorNode, handles, badge, progress and Background, without zoom Controls', async () => {
+  it('mounts React Flow with OrchestratorNode, handles, badge and progress, without a local grid or zoom controls', async () => {
     const host = shim.doc.createElement('div');
     shim.doc.body.appendChild(host);
     let flow;
@@ -538,7 +538,8 @@ describe('web/public/components/flow.mjs', () => {
       assert.match(batch.textContent, /Badge batch_approved/);
       assert.match(host.querySelector('[data-node-id="k-side_session"]').textContent, /Side session/);
       assert.ok(host.querySelector('.standalone'));
-      assert.ok(host.querySelector('.react-flow__background'));
+      // The shell owns the constellation, so the graph must not draw its own grid.
+      assert.equal(host.querySelector('.react-flow__background'), null);
       // Zoom controls were replaced by the floating canvas toolbar (center.mjs).
       assert.equal(host.querySelector('.react-flow__controls'), null);
       assert.equal(host.querySelector('.flow-minimap-card'), null);

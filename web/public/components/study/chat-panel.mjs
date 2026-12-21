@@ -1,5 +1,6 @@
 /** The map folds into a session switcher. Only changing session replaces the chat host. */
 import { h, mount } from '../../lib/h.mjs';
+import { reveal } from '../../lib/motion.mjs';
 import { STATE_LABEL, isWaiting, mapSummary } from '../../lib/study-model.mjs';
 import { sessionDisplayTitle } from '../../lib/goals.mjs';
 import { pad, syncMotion } from './svg.mjs';
@@ -25,7 +26,7 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
   const recent = new Map();
   let active = null, controller = null, vm, st, K, current;
   let side = 'graph', focused = false, mobileNav = false;
-  let choice = null, lastKey = null, palette = null;
+  let choice = null, lastKey = null, palette = null, navPalette = null;
 
   function close() {
     controller?.close();
@@ -40,11 +41,16 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
     defs.replaceChildren();
   }
   function show(mode) {
+    const changed = !st.rightOpen && (side !== mode || focused || mobileNav);
     side = mode;
     focused = false;
     mobileNav = mode !== 'graph';
     if (st.rightOpen) actions.toggleRightPanel();
     else draw();
+    if (changed) {
+      const returning = mode === 'graph' && doc.defaultView?.matchMedia?.('(max-width: 820px)').matches;
+      reveal(returning ? thread : nav, { x: returning || mode !== 'graph' ? 5 : -5 });
+    }
   }
   function select(b) { act('node:' + b.key); }
   function mark(b) {
@@ -105,9 +111,22 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
     return div('sc-graph-wrap', div('sc-graph', art('0 0 400 410', lines), core, children));
   }
 
+  // While a session streams, the store updates many times a second. Rebuild the switcher (with its
+  // logo and cables) only when something it shows changed, or it flickers.
+  let navSig = null;
+  function navSignature() {
+    return JSON.stringify([side, current?.key, vm.goal?.id, vm.goalLoading, mapSummary(vm.map), [...folded],
+      vm.all.map((b) => [b.key, b.name, b.state, b.wave, b.batchId, Boolean(memory.get(b.sessionId)?.draft)]),
+      vm.map.groups.map((g) => [g.key, g.name, g.desc, g.batchId]), vm.map.mainBranch?.key,
+      vm.decisions.map((d) => d.sessionId), Boolean(memory.get(vm.map.mainBranch?.sessionId)?.draft)]);
+  }
   function drawNav() {
+    const sig = navSignature();
+    if (sig === navSig && nav.childElementCount && palette === navPalette) return;
+    navSig = sig;
+    navPalette = palette;
     const offset = nav.querySelector('.sc-items')?.scrollTop;
-    const heading = mapSummary(vm.map);
+    const heading = vm.goalLoading ? 'Loading sessions…' : mapSummary(vm.map);
     const content = side === 'batch' ? sessions() : graph();
     nav.replaceChildren(div('sc-bar', small(heading),
       side === 'graph' ? button('sc-icon', 'Full map', () => act('home'), '⛶') :
@@ -134,20 +153,27 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
     const b = current;
     const g = vm.goal;
     const sid = b?.sessionId;
-    const isList = !focused && !st.rightOpen;
-    root.classList.toggle('sc-focus', focused && !st.rightOpen);
-    root.classList.toggle('sc-browse', mobileNav || st.rightOpen);
+    const isList = Boolean(g) && !focused && !st.rightOpen;
+    root.classList.toggle('sc-focus', !g || (focused && !st.rightOpen));
+    root.classList.toggle('sc-browse', Boolean(g) && (mobileNav || st.rightOpen));
     nav.hidden = !isList;
     if (isList) drawNav();
-    topic.replaceChildren(button('sc-icon sc-mobile', 'Show sessions', () => { mobileNav = true; draw(); }, '☰'),
+    topic.replaceChildren(...[
+      g && button('sc-icon sc-mobile', 'Show sessions', () => {
+        mobileNav = true;
+        draw();
+        reveal(nav, { x: -6 });
+      }, '☰'),
       div('sc-label', small([b?.wave ? 'Wave ' + pad(b.wave) : b?.kind || 'Session',
         b?.taskId && 'Task ' + b.taskId, STATE_LABEL[b?.state], b?.model].filter(Boolean).join('   /   ')),
         h('strong', { title: b?.name ?? '' }, b?.name || 'Session')),
-      button('sc-icon sc-desktop', focused ? 'Show sessions' : 'Focus conversation', () => {
+      g && button('sc-icon sc-desktop', focused ? 'Show sessions' : 'Focus conversation', () => {
         focused = !focused;
         if (st.rightOpen) actions.toggleRightPanel();
         else draw();
-      }, focused ? '↙' : '⛶'));
+        reveal(focused ? thread : nav, { x: focused ? 5 : -5, opacity: .65 });
+      }, focused ? '↙' : '⛶'),
+    ].filter(Boolean));
     const pending = vm.decisions.filter((x) => x.kind !== 'approval' &&
       (x.branchKey === b?.key || (sid && x.sessionId === sid)));
     notice.replaceChildren(...pending.map(decision));
@@ -172,7 +198,7 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
     }
     if (!body.contains(drawer)) body.insertBefore(drawer, thread);
     const id = st.study.chatId;
-    const session = st.sessions.find((s) => s.id === id);
+    const session = st.sessions.find((s) => s.id === id) ?? st.study.chatSummary;
     current = (id ? vm.all.find((b) => b.sessionId === id) : vm.findBranch(st.study.node)) ??
       (id ? { sessionId: id, key: 's:' + id, name: sessionDisplayTitle(session, { goal: vm.goal }) || id, model: session?.model } : null);
     if (current?.key !== lastKey) {
@@ -202,5 +228,7 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
     if (el) el.scrollIntoView({ block: 'nearest' });
     else void controller?.refresh({ force: true });
   }
-  return { root, render, suspend, handleKey, show, recent, revealDecision };
+  /** Redraw the switcher art on the next render (e.g. once the logo is available locally). */
+  function refreshArt() { navSig = null; }
+  return { root, thread, nav, render, suspend, handleKey, show, recent, revealDecision, refreshArt };
 }

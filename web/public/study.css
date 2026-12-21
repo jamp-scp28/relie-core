@@ -42,17 +42,37 @@
 }
 
 .study-root {
+  --drawer-w: clamp(330px, 28vw, 430px);
+  --reading-shade: linear-gradient(100deg, color-mix(in srgb, var(--study-bg) 70%, transparent) 24%,
+    color-mix(in srgb, var(--study-bg) 82%, transparent) 54%);
+  --drawer-shade: linear-gradient(to left, color-mix(in srgb, var(--study-bg) 76%, transparent) var(--drawer-w),
+    transparent calc(var(--drawer-w) + 100px));
+  --study-sky: var(--sky);
   position: fixed;
   inset: 0;
   display: flex;
   flex-direction: column;
-  background: var(--study-bg);
+  background: var(--sky);
   color: var(--study-ink);
   font-family: "DM Sans", var(--font-sans);
 }
 
+/* Shade the whole field so the drawer has no abrupt cutoff at the loop bar.
+   Chat moves the drawer into the session list and uses the reading shade. */
+.study-root::before, .study-root::after {
+  content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; opacity: 0;
+  transition: opacity var(--ease-surface);
+}
+.study-root::before { background: var(--reading-shade); }
+.study-root::after { background: var(--drawer-shade); }
+.study-root.drawer-open.on-map:not(.is-composing, .has-sheet) { --study-sky: var(--drawer-shade), var(--sky); }
+.study-root.drawer-open.on-map:not(.is-composing, .has-sheet)::after { opacity: 1; }
+.study-root:not(.is-composing):is(.has-sheet, :not(.on-map)) {
+  --study-sky: var(--reading-shade), var(--sky);
+}
+.study-root:not(.is-composing):is(.has-sheet, :not(.on-map))::before { opacity: 1; }
+
 .study-main { flex: 1; min-width: 0; min-height: 0; display: flex; }
-.study-root { --drawer-w: clamp(330px, 28vw, 430px); }
 .study-drawer {
   display: none;
   flex-direction: column;
@@ -63,7 +83,6 @@
   height: 100%;
   padding: 0;
   border-left: 1px solid var(--study-rule);
-  background: var(--study-bg);
   overflow: hidden;
   z-index: 4;
 }
@@ -100,7 +119,8 @@
   z-index: 2;
   flex: none;
   padding: 14px 20px 14px 22px;
-  background: var(--study-bg);
+  background: var(--study-sky);
+  background-attachment: fixed;
   border-bottom: 1px solid var(--study-rule);
 }
 .study-root .study-drawer .side-out-head-row { align-items: center; gap: 12px; }
@@ -279,7 +299,8 @@
    state mark sitting on it. The selected goal gets a ring and a short line reaching its name. */
 .study-goals {
   width: clamp(236px, 19vw, 312px); flex: none; display: flex; flex-direction: column; position: relative;
-  background: transparent; z-index: 2;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--study-bg) 55%, transparent) 55%, transparent);
+  z-index: 2;
 }
 .study-goals button, .study-heading {
   font: inherit; color: inherit; text-align: left; border: 0; padding: 0;
@@ -287,13 +308,24 @@
 }
 .study-goals button:focus-visible, .study-heading:focus-visible { outline: 1px dashed var(--study-ice); outline-offset: 2px; }
 .sg-head, .sg-group, .sg-row, .sg-link { display: flex; align-items: center; }
-.sg-head { gap: 2px; padding: 28px 12px 14px 28px; }
+.study-goals .sg-switch { margin: 22px 14px 0 22px; }
+.study-goals .sg-switch button { flex: 1; text-align: center; height: 30px; padding: 0 4px; }
+.sg-head { gap: 2px; padding: 8px 12px 4px 28px; }
 .sg-title {
   flex: 1; display: flex; gap: 8px; align-items: baseline; color: var(--study-muted);
-  font: 13px/1 "DM Mono", var(--font-mono); letter-spacing: .14em; text-transform: uppercase;
+  font: 11px/1 "DM Mono", var(--font-mono); letter-spacing: .08em; text-transform: uppercase;
 }
 .sg-count::before { content: "/"; margin-right: 8px; color: var(--study-dim); }
 .sg-count { color: var(--study-sub); }
+.sg-sources:not([hidden]) { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 10px 8px 24px; }
+.sg-sources button {
+  padding: 4px 10px; border: 1px solid var(--study-rule); border-radius: 16px;
+  font: 500 12px/16px "DM Sans", var(--font-sans); color: var(--study-sub);
+}
+.sg-sources button:hover, .sg-sources button[aria-pressed="true"] {
+  background: var(--color-azure-soft); color: var(--study-ice); border-color: currentColor;
+}
+.sg-sources button[aria-pressed="true"]::before { content: "✓ "; }
 .study-goals :is(.sg-tool,.sg-pin) { display: grid; place-items: center; flex: none; width: 30px; height: 30px; color: var(--study-muted); border-radius: 50%; }
 .sg-filter { position: relative; }
 .sg-filter .sg-tool[aria-expanded="true"] { color: var(--study-ice); background: var(--study-hover); }
@@ -347,6 +379,14 @@
 .sg-row:only-of-type::before { display: none; }
 .study-goals .sg-link { flex: 1; align-self: stretch; padding: 9px 0 9px 52px; font-size: 14px; line-height: 1.35; min-height: 42px; }
 .sg-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; transition: color .15s; }
+.sg-session .sg-link { flex-direction: column; align-items: stretch; gap: 4px; }
+.sg-meta {
+  display: flex; align-items: baseline; gap: 6px; color: var(--study-muted); font-size: 11.5px;
+  white-space: nowrap; text-transform: capitalize;
+}
+.sg-meta span + span { min-width: 0; overflow: hidden; text-overflow: ellipsis; text-transform: none; }
+.sg-meta time { margin-left: auto; font: 11px "DM Mono", var(--font-mono); text-transform: none; }
+.study-goals .sg-more { margin: 8px 0 8px var(--rail); font-size: 13px; color: var(--study-ice); }
 .sg-row:hover .sg-name { color: var(--study-ink); }
 .sg-row.is-selected { color: var(--study-ink); }
 .sg-row.is-selected .sg-name { font-weight: 700; }
@@ -368,7 +408,7 @@
 .sg-row:is([data-state="running"],[data-state="blocked"],[data-state="review"]) .sg-name {
   color: color-mix(in srgb, var(--signal) 62%, var(--study-ink));
 }
-.sg-row[data-state="blocked"] .sg-link::before {
+.sg-row:is([data-state="blocked"],[data-state="review"]) .sg-link::before {
   content: ""; position: absolute; z-index: -1; inset: 3px 0 3px calc(var(--rail) - 14px);
   background: linear-gradient(90deg, color-mix(in srgb, var(--signal) 12%, transparent), transparent);
   border-radius: 12px; will-change: opacity; animation: sg-alert 5.2s ease-in-out infinite;
@@ -453,6 +493,7 @@
 .study-heading:hover strong { color: var(--study-ice); }
 .study-root:not(.on-map) .study-drawer .loop-panel { display: none; }
 .study-toolbar-row { display: flex; justify-content: flex-end; flex-wrap: wrap; align-items: center; gap: 8px; }
+.study-controls { display: contents; }
 .study-toolbar-sep { width: 1px; height: 22px; background: var(--color-line); margin: 0 4px; }
 .study-views { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--color-line); border-radius: var(--radius-md, 8px); }
 .study-views button {
@@ -463,6 +504,26 @@
 .study-views button.on { color: var(--color-azure-text); background: var(--color-azure-soft); }
 .study-views button:disabled { opacity: .4; cursor: default; }
 .study-views button:focus-visible { outline: 1px solid var(--study-ice); outline-offset: -1px; }
+/* Both switches share one moving highlight. Keep the normal button fills when
+   the narrow sidebar can wrap onto two lines. */
+@supports selector(:has(*)) {
+  .study-views { position: relative; isolation: isolate; }
+  .study-toolbar .study-views { display: inline-grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
+  .study-views button { transition: color var(--ease-state); }
+  .study-views button.on { background: transparent; }
+  .study-views::before {
+    content: ""; position: absolute; inset: 2px auto 2px 2px; z-index: -1;
+    width: calc((100% - 8px) / 3); border-radius: 6px; background: var(--color-azure-soft);
+    transition: transform var(--ease-surface);
+  }
+  .sg-switch::before { width: calc((100% - 6px) / 2); }
+  .study-views:has(> :nth-child(2).on)::before { transform: translateX(calc(100% + 2px)); }
+  .study-views:has(> :nth-child(3).on)::before { transform: translateX(calc(200% + 4px)); }
+  @media (max-width: 680px) {
+    .sg-switch::before { content: none; }
+    .sg-switch button.on { background: var(--color-azure-soft); }
+  }
+}
 .study-chip {
   display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px;
   font: 600 13px/1 "DM Sans", var(--font-sans); color: var(--color-muted);
@@ -480,24 +541,49 @@
 .study-main { position: relative; }
 .study-frame { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .study-page { position: absolute; inset: 0; }
+.study-loading {
+  height: 100%; display: grid; place-items: center; font-size: 14px; color: var(--study-muted);
+}
 .study-art {
   position: absolute; inset: 0;
   /* Soft top and bottom edges instead of a hard cut when the drawing is panned. */
   mask-image: linear-gradient(transparent, #000 28px, #000 calc(100% - 28px), transparent);
 }
-.study-page.arrive { animation: study-open 0.24s ease-out; }
 .study-root.can-pan .study-art { cursor: grab; touch-action: none; }
 .study-root.is-panning .study-art, .study-root.is-panning .study-art [data-do] { cursor: grabbing; }
 .study-recenter {
-  position: absolute; top: 8px; left: 2.4%; height: 28px; padding: 0 12px; cursor: pointer;
-  font: 11px "DM Mono", var(--font-mono); letter-spacing: .1em; text-transform: uppercase;
-  color: var(--study-ice); background: transparent; border: 1px solid var(--study-sep); border-radius: 14px;
+  position: absolute; right: 2.4%; bottom: 14px; z-index: 2;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-width: 34px; height: 34px; padding: 0 9px; box-sizing: border-box; cursor: pointer;
+  color: var(--study-ice); border: 1px solid var(--study-sep); border-radius: 999px;
+  background: color-mix(in srgb, var(--study-panel) 88%, transparent); backdrop-filter: blur(6px);
+  box-shadow: 0 8px 22px -14px rgba(0, 0, 0, .7);
+  transition: border-color .18s ease, background-color .18s ease, transform .18s ease, box-shadow .18s ease;
+  animation: study-recenter-in .22s ease-out;
 }
-.study-recenter:hover { border-color: var(--study-ice); }
+.study-recenter svg { flex: none; transition: transform .25s ease; }
+.study-recenter-zoom { font: 11px/1 "DM Mono", var(--font-mono); letter-spacing: .04em; color: var(--study-sub); }
+.study-recenter-zoom:empty { display: none; }
+.study-recenter:hover, .study-recenter:focus-visible {
+  border-color: var(--study-ice); background: color-mix(in srgb, var(--study-panel) 78%, var(--study-ice));
+  box-shadow: 0 10px 24px -14px color-mix(in srgb, var(--study-ice) 60%, rgba(0, 0, 0, .7));
+}
+.study-recenter:hover svg, .study-recenter:focus-visible svg { transform: scale(.86); }
+.study-recenter:active { transform: scale(.94); }
+.study-recenter:focus-visible { outline: 1px dashed var(--study-ice); outline-offset: 3px; }
+@keyframes study-recenter-in { from { opacity: 0; transform: scale(.85); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .study-recenter { animation: none; } }
 .study-recenter[hidden] { display: none; }
 
 .study-art svg { width: 100%; height: 100%; display: block; }
-:is(.study-art, .study-loopbar) svg text { user-select: none; white-space: pre; }
+:is(.study-art, .study-loopbar) svg text {
+  user-select: none; white-space: pre;
+  /* Keep stars clear of labels even when the drawing is panned over them. */
+  paint-order: stroke fill;
+  stroke: color-mix(in srgb, var(--study-bg) 75%, transparent);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
 :is(.study-art, .study-loopbar) [data-do] { cursor: pointer; outline: none; }
 :is(.study-art, .study-loopbar) [data-do] .hover { opacity: 0; transition: opacity 0.15s; }
 :is(.study-art, .study-loopbar) [data-do]:is(:hover, :focus-visible) .hover { opacity: 1; }
@@ -507,7 +593,6 @@
 :is(.study-art, .study-loopbar) .flux { shape-rendering: optimizeSpeed; animation: study-flow 4s linear infinite; }
 :is(.study-art, .study-loopbar) .spin { transform-box: fill-box; transform-origin: center; will-change: transform; animation: study-spin 1.2s linear infinite; }
 
-@keyframes study-open { 0% { opacity: 0.36; transform: translateY(3px); } 100% { opacity: 1; transform: none; } }
 @keyframes study-flow { to { stroke-dashoffset: -150; } }
 @keyframes study-spin { to { transform: rotate(360deg); } }
 .study-ribbon { transform-origin: 0 0; will-change: transform; animation: study-spin 72s linear infinite; }
@@ -545,6 +630,7 @@
 .sc-host, .sc-label { flex: 1; min-width: 0; }
 .study-chat :is(.sc-icon,.sc-row,.sc-twig,.sc-core) {
   color: inherit; font: inherit; background: transparent; padding: 0; border: none; text-align: left;
+  transition: color var(--ease-state), background-color var(--ease-state);
 }
 .study-chat :is(.sc-row,.sc-twig,.sc-icon):hover { background: var(--color-azure-soft); }
 .study-chat :is(.sc-icon,.sc-row,.sc-twig,.sc-core):focus-visible {
@@ -594,7 +680,7 @@
 
 /* Retain the shared transcript, live activity, Markdown, queue and completions. */
 .sc-host .chat-modal-root { gap: 8px; overflow-y: auto; }
-.sc-host .chat-modal-transcript { padding: 2.4vh 10px 0 0; min-height: 96px; }
+.sc-host .chat-modal-transcript { padding: 2.4vh 10px 8px 0; min-height: 96px; }
 .sc-host .chat-modal-turns { gap: clamp(14px, 2vh, 24px); }
 .sc-host .chat-bubble {
   --turn: var(--study-ice);
@@ -625,7 +711,11 @@
   overflow: auto; max-height: 30vh; flex: none;
 }
 .sc-host .chat-modal-reply { display: grid; grid-template-columns: 1fr auto auto; gap: 5px 10px; padding: 10px 14px; border: 1px solid var(--study-sep); border-radius: var(--radius-lg); background: var(--study-panel); }
-.sc-host .chat-modal-reply:focus-within { border-color: var(--study-ice); }
+.sc-host .chat-modal-reply { transition: border-color var(--ease-state), box-shadow var(--ease-surface); }
+.sc-host .chat-modal-reply:focus-within {
+  border-color: var(--study-ice);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--study-ice) 8%, transparent);
+}
 .sc-host .chat-modal-input { grid-column: 1/-1; grid-row: 1; color: var(--study-ink); background: none; padding: 0; height: 36px; font: inherit; border: 0; box-shadow: none; width: 100%; }
 .sc-host .chat-modal-reply::before { content: "Shift + Enter for a new line"; color: var(--study-muted); font-size: 12px; }
 .sc-host .chat-modal-send { background: var(--color-azure); }
@@ -647,28 +737,216 @@
 /* Reuse the live composer and its draft in the workspace, styled in Study's editorial language. */
 .study-compose, .is-composing .study-main { display: none; }
 .is-composing .study-compose {
-  display: block;
+  /* A launch pad, not a form: the composer is centred in the workspace under a soft glow. */
+  display: flex;
+  flex-direction: column;
   overflow-y: auto;
   overflow-x: hidden;
   min-height: 0;
   flex: 1;
-  padding: clamp(28px, 7vh, 88px) 2.4vw 48px;
+  padding: clamp(24px, 5vh, 64px) 2.4vw clamp(24px, 6vh, 72px);
+  background:
+    radial-gradient(ellipse 58% 44% at 50% 18%, color-mix(in srgb, var(--study-ice) calc(9% * var(--study-glow-alpha)), transparent), transparent 72%),
+    radial-gradient(ellipse 46% 32% at 50% 104%, color-mix(in srgb, var(--study-paused) calc(7% * var(--study-glow-alpha)), transparent), transparent 70%);
   scrollbar-width: thin;
   scrollbar-color: var(--study-rule) transparent;
 }
+/* Auto block margins centre it vertically yet still scroll from the top when it outgrows the pane. */
+.study-compose > * { width: 100%; margin-block: auto; flex: none; }
 .study-compose .omni-inline { width: 100%; }
 .study-compose .omnibar {
-  width: min(760px, 100%);
+  width: min(900px, 100%);
   max-height: none;
   margin: 0 auto;
-  gap: 16px;
+  gap: 18px;
   padding: 0;
   background: none;
   box-shadow: none;
   border: 0;
   border-radius: 0;
   overflow: visible;
-  animation: study-open 0.2s ease-out;
+}
+.study-compose .omni-head { display: none; }
+
+/* Hero: the Relie mark breathing inside an orbit, then what you are about to start. */
+.study-compose .omni-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 22px;
+  margin-bottom: 8px;
+  text-align: center;
+}
+.omni-hero-mark {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 96px;
+  height: 96px;
+  animation: omni-rise var(--ease-surface) backwards;
+}
+.omni-hero-halo {
+  position: absolute;
+  inset: -46px;
+  border-radius: 50%;
+  background: radial-gradient(circle, color-mix(in srgb, var(--study-ice) 30%, transparent) 0%, color-mix(in srgb, var(--study-ice) 8%, transparent) 38%, transparent 64%);
+  opacity: calc(.55 + .45 * var(--study-glow-alpha));
+  animation: omni-breathe 5s ease-in-out infinite;
+  pointer-events: none;
+}
+.omni-hero-orbit {
+  position: absolute;
+  inset: -8px;
+  border-radius: 50%;
+  background: conic-gradient(from 0deg, transparent 0 62%, color-mix(in srgb, var(--study-ice) 70%, transparent) 96%, var(--study-ice) 100%);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 1.5px), #000 calc(100% - 1px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 1.5px), #000 calc(100% - 1px));
+  animation: omni-orbit 7s linear infinite;
+  pointer-events: none;
+}
+.omni-hero-orbit::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--study-ice) 14%, transparent);
+}
+.omni-hero-logo {
+  position: relative;
+  width: 76px;
+  height: 76px;
+  filter: drop-shadow(0 10px 24px color-mix(in srgb, var(--study-ice) 28%, transparent));
+}
+.omnibar.is-sending .omni-hero-orbit { animation-duration: 1s; }
+.omnibar.is-sending .omni-hero-halo { animation-duration: 1.2s; }
+.omni-hero-text { animation: omni-rise var(--ease-surface) 20ms backwards; }
+.omni-eyebrow {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 4px 0;
+  margin-bottom: 12px;
+  font: 11px/1.2 "DM Mono", var(--font-mono);
+  letter-spacing: .16em;
+  text-transform: uppercase;
+  color: var(--study-muted);
+}
+.omni-eyebrow > span + span::before { content: "·"; margin: 0 10px; color: var(--study-dim); }
+.omni-eyebrow .omni-eyebrow-lead { color: var(--study-ice); }
+.omni-draft-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 12px;
+  padding: 3px 6px 3px 9px;
+  border-radius: 999px;
+  font: inherit;
+  letter-spacing: .1em;
+  font-size: 10px;
+  text-transform: inherit;
+  color: var(--study-amber);
+  background: color-mix(in srgb, var(--study-amber) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--study-amber) 28%, transparent);
+  cursor: pointer;
+  transition: background-color .15s, border-color .15s;
+}
+.omni-draft-chip:hover { background: color-mix(in srgb, var(--study-amber) 18%, transparent); border-color: var(--study-amber); }
+.omni-draft-x { font-size: 13px; line-height: 1; opacity: .7; }
+.omni-draft-chip:hover .omni-draft-x { opacity: 1; }
+.omni-hero-title {
+  margin: 0 auto;
+  max-width: 22ch;
+  font: 700 clamp(28px, 2.7vw, 42px)/1.1 "DM Sans", var(--font-sans);
+  letter-spacing: -.04em;
+  color: var(--study-ink);
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.omni-hero-line {
+  margin: 12px auto 0;
+  max-width: 54ch;
+  font: 15.5px/1.55 "DM Sans", var(--font-sans);
+  color: var(--study-sub);
+  text-wrap: pretty;
+}
+
+/* The card: title (goals), prompt, completions, and a tray with settings + the action. */
+.study-compose .omni-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  background: color-mix(in srgb, var(--study-panel) 88%, var(--study-bg));
+  border: 1px solid var(--study-rule);
+  border-radius: 18px;
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--study-ink) 5%, transparent),
+    0 34px 80px -44px rgba(0, 0, 0, .65);
+  transition: border-color .2s, box-shadow .25s;
+  animation: omni-rise var(--ease-surface) 35ms backwards;
+}
+.study-compose .omni-card:focus-within {
+  border-color: color-mix(in srgb, var(--study-ice) 55%, var(--study-rule));
+  box-shadow:
+    0 0 0 4px color-mix(in srgb, var(--study-ice) 9%, transparent),
+    0 34px 90px -40px color-mix(in srgb, var(--study-ice) 38%, transparent);
+}
+.study-compose .omni-completions { padding: 0 12px 10px; }
+.study-compose .omni-tray {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 12px 12px 16px;
+  border-top: 1px solid color-mix(in srgb, var(--study-rule) 70%, transparent);
+}
+.study-compose .omni-tray .omni-chips { flex: 1 1 320px; min-width: 0; }
+.study-compose .omni-hints { display: block; animation: omni-rise var(--ease-surface) 55ms backwards; }
+.omni-hints-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px 18px;
+  font: 11.5px/1.3 "DM Mono", var(--font-mono);
+  color: var(--study-dim);
+}
+.omni-hint { display: inline-flex; align-items: center; gap: 7px; }
+.omni-hint-close {
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  transition: color .15s;
+}
+.omni-hint-close:hover { color: var(--study-ink); }
+.omni-hint-close:hover kbd { color: var(--study-ink); border-color: var(--study-sep); }
+.omni-hint kbd {
+  font: 10.5px/1 "DM Mono", var(--font-mono);
+  padding: 3px 6px;
+  border-radius: 5px;
+  color: var(--study-muted);
+  background: color-mix(in srgb, var(--study-panel) 80%, transparent);
+  border: 1px solid var(--study-rule);
+  border-bottom-width: 2px;
+}
+@keyframes omni-rise { from { opacity: 0; transform: translateY(6px); } }
+@media (prefers-reduced-motion: no-preference) {
+  .study-sheet .modal-inline, .sg-search-row, .sg-menu { animation: omni-rise var(--ease-surface); }
+  .study-drawer { animation: drawer-in var(--ease-surface); }
+  .is-chat .study-drawer { --from-edge: -8px; }
+  @keyframes drawer-in { from { opacity: .3; translate: var(--from-edge, 8px) 0; } }
+}
+@keyframes omni-breathe { 0%, 100% { transform: scale(.92); opacity: .75; } 50% { transform: scale(1.06); opacity: 1; } }
+@keyframes omni-orbit { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .study-root::before, .study-root::after, .study-root *, .study-root *::before, .study-root *::after {
+    animation: none !important;
+    transition: none !important;
+    will-change: auto !important;
+  }
+  .sg-sweep::before { display: none; }
 }
 .study-compose .omni-head-row {
   align-items: baseline;
@@ -697,20 +975,21 @@
   color: var(--study-muted);
   white-space: nowrap;
 }
-.study-compose .omni-chips { gap: 8px; }
-.study-compose .omni-chip-row { gap: 8px; }
+.study-compose .omni-chips { gap: 5px; }
+.study-compose .omni-chip-row { gap: 5px; }
 .study-compose .omni-chip {
   max-width: 100%;
-  gap: 7px;
-  padding: 6px 11px;
-  background: color-mix(in srgb, var(--study-panel) 72%, transparent);
-  border: 1px solid var(--study-rule);
+  gap: 5px;
+  padding: 5px 9px;
+  background: color-mix(in srgb, var(--study-bg) 45%, transparent);
+  border: 1px solid color-mix(in srgb, var(--study-rule) 80%, transparent);
   border-radius: 999px;
   color: var(--study-ink);
-  font: 13px/1.2 "DM Sans", var(--font-sans);
+  font: 12.5px/1.2 "DM Sans", var(--font-sans);
   cursor: pointer;
   transition: border-color .15s, background-color .15s, color .15s;
 }
+.study-compose .omni-chip.is-disabled { opacity: .55; }
 .study-compose .omni-chip:hover:not(.is-disabled) {
   background: var(--study-hover);
   border-color: var(--study-ice);
@@ -732,14 +1011,21 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* The hotkey stays in the tooltip and slides in on hover, so the tray reads as settings, not a cheat sheet. */
 .study-compose .omni-chip kbd {
+  max-width: 0;
+  margin-left: -6px;
+  overflow: hidden;
+  opacity: 0;
   font: 10px/1 "DM Mono", var(--font-mono);
   color: var(--study-dim);
   background: transparent;
   border: 0;
   padding: 0;
-  margin-left: 2px;
+  white-space: nowrap;
+  transition: max-width .2s ease, opacity .2s ease, margin .2s ease;
 }
+.study-compose .omni-chip:hover kbd { max-width: 64px; margin-left: 0; opacity: 1; }
 .study-compose .omni-attach:not([hidden]) {
   display: flex;
   align-items: center;
@@ -764,39 +1050,38 @@
 }
 .study-compose .omni-parent:focus { border-color: var(--study-ice); }
 .study-compose .omni-title {
-  padding: 8px 2px 10px;
-  font: 700 19px/1.3 "DM Sans", var(--font-sans);
+  padding: 20px 24px 4px;
+  font: 700 20px/1.3 "DM Sans", var(--font-sans);
   letter-spacing: -.02em;
   color: var(--study-ink);
   background: transparent;
   border: 0;
-  border-bottom: 1px solid var(--study-rule);
-  border-radius: 0;
+  border-radius: 18px 18px 0 0;
   caret-color: var(--study-ice);
 }
 .study-compose .omni-title::placeholder {
   color: var(--study-dim);
   font-weight: 400;
 }
+/* Borderless inside the card; grows with the text (field-sizing) between a roomy minimum and a cap. */
 .study-compose .omni-message {
-  min-height: clamp(160px, 24vh, 260px);
-  max-height: 48vh;
-  padding: 16px 18px;
-  font: 15.5px/1.6 "DM Sans", var(--font-sans);
+  field-sizing: content;
+  min-height: clamp(130px, 20vh, 220px);
+  max-height: 46vh;
+  padding: 20px 24px 14px;
+  font: 16.5px/1.6 "DM Sans", var(--font-sans);
   color: var(--study-ink);
-  background: color-mix(in srgb, var(--study-panel) 76%, var(--study-bg));
-  border: 1px solid var(--study-rule);
-  border-radius: 12px;
+  background: transparent;
+  border: 0;
+  border-radius: 18px 18px 0 0;
+  resize: none;
   caret-color: var(--study-ice);
   scrollbar-width: thin;
   scrollbar-color: var(--study-rule) transparent;
 }
+.study-compose .omni-title:not([style*="none"]) + .omni-message { padding-top: 8px; border-radius: 0; }
 .study-compose .omni-message::placeholder { color: var(--study-dim); }
-.study-compose .omni-title:focus { border-bottom-color: var(--study-ice); box-shadow: none; }
-.study-compose .omni-message:focus {
-  border-color: var(--study-ice);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--study-ice) 12%, transparent);
-}
+.study-compose :is(.omni-title, .omni-message):focus { border: 0; box-shadow: none; }
 .study-compose .omni-completions-panel {
   background: var(--study-panel);
   border: 1px solid var(--study-rule);
@@ -832,15 +1117,16 @@
 .study-compose .omni-error {
   font: 13px/1.4 "DM Sans", var(--font-sans);
   color: var(--study-coral);
+  text-align: center;
 }
-.study-compose .omni-foot { width: 100%; }
-.study-compose .omni-foot-row { width: 100%; gap: 10px; padding-top: 2px; }
+.study-compose .omni-foot { flex: none; margin-left: auto; }
+.study-compose .omni-foot-row { gap: 6px; flex-wrap: nowrap; justify-content: flex-end; }
 .study-compose .omni-foot-row .btn {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 36px;
-  padding: 0 16px;
+  height: 38px;
+  padding: 0 14px;
   border-radius: 999px;
   font: 600 13.5px/1 "DM Sans", var(--font-sans);
   color: var(--study-sub);
@@ -854,17 +1140,35 @@
   background: var(--study-hover);
   border-color: var(--study-sep);
 }
+/* Inline: close and clear moved to the hint line and the draft pill, so the tray is settings + one action. */
+.study-compose .omni-foot-row .btn:is(.omni-btn-close, .omni-btn-clear) { display: none; }
+.study-compose .omni-foot-row .btn:is(.omni-btn-close, .omni-btn-clear) {
+  padding: 0 12px;
+  border-color: transparent;
+  color: var(--study-muted);
+}
+.study-compose .omni-foot-row .btn:is(.omni-btn-close, .omni-btn-clear):hover {
+  color: var(--study-ink);
+  background: var(--study-hover);
+}
 .study-compose .omni-foot-row .btn.btn-primary {
+  padding: 0 18px 0 20px;
   color: var(--study-bg);
-  background: var(--study-ice);
-  border-color: var(--study-ice);
+  background: linear-gradient(135deg, var(--study-ice), color-mix(in srgb, var(--study-ice) 72%, var(--study-paused)));
+  border-color: transparent;
   font-weight: 700;
+  box-shadow: 0 10px 26px -12px color-mix(in srgb, var(--study-ice) 80%, transparent);
+  transition: transform .15s, box-shadow .2s, filter .15s;
 }
 .study-compose .omni-foot-row .btn.btn-primary:hover {
-  filter: brightness(1.06);
-  background: var(--study-ice);
-  border-color: var(--study-ice);
+  filter: brightness(1.07);
+  transform: translateY(-1px);
+  background: linear-gradient(135deg, var(--study-ice), color-mix(in srgb, var(--study-ice) 72%, var(--study-paused)));
+  border-color: transparent;
+  box-shadow: 0 14px 32px -12px color-mix(in srgb, var(--study-ice) 90%, transparent);
 }
+.study-compose .omni-foot-row .btn.btn-primary:active { transform: none; }
+.omnibar.is-sending .omni-foot-row .btn.btn-primary { opacity: .8; pointer-events: none; }
 .study-compose .omni-foot-row .btn.btn-primary kbd {
   color: color-mix(in srgb, var(--study-bg) 72%, transparent);
 }
@@ -874,15 +1178,6 @@
   background: transparent;
   border: 0;
   padding: 0;
-}
-.study-compose .omni-foot-row .btn:nth-child(3) {
-  margin-left: auto;
-  border-color: transparent;
-  color: var(--study-muted);
-}
-.study-compose .omni-foot-row .btn:nth-child(3):hover {
-  color: var(--study-ink);
-  border-color: var(--study-rule);
 }
 .study-compose .omni-matches {
   margin-top: 6px;
@@ -939,6 +1234,7 @@
 .omni-parent { min-width: 0; flex: 1; padding: 8px; }
 @media (max-width: 960px) {
   .study-goals { width: 206px; }
+  .study-goals .sg-switch, .sg-sources:not([hidden]) { margin-inline: 12px 6px; }
   .sg-head { padding-inline: 14px 6px; }
   .sg-count { display: none; }
   .study-goals .sg-link { font-size: 13px; }
@@ -948,7 +1244,11 @@
 }
 @media (max-width: 680px) {
   .study-goals { width: 30vw; }
-  .sg-head { position: relative; padding: 14px 4px 10px 12px; flex-wrap: wrap; }
+  .study-goals .sg-switch { margin: 10px 4px 0 8px; flex-wrap: wrap; }
+  .study-goals .sg-switch button { flex-basis: 62px; font-size: 12px; }
+  .sg-sources:not([hidden]) { margin-inline: 8px 0; gap: 4px; }
+  .sg-sources button { padding-inline: 6px; }
+  .sg-head { position: relative; padding: 6px 4px 6px 12px; flex-wrap: wrap; }
   .sg-filter { position: static; }
   .sg-menu { right: auto; left: 8px; top: 100%; width: 150px; }
   .study-goals .sg-reset:not([hidden]) { margin-left: 8px; }
@@ -958,6 +1258,9 @@
   .study-goals .sg-link { padding: 6px 0 6px 30px; }
   .sg-row.is-selected::after { display: none; }
   .sg-name { -webkit-line-clamp: 3; }
+  .sg-meta { flex-wrap: wrap; gap: 2px 4px; font-size: 11px; }
+  .sg-meta span + span { order: 1; flex-basis: 100%; }
+  .sg-search-row:not([hidden]) { padding-inline: 8px 4px; }
   .sg-foot { flex-wrap: wrap; padding: 8px 6px; }
   .sg-tools { margin-left: 0; flex-wrap: wrap; }
   .study-toolbar { padding: 10px; }
@@ -966,6 +1269,13 @@
   .study-toolbar-row { gap: 4px; }
   .study-chat { padding-inline: 10px; }
   .study-compose .omni-head .chip { display: none; }
+  .study-compose .omni-hero { gap: 16px; }
+  .omni-hero-mark { width: 68px; height: 68px; }
+  .omni-hero-logo { width: 54px; height: 54px; }
+  .omni-hero-line { font-size: 14px; }
+  .study-compose .omni-hint:not(.omni-hint-close) { display: none; }
+  .study-compose .omni-foot, .study-compose .omni-foot-row { width: 100%; }
+  .study-compose .omni-foot-row .btn.btn-primary { flex: 1; justify-content: center; }
   .study-root.drawer-open:not(.is-chat) .study-frame { display: none; }
   .study-root.drawer-open:not(.is-chat) .study-drawer { width: 100%; }
 }
@@ -1133,3 +1443,72 @@
   border-radius: 8px; background: color-mix(in srgb, var(--study-panel) 94%, var(--study-bg));
 }
 .study-dock.is-collapsed { width: auto; }
+
+/* A stopped loop: one resume capsule instead of a card. Anchored, it hangs from the summit of the
+   step it stopped on (a tether and a pulsing dot join them); without a loop step on screen it sits in
+   the "Needs you" column. Amber = the loop waits for input, coral = it failed. */
+.study-dock.is-slim { width: auto; }
+.study-resume {
+  --tone: var(--study-amber);
+  display: inline-flex; align-items: center; gap: 10px; padding: 5px 16px 5px 5px;
+  border: 1px solid color-mix(in srgb, var(--tone) 42%, var(--study-rule)); border-radius: 999px;
+  background: color-mix(in srgb, var(--study-panel) 92%, var(--tone));
+  color: var(--study-ink); cursor: pointer; text-align: left; white-space: nowrap;
+  box-shadow: 0 10px 26px -14px color-mix(in srgb, var(--tone) 70%, rgba(0, 0, 0, .6)), inset 0 1px 0 rgba(255, 255, 255, .05);
+  transition: transform .18s ease, border-color .18s ease, box-shadow .18s ease, background-color .18s ease;
+}
+:is(.study-resume, .study-loopstop).is-blocked { --tone: var(--study-coral); }
+.study-resume:hover, .study-resume:focus-visible {
+  transform: translateY(-2px); border-color: var(--tone);
+  background: color-mix(in srgb, var(--study-panel) 84%, var(--tone));
+  box-shadow: 0 14px 30px -14px color-mix(in srgb, var(--tone) 85%, rgba(0, 0, 0, .6)), 0 0 0 3px color-mix(in srgb, var(--tone) 16%, transparent);
+}
+.study-resume:active { transform: translateY(0); }
+.study-resume:focus-visible { outline: none; }
+.study-resume-icon {
+  position: relative; flex: none; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%;
+  color: var(--study-bg); background: var(--tone); padding-left: 2px; box-sizing: border-box;
+}
+.study-resume-icon::before, .study-resume-icon::after {
+  content: ""; position: absolute; inset: 0; border-radius: 50%; border: 1.5px solid var(--tone);
+  pointer-events: none; will-change: transform, opacity; animation: study-resume-ping 2.6s cubic-bezier(.2, .6, .3, 1) infinite;
+}
+.study-resume-icon::after { animation-delay: 1.3s; }
+.study-resume-text { display: flex; flex-direction: column; gap: 0; line-height: 1.2; }
+.study-resume-text strong { font-size: 13px; font-weight: 600; color: color-mix(in srgb, var(--tone) 55%, var(--study-ink)); }
+.study-resume-text small { font: 10px/1.3 "DM Mono", var(--font-mono); letter-spacing: .12em; text-transform: uppercase; color: var(--study-muted); transition: color .18s; }
+.study-resume:is(:hover, :focus-visible) .study-resume-text small { color: var(--tone); }
+
+/* The loop bar draws in one box so the capsule's % position follows the SVG's scale. */
+.study-loopbar { position: relative; z-index: 4; }
+.study-loopstage { position: relative; width: min(100%, 1440px); }
+.study-loopdraw svg { width: 100%; }
+/* left/top (set inline) are the summit; the dot sits on it, the tether rises to the capsule. */
+.study-loopstop {
+  --tone: var(--study-amber);
+  position: absolute; display: flex; flex-direction: column; align-items: center;
+  transform: translate(-50%, calc(-100% + 4px)); pointer-events: none;
+  animation: study-loopstop-in .45s cubic-bezier(.2, .8, .3, 1) both;
+}
+.study-loopstop .study-resume { pointer-events: auto; }
+.study-loopstop-tether {
+  width: 1.5px; height: 26px;
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--tone) 75%, transparent), var(--tone));
+}
+.study-loopstop-dot {
+  position: relative; width: 8px; height: 8px; border-radius: 50%; background: var(--tone);
+  box-shadow: 0 0 0 3px var(--study-bg);
+}
+.study-loopstop-dot::after {
+  content: ""; position: absolute; inset: -1px; border-radius: 50%; border: 1.5px solid var(--tone);
+  will-change: transform, opacity; animation: study-resume-ping 2.6s cubic-bezier(.2, .6, .3, 1) infinite;
+}
+.study-loopstop:has(.study-resume:is(:hover, :focus-visible)) .study-loopstop-tether { width: 2px; background: var(--tone); }
+@keyframes study-resume-ping { 0% { transform: scale(1); opacity: .75; } 100% { transform: scale(1.9); opacity: 0; } }
+@keyframes study-loopstop-in { from { opacity: 0; translate: 0 6px; } to { opacity: 1; translate: 0 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .study-resume-icon::before, .study-resume-icon::after, .study-loopstop-dot::after { animation: none; opacity: 0; }
+  .study-loopstop { animation: none; }
+}
+/* The capsule hangs from the active summit: keep that peak still on hover so it never pokes into it. */
+.study-loopstage:has(.study-loopstop) .peak-active { transform: none !important; }

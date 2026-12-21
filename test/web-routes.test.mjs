@@ -5,6 +5,7 @@ import { createApi, RelieApiError } from '../src/infra/api.mjs';
 import { addGoal, closeGoal } from '../src/infra/db/goals.mjs';
 import { addTurn, createSession, setStatus } from '../src/infra/db/sessions.mjs';
 import { createFixture } from './fixtures/schema.mjs';
+import { recordSessionOrigin } from '../src/infra/db/provenance.mjs';
 import { createRoutes } from '../web/server/routes.mjs';
 
 function makeMockRes() {
@@ -282,6 +283,30 @@ describe('web/server/routes', () => {
         await handle({ method: 'GET' }, res, new URL('http://localhost/api/goals' + query));
         assert.equal(res.json.goals.length, expected);
       }
+    } finally { db.close(); }
+  });
+
+  it('indexes goal-less jobs and closed history beyond the snapshot without loading runner data', async () => {
+    const db = createFixture();
+    try {
+      for (let i = 0; i < 151; i++) createSession(db, { id: String(i), title: 'Check', engine: 'codex' });
+      recordSessionOrigin(db, { sessionId: '0', origin: 'job' });
+      addTurn(db, { session: '0', role: 'user', text: 'Nightly scan' });
+      addTurn(db, { session: '0', role: 'assistant', text: 'Long output' });
+      setStatus(db, '1', 'closed');
+      const { api, calls } = makeStubApi();
+      const res = makeMockRes();
+      await createRoutes({ api, db })({ method: 'GET' }, res, new URL('http://localhost/api/session-index'));
+      assert.equal(res.status, 200);
+      const rows = res.json.sessions;
+      assert.equal(rows.length, 151);
+      const job = rows.find((s) => s.id === '0');
+      assert.equal(job.goalId, null);
+      assert.equal(job.origin, 'job');
+      assert.equal(job.firstPrompt, 'Nightly scan');
+      assert.equal('last' in job, false);
+      assert.equal(rows.find((s) => s.id === '1').status, 'closed');
+      assert.deepEqual(calls, []);
     } finally { db.close(); }
   });
 

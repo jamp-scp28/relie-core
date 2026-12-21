@@ -102,6 +102,48 @@ export function resolveOmnibarKey(event) {
 }
 
 /**
+ * Copy for the inline composer: what you are about to start (eyebrow, headline, one line of intent),
+ * the prompt placeholder and the primary action label. `side` = a side session attached to a parent.
+ */
+export function heroCopy(draft, goal, side = false) {
+  const project = goal?.project ?? draft?.project ?? null;
+  if (side) {
+    return {
+      eyebrow: ['Side question', goal ? `Goal #${goal.id}` : null, project],
+      title: goal?.title || 'Ask on the side',
+      line: 'Ask something on the side without derailing the main session.',
+      placeholder: 'What do you want to check?',
+      action: 'Attach session',
+    };
+  }
+  if (draft?.type === 'session') {
+    return {
+      eyebrow: ['New session', goal ? `Goal #${goal.id}` : null, project],
+      title: goal?.title || 'Pick a goal first',
+      line: 'Tell it the next move. The session starts with this goal’s context already loaded.',
+      placeholder: 'What should this session get done?',
+      action: 'Start session',
+    };
+  }
+  if (draft?.type === 'chat') {
+    return {
+      eyebrow: ['New chat', project],
+      title: 'What’s on your mind?',
+      line: 'Think it through out loud. No goal, no plan, just a conversation.',
+      placeholder: 'Ask anything…',
+      action: 'Start chat',
+    };
+  }
+  return {
+    eyebrow: ['New goal', project],
+    title: 'Start something worth finishing.',
+    line: 'Describe the outcome you want. Relie turns it into a goal and gets it moving.',
+    placeholder: 'What outcome are you after?',
+    action: 'Create goal',
+  };
+}
+
+/**
  * Mounts the omnibar overlay into `host` once; call `render(ctx)` whenever state changes.
  * ctx: { open, draft, goals, projects, models, loops, matches, matchIndex, sending, error, selectedGoalId }
  * handlers: { onDraft(patch), onSubmit(), onClose(), onOpenMatch(item), onMatchIndex(i) }
@@ -158,7 +200,22 @@ export function createOmnibar(host, handlers) {
   const errorEl = h('div', { class: 'omni-error' });
   const footEl = h('div', { class: 'omni-foot' });
   const matchesEl = h('div', { class: 'omni-matches' });
-  const dialog = h('div', { class: 'omnibar', role: 'dialog', 'aria-label': 'New goal or chat' }, headEl, chipsEl, attach, title, message, completionsEl, errorEl, footEl, matchesEl);
+  // Inline (workspace) composer only: a hero with the Relie mark and what you are about to start, and a key-hint line.
+  // The mark is built once so its halo and ribbon keep animating while you type; only the text is re-mounted.
+  const heroMark = h(
+    'div',
+    { class: 'omni-hero-mark', 'aria-hidden': 'true' },
+    h('span', { class: 'omni-hero-halo' }),
+    h('span', { class: 'omni-hero-orbit' }),
+    h('img', { class: 'omni-hero-logo', src: './icons/logo.svg', alt: '', width: 76, height: 76, draggable: 'false' }),
+  );
+  const heroText = h('div', { class: 'omni-hero-text' });
+  const heroEl = h('div', { class: 'omni-hero' }, heroMark, heroText);
+  const hintsEl = h('div', { class: 'omni-hints' });
+  // The prompt is the centrepiece: settings and the primary action live in a tray at the bottom of the same card.
+  const trayEl = h('div', { class: 'omni-tray' }, chipsEl, footEl);
+  const cardEl = h('div', { class: 'omni-card' }, title, message, completionsEl, trayEl);
+  const dialog = h('div', { class: 'omnibar', role: 'dialog', 'aria-label': 'New goal or chat' }, heroEl, headEl, attach, cardEl, errorEl, hintsEl, matchesEl);
   const overlay = h('div', { class: 'palette-overlay', style: { display: 'none' } }, dialog);
   overlay.addEventListener?.('mousedown', (e) => {
     if (!ctx?.inline && e.target === overlay) handlers.onClose();
@@ -408,6 +465,58 @@ export function createOmnibar(host, handlers) {
     const hasDraft = Boolean(String(d.message ?? '').trim() || String(d.title ?? '').trim());
 
     dialog.setAttribute('aria-label', heading);
+    dialog.className = ['omnibar', ctx.sending ? 'is-sending' : '', `is-${d.type}`].filter(Boolean).join(' ');
+    const copy = heroCopy(d, goal, side);
+    const placeholder = ctx.inline ? copy.placeholder : 'What should it do?   Enter to create · Shift+Enter newline · / skills · @ mentions';
+    if (message.placeholder !== placeholder) message.placeholder = placeholder;
+    if (ctx.inline) {
+      mount(
+        heroText,
+        h(
+          'div',
+          null,
+          h(
+            'div',
+            { class: 'omni-eyebrow' },
+            ...copy.eyebrow.filter(Boolean).map((part, i) => h('span', { class: i === 0 ? 'omni-eyebrow-lead' : '' }, part)),
+            hasDraft
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    tabindex: -1,
+                    class: 'omni-draft-chip',
+                    title: 'Clear draft',
+                    onMousedown: (e) => e.preventDefault(),
+                    onClick: () => { handlers.onDraft({ title: '', message: '' }); keepFocus(); },
+                  },
+                  'draft kept',
+                  h('span', { class: 'omni-draft-x', 'aria-hidden': 'true' }, '×'),
+                )
+              : null,
+          ),
+          h('h2', { class: 'omni-hero-title' }, copy.title),
+          h('p', { class: 'omni-hero-line' }, copy.line),
+        ),
+      );
+      mount(
+        hintsEl,
+        h(
+          'div',
+          { class: 'omni-hints-row' },
+          ...[['Enter', copy.action.toLowerCase()], ['Shift+Enter', 'new line'], ['/', 'skills'], ['@', 'mentions']].map(([k, label]) =>
+            h('span', { class: 'omni-hint' }, h('kbd', null, k), label),
+          ),
+          // Close lives here (not in the tray) so the settings fit on one line; it is still clickable.
+          h(
+            'button',
+            { type: 'button', tabindex: -1, class: 'omni-hint omni-hint-close', onMousedown: (e) => e.preventDefault(), onClick: () => handlers.onClose() },
+            h('kbd', null, 'Esc'),
+            'close · draft is kept',
+          ),
+        ),
+      );
+    }
     mount(headEl, h('div', { class: 'omni-head-row' }, h('span', { class: 'omni-heading' }, heading), hasDraft ? h('span', { class: 'chip' }, 'draft kept') : null, h('span', { class: 'faint' }, 'Esc closes · draft is kept')));
     mount(
       chipsEl,
@@ -428,9 +537,9 @@ export function createOmnibar(host, handlers) {
       h(
         'div',
         { class: 'omni-foot-row' },
-        button(ctx.sending ? 'Creating…' : d.type === 'chat' ? 'Start chat' : side ? 'Attach session' : d.type === 'session' ? 'Start session' : 'Create goal', 'btn-primary', () => handlers.onSubmit(), 'Enter'),
-        button('Close', '', () => handlers.onClose(), 'Esc'),
-        hasDraft ? button('Clear draft', '', () => { handlers.onDraft({ title: '', message: '' }); keepFocus(); }) : null,
+        hasDraft ? button('Clear draft', 'omni-btn-clear', () => { handlers.onDraft({ title: '', message: '' }); keepFocus(); }) : null,
+        button('Close', 'omni-btn-close', () => handlers.onClose(), 'Esc'),
+        button(ctx.sending ? 'Starting…' : copy.action, 'btn-primary', () => handlers.onSubmit(), 'Enter'),
       ),
     );
     matchesEl.style.display = ctx.matches?.length ? '' : 'none';

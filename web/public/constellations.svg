@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%">
+  <style>
+    /* The image inherits the host's color scheme. Nested viewports keep the
+       figures in proportion while their anchors follow the window edges. */
+    :root { color: #3964aa; --halo: #5482db; --ray: #315eb0; --glow: .55; }
+    @media (prefers-color-scheme: dark) {
+      :root { color: #a4caff; --halo: #619aff; --ray: #e2eeff; --glow: 1; }
+    }
+    svg, symbol { overflow: visible; }
+    .link { fill: none; stroke: currentColor; stroke-width: .85; stroke-linejoin: round; stroke-opacity: .22; marker: url(#node); }
+    .faint { stroke-opacity: .11; marker: none; }
+    /* Leave room for wrapped controls, framing the drawing above and below. */
+    .narrow { display: none; }
+    @media (max-width: 680px) {
+      .narrow { display: inline; }
+      .wide { display: none; }
+    }
+  </style>
+  <defs>
+    <radialGradient id="halo">
+      <stop stop-color="var(--halo)" stop-opacity=".75"/>
+      <stop offset=".24" stop-color="var(--halo)" stop-opacity=".23"/>
+      <stop offset=".58" stop-color="var(--halo)" stop-opacity=".06"/>
+      <stop offset="1" stop-color="var(--halo)" stop-opacity="0"/>
+    </radialGradient>
+    <circle id="point" r="1.45" fill="currentColor" opacity=".68"/>
+    <marker id="node" markerUnits="userSpaceOnUse" markerWidth="4" markerHeight="4" viewBox="-2 -2 4 4">
+      <use href="#point"/>
+    </marker>
+    <g id="star">
+      <circle r="12" fill="url(#halo)" opacity="var(--glow)"/>
+      <circle r="1.85" fill="currentColor"/>
+    </g>
+    <g id="beacon">
+      <circle r="21" fill="url(#halo)" opacity="var(--glow)"/>
+      <path d="M0-9Q.55-.7 6 0Q.55.7 0 9Q-.55.7-6 0Q-.55-.7 0-9" fill="var(--ray)"/>
+      <circle r="1.8" fill="var(--ray)"/>
+    </g>
+    <!-- Only the distant stars repeat, at a fixed pixel density. -->
+    <pattern id="dust" patternUnits="userSpaceOnUse" width="643" height="521">
+      <g fill="none" stroke="currentColor" stroke-linecap="round">
+        <path opacity=".31" stroke-width="1.2" d="
+          M29 44h.01 M110 20h.01 M124 27h.01 M182 89h.01 M258 51h.01 M393 63h.01 M482 9h.01 M549 86h.01 M632 61h.01
+          M69 129h.01 M155 166h.01 M241 121h.01 M320 151h.01 M363 92h.01 M426 168h.01 M496 126h.01 M584 143h.01
+          M12 184h.01 M79 240h.01 M161 206h.01 M218 263h.01 M269 190h.01 M388 254h.01 M545 225h.01 M615 232h.01
+          M43 313h.01 M135 328h.01 M282 275h.01 M305 312h.01 M434 290h.01 M467 336h.01 M566 275h.01 M573 288h.01
+          M90 395h.01 M177 387h.01 M267 422h.01 M345 381h.01 M405 418h.01 M470 367h.01 M517 399h.01 M616 355h.01
+          M23 461h.01 M123 490h.01 M206 443h.01 M338 482h.01 M363 466h.01 M532 485h.01 M600 445h.01 M591 501h.01"/>
+        <path opacity=".46" stroke-width="1.7" d="
+          M89 75h.01 M209 13h.01 M339 35h.01 M447 116h.01 M598 37h.01 M117 201h.01 M284 143h.01
+          M474 242h.01 M631 162h.01 M17 375h.01 M204 301h.01 M371 325h.01 M545 355h.01 M79 477h.01
+          M236 501h.01 M312 409h.01 M424 456h.01 M601 386h.01"/>
+        <path opacity=".62" stroke-width="2.1" d="M35 148h.01 M205 395h.01 M336 232h.01 M518 54h.01 M473 499h.01"/>
+      </g>
+    </pattern>
+  </defs>
+  <rect width="100%" height="100%" fill="url(#dust)"/>
+
+  <symbol id="north" viewBox="0 0 410 185">
+    <path class="link" d="M16 116 111 66 157 127 235 45 308 84 387 10"/>
+    <path class="link faint" d="M111 66 99 6M157 127 200 174 308 84"/>
+    <use href="#star" x="111" y="66"/>
+    <use href="#point" x="99" y="6"/>
+    <use href="#star" x="157" y="127"/>
+    <use href="#beacon" x="235" y="45"/>
+    <use href="#point" x="200" y="174"/>
+    <use href="#star" x="308" y="84"/>
+  </symbol>
+  <svg x="47%" y="-4%" width="20%" height="17%" viewBox="0 0 280 150" opacity=".48">
+    <path class="link" d="M6 19 93 93 187 70 260 127M93 93 121 6"/>
+    <use href="#star" x="93" y="93"/>
+  </svg>
+  <svg class="wide" x="72%" y="14%" width="30%" height="20%" viewBox="0 0 430 190" opacity=".82">
+    <path class="link" d="M9 119 91 90 133 24 222 66 298 44 371 107 435 90M222 66 201 140 294 152 371 107"/>
+    <path class="link faint" d="M91 90 201 140M298 44 294 152"/>
+    <use href="#star" x="91" y="90"/>
+    <use href="#star" x="222" y="66"/>
+    <use href="#star" x="371" y="107"/>
+    <use href="#point" x="229" y="57"/>
+  </svg>
+  <svg x="-4%" y="31%" width="21%" height="31%" viewBox="0 0 300 270" opacity=".55">
+    <path class="link" d="M10 62 123 103 216 28 278 54M123 103 179 190 69 258"/>
+    <use href="#star" x="123" y="103"/>
+    <use href="#star" x="179" y="190"/>
+  </svg>
+  <svg class="wide" x="9%" y="64%" width="35%" height="24%" viewBox="0 0 500 240" opacity=".8">
+    <path class="link" d="M12 131 94 158 203 80 296 106 365 39 446 24M203 80 239 204 296 106"/>
+    <path class="link faint" d="M94 158 239 204M296 106 392 183 484 142"/>
+    <use href="#star" x="94" y="158"/>
+    <use href="#star" x="203" y="80"/>
+    <use href="#star" x="296" y="106"/>
+    <use href="#point" x="384" y="46"/>
+    <use href="#point" x="392" y="183"/>
+    <use href="#point" x="484" y="142"/>
+  </svg>
+  <symbol id="south" viewBox="0 0 460 225">
+    <path class="link" d="M8 115 97 146 170 120 221 53 342 83 320 174 214 142 221 53M342 83 416 19"/>
+    <path class="link faint" d="M170 120 214 142M320 174 456 218"/>
+    <use href="#star" x="97" y="146"/>
+    <use href="#beacon" x="221" y="53"/>
+    <use href="#star" x="342" y="83"/>
+    <use href="#point" x="456" y="218"/>
+  </symbol>
+  <svg x="35%" y="92%" width="21%" height="12%" viewBox="0 0 300 110" opacity=".5">
+    <path class="link" d="M6 107 95 50 185 79 256 11"/>
+    <use href="#star" x="185" y="79"/>
+  </svg>
+  <g class="wide">
+    <use href="#north" x="15%" y="11%" width="29%" height="20%"/>
+    <use href="#south" x="66%" y="64%" width="32%" height="23%"/>
+  </g>
+  <g class="narrow">
+    <use href="#north" x="24%" y="27%" width="60%" height="18%"/>
+    <use href="#south" x="34%" y="69%" width="70%" height="20%"/>
+  </g>
+</svg>
