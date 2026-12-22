@@ -1,17 +1,27 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
+import { CliError, parseCliArgs } from '../src/api/cli/args.mjs';
+import { handleBrain } from '../src/api/cli/brain-commands.mjs';
 import { assembleBrainForTurn, ensureCollapsedOnce } from '../src/app/brain.mjs';
 import {
+  addBrainItem,
+  approveBrainItem,
   collapseLegacyKnowledge,
   ensureBrainSchema,
+  getBrainItem,
   listBrainItems,
   retireBrainItem,
   searchBrainFts,
+  updateBrainItem,
 } from '../src/infra/db/brain.mjs';
 import { addGoal, ensureGoalRulesColumn } from '../src/infra/db/goals.mjs';
 import { ensureMemoriesSchema, upsertMemory } from '../src/infra/db/memories.mjs';
-import { addEntry as addPlaybookEntry, ensurePlaybookSchema } from '../src/infra/db/playbook.mjs';
+import {
+  addEntry as addPlaybookEntry,
+  ensurePlaybookSchema,
+  retireEntry as retirePlaybookEntry,
+} from '../src/infra/db/playbook.mjs';
 import { createPostmortem, ensurePostmortemsSchema } from '../src/infra/db/postmortems.mjs';
 import { createFixture } from './fixtures/schema.mjs';
 
@@ -222,6 +232,133 @@ describe('brain/legacy-sync', () => {
         (i) => i.sourceKind === 'goal_rule_migration' && i.sourceRef === `goal_rules:${goalId}`,
       );
       assert.equal(goalItem?.body, 'Rule B');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('requires explicit revival to approve retired items via API and CLI (--revive)', async () => {
+    const db = setupFullDb();
+    try {
+      const draft = addBrainItem(db, { title: 'Inbox draft', body: 'Draft body', status: 'inbox' });
+      const approvedDraft = approveBrainItem(db, draft.id);
+      assert.equal(approvedDraft.status, 'approved');
+
+      const item = addBrainItem(db, { title: 'Retired rule', body: 'Old rule', status: 'approved' });
+      retireBrainItem(db, item.id, 'no longer valid');
+
+      // Direct API rejects approving a retired item without explicit { revive: true }.
+      assert.throws(() => approveBrainItem(db, item.id), /retired/i);
+      assert.equal(getBrainItem(db, item.id).status, 'retired');
+
+      // CLI rejects `brain approve <id>` without --revive.
+      const withoutRevive = parseCliArgs(['brain', 'approve', String(item.id), '--json']);
+      assert.equal(withoutRevive.values.revive, false);
+      await assert.rejects(
+        () => handleBrain(db, withoutRevive.positionals, withoutRevive.values, true),
+        (err) => err instanceof CliError && /retired/i.test(err.message),
+      );
+      assert.equal(getBrainItem(db, item.id).status, 'retired');
+
+      // CLI accepts `brain approve <id> --revive` and revives the item.
+      const withRevive = parseCliArgs(['brain', 'approve', String(item.id), '--revive', '--json']);
+      assert.equal(withRevive.values.revive, true);
+      const out = await handleBrain(db, withRevive.positionals, withRevive.values, true);
+      const parsed = JSON.parse(out);
+      assert.equal(parsed.status, 'approved');
+      assert.equal(parsed.retiredAt, null);
+      assert.equal(parsed.retiredReason, null);
+      assert.equal(getBrainItem(db, item.id).status, 'approved');
+
+      // Direct API with { revive: true } also revives retired items.
+      retireBrainItem(db, item.id, 'retired again');
+      const revived = approveBrainItem(db, item.id, { revive: true });
+      assert.equal(revived.status, 'approved');
+      assert.equal(revived.retiredAt, null);
+      assert.equal(revived.retiredReason, null);
+
+      // Non-existent id still returns null.
+      assert.equal(approveBrainItem(db, 999999), null);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('playbook retirement overrides newer Brain timestamps and repairs revived source-linked rows idempotently', () => {
+    const db = setupFullDb();
+    try {
+      const t1 = '2026-12-10T10:00:00.000Z';
+      const t2 = '2026-12-10T12:00:00.000Z';
+      const t3 = '2026-12-10T14:00:00.000Z';
+      const t4 = '2026-12-10T16:00:00.000Z';
+
+      // Case 1: Brain row was edited at a newer timestamp (t3) than playbook retirement (t2).
+      const pbEdited = addPlaybookEntry(db, {
+        title: 'Deprecated rule',
+        body: 'Old playbook rule',
+        project: 'relie',
+        kind: 'rule',
+        now: t1,
+      });
+      collapseLegacyKnowledge(db, { now: t1 });
+
+      const brainItem1 = listBrainItems(db, { status: 'approved', limit: 50 }).find(
+        (i) => i.sourceKind === 'playbook_migration' && i.sourceRef === `playbook:${pbEdited.id}`,
+      );
+      assert.ok(brainItem1);
+
+      retirePlaybookEntry(db, pbEdited.id, { reason: 'superseded in playbook', now: t2 });
+      updateBrainItem(db, brainItem1.id, { body: 'Edited later in brain' }, t3);
+      assert.equal(getBrainItem(db, brainItem1.id).status, 'approved');
+      assert.equal(getBrainItem(db, brainItem1.id).updatedAt, t3);
+
+      const overrideRun = collapseLegacyKnowledge(db, { now: t3 });
+      assert.equal(overrideRun.playbook, 1);
+      const afterOverride = getBrainItem(db, brainItem1.id);
+      assert.equal(afterOverride.status, 'retired');
+      assert.equal(afterOverride.retiredReason, 'superseded in playbook');
+      assert.ok(afterOverride.retiredAt);
+
+      // Idempotent on repeat run.
+      const overrideRepeat = collapseLegacyKnowledge(db, { now: t4 });
+      assert.equal(overrideRepeat.playbook, 0);
+
+      // Case 2: Retired playbook row that was revived in Brain is repaired idempotently.
+      const pbRevived = addPlaybookEntry(db, {
+        title: 'Revived playbook rule',
+        body: 'Should stay retired',
+        project: 'relie',
+        kind: 'pitfall',
+        status: 'retired',
+        retiredReason: 'invalidated',
+        now: t1,
+      });
+      const initialCollapse = collapseLegacyKnowledge(db, { now: t1 });
+      assert.equal(initialCollapse.playbook, 1);
+
+      const brainItem2 = listBrainItems(db, { status: 'retired', limit: 50 }).find(
+        (i) => i.sourceKind === 'playbook_migration' && i.sourceRef === `playbook:${pbRevived.id}`,
+      );
+      assert.ok(brainItem2);
+      assert.equal(brainItem2.status, 'retired');
+
+      // Revive the source-linked row explicitly (giving it a newer updated_at than playbook).
+      const revived = approveBrainItem(db, brainItem2.id, { revive: true, now: t3 });
+      assert.equal(revived.status, 'approved');
+      assert.equal(revived.updatedAt, t3);
+
+      // collapseLegacyKnowledge repairs the revived source-linked row back to retired.
+      const repairRun = collapseLegacyKnowledge(db, { now: t4 });
+      assert.equal(repairRun.playbook, 1);
+      const repaired = getBrainItem(db, brainItem2.id);
+      assert.equal(repaired.status, 'retired');
+      assert.equal(repaired.retiredReason, 'invalidated');
+      assert.ok(repaired.retiredAt);
+
+      // Subsequent collapseLegacyKnowledge call is a no-op (idempotent).
+      const repairRepeat = collapseLegacyKnowledge(db, { now: t4 });
+      assert.equal(repairRepeat.playbook, 0);
+      assert.equal(getBrainItem(db, brainItem2.id).status, 'retired');
     } finally {
       db.close();
     }

@@ -154,8 +154,13 @@ export async function handleBrain(db, positionals, values, json, ctx = {}) {
 
     case 'approve': {
       const id = parseOptionalInt(positionals[2], 'brain item id');
-      if (id == null) throw new CliError('Usage: relie brain approve <id>');
-      const updated = approveBrainItem(db, id);
+      if (id == null) throw new CliError('Usage: relie brain approve <id> [--revive]');
+      let updated;
+      try {
+        updated = approveBrainItem(db, id, { revive: Boolean(values.revive) });
+      } catch (err) {
+        throw new CliError(err.message);
+      }
       if (!updated) throw new CliError(`Brain item #${id} not found`);
       return json
         ? JSON.stringify(updated, null, 2) + '\n'
