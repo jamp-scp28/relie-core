@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 
 import { extractWavePlan } from '../src/domain/batch-plan.mjs';
@@ -22,7 +22,8 @@ import { buildTurnNote, NEXT_STEPS_RULE, relieCliCommand, WAVE_PLAN_RULE } from 
 import { buildBatchWakePrompt, formatTaskCommitMessage, proposeBranchName } from '../src/domain/batches.mjs';
 import { parseCliArgs } from '../src/api/cli/args.mjs';
 import { dispatchCommand } from '../src/api/cli/commands.mjs';
-import { buildAcpCommand, createRunner } from '../src/infra/runner.mjs';
+import { buildAcpCommand, buildClaudePreToolUseCommand, createRunner } from '../src/infra/runner.mjs';
+import { RELIE_BIN } from '../src/app/windows.mjs';
 import { readActivity } from '../src/infra/activity.mjs';
 import { createFixture } from './fixtures/schema.mjs';
 
@@ -280,6 +281,108 @@ describe('infra/acp-client + agy/claude ACP runner', () => {
     ]);
     assert.deepEqual(calls[1].args, ['acp']);
     assert.deepEqual(calls[2].args, ['acp', '--dangerously-skip-permissions']);
+  });
+
+  it('passes Claude PreToolUse settings via _meta.claudeCode.options.extraArgs.settings on ACP session/new and session/load while preserving MCP, Chrome, and other engines', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'relie acp hook '));
+    const repoRoot = join(root, 'repo');
+    const wt = join(root, 'wt');
+    mkdirSync(repoRoot, { recursive: true });
+    mkdirSync(wt, { recursive: true });
+    writeFileSync(
+      join(repoRoot, '.mcp.json'),
+      JSON.stringify({ mcpServers: { search: { command: 'node', args: ['mcp.mjs'] } } }),
+    );
+    const db = createFixture();
+
+    try {
+      createSession(db, { id: 's-claude-acp', title: 'Claude ACP Hook', engine: 'claude' });
+      createSession(db, { id: 's-agy-acp-keep', title: 'Agy ACP Keep', engine: 'agy' });
+      createSession(db, { id: 's-ds-acp-keep', title: 'DeepSeek ACP Keep', engine: 'deepseek' });
+
+      const seenSessions = [];
+      const { spawn, calls } = makeFakeAcpSpawn((msg, send) => {
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === 'session/new') {
+          seenSessions.push({ method: 'session/new', params: msg.params });
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `acp-sess-${seenSessions.length}` } });
+        } else if (msg.method === 'session/load') {
+          seenSessions.push({ method: 'session/load', params: msg.params });
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId } });
+        } else if (msg.method === 'session/prompt') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        }
+      });
+
+      const runner = createRunner({
+        db,
+        workspace: root,
+        spawn,
+        env: { RELIE_CLAUDE_ACP_ENTRY: '/fake/claude-acp.mjs' },
+        acpIdleTtlMs: 0,
+      });
+
+      // Turn 1 (session/new): Claude ACP with chrome + MCP + dirs
+      await runner.send('s-claude-acp', 'Turn 1', {
+        transport: 'acp',
+        cwd: wt,
+        repoRoot,
+        dirs: [repoRoot],
+        chrome: true,
+      });
+
+      // Turn 2 (session/load): cold resume because acpIdleTtlMs=0 evicted the pooled client
+      await runner.send('s-claude-acp', 'Turn 2', {
+        transport: 'acp',
+        cwd: wt,
+        repoRoot,
+        chrome: true,
+      });
+
+      // Other engines: agy and deepseek must not receive claudeCode.options.extraArgs.settings
+      await runner.send('s-agy-acp-keep', 'Agy turn', { transport: 'acp', cwd: wt, repoRoot });
+      await runner.send('s-ds-acp-keep', 'DeepSeek turn', { cwd: wt, repoRoot });
+
+      assert.equal(calls[0].opts.env.RELIE_SESSION_ID, 's-claude-acp');
+      assert.equal(calls[1].opts.env.RELIE_SESSION_ID, 's-claude-acp');
+
+      const expectedHookCmd = buildClaudePreToolUseCommand({ workspace: root });
+      assert.equal(
+        expectedHookCmd,
+        `"${resolve(process.execPath)}" "${resolve(RELIE_BIN)}" hook --engine claude --workspace "${resolve(root)}"`,
+      );
+
+      // Verify session/new for Claude
+      const newCall = seenSessions[0];
+      assert.equal(newCall.method, 'session/new');
+      assert.deepEqual(newCall.params._meta?.dirs, [repoRoot]);
+      assert.equal(newCall.params.mcpServers?.length, 1);
+      assert.equal(newCall.params.mcpServers[0].name, 'search');
+      assert.equal(newCall.params._meta?.claudeCode?.options?.extraArgs?.chrome, null);
+      const newSettings = JSON.parse(newCall.params._meta?.claudeCode?.options?.extraArgs?.settings);
+      assert.equal(newSettings.env?.RELIE_SESSION_ID, 's-claude-acp');
+      assert.equal(newSettings.hooks?.PreToolUse?.[0]?.hooks?.[0]?.command, expectedHookCmd);
+      assert.deepEqual(newSettings.allowedMcpServers.at(-1), { serverCommand: ['node', 'mcp.mjs'] });
+
+      // Verify session/load for Claude
+      const loadCall = seenSessions[1];
+      assert.equal(loadCall.method, 'session/load');
+      assert.equal(loadCall.params.sessionId, 'acp-sess-1');
+      assert.equal(loadCall.params.mcpServers?.length, 1);
+      assert.equal(loadCall.params._meta?.claudeCode?.options?.extraArgs?.chrome, null);
+      const loadSettings = JSON.parse(loadCall.params._meta?.claudeCode?.options?.extraArgs?.settings);
+      assert.equal(loadSettings.env?.RELIE_SESSION_ID, 's-claude-acp');
+      assert.equal(loadSettings.hooks?.PreToolUse?.[0]?.hooks?.[0]?.command, expectedHookCmd);
+      assert.deepEqual(loadSettings.allowedMcpServers.at(-1), { serverCommand: ['node', 'mcp.mjs'] });
+
+      // Verify agy and deepseek do not get claudeCode.options.extraArgs.settings
+      assert.equal(seenSessions[2].params._meta?.claudeCode, undefined);
+      assert.equal(seenSessions[3].params._meta?.claudeCode, undefined);
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

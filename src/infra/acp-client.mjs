@@ -164,6 +164,19 @@ export function createAcpClient({
     });
   });
 
+  const buildSessionMeta = ({ dirs = [], chrome = false, settings = null } = {}) => {
+    const meta = {};
+    if (Array.isArray(dirs) && dirs.length > 0) meta.dirs = dirs;
+    const extraArgs = {};
+    // The adapter only reads claudeCode.options; a null extraArgs value is a bare `--chrome`.
+    if (chrome) extraArgs.chrome = null;
+    if (typeof settings === 'string' && settings.length > 0) extraArgs.settings = settings;
+    if (Object.keys(extraArgs).length > 0) {
+      meta.claudeCode = { options: { extraArgs } };
+    }
+    return meta;
+  };
+
   return {
     child,
     exitPromise,
@@ -174,22 +187,21 @@ export function createAcpClient({
         clientInfo: { name: 'relie-core', version: '0.1.0' },
       });
     },
-    newSession({ cwd: sessionCwd = cwd, mcpServers = [], dirs = [], chrome = false } = {}) {
-      const meta = {};
-      if (Array.isArray(dirs) && dirs.length > 0) meta.dirs = dirs;
-      // The adapter only reads claudeCode.options; a null extraArgs value is a bare `--chrome`.
-      if (chrome) meta.claudeCode = { options: { extraArgs: { chrome: null } } };
+    newSession({ cwd: sessionCwd = cwd, mcpServers = [], dirs = [], chrome = false, settings = null } = {}) {
+      const meta = buildSessionMeta({ dirs, chrome, settings });
       return request('session/new', {
         ...(sessionCwd ? { cwd: sessionCwd } : {}),
         mcpServers,
         ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
       });
     },
-    loadSession({ sessionId, cwd: sessionCwd = cwd, mcpServers = [] }) {
+    loadSession({ sessionId, cwd: sessionCwd = cwd, mcpServers = [], chrome = false, settings = null }) {
+      const meta = buildSessionMeta({ chrome, settings });
       return request('session/load', {
         sessionId,
         ...(sessionCwd ? { cwd: sessionCwd } : {}),
         mcpServers,
+        ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
       });
     },
     setConfigOption({ sessionId, configId, value }) {

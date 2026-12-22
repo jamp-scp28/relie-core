@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { createFixture } from './fixtures/schema.mjs';
 import { readActivity } from '../src/infra/activity.mjs';
@@ -12,6 +12,7 @@ import { createSession, getSession, getTurns, setCliId, setStatus } from '../src
 import {
   buildAgyArgs,
   buildClaudeArgs,
+  buildClaudePreToolUseCommand,
   buildRunnerCommand,
   CLAUDE_AUTOCOMPACT_TOKENS,
   CLAUDE_DISALLOWED_TOOLS,
@@ -21,6 +22,7 @@ import {
   createRunner,
   readWorkspacePermissionMode,
 } from '../src/infra/runner.mjs';
+import { RELIE_BIN } from '../src/app/windows.mjs';
 
 function makeFakeSpawn() {
   const calls = [];
@@ -223,6 +225,59 @@ describe('permission mode resolution', () => {
       rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  it('registers Claude PreToolUse hook in CLI --settings with absolute quoted paths, workspace, and RELIE_SESSION_ID while preserving MCP, Chrome, and other engines', async () => {
+    const ws = mkdtempSync(join(tmpdir(), 'relie claude hook '));
+    const mcpPath = join(ws, '.mcp.json');
+    writeFileSync(
+      mcpPath,
+      JSON.stringify({ mcpServers: { localTool: { command: 'node', args: ['tool.mjs'] } } }),
+    );
+    const db = createFixture();
+    try {
+      createSession(db, { id: 's-claude-hook', title: 'Claude Hook', engine: 'claude' });
+      createSession(db, { id: 's-codex-keep', title: 'Codex Keep', engine: 'codex' });
+      const { spawn, calls, children } = makeFakeSpawn();
+      const runner = createRunner({ db, workspace: ws, spawn, env: {} });
+
+      const pClaude = runner.send('s-claude-hook', 'Check hooks', { chrome: true });
+      const claudeCall = calls[0];
+      assert.equal(claudeCall.cmd, 'claude');
+      assert.ok(claudeCall.args.includes('--chrome'));
+      assert.equal(claudeCall.args[claudeCall.args.indexOf('--mcp-config') + 1], mcpPath);
+      assert.equal(claudeCall.opts.env.RELIE_SESSION_ID, 's-claude-hook');
+
+      const settingsRaw = claudeCall.args[claudeCall.args.indexOf('--settings') + 1];
+      const settings = JSON.parse(settingsRaw);
+      assert.equal(settings.env?.RELIE_SESSION_ID, 's-claude-hook');
+      assert.ok(settings.allowedMcpServers.some((e) => e.serverUrl === 'https://*'));
+      assert.deepEqual(settings.allowedMcpServers.at(-1), { serverCommand: ['node', 'tool.mjs'] });
+
+      const preToolUse = settings.hooks?.PreToolUse;
+      assert.ok(Array.isArray(preToolUse) && preToolUse.length === 1);
+      assert.equal(preToolUse[0].matcher, '*');
+      assert.equal(preToolUse[0].hooks[0].type, 'command');
+      const expectedCmd = buildClaudePreToolUseCommand({ workspace: ws });
+      assert.equal(preToolUse[0].hooks[0].command, expectedCmd);
+      assert.ok(isAbsolute(process.execPath));
+      assert.ok(isAbsolute(RELIE_BIN));
+      assert.equal(
+        expectedCmd,
+        `"${resolve(process.execPath)}" "${resolve(RELIE_BIN)}" hook --engine claude --workspace "${resolve(ws)}"`,
+      );
+
+      finishChild(children[0], [{ type: 'result', subtype: 'success', result: 'ok' }], 0);
+      await pClaude;
+
+      const pCodex = runner.send('s-codex-keep', 'Run codex');
+      assert.ok(!calls[1].args.includes('--settings'));
+      finishChild(children[1], [{ type: 'turn.completed' }], 0);
+      await pCodex;
+    } finally {
+      db.close();
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('createRunner', () => {
@@ -272,7 +327,7 @@ describe('createRunner', () => {
       '--disallowedTools',
       CLAUDE_DISALLOWED_TOOLS.join(','),
       '--settings',
-      CLAUDE_SESSION_SETTINGS,
+      buildClaudeSettings({ workspace: 'C:\\workspace', sessionId: 's1' }),
       '--append-system-prompt',
       CLAUDE_EFFICIENCY_SYSTEM_PROMPT,
       '--resume',
@@ -298,6 +353,7 @@ describe('createRunner', () => {
     assert.equal(calls[0].opts.env.CLAUDE_CODE_ENTRYPOINT, undefined);
     assert.equal(calls[0].opts.env.ENABLE_CLAUDEAI_MCP_SERVERS, undefined);
     assert.equal(calls[0].opts.env.CUSTOM_VAR, 'keep-me');
+    assert.equal(calls[0].opts.env.RELIE_SESSION_ID, 's1');
     assert.equal(getSession(db, 's1').status, 'running');
 
     finishChild(children[0], [{ type: 'result', subtype: 'success', result: 'Done' }], 0);
@@ -1025,6 +1081,59 @@ describe('createRunner', () => {
       await p2;
       assert.equal(getSession(db, 's-rot').cliId, 'cli-fresh');
     } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('registers Claude PreToolUse hook in CLI --settings with absolute quoted paths, workspace, and RELIE_SESSION_ID while preserving MCP, Chrome, and other engines', async () => {
+    const ws = mkdtempSync(join(tmpdir(), 'relie claude hook '));
+    const mcpPath = join(ws, '.mcp.json');
+    writeFileSync(
+      mcpPath,
+      JSON.stringify({ mcpServers: { localTool: { command: 'node', args: ['tool.mjs'] } } }),
+    );
+    const db = createFixture();
+    try {
+      createSession(db, { id: 's-claude-hook', title: 'Claude Hook', engine: 'claude' });
+      createSession(db, { id: 's-codex-keep', title: 'Codex Keep', engine: 'codex' });
+      const { spawn, calls, children } = makeFakeSpawn();
+      const runner = createRunner({ db, workspace: ws, spawn, env: {} });
+
+      const pClaude = runner.send('s-claude-hook', 'Check hooks', { chrome: true });
+      const claudeCall = calls[0];
+      assert.equal(claudeCall.cmd, 'claude');
+      assert.ok(claudeCall.args.includes('--chrome'));
+      assert.equal(claudeCall.args[claudeCall.args.indexOf('--mcp-config') + 1], mcpPath);
+      assert.equal(claudeCall.opts.env.RELIE_SESSION_ID, 's-claude-hook');
+
+      const settingsRaw = claudeCall.args[claudeCall.args.indexOf('--settings') + 1];
+      const settings = JSON.parse(settingsRaw);
+      assert.equal(settings.env?.RELIE_SESSION_ID, 's-claude-hook');
+      assert.ok(settings.allowedMcpServers.some((e) => e.serverUrl === 'https://*'));
+      assert.deepEqual(settings.allowedMcpServers.at(-1), { serverCommand: ['node', 'tool.mjs'] });
+
+      const preToolUse = settings.hooks?.PreToolUse;
+      assert.ok(Array.isArray(preToolUse) && preToolUse.length === 1);
+      assert.equal(preToolUse[0].matcher, '*');
+      assert.equal(preToolUse[0].hooks[0].type, 'command');
+      const expectedCmd = buildClaudePreToolUseCommand({ workspace: ws });
+      assert.equal(preToolUse[0].hooks[0].command, expectedCmd);
+      assert.ok(isAbsolute(process.execPath));
+      assert.ok(isAbsolute(RELIE_BIN));
+      assert.equal(
+        expectedCmd,
+        `"${resolve(process.execPath)}" "${resolve(RELIE_BIN)}" hook --engine claude --workspace "${resolve(ws)}"`,
+      );
+
+      finishChild(children[0], [{ type: 'result', subtype: 'success', result: 'ok' }], 0);
+      await pClaude;
+
+      const pCodex = runner.send('s-codex-keep', 'Run codex');
+      assert.ok(!calls[1].args.includes('--settings'));
+      finishChild(children[1], [{ type: 'turn.completed' }], 0);
+      await pCodex;
+    } finally {
+      db.close();
       rmSync(ws, { recursive: true, force: true });
     }
   });
