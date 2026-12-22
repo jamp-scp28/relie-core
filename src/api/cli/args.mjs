@@ -65,7 +65,7 @@ Commands:
                                          Inspect loop retrospectives, issues, and auto-applies
   playbook list|add|edit|retire          Manage playbook rules and pitfalls
   postmortem list|add|edit|evaluate|rm   Alias for playbook (writes to Playbook)
-  brain list|add|approve|retire|inbox|log|dismiss|distill [--run]|redistill --goal <id>|rescan <session>|collapse|stats|export [file] [--all]|import <file> [--dry-run]
+  brain list|add|approve [--revive]|retire|inbox|log|dismiss|distill [--run]|redistill --goal <id>|rescan <session>|collapse|stats|export [file] [--all]|import <file> [--dry-run]
                                          Manage local learning brain, correction inbox, and portable rules
   hook --engine <claude|agy|codex>       Unified stdin/stdout hook adapter for Claude Code, Antigravity CLI, and Codex CLI
   worker [--once]                        Run unattended autopilot and scheduled jobs
@@ -161,6 +161,7 @@ const CLI_OPTIONS = {
   'dry-run': { type: 'boolean', default: false },
   run: { type: 'boolean', default: false },
   approve: { type: 'boolean', default: false },
+  revive: { type: 'boolean', default: false },
 };
 
 /** Formats help text globally or for a specific config command. */
