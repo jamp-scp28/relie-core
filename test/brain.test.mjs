@@ -20,6 +20,7 @@ import { assembleBrainBlock, measureTurnContextSources } from '../src/domain/bra
 import {
   decide,
   DEFAULT_BRAIN_TOKEN_BUDGET,
+  DEFAULT_REFRESH_EVERY,
   DEFAULT_SCOPED_TOKEN_BUDGET,
 } from '../src/domain/brain/decide.mjs';
 import { evaluateBrainGates } from '../src/domain/brain/gates.mjs';
@@ -448,6 +449,256 @@ describe('brain/decide & assembler', () => {
     );
     assert.deepEqual(res.items.map((i) => i.id), []);
   });
+
+  it('injects approved checks by default unless triggers.inject is false', () => {
+    const now = new Date('2026-12-12T12:00:00Z').toISOString();
+    const candidates = [
+      {
+        id: 301,
+        kind: 'check',
+        status: 'approved',
+        goalId: 5,
+        title: 'Scoped check injected by default',
+        body: 'Verify unit tests pass before finishing.',
+        triggers: { tools: ['shell'], commandPattern: 'git\\s+commit' },
+        tokenEst: 30,
+        updatedAt: now,
+      },
+      {
+        id: 302,
+        kind: 'check',
+        status: 'approved',
+        goalId: 5,
+        title: 'Opted-out check',
+        body: 'Gate-only check.',
+        triggers: { inject: false, always: true },
+        tokenEst: 30,
+        updatedAt: now,
+      },
+      {
+        id: 303,
+        kind: 'check',
+        status: 'approved',
+        title: 'Keyword check injected by default',
+        body: 'Check migrations before deploy.',
+        triggers: { keywords: ['deploy'] },
+        tokenEst: 30,
+        updatedAt: now,
+      },
+      {
+        id: 304,
+        kind: 'check',
+        status: 'inbox',
+        goalId: 5,
+        title: 'Unapproved check',
+        body: 'Should never inject.',
+        triggers: { always: true },
+        tokenEst: 30,
+        updatedAt: now,
+      },
+    ];
+
+    const res = decide(
+      { prompt: 'deploy release', goalId: 5, alreadyInjectedIds: [] },
+      candidates,
+      { nowMs: Date.parse(now) },
+    );
+    assert.deepEqual(
+      res.items.map((i) => i.id),
+      [301, 303],
+    );
+
+    // Even on correction or cadence turns, inject:false checks stay excluded.
+    const resRefresh = decide(
+      { prompt: 'deploy release', goalId: 5, alreadyInjectedIds: [301, 303], isCorrection: true, turnNumber: 5 },
+      candidates,
+      { nowMs: Date.parse(now) },
+    );
+    assert.deepEqual(
+      resRefresh.items.map((i) => i.id),
+      [301],
+    );
+  });
+
+  it('refreshes matching goal/loop/step rules and checks on corrections and cadence while preserving dedup, repeat, scope, and budgets', () => {
+    assert.equal(DEFAULT_REFRESH_EVERY, 5);
+
+    const now = new Date('2026-12-12T12:00:00Z').toISOString();
+    const candidates = [
+      {
+        id: 401,
+        kind: 'rule',
+        status: 'approved',
+        stepKey: 'implement',
+        title: 'Step rule',
+        body: 'Follow step checklist.',
+        tokenEst: 50,
+        updatedAt: now,
+      },
+      {
+        id: 402,
+        kind: 'check',
+        status: 'approved',
+        goalId: 10,
+        title: 'Goal check',
+        body: 'Run test suite.',
+        tokenEst: 50,
+        updatedAt: now,
+      },
+      {
+        id: 403,
+        kind: 'rule',
+        status: 'approved',
+        loopId: 7,
+        title: 'Loop rule',
+        body: 'Keep diff focused.',
+        tokenEst: 50,
+        updatedAt: now,
+      },
+      {
+        id: 404,
+        kind: 'rule',
+        status: 'approved',
+        goalId: 999,
+        title: 'Other goal rule',
+        body: 'Must not leak across goals.',
+        tokenEst: 50,
+        updatedAt: now,
+      },
+      {
+        id: 405,
+        kind: 'rule',
+        status: 'approved',
+        repo: 'relie-core',
+        title: 'Repo-only rule',
+        body: 'Should stay deduped on refresh.',
+        tokenEst: 50,
+        updatedAt: now,
+      },
+      {
+        id: 406,
+        kind: 'note',
+        status: 'approved',
+        goalId: 10,
+        title: 'Goal note',
+        body: 'Informational note should stay deduped.',
+        tokenEst: 50,
+        updatedAt: now,
+      },
+      {
+        id: 407,
+        kind: 'rule',
+        status: 'approved',
+        title: 'Global always rule',
+        body: 'Global rule stays deduped.',
+        triggers: { always: true },
+        tokenEst: 50,
+        updatedAt: now,
+      },
+      {
+        id: 408,
+        kind: 'rule',
+        status: 'approved',
+        title: 'Repeat rule',
+        body: 'Always repeats every turn.',
+        triggers: { always: true, repeat: true },
+        tokenEst: 50,
+        updatedAt: now,
+      },
+    ];
+
+    const baseCtx = {
+      prompt: 'continue',
+      stepKey: 'implement',
+      goalId: 10,
+      loopId: 7,
+      repo: 'relie-core',
+    };
+
+    // Turn 1: initial injection selects all matching entries (core first, then step > goal > loop > repo).
+    const t1 = decide({ ...baseCtx, turnNumber: 1, alreadyInjectedIds: [] }, candidates, { nowMs: Date.parse(now) });
+    assert.deepEqual(
+      t1.items.map((i) => i.id),
+      [407, 408, 401, 402, 406, 403, 405],
+    );
+    const injectedIds = t1.items.map((i) => i.id);
+
+    // Turn 2 (ordinary turn): only repeat:true (408) is re-injected; others are deduped.
+    const t2 = decide({ ...baseCtx, turnNumber: 2, alreadyInjectedIds: injectedIds }, candidates, { nowMs: Date.parse(now) });
+    assert.deepEqual(
+      t2.items.map((i) => i.id),
+      [408],
+    );
+    assert.equal(t2.stats.refreshed, 0);
+    assert.equal(t2.stats.skippedDedup, 6);
+
+    // Turn 3 with isCorrection: true: matching step/goal/loop rules & checks (401, 402, 403) refresh + repeat (408).
+    // Other goal (404), repo-only (405), goal note (406), and global (407) do NOT refresh.
+    const t3 = decide(
+      { ...baseCtx, turnNumber: 3, isCorrection: true, alreadyInjectedIds: injectedIds },
+      candidates,
+      { nowMs: Date.parse(now) },
+    );
+    assert.deepEqual(
+      t3.items.map((i) => i.id),
+      [408, 401, 402, 403],
+    );
+    assert.equal(t3.stats.refreshed, 3);
+    assert.match(t3.items.find((i) => i.id === 401).triggerReason, /refresh:correction/);
+    assert.match(t3.items.find((i) => i.id === 402).triggerReason, /refresh:correction/);
+
+    // Turn 5 (default refreshEvery = 5): cadence refresh re-injects matching step/goal/loop rules & checks.
+    const t5 = decide({ ...baseCtx, turnNumber: 5, alreadyInjectedIds: injectedIds }, candidates, { nowMs: Date.parse(now) });
+    assert.deepEqual(
+      t5.items.map((i) => i.id),
+      [408, 401, 402, 403],
+    );
+    assert.equal(t5.stats.refreshed, 3);
+    assert.match(t5.items.find((i) => i.id === 403).triggerReason, /refresh:cadence/);
+
+    // Custom refreshEvery = 3 refreshes on turn 6, not on turn 5.
+    const customSkip = decide(
+      { ...baseCtx, turnNumber: 5, refreshEvery: 3, alreadyInjectedIds: injectedIds },
+      candidates,
+      { nowMs: Date.parse(now) },
+    );
+    assert.deepEqual(
+      customSkip.items.map((i) => i.id),
+      [408],
+    );
+    const customHit = decide(
+      { ...baseCtx, turnNumber: 6, refreshEvery: 3, alreadyInjectedIds: injectedIds },
+      candidates,
+      { nowMs: Date.parse(now) },
+    );
+    assert.deepEqual(
+      customHit.items.map((i) => i.id),
+      [408, 401, 402, 403],
+    );
+
+    // refreshEvery = 0 disables cadence refresh.
+    const disabledCadence = decide(
+      { ...baseCtx, turnNumber: 5, refreshEvery: 0, alreadyInjectedIds: injectedIds },
+      candidates,
+      { nowMs: Date.parse(now) },
+    );
+    assert.deepEqual(
+      disabledCadence.items.map((i) => i.id),
+      [408],
+    );
+
+    // Scoped token budget is still enforced during refresh (100 fits step 401 + goal 402, excludes loop 403).
+    const budgeted = decide(
+      { ...baseCtx, turnNumber: 5, scopedTokenBudget: 100, alreadyInjectedIds: injectedIds },
+      candidates,
+      { nowMs: Date.parse(now) },
+    );
+    assert.deepEqual(
+      budgeted.items.map((i) => i.id),
+      [408, 401, 402],
+    );
+    assert.equal(budgeted.stats.usedScopedTokens, 100);
+  });
 });
 
 describe('brain/gates (Claude & agy deterministic checks)', () => {
@@ -699,7 +950,8 @@ describe('brain/app hooks & CLI (Claude + agy)', () => {
 
       const statsOut = await dispatchCommand(db, parseCliArgs(['brain', 'stats', '--json']));
       const stats = JSON.parse(statsOut);
-      assert.equal(stats.items.approved, 1);
+      // 1 user-added approved rule + 2 built-in git safety checks seeded by ensureGitChecks() during hook execution.
+      assert.equal(stats.items.approved, 3);
       assert.equal(stats.inboxCases, 1);
     } finally {
       db.close();

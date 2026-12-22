@@ -24,7 +24,7 @@ import {
   parseDistillResponse,
 } from '../domain/brain/hooks.mjs';
 import { resolveCodexBin } from '../infra/codex-config.mjs';
-import { detectCorrectionSignal, tokenizeText } from '../domain/brain/nlp.mjs';
+import { detectCorrectionSignal, extractUserIntent, tokenizeText } from '../domain/brain/nlp.mjs';
 import {
   addBrainCase,
   addBrainItem,
@@ -42,6 +42,14 @@ import {
   updateBrainCaseStatus,
   updateBrainItem,
 } from '../infra/db/brain.mjs';
+import { ensureGitChecks } from '../infra/db/git-checks.mjs';
+import { listGoalFacts } from '../infra/db/goal-facts.mjs';
+import { getGoal } from '../infra/db/goals.mjs';
+import { getGoalLoop, getLoopTemplate } from '../infra/db/loops.mjs';
+import { getSession } from '../infra/db/sessions.mjs';
+import { getLoopLedger } from './loop-ledger.mjs';
+
+const LEGACY_FINGERPRINT_VERSION = 'v2';
 
 const LEGACY_TIMESTAMPED_TABLES = [
   ['playbook', 'playbook_entries'],
@@ -95,7 +103,7 @@ function computeLegacyFingerprint(db) {
     }
   }
 
-  return parts.join('|');
+  return `${LEGACY_FINGERPRINT_VERSION}|${parts.join('|')}`;
 }
 
 export function ensureCollapsedOnce(db) {
@@ -103,14 +111,77 @@ export function ensureCollapsedOnce(db) {
   const fingerprint = computeLegacyFingerprint(db);
   const prev = db.prepare("SELECT value FROM brain_meta WHERE key = 'legacy_sync_fingerprint'").get();
   if (prev?.value === fingerprint) {
+    ensureGitChecks(db);
     return false;
   }
   collapseLegacyKnowledge(db, { dropLegacyContent: false });
+  ensureGitChecks(db);
   db.prepare(
     `INSERT INTO brain_meta (key, value) VALUES ('legacy_sync_fingerprint', ?1)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
   ).run(fingerprint);
   return true;
+}
+
+function getSessionPriorTurnCount(db, sessionId) {
+  if (!sessionId) return 0;
+  let count = 0;
+  try {
+    const metaRow = db
+      .prepare('SELECT value FROM brain_meta WHERE key = ?1')
+      .get(`session_turn_count:${sessionId}`);
+    const metaVal = Number(metaRow?.value);
+    if (Number.isFinite(metaVal) && metaVal > count) count = Math.floor(metaVal);
+  } catch {
+    // ignore
+  }
+  try {
+    const metricsRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM brain_turn_metrics WHERE session_id = ?1')
+      .get(sessionId);
+    const metricsVal = Number(metricsRow?.cnt);
+    if (Number.isFinite(metricsVal) && metricsVal > count) count = Math.floor(metricsVal);
+  } catch {
+    // ignore
+  }
+  try {
+    const turnsRow = db
+      .prepare("SELECT COUNT(*) AS cnt FROM turns WHERE session_id = ?1 AND role = 'user'")
+      .get(sessionId);
+    const turnsVal = Number(turnsRow?.cnt);
+    if (Number.isFinite(turnsVal) && turnsVal > count) count = Math.floor(turnsVal);
+  } catch {
+    // turns table may not exist in minimal DBs
+  }
+  return count;
+}
+
+function advanceSessionTurnNumber(db, { sessionId = null, turnNumber = null, record = true } = {}) {
+  const explicit =
+    turnNumber != null && Number.isFinite(Number(turnNumber)) && Number(turnNumber) > 0
+      ? Math.floor(Number(turnNumber))
+      : null;
+  const sid =
+    typeof sessionId === 'string'
+      ? sessionId.trim()
+      : sessionId != null
+        ? String(sessionId).trim()
+        : '';
+  if (!sid) {
+    return explicit ?? 1;
+  }
+  const nextTurn = explicit ?? getSessionPriorTurnCount(db, sid) + 1;
+  if (record) {
+    try {
+      db.prepare(
+        `INSERT INTO brain_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      ).run(`session_turn_count:${sid}`, String(nextTurn));
+    } catch {
+      // fail-open
+    }
+  }
+  return nextTurn;
 }
 
 /**
@@ -129,24 +200,42 @@ export function assembleBrainForTurn(
     project = null,
     repos = [],
     tokenBudget = DEFAULT_BRAIN_TOKEN_BUDGET,
+    isCorrection = null,
+    turnNumber = null,
+    refreshEvery = undefined,
     record = true,
   } = {},
 ) {
   try {
     ensureCollapsedOnce(db);
+    const resolvedTurnNumber = advanceSessionTurnNumber(db, { sessionId, turnNumber, record });
+    const intentPrompt = extractUserIntent(prompt);
+    const resolvedIsCorrection =
+      typeof isCorrection === 'boolean'
+        ? isCorrection
+        : detectCorrectionSignal({ prompt: intentPrompt, prevReplyTail }).isCorrection;
+
     const candidates = listBrainItems(db, { status: 'approved', limit: 500 });
     if (candidates.length === 0) {
-      return { block: '', items: [], injectedIds: [], tokenEst: 0, confidence: 0 };
+      return {
+        block: '',
+        items: [],
+        injectedIds: [],
+        tokenEst: 0,
+        confidence: 0,
+        turnNumber: resolvedTurnNumber,
+        isCorrection: resolvedIsCorrection,
+      };
     }
 
     const tpl = loopTemplate || loop?.template || null;
     const stepKey = loop ? resolveLoopStepKey({ loop, template: tpl, ledger }) : null;
-    const ftsScores = searchBrainFts(db, prompt, 30);
+    const ftsScores = intentPrompt ? searchBrainFts(db, intentPrompt, 30) : new Map();
     const alreadyInjectedIds = sessionId ? listSessionInjectedIds(db, sessionId) : [];
 
     const decision = decide(
       {
-        prompt,
+        prompt: intentPrompt,
         prevReplyTail,
         goalId: goal?.id ?? null,
         loopId: loop?.templateId ?? loop?.loopId ?? tpl?.id ?? null,
@@ -157,6 +246,9 @@ export function assembleBrainForTurn(
         sessionId,
         alreadyInjectedIds,
         tokenBudget,
+        isCorrection: resolvedIsCorrection,
+        turnNumber: resolvedTurnNumber,
+        ...(refreshEvery !== undefined ? { refreshEvery } : {}),
       },
       candidates,
       { ftsScores },
@@ -174,6 +266,8 @@ export function assembleBrainForTurn(
       tokenEst,
       confidence: decision.confidence,
       stats: decision.stats,
+      turnNumber: resolvedTurnNumber,
+      isCorrection: resolvedIsCorrection,
     };
   } catch (err) {
     return {
@@ -229,7 +323,8 @@ export function captureCorrectionIfNeeded(
   } = {},
 ) {
   try {
-    const signal = detectCorrectionSignal({ prompt, prevReplyTail });
+    const intentPrompt = extractUserIntent(prompt);
+    const signal = detectCorrectionSignal({ prompt: intentPrompt, prevReplyTail });
     if (!signal.isCorrection) {
       return { logged: false, signal, brainCase: null };
     }
@@ -248,7 +343,7 @@ export function captureCorrectionIfNeeded(
       reasons: signal.reasons,
       promptNExcerpt: prevPrompt,
       replyNExcerpt: prevReplyTail,
-      correctionText: prompt,
+      correctionText: intentPrompt || prompt,
     });
     return { logged: true, signal, brainCase };
   } catch (err) {
@@ -266,9 +361,6 @@ export function checkBrainGatesForTool(
   try {
     ensureCollapsedOnce(db);
     const checks = listBrainItems(db, { kind: 'check', status: 'approved', limit: 200 });
-    if (checks.length === 0) {
-      return { blocked: false, reason: null, entryId: null };
-    }
     // Filter checks to global or matching active scope.
     const scoped = checks.filter((c) => {
       if (c.goalId != null && (!goal || Number(c.goalId) !== Number(goal.id))) return false;
@@ -276,27 +368,29 @@ export function checkBrainGatesForTool(
       if (c.project && goal?.project && c.project.toLowerCase() !== String(goal.project).toLowerCase()) return false;
       return true;
     });
-    const result = evaluateBrainGates({
-      entries: scoped,
-      toolName,
-      input,
-      command,
-      goal,
-      ledger,
-      goalFacts,
-    });
-    if (result?.blocked) {
-      try {
-        recordBrainGateEvent(db, {
-          sessionId,
-          itemId: result.entryId ?? null,
-          toolName,
-          blocked: true,
-          reason: result.reason ?? '',
-        });
-      } catch {
-        // fail-open: telemetry failure must not hinder gate evaluation
-      }
+    const result =
+      scoped.length === 0
+        ? { blocked: false, reason: null, entryId: null }
+        : evaluateBrainGates({
+            entries: scoped,
+            toolName,
+            input,
+            command,
+            goal,
+            ledger,
+            goalFacts,
+          });
+    const blocked = Boolean(result?.blocked);
+    try {
+      recordBrainGateEvent(db, {
+        sessionId,
+        itemId: blocked ? (result?.entryId ?? null) : null,
+        toolName,
+        blocked,
+        reason: blocked ? (result?.reason ?? '') : (result?.reason ?? 'allowed'),
+      });
+    } catch {
+      // fail-open: telemetry failure must not hinder gate evaluation
     }
     return result;
   } catch {
@@ -304,35 +398,164 @@ export function checkBrainGatesForTool(
   }
 }
 
+function resolveHookSessionScope(db, relieSessionId) {
+  const empty = {
+    session: null,
+    goal: null,
+    loop: null,
+    loopTemplate: null,
+    ledger: null,
+    goalFacts: null,
+    project: null,
+    repos: [],
+    stepKey: null,
+  };
+  const sid = typeof relieSessionId === 'string' ? relieSessionId.trim() : '';
+  if (!sid) return empty;
+
+  let session = null;
+  try {
+    session = getSession(db, sid);
+  } catch {
+    try {
+      const row = db
+        .prepare('SELECT id, project, goal_id FROM sessions WHERE id = ?1')
+        .get(sid);
+      if (row) {
+        session = {
+          id: row.id,
+          project: row.project ?? null,
+          goalId: row.goal_id ?? null,
+        };
+      }
+    } catch {
+      session = null;
+    }
+  }
+  if (!session) return empty;
+
+  let goal = null;
+  if (session.goalId != null) {
+    try {
+      goal = getGoal(db, session.goalId);
+    } catch {
+      goal = null;
+    }
+  }
+
+  let loop = null;
+  let loopTemplate = null;
+  let ledger = null;
+  let goalFacts = null;
+  if (goal) {
+    try {
+      loop = getGoalLoop(db, goal.id);
+      if (loop?.templateId != null) {
+        try {
+          loopTemplate = getLoopTemplate(db, loop.templateId);
+        } catch {
+          loopTemplate = null;
+        }
+      }
+      if (loop) {
+        try {
+          ledger = getLoopLedger(db, goal.id);
+        } catch {
+          ledger = null;
+        }
+      }
+    } catch {
+      // loops tables may not exist in minimal DBs
+    }
+    try {
+      const rawFacts = listGoalFacts(db, goal.id);
+      if (rawFacts && typeof rawFacts === 'object' && !Array.isArray(rawFacts)) {
+        const flatFacts = { ...rawFacts };
+        for (const val of Object.values(rawFacts)) {
+          if (val && typeof val === 'object' && !Array.isArray(val)) {
+            Object.assign(flatFacts, val);
+          }
+        }
+        goalFacts = flatFacts;
+      } else {
+        goalFacts = rawFacts;
+      }
+    } catch {
+      goalFacts = null;
+    }
+  }
+
+  const project = session.project ?? goal?.project ?? null;
+  const repos = goal?.repo ? [goal.repo] : [];
+  const stepKey = loop ? resolveLoopStepKey({ loop, template: loopTemplate, ledger }) : null;
+
+  return {
+    session,
+    goal,
+    loop,
+    loopTemplate,
+    ledger,
+    goalFacts,
+    project,
+    repos,
+    stepKey,
+  };
+}
+
 /**
  * Executes a Claude Code or Antigravity CLI (`agy`) hook invocation against Relie's brain.
  * Always fails open with the engine's safe pass-through response.
  */
-export function runBrainHook(db, { engine = 'claude', rawInput = {} } = {}) {
+export function runBrainHook(db, { engine = 'claude', rawInput = {}, env = process.env } = {}) {
   const normalized = normalizeHookInput(engine, rawInput);
   try {
+    const relieSessionId = String(env?.RELIE_SESSION_ID ?? '').trim() || null;
+    const hookScope = resolveHookSessionScope(db, relieSessionId);
+    const effectiveSessionId =
+      (hookScope.session ? relieSessionId : null) || normalized.sessionId || relieSessionId || null;
+
     if (normalized.event === 'gate') {
       const gate = checkBrainGatesForTool(db, {
-        sessionId: normalized.sessionId,
+        sessionId: effectiveSessionId,
         toolName: normalized.toolName,
         input: normalized.toolInput,
+        goal: hookScope.goal,
+        loop: hookScope.loop,
+        ledger: hookScope.ledger,
+        goalFacts: hookScope.goalFacts,
       });
       return formatHookOutput(normalized.engine, 'gate', gate);
     }
 
     if (normalized.event === 'pre') {
+      let prevReplyTail = '';
+      let isCorrection = false;
       if (normalized.prompt) {
         const transcriptCtx = readLastTurnFromTranscript(normalized.transcriptPath);
-        captureCorrectionIfNeeded(db, {
-          sessionId: normalized.sessionId,
+        prevReplyTail = transcriptCtx.prevReplyTail;
+        const captureRes = captureCorrectionIfNeeded(db, {
+          sessionId: effectiveSessionId,
           prompt: normalized.prompt,
           prevPrompt: transcriptCtx.prevPrompt,
-          prevReplyTail: transcriptCtx.prevReplyTail,
+          prevReplyTail,
+          goalId: hookScope.goal?.id ?? null,
+          loopId: hookScope.loop?.templateId ?? hookScope.loop?.loopId ?? hookScope.loopTemplate?.id ?? null,
+          stepKey: hookScope.stepKey,
+          project: hookScope.project,
         });
+        isCorrection = Boolean(captureRes?.signal?.isCorrection);
       }
       const assembled = assembleBrainForTurn(db, {
-        sessionId: normalized.sessionId,
+        sessionId: effectiveSessionId,
         prompt: normalized.prompt,
+        prevReplyTail,
+        isCorrection,
+        goal: hookScope.goal,
+        loop: hookScope.loop,
+        loopTemplate: hookScope.loopTemplate,
+        ledger: hookScope.ledger,
+        project: hookScope.project,
+        repos: hookScope.repos,
       });
       return formatHookOutput(normalized.engine, 'pre', { block: assembled.block });
     }
@@ -823,9 +1046,16 @@ export function rescanSessionCorrections(db, { sessionId, turns = [], goalId = n
     if (t.role !== 'user') continue;
     if (prevAssistant) {
       const text = String(t.text ?? '');
-      const dup = seenTurnIds.has(Number(t.id)) || seenTexts.has(text.trim().slice(0, 300));
+      const intentText = extractUserIntent(text);
+      const dup =
+        seenTurnIds.has(Number(t.id)) ||
+        seenTexts.has(text.trim().slice(0, 300)) ||
+        (Boolean(intentText) && seenTexts.has(intentText.trim().slice(0, 300)));
       if (!dup) {
-        const signal = detectCorrectionSignal({ prompt: text, prevReplyTail: String(prevAssistant.text ?? '').slice(-800) });
+        const signal = detectCorrectionSignal({
+          prompt: intentText,
+          prevReplyTail: String(prevAssistant.text ?? '').slice(-800),
+        });
         if (signal.isCorrection) {
           logged.push(
             addBrainCase(db, {
@@ -840,7 +1070,7 @@ export function rescanSessionCorrections(db, { sessionId, turns = [], goalId = n
               reasons: signal.reasons,
               promptNExcerpt: String(prevUser?.text ?? '').slice(0, 600),
               replyNExcerpt: String(prevAssistant.text ?? '').slice(-800),
-              correctionText: text,
+              correctionText: intentText || text,
             }),
           );
         }

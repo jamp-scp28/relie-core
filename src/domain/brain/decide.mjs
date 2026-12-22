@@ -4,7 +4,9 @@
  * Pass 1: deterministic scope / always / keyword / tool / path triggers (<1ms).
  * Pass 2: wink-nlp lemma overlap + SQLite FTS5 BM25 scores + `does_not_apply` penalty (<5ms).
  * Ranking: relevance * log2(2 + evidenceCount) * recencyDecay(updatedAt).
- * Session dedup: skips entries already injected in this session unless `triggers.repeat === true`.
+ * Session dedup: skips entries already injected in this session unless `triggers.repeat === true`
+ *   or a matching goal/loop/step rule/check is refreshed on a correction or turn cadence.
+ * Approved checks (`kind === 'check'`) are injected by default unless `triggers.inject === false`.
  * Fail-open: any unexpected error returns `{ items: [], confidence: 0 }`.
  */
 import { estimateTokens, tokenizeText } from './nlp.mjs';
@@ -12,8 +14,15 @@ import { estimateTokens, tokenizeText } from './nlp.mjs';
 export const DEFAULT_BRAIN_TOKEN_BUDGET = 600;
 export const DEFAULT_SCOPED_TOKEN_BUDGET = 1500;
 export const DEFAULT_MAX_TRIGGERED = 4;
+export const DEFAULT_REFRESH_EVERY = 5;
 
 const APPROVED_STATUSES = new Set(['active', 'approved']);
+const REFRESHABLE_KINDS = new Set(['rule', 'check']);
+
+function isRefreshableScopedEntry(entry, normalizedKind) {
+  if (!REFRESHABLE_KINDS.has(normalizedKind)) return false;
+  return Boolean(entry.stepKey || entry.goalId != null || entry.loopId != null);
+}
 
 export function isApprovedStatus(status) {
   return APPROVED_STATUSES.has(String(status ?? '').trim().toLowerCase());
@@ -150,6 +159,7 @@ export function decide(context = {}, candidates = [], opts = {}) {
         stats: {
           evaluated: 0,
           skippedDedup: 0,
+          refreshed: 0,
           budgetTokens: context.tokenBudget ?? DEFAULT_BRAIN_TOKEN_BUDGET,
           scopedBudgetTokens: context.scopedTokenBudget ?? DEFAULT_SCOPED_TOKEN_BUDGET,
         },
@@ -175,6 +185,20 @@ export function decide(context = {}, candidates = [], opts = {}) {
         ? context.maxTriggered
         : DEFAULT_MAX_TRIGGERED;
 
+    const isCorrection = context.isCorrection === true;
+    const turnNumber =
+      Number.isFinite(context.turnNumber) && context.turnNumber > 0
+        ? Math.floor(context.turnNumber)
+        : 0;
+    const refreshEvery =
+      context.refreshEvery === false
+        ? 0
+        : Number.isFinite(context.refreshEvery) && context.refreshEvery >= 0
+          ? Math.floor(context.refreshEvery)
+          : DEFAULT_REFRESH_EVERY;
+    const isCadenceRefresh = turnNumber > 0 && refreshEvery > 0 && turnNumber % refreshEvery === 0;
+    const shouldRefreshScoped = isCorrection || isCadenceRefresh;
+
     const alreadyInjected = new Set(
       Array.isArray(context.alreadyInjectedIds)
         ? context.alreadyInjectedIds.map((id) => Number(id))
@@ -191,26 +215,36 @@ export function decide(context = {}, candidates = [], opts = {}) {
     const coreItems = [];
     const scopedItems = [];
     const triggeredItems = [];
+    const refreshedIds = new Set();
     let skippedDedup = 0;
 
     for (const raw of candidates) {
       if (!raw || !isApprovedStatus(raw.status)) continue;
-      // Deterministic gates (`kind === 'check'`) run in gates.mjs, unless explicitly marked always/injectable.
+      // Approved checks are injected by default unless explicitly opted out via `triggers.inject === false`.
       const triggers = parseTriggers(raw.triggers ?? raw.triggersJson ?? raw.triggers_json);
-      if (raw.kind === 'check' && triggers.inject !== true) continue;
-
-      const id = Number(raw.id);
-      if (alreadyInjected.has(id) && triggers.repeat !== true) {
-        skippedDedup += 1;
-        continue;
-      }
+      const kind = String(raw.kind ?? 'rule').trim().toLowerCase();
+      if (kind === 'check' && triggers.inject === false) continue;
 
       const scope = scopeMatches(raw, context);
       if (!scope.matched) continue;
 
+      const id = Number(raw.id);
+      const wasPreviouslyInjected = alreadyInjected.has(id);
+      const canRefresh = shouldRefreshScoped && isRefreshableScopedEntry(raw, kind);
+      if (wasPreviouslyInjected && triggers.repeat !== true && !canRefresh) {
+        skippedDedup += 1;
+        continue;
+      }
+      const isRefreshed = wasPreviouslyInjected && triggers.repeat !== true && canRefresh;
+      if (isRefreshed) refreshedIds.add(id);
+
       const det = matchDeterministicTriggers(triggers, promptText);
       const reasons = [...det.reasons];
       if (scope.reason) reasons.push(scope.reason);
+      if (isRefreshed) {
+        if (isCorrection) reasons.push('refresh:correction');
+        if (isCadenceRefresh) reasons.push('refresh:cadence');
+      }
 
       const appliesText = [raw.applies ?? '', raw.title ?? '', raw.body ?? ''].filter(Boolean).join(' ');
       const appliesTok = tokenizeText(appliesText);
@@ -309,6 +343,7 @@ export function decide(context = {}, candidates = [], opts = {}) {
         evaluated: candidates.length,
         selected: selected.length,
         skippedDedup,
+        refreshed: selected.filter((i) => refreshedIds.has(i.id)).length,
         usedTokens: used.coreAndTriggered + used.scoped,
         usedScopedTokens: used.scoped,
         budgetTokens: tokenBudget,

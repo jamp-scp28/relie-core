@@ -6,8 +6,6 @@ import { fileURLToPath } from 'node:url';
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { resolveLoopStepKey } from '../domain/coordinator.mjs';
-import { formatPlaybookBlock, selectForPrompt } from '../domain/playbook.mjs';
 import { readStackSettings } from '../infra/settings.mjs';
 
 const RESERVED_SLASH = new Set([
@@ -232,47 +230,6 @@ function clipBlock(s, max) {
 }
 
 /**
- * Selects active playbook entries matching the turn's goal, project, repos, and current loop step.
- */
-export function selectTurnPlaybookEntries({
-  entries = [],
-  goal = null,
-  project = null,
-  linked = [],
-  repos = [],
-  loop = null,
-  loopTemplate = null,
-  ledger = null,
-} = {}) {
-  if (!Array.isArray(entries) || entries.length === 0) return [];
-  const tpl = loopTemplate || loop?.template || null;
-  const stepKey = loop ? resolveLoopStepKey({ loop, template: tpl, ledger }) : null;
-  const allowedRepos = new Set(
-    [
-      ...(Array.isArray(linked) ? linked.flatMap((l) => [l?.name, l?.path]) : []),
-      ...(Array.isArray(repos) ? repos : []),
-      goal?.repo,
-    ]
-      .map((r) => (typeof r === 'string' ? r.trim() : ''))
-      .filter(Boolean),
-  );
-  const filtered =
-    allowedRepos.size > 0
-      ? entries.filter((e) => {
-          const r = typeof e?.repo === 'string' ? e.repo.trim() : '';
-          return !r || allowedRepos.has(r);
-        })
-      : entries;
-  return selectForPrompt({
-    entries: filtered,
-    stepKey,
-    loopId: loop?.templateId ?? loop?.loopId ?? tpl?.id ?? null,
-    goalId: goal?.id ?? null,
-    project: project ?? goal?.project ?? null,
-  });
-}
-
-/**
  * Builds the turn note appended to the prompt passed to the headless CLI.
  * Returns `''` when nothing applies.
  */
@@ -285,10 +242,7 @@ export function buildTurnNote({
   goal = null,
   goalNotes = [],
   priorSessions = [],
-  memoriesBlock = '',
-  playbookBlock = '',
   brainBlock = '',
-  playbook = [],
   loop = null,
   loopTemplate = null,
   includeNextSteps = false,
@@ -350,11 +304,6 @@ export function buildTurnNote({
     note += `\n\nState of "${project ?? '(none)'}":\n${String(brief).trim()}`;
   }
 
-  const hasBrainBlock = Boolean(brainBlock && String(brainBlock).trim() !== '');
-  if (!hasBrainBlock && memoriesBlock && String(memoriesBlock).trim() !== '') {
-    note += `\n\n${String(memoriesBlock).trim()}`;
-  }
-
   if (loop && typeof loop === 'object') {
     const tpl = loopTemplate || loop.template || null;
     const loopLines = [];
@@ -397,25 +346,8 @@ export function buildTurnNote({
     note += `\n\n${LOOP_QUESTIONS_RULE}`;
   }
 
-  if (hasBrainBlock) {
+  if (brainBlock && String(brainBlock).trim() !== '') {
     note += `\n\n${String(brainBlock).trim()}`;
-  } else {
-    const resolvedPlaybookBlock =
-      playbookBlock && String(playbookBlock).trim() !== ''
-        ? String(playbookBlock).trim()
-        : formatPlaybookBlock(
-            selectTurnPlaybookEntries({
-              entries: playbook,
-              goal,
-              project,
-              linked,
-              loop,
-              loopTemplate,
-            }),
-          );
-    if (resolvedPlaybookBlock) {
-      note += `\n\n${resolvedPlaybookBlock}`;
-    }
   }
 
   note += skillNote(workspace, prompt);

@@ -505,7 +505,16 @@ export function updateBrainItem(db, id, patch = {}, nowArg) {
 }
 
 export function approveBrainItem(db, id, patch = {}) {
-  const approved = updateBrainItem(db, id, { ...patch, status: 'approved' });
+  ensureBrainSchema(db);
+  const existing = getBrainItem(db, id);
+  if (!existing) return null;
+  const { revive = false, ...rest } = patch ?? {};
+  if (existing.status === 'retired' && !revive) {
+    throw new Error(
+      `Brain item #${existing.id} is retired; pass { revive: true } or --revive to revive it`,
+    );
+  }
+  const approved = updateBrainItem(db, id, { ...rest, status: 'approved' });
   // A distilled draft that replaces older items retires them once it goes live, so no duplicates stay active.
   if (approved) {
     const t = approved.triggers ?? {};
@@ -938,6 +947,17 @@ export function collapseLegacyKnowledge(db, { dropLegacyContent = false, now = n
     // Never overwrite rows that have been explicitly retired in brain_items.
     if (exists.status === 'retired') {
       return false;
+    }
+    // Playbook retirement overrides newer Brain timestamps and repairs revived source-linked rows.
+    if (sourceKind === 'playbook_migration' && payload.status === 'retired') {
+      const retireNow =
+        exists.updated_at && String(effectiveNow) <= String(exists.updated_at)
+          ? String(now) >= String(exists.updated_at)
+            ? now
+            : exists.updated_at
+          : effectiveNow;
+      updateBrainItem(db, exists.id, payload, retireNow);
+      return true;
     }
     if (legacyUpdatedAt) {
       if (exists.updated_at && String(legacyUpdatedAt) <= String(exists.updated_at)) {

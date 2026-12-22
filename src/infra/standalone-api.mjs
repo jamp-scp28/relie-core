@@ -18,13 +18,12 @@ import {
   seedLoopLedger,
 } from '../app/loop-ledger.mjs';
 import { isTimestampAtOrBefore, readGoalPause, resolveCurrentStepKey } from '../app/loop-pause.mjs';
-import { buildTurnNote, selectTurnPlaybookEntries } from '../app/turn-note.mjs';
+import { buildTurnNote } from '../app/turn-note.mjs';
 import { resolveGrants } from '../domain/grants.mjs';
 import { isDisallowedByEffects } from '../domain/command-policy.mjs';
-import { normalizeStopKeys, resolveLoopStepKey } from '../domain/coordinator.mjs';
+import { normalizeStopKeys } from '../domain/coordinator.mjs';
 import { isClosed, isOpen } from '../domain/goals.mjs';
 import { formatQuestionAnswers } from '../domain/loop-questions.mjs';
-import { formatPlaybookBlock } from '../domain/playbook.mjs';
 import { clearActivity, clearActivityBackgroundAgents, readActivity, writeActivity } from './activity.mjs';
 import { touchWorkerWake } from './worker-wake.mjs';
 import { buildModelsMap, normalizeEngineId } from '../domain/engines.mjs';
@@ -80,7 +79,6 @@ import {
 import {
   deleteMemory as deleteMemoryDb,
   ensureMemoriesSchema,
-  formatMemoriesBlock,
   listMemories as listMemoriesDb,
   upsertMemory,
 } from './db/memories.mjs';
@@ -91,11 +89,7 @@ import {
   updateGoalLoopState,
   getLoopTemplate,
 } from './db/loops.mjs';
-import {
-  ensurePlaybookSchema,
-  listEntries as listPlaybookEntriesDb,
-  migratePostmortemsToPlaybook,
-} from './db/playbook.mjs';
+import { migratePostmortemsToPlaybook } from './db/playbook.mjs';
 import {
   createPostmortem as createPostmortemDb,
   ensurePostmortemsSchema,
@@ -306,6 +300,18 @@ function requireSession(db, id) {
   return session;
 }
 
+function lookupCoordinatorGoalId(db, sessionId) {
+  if (!sessionId) return null;
+  try {
+    const row = db
+      .prepare('SELECT goal_id AS goalId FROM goal_loops WHERE coordinator_session_id = ?1 LIMIT 1')
+      .get(sessionId);
+    return row?.goalId != null ? Number(row.goalId) : null;
+  } catch {
+    return null;
+  }
+}
+
 function requireGoal(db, id) {
   const gid = Number(id);
   if (!Number.isInteger(gid) || gid <= 0) {
@@ -479,7 +485,8 @@ export function createStandaloneApi({
 
     try {
       const sess = getSession(db, sid);
-      const gateGoal = sess?.goalId != null ? getGoal(db, sess.goalId) : null;
+      const gateGoalId = sess?.goalId ?? lookupCoordinatorGoalId(db, sid);
+      const gateGoal = gateGoalId != null ? getGoal(db, gateGoalId) : null;
       let gateLoop = null;
       let gateLedger = null;
       let gateFacts = null;
@@ -498,6 +505,7 @@ export function createStandaloneApi({
         }
       }
       const gateResult = checkBrainGatesForTool(db, {
+        sessionId: sid,
         toolName: resolvedTool,
         input: resolvedInput,
         command,
@@ -757,7 +765,10 @@ export function createStandaloneApi({
     return typeof saved === 'string' && saved.length > 0 ? saved : null;
   };
 
-  const prepareTurn = (id, { prompt, project = null, initialDirs = [], goalId = null, includeGoalContext = true }) => {
+  const prepareTurn = (
+    id,
+    { prompt, project = null, initialDirs = [], goalId = null, brainGoalId = null, includeGoalContext = true },
+  ) => {
     const links = readLinks();
     const projectItems = safeProjectItems(project);
     const { dirs, linked } = resolveGrants({
@@ -774,6 +785,13 @@ export function createStandaloneApi({
     }
 
     const goal = goalId != null ? getGoal(db, goalId) : null;
+    const resolvedBrainGoalId = goalId ?? brainGoalId ?? lookupCoordinatorGoalId(db, id);
+    const brainGoal =
+      resolvedBrainGoalId != null
+        ? goal && Number(goal.id) === Number(resolvedBrainGoalId)
+          ? goal
+          : getGoal(db, resolvedBrainGoalId)
+        : null;
     let priorSessions = [];
     if (goal && includeGoalContext) {
       try {
@@ -799,22 +817,16 @@ export function createStandaloneApi({
         brief = '';
       }
     }
-    let memoriesBlock = '';
+
     const repos = linked.flatMap((l) => [l?.name, l?.path]).filter(Boolean);
-    try {
-      ensureMemoriesSchema(db);
-      memoriesBlock = formatMemoriesBlock(listMemoriesDb(db, { project, repos }));
-    } catch {
-      memoriesBlock = '';
-    }
 
     let loop = null;
     let loopTemplate = null;
     let ledger = null;
-    if (goal && includeGoalContext) {
+    if (brainGoal) {
       try {
         ensureLoopsSchema(db);
-        loop = getGoalLoop(db, goal.id);
+        loop = getGoalLoop(db, brainGoal.id);
         if (loop) {
           loopTemplate = getLoopTemplate(db, loop.templateId);
         }
@@ -824,63 +836,11 @@ export function createStandaloneApi({
       }
       if (loop) {
         try {
-          ledger = getLoopLedger(db, goal.id);
+          ledger = getLoopLedger(db, brainGoal.id);
         } catch {
           ledger = null;
         }
       }
-    }
-
-    let playbookBlock = '';
-    try {
-      ensurePlaybookSchema(db);
-      const seenIds = new Set();
-      const combined = [];
-      const addRows = (rows) => {
-        for (const row of rows) {
-          if (!seenIds.has(row.id)) {
-            seenIds.add(row.id);
-            combined.push(row);
-          }
-        }
-      };
-
-      const resolvedProject = project ?? (includeGoalContext ? goal?.project : null) ?? null;
-      const allRepos = [
-        ...repos,
-        ...(includeGoalContext && goal?.repo ? [goal.repo] : []),
-      ];
-
-      if (goal && includeGoalContext) {
-        addRows(listPlaybookEntriesDb(db, { goalId: goal.id, status: 'active' }));
-        if (loop) {
-          addRows(listPlaybookEntriesDb(db, { loopId: loop.templateId, status: 'active' }));
-          const stepKey = resolveLoopStepKey({ loop, template: loopTemplate, ledger });
-          if (stepKey) {
-            addRows(listPlaybookEntriesDb(db, { stepKey, status: 'active' }));
-          }
-        }
-      }
-      for (const repo of new Set(allRepos)) {
-        addRows(listPlaybookEntriesDb(db, { repo, status: 'active' }));
-      }
-      if (resolvedProject) {
-        addRows(listPlaybookEntriesDb(db, { project: resolvedProject, status: 'active' }));
-      }
-
-      const selectedPlaybook = selectTurnPlaybookEntries({
-        entries: combined,
-        goal: includeGoalContext ? goal : null,
-        project: resolvedProject,
-        linked,
-        repos: allRepos,
-        loop,
-        loopTemplate,
-        ledger,
-      });
-      playbookBlock = formatPlaybookBlock(selectedPlaybook);
-    } catch {
-      playbookBlock = '';
     }
 
     let goalNotes = [];
@@ -912,10 +872,10 @@ export function createStandaloneApi({
     }
 
     const skipBrainForOrigin = sessionOrigin === 'retro' || sessionOrigin === 'job';
-    const resolvedBrainProject = project ?? (includeGoalContext ? goal?.project : null) ?? null;
+    const resolvedBrainProject = project ?? brainGoal?.project ?? null;
     const allBrainRepos = [
       ...repos,
-      ...(includeGoalContext && goal?.repo ? [goal.repo] : []),
+      ...(brainGoal?.repo ? [brainGoal.repo] : []),
     ];
     const brainResult = skipBrainForOrigin
       ? { block: '', items: [], injectedIds: [], tokenEst: 0, confidence: 0 }
@@ -923,7 +883,7 @@ export function createStandaloneApi({
           sessionId: id,
           prompt,
           prevReplyTail,
-          goal: includeGoalContext ? goal : null,
+          goal: brainGoal,
           loop,
           loopTemplate,
           ledger,
@@ -940,24 +900,20 @@ export function createStandaloneApi({
       goal: includeGoalContext ? goal : null,
       goalNotes,
       priorSessions,
-      memoriesBlock,
-      playbookBlock,
       brainBlock: brainResult.block,
-      loop,
-      loopTemplate,
+      loop: includeGoalContext && goal ? loop : null,
+      loopTemplate: includeGoalContext && goal ? loopTemplate : null,
       includeNextSteps: true,
     });
 
     instrumentTurnContext(db, {
       sessionId: id,
-      goalId: goal?.id ?? null,
+      goalId: brainGoal?.id ?? null,
       sources: {
         brief,
         goalContext: includeGoalContext && goal?.context ? goal.context : '',
         goalNotes: goalNotes.map((n) => n?.data ?? n ?? '').join('\n'),
         brain: brainResult.block,
-        memoriesLegacy: brainResult.block ? '' : memoriesBlock,
-        playbookLegacy: brainResult.block ? '' : playbookBlock,
         totalNote: note,
       },
       brainInjectedCount: brainResult.injectedIds.length,
@@ -1327,6 +1283,7 @@ export function createStandaloneApi({
       loopId = null,
       chrome = false,
       goalId = null,
+      brainGoalId = null,
       parentId = null,
       permissionMode = null,
       origin = null,
@@ -1399,6 +1356,7 @@ export function createStandaloneApi({
         project,
         initialDirs: Array.isArray(dirs) ? dirs : [],
         goalId: resolvedGoalId,
+        brainGoalId: brainGoalId != null && brainGoalId !== '' ? Number(brainGoalId) : null,
         includeGoalContext: true,
       });
       const sendOpts = { dirs: resolved.dirs, author: resolvedAuthor };
@@ -1415,7 +1373,7 @@ export function createStandaloneApi({
 
     startForGoal: startGoalSession,
 
-    sendMessage: async (id, prompt, { queue = null, author = null } = {}) => {
+    sendMessage: async (id, prompt, { queue = null, author = null, brainGoalId = null } = {}) => {
       const existing = requireSession(db, id);
       if (isUnattended) assertUnattendedEngine(existing.engine, unattendedEngines);
       if (typeof prompt !== 'string' || prompt.trim() === '') {
@@ -1426,6 +1384,7 @@ export function createStandaloneApi({
         project: existing.project ?? null,
         initialDirs: existing.dirs ?? [],
         goalId: existing.goalId ?? null,
+        brainGoalId: brainGoalId != null && brainGoalId !== '' ? Number(brainGoalId) : null,
         includeGoalContext: !existing.cliId,
       });
       const resolvedAuthor = author || (isUnattended ? 'system' : 'human');
