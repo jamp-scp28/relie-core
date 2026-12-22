@@ -4,7 +4,6 @@
  */
 
 import { normalizeTemplateSteps } from './loop-ledger.mjs';
-import { formatPlaybookBlock, selectForPrompt } from './playbook.mjs';
 
 const CONSECUTIVE_FAILURE_EXPR_RE =
   /^consecutive[_\s-]*failures\s*(>=|>|=)\s*(\d+)$/i;
@@ -641,15 +640,6 @@ function formatStep(step, index, currentStep) {
   return `${marker}${index}. ${String(step)}`;
 }
 
-function formatMemory(item) {
-  if (typeof item === 'string') return `- ${item}`;
-  if (!item || typeof item !== 'object') return null;
-  const kind = item.kind ? `[${item.kind}] ` : '';
-  const key = item.key ?? item.title ?? 'memory';
-  const content = item.content ?? item.summary ?? '';
-  return content ? `- ${kind}${key}: ${content}` : `- ${kind}${key}`;
-}
-
 /**
  * Resolves the step key for the current loop step from ledger, loop state, or template steps.
  * @param {{
@@ -832,8 +822,6 @@ function formatCycle(cycle) {
  *   loop?: Record<string, unknown> | null,
  *   template?: Record<string, unknown> | null,
  *   trigger?: string | Record<string, unknown> | null,
- *   memories?: Array<string | Record<string, unknown>>,
- *   playbook?: Array<Record<string, unknown>>,
  *   notes?: Array<string | Record<string, unknown>>,
  *   recentSessions?: Array<Record<string, unknown>>,
  *   ledger?: Array<Record<string, unknown>> | null,
@@ -850,8 +838,6 @@ export function buildCoordinatorPrompt({
   loop = null,
   template = null,
   trigger = null,
-  memories = [],
-  playbook = [],
   notes = [],
   recentSessions = [],
   ledger = null,
@@ -1013,26 +999,6 @@ export function buildCoordinatorPrompt({
     }
   }
   sections.push(stopLines.join('\n'));
-
-  // Memories section
-  const memoryLines = (Array.isArray(memories) ? memories : []).map(formatMemory).filter(Boolean);
-  if (memoryLines.length > 0) {
-    sections.push(`## Memories\n${memoryLines.join('\n')}`);
-  }
-
-  // Playbook section (loop entries + current step + matching goal/project entries)
-  const currentStepKey = resolveLoopStepKey({ loop, template, ledger: activeLedger });
-  const playbookEntries = selectForPrompt({
-    entries: Array.isArray(playbook) ? playbook : [],
-    stepKey: currentStepKey,
-    loopId: loop?.templateId ?? loop?.loopId ?? template?.id ?? null,
-    goalId: goal?.id ?? null,
-    project: goal?.project ?? null,
-  });
-  const playbookBlock = formatPlaybookBlock(playbookEntries, { heading: '## Playbook' });
-  if (playbookBlock) {
-    sections.push(playbookBlock);
-  }
 
   // Output contract
   sections.push(

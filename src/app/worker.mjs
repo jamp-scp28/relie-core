@@ -25,8 +25,6 @@ import { addEvent, getGoal, recentUserNotes, setGoalStatus } from '../infra/db/g
 import { claimJob, dueRunnableJobs, finishJob, listGoalJobs, upsertGoalJob } from '../infra/db/jobs.mjs';
 import { ensureLoopProgressSchema } from '../infra/db/loop-progress.mjs';
 import { getGoalLoop, getLoopTemplate, patchGoalLoopState, updateGoalLoopState } from '../infra/db/loops.mjs';
-import { ensureMemoriesSchema, listMemories } from '../infra/db/memories.mjs';
-import { ensurePlaybookSchema, listEntries } from '../infra/db/playbook.mjs';
 import { getSession, getTurns, listGoalSessions, setStatus as setSessionStatus } from '../infra/db/sessions.mjs';
 import { readMaxParallelGoals, readRetroSettings, readWorkspaceSettings } from '../infra/settings.mjs';
 import { runPluginTool } from '../infra/plugin-tools.mjs';
@@ -416,47 +414,6 @@ function tryLedger(stdout, goalId, fn, fallback = null) {
   }
 }
 
-function loadCoordinatorContext(db, goal, loop = null) {
-  let memories = [];
-  try {
-    ensureMemoriesSchema(db);
-    memories = listMemories(db, { project: goal?.project ?? null });
-  } catch {
-    memories = [];
-  }
-
-  let playbook = [];
-  try {
-    ensurePlaybookSchema(db);
-    const seen = new Set();
-    const add = (rows) => {
-      for (const row of rows) {
-        if (!seen.has(row.id)) {
-          seen.add(row.id);
-          playbook.push(row);
-        }
-      }
-    };
-    const loopId =
-      loop?.templateId ??
-      (goal?.id != null ? loadLoopForGoal(db, goal.id).loop?.templateId : null) ??
-      null;
-    if (loopId != null) {
-      add(listEntries(db, { loopId, status: 'active' }));
-    }
-    if (goal?.id != null) {
-      add(listEntries(db, { goalId: goal.id, status: 'active' }));
-    }
-    if (goal?.project) {
-      add(listEntries(db, { project: goal.project, status: 'active' }));
-    }
-  } catch {
-    playbook = [];
-  }
-
-  return { memories, playbook };
-}
-
 function listOpenGoalsWithLoop(db) {
   try {
     return db
@@ -799,7 +756,6 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
     return;
   }
 
-  const { memories, playbook } = loadCoordinatorContext(db, goal, loop);
   let notes = [];
   try {
     notes = recentUserNotes(db, goal.id, 10);
@@ -842,8 +798,6 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
     loop,
     template,
     trigger,
-    memories,
-    playbook,
     notes,
     recentSessions,
     ledger: tryLedger(stdout, goal.id, () => getLoopLedger(db, goal.id)),
@@ -859,7 +813,10 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
   try {
     const existingCoord = coordSessionId ? getSession(db, coordSessionId) : null;
     if (existingCoord && existingCoord.status !== 'closed') {
-      await api.sendMessage(coordSessionId, coordinatorPrompt, { author: 'system' });
+      await api.sendMessage(coordSessionId, coordinatorPrompt, {
+        author: 'system',
+        brainGoalId: goal.id,
+      });
     } else {
       const created = await api.createSession({
         prompt: coordinatorPrompt,
@@ -867,6 +824,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
         engine,
         origin: 'coordinator',
         author: 'system',
+        brainGoalId: goal.id,
       });
       coordSessionId = created?.id ?? null;
       if (coordSessionId) {

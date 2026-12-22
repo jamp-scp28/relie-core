@@ -94,7 +94,7 @@ describe('domain/coordinator', () => {
   });
 
   describe('buildCoordinatorPrompt', () => {
-    it('renders goal, loop, template, trigger, hard stops, memories, and playbook (loop + current step)', () => {
+    it('renders goal, loop, template, trigger, and hard stops without legacy memories or playbook sections', () => {
       const prompt = buildCoordinatorPrompt({
         goal: {
           id: 7,
@@ -125,10 +125,6 @@ describe('domain/coordinator', () => {
         memories: [{ kind: 'fact', key: 'test-cmd', content: 'node --test' }],
         playbook: [
           { kind: 'rule', loopId: 1, title: 'Loop invariant', body: 'Keep ledger accurate' },
-          { kind: 'pitfall', loopId: 1, stepKey: 'verify', title: 'flaky-db', body: 'Close sqlite handle in finally' },
-          { kind: 'pitfall', loopId: 1, stepKey: 'plan', title: 'plan-only', body: 'Should not appear on verify step' },
-          { kind: 'rule', loopId: 99, title: 'other-loop', body: 'Should not appear' },
-          { kind: 'rule', loopId: 1, title: 'retired-rule', body: 'Should not appear', status: 'retired' },
         ],
       });
 
@@ -142,19 +138,13 @@ describe('domain/coordinator', () => {
       assert.match(prompt, /## Hard Stops/);
       assert.match(prompt, /prod release/);
       assert.match(prompt, /force push/);
-      assert.match(prompt, /## Memories/);
-      assert.match(prompt, /\[fact\] test-cmd: node --test/);
-      assert.match(prompt, /## Playbook/);
-      assert.match(prompt, /### Rules \(must follow\)\n- Loop invariant: Keep ledger accurate/);
-      assert.match(prompt, /### Pitfalls\n- flaky-db: Close sqlite handle in finally/);
-      assert.doesNotMatch(prompt, /plan-only/);
-      assert.doesNotMatch(prompt, /other-loop/);
-      assert.doesNotMatch(prompt, /retired-rule/);
+      assert.doesNotMatch(prompt, /## Memories/);
+      assert.doesNotMatch(prompt, /## Playbook/);
       assert.doesNotMatch(prompt, /## Postmortems/);
       assert.match(prompt, /<loop-decision>/);
     });
 
-    it('uses the next unfinished ledger item stepKey when selecting step playbook entries', () => {
+    it('renders progress ledger without legacy playbook injection when ledger items are provided', () => {
       const prompt = buildCoordinatorPrompt({
         goal: { id: 8, title: 'Ledger step playbook' },
         loop: { templateId: 2, currentStep: 0, state: { stepKey: 'plan' } },
@@ -171,16 +161,14 @@ describe('domain/coordinator', () => {
           { key: 'implement', title: 'Implement', status: 'pending', attempts: 0 },
         ],
         playbook: [
-          { kind: 'rule', loopId: 2, stepKey: 'plan', text: 'Plan-only guidance' },
           { kind: 'rule', loopId: 2, stepKey: 'implement', text: 'Implement-step guidance' },
-          { kind: 'pitfall', loopId: 2, text: 'Loop-wide pitfall' },
         ],
       });
 
-      assert.match(prompt, /## Playbook/);
-      assert.match(prompt, /Implement-step guidance/);
-      assert.match(prompt, /Loop-wide pitfall/);
-      assert.doesNotMatch(prompt, /Plan-only guidance/);
+      assert.match(prompt, /## Progress Ledger/);
+      assert.match(prompt, /-> \[pending, next\] implement: Implement/);
+      assert.doesNotMatch(prompt, /## Playbook/);
+      assert.doesNotMatch(prompt, /Implement-step guidance/);
     });
 
     it('handles empty or omitted inputs safely', () => {
