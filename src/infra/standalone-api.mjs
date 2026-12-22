@@ -498,6 +498,7 @@ export function createStandaloneApi({
         }
       }
       const gateResult = checkBrainGatesForTool(db, {
+        sessionId: sid,
         toolName: resolvedTool,
         input: resolvedInput,
         command,

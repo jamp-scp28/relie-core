@@ -458,6 +458,10 @@ export async function handleHook(db, _positionals, values, _json, ctx = {}) {
       parsed = {};
     }
   }
-  const output = runBrainHook(db, { engine, rawInput: parsed });
+  const output = runBrainHook(db, {
+    engine,
+    rawInput: parsed,
+    env: ctx?.env ?? process.env,
+  });
   return JSON.stringify(output) + '\n';
 }

@@ -950,7 +950,8 @@ describe('brain/app hooks & CLI (Claude + agy)', () => {
 
       const statsOut = await dispatchCommand(db, parseCliArgs(['brain', 'stats', '--json']));
       const stats = JSON.parse(statsOut);
-      assert.equal(stats.items.approved, 1);
+      // 1 user-added approved rule + 2 built-in git safety checks seeded by ensureGitChecks() during hook execution.
+      assert.equal(stats.items.approved, 3);
       assert.equal(stats.inboxCases, 1);
     } finally {
       db.close();
