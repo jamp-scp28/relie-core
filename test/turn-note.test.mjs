@@ -89,15 +89,27 @@ describe('buildTurnNote', () => {
     assert.doesNotMatch(note, /Fourth pass should be omitted/);
   });
 
-  it('appends memoriesBlock when provided and skips when empty', () => {
-    assert.equal(buildTurnNote({ memoriesBlock: '   ' }), '');
+  it('appends brainBlock when provided, skips when blank, and ignores legacy memoriesBlock/playbookBlock/playbook', () => {
+    assert.equal(buildTurnNote({ brainBlock: '   ' }), '');
+    assert.equal(
+      buildTurnNote({
+        memoriesBlock: '## Memories\n- Legacy memory',
+        playbookBlock: '## Playbook\n- Legacy playbook',
+        playbook: [{ kind: 'rule', title: 'Legacy entry', body: 'Should not inject' }],
+      }),
+      '',
+    );
 
     const note = buildTurnNote({
       brief: 'project: Core',
-      memoriesBlock: 'Memories:\n- Prefer node:test',
+      memoriesBlock: '## Memories\n- Legacy memory',
+      playbookBlock: '## Playbook\n- Legacy playbook',
+      brainBlock: '## Playbook & Brain context\n- [B#1] (rule) Prefer node:test',
     });
     assert.match(note, /State of ".*":\nproject: Core/);
-    assert.match(note, /\n\nMemories:\n- Prefer node:test$/);
+    assert.match(note, /\n\n## Playbook & Brain context\n- \[B#1\] \(rule\) Prefer node:test$/);
+    assert.doesNotMatch(note, /Legacy memory/);
+    assert.doesNotMatch(note, /Legacy playbook/);
   });
 
   it('scans learned-skills and appends memory CLI note when /remember is invoked', () => {
@@ -152,16 +164,8 @@ describe('buildTurnNote', () => {
     assert.match(withLoop, /<loop-questions>/);
   });
 
-  it('appends playbookBlock or formats goal, project, repo, and loop-step playbook entries with formatPlaybookBlock', () => {
-    assert.equal(buildTurnNote({ playbookBlock: '   ', playbook: [] }), '');
-
-    const withBlock = buildTurnNote({
-      brief: 'project: Core',
-      playbookBlock: '## Playbook\n\n### Rules (must follow)\n- Always verify',
-    });
-    assert.match(withBlock, /## Playbook\n\n### Rules \(must follow\)\n- Always verify$/);
-
-    const withEntries = buildTurnNote({
+  it('does not inject legacy playbookBlock or playbook entries even when brainBlock is absent', () => {
+    const note = buildTurnNote({
       project: 'Engineering',
       linked: [{ name: 'relie-core', path: 'C:\\repos\\relie-core' }],
       goal: { id: 10, status: 'working', title: 'Add playbook', project: 'Engineering' },
@@ -171,27 +175,15 @@ describe('buildTurnNote', () => {
         name: 'delivery',
         steps: [{ id: 'plan' }, { id: 'verify' }],
       },
+      playbookBlock: '## Playbook\n\n### Rules (must follow)\n- Always verify',
       playbook: [
         { kind: 'rule', goalId: 10, title: 'Goal rule', body: 'Check all scopes' },
-        { kind: 'rule', project: 'Engineering', title: 'Project rule', body: 'Use ESM' },
-        { kind: 'pitfall', repo: 'relie-core', title: 'Repo pitfall', body: 'Strip ANSI codes' },
-        { kind: 'pitfall', repo: 'other-repo', title: 'Wrong repo', body: 'Skip me' },
-        { kind: 'pitfall', loopId: 3, stepKey: 'verify', title: 'Verify pitfall', body: 'Pass timeout flag' },
-        { kind: 'pitfall', loopId: 3, stepKey: 'plan', title: 'Plan pitfall', body: 'Skip other step' },
-        { kind: 'rule', goalId: 10, title: 'Retired rule', body: 'Skip retired', status: 'retired' },
       ],
     });
 
-    assert.match(withEntries, /## Playbook/);
-    assert.match(withEntries, /### Rules \(must follow\)/);
-    assert.match(withEntries, /- Goal rule: Check all scopes/);
-    assert.match(withEntries, /- Project rule: Use ESM/);
-    assert.match(withEntries, /### Pitfalls/);
-    assert.match(withEntries, /- Verify pitfall: Pass timeout flag/);
-    assert.match(withEntries, /- Repo pitfall: Strip ANSI codes/);
-    assert.doesNotMatch(withEntries, /Wrong repo/);
-    assert.doesNotMatch(withEntries, /Plan pitfall/);
-    assert.doesNotMatch(withEntries, /Retired rule/);
+    assert.doesNotMatch(note, /## Playbook/);
+    assert.doesNotMatch(note, /Always verify/);
+    assert.doesNotMatch(note, /Goal rule/);
   });
 
   it('appends STACK_PLAN_RULE on /batch-plan turns only when stackedPrs is enabled and reflects stackMaxFiles', () => {

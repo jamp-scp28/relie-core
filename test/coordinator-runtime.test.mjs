@@ -106,7 +106,7 @@ function seedLoopGoal(
 }
 
 describe('coordinator runtime wiring', () => {
-  it('buildTurnNote renders loop context and playbookBlock when provided', () => {
+  it('buildTurnNote renders loop context and brainBlock when provided', () => {
     const note = buildTurnNote({
       goal: { id: 7, status: 'working', title: 'Stabilize worker' },
       loop: {
@@ -124,7 +124,7 @@ describe('coordinator runtime wiring', () => {
         steps: [{ id: 'scan' }, { id: 'fix', prompt: 'Apply minimal fix' }],
         doneWhen: 'Green suite',
       },
-      playbookBlock: '## Playbook\n\n### Pitfalls\n- Flaky lock: Reclaim stale lock',
+      brainBlock: '## Playbook & Brain context\n- [B#1] (gotcha) Flaky lock: Reclaim stale lock',
     });
 
     assert.match(note, /Loop context:/);
@@ -134,7 +134,7 @@ describe('coordinator runtime wiring', () => {
     assert.match(note, /Loop done when: Green suite/);
     assert.match(note, /Coordinator session: sess-coord-1/);
     assert.match(note, /Loop state: \{"attempt":2\}/);
-    assert.match(note, /## Playbook\n\n### Pitfalls\n- Flaky lock: Reclaim stale lock/);
+    assert.match(note, /## Playbook & Brain context\n- \[B#1\] \(gotcha\) Flaky lock: Reclaim stale lock/);
   });
 
   it('standalone-api migrates postmortems at startup, injects Playbook into goal turns, and records postmortem on reopenGoal', async () => {
@@ -319,16 +319,19 @@ describe('coordinator runtime wiring', () => {
       assert.equal(loopAfterTick1.consecutiveFailures, 0);
       assert.equal(runner.sent.length, 2);
       assert.equal(runner.sent[0].id, loopAfterTick1.coordinatorSessionId);
-      assert.match(runner.sent[0].prompt, /## Playbook/);
+      assert.doesNotMatch(runner.sent[0].prompt, /## Playbook/);
       assert.doesNotMatch(runner.sent[0].prompt, /## Postmortems/);
-      assert.match(runner.sent[0].prompt, /Keep tests deterministic: Use in-memory fixture/);
-      assert.match(runner.sent[0].prompt, /Loop entry: Always inspect ledger first/);
-      assert.match(runner.sent[0].prompt, /Plan step entry: Do not skip plan scope/);
-      assert.doesNotMatch(runner.sent[0].prompt, /Verify step entry/);
+      assert.doesNotMatch(runner.sent[0].prompt, /## Memories/);
+      assert.match(runner.sent[0].opts.note, /## Playbook & Brain context/);
+      assert.match(runner.sent[0].opts.note, /Keep tests deterministic: Use in-memory fixture/);
+      assert.match(runner.sent[0].opts.note, /Loop entry: Always inspect ledger first/);
+      assert.match(runner.sent[0].opts.note, /Plan step entry: Do not skip plan scope/);
+      assert.doesNotMatch(runner.sent[0].opts.note, /Verify step entry/);
+      assert.doesNotMatch(runner.sent[0].opts.note, /Loop context:/);
       assert.equal(runner.sent[1].prompt, 'Run unit tests');
       assert.match(runner.sent[1].opts.note, /Loop context:/);
       assert.match(runner.sent[1].opts.note, /Coordinator session:/);
-      assert.match(runner.sent[1].opts.note, /## Playbook/);
+      assert.match(runner.sent[1].opts.note, /## Playbook & Brain context/);
       assert.match(runner.sent[1].opts.note, /Keep tests deterministic: Use in-memory fixture/);
       assert.match(runner.sent[1].opts.note, /Verify step entry: Run full test command/);
       assert.doesNotMatch(runner.sent[1].opts.note, /Plan step entry/);
@@ -347,8 +350,9 @@ describe('coordinator runtime wiring', () => {
       assert.equal(loopAfterTick2.coordinatorSessionId, loopAfterTick1.coordinatorSessionId);
       assert.equal(runner.sent.length, 3);
       assert.equal(runner.sent[2].id, loopAfterTick1.coordinatorSessionId);
-      assert.match(runner.sent[2].prompt, /Verify step entry: Run full test command/);
-      assert.doesNotMatch(runner.sent[2].prompt, /Plan step entry/);
+      assert.doesNotMatch(runner.sent[2].prompt, /## Playbook/);
+      assert.match(runner.sent[2].opts.note, /Verify step entry: Run full test command/);
+      assert.doesNotMatch(runner.sent[2].opts.note, /Plan step entry/);
     } finally {
       db.close();
       rmSync(ws, { recursive: true, force: true });

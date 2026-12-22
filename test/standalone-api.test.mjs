@@ -896,7 +896,7 @@ describe('connectApi', () => {
     await assert.rejects(() => api.deleteMemory(-1), (err) => err instanceof RelieApiError && err.status === 400);
   });
 
-  it('prepareTurn ensures memories schema, queries by project and active linked repo names/paths, and passes memoriesBlock to buildTurnNote', async () => {
+  it('prepareTurn syncs legacy memories into Brain by project and linked repo names/paths and omits legacy blocks/metrics', async () => {
     const db = createFixture();
     const runner = makeFakeRunner();
     const turnNoteCalls = [];
@@ -927,7 +927,7 @@ describe('connectApi', () => {
       runner,
       buildTurnNoteImpl: (opts) => {
         turnNoteCalls.push(opts);
-        return opts.memoriesBlock || '';
+        return opts.brainBlock || '';
       },
     });
 
@@ -937,7 +937,7 @@ describe('connectApi', () => {
     await api.saveMemory({ key: 'unrelated', content: 'Should not appear', project: 'Marketing' });
 
     await api.createSession({
-      prompt: 'Fix @relie-core bug',
+      prompt: 'Fix @relie-core bug and add tests',
       project: 'Engineering',
     });
 
@@ -946,18 +946,26 @@ describe('connectApi', () => {
     assert.ok(cols.includes('repo'));
 
     assert.equal(turnNoteCalls.length, 1);
-    const { memoriesBlock, project, linked } = turnNoteCalls[0];
+    const { brainBlock, memoriesBlock, playbookBlock, project, linked } = turnNoteCalls[0];
+    assert.equal(memoriesBlock, undefined);
+    assert.equal(playbookBlock, undefined);
     assert.equal(project, 'Engineering');
     assert.deepEqual(
       linked.map((l) => l.name),
       ['relie-core', 'lumigna'],
     );
-    assert.match(memoriesBlock, /^## Memories/);
-    assert.match(memoriesBlock, /core-note: Run node --test/);
-    assert.match(memoriesBlock, /lumigna-path: Check Vite config/);
-    assert.match(memoriesBlock, /proj-rule: Always add tests/);
-    assert.doesNotMatch(memoriesBlock, /unrelated/);
-    assert.equal(runner.sent[0].opts.note, memoriesBlock);
+    assert.match(brainBlock, /^## Playbook & Brain context/);
+    assert.match(brainBlock, /core-note: Run node --test/);
+    assert.match(brainBlock, /lumigna-path: Check Vite config/);
+    assert.match(brainBlock, /proj-rule: Always add tests/);
+    assert.doesNotMatch(brainBlock, /unrelated/);
+    assert.equal(runner.sent[0].opts.note, brainBlock);
+
+    const metricRow = db.prepare('SELECT by_source_json FROM brain_turn_metrics ORDER BY id DESC LIMIT 1').get();
+    assert.ok(metricRow);
+    const bySource = JSON.parse(metricRow.by_source_json);
+    assert.equal(Object.hasOwn(bySource, 'memoriesLegacy'), false);
+    assert.equal(Object.hasOwn(bySource, 'playbookLegacy'), false);
   });
 });
 
