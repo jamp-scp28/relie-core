@@ -1,6 +1,6 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAcpBackgroundTracker } from './acp-background.mjs';
 import { createAcpClient } from './acp-client.mjs';
@@ -12,7 +12,7 @@ import {
   resolveCodexBin,
 } from './codex-config.mjs';
 import { readMcpServers, resolveMcpConfigPath } from './mcp-config.mjs';
-import { cleanChildEnv } from '../app/windows.mjs';
+import { cleanChildEnv, RELIE_BIN } from '../app/windows.mjs';
 import { normalizeEngineId } from '../domain/engines.mjs';
 import {
   clearActivity,
@@ -72,16 +72,60 @@ const ACP_MAX_BULLETS = 20;
 const ACP_MUTATING_KINDS = new Set(['edit', 'delete', 'move', 'write', 'create']);
 const ACP_FILE_INPUT_KEYS = ['file_path', 'path', 'notebook_path', 'target_file', 'TargetFile', 'AbsolutePath', 'destination', 'new_path'];
 
+function quoteHookArg(value) {
+  return `"${String(value).replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * Builds the Claude Code `PreToolUse` hook command string invoking `bin/relie.mjs hook --engine claude`
+ * with absolute quoted paths for Node, `bin/relie.mjs`, and `--workspace` (when provided).
+ */
+export function buildClaudePreToolUseCommand({
+  workspace = null,
+  nodePath = process.execPath,
+  relieBin = RELIE_BIN,
+} = {}) {
+  const parts = [
+    quoteHookArg(resolvePath(nodePath)),
+    quoteHookArg(resolvePath(relieBin)),
+    'hook',
+    '--engine',
+    'claude',
+  ];
+  if (typeof workspace === 'string' && workspace.trim().length > 0) {
+    parts.push('--workspace', quoteHookArg(resolvePath(workspace.trim())));
+  }
+  return parts.join(' ');
+}
+
 /**
  * Builds the `--settings` JSON for a Claude turn. Remote MCP servers and claude.ai connectors
  * (Atlassian Rovo, Drive...) load as configured in Claude. Local stdio servers would spawn
  * npx/cmd on every turn, which EDR flags, so only those in the workspace `.mcp.json` may start.
+ * Registers Relie's `PreToolUse` hook and propagates `RELIE_SESSION_ID` when provided.
  */
-export function buildClaudeSettings(mcpConfig = null) {
+export function buildClaudeSettings(mcpConfig = null, opts = {}) {
+  const options =
+    mcpConfig && typeof mcpConfig === 'object'
+      ? mcpConfig
+      : { mcpConfig, ...(opts && typeof opts === 'object' ? opts : {}) };
+  const resolvedMcpConfig =
+    typeof options.mcpConfig === 'string' && options.mcpConfig.length > 0
+      ? options.mcpConfig
+      : null;
+  const workspace =
+    typeof options.workspace === 'string' && options.workspace.trim().length > 0
+      ? options.workspace.trim()
+      : null;
+  const sessionId =
+    typeof options.sessionId === 'string' && options.sessionId.trim().length > 0
+      ? options.sessionId.trim()
+      : null;
+
   const localCommands = [];
-  if (mcpConfig) {
+  if (resolvedMcpConfig) {
     try {
-      const { mcpServers } = JSON.parse(readFileSync(mcpConfig, 'utf8'));
+      const { mcpServers } = JSON.parse(readFileSync(resolvedMcpConfig, 'utf8'));
       for (const server of Object.values(mcpServers ?? {})) {
         if (typeof server?.command === 'string') {
           localCommands.push({ serverCommand: [server.command, ...(server.args ?? [])] });
@@ -91,7 +135,7 @@ export function buildClaudeSettings(mcpConfig = null) {
       // Unreadable config: claude reports it itself through --mcp-config.
     }
   }
-  return JSON.stringify({
+  const settings = {
     skillListingMaxDescChars: 250,
     allowedMcpServers: [
       { serverUrl: 'https://*' },
@@ -100,7 +144,24 @@ export function buildClaudeSettings(mcpConfig = null) {
       { serverCommand: ['relie-no-local-mcp'] },
       ...localCommands,
     ],
-  });
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: '*',
+          hooks: [
+            {
+              type: 'command',
+              command: buildClaudePreToolUseCommand({ workspace }),
+            },
+          ],
+        },
+      ],
+    },
+  };
+  if (sessionId) {
+    settings.env = { RELIE_SESSION_ID: sessionId };
+  }
+  return JSON.stringify(settings);
 }
 
 export const CLAUDE_SESSION_SETTINGS = buildClaudeSettings();
@@ -121,6 +182,8 @@ export function buildClaudeArgs({
   mcpConfig = null,
   chrome = false,
   agents = null,
+  workspace = null,
+  sessionId = null,
 } = {}) {
   const mode = typeof permissionMode === 'string' && permissionMode.length > 0 ? permissionMode : DEFAULT_PERMISSION_MODE;
   const args = [
@@ -144,7 +207,7 @@ export function buildClaudeArgs({
     '--disallowedTools',
     CLAUDE_DISALLOWED_TOOLS.join(','),
     '--settings',
-    buildClaudeSettings(mcpConfig),
+    buildClaudeSettings({ mcpConfig, workspace, sessionId }),
     '--append-system-prompt',
     CLAUDE_EFFICIENCY_SYSTEM_PROMPT,
   ];
@@ -985,6 +1048,11 @@ export function createRunner({
       };
     }
 
+    const claudeSettings =
+      engine === 'claude'
+        ? buildClaudeSettings({ mcpConfig, workspace, sessionId: id })
+        : null;
+
     const configKey = JSON.stringify({
       engine,
       cmd,
@@ -993,6 +1061,7 @@ export function createRunner({
       mcpConfig: mcpConfig || '',
       dirs: Array.isArray(dirs) ? dirs : [],
       chrome: Boolean(chrome),
+      settings: claudeSettings || '',
       model: engine === 'deepseek' ? (model || '') : '',
     });
 
@@ -1230,7 +1299,13 @@ export function createRunner({
           entry.suppressReplay = true;
           try {
             sessionRes = await withHandshakeTimeout(
-              acp.loadSession({ sessionId: acpSessionId, cwd, mcpServers }),
+              acp.loadSession({
+                sessionId: acpSessionId,
+                cwd,
+                mcpServers,
+                chrome,
+                settings: claudeSettings,
+              }),
               'session/load',
             );
             // Clear any history chunks replayed during session/load so resumed replies do not duplicate prior turns.
@@ -1254,7 +1329,7 @@ export function createRunner({
             }),
           );
           sessionRes = await withHandshakeTimeout(
-            acp.newSession({ cwd, mcpServers, dirs, chrome }),
+            acp.newSession({ cwd, mcpServers, dirs, chrome, settings: claudeSettings }),
             'session/new',
           );
           acpSessionId = sessionRes?.sessionId ?? acpSessionId;
@@ -1411,6 +1486,8 @@ export function createRunner({
       permissionMode,
       mcpConfig,
       cwd,
+      workspace,
+      sessionId: id,
       env,
       reasoningEffort,
       effort,
