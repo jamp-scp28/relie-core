@@ -6,6 +6,7 @@
  *  - English suffix normalization / lemmatization & stop-word filtering for SQLite FTS5
  *  - Negation-scope detection (spots negated tokens following negation cues)
  *  - Turn-N+1 correction / pushback detection
+ *  - User intent extraction (strips fenced code, structured JSON, log runs, and long pasted docs)
  *  - Token estimation (~4 chars/token)
  *
  * If `wink-nlp` + `wink-eng-lite-web-model` are optionally installed in the host
@@ -354,4 +355,391 @@ export function detectCorrectionSignal({ prompt = '', prevReplyTail = '' } = {})
     reasons,
     category: clamped >= 0.45 ? (category ?? 'steering') : null,
   };
+}
+
+/**
+ * Strips fenced code blocks (``` or ~~~), including unclosed fences at EOF,
+ * while preserving inline code spans like `` `foo` ``.
+ */
+function stripFencedCodeBlocks(text) {
+  const lines = text.split('\n');
+  const out = [];
+  let fenceChar = null;
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    if (!fenceChar) {
+      const bt = line.match(/^\s*(`{3,})[^`]*$/);
+      const tilde = !bt ? line.match(/^\s*(~{3,}).*$/) : null;
+      const match = bt || tilde;
+      if (match) {
+        fenceChar = match[1][0];
+        fenceLen = match[1].length;
+        out.push('');
+        continue;
+      }
+      out.push(line);
+    } else {
+      const closeRe = new RegExp(`^\\s*${fenceChar === '`' ? '`' : '~'}{${fenceLen},}\\s*$`);
+      if (closeRe.test(line)) {
+        fenceChar = null;
+        fenceLen = 0;
+        out.push('');
+      }
+    }
+  }
+
+  return out.join('\n');
+}
+
+/**
+ * Strips XML-style pasted document/context wrappers when their body is multi-line or >= 120 chars.
+ */
+function stripTaggedDocumentBlocks(text) {
+  return text.replace(
+    /<(document|doc|article|email|transcript|context|paste|file|attachment|log|logs)\b[^>]*>([\s\S]*?)<\/\1>/gi,
+    (full, _tag, inner) => {
+      const trimmed = inner.trim();
+      if (trimmed.includes('\n') || trimmed.length >= 120) {
+        return '\n\n';
+      }
+      return full;
+    },
+  );
+}
+
+/**
+ * Finds the index of the matching closing bracket (`}` or `]`) for `text[start]`,
+ * respecting JSON string literals and backslash escapes. Returns -1 if unclosed.
+ */
+function findMatchingBracket(text, start) {
+  const open = text[start];
+  const close = open === '{' ? '}' : ']';
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === open) {
+      depth += 1;
+    } else if (ch === close) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Strips valid structured JSON objects/arrays (pretty-printed, compact, or NDJSON)
+ * without removing prose placeholders like `{userId}` or short numeric markers like `[1]`.
+ */
+function stripStructuredJson(text) {
+  let out = '';
+  let i = 0;
+
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '{' || ch === '[') {
+      const prev = i > 0 ? text[i - 1] : '';
+      const validBoundary = i === 0 || /[\s:([=,]/.test(prev);
+      if (validBoundary) {
+        const end = findMatchingBracket(text, i);
+        if (end !== -1) {
+          const candidate = text.slice(i, end + 1);
+          let isStructured = false;
+          try {
+            const parsed = JSON.parse(candidate);
+            if (Array.isArray(parsed)) {
+              const hasNestedObj = parsed.some((item) => item !== null && typeof item === 'object');
+              isStructured = candidate.includes('\n') || hasNestedObj || (parsed.length >= 2 && candidate.length >= 20);
+            } else if (parsed !== null && typeof parsed === 'object') {
+              isStructured = candidate.includes('\n') || Object.keys(parsed).length >= 1;
+            }
+          } catch {
+            // Not valid JSON; check if it's a multi-line JSON-like block (e.g. trailing comma).
+            if (candidate.includes('\n')) {
+              const kvLines = (candidate.match(/^\s*"[^"]+"\s*:/gm) ?? []).length;
+              if (kvLines >= 2) isStructured = true;
+            }
+          }
+
+          if (isStructured) {
+            out += candidate.includes('\n') ? '\n\n' : ' ';
+            i = end + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+const STRONG_LOG_LINE_PATTERNS = [
+  // ISO-8601 or YYYY-MM-DD HH:MM:SS timestamps with payload
+  /^\s*\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?(?:\s+\[?(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|ERR|FATAL|CRITICAL|LOG|NOTICE)\]?|\s+\S)/i,
+  // HH:MM:SS.mmm + log level
+  /^\s*\[?\d{2}:\d{2}:\d{2}[.,]\d{3}\]?\s+\[?(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|ERR|FATAL|CRITICAL)\]?\b/i,
+  // Syslog timestamp + host
+  /^\s*(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\S+/,
+  // Package manager error/warn lines
+  /^\s*(?:npm\s+(?:ERR!|warn|notice)|yarn\s+error|pnpm\s+ERR_)/i,
+  // JS / Node / Java / C# stack trace frame
+  /^\s+at\s+(?:async\s+)?(?:\S+(?:\s+\[[^\]]+\])?\s+\([^)]+:\d+(?::\d+)?\)|[^()\s]+:\d+(?::\d+)?)/,
+  // Python traceback header / frame
+  /^\s*Traceback \(most recent call last\):\s*$/,
+  /^\s+File\s+"[^"]+",\s+line\s+\d+/,
+  // HTTP access logs (Apache/Nginx or Express/Fastify)
+  /^\s*(?:\d{1,3}(?:\.\d{1,3}){3}|::1)\s+\S+\s+\S+\s+\[[^\]]+\]\s+"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+/,
+  /^\s*(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\/\S*\s+[1-5]\d{2}\b/,
+  // Unified diff headers
+  /^(?:diff --git |index [0-9a-f]+\.\.[0-9a-f]+|@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)/,
+  // TAP test runner output
+  /^\s*(?:TAP version \d+|(?:not )?ok \d+\s+-|# Subtest:)/,
+];
+
+const WEAK_LOG_LINE_PATTERNS = [
+  /^\s*\[?(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|ERR|FATAL|CRITICAL|LOG|NOTICE)\]?[\s:|\-]+\S/i,
+  /^\s*(?:(?:[A-Z]\w*)?(?:Error|Exception|Panic)|Caused by|panic|goroutine \d+):/,
+  /^\s*(?:PASS|FAIL|SKIP)\s+\S+/,
+  /^(?:\+\+\+ |--- )(?:a\/|b\/|\/dev\/null)/,
+];
+
+const LOG_CONTINUATION_RE = /^\s{2,}(?:at\s+|Caused by:|code:|errno:|syscall:|path:|stack:|cause:|\.\.\.\s+\d+\s+more|\^+|~+|\|\s|\S+Error:)/;
+
+function isStrongLogLine(line) {
+  return STRONG_LOG_LINE_PATTERNS.some((re) => re.test(line));
+}
+
+function isWeakLogLine(line) {
+  return WEAK_LOG_LINE_PATTERNS.some((re) => re.test(line));
+}
+
+/**
+ * Strips log runs, stack traces, CI/test output runs, and unified diff runs
+ * while leaving single human sentences mentioning "error" or "log" intact.
+ */
+function stripLogRuns(text) {
+  const lines = text.split('\n');
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const strong = isStrongLogLine(line);
+    const weak = !strong && isWeakLogLine(line);
+
+    if (!strong && !weak) {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+
+    let j = i;
+    let strongCount = 0;
+    let logCount = 0;
+
+    while (j < lines.length) {
+      const cur = lines[j];
+      if (isStrongLogLine(cur)) {
+        strongCount += 1;
+        logCount += 1;
+        j += 1;
+      } else if (isWeakLogLine(cur)) {
+        logCount += 1;
+        j += 1;
+      } else if (
+        logCount > 0 &&
+        (LOG_CONTINUATION_RE.test(cur) ||
+          (/^\s{2,}\S/.test(cur) &&
+            ((j > i && /^\s+File\s+"[^"]+",\s+line\s+\d+/.test(lines[j - 1])) ||
+              (j + 1 < lines.length && (isStrongLogLine(lines[j + 1]) || isWeakLogLine(lines[j + 1]))))))
+      ) {
+        logCount += 1;
+        j += 1;
+      } else if (cur.trim() === '' && j + 1 < lines.length && (isStrongLogLine(lines[j + 1]) || isWeakLogLine(lines[j + 1]))) {
+        j += 1;
+      } else {
+        break;
+      }
+    }
+
+    if (strongCount >= 1 || logCount >= 2) {
+      out.push('');
+      i = j;
+    } else {
+      out.push(line);
+      i += 1;
+    }
+  }
+
+  return out.join('\n');
+}
+
+const EMAIL_HEADER_RE = /^(?:from|to|cc|bcc|subject|date|sent|de|para|asunto|fecha):\s*\S/i;
+const TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/;
+const DIVIDER_RE = /^[-*_=]{3,}\s*$/;
+
+const INSTRUCTION_OPENER_RE = /^\s*(?:(?:please|can you|could you|would you|fix|explain|summarize|summarise|review|update|refactor|check|verify|add|remove|delete|create|write|make|run|test|tell me|show me|help|focus|keep|avoid|stop|wait|don'?t|do not|never|always|let'?s|also|and|but|no[,.!\s]|yes[,.!\s]|ok(?:ay)?[,.!\s]|i (?:want|need)|por favor|puedes|podr[ií]as|arregla|corrige|explica|resume|revisa|actualiza|agrega|a[nñ]ade|elimina|borra|crea|escribe|haz(?:lo)?|haga(?:lo)?|ejecuta|corre|prueba|dime|mu[eé]strame|ay[uú]da(?:me)?|enf[oó]cate|mant[eé]n|evita|espera|responde|traduce|analiza|verifica|investiga|adem[aá]s|tambi[eé]n|aseg[uú]rate|pero|s[ií][,.!\s]|quiero|necesito)\b)/i;
+
+function classifyBlock(rawBlock) {
+  const text = rawBlock.trim();
+  const lines = text.split('\n').filter((l) => l.trim().length > 0);
+  const charLen = text.length;
+  const wordCount = (text.match(/[\p{L}0-9_]+/gu) ?? []).length;
+  const lineCount = lines.length;
+
+  const isDivider = lineCount === 1 && DIVIDER_RE.test(lines[0]);
+  const isHeading = lineCount >= 1 && /^#{1,6}\s+\S/.test(lines[0]);
+  const quoteLines = lines.filter((l) => /^\s*>/.test(l)).length;
+  const isBlockquote = lineCount > 0 && quoteLines / lineCount >= 0.6 && (charLen >= 200 || lineCount >= 4);
+  const isMarkdownTable = lineCount >= 3 && lines.some((l) => TABLE_SEP_RE.test(l));
+  const emailHeaderLines = lines.filter((l) => EMAIL_HEADER_RE.test(l.trim())).length;
+  const isEmailHeader = emailHeaderLines >= 2;
+  const isExplicitDoc = isBlockquote || isMarkdownTable || isEmailHeader;
+  const isSingleLongDoc = !isExplicitDoc && (charLen >= 450 || wordCount >= 75 || (lineCount >= 8 && charLen >= 300));
+  const endsWithCue = /[?:]$/.test(text);
+  const startsWithInstruction = INSTRUCTION_OPENER_RE.test(text);
+  const isShortHumanCue = !isExplicitDoc && !isHeading && !isDivider && charLen <= 280 && (endsWithCue || startsWithInstruction);
+
+  return {
+    text,
+    charLen,
+    wordCount,
+    lineCount,
+    isDivider,
+    isHeading,
+    isEmailHeader,
+    isExplicitDoc,
+    isSingleLongDoc,
+    isShortHumanCue,
+  };
+}
+
+/**
+ * Strips long pasted document blocks (markdown docs, multi-paragraph prose,
+ * blockquotes, tables, email forwards) while preserving surrounding instructions.
+ */
+function stripLongDocumentBlocks(text) {
+  const rawBlocks = text.split(/\n\s*\n+/).map((b) => b.trim()).filter(Boolean);
+  if (rawBlocks.length === 0) return '';
+
+  const blocks = rawBlocks.map(classifyBlock);
+  const remove = new Array(blocks.length).fill(false);
+
+  // 1. Mark explicit document blocks, single long blocks, and email bodies.
+  for (let i = 0; i < blocks.length; i += 1) {
+    const b = blocks[i];
+    if (b.isExplicitDoc || b.isSingleLongDoc) {
+      remove[i] = true;
+      if (b.isEmailHeader) {
+        let k = i + 1;
+        while (k < blocks.length && !blocks[k].isShortHumanCue) {
+          remove[k] = true;
+          k += 1;
+        }
+      }
+    }
+  }
+
+  // 2. Mark markdown heading sections whose combined text looks like a pasted doc.
+  for (let i = 0; i < blocks.length; i += 1) {
+    if (!blocks[i].isHeading || remove[i]) continue;
+    let j = i + 1;
+    let totalChars = blocks[i].charLen;
+    while (j < blocks.length && !blocks[j].isShortHumanCue) {
+      totalChars += blocks[j].charLen;
+      j += 1;
+    }
+    const spanLen = j - i;
+    if (totalChars >= 250 || (spanLen >= 2 && totalChars >= 180)) {
+      for (let k = i; k < j; k += 1) remove[k] = true;
+    }
+  }
+
+  // 3. Mark contiguous multi-paragraph pasted prose runs (>= 2 non-instruction blocks).
+  let i = 0;
+  while (i < blocks.length) {
+    if (remove[i] || blocks[i].isShortHumanCue) {
+      i += 1;
+      continue;
+    }
+    let j = i;
+    let totalChars = 0;
+    let proseBlocks = 0;
+    while (j < blocks.length && !remove[j] && !blocks[j].isShortHumanCue) {
+      totalChars += blocks[j].charLen;
+      if (!blocks[j].isDivider) proseBlocks += 1;
+      j += 1;
+    }
+    const avgChars = proseBlocks > 0 ? totalChars / proseBlocks : 0;
+    if ((proseBlocks >= 2 && totalChars >= 400 && avgChars >= 120) || (proseBlocks >= 3 && totalChars >= 350)) {
+      for (let k = i; k < j; k += 1) remove[k] = true;
+    }
+    i = j > i ? j : i + 1;
+  }
+
+  // 4. Clean up orphan dividers or headings adjacent to removed document blocks.
+  for (let idx = 0; idx < blocks.length; idx += 1) {
+    if (remove[idx]) continue;
+    if (blocks[idx].isDivider || blocks[idx].isHeading) {
+      const prevRemoved = idx > 0 && remove[idx - 1];
+      const nextRemoved = idx + 1 < blocks.length && remove[idx + 1];
+      if (prevRemoved || nextRemoved) remove[idx] = true;
+    }
+  }
+
+  return blocks
+    .filter((_b, idx) => !remove[idx])
+    .map((b) => b.text)
+    .join('\n\n');
+}
+
+/**
+ * Extracts the human instruction / intent from a raw user prompt by stripping
+ * fenced code blocks, structured JSON payloads, log/stack-trace runs, and
+ * long pasted document blocks while preserving surrounding instructions.
+ *
+ * Pure, fast, zero-dependency, and returns `''` when no human intent remains.
+ */
+export function extractUserIntent(prompt) {
+  const normalized = String(prompt ?? '').replace(/\r\n?/g, '\n');
+  if (!normalized.trim()) return '';
+
+  let text = stripFencedCodeBlocks(normalized);
+  text = stripTaggedDocumentBlocks(text);
+  text = stripStructuredJson(text);
+  text = stripLogRuns(text);
+  text = stripLongDocumentBlocks(text);
+
+  const cleaned = text
+    .split('\n')
+    .map((line) => line.replace(/[ \t]{2,}/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (!cleaned || !/[\p{L}\p{N}]/u.test(cleaned)) {
+    return '';
+  }
+
+  return cleaned;
 }
