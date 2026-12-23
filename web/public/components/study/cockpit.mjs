@@ -361,8 +361,9 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     if (ctrl && lower === 'p' && !e.shiftKey) { e.preventDefault(); rail.toggleSearch(); return true; }
     if (e.target?.closest?.('.sg-menu, .sl-reader')) return true;
     if (rail.root.contains(e.target) && isEditable(e.target)) return false;
-    const sessionKeys = st.leftMode === 'sessions' && ['j', 'k'].includes(key);
-    if (vm.view === 'chat' && !sessionKeys && chat.handleKey(e)) return true;
+    // j/k always walk the left rail (goals or sessions) in every view, as in the classic layout.
+    const railKeys = ['j', 'k'].includes(key) && !ctrl && !e.altKey;
+    if (vm.view === 'chat' && !railKeys && chat.handleKey(e)) return true;
     if (key === ' ' && e.target?.closest?.('button')) return true;
     if (ctrl || e.altKey) return false;
     if (isEditable(e.target)) return false;
@@ -379,8 +380,8 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     if (/^[1-9]$/.test(key)) { rail.openRow(strip[Number(key) - 1]); return true; }
     if (key === ' ') { e.preventDefault(); act(vm.control.do); return true; }
     if (vm.view === 'batch') {
-      if (key === 'ArrowDown' || key === 'j') { act('list-next'); return true; }
-      if (key === 'ArrowUp' || key === 'k') { act('list-prev'); return true; }
+      if (key === 'ArrowDown') { act('list-next'); return true; }
+      if (key === 'ArrowUp') { act('list-prev'); return true; }
     }
     if (key === 'b') { act('main'); return true; }
     if (key === '0' && canPan()) { resetPan(); return true; }

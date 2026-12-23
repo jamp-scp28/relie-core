@@ -170,12 +170,16 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         store.fetchJson('/api/plugins').catch(() => null),
         store.fetchJson('/api/projects').catch(() => null),
       ]);
+      const projects = projectsRes?.projects ?? (Array.isArray(projectsRes) ? projectsRes : null);
       store.setState({
+        // The snapshot only carries active goals, so the composer's project picker and the goal tree's
+        // categories need the registered projects from here. Keep the last list if the fetch failed.
+        ...(projects ? { projects } : {}),
         completionSources: buildCompletionSources({
           skills: skillsRes?.skills ?? (Array.isArray(skillsRes) ? skillsRes : []),
           links: linksRes?.links ?? (Array.isArray(linksRes) ? linksRes : []),
           plugins: pluginsRes?.plugins ?? (Array.isArray(pluginsRes) ? pluginsRes : []),
-          projects: projectsRes?.projects ?? (Array.isArray(projectsRes) ? projectsRes : []),
+          projects: projects ?? [],
         }),
       });
     } catch {
@@ -1698,6 +1702,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       e.preventDefault();
       void loadSnapshot();
       void loadGoal();
+      void loadCompletionSources();
       return;
     }
     if (ctrl && lower === 'g') {
@@ -1831,6 +1836,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   poll.unref?.();
 
   render();
+  void loadCompletionSources();
   void loadSnapshot().then(() => {
     const hash = win?.location?.hash ?? '';
     const s = /#s=([^&]+)/.exec(hash);

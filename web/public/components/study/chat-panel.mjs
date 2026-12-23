@@ -232,9 +232,10 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
     if (k === 'Escape' && (focused || mobileNav || side !== 'graph' || st.rightOpen)) show('graph');
     else if ((e.ctrlKey || e.metaKey) && k.toLowerCase() === 'b') show(side === 'batch' ? 'graph' : 'batch');
     else if (e.ctrlKey || e.metaKey || e.altKey || e.target?.matches?.('input,textarea,select,[contenteditable]')) return false;
-    else if (k === 'j' || k === 'k') {
+    // `[` / `]` step through this goal's sessions; j/k stay with the goal rail.
+    else if (k === '[' || k === ']') {
       const n = vm.all.length;
-      if (n) select(vm.all[(vm.all.indexOf(current) + (k === 'j' ? 1 : n - 1)) % n]);
+      if (n) select(vm.all[(vm.all.indexOf(current) + (k === ']' ? 1 : n - 1)) % n]);
     } else if (k === 'm') act('home');
     else return false;
     e.preventDefault();

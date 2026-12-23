@@ -670,6 +670,65 @@ describe('web/public/main.mjs createApp command center', () => {
     } finally { destroy(); root.remove(); }
   });
 
+  it('keeps j/k on the Study goal rail from chat view, [ ] step sessions and d completes', async () => {
+    const { doc, DomEvent } = shim;
+    const win = { ...shim.win, location: { hash: '#g=1' }, localStorage: createDomShim().win.localStorage };
+    const goals = [1, 2].map((id) => ({ id, title: 'Goal ' + id, status: 'working', project: 'P' }));
+    const sessions = ['one', 'two', 'three'].map((id, i) => ({ id, title: id, goalId: i < 2 ? 1 : 2, status: 'idle' }));
+    const fetchImpl = async (url) => ({ ok: true, text: async () => {
+      const goal = goals.find((g) => url === '/api/goals/' + g.id + '/detail');
+      return JSON.stringify(goal ? { goal, sessions: sessions.filter((s) => s.goalId === goal.id) }
+        : { goals, sessions, approvals: [], session: sessions.find((s) => url.endsWith('/' + s.id)) });
+    } });
+    const store = createStore({ fetchImpl, EventSourceImpl: class { close() {} } });
+    const root = doc.createElement('div');
+    doc.body.appendChild(root);
+    const destroy = createApp({ root, store, doc, win, defaultLayout: 'study' });
+    const press = (key) => win.dispatchEvent(new DomEvent('keydown', { key }));
+    try {
+      await flush();
+      root.querySelectorAll('.study-toolbar .study-views button')[1].click();
+      await flush();
+      assert.equal(store.getState().study.view, 'chat');
+      const first = store.getState().study.chatId;
+      press(']');
+      await flush();
+      assert.equal(store.getState().selectedGoalId, 1, '] stays inside the goal');
+      assert.notEqual(store.getState().study.chatId, first, '] steps to another session of the goal');
+      press('j');
+      await flush();
+      assert.equal(store.getState().selectedGoalId, 2, 'j moves the goal rail from chat view');
+      press('k');
+      await flush();
+      assert.equal(store.getState().selectedGoalId, 1, 'k moves the goal rail back');
+      press('d');
+      await flush();
+      assert.ok(doc.body.querySelector('.confirm-modal-input'), 'd asks to complete the selected goal');
+    } finally { destroy(); root.remove(); doc.body.querySelectorAll('.confirm-modal, .modal-overlay').forEach((el) => el.remove()); }
+  });
+
+  it('lists registered projects in the composer, not only those of loaded goals', async () => {
+    const { doc } = shim;
+    const win = { ...shim.win, localStorage: createDomShim().win.localStorage };
+    const fetchImpl = async (url) => ({ ok: true, text: async () => JSON.stringify(
+      url === '/api/projects' ? { projects: [{ name: 'Alpha' }, { name: 'Old', archived: true }, { name: 'Eng' }] } :
+      url === '/api/snapshot' ? { goals: [{ id: 1, title: 'G', status: 'working', project: 'eng' }], sessions: [] } : {}) });
+    const store = createStore({ fetchImpl, EventSourceImpl: class { close() {} } });
+    const root = doc.createElement('div');
+    doc.body.appendChild(root);
+    const destroy = createApp({ root, store, doc, win, defaultLayout: 'study' });
+    try {
+      await flush();
+      assert.deepEqual(store.getState().projects.map((p) => p.name), ['Alpha', 'Old', 'Eng']);
+      root.querySelectorAll('.sg-head .sg-tool')[1].click();
+      await flush();
+      const chip = () => root.querySelectorAll('.omni-chip').find((c) => c.textContent.startsWith('Project'));
+      const seen = [];
+      for (let i = 0; i < 3; i++) { seen.push(chip().querySelector('.omni-chip-value').textContent); chip().click(); }
+      assert.deepEqual(seen, ['none', 'Alpha', 'Eng']);
+    } finally { destroy(); root.remove(); }
+  });
+
   it('animates only the changing Study surface and keeps the view switch across rapid navigation', async () => {
     const { doc } = shim;
     const win = { ...shim.win, location: { hash: '#g=1' }, localStorage: createDomShim().win.localStorage };
