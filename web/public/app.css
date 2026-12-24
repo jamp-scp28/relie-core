@@ -508,4 +508,3 @@ button:not(:disabled) {
 .chat-review-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 .chat-review-status { color: var(--color-muted); font-size: var(--text-body-sm); }
 .approval-card-question-inputs { display: grid; gap: 0.6rem; margin-top: 0.5rem; }
-
