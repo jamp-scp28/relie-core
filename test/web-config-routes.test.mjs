@@ -108,7 +108,8 @@ describe('web/server/config-routes', () => {
     assert.deepEqual(empty.projects, []);
     assert.deepEqual(empty.notes, []);
     assert.deepEqual(empty.reminders, []);
-    assert.equal(empty.settings.length, 14);
+    assert.equal(empty.settings.length, 15);
+    assert.ok(empty.settings.some((s) => s.key === 'defaultAgent'));
     assert.deepEqual(empty.loops, []);
     assert.deepEqual(empty.playbook, []);
     assert.deepEqual(empty.memories, []);

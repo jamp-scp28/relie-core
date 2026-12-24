@@ -33,6 +33,7 @@ const VALID_SECTIONS = new Set([
   'jobs',
 ]);
 const EDITABLE_SETTINGS = new Set([
+  'defaultAgent',
   'permissionMode',
   'agyPermissionMode',
   'codexPermissionMode',

@@ -1833,7 +1833,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     });
   };
 
-  const openOnboarding = ({ status = null, reopened = false, canClose = reopened } = {}) => {
+  const openOnboarding = ({ status = null, reopened = false, canClose } = {}) => {
     if (destroyed) return null;
     closeOnboarding();
     closeActiveModal();
@@ -1944,7 +1944,13 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         agents: adaptedAgents?.agents ?? adaptedAgents,
         defaultAgent: initialDefault,
         reopened: Boolean(reopened || status?.reopened),
-        canClose: Boolean(canClose || reopened || status?.reopened || status?.canClose),
+        canClose:
+          typeof canClose === 'boolean'
+            ? canClose
+            : Boolean(
+                status?.canClose ??
+                  ((reopened || status?.reopened) && (studyBooted || status?.initialized === true)),
+              ),
       },
       createWorkspace: (payload) => submitWorkspace('create', payload),
       openWorkspace: (payload) => submitWorkspace('open', payload),
@@ -2180,7 +2186,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       openOnboarding({
         status,
         reopened: Boolean(status.reopened),
-        canClose: Boolean(status.canClose ?? status.reopened),
+        canClose: Boolean(status.canClose ?? (status.reopened && status.initialized === true)),
       });
       return;
     }

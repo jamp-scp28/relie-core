@@ -95,7 +95,7 @@
 node bin/relie-web.mjs            # prints an App URL and a sign-in link
 ```
 
-Serves the Relie UI on `127.0.0.1` and prints a sign-in link. The port and auth token are saved in `<workspace>/.relie-core/web.json` so an installed PWA stays synced across restarts. `relie-web` also hosts the unattended worker.
+Serves the Relie UI on `127.0.0.1` and prints a sign-in link. On a fresh machine without a workspace (or when `--setup` / `RELIE_SETUP=1` is passed), `relie-web` starts the authenticated setup wizard before opening SQLite or starting the worker—letting you create a Desktop-compatible `relie.db` or open an existing workspace, probe `claude` / `codex` / `agy` readiness, and pick a default Study agent. The chosen workspace is saved in `~/.relie-core/onboarding.json` and `defaultAgent` in `<workspace>/settings.json`; you can reopen setup anytime from **Config → Settings → Reopen setup** or `--setup`. The port and auth token are saved in `<workspace>/.relie-core/web.json` so an installed PWA stays synced across restarts. `relie-web` also hosts the unattended worker.
 
 | Option | Description |
 | :--- | :--- |
@@ -103,8 +103,9 @@ Serves the Relie UI on `127.0.0.1` and prints a sign-in link. The port and auth 
 | `-p, --port <n>` | Port (default: saved port or `4317`; `0` for random; falls back to a random port if busy) |
 | `-t, --token <token>` | Use a specific auth token for this run |
 | `--new-token` | Rotate and save a new persistent token |
+| `--setup` | Open workspace and agent setup before starting Study |
 
-`RELIE_WEB_PORT` and `RELIE_WEB_TOKEN` set the port and token from the environment.
+`RELIE_WEB_PORT`, `RELIE_WEB_TOKEN`, `RELIE_SETUP`, and `RELIE_ONBOARDING_PATH` configure the port, token, setup reopening, and onboarding state file from the environment.
 
 ---
 
@@ -126,7 +127,7 @@ See [`docs/ux/`](docs/ux/README.md) for a UX audit of both.
 
 - **Node.js `>= 22.13`** (required for built-in `node:sqlite`).
 - **`claude`, `agy`, and/or `codex` CLI** installed if you plan to run, chat with, or resume agent sessions.
-- A **Relie workspace** containing `relie.db` (created by Relie Desktop or initialized in your workspace).
+- A **Relie workspace** containing `relie.db` (created by Relie Desktop, `relie-web` first-run setup, or initialized in your workspace).
 - Optional: `gh` for PR landing (`batch pr`/`stack`) and the `github-pr` plugin; `RELIE_AGY_BIN` / `RELIE_CODEX_BIN` override the `agy` / `codex` binaries.
 
 ---
@@ -163,7 +164,8 @@ function relie { node --no-warnings "C:\path\to\relie-core\bin\relie.mjs" @args 
 
 1. `--db <path>` (explicit path to `relie.db`)
 2. `--workspace <path>` (path to a workspace folder containing `relie.db`)
-3. `RELIE_WORKSPACE` environment variable, or auto-discovery from the current directory.
+3. `RELIE_WORKSPACE` environment variable, or auto-discovery from the current directory (`relie.db`)
+4. Saved onboarding workspace in `~/.relie-core/onboarding.json`, or legacy `<home>/source/relie-workspace`
 
 ---
 
@@ -250,6 +252,8 @@ Press `?` inside `relie cockpit` at any time for the full shortcut reference.
 | `RELIE_NOTIFY=off` | Disable cockpit terminal notifications |
 | `RELIE_NO_AUTO_INSTALL=1` | Never auto-install `ui/` or `acp/` dependencies |
 | `RELIE_WEB_PORT`, `RELIE_WEB_TOKEN` | Port and auth token for `relie-web` |
+| `RELIE_SETUP` | Force `relie-web` to open onboarding setup (`1`/`true`/`yes`) |
+| `RELIE_ONBOARDING_PATH` | Override `~/.relie-core/onboarding.json` location |
 | `RELIE_AGY_BIN` | Path of the `agy` binary |
 | `RELIE_CODEX_BIN` | Path of the `codex` binary (auto-discovered from `PATH`, `~/.codex/config.toml`, or WindowsApps MSIX if unset) |
 | `RELIE_ACP=1`, `RELIE_CLAUDE_ACP_ENTRY` | Force the ACP transport / point to a custom Claude ACP entry |
@@ -270,10 +274,12 @@ relie-core/
 ├── src/
 │   ├── domain/                Pure rules (goals, batches, loops, retros, playbook, grants, paths)
 │   ├── infra/
-│   │   ├── db/                SQLite adapters (goals, sessions, batches, loops, retros, playbook, memories, ...)
+│   │   ├── db/                SQLite adapters (goals, sessions, batches, loops, retros, playbook, memories, bootstrap, schema, ...)
 │   │   ├── api.mjs            Relie Desktop HTTP API client
 │   │   ├── standalone-api.mjs Standalone fallback engine when Desktop isn't running
 │   │   ├── runner.mjs         Direct CLI process spawner (claude / agy / codex / ACP)
+│   │   ├── agent-readiness.mjs Bounded non-interactive readiness probes for claude / codex / agy
+│   │   ├── onboarding.mjs     First-run onboarding state persistence and setup status detection
 │   │   ├── codex-config.mjs   Codex CLI discovery, models_cache.json reader, and MCP config translation
 │   │   ├── quota-router.mjs   Quota-aware engine/model router
 │   │   └── deepseek-acp.mjs   Zero-dependency ACP server for DeepSeek / OpenAI-compatible APIs
