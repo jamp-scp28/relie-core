@@ -7,6 +7,7 @@ import { parseCliArgs } from '../src/api/cli/args.mjs';
 import { dispatchCommand, isReadOnlyCommand } from '../src/api/cli/commands.mjs';
 import { runCli } from '../src/api/cli/index.mjs';
 import { chooseRoute, recordAttempt } from '../src/app/adaptive-brain.mjs';
+import { DEFAULT_SUPERVISOR_LIMITS } from '../src/app/agent-supervisor.mjs';
 import { ADAPTIVE_CLI_RULE, buildTurnNote } from '../src/app/turn-note.mjs';
 import { addGoal } from '../src/infra/db/goals.mjs';
 import { createSession, getSession } from '../src/infra/db/sessions.mjs';
@@ -307,6 +308,19 @@ describe('CLI usage, route, delegate, session effort, reassign, and brain contro
       assert.equal(depthJson.ok, false);
       assert.equal(depthJson.blocked, true);
       assert.equal(depthJson.blockReason, 'depth_limit');
+
+      // Depth limit also enforced when env is passed via runCli
+      const cliDepth = await invoke(
+        db,
+        ['delegate', '--role', 'search', '--json', 'Too deep via runCli'],
+        { api, env: { RELIE_DELEGATE_DEPTH: '2' } },
+      );
+      assert.equal(cliDepth.code, 0);
+      const cliDepthJson = JSON.parse(cliDepth.stdout);
+      assert.equal(cliDepthJson.ok, false);
+      assert.equal(cliDepthJson.blocked, true);
+      assert.equal(cliDepthJson.blockReason, 'depth_limit');
+      assert.equal(DEFAULT_SUPERVISOR_LIMITS.maxDepth, DEFAULT_DELEGATION_POLICY.maxDepth);
 
       // Disallowed role blocked
       const roleRaw = await dispatchCommand(

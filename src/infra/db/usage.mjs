@@ -364,12 +364,23 @@ export function setPersistedCooldown(
     INSERT INTO usage_cooldowns (cooldown_key, engine, account_id, pool, reason, until_ms, created_at_ms, updated_at_ms)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
     ON CONFLICT (cooldown_key) DO UPDATE SET
-      reason = excluded.reason,
-      until_ms = excluded.until_ms,
+      reason = CASE WHEN excluded.until_ms >= usage_cooldowns.until_ms THEN excluded.reason ELSE usage_cooldowns.reason END,
+      until_ms = MAX(usage_cooldowns.until_ms, excluded.until_ms),
       updated_at_ms = excluded.updated_at_ms
   `).run(key, eng, acc, pl, cleanReason, targetUntilMs, nowInt, nowInt);
 
-  return { key, engine: eng, accountId: acc, pool: pl, reason: cleanReason, untilMs: targetUntilMs, updatedAtMs: nowInt };
+  const row = db
+    .prepare(`SELECT reason, until_ms, updated_at_ms FROM usage_cooldowns WHERE cooldown_key = ?1`)
+    .get(key);
+  return {
+    key,
+    engine: eng,
+    accountId: acc,
+    pool: pl,
+    reason: row?.reason ?? cleanReason,
+    untilMs: row?.until_ms ?? targetUntilMs,
+    updatedAtMs: row?.updated_at_ms ?? nowInt,
+  };
 }
 
 /**

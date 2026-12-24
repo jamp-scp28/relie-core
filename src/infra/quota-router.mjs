@@ -93,9 +93,13 @@ export function markEngineCooldown(
   const targetUntilMs = typeof untilMs === 'number' && Number.isFinite(untilMs)
     ? Math.floor(untilMs)
     : Math.floor(nowMs + Math.max(0, durationMs));
-  cooldowns.set(key, targetUntilMs);
+  const existingUntilMs = cooldowns.get(key) ?? 0;
+  const effectiveUntilMs = Math.max(existingUntilMs, targetUntilMs);
+  cooldowns.set(key, effectiveUntilMs);
+  let effectiveReason = reason;
+  let storedUntilMs = effectiveUntilMs;
   if (db) {
-    setPersistedCooldown(db, {
+    const persisted = setPersistedCooldown(db, {
       engine: normEngine,
       accountId: normAccount,
       pool: normPool,
@@ -103,8 +107,13 @@ export function markEngineCooldown(
       reason,
       nowMs,
     });
+    if (persisted) {
+      storedUntilMs = Math.max(effectiveUntilMs, persisted.untilMs);
+      effectiveReason = persisted.untilMs >= effectiveUntilMs ? persisted.reason : reason;
+      cooldowns.set(key, storedUntilMs);
+    }
   }
-  return { key, engine: normEngine, accountId: normAccount, pool: normPool, untilMs: targetUntilMs, reason };
+  return { key, engine: normEngine, accountId: normAccount, pool: normPool, untilMs: storedUntilMs, reason: effectiveReason };
 }
 
 export function clearCooldowns({ db = null, engine = null, accountId = null, pool = null } = {}) {

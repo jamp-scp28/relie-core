@@ -36,7 +36,7 @@ This document defines the runtime policies enforced across the Adaptive Brain (`
 
 - **Module:** `src/app/agent-supervisor.mjs`
 - **Default limits (`DEFAULT_SUPERVISOR_LIMITS`):**
-  - `maxDepth: 3`
+  - `maxDepth: 2`
   - `maxConcurrency: 4`
   - `maxChildrenPerParent: 8`
   - `maxTotalCostUsd: null` (configurable spending cap)

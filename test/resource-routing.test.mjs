@@ -18,6 +18,7 @@ import {
   listPersistedCooldowns,
   listReadiness,
   listUsageWindows,
+  setPersistedCooldown,
   upsertReadiness,
   upsertUsageWindow,
 } from '../src/infra/db/usage.mjs';
@@ -306,6 +307,29 @@ describe('resource-routing: context scope separation, persistent cooldowns, and 
       const restored = selectRouteForTask({ db, task: { role: 'plan' }, nowSec: now });
       assert.equal(restored.engine, 'claude');
       assert.equal(restored.fallbackUsed, false);
+    });
+  });
+
+  it('does not shorten a longer active cooldown when a shorter default cooldown is recorded', () => {
+    withDb((db) => {
+      const nowMs = 4_650_000 * 1000;
+      const longUntil = nowMs + 3_600_000; // 1 hour
+
+      // Direct DB upsert check
+      setPersistedCooldown(db, { engine: 'claude', untilMs: longUntil, reason: 'quota_reset', nowMs });
+      const shorter = setPersistedCooldown(db, { engine: 'claude', durationMs: 300_000, reason: 'rate_limit', nowMs: nowMs + 1000 });
+      assert.equal(shorter.untilMs, longUntil);
+      assert.equal(shorter.reason, 'quota_reset');
+      assert.equal(listPersistedCooldowns(db, { nowMs })[0].untilMs, longUntil);
+      assert.equal(listPersistedCooldowns(db, { nowMs })[0].reason, 'quota_reset');
+
+      // Router wrapper check (both in-memory and DB)
+      clearCooldowns({ db });
+      markEngineCooldown('codex', { db, untilMs: longUntil, reason: 'quota_reset', nowMs });
+      const afterShort = markEngineCooldown('codex', { db, durationMs: 300_000, reason: 'rate_limit', nowMs: nowMs + 1000 });
+      assert.equal(afterShort.untilMs, longUntil);
+      assert.equal(afterShort.reason, 'quota_reset');
+      assert.equal(listPersistedCooldowns(db, { nowMs })[0].untilMs, longUntil);
     });
   });
 

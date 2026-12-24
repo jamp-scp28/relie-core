@@ -10,7 +10,7 @@ import { boundHistory, DEFAULT_HISTORY_LIMITS } from '../domain/recovery.mjs';
 import { checkpointTask } from './recovery.mjs';
 
 export const DEFAULT_SUPERVISOR_LIMITS = Object.freeze({
-  maxDepth: 3,
+  maxDepth: 2,
   maxConcurrency: 4,
   maxChildrenPerParent: 8,
   maxTotalCostUsd: null,
