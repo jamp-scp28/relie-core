@@ -19,7 +19,7 @@ import { main as relieWebMain } from '../bin/relie-web.mjs';
 import { addGoal } from '../src/infra/db/goals.mjs';
 import { initializeWorkspace } from '../src/infra/db/bootstrap.mjs';
 import { openDb } from '../src/infra/db/mod.mjs';
-import { readOnboarding } from '../src/infra/onboarding.mjs';
+import { getSetupStatus, readOnboarding } from '../src/infra/onboarding.mjs';
 import { normalizeAgentStatuses } from '../web/public/components/onboarding.mjs';
 import { readWebAccess } from '../web/server/access.mjs';
 import { runWeb } from '../web/server/index.mjs';
@@ -115,7 +115,7 @@ describe('web/server/setup.mjs path validation & authenticated pre-DB setup', ()
   it('rejects unauthenticated requests, runs setup before openDb/workers, and transitions to live Study', async () => {
     await withTempDir(async (dir) => {
       const home = join(dir, 'home');
-      const ws = join(dir, 'my-study-ws');
+      const ws = join(home, 'source', 'relie-workspace');
       const neutralCwd = join(dir, 'cwd');
       mkdirSync(home, { recursive: true });
       mkdirSync(neutralCwd, { recursive: true });
@@ -246,6 +246,13 @@ describe('web/server/setup.mjs path validation & authenticated pre-DB setup', ()
         assert.equal(createdWs.json.workspace.path, ws);
         assert.equal(createdWs.json.workspace.name, 'Temp Study');
         assert.equal(createdWs.json.workspace.created, true);
+        for (const cwd of [neutralCwd, ws]) {
+          const restart = getSetupStatus({ env: {}, homeDir: home, cwd });
+          assert.equal(restart.needsSetup, true);
+          assert.equal(restart.reason, 'interrupted');
+          assert.equal(restart.workspace, ws);
+          assert.equal(restart.completedAt, null);
+        }
         assert.equal(createdWs.json.initialized, false);
         assert.equal(createdWs.json.workerStarted, false);
         assert.equal(existsSync(join(ws, 'relie.db')), true);

@@ -1,7 +1,7 @@
 import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { DEFAULT_ENGINES, normalizeEngineId } from '../../src/domain/engines.mjs';
-import { dbPath, resolveHomeDir } from '../../src/domain/paths.mjs';
+import { dbPath, onboardingPath, resolveHomeDir } from '../../src/domain/paths.mjs';
 import {
   DEFAULT_READINESS_AGENTS,
   checkAgentReadiness,
@@ -11,7 +11,7 @@ import {
   initializeWorkspace,
 } from '../../src/infra/db/bootstrap.mjs';
 import { SchemaTooNewError } from '../../src/infra/db/mod.mjs';
-import { getSetupStatus, saveOnboarding } from '../../src/infra/onboarding.mjs';
+import { getSetupStatus, readOnboarding, saveOnboarding } from '../../src/infra/onboarding.mjs';
 import { startWebServer } from './http.mjs';
 
 const SETUP_PREFIX = '/api/setup';
@@ -364,6 +364,19 @@ export function createSetupRoutes(options = {}) {
     }
 
     const result = initializeWorkspaceImpl(validatedPath);
+    // A newly created default relie.db would otherwise look like a legacy
+    // installation after a restart between the workspace and agent screens.
+    const stateOptions = { env, homeDir, file: onboardingFile, cwd };
+    if (onboardingPath(stateOptions) && !isInitialized() && !readOnboarding(stateOptions)?.completedAt) {
+      saveOnboardingImpl(
+        {
+          workspace: result.workspace,
+          completedAt: null,
+          ...(cleanName ? { workspaceName: cleanName } : {}),
+        },
+        stateOptions,
+      );
+    }
     pendingWorkspace = result.workspace;
     pendingWorkspaceName = cleanName;
 

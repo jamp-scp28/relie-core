@@ -230,6 +230,7 @@ export function getSetupStatus({
   const versionMismatch = Boolean(saved && savedVersion !== ONBOARDING_VERSION);
   const completedAt = saved?.completedAt ?? null;
   const completed = Boolean(saved && !versionMismatch && completedAt && saved.workspace);
+  const inProgress = Boolean(saved && !versionMismatch && !completedAt && saved.workspace);
 
   const savedWorkspace = saved?.workspace ?? null;
   const savedWorkspaceValid = isValidWorkspace(savedWorkspace);
@@ -253,7 +254,7 @@ export function getSetupStatus({
     activeDbPath = override.dbPath;
     workspaceValid = override.valid;
     source = override.source;
-  } else if (completed && savedWorkspaceValid) {
+  } else if ((completed || inProgress) && savedWorkspaceValid) {
     activeWorkspace = savedWorkspace;
     activeDbPath = dbPath(savedWorkspace);
     workspaceValid = true;
@@ -282,6 +283,9 @@ export function getSetupStatus({
   if (reopened) {
     needsSetup = true;
     reason = 'reopened';
+  } else if (inProgress && savedWorkspaceValid && override?.source === 'cwd' && override.workspace === savedWorkspace) {
+    needsSetup = true;
+    reason = 'interrupted';
   } else if (override) {
     if (override.valid) {
       needsSetup = false;
@@ -296,10 +300,13 @@ export function getSetupStatus({
   } else if (savedStale) {
     needsSetup = true;
     reason = 'stale_workspace';
+  } else if (inProgress) {
+    needsSetup = true;
+    reason = 'interrupted';
   } else if (completed && savedWorkspaceValid) {
     needsSetup = false;
     reason = 'completed';
-  } else if (legacyWorkspace) {
+  } else if (!saved && legacyWorkspace) {
     needsSetup = false;
     reason = 'legacy';
   } else {
