@@ -3,6 +3,15 @@
  * Manages wave scheduling, concurrency, optional git worktree isolation,
  * cancel/resolve/merge, and batch reviews/fix waves backed by `relie.db`.
  */
+import {
+  attributeReviewEvidence,
+  handleTaskFailure,
+  recordTaskAttemptFinish,
+  recordTaskAttemptStart,
+  recoverWaitingTasks,
+  selectLaunchRoute,
+} from '../app/adaptive-scheduler.mjs';
+import { checkpointTask, scheduleReset } from '../app/recovery.mjs';
 import { prepareBrainDelivery } from '../app/brain.mjs';
 import { withPlan } from '../app/batch-draft.mjs';
 import { planFromTurns } from '../domain/batch-plan.mjs';
@@ -374,12 +383,18 @@ export function createBatchRunner({
   fetch = globalThis.fetch,
   pat = null,
   prProvider = null,
+  adaptive = undefined,
+  maxTaskRetries = 1,
 }) {
   const activeBatches = new Set();
   /** `auto` batches with a resolve/merge step in flight (so one settle never starts two). */
   const autoInFlight = new Map();
   /** Per-batch promise chain: parallel tasks that finish together must merge into the integration worktree one at a time. */
   const integrationLocks = new Map();
+  /** In-memory retry counters for adaptive single-task recovery (keyed by task.id). */
+  const taskRetries = new Map();
+  /** In-memory escalated effort overrides for retried tasks (keyed by task.id). */
+  const taskEfforts = new Map();
 
   const detectProviderFn = prProvider?.detectPrProvider ?? defaultDetectPrProvider;
   const findOpenPrFn = prProvider?.findOpenPr ?? defaultFindOpenPr;
@@ -621,12 +636,91 @@ export function createBatchRunner({
       'If guidance is missing or stale, search as needed and report corrections. Only the assigned documentation owner edits ARCHITECTURE.md.';
   }
 
+  function isAdaptiveTaskRecovery(batch, task) {
+    if (adaptive === false || batch?.preflight?.adaptive === false || task?.adaptive === false) return false;
+    return adaptive === true || batch?.preflight?.adaptive === true || task?.adaptive === true;
+  }
+
+  function maybeRecoverTask(batch, task, sessionId, errText, doneAt) {
+    if (!isAdaptiveTaskRecovery(batch, task) || isResolverTask(task)) return false;
+    const priorRetries = taskRetries.get(task.id) ?? 0;
+    const nowMs = Date.parse(doneAt) || Date.now();
+    const recovery = handleTaskFailure(db, {
+      batch,
+      task: {
+        ...task,
+        effort: taskEfforts.get(task.id) ?? task.effort ?? undefined,
+      },
+      sessionId,
+      error: errText,
+      maxTaskRetries,
+      priorRetries,
+      nowMs,
+      now: doneAt,
+    });
+    if (recovery.action === 'switch_route' || recovery.action === 'escalate') {
+      taskRetries.set(task.id, priorRetries + 1);
+      const nextEngine = recovery.route?.engine ?? task.engine ?? null;
+      const nextModel = recovery.route?.model ?? (nextEngine !== task.engine ? null : task.model ?? null);
+      if (recovery.route?.effort) taskEfforts.set(task.id, recovery.route.effort);
+      db.prepare(
+        "UPDATE batch_tasks SET status = 'queued', error = NULL, session_id = NULL, engine = ?1, model = ?2, updated_at = ?3 WHERE id = ?4",
+      ).run(nextEngine, nextModel, doneAt, task.id);
+      goalNote(
+        batch,
+        `adaptive recovery for task #${task.id}: ${recovery.action} -> ${nextEngine}${nextModel ? ` (${nextModel})` : ''}${recovery.route?.effort ? ` [${recovery.route.effort}]` : ''}`,
+      );
+      return true;
+    }
+    if (recovery.action === 'wait_reset') {
+      db.prepare(
+        "UPDATE batch_tasks SET status = 'waiting_reset', error = ?1, session_id = NULL, updated_at = ?2 WHERE id = ?3",
+      ).run(String(errText ?? '').slice(0, 500), doneAt, task.id);
+      goalNote(
+        batch,
+        `task #${task.id} waiting for quota reset until ${new Date(recovery.resetAt).toISOString()}`,
+      );
+      return true;
+    }
+    return false;
+  }
+
   function launchTask(batch, task) {
     const now = nowFn();
+    const nowMs = Date.parse(now) || Date.now();
+    const taskWithEffort = taskEfforts.has(task.id) ? { ...task, effort: taskEfforts.get(task.id) } : task;
+    const useAdaptiveRoute = isAdaptiveTaskRecovery(batch, task)
+      ? true
+      : (adaptive ?? batch?.preflight?.adaptive ?? task?.adaptive ?? false);
+    const route = selectLaunchRoute(db, { batch, task: taskWithEffort, adaptive: useAdaptiveRoute, nowMs, now });
+
+    // Launch zero workers when all eligible routes are exhausted / cooling down.
+    if (!route.launchWorker || route.waiting) {
+      const resetMs = route.nextResetAt ? route.nextResetAt * 1000 : nowMs + 5 * 60_000;
+      const errMsg = `waiting_reset: ${route.reason || 'all eligible routes exhausted'}`;
+      const cp = checkpointTask(db, {
+        batchId: batch.id,
+        taskId: task.id,
+        reason: 'waiting_reset',
+        route: { engine: route.engine ?? task.engine ?? null, model: route.model ?? task.model ?? null, effort: route.effort ?? null },
+        error: errMsg,
+        summary: errMsg,
+        resetAt: resetMs,
+        nowMs,
+        now,
+      });
+      scheduleReset(db, cp.checkpoint.id, { resetAt: resetMs, nowMs, now });
+      db.prepare(
+        "UPDATE batch_tasks SET status = 'waiting_reset', error = ?1, updated_at = ?2 WHERE id = ?3",
+      ).run(errMsg, now, task.id);
+      queueMicrotask(() => scheduleNext(batch.id));
+      return;
+    }
+
     const sessionId = `sess-${randomUUID()}`;
-    const route = selectRouteForTask({ db, task });
     const engine = route.engine || task.engine || 'claude';
     const effectiveModel = route.fallbackUsed ? (route.model || null) : (route.model || task.model || null);
+    const effectiveEffort = route.effort || taskWithEffort.effort || null;
     const dirs = resolveSessionDirs(batch, task);
 
     createSessionDb(db, {
@@ -651,6 +745,18 @@ export function createBatchRunner({
     }
 
     updateTaskStatus(db, task.id, 'running', { error: null, sessionId, now });
+
+    const attemptId = `att_${randomUUID()}`;
+    const startedMs = Date.now();
+    recordTaskAttemptStart(db, {
+      batch,
+      task: { ...task, engine, model: effectiveModel, effort: effectiveEffort },
+      sessionId,
+      route,
+      attemptId,
+      retryCount: taskRetries.get(task.id) ?? 0,
+      now,
+    });
 
     const cwd = task.worktreePath && existsSync(task.worktreePath)
       ? task.worktreePath
@@ -712,6 +818,15 @@ export function createBatchRunner({
           }
         }
         if (res?.stopped) {
+          recordTaskAttemptFinish(db, {
+            attemptId,
+            sessionId,
+            task,
+            outcome: 'cancelled',
+            accepted: null,
+            durationMs: Date.now() - startedMs,
+            now: doneAt,
+          });
           db.prepare("UPDATE batch_tasks SET status = 'cancelled', updated_at = ?1 WHERE id = ?2").run(doneAt, task.id);
         } else if (res?.status === 'idle' && isResolverTask(task)) {
           try {
@@ -723,7 +838,25 @@ export function createBatchRunner({
               ).run(doneAt, batch.id, task.id);
               await snapshotCompletedWaves(batch.id);
             });
+            recordTaskAttemptFinish(db, {
+              attemptId,
+              sessionId,
+              task,
+              outcome: 'pending',
+              accepted: null,
+              durationMs: Date.now() - startedMs,
+              now: doneAt,
+            });
           } catch (commitErr) {
+            recordTaskAttemptFinish(db, {
+              attemptId,
+              sessionId,
+              task,
+              outcome: 'failed',
+              accepted: false,
+              durationMs: Date.now() - startedMs,
+              now: doneAt,
+            });
             db.prepare(
               "UPDATE batch_tasks SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
             ).run(`Auto-commit of resolver changes failed: ${commitErr?.message ?? commitErr}`, doneAt, task.id);
@@ -758,6 +891,16 @@ export function createBatchRunner({
                     });
                     if (!diffCheck.ok) {
                       const errMsg = `plan_deviation: ${diffCheck.summary}`;
+                      recordTaskAttemptFinish(db, {
+                        attemptId,
+                        sessionId,
+                        task,
+                        outcome: 'failed',
+                        accepted: false,
+                        durationMs: Date.now() - startedMs,
+                        evidence: { source: 'plan_deviation', summary: diffCheck.summary },
+                        now: doneAt,
+                      });
                       db.prepare("UPDATE batch_tasks SET status = 'blocked', error = ?1, updated_at = ?2 WHERE id = ?3").run(
                         errMsg,
                         doneAt,
@@ -782,10 +925,29 @@ export function createBatchRunner({
                 }
               }
               db.prepare("UPDATE batch_tasks SET status = 'done', updated_at = ?1 WHERE id = ?2").run(doneAt, task.id);
+              recordTaskAttemptFinish(db, {
+                attemptId,
+                sessionId,
+                task,
+                outcome: 'pending',
+                accepted: null,
+                durationMs: Date.now() - startedMs,
+                now: doneAt,
+              });
               await snapshotCompletedWaves(batch.id);
             });
           } catch (mergeErr) {
             const isConflict = mergeErr instanceof MergeConflictError;
+            recordTaskAttemptFinish(db, {
+              attemptId,
+              sessionId,
+              task,
+              outcome: 'failed',
+              accepted: false,
+              durationMs: Date.now() - startedMs,
+              evidence: { source: isConflict ? 'merge_conflict' : 'merge_error' },
+              now: doneAt,
+            });
             db.prepare(
               'UPDATE batch_tasks SET status = ?1, error = ?2, updated_at = ?3 WHERE id = ?4',
             ).run(
@@ -800,9 +962,21 @@ export function createBatchRunner({
         } else {
           const turns = getTurns(db, sessionId);
           const lastErr = turns.filter((t) => t.role === 'assistant').pop()?.text ?? 'Task exited with error';
-          db.prepare(
-            "UPDATE batch_tasks SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
-          ).run(lastErr.slice(0, 500), doneAt, task.id);
+          recordTaskAttemptFinish(db, {
+            attemptId,
+            sessionId,
+            task,
+            outcome: 'failed',
+            accepted: false,
+            durationMs: Date.now() - startedMs,
+            evidence: { source: 'task_error', error: lastErr.slice(0, 300) },
+            now: doneAt,
+          });
+          if (!maybeRecoverTask(batch, { ...task, engine, model: effectiveModel, effort: effectiveEffort }, sessionId, lastErr, doneAt)) {
+            db.prepare(
+              "UPDATE batch_tasks SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
+            ).run(lastErr.slice(0, 500), doneAt, task.id);
+          }
         }
       })
       .catch((err) => {
@@ -810,16 +984,24 @@ export function createBatchRunner({
         const current = db.prepare('SELECT status FROM batch_tasks WHERE id = ?1').get(task.id);
         if (!current || current.status === 'cancelled') return;
         const isConflict = err instanceof MergeConflictError;
-        db.prepare(
-          'UPDATE batch_tasks SET status = ?1, error = ?2, updated_at = ?3 WHERE id = ?4',
-        ).run(
-          isConflict ? 'conflict' : 'failed',
-          isConflict
-            ? `Merge from integration branch ${err.message}`
-            : String(err?.message ?? err).slice(0, 500),
-          doneAt,
-          task.id,
-        );
+        const errText = isConflict
+          ? `Merge from integration branch ${err.message}`
+          : String(err?.message ?? err).slice(0, 500);
+        recordTaskAttemptFinish(db, {
+          attemptId,
+          sessionId,
+          task,
+          outcome: 'failed',
+          accepted: false,
+          durationMs: Date.now() - startedMs,
+          evidence: { source: isConflict ? 'merge_conflict' : 'exception', error: errText.slice(0, 300) },
+          now: doneAt,
+        });
+        if (isConflict || !maybeRecoverTask(batch, { ...task, engine, model: effectiveModel, effort: effectiveEffort }, sessionId, errText, doneAt)) {
+          db.prepare(
+            'UPDATE batch_tasks SET status = ?1, error = ?2, updated_at = ?3 WHERE id = ?4',
+          ).run(isConflict ? 'conflict' : 'failed', errText, doneAt, task.id);
+        }
       })
       .finally(() => {
         scheduleNext(batch.id);
@@ -1005,6 +1187,7 @@ export function createBatchRunner({
       const tasks = batch.tasks ?? [];
       const running = tasks.filter((t) => t.status === 'running');
       const queued = tasks.filter((t) => t.status === 'queued');
+      const waitingReset = tasks.filter((t) => t.status === 'waiting_reset');
       const failed = tasks.filter((t) => FAILED_STATUSES.has(t.status));
 
       // A queued resolver runs alone and takes priority over the "blocked" gate.
@@ -1016,6 +1199,10 @@ export function createBatchRunner({
       if (running.some(isResolverTask)) return;
 
       if (queued.length === 0 && running.length === 0) {
+        if (waitingReset.length > 0 && failed.length === 0) {
+          updateBatchStatus(db, batchId, 'waiting_reset', nowFn());
+          return;
+        }
         const nextStatus = failed.length > 0 ? 'blocked' : 'completed';
         if (updateBatchStatus(db, batchId, nextStatus, nowFn())) settle(batch, nextStatus);
         return;
@@ -1379,16 +1566,16 @@ export function createBatchRunner({
    * @param {number|string} id
    * @param {{ engine?: string|null, model?: string|null, taskIds?: number[]|null }} [opts]
    */
-  async function retryTasks(id, { engine = null, model = null, taskIds = null } = {}) {
+  async function retryTasks(id, { engine = null, model = null, taskIds = null, allowRunningPeers = false, effort = null } = {}) {
     let batch = requireBatch(id);
     if (FINAL_BATCH_STATUSES.has(batch.status)) {
       throw new RelieApiError(`Batch #${batch.id} is ${batch.status}; nothing to retry`, 409);
     }
-    if ((batch.tasks ?? []).some((t) => t.status === 'running')) {
+    if (!allowRunningPeers && (batch.tasks ?? []).some((t) => t.status === 'running')) {
       throw new RelieApiError('Batch is currently running — wait for it to stop before retrying', 409);
     }
     const wanted = Array.isArray(taskIds) && taskIds.length > 0 ? new Set(taskIds.map(Number)) : null;
-    const retryable = (t) => taskKind(t) === 'work' && (t.status === 'failed' || t.status === 'blocked');
+    const retryable = (t) => taskKind(t) === 'work' && (t.status === 'failed' || t.status === 'blocked' || t.status === 'waiting_reset');
     if (wanted) {
       for (const tid of wanted) {
         const t = (batch.tasks ?? []).find((x) => x.id === tid);
@@ -1409,6 +1596,7 @@ export function createBatchRunner({
     batch = skipDeadResolvers(batch);
     const pickedEngine = cleanOverride(engine);
     const pickedModel = cleanOverride(model);
+    const pickedEffort = cleanOverride(effort);
     const now = nowFn();
     const stmt = db.prepare(
       `UPDATE batch_tasks
@@ -1419,6 +1607,7 @@ export function createBatchRunner({
       const nextEngine = pickedEngine ?? t.engine ?? null;
       // A model belongs to its engine: switching engines drops the old model unless one is given.
       const nextModel = pickedModel ?? (pickedEngine && pickedEngine !== t.engine ? null : t.model ?? null);
+      if (pickedEffort) taskEfforts.set(t.id, pickedEffort);
       stmt.run(nextEngine, nextModel, now, t.id);
     }
     db.prepare("UPDATE batches SET status = 'running', updated_at = ?1 WHERE id = ?2").run(now, batch.id);
@@ -2164,9 +2353,18 @@ export function createBatchRunner({
         if (runRes?.status !== 'idle' || runRes.stopped) throw new Error('Review did not finish');
         const passed = snapshot ? evidencePasses(snapshot, summary) : parseReviewResult(summary).pass;
         const verdict = passed ? 'pass' : 'needs_fix';
+        const doneAt = nowFn();
         db.prepare(
           "UPDATE batch_reviews SET status = 'completed', verdict = ?1, summary = ?2, updated_at = ?3 WHERE id = ?4",
-        ).run(verdict, snapshot ? summary : summary.slice(0, 1000), nowFn(), reviewId);
+        ).run(verdict, snapshot ? summary : summary.slice(0, 1000), doneAt, reviewId);
+        const latestBatch = getBatch(db, batch.id);
+        attributeReviewEvidence(db, {
+          batch: latestBatch,
+          review: latestBatch?.reviews?.find((r) => r.id === reviewId) ?? { id: reviewId, verdict },
+          snapshot,
+          summary,
+          now: doneAt,
+        });
       })
       .catch((err) => {
         db.prepare(
@@ -2257,9 +2455,34 @@ export function createBatchRunner({
     return batchIds;
   }
 
+  function resumeWaitingTasks(nowMs = Date.now()) {
+    const now = new Date(nowMs).toISOString();
+    const touched = new Set();
+    const result = recoverWaitingTasks(db, {
+      nowMs,
+      now,
+      workerId: 'batch-runner',
+      onClaim: (claim) => {
+        const taskId = claim.checkpoint?.taskId;
+        const batchId = claim.checkpoint?.batchId;
+        if (!taskId || !batchId) return;
+        const row = db.prepare('SELECT status FROM batch_tasks WHERE id = ?1').get(taskId);
+        if (!row || row.status !== 'waiting_reset') return;
+        db.prepare("UPDATE batch_tasks SET status = 'queued', error = NULL, updated_at = ?1 WHERE id = ?2").run(now, taskId);
+        db.prepare("UPDATE batches SET status = 'running', updated_at = ?1 WHERE id = ?2 AND status = 'waiting_reset'").run(now, batchId);
+        touched.add(batchId);
+      },
+    });
+    for (const bid of touched) {
+      scheduleNext(bid);
+    }
+    return { ...result, resumedBatches: [...touched] };
+  }
+
   return {
     busy,
     recoverBatches,
+    resumeWaitingTasks,
     startBatch,
     previewBatchRepo,
     cancelBatch,
