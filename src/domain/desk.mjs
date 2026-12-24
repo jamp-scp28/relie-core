@@ -73,6 +73,8 @@ export function deskNote({ mode = 'look', approvedApps = [] } = {}) {
     `- Allowed methods only: ${DESK_LOOK_ONLY_METHODS.join(', ')}.`,
     '- Text-first observation: call get_window_state with include_text: true and include_screenshot: false unless text is insufficient (e.g., images, charts, canvas, or missing accessibility text).',
     '- Forbidden actions: never click, type, scroll, drag, press_key, or set_value (also never call click_element, type_text, paste, move, select_text, perform_secondary_action, activate_window, launch_app, or any desktop_* input method).',
+    '- Observe apps only through the Computer Use tools. Never run shell commands, scripts or process listings to inspect apps or windows.',
+    '- If Computer Use is unavailable (for example the native pipe is missing), stop and tell the user to start Codex Desktop; do not answer from another source.',
     `- ${appsLine}`,
     '- Safety bans (rea-skydive/REPORT.md §5):',
     ...DESK_SAFETY_BANS.map((rule) => `  - ${rule}`),

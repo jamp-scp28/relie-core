@@ -55,6 +55,12 @@ describe('deskNote', () => {
     assert.match(note, /Approved apps for this session:\s*Brave, Notepad\./);
   });
 
+  it('forbids shell fallback and asks for Codex Desktop when Computer Use is unavailable', () => {
+    const note = deskNote({ mode: 'look' });
+    assert.match(note, /Never run shell commands, scripts or process listings/);
+    assert.match(note, /start Codex Desktop; do not answer from another source/);
+  });
+
   it('handles empty approvedApps explicitly', () => {
     const note = deskNote({ mode: 'look', approvedApps: [] });
     assert.match(note, /Approved apps for this session:\s*none yet\./i);

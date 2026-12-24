@@ -1396,9 +1396,11 @@ export function createStandaloneApi({
       const resolvedModel = resolveModelFor(resolvedEngine, model);
       const title = deriveTitle(prompt);
       const cleanParentId = typeof parentId === 'string' && parentId.trim() !== '' ? parentId.trim() : null;
-      const cleanPermissionMode =
-        typeof permissionMode === 'string' && permissionMode.trim() !== '' ? permissionMode.trim() : null;
       const resolvedOrigin = origin || (isUnattended ? 'unknown' : 'user');
+      // Desk control is look-only: always read-only (`plan`), whatever the client or workspace default asks.
+      const cleanPermissionMode = resolvedOrigin === 'desk'
+        ? 'plan'
+        : typeof permissionMode === 'string' && permissionMode.trim() !== '' ? permissionMode.trim() : null;
       const resolvedAuthor =
         author || (resolvedOrigin === 'user' ? 'human' : resolvedOrigin === 'agent' ? 'agent' : 'system');
 

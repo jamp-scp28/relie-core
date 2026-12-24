@@ -285,6 +285,34 @@ describe('standalone-api desk session wiring', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('forces read-only plan mode for desk sessions, whatever the client asks', async () => {
+    const dir = makeTempDir();
+    const db = createFixture();
+    const sends = [];
+    try {
+      const api = createStandaloneApi({
+        db,
+        workspace: dir,
+        runner: {
+          send: async (_id, _prompt, opts) => { sends.push(opts); return { status: 'running' }; },
+          stop: async () => {},
+          hasSession: () => false,
+        },
+        startAutoWorkerImpl: () => {},
+      });
+      await api.createSession({ prompt: 'Inspect Notepad', engine: 'codex', origin: 'desk', permissionMode: 'bypassPermissions' });
+      const desk = db.prepare("SELECT permission_mode FROM sessions WHERE title LIKE 'Inspect Notepad%'").get();
+      assert.equal(desk.permission_mode, 'plan');
+      assert.equal(sends.at(-1)?.permissionMode, 'plan');
+      await api.createSession({ prompt: 'Normal chat', engine: 'codex', origin: 'user', permissionMode: 'acceptEdits' });
+      const user = db.prepare("SELECT permission_mode FROM sessions WHERE title LIKE 'Normal chat%'").get();
+      assert.equal(user.permission_mode, 'acceptEdits');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('/api/desk routes', () => {
