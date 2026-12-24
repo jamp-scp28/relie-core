@@ -5,7 +5,12 @@
  *
  * EDR-safe: never spawns a shell, `where`, or external processes.
  */
-import { existsSync as fsExistsSync, readdirSync as fsReaddirSync, readFileSync as fsReadFileSync } from 'node:fs';
+import {
+  existsSync as fsExistsSync,
+  readdirSync as fsReaddirSync,
+  readFileSync as fsReadFileSync,
+  readlinkSync as fsReadlinkSync,
+} from 'node:fs';
 import { homedir as osHomedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { readMcpServers } from './mcp-config.mjs';
@@ -61,6 +66,56 @@ function readCodexCliPathFromConfig(codexHome, { existsSync = fsExistsSync, read
   return null;
 }
 
+const CODEX_PACKAGE_ROOT_RE = /^(.*[\\/]OpenAI\.Codex_[^\\/]+)[\\/]/i;
+
+/**
+ * Codex Desktop registers MSIX app execution aliases under
+ * `%LOCALAPPDATA%\Microsoft\WindowsApps` (e.g. `codex-core-command-runner.exe`).
+ * Windows re-points them on every package update, and Node's `readlinkSync`
+ * resolves these AppExecLink reparse points to the real exe path without admin
+ * rights or spawning anything. Derive `<package root>\app\resources\codex.exe`.
+ */
+function findCodexViaAppAliases({
+  localAppDataDir,
+  existsSync = fsExistsSync,
+  readdirSync = fsReaddirSync,
+  readlinkSync = fsReadlinkSync,
+} = {}) {
+  if (!localAppDataDir) return null;
+  const aliasDir = join(localAppDataDir, 'Microsoft', 'WindowsApps');
+  if (!existsSync(aliasDir)) return null;
+  const candidates = [];
+  const collect = (dir) => {
+    try {
+      for (const name of readdirSync(dir)) {
+        if (/\.exe$/i.test(name)) candidates.push(join(dir, name));
+      }
+    } catch {
+      // Ignore unreadable alias dirs.
+    }
+  };
+  try {
+    for (const name of readdirSync(aliasDir)) {
+      if (/^OpenAI\.Codex_/i.test(name)) collect(join(aliasDir, name));
+    }
+  } catch {
+    return null;
+  }
+  for (const alias of candidates) {
+    let target = '';
+    try {
+      target = String(readlinkSync(alias) || '');
+    } catch {
+      continue;
+    }
+    const root = target.match(CODEX_PACKAGE_ROOT_RE)?.[1];
+    if (!root) continue;
+    const bin = join(root, 'app', 'resources', 'codex.exe');
+    if (existsSync(bin)) return bin;
+  }
+  return null;
+}
+
 function findWindowsAppsCodex({ existsSync = fsExistsSync, readdirSync = fsReaddirSync, windowsAppsDir = WINDOWS_APPS_DIR } = {}) {
   if (!windowsAppsDir || !existsSync(windowsAppsDir)) return null;
   try {
@@ -83,11 +138,13 @@ function findWindowsAppsCodex({ existsSync = fsExistsSync, readdirSync = fsReadd
  * Resolves the `codex` binary path without spawning any lookup process:
  *  1. `RELIE_CODEX_BIN` or `CODEX_CLI_PATH` env vars
  *  2. `codex` / `codex.exe` on `PATH`
- *  3. `CODEX_CLI_PATH` inside `$CODEX_HOME/config.toml` (set by Codex Desktop)
+ *  3. Codex Desktop MSIX app execution aliases in `%LOCALAPPDATA%\Microsoft\WindowsApps`
+ *     (Windows; always point at the currently installed package)
+ *  4. `CODEX_CLI_PATH` inside `$CODEX_HOME/config.toml` (set by Codex Desktop)
  *     (or any `OpenAI.Codex_*` package root referenced there, when that entry is stale)
- *  4. Latest `OpenAI.Codex_*` MSIX package under `C:\Program Files\WindowsApps` (Windows)
- *  5. `$CODEX_HOME/.sandbox-bin/codex(.exe)` (Codex Desktop's user-space CLI copy)
- *  6. Fallback `'codex'`
+ *  5. Latest `OpenAI.Codex_*` MSIX package under `C:\Program Files\WindowsApps` (Windows)
+ *  6. `$CODEX_HOME/.sandbox-bin/codex(.exe)` (Codex Desktop's user-space CLI copy)
+ *  7. Fallback `'codex'`
  */
 export function resolveCodexBin(
   env = process.env,
@@ -97,7 +154,9 @@ export function resolveCodexBin(
     existsSync = fsExistsSync,
     readdirSync = fsReaddirSync,
     readFileSync = fsReadFileSync,
+    readlinkSync = fsReadlinkSync,
     windowsAppsDir = WINDOWS_APPS_DIR,
+    localAppDataDir,
     pathDelimiter = delimiter,
   } = {},
 ) {
@@ -111,6 +170,16 @@ export function resolveCodexBin(
   const pathNames = platform === 'win32' ? ['codex.exe', 'codex'] : ['codex'];
   const onPath = findExecutableInPath(pathNames, { env, existsSync, pathDelimiter });
   if (onPath) return onPath;
+
+  if (platform === 'win32') {
+    // MSIX app aliases always track the installed Codex Desktop version, so they
+    // survive updates that leave config.toml pointing at a deleted package dir.
+    const localAppData = localAppDataDir
+      ?? ((typeof env?.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim())
+        || (homeDir ? join(homeDir, 'AppData', 'Local') : ''));
+    const fromAlias = findCodexViaAppAliases({ localAppDataDir: localAppData, existsSync, readdirSync, readlinkSync });
+    if (fromAlias) return fromAlias;
+  }
 
   const codexHome = resolveCodexHome({ env, homeDir });
   const fromConfig = readCodexCliPathFromConfig(codexHome, { existsSync, readFileSync });

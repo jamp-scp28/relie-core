@@ -20,7 +20,7 @@ export function findNpmCli(execPath = process.execPath) {
 /**
  * Ensures `@agentclientprotocol/claude-agent-acp` is installed in `acp/`
  * using `node.exe` + `npm-cli.js` (`shell: false`, `--ignore-scripts`),
- * mirroring `bin/relie-ui.mjs`. Returns the `dist/index.js` path or `null`.
+ * returning the `dist/index.js` path or `null`.
  */
 export function ensureClaudeAcpInstalled({
   acpDir = DEFAULT_ACP_DIR,

@@ -163,7 +163,7 @@ export function makeKit(P) {
   const stateColor = (s) => ({ done: P.done, review: P.amber, blocked: P.coral, running: P.ice, queued: P.muted, paused: P.paused })[s] ?? P.muted;
   const glowId = (s) => (s === 'review' ? 'sun' : s === 'blocked' ? 'red' : 'ice');
 
-  /** Main session: the Relie nucleus logo (icons/logo.svg, same as the classic canvas) on a soft halo. */
+  /** Main session: the Relie nucleus logo (icons/logo.svg) on a soft halo. */
   function core(x, y, k = 1, dim = false) {
     // Reference the static layers so the document controls rotation and the prompt stays upright.
     const ref = logoRef();

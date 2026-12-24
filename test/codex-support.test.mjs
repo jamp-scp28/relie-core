@@ -33,7 +33,7 @@ import {
   writeWorkspaceSettings,
 } from '../src/infra/settings.mjs';
 import { createStandaloneApi, loadWorkspaceModels } from '../src/infra/standalone-api.mjs';
-import { saveItem } from '../ui/config-actions.mjs';
+import { saveItem } from '../src/app/config-actions.mjs';
 import { createFixture } from './fixtures/schema.mjs';
 
 function makeFakeChild() {
@@ -112,6 +112,32 @@ describe('infra/codex-config discovery, models cache, and MCP translation', () =
         resolveCodexBin(
           { PATH: '', CODEX_HOME: staleHome },
           { platform: 'win32', homeDir: tmp, windowsAppsDir: join(tmp, 'none') },
+        ),
+        join(newPkg, 'codex.exe'),
+      );
+
+      // Fully stale config.toml after an MSIX update: the app execution aliases in
+      // %LOCALAPPDATA%\Microsoft\WindowsApps point at the current package.
+      const localApp = join(tmp, 'LocalApp');
+      const aliasPkgDir = join(localApp, 'Microsoft', 'WindowsApps', 'OpenAI.Codex_abc');
+      mkdirSync(aliasPkgDir, { recursive: true });
+      const aliasPath = join(aliasPkgDir, 'codex-core-command-runner.exe');
+      writeFileSync(aliasPath, '');
+      const allStaleHome = join(tmp, 'all-stale-home');
+      mkdirSync(allStaleHome, { recursive: true });
+      writeFileSync(
+        join(allStaleHome, 'config.toml'),
+        `CODEX_CLI_PATH = '${join(appsDir, 'OpenAI.Codex_0.9.0_x64__abc', 'app', 'resources', 'codex.exe')}'\n`,
+        'utf8',
+      );
+      const readlinkSync = (p) => {
+        if (p === aliasPath) return join(appsDir, 'OpenAI.Codex_2.0.0_x64__abc', 'app', 'resources', 'codex-command-runner.exe');
+        throw Object.assign(new Error('not a link'), { code: 'EINVAL' });
+      };
+      assert.equal(
+        resolveCodexBin(
+          { PATH: '', CODEX_HOME: allStaleHome },
+          { platform: 'win32', homeDir: tmp, windowsAppsDir: join(tmp, 'none'), localAppDataDir: localApp, readlinkSync },
         ),
         join(newPkg, 'codex.exe'),
       );

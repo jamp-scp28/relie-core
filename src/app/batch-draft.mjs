@@ -1,12 +1,12 @@
 /**
  * Batch drafts from a session's saved plan: what /batch-plan proposed, ready to review,
- * configure and launch. Shared by the zero-dependency cockpit and relie-ui.
+ * configure and launch.
  */
 import { applyPlanToTasks, planFromTurns } from '../domain/batch-plan.mjs';
 import { buildBatchDraft, isWaveStep } from '../domain/batches.mjs';
 import { listProposals } from '../infra/db/board.mjs';
 import { getTurns } from '../infra/db/sessions.mjs';
-import { draftEngine } from './views/batch.mjs';
+import { draftEngine } from './batch-launch.mjs';
 
 /** The /batch-plan reply (Expected result + wave table) in the session a batch or draft came from. */
 export function readSourcePlan(db, sessionId) {

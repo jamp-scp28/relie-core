@@ -43,7 +43,7 @@ import {
   recordStepStarted,
   settleLoopLedger,
 } from './loop-ledger.mjs';
-import { batchLaunchRequest } from './views/batch.mjs';
+import { batchLaunchRequest } from './batch-launch.mjs';
 import { createLaneScheduler, goalLaneKeys } from './worker-lanes.mjs';
 import { touchWorkerWake, workerWakePath } from '../infra/worker-wake.mjs';
 

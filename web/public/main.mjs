@@ -1,8 +1,7 @@
 import { h, mount } from './lib/h.mjs';
 import { isEditableTarget } from './lib/keys.mjs';
 import { createStore } from './lib/store.mjs';
-import { mountFlow } from './components/flow.mjs';
-import { openChatModal, openSpawnModal } from './components/chat-modal.mjs';
+import { openChatModal } from './components/chat-modal.mjs';
 import { activeStepIndex, renderLoopPanel, stepLabel } from './components/loop-panel.mjs';
 import { openConfirmModal, openModal } from './components/modal.mjs';
 import { describeLoopActivity } from './lib/loop-activity.mjs';
@@ -11,24 +10,17 @@ import { openConfigModal } from './components/config-modal.mjs';
 import { buildRequest, createOmnibar, loadDraft, saveDraft } from './components/omnibar.mjs';
 import { openPauseReviewModal } from './components/pause-review.mjs';
 import { buildCompletionSources } from './lib/completions.mjs';
-import { icon } from './lib/sidebar-icons.mjs';
 import {
-  GOAL_STATUS_FILTERS,
   filterGoals,
   goalRows,
   isClosed,
   isRunning,
-  projectOptions,
-  sessionRows,
   statusLabel,
   statusText,
   statusTone,
 } from './lib/goals.mjs';
-import { renderHeader as renderHeaderView } from './components/cockpit/header.mjs';
-import { renderLeft as renderLeftView } from './components/cockpit/left.mjs';
-import { renderRight as renderRightView } from './components/cockpit/right.mjs';
-import { renderCenter as renderCenterView } from './components/cockpit/center.mjs';
-import { buildActivityStream, buildMilestones, computeGoalProgress, describeGoalProgress, goalTitle, paletteItems, sessionTitle } from './components/cockpit/shared.mjs';
+import { renderRight as renderRightView } from './components/study/outputs.mjs';
+import { buildActivityStream, buildMilestones, computeGoalProgress, describeGoalProgress, goalTitle, paletteItems, sessionTitle } from './components/study/shared.mjs';
 import { createStudyCockpit, STUDY_DEFAULT } from './components/study/cockpit.mjs';
 import { isResumePending } from './lib/study-model.mjs';
 
@@ -44,21 +36,13 @@ const loadPrefs = (win) => {
   }
 };
 
-/**
- * @param {object} opts
- * @param {'study'|'classic'} [opts.defaultLayout] layout when the user has no saved preference:
- *   `study` = the Relie-Study cockpit (components/study), `classic` = the 3-column workspace.
- */
-export function createApp({ root, store = createStore(), doc = globalThis.document, win = globalThis.window, defaultLayout = 'classic' } = {}) {
+export function createApp({ root, store = createStore(), doc = globalThis.document, win = globalThis.window } = {}) {
   const prefs = loadPrefs(win);
   store.setState({
-    layout: prefs.layout === 'study' || prefs.layout === 'classic' ? prefs.layout : defaultLayout,
     studyCompact: Boolean(prefs.studyCompact),
     study: { ...STUDY_DEFAULT },
     leftMode: prefs.leftMode ?? 'goals',
-    leftOpen: false,
     rightOpen: prefs.rightOpen ?? false,
-    flowExpanded: {},
     focus: 'left',
     filters: { project: 'all', status: 'active', grouped: true, query: '', ...(prefs.filters ?? {}) },
     collapsed: Array.isArray(prefs.collapsed) ? prefs.collapsed : [],
@@ -93,7 +77,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const st = store.getState();
     win?.localStorage?.setItem(
       'relie-web-prefs',
-      JSON.stringify({ leftMode: st.leftMode, filters: { ...st.filters, query: '' }, collapsed: st.collapsed ?? [], theme: st.theme, rightOpen: st.rightOpen, layout: st.layout, studyCompact: st.studyCompact }),
+      JSON.stringify({ leftMode: st.leftMode, filters: { ...st.filters, query: '' }, collapsed: st.collapsed ?? [], theme: st.theme, rightOpen: st.rightOpen, studyCompact: st.studyCompact }),
     );
   };
 
@@ -275,7 +259,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
 
   // All entry points (including spawn, outputs, batch and deep links) use the active layout.
   const openChatModalForSession = (id) => openSession(id);
-  const mountSessionChat = (sessionId, panel = null) => {
+  const mountSessionChat = (sessionId, panel) => {
     const st = store.getState();
     const sess =
       (st.sessions ?? []).find((x) => x.id === sessionId) ??
@@ -297,14 +281,13 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     let fetchedPauseData = null;
     let unsubPause = null;
 
-    if (!panel) store.setState({ selectedSessionId: sessionId, paletteOpen: false });
     void call(`/api/sessions/${encodeURIComponent(sessionId)}/seen`).catch(() => {});
     const modal = openChatModal({
       sessionId,
       panel,
       // Recorded kit worlds have session summaries but may omit the transcript endpoint.
       // Keep real transport errors visible and never invent turns or action outcomes.
-      fetchJson: !panel ? store.fetchJson : async (path, opts) => {
+      fetchJson: async (path, opts) => {
         try { return await store.fetchJson(path, opts); }
         catch (err) {
           if (opts?.method || !err.message.startsWith('not recorded in world "') ||
@@ -318,7 +301,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
           ].filter(Boolean) };
         }
       },
-      completionSources: panel ? st.completionSources : null,
+      completionSources: st.completionSources,
       pauseContext: initialPauseContext,
       pollMs: POLL_MS,
       doc,
@@ -338,14 +321,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       onClose: () => {
         unsubPause?.();
         unsubPause = null;
-        if (!panel) {
-          if (activeModal === modal) activeModal = null;
-          void loadSnapshot();
-          void loadGoal();
-        }
       },
     });
-    if (!panel) activeModal = modal;
     if (goalId != null) {
       let fetchingPause = false;
       const syncPause = (snapshot) => {
@@ -388,9 +365,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
 
   // In the Study layout, batch controls, plan review, gates, pause review and the loop open as a sheet
   // inside the workspace (like the inline chat) instead of a floating modal. Same components, same handlers.
-  const sheetModal = () => (store.getState().layout === 'study'
-    ? (opts) => openModal({ ...opts, container: study.sheet, inline: true })
-    : undefined);
+  const sheetModal = () => (opts) => openModal({ ...opts, container: study.sheet, inline: true });
 
   let loopSheet = null;
   const renderLoopSheet = () => {
@@ -476,10 +451,10 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     });
     modal.dialog.classList?.add?.('loop-sheet');
     activeModal = modal;
-    const reader = store.getState().layout === 'study' ? {
+    const reader = {
       stage: step, key: null,
       onSelect(key) { reader.key = key; renderLoopSheet(); },
-    } : null;
+    };
     loopSheet = { modal, goalId: g.id, reader };
     renderLoopSheet();
     return modal;
@@ -567,27 +542,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const parents = list.length
       ? list.map((s) => ({ id: s.id, title: `${sessionTitle(s)} (${statusLabel(s.status)})` }))
       : [{ id: '', title: `Goal #${goal.id}: ${goalTitle(goal)} (Root)` }];
-    if (store.getState().layout === 'study') return openOmnibar({ goalId: goal.id, parents });
-    const modal = openSpawnModal({
-      parents,
-      subtitle: `Goal #${goal.id} • ${goalTitle(goal)}`,
-      doc,
-      onSpawn: async ({ parentId, prompt }) => {
-        const res = await call(`/api/goals/${goal.id}/start`, {
-          prompt,
-          ...(parentId ? { parentId } : {}),
-        });
-        await Promise.all([loadSnapshot(), loadGoal()]);
-        toast('Side session attached');
-        const createdId = res?.id ?? res?.session?.id ?? res?.sessionId;
-        if (createdId) openChatModalForSession(createdId);
-      },
-      onClose: () => {
-        if (activeModal === modal) activeModal = null;
-      },
-    });
-    activeModal = modal;
-    return modal;
+    return openOmnibar({ goalId: goal.id, parents });
   };
 
   // ---------- navigation & actions ----------
@@ -616,26 +571,21 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const st = store.getState();
     const s = (st.sessions ?? []).find((x) => x.id === id) ?? summary ?? st.goalDetail?.sessions?.find((x) => x.id === id);
     // A standalone chat must not inherit another goal's map, outputs or actions.
-    const standalone = st.layout === 'study' && s?.goalId === null;
+    const standalone = s?.goalId === null;
     const changeGoal = (standalone || s?.goalId != null) && s.goalId !== st.selectedGoalId;
-    if (changeGoal && st.layout !== 'study') selectGoal(s.goalId);
     setHash(`#s=${encodeURIComponent(id)}`);
-    if (st.layout === 'study') {
-      // Publish the destination in one render. Going via selectGoal would briefly
-      // mount the map and tear down the session switcher on cross-goal jumps.
-      store.setState((p) => ({
-        ...(changeGoal ? goalSelection(s.goalId) : {}),
-        selectedSessionId: id, paletteOpen: false, omniOpen: false,
-        ...(standalone ? { rightOpen: false } : {}),
-        study: {
-          ...p.study, view: 'chat', chatId: id, node: null, phase: -1,
-          chatSummary: s && { id, title: s.title, shortTitle: s.shortTitle, firstPrompt: s.firstPrompt, model: s.model },
-        },
-      }));
-      if (changeGoal) void loadGoal();
-      return;
-    }
-    return mountSessionChat(id);
+    // Publish the destination in one render. Going via selectGoal would briefly
+    // mount the map and tear down the session switcher on cross-goal jumps.
+    store.setState((p) => ({
+      ...(changeGoal ? goalSelection(s.goalId) : {}),
+      selectedSessionId: id, paletteOpen: false, omniOpen: false,
+      ...(standalone ? { rightOpen: false } : {}),
+      study: {
+        ...p.study, view: 'chat', chatId: id, node: null, phase: -1,
+        chatSummary: s && { id, title: s.title, shortTitle: s.shortTitle, firstPrompt: s.firstPrompt, model: s.model },
+      },
+    }));
+    if (changeGoal) void loadGoal();
   };
 
   const back = () => {
@@ -923,7 +873,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       // Keep the prompt visible in its starting state until we can show the new chat.
       await loadSnapshot();
       const id = res?.id ?? res?.session?.id ?? res?.sessionId;
-      if (!id || store.getState().layout !== 'study') {
+      if (!id) {
         store.setState({ omniOpen: false });
         toast(draft.type === 'goal' ? 'Goal created' : 'Session started');
       }
@@ -1035,20 +985,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   };
 
   // ---------- persistent inputs (typing survives re-renders) ----------
-  const searchInput = h('input', {
-    class: 'search-input',
-    placeholder: 'Filter…  ( / )',
-    'aria-label': 'Filter goals and sessions',
-    onInput: (e) => store.setState((p) => ({ filters: { ...p.filters, query: e.target.value } })),
-    onKeydown: (e) => {
-      if (e.key === 'Escape' || e.key === 'Enter') {
-        e.preventDefault();
-        searchInput.blur?.();
-        store.setState({ focus: 'left' });
-      }
-    },
-  });
-
   const noteInput = h('textarea', {
     class: 'composer-input',
     rows: 2,
@@ -1123,19 +1059,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
 
   const rightPersistentInputs = [noteInput, contextInput, specDoneInput, specRulesInput, noteEditInput];
 
-  // ---------- 3-column Aether layout ----------
   const regions = {
-    goalTools: h('nav', { class: 'goal-tools-slot', 'aria-label': 'Goal filters and workspace controls' }),
-    dock: h('nav', { class: 'dock', 'aria-label': 'Switch goals' }),
-    leftHead: h('div', { class: 'left-head' }),
-    leftList: h('div', { class: 'left-list' }),
-    leftFoot: h('div', { class: 'left-foot' }),
-    flowHead: h('div', { class: 'flow-head' }),
-    flowToolbar: h('div', { class: 'flow-toolbar' }),
-    flowLoop: h('div', {class:'loop-slot'}),
-    flowQuickBar: h('div', { class: 'flow-quick-slot' }),
-    flowEmpty: h('div', { class: 'flow-empty-slot' }),
-    flowHost: h('div', { class: 'flow-host', 'aria-label': 'Orchestration Pipeline' }),
     rightHead: h('div', { class: 'side-out-head' }),
     rightOutputs: h('div', { class: 'side-out-outputs' }),
     rightActivity: h('div', { class: 'side-out-activity' }),
@@ -1144,33 +1068,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     toast: h('div', { class: 'toast-host' }),
   };
 
-  // Goal overflow menu (Pin / Autopilot / Done / Drop). Open state lives here so re-renders keep it.
-  let goalMenuOpen = false;
-  const isGoalMenuOpen = () => goalMenuOpen;
-  const setGoalMenuOpen = (open) => {
-    goalMenuOpen = open;
-    const menu = regions.flowHead.querySelector?.('.flow-menu');
-    if (!menu) return;
-    menu.className = open ? 'flow-menu is-open' : 'flow-menu';
-    menu.querySelector?.('.flow-menu-trigger')?.setAttribute?.('aria-expanded', String(open));
-  };
-  const onDocPointerDown = (e) => {
-    if (goalMenuOpen && !e.target?.closest?.('.flow-menu')) setGoalMenuOpen(false);
-  };
-
-  const leftScroll = h('div', { class: 'left-scroll' }, regions.leftList);
-  const searchField = h('label', { class: 'search-field' }, icon('search', { size: 14, className: 'search-icon' }), searchInput);
-  const leftPane = h('nav', { class: 'pane-left', 'aria-label': 'Goals and sessions' }, regions.leftHead, searchField, leftScroll, regions.leftFoot);
-  // The toolbar floats over the canvas (top-right), so it shares a positioned stage with the graph.
-  const flowStage = h('div', { class: 'flow-stage' }, regions.goalTools, regions.flowHost, regions.flowToolbar, regions.flowLoop);
-  const centerPane = h('section', { class: 'flow-pane', 'aria-label': 'Orchestration pipeline' }, regions.flowHead, regions.flowQuickBar, regions.flowEmpty, flowStage);
   const rightPane = h('aside', { class: 'side-out', 'aria-label': 'Outputs and activity' }, regions.rightHead, regions.rightOutputs, regions.rightActivity);
 
-  const shell = h('div', { class: 'shell-grid' }, leftPane, centerPane, rightPane, regions.dock);
-  mount(root, shell);
-  root.appendChild(regions.omni);
-  root.appendChild(regions.palette);
-  root.appendChild(regions.toast);
 
   const omnibar = createOmnibar(regions.omni, {
     onDraft: (patch) => updateDraft(patch),
@@ -1192,20 +1091,13 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   };
 
   // ---------- renderers ----------
-  const renderHeader = (st) => renderHeaderView(st, { goalAction, selectGoal, doc, openConfigModalFor, openOmnibar, openPalette, regions, savePrefs, store, setLayout: (layout) => setLayout(layout) });
 
-  const goalVisible = (st) => filterGoals(st.goals, st.filters);
   const goalTreeOpts = (st) => ({
     grouped: st.filters.grouped && st.filters.project === 'all',
     projects: st.projects ?? [],
     collapsed: st.collapsed ?? [],
     includeEmpty: !String(st.filters.query ?? '').trim(),
   });
-  const leftOrder = (st) => {
-    if (st.leftMode === 'sessions') return sessionRows(st.sessions, { query: st.filters.query }).order;
-    if (!st.leftOpen && regions.dock.goalOrder) return regions.dock.goalOrder;
-    return goalRows(goalVisible(st), st.pins, goalTreeOpts(st)).order;
-  };
   const toggleCollapsed = (key) => {
     store.setState((p) => {
       const cur = new Set(p.collapsed ?? []);
@@ -1231,110 +1123,16 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       ? h('span', { class: 'status status-active' }, '● active')
       : statusChip(g.status, g.lastActiveAt);
 
-  const renderLeft = (st) => renderLeftView(st, { goalAction, goalStatusChip, goalTreeOpts, goalVisible, leftPane, openOmnibar, openPalette, openSession, regions, savePrefs, selectGoal, shell, statusChip, store, toggleCollapsed });
-
-  // ---------- center panel: React Flow + toolbar ----------
-  let flowInstance = null;
-  let lastGraph = { nodes: [], edges: [] };
-
-  const normalizeGraphNodes = (nodes) => (nodes ?? []).map((n) => ({ ...n, type: 'orchestratorNode' }));
-
-  const findBatchForRef = (detail, batchId) =>
-    (detail?.batches ?? []).find((b) => String(b.id) === String(batchId)) ?? { id: batchId };
-
-  const findPlanForRef = (detail, ref, node) => {
-    const plans = Array.isArray(detail?.plans) ? detail.plans : (Array.isArray(detail?.batchPlans) ? detail.batchPlans : []);
-    const matched = plans.find((p, idx) => String(p.id ?? p.sessionId ?? idx + 1) === String(ref.id));
-    if (matched) return matched;
-    return {
-      id: `plan-${ref.id}`,
-      title: node?.data?.title || 'Batch Plan',
-      status: 'draft',
-      goalId: detail?.goal?.id ?? store.getState().selectedGoalId,
-      tasks: [],
-    };
-  };
-
-  const findGateForRef = (detail, ref, node) =>
-    (detail?.gates ?? []).find((x) => String(x.id) === String(ref.id)) ?? {
-      id: ref.id,
-      text: node?.data?.title || `Gate #${ref.id}`,
-    };
-
-  /** Flips a collapsible canvas card (batch, plan, or the idle-session group). */
-  const toggleFlowNode = (ref) => {
-    if (!ref?.id) return;
-    store.setState((p) => ({ flowExpanded: { ...(p.flowExpanded ?? {}), [ref.id]: !ref.expanded } }));
-  };
-
   const toggleRightPanel = () => {
     store.setState((p) => ({ rightOpen: !p.rightOpen }));
     savePrefs();
   };
 
-  const handleFlowNodeClick = (_ev, node) => {
-    const g = currentGoal();
-    const d = g && store.getState().goalDetail?.goal?.id === g.id ? store.getState().goalDetail : null;
-    const ref = node?.data?.ref;
-    if (!ref) return;
-    if (ref.type === 'toggle') {
-      toggleFlowNode(ref);
-      return;
-    }
-    if (ref.type === 'session') {
-      openChatModalForSession(ref.id);
-    } else if (ref.type === 'batch') {
-      openBatchModalFor({ batch: findBatchForRef(d, ref.id) });
-    } else if (ref.type === 'plan') {
-      openPlanForReview(findPlanForRef(d, ref, node), g?.id);
-    } else if (ref.type === 'gate') {
-      openGateModalFor(findGateForRef(d, ref, node));
-    } else if (ref.type === 'task') {
-      const parentBatch = (d?.batches ?? []).find((b) => (b.tasks ?? []).some((t) => String(t.id) === String(ref.id)));
-      if (parentBatch) openBatchModalFor({ batch: parentBatch });
-      else {
-        const parentPlan = (d?.plans ?? []).find((p) => (p.tasks ?? []).some((t) => String(t.id) === String(ref.id)));
-        if (parentPlan) openPlanForReview(parentPlan, g?.id);
-      }
-    } else if (ref.type === 'goal') {
-      openOmnibar({ goalId: ref.id ?? g?.id });
-    }
-  };
-
+  // ---------- right panel: outputs & activity ----------
   const handleFlowAction = async (ref, actionId) => {
-    const st = store.getState();
-    const g = currentGoal();
-    const d = g && st.goalDetail?.goal?.id === g.id ? st.goalDetail : null;
-    if (!ref) return;
-
-    if (actionId === 'toggle' || ref.type === 'toggle') {
-      toggleFlowNode(ref);
-      return;
-    }
-    if (actionId === 'open' || actionId === 'review_plan') {
-      handleFlowNodeClick(null, { data: { ref } });
-      return;
-    }
-    if (actionId === 'new_session') {
-      openOmnibar({ goalId: ref.id ?? g?.id });
-      return;
-    }
-    if (actionId === 'approve' || actionId === 'deny') {
-      const approval = (st.approvals ?? []).find((a) => String(a.sessionId) === String(ref.id));
-      if (approval) await answer(approval, actionId === 'approve', false);
-      return;
-    }
     if (actionId === 'stop' && ref.type === 'session') {
       await call(`/api/sessions/${encodeURIComponent(ref.id)}/stop`).catch(() => {});
       await Promise.all([loadSnapshot(), loadGoal()]);
-      return;
-    }
-    if (actionId === 'approve_batch') {
-      if (ref.type === 'plan') {
-        openPlanForReview(findPlanForRef(d, ref, null), g?.id);
-      } else if (ref.type === 'batch') {
-        openBatchModalFor({ batch: findBatchForRef(d, ref.id) });
-      }
       return;
     }
     if (ref.type === 'batch' && ['merge', 'pr', 'cancel', 'resolve'].includes(actionId)) {
@@ -1356,46 +1154,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
   };
 
-  let flowResetSeq = 0;
-  const syncFlow = (graph, force = false) => {
-    lastGraph = graph;
-    const nodes = normalizeGraphNodes(graph.nodes);
-    const edges = graph.edges ?? [];
-    const hasVendor = Boolean((win?.React ?? globalThis.React) && (win?.ReactDOM ?? globalThis.ReactDOM) && (win?.ReactFlow ?? globalThis.ReactFlow));
-    if (!hasVendor) {
-      if (!flowInstance) {
-        mount(regions.flowHost, h('div', { class: 'empty' }, `${nodes.length} pipeline node${nodes.length === 1 ? '' : 's'} ready.`));
-      }
-      return;
-    }
-    if (!flowInstance) {
-      flowInstance = mountFlow(regions.flowHost, {
-        nodes,
-        edges,
-        onNodeClick: handleFlowNodeClick,
-        onAction: handleFlowAction,
-      });
-    } else if (force) {
-      flowInstance.update({
-        resetKey: (flowResetSeq += 1),
-        nodes: nodes.map((n) => ({ ...n, position: { ...n.position } })),
-        edges: edges.map((e) => ({ ...e })),
-        onNodeClick: handleFlowNodeClick,
-        onAction: handleFlowAction,
-      });
-    } else {
-      flowInstance.update({
-        nodes,
-        edges,
-        onNodeClick: handleFlowNodeClick,
-        onAction: handleFlowAction,
-      });
-    }
-  };
-
-  const renderCenter = (st, opts) => renderCenterView(st, { answer, currentGoal, goalAction, isGoalMenuOpen, isResuming, openGateModalFor, openOmnibar, openPlanForReview, openSpawnForGoal, regions, setGoalMenuOpen, syncFlow, toast, toggleRightPanel, openSession, openBatchModalFor, openPauseReviewModalFor }, opts);
-
-  // ---------- right panel: outputs & activity ----------
   const renderRight = (st) => renderRightView(st, { addGoalNote, answer, confirmDeleteNote, confirmDetachLoop, contextInput, currentGoal, doc, goalAction, goalStatusChip, isResuming, noteEditInput, noteInput, openBatchModalFor, openChatModalForSession, openConfigModalFor, openPauseReviewModalFor, openSession, regions, rightPersistentInputs, saveEditedNote, saveGoalContext, saveGoalSpec, setGoalLoop, specDoneInput, specRulesInput, store, toggleRightPanel });
 
   // ---------- palette (Ctrl+P) ----------
@@ -1469,11 +1227,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   };
 
   // ---------- study cockpit (Relie-Study design; docs/relie-study-migration.md) ----------
-  const setLayout = (layout) => {
-    store.setState({ layout });
-    savePrefs();
-    toast(layout === 'study' ? 'New layout' : 'Classic layout (Ctrl+Shift+L to switch back)');
-  };
   const study = createStudyCockpit({
     doc,
     win,
@@ -1500,7 +1253,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       openBatchModalFor: (opts) => openBatchModalFor(opts),
       isResuming: (goalId) => isResuming(goalId),
       toast: (text) => toast(text),
-      setLayout,
       toggleCollapsed,
       openSpawnForGoal: (goal, detail) => openSpawnForGoal(goal, detail),
       toggleRightPanel: () => toggleRightPanel(),
@@ -1517,8 +1269,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       },
     },
   });
-  study.root.style.display = 'none';
-  root.insertBefore?.(study.root, regions.omni) ?? root.appendChild(study.root);
+  root.replaceChildren(study.root, regions.palette, regions.toast);
+  study.composer.appendChild(regions.omni);
 
   // ---------- render loop ----------
   const memo = {};
@@ -1545,45 +1297,14 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     doc?.documentElement?.setAttribute?.('data-theme', st.theme);
     const activeGoalObj = (st.goals ?? []).find((g) => g.id === st.selectedGoalId) ?? null;
 
-    // Layout switch: show one of the two cockpits and re-render the newly shown one from scratch.
-    const studyOn = st.layout === 'study';
-    const layoutSwitched = changed('layout', st.layout);
-    if (layoutSwitched) {
-      for (const k of Object.keys(memo)) if (k !== 'layout') delete memo[k];
-      if (!studyOn) study.suspend();
-      (studyOn ? study.composer : root).appendChild(regions.omni);
-      if (shell.style) shell.style.display = studyOn ? 'none' : '';
-      if (study.root.style) study.root.style.display = studyOn ? '' : 'none';
-    }
     if (loopSheet && changed('loopSheet', st.selectedGoalId, st.goalDetail, st.loops, st.loopBusy, st.worker, st.resuming)) renderLoopSheet();
-    if (studyOn) {
-      if (changed('study', st.leftMode, st.omniOpen, st.collapsed, st.goals, st.sessions, st.approvals, st.pins, st.goalDetail, st.goalLoading, st.selectedGoalId, st.study, st.theme, st.resuming, st.connected, st.error, st.studyCompact, st.rightOpen)) {
-        study.render(st);
-      }
-      // The outputs panel is the classic right pane, moved into the study drawer while it's open.
-      if (st.rightOpen && !st.goalLoading) {
-        if (rightPane.parentNode !== study.drawer) {
-          study.drawer.appendChild(rightPane);
-          delete memo.right;
-        }
-        if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy, st.worker, st.resuming, st.editingContextGoalId, st.editingSpecGoalId, st.editingNoteId, st.showAllNotes, st.savingGoalField)) {
-          renderRight(st);
-        }
-      }
-    } else {
-      if (rightPane.parentNode !== shell) {
-        shell.insertBefore(rightPane, regions.dock);
+    if (changed('study', st.leftMode, st.omniOpen, st.collapsed, st.goals, st.sessions, st.approvals, st.pins, st.goalDetail, st.goalLoading, st.selectedGoalId, st.study, st.theme, st.resuming, st.connected, st.error, st.studyCompact, st.rightOpen)) {
+      study.render(st);
+    }
+    if (st.rightOpen && !st.goalLoading) {
+      if (rightPane.parentNode !== study.drawer) {
+        study.drawer.appendChild(rightPane);
         delete memo.right;
-      }
-      if (changed('header', st.pins, st.filters.project, st.connected, st.error, st.leftOpen, st.rightOpen, st.theme, st.approvals, st.goals, st.sessions, st.selectedGoalId)) {
-        renderHeader(st);
-      }
-      if (changed('left', st.goals, st.projects, st.collapsed, st.sessions, st.pins, st.unseen, st.approvals, st.filters, st.leftMode, st.selectedGoalId, st.selectedSessionId, st.leftOpen, st.focus, st.goalDetail)) {
-        renderLeft(st);
-      }
-      shell.classList?.toggle('right-closed', !st.rightOpen);
-      if (changed('center', st.rightOpen, st.pins, st.selectedGoalId, st.goalDetail, st.approvals, activeGoalObj, st.flowExpanded, st.worker, st.resuming)) {
-        renderCenter(st, { forceFlow: layoutSwitched });
       }
       if (changed('right', st.selectedGoalId, st.goalDetail, st.approvals, st.output, activeGoalObj, st.loops, st.loopBusy, st.worker, st.resuming, st.editingContextGoalId, st.editingSpecGoalId, st.editingNoteId, st.showAllNotes, st.savingGoalField)) {
         renderRight(st);
@@ -1592,7 +1313,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     if (changed('omni', st.omniParents, st.omniParentId, st.omniOpen, st.draft, st.models, st.loops, st.completionSources, st.omniSending, st.omniError, st.omniMatchIndex, st.omniOpen ? st.goals : null, st.omniOpen ? st.projects : null, st.selectedGoalId)) {
       omnibar.render({
         open: st.omniOpen,
-        inline: studyOn,
+        inline: true,
         parents: st.omniParents,
         parentId: st.omniParentId,
         draft: st.draft,
@@ -1614,37 +1335,17 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   const unsubscribe = store.subscribe(render);
 
   // ---------- keyboard ----------
-  const moveLeft = (delta) => {
-    const st = store.getState();
-    const order = leftOrder(st);
-    if (!order.length) return;
-    const curId = st.leftMode === 'goals' ? st.selectedGoalId : st.selectedSessionId;
-    const idx = order.findIndex((x) => x.id === curId);
-    const next = order[Math.max(0, Math.min(order.length - 1, (idx < 0 ? -1 : idx) + delta))];
-    if (st.leftMode === 'goals') selectGoal(next.id);
-    else store.setState({ selectedSessionId: next.id });
-  };
-
   // The composer type before Ctrl+J switched it to a quick chat (restored by Ctrl+K).
   let quickChatFrom = null;
   const onKeyDown = (e) => {
     if (e.key === 'Enter' && e.target?.closest?.('button, select')) return;
-    if (goalMenuOpen && e.key === 'Escape') {
-      setGoalMenuOpen(false);
-      return;
-    }
     if (doc?.querySelector?.('.modal-backdrop')) return;
     const st = store.getState();
     const ctrl = e.ctrlKey || e.metaKey;
     const key = String(e.key ?? '');
     const lower = key.toLowerCase();
     if (e.defaultPrevented) return;
-    if (ctrl && e.shiftKey && lower === 'l') {
-      e.preventDefault();
-      setLayout(st.layout === 'study' ? 'classic' : 'study');
-      return;
-    }
-    if (st.layout === 'study' && study.handleKey(e)) return;
+    if (study.handleKey(e)) return;
     if (ctrl && (lower === 'p' || (lower === 'k' && e.shiftKey))) {
       e.preventDefault();
       if (st.paletteOpen) store.setState({ paletteOpen: false });
@@ -1683,11 +1384,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       return;
     }
     if (st.omniOpen) return;
-    if (ctrl && lower === 'b') {
-      e.preventDefault();
-      store.setState({ leftOpen: !st.leftOpen });
-      return;
-    }
+
     if (ctrl && e.key === '.') {
       e.preventDefault();
       toggleRightPanel();
@@ -1721,51 +1418,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
     if (isEditableTarget(e.target) || ctrl || e.altKey) return;
 
-    if (lower === 'f' && !e.shiftKey) {
-      e.preventDefault();
-      regions.dock.deck?.focus();
-      return;
-    }
-    if (key === 's' && !st.leftOpen) {
-      regions.dock.deck?.cycle();
-      return;
-    }
-    if (key === '/') {
-      e.preventDefault();
-      store.setState({ focus: 'left', leftOpen: true });
-      searchInput.focus?.();
-      return;
-    }
-    if (key === 'm') {
-      store.setState({ leftOpen: true, leftMode: st.leftMode === 'goals' ? 'sessions' : 'goals' });
-      savePrefs();
-      return;
-    }
-    if (key === 'h' || key === 'ArrowLeft') {
-      store.setState({ focus: 'left' });
-      return;
-    }
-    if (key === 'l' || key === 'ArrowRight') {
-      store.setState({ focus: 'right' });
-      return;
-    }
-
-    if (key === 'j' || key === 'ArrowDown') {
-      e.preventDefault();
-      moveLeft(1);
-      return;
-    }
-    if (key === 'k' || key === 'ArrowUp') {
-      e.preventDefault();
-      moveLeft(-1);
-      return;
-    }
-    if (key === 'Enter') {
-      e.preventDefault();
-      if (st.leftMode === 'sessions' && st.selectedSessionId) openSession(st.selectedSessionId);
-      else if (st.selectedGoalId != null) selectGoal(st.selectedGoalId, { focus: 'right' });
-      return;
-    }
     if (st.leftMode === 'goals' && st.selectedGoalId != null) {
       const g = currentGoal();
       const closed = isClosed(g?.status);
@@ -1776,29 +1428,10 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       if (key === 'd' && !closed) return void goalAction('done');
       if (key === 'x' && !closed) return void goalAction('drop');
       if (key === 'r' && closed) return void goalAction('reopen');
-      if (key === 'g') {
-        store.setState((p) => ({ filters: { ...p.filters, grouped: !p.filters.grouped } }));
-        savePrefs();
-        return;
-      }
-      if (key === 'p') {
-        const opts = projectOptions((st.goals ?? []).filter((x) => x.kind !== 'group'));
-        const next = opts[(opts.indexOf(st.filters.project) + 1) % opts.length];
-        store.setState((p) => ({ filters: { ...p.filters, project: next } }));
-        savePrefs();
-        toast(`Project: ${next}`);
-        return;
-      }
-      if (key === 's') {
-        const next = GOAL_STATUS_FILTERS[(GOAL_STATUS_FILTERS.indexOf(st.filters.status) + 1) % GOAL_STATUS_FILTERS.length];
-        store.setState((p) => ({ filters: { ...p.filters, status: next } }));
-        savePrefs();
-        toast(`Status: ${next}`);
-      }
+
     }
   };
   win?.addEventListener?.('keydown', onKeyDown);
-  doc?.addEventListener?.('pointerdown', onDocPointerDown);
 
   // ---------- live data ----------
   try {
@@ -1854,15 +1487,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     clearInterval(poll);
     unsubscribe();
     closeActiveModal();
-    flowInstance?.destroy?.();
-    flowInstance = null;
     study.destroy();
     win?.removeEventListener?.('keydown', onKeyDown);
-    doc?.removeEventListener?.('pointerdown', onDocPointerDown);
     store.disconnect();
   };
 }
 
 if (typeof globalThis.document !== 'undefined' && globalThis.document.getElementById?.('app')) {
-  createApp({ root: globalThis.document.getElementById('app'), defaultLayout: 'study' });
+  createApp({ root: globalThis.document.getElementById('app') });
 }

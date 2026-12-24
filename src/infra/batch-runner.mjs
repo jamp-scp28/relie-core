@@ -602,6 +602,25 @@ export function createBatchRunner({
     return dirs;
   }
 
+  function batchMapNote(batch) {
+    if (!batch.repoRoot) return '';
+    let map = '';
+    if (workspace && !samePath(workspace, batch.repoRoot)) {
+      const links = db.prepare('SELECT name, path FROM links ORDER BY name').all();
+      for (const link of links) {
+        if (!samePath(link.path, batch.repoRoot) || !/^[\p{L}\p{N}_. -]+$/u.test(link.name) || /[. ]$/.test(link.name)) continue;
+        const file = join(workspace, 'maps', link.name, 'CODEMAP.md');
+        if (existsSync(file)) {
+          map = ` Then consult the relevant entries in "${file}".`;
+          break;
+        }
+      }
+    }
+    return '\n\nBefore exploring, consult ARCHITECTURE.md in this worktree if present.' + map +
+      ' Start with the assigned symbols and targeted reads. Verify paths and definitions against this worktree, as prior waves may have changed them. ' +
+      'If guidance is missing or stale, search as needed and report corrections. Only the assigned documentation owner edits ARCHITECTURE.md.';
+  }
+
   function launchTask(batch, task) {
     const now = nowFn();
     const sessionId = `sess-${randomUUID()}`;
@@ -676,7 +695,7 @@ export function createBatchRunner({
           ...(batch.repoRoot ? { repoRoot: batch.repoRoot } : {}),
           ...(effectiveModel ? { model: effectiveModel } : {}),
           onPromptDelivered: brain.onPromptDelivered,
-          ...(taskNote ? { note: taskNote } : {}),
+          note: taskNote + batchMapNote(batch),
           dirs,
           author: 'system',
         }))

@@ -150,7 +150,7 @@ export function loopStatus({ db, workspace, goal, now = Date.now(), isAlive = pi
     if (!lock || now - Number(lock.heartbeatMs) > LOCK_FRESH_MS || !isAlive(lock.pid)) {
       if (running) return stopped('a session is marked running but no worker is alive');
       const off = readWorkspaceSettings(workspace).autoWorker !== true;
-      return stopped(off ? 'no worker (autoWorker is off; run `relie worker`)' : 'no worker is alive; restart relie-ui');
+      return stopped(off ? 'no worker (autoWorker is off; run `relie worker`)' : 'no worker is alive; restart relie-web');
     }
 
     const worker = readJson(join(workspace, '.relie-core', 'worker-state.json'));

@@ -2,7 +2,6 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import vm from 'node:vm';
 
 import {
   buildActivityStream,
@@ -400,26 +399,21 @@ function createDomShim() {
   win.globalThis = win;
   doc.defaultView = win;
 
-  vm.createContext(win);
-  const vendorDir = join(process.cwd(), 'web', 'public', 'vendor');
-  vm.runInContext(readFileSync(join(vendorDir, 'react.production.min.js'), 'utf8'), win);
-  vm.runInContext(readFileSync(join(vendorDir, 'react-dom.production.min.js'), 'utf8'), win);
-  vm.runInContext(readFileSync(join(vendorDir, 'reactflow.umd.js'), 'utf8'), win);
 
   return { doc, win, DomEvent };
 }
 
 const flush = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
 
-describe('web/public/index.html Aether assets', () => {
-  it('links all Aether CSS sheets cleanly without duplicates and loads React Flow UMD + main.mjs', () => {
+describe('web/public/index.html Study assets', () => {
+  it('links all Study CSS sheets cleanly without duplicates and loads main.mjs', () => {
     const html = readFileSync(join(process.cwd(), 'web/public/index.html'), 'utf8');
-    const sheets = ['./app.css', './layout.css', './vendor/style.css', './flow.css', './modal.css', './batch-modal.css', './config-modal.css'];
+    const sheets = ['./app.css', './layout.css', './study.css', './modal.css', './batch-modal.css', './config-modal.css'];
     for (const s of sheets) {
       const count = html.split(s).length - 1;
       assert.equal(count, 1, `expected ${s} once in index.html, saw ${count}`);
     }
-    for (const js of ['./vendor/react.production.min.js', './vendor/react-dom.production.min.js', './vendor/reactflow.umd.js', './main.mjs']) {
+    for (const js of ['./main.mjs']) {
       assert.ok(html.includes(js), `missing ${js}`);
     }
     for (const iconRef of ['./icons/app-badge.svg', './icons/32x32.png', './icons/128x128.png', './icons/icon.ico', './icons/128x128@2x.png', './manifest.json']) {
@@ -439,7 +433,7 @@ describe('web/public/index.html Aether assets', () => {
 
 describe('web/public/main.mjs pure helpers', () => {
   it('computes goal progress, milestones, and activity stream', () => {
-    const goal = { id: 7, title: 'Ship Aether UI', status: 'working' };
+    const goal = { id: 7, title: 'Ship Study UI', status: 'working' };
     const detail = {
       goal,
       batches: [{ id: 1, title: 'Batch 01', status: 'running', tasks: [{ status: 'done' }, { status: 'running' }] }],
@@ -490,17 +484,11 @@ describe('web/public/main.mjs createApp command center', () => {
     prevGlobals = {
       window: globalThis.window,
       document: globalThis.document,
-      React: globalThis.React,
-      ReactDOM: globalThis.ReactDOM,
-      ReactFlow: globalThis.ReactFlow,
       ResizeObserver: globalThis.ResizeObserver,
     };
     shim = createDomShim();
     globalThis.window = shim.win;
     globalThis.document = shim.doc;
-    globalThis.React = shim.win.React;
-    globalThis.ReactDOM = shim.win.ReactDOM;
-    globalThis.ReactFlow = shim.win.ReactFlow;
     globalThis.ResizeObserver = shim.win.ResizeObserver;
   });
 
@@ -614,9 +602,12 @@ describe('web/public/main.mjs createApp command center', () => {
     const store = createStore({ fetchImpl, EventSourceImpl: class { close() {} } });
     const root = doc.createElement('div');
     doc.body.appendChild(root);
-    const destroy = createApp({ root, store, doc, win, defaultLayout: 'study' });
+    win.localStorage.setItem('relie-web-prefs', JSON.stringify({ layout: 'classic', studyCompact: true }));
+    const destroy = createApp({ root, store, doc, win });
     try {
       await flush();
+      assert.equal(store.getState().studyCompact, true);
+      assert.equal(store.getState().layout, undefined);
       const rail = root.querySelector('.study-goals');
       const [goals, sessions] = rail.querySelectorAll('.sg-switch button');
       const ids = () => rail.querySelectorAll('.sg-link').map((el) => el.dataset.key);
@@ -683,7 +674,7 @@ describe('web/public/main.mjs createApp command center', () => {
     const store = createStore({ fetchImpl, EventSourceImpl: class { close() {} } });
     const root = doc.createElement('div');
     doc.body.appendChild(root);
-    const destroy = createApp({ root, store, doc, win, defaultLayout: 'study' });
+    const destroy = createApp({ root, store, doc, win });
     const press = (key) => win.dispatchEvent(new DomEvent('keydown', { key }));
     try {
       await flush();
@@ -716,7 +707,7 @@ describe('web/public/main.mjs createApp command center', () => {
     const store = createStore({ fetchImpl, EventSourceImpl: class { close() {} } });
     const root = doc.createElement('div');
     doc.body.appendChild(root);
-    const destroy = createApp({ root, store, doc, win, defaultLayout: 'study' });
+    const destroy = createApp({ root, store, doc, win });
     try {
       await flush();
       assert.deepEqual(store.getState().projects.map((p) => p.name), ['Alpha', 'Old', 'Eng']);
@@ -744,7 +735,7 @@ describe('web/public/main.mjs createApp command center', () => {
     const store = createStore({ fetchImpl, EventSourceImpl: class { close() {} } });
     const root = doc.createElement('div');
     doc.body.appendChild(root);
-    const destroy = createApp({ root, store, doc, win, defaultLayout: 'study' });
+    const destroy = createApp({ root, store, doc, win });
     try {
       await flush();
       const played = [], cancelled = [];
@@ -804,7 +795,7 @@ describe('web/public/main.mjs createApp command center', () => {
     const store = createStore({ fetchImpl, EventSourceImpl: class { close() {} } });
     const root = shim.doc.createElement('div');
     shim.doc.body.appendChild(root);
-    const destroy = createApp({ root, store, doc: shim.doc, win: shim.win, defaultLayout: 'study' });
+    const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
     try {
       await flush();
       assert.match(root.querySelector('.study-latest').textContent, /Batch #7 · Packaging/);
@@ -832,414 +823,6 @@ describe('web/public/main.mjs createApp command center', () => {
       assert.equal(reading().querySelectorAll('li').length, 6);
       assert.equal(sheet.querySelectorAll('.sl-step').at(-1).textContent.includes('Legacy'), true);
     } finally { destroy(); root.remove(); }
-  });
-
-  it('shows live work independently of pinning and preserves higher-priority goal states', async () => {
-    const { renderSelector } = await import('../web/public/components/cockpit/selector.mjs');
-    const dock = shim.doc.createElement('nav');
-    // Search and filters live in the goal tools rail, the goal cards in the dock.
-    const tools = shim.doc.createElement('nav');
-    const goals = [
-      { id: 1, title: 'Index', status: 'working', liveSessions: 0 },
-      { id: 2, title: 'Deploy', status: 'working', liveSessions: 2 },
-      { id: 3, title: 'Review', status: 'blocked', liveSessions: 1 },
-      { id: 4, title: 'Prepare', status: 'waiting', liveSessions: 0 },
-    ];
-    const update = () => renderSelector({ filters: { project: 'all' }, pins: [1] },
-      { regions: { dock, goalTools: tools } }, goals, goals[2], new Set([2]));
-    update();
-    const states = () => dock.querySelectorAll('.mission').map(row => row.dataset.status);
-    assert.deepEqual(states(), ['active', 'approval', 'blocked', 'waiting']);
-    assert.equal(dock.querySelectorAll('.also-running').length, 2);
-    assert.equal(dock.querySelector('.current').dataset.status, 'blocked');
-    goals[0].liveSessions = 1;
-    goals[2].liveSessions = 0;
-    update();
-    assert.equal(dock.querySelector('.deck-pins .mission-state').textContent, 'Running');
-    assert.equal(dock.querySelectorAll('.also-running').length, 1);
-    tools.querySelectorAll('.deck-filters button')[1].click();
-    assert.deepEqual(states(), ['approval', 'blocked']);
-  });
-
-  it('keeps pinning distinct from attention and preserves inline search across snapshots', async () => {
-    const { renderSelector } = await import('../web/public/components/cockpit/selector.mjs');
-    const dock = shim.doc.createElement('nav');
-    const tools = shim.doc.createElement('nav');
-    const actions = [];
-    const ctx = {
-      regions: { dock, goalTools: tools },
-      goalAction: (action, g) => actions.push([action, g.id]),
-      selectGoal: id => actions.push(['select', id]),
-    };
-    const goals = [
-      { id: 1, title: 'Verify refunds', project: 'API', status: 'blocked' },
-      { id: 2, title: 'Index records', project: 'Mobile', status: 'working' },
-      { id: 3, title: 'Old project', status: 'done' },
-    ];
-    const update = pins => renderSelector({ filters: { project: 'all' }, pins }, ctx, goals, goals[0], new Set());
-    update([2]);
-    assert.deepEqual(dock.goalOrder.map(g => g.id), [2, 1]);
-    assert.ok(dock.querySelector('.deck-rest .current'));
-    dock.querySelector('.deck-rest .pin-goal').click();
-    assert.deepEqual(actions, [['pin', 1]]);
-    update([2, 1]);
-    assert.equal(dock.querySelectorAll('.deck-pins .mission').length, 2);
-    assert.equal(dock.querySelector('.deck-rest'), null);
-    const input = tools.querySelector('input');
-    input.value = 'mobile records';
-    input.dispatchEvent(new shim.DomEvent('input'));
-    update([]);
-    assert.equal(tools.querySelector('input'), input);
-    assert.deepEqual(dock.goalOrder.map(g => g.id), [2]);
-    input.dispatchEvent(new shim.DomEvent('keydown', { key: 'Enter' }));
-    assert.deepEqual(actions.at(-1), ['select', 2]);
-    input.dispatchEvent(new shim.DomEvent('keydown', { key: 'Escape' }));
-    const buttons = tools.querySelectorAll('.deck-filters button');
-    buttons[1].click();
-    assert.deepEqual(dock.goalOrder.map(g => g.id), [1]);
-    buttons[3].click();
-    assert.deepEqual(dock.goalOrder.map(g => g.id), [3]);
-  });
-
-  it('mounts header, left goal card/milestones, center React Flow + toolbar, right outputs/activity, and opens modals for nodes & actions', async () => {
-    const requests = [];
-    const goal = { id: 75, title: 'Aether Workspace', project: 'relie', status: 'working', autopilot: true, kind: 'goal' };
-    const detail = {
-      goal,
-      sessions: [
-        { id: 'sess-main', title: 'Main Orchestrator', status: 'running', engine: 'claude', model: 'sonnet', goalId: 75 },
-        { id: 'sess-sub', title: 'Research Worker', status: 'idle', engine: 'claude', parentId: 'sess-main', goalId: 75 },
-      ],
-      batches: [
-        {
-          id: 11,
-          sourceSessionId: 'sess-main',
-          title: 'Batch 11: UI Build',
-          status: 'running',
-          integrationBranch: 'relie/b11',
-          tasks: [{ id: 1, title: 'Task 1', status: 'done', sessionId: 'sess-sub' }],
-        },
-      ],
-      plans: [
-        {
-          id: 'plan:sess-main',
-          sessionId: 'sess-main',
-          title: 'Batch 12: Verification',
-          status: 'draft',
-          tasks: [{ id: 'p1', title: 'Run tests', status: 'planned', wave: 1 }],
-        },
-      ],
-      batchPlans: 1,
-      gates: [{ id: 33, session: 'sess-main', text: 'Commit web changes' }],
-      tasks: [],
-      notes: [{ text: 'Started integration', at: '2026-12-08T10:00:00Z' }],
-      totalNotes: 1,
-    };
-
-    const fetchImpl = async (url, init = {}) => {
-      const method = (init.method ?? 'GET').toUpperCase();
-      const body = init.body ? JSON.parse(init.body) : null;
-      requests.push({ method, url, body });
-      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
-
-      if (url === '/api/snapshot') {
-        return respond({
-          goals: [goal],
-          sessions: detail.sessions,
-          approvals: [{ id: 'app-1', sessionId: 'sess-main', tool: 'Bash', summary: 'node --test' }],
-          pins: [75],
-          unseen: [],
-        });
-      }
-      if (url === '/api/goals/75/detail') return respond(detail);
-      if (url === '/api/sessions/sess-main') {
-        return respond({ session: detail.sessions[0], turns: [{ role: 'user', text: 'Run pipeline' }], approvals: [] });
-      }
-      if (url === '/api/batches/11') return respond({ batch: detail.batches[0] });
-      if (url === '/api/gates/33/diff') return respond({ diff: '+hello\n', files: ['web/public/main.mjs'] });
-      if (url === '/api/goals/75/start' && method === 'POST') return respond({ id: 'sess-side-1' });
-      if (url === '/api/sessions/sess-side-1') {
-        return respond({ session: { id: 'sess-side-1', title: 'Side Q', status: 'running' }, turns: [], approvals: [] });
-      }
-      if (url === '/api/goals/75/plans/sess-main/launch' && method === 'POST') return respond({ id: 12 });
-      if (url === '/api/batches' && method === 'POST') return respond({ id: 12 });
-      if (url === '/api/approvals/app-1' && method === 'POST') return respond({ ok: true });
-      if (url === '/api/sessions/sess-main/seen') return respond({ ok: true });
-      if (url === '/api/models') {
-        return respond({
-          claude: [{ id: 'sonnet', label: 'Sonnet' }, { id: 'opus', label: 'Opus' }],
-          deepseek: [{ id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' }],
-        });
-      }
-      if (url === '/api/loops') return respond({ loops: [] });
-      return respond({ ok: true });
-    };
-
-    class MockES {
-      constructor() {}
-      close() {}
-    }
-
-    const root = shim.doc.createElement('div');
-    shim.doc.body.appendChild(root);
-    const store = createStore({ fetchImpl, EventSourceImpl: MockES });
-    const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
-
-    try {
-      await flush(40);
-
-      // Pinned goal deck, quick actions and optional panels
-      // Goal rail (selector.mjs): actions column with the Relie beacon (new session).
-      assert.ok(root.querySelector('.deck-actions'));
-      assert.equal(root.querySelector('.beacon img')?.getAttribute('src'), './icons/app-badge.svg');
-      assert.equal(shim.doc.title, '(1) Relie — #75 Aether Workspace');
-      assert.match(root.querySelector('.beacon').getAttribute('aria-label'), /New session/);
-      assert.ok(root.querySelector('.deck-pins .current'));
-      assert.ok(root.querySelector('.current .pin-goal'));
-      assert.ok(root.querySelector('.project-filter select'));
-      assert.match(root.querySelector('.deck-connection')?.dataset.state ?? '', /^(online|offline)$/);
-      assert.ok(root.querySelector('.pane-left .left-list'));
-      assert.equal(root.querySelector('.pane-left .left-goal-panel'), null);
-      assert.ok(root.querySelector('.flow-pane .flow-toolbar'));
-      assert.equal(root.querySelector('.flow-pane .flow-legend'), null, 'no legend strip; rows carry level labels instead');
-      assert.ok(root.querySelector('.side-out .activity'));
-      assert.ok(root.querySelectorAll('.side-out .activity-item').length >= 2);
-
-      // Flow nodes mounted from buildFlowGraph
-      assert.ok(root.querySelector('[data-node-id="main"]'));
-      assert.ok(root.querySelector('[data-node-id="batch-11"]'));
-      assert.ok(root.querySelector('[data-node-id="plan-sess-main"]'));
-      assert.ok(root.querySelector('[data-node-id="gate-33"]'));
-
-      // 1. Clicking session node opens openChatModal
-      root.querySelector('[data-node-id="main"]').click();
-      await flush(30);
-      assert.ok(shim.doc.body.querySelector('.chat-modal-root'));
-      assert.ok(requests.some((r) => r.url === '/api/sessions/sess-main'));
-      shim.doc.body.querySelector('.modal-close').click();
-      await flush(15);
-
-      // 2. Clicking batch node opens openBatchModal
-      root.querySelector('[data-node-id="batch-11"]').click();
-      await flush(30);
-      assert.ok(shim.doc.body.querySelector('.batch-modal-root'));
-      assert.ok(shim.doc.body.querySelector('.modal-title').textContent.includes('Batch 11'));
-      shim.doc.body.querySelector('.modal-close').click();
-      await flush(15);
-
-      // 3. Clicking plan node opens openBatchModal with Batch Work Manifest
-      root.querySelector('[data-node-id="plan-sess-main"]').click();
-      await flush(30);
-      assert.ok(shim.doc.body.querySelector('.batch-manifest'));
-      shim.doc.body.querySelector('.modal-close').click();
-      await flush(15);
-
-      // 4. Clicking gate node opens openGateModal
-      root.querySelector('[data-node-id="gate-33"]').click();
-      await flush(30);
-      assert.ok(shim.doc.body.querySelector('.gate-modal-root'));
-      assert.ok(requests.some((r) => r.url === '/api/gates/33/diff'));
-      shim.doc.body.querySelector('.modal-close').click();
-      await flush(15);
-
-      // 5. Header 'Side session' -> openSpawnModal -> POST /api/goals/75/start with parentId
-      const attachBtn = root.querySelectorAll('.flow-head-actions button').find((b) => b.getAttribute('aria-label') === 'Attach Side Session');
-      attachBtn.click();
-      await flush(20);
-      const spawnSelect = shim.doc.body.querySelector('.spawn-modal-select');
-      const spawnInput = shim.doc.body.querySelector('.spawn-modal-input');
-      assert.ok(spawnSelect && spawnInput);
-      spawnSelect.value = 'sess-main';
-      spawnInput.value = 'Check side edge';
-      shim.doc.body.querySelector('.modal-actions .btn-primary').click();
-      await flush(30);
-      assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/goals/75/start' && r.body.parentId === 'sess-main' && r.body.prompt === 'Check side edge'));
-      shim.doc.body.querySelector('.modal-close')?.click();
-      await flush(15);
-
-      // 6. Plan clicks (toolbar 'Launch Plan', quick bar, and flow node 'Approve & Launch') open openBatchModal for engine/model review
-      const launchBtn = root.querySelectorAll('.flow-head-actions button').find((b) => b.textContent.includes('Launch Plan'));
-      launchBtn.click();
-      await flush(30);
-      assert.equal(requests.some((r) => r.url === '/api/goals/75/plans/sess-main/launch'), false, 'should not bypass batch modal');
-      assert.ok(shim.doc.body.querySelector('.batch-modal-root'), 'toolbar Launch Plan opens batch modal');
-      assert.ok(shim.doc.body.querySelector('.batch-plan-controls'), 'engine/model launch controls rendered');
-      shim.doc.body.querySelector('.modal-close').click();
-      await flush(15);
-
-      const quickPlanBtn = root.querySelectorAll('.flow-quick-bar button').find((b) => b.textContent.includes('Review & Launch'));
-      assert.ok(quickPlanBtn, 'quick bar Review & Launch button rendered');
-      quickPlanBtn.click();
-      await flush(30);
-      assert.ok(shim.doc.body.querySelector('.batch-plan-controls'), 'quick bar opens batch modal');
-      shim.doc.body.querySelector('.modal-close').click();
-      await flush(15);
-
-      const approveNodeBtn = root.querySelector('[data-node-id="plan-sess-main"] [data-action-id="approve_batch"]');
-      assert.ok(approveNodeBtn, 'plan node Approve & Launch button rendered');
-      approveNodeBtn.click();
-      await flush(30);
-      assert.ok(shim.doc.body.querySelector('.batch-plan-controls'), 'flow node Approve & Launch opens batch modal');
-      const engineSelect = shim.doc.body.querySelector('.batch-default-engine-select');
-      assert.ok(engineSelect, 'default engine select rendered');
-      engineSelect.value = 'deepseek';
-      engineSelect.dispatchEvent(new shim.DomEvent('change'));
-      await flush(15);
-      const modelSelect = shim.doc.body.querySelector('.batch-default-model-select');
-      modelSelect.value = 'deepseek-v4-pro';
-      modelSelect.dispatchEvent(new shim.DomEvent('change'));
-      await flush(15);
-      const confirmLaunchBtn = shim.doc.body.querySelectorAll('.modal-actions button').find((b) => b.textContent.includes('Launch Plan'));
-      assert.ok(confirmLaunchBtn, 'modal Launch Plan button rendered');
-      confirmLaunchBtn.click();
-      await flush(30);
-      const batchPost = requests.find((r) => r.method === 'POST' && r.url === '/api/batches');
-      assert.ok(batchPost, 'submits POST /api/batches after engine/model review');
-      assert.equal(batchPost.body.goalId, 75);
-      assert.equal(batchPost.body.tasks[0].engine, 'deepseek');
-      assert.equal(batchPost.body.tasks[0].model, 'deepseek-v4-pro');
-      shim.doc.body.querySelector('.modal-close')?.click();
-      await flush(15);
-
-      // 7. Quick approval 'Allow' in flow quick bar calls POST /api/approvals/app-1
-      const allowBtn = root.querySelectorAll('.flow-quick-bar button').find((b) => b.textContent === 'Allow');
-      allowBtn.click();
-      await flush(25);
-      assert.ok(requests.some((r) => r.method === 'POST' && r.url === '/api/approvals/app-1' && r.body.allow === true));
-
-      // 8. Toolbar 'Auto layout' & 'Expand Diagram'
-      const autoLayoutBtn = root.querySelectorAll('.flow-toolbar-actions button').find((b) => b.getAttribute('aria-label') === 'Auto layout');
-      autoLayoutBtn.click();
-      await flush(20);
-      const expandBtn = root.querySelectorAll('.flow-toolbar-actions button').find((b) => b.getAttribute('aria-label') === 'Expand Diagram');
-      expandBtn.click();
-      await flush(25);
-      assert.ok(root.querySelector('.flow-expanded-backdrop'));
-      root.querySelector('[data-flow-close="true"]').click();
-      await flush(20);
-      assert.equal(root.querySelector('.flow-expanded-backdrop'), null);
-
-      // 8b. Compact header: secondary goal actions live in the overflow menu
-      const headBtnLabels = root
-        .querySelectorAll('.flow-head-actions button')
-        .filter((b) => !String(b.className).includes('flow-menu-item'))
-        .map((b) => b.textContent || b.getAttribute('title') || '');
-      assert.ok(headBtnLabels.some((t) => /new session/i.test(t)), 'icon-only New session button');
-      assert.equal(headBtnLabels.some((t) => t === 'Drop' || t === 'Pin'), false, 'Drop/Pin moved into overflow menu');
-      const menuTrigger = root.querySelector('.flow-menu-trigger');
-      assert.ok(menuTrigger);
-      menuTrigger.click();
-      assert.equal(root.querySelector('.flow-menu').className, 'flow-menu is-open');
-      const pinItem = root.querySelectorAll('.flow-menu-item').find((b) => b.textContent === 'Unpin');
-      assert.ok(pinItem, 'Unpin item in overflow menu (goal 75 is pinned)');
-      assert.ok(root.querySelectorAll('.flow-menu-item').some((b) => b.textContent === 'Drop goal'));
-      pinItem.click();
-      await flush(20);
-      assert.ok(requests.some((r) => r.url === '/api/pins/75'), 'menu Pin calls /api/pins');
-      assert.equal(root.querySelector('.flow-menu').className, 'flow-menu', 'menu closes after selecting');
-
-      // 9. Ctrl+K opens omnibar, Ctrl+P opens palette, Ctrl+B toggles left sidebar
-      shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'k', ctrlKey: true }));
-      assert.equal(store.getState().omniOpen, true);
-      shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'p', ctrlKey: true }));
-      assert.equal(store.getState().omniOpen, false);
-      assert.equal(store.getState().paletteOpen, true);
-      shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'p', ctrlKey: true }));
-      assert.equal(store.getState().paletteOpen, false);
-      shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'b', ctrlKey: true }));
-      assert.equal(store.getState().leftOpen, true);
-      shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'b', ctrlKey: true }));
-      assert.equal(store.getState().leftOpen, false);
-
-      // Ctrl+J opens a plain chat (no goal); Ctrl+K afterwards goes back to its own mode.
-      const key = (k) => shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: k, ctrlKey: true }));
-      const before = store.getState().draft.type;
-      assert.notEqual(before, 'chat');
-      key('j');
-      assert.equal(store.getState().omniOpen, true);
-      assert.equal(store.getState().draft.type, 'chat');
-      assert.equal(store.getState().draft.goalId, null);
-      key('j');
-      assert.equal(store.getState().omniOpen, false, 'Ctrl+J again closes the quick chat');
-      key('k');
-      assert.equal(store.getState().omniOpen, true);
-      assert.notEqual(store.getState().draft.type, 'chat', 'Ctrl+K does not stay on the quick chat');
-      key('j');
-      assert.equal(store.getState().draft.type, 'chat', 'Ctrl+J switches an open composer to chat');
-      store.setState({ omniOpen: false });
-      root.querySelector('.beacon').click();
-      assert.equal(store.getState().omniOpen, true);
-    } finally {
-      destroy();
-      root.remove();
-    }
-  });
-
-  it('pulses goal rows with pending approvals and labels idle working goals "active" instead of "running"', async () => {
-    const goalPending = { id: 10, title: 'Needs Approval', project: 'relie', status: 'working', autopilot: false, kind: 'goal', liveSessions: 0, lastActiveAt: '2026-12-08T10:00:00Z' };
-    const goalQuiet = { id: 11, title: 'Quiet Goal', project: 'relie', status: 'working', autopilot: false, kind: 'goal', liveSessions: 0, lastActiveAt: '2026-12-08T09:00:00Z' };
-    const goalRunning = { id: 12, title: 'Running Goal', project: 'relie', status: 'working', autopilot: false, kind: 'goal', liveSessions: 1, lastActiveAt: '2026-12-08T11:00:00Z' };
-    const sessions = [
-      { id: 's1', title: 'Worker', status: 'running', goalId: 10 },
-      { id: 's2', title: 'Active Worker', status: 'running', goalId: 12 },
-    ];
-    const fetchImpl = async (url) => {
-      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
-      if (url === '/api/snapshot') {
-        return respond({
-          goals: [goalPending, goalQuiet, goalRunning],
-          sessions,
-          approvals: [{ id: 'app-1', sessionId: 's1', tool: 'Bash', summary: 'npm test' }],
-          pins: [],
-          unseen: [],
-        });
-      }
-      if (url.startsWith('/api/goals/')) {
-        const id = Number(url.split('/')[3]);
-        const goal = [goalPending, goalQuiet, goalRunning].find((g) => g.id === id);
-        return respond({ goal, sessions: sessions.filter((s) => s.goalId === id), batches: [], plans: [], gates: [], tasks: [], notes: [] });
-      }
-      return respond({});
-    };
-
-    class MockES {
-      constructor() {}
-      close() {}
-    }
-
-    const root = shim.doc.createElement('div');
-    shim.doc.body.appendChild(root);
-    const store = createStore({ fetchImpl, EventSourceImpl: MockES });
-    const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
-
-    try {
-      await flush(40);
-
-      const rows = root.querySelectorAll('.goal-row');
-      const pendingRow = rows.find((r) => r.textContent.includes('Needs Approval'));
-      const quietRow = rows.find((r) => r.textContent.includes('Quiet Goal'));
-      const runningRow = rows.find((r) => r.textContent.includes('Running Goal'));
-      assert.ok(pendingRow, 'pending goal row rendered');
-      assert.ok(quietRow, 'quiet goal row rendered');
-      assert.ok(runningRow, 'running goal row rendered');
-
-      // Pending approval maps to the goal and pulses + shows a "needs you" chip.
-      assert.equal(pendingRow.classList.contains('needs-attention'), true);
-      assert.ok(pendingRow.textContent.includes('needs you'));
-      assert.equal(quietRow.classList.contains('needs-attention'), false);
-      assert.ok(!quietRow.textContent.includes('needs you'));
-
-      // A "working" goal with no live sessions reads "active", not "running".
-      assert.ok(pendingRow.textContent.includes('● active'), pendingRow.textContent);
-      assert.ok(!pendingRow.textContent.includes('running'), pendingRow.textContent);
-
-      // A "working" goal with a live session still reads "running".
-      assert.ok(runningRow.textContent.includes('● running'), runningRow.textContent);
-      assert.ok(runningRow.textContent.includes('1 live'), runningRow.textContent);
-    } finally {
-      destroy();
-      root.remove();
-    }
   });
 
   it('shows goal status & progress on the right panel and answers a pending approval inline', async () => {
@@ -1282,6 +865,7 @@ describe('web/public/main.mjs createApp command center', () => {
     shim.doc.body.appendChild(root);
     const store = createStore({ fetchImpl, EventSourceImpl: MockES });
     const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
+    store.setState({ rightOpen: true });
 
     try {
       await flush(40);
@@ -1313,7 +897,7 @@ describe('web/public/main.mjs createApp command center', () => {
     }
   });
 
-  it('attaches, pauses, resumes and detaches a goal loop and labels the goal row with its step', async () => {
+  it('attaches, pauses, resumes and detaches a goal loop and labels the loop panel with its step', async () => {
     const requests = [];
     const goal = { id: 30, title: 'Loop Goal', project: 'relie', status: 'working', autopilot: true, kind: 'goal' };
     let loop = null;
@@ -1347,7 +931,8 @@ describe('web/public/main.mjs createApp command center', () => {
     shim.doc.body.appendChild(root);
     const store = createStore({ fetchImpl, EventSourceImpl: MockES });
     const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
-    const rowText = () => root.querySelector('.goal-row').textContent;
+    store.setState({ rightOpen: true });
+    const rowText = () => root.querySelector('.loop-panel').textContent;
     const panelButton = (label) => root.querySelectorAll('.loop-panel button').find((b) => b.textContent === label);
     const sent = (method, url) => requests.filter((r) => r.method === method && r.url === url);
 
@@ -1459,6 +1044,7 @@ describe('web/public/main.mjs createApp command center', () => {
     shim.doc.body.appendChild(root);
     const store = createStore({ fetchImpl, EventSourceImpl: MockES });
     const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
+    store.setState({ rightOpen: true });
     const sent = (method, url) => requests.filter((r) => r.method === method && r.url === url);
 
     try {
@@ -1536,7 +1122,7 @@ describe('web/public/main.mjs createApp command center', () => {
     }
   });
 
-  it('opens Config modal via header button and Ctrl+, hotkey, and refreshes snapshot/loops/completions/goal on mutation', async () => {
+  it('opens Config modal via sidebar button and Ctrl+, hotkey, and refreshes snapshot/loops/completions/goal on mutation', async () => {
     const requests = [];
     const goal = { id: 50, title: 'Config Wiring', project: 'relie', status: 'working', kind: 'goal' };
     let links = [{ name: 'core', path: '/repos/core', project: 'relie', mapped: true }];
@@ -1590,19 +1176,20 @@ describe('web/public/main.mjs createApp command center', () => {
     shim.doc.body.appendChild(root);
     const store = createStore({ fetchImpl, EventSourceImpl: MockES });
     const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
+    store.setState({ rightOpen: true });
 
     try {
       await flush(40);
 
       // 1. Header Config button opens openConfigModal
-      const configBtn = root.querySelector('.deck-actions [data-action="open-config"]');
-      assert.ok(configBtn, 'header Config button rendered');
+      const configBtn = root.querySelectorAll('.sg-tool').find(b => /configuration/i.test(b.getAttribute('aria-label')));
+      assert.ok(configBtn, 'sidebar Config button rendered');
       assert.match(configBtn.getAttribute('aria-label'), /configuration/i);
       assert.equal(configBtn.getAttribute('aria-keyshortcuts'), 'Control+,');
       configBtn.click();
       await flush(40);
 
-      assert.ok(shim.doc.body.querySelector('.config-modal'), 'config modal opened from header button');
+      assert.ok(shim.doc.body.querySelector('.config-modal'), 'config modal opened from sidebar button');
       assert.equal(shim.doc.body.querySelector('.config-main')?.getAttribute('data-section'), 'links');
       assert.ok(requests.some((r) => r.method === 'GET' && r.url === '/api/config'));
 
@@ -1708,6 +1295,7 @@ describe('web/public/main.mjs createApp command center', () => {
     shim.doc.body.appendChild(root);
     const store = createStore({ fetchImpl, EventSourceImpl: MockES });
     const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
+    store.setState({ rightOpen: true });
 
     try {
       await flush(40);
@@ -1827,6 +1415,7 @@ describe('web/public/main.mjs createApp command center', () => {
     shim.doc.body.appendChild(root);
     const store = createStore({ fetchImpl, EventSourceImpl: MockES });
     const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
+    store.setState({ rightOpen: true });
     const sent = (method, url) => requests.filter((r) => r.method === method && r.url === url);
 
     try {
@@ -1881,7 +1470,7 @@ describe('web/public/main.mjs createApp command center', () => {
       const sideReviewBtn = shim.doc.body.querySelector('.chat-modal-pause .chat-modal-pause-review');
       assert.ok(sideReviewBtn, 'review button rendered in side session chat modal');
       assert.ok(sideReviewBtn.textContent.includes('Answer 1 question'));
-      shim.doc.body.querySelector('.modal-close').click();
+      root.querySelectorAll('.study-views button')[0].click();
       await flush(15);
 
       // Reopen Review pause and resume with instructions + markStepDone
@@ -1903,7 +1492,7 @@ describe('web/public/main.mjs createApp command center', () => {
     }
   });
 
-  it('renders s.backgroundAgents count on session rows in the Sessions tab and side panel', async () => {
+  it('renders s.backgroundAgents count on session rows in the outputs drawer', async () => {
     const goal = { id: 90, title: 'Background Agents', project: 'relie', status: 'working', kind: 'goal' };
     const sessions = [
       { id: 's-bg-2', title: 'Main Coordinator', status: 'idle', goalId: 90, engine: 'claude', backgroundAgents: 2, updatedAt: '2026-12-08T10:00:00Z' },
@@ -1925,6 +1514,7 @@ describe('web/public/main.mjs createApp command center', () => {
     shim.doc.body.appendChild(root);
     const store = createStore({ fetchImpl, EventSourceImpl: MockES });
     const destroy = createApp({ root, store, doc: shim.doc, win: shim.win });
+    store.setState({ rightOpen: true });
 
     try {
       await flush(40);
@@ -1935,15 +1525,6 @@ describe('web/public/main.mjs createApp command center', () => {
       assert.ok(sideSubs.some((t) => t.includes('◦ idle · 1 agent running')));
       assert.ok(sideSubs.some((t) => t.startsWith('◦ idle •')));
 
-      // Left sidebar Sessions tab shows background agents via statusChip
-      const sessionsTab = root.querySelectorAll('.left-tabs .tab').find((b) => b.textContent.includes('Sessions'));
-      sessionsTab.click();
-      await flush(15);
-
-      const leftStatuses = root.querySelectorAll('.pane-left .goal-row .status').map((el) => el.textContent);
-      assert.ok(leftStatuses.includes('◦ idle · 2 agents running'));
-      assert.ok(leftStatuses.includes('◦ idle · 1 agent running'));
-      assert.ok(leftStatuses.includes('◦ idle'));
     } finally {
       destroy();
       root.remove();

@@ -10,18 +10,14 @@ import {
 import { applyRunOptions, buildBatchDraft } from '../../domain/batches.mjs';
 import { ensureClaudeAcpInstalled } from '../../infra/acp-deps.mjs';
 import { selectRouteForTask } from '../../infra/quota-router.mjs';
-import { ENGINES } from '../../app/compose.mjs';
+import { DEFAULT_ENGINES as ENGINES } from '../../domain/engines.mjs';
 import { normalizeEngineId } from '../../domain/engines.mjs';
 import { GOAL_STATUSES, isValidStatus } from '../../domain/goals.mjs';
 import { buildBrief } from '../../app/brief.mjs';
-import { runChat } from '../../app/chat.mjs';
-import { runCockpit, snapshotCockpit } from '../../app/cockpit.mjs';
-import { defaultSeenPath } from '../../app/seen.mjs';
 import { startAutoWorker } from '../../infra/autoworker.mjs';
 import { connectApi, createStandaloneApi } from '../../infra/standalone-api.mjs';
 import { runResume } from '../../app/resume.mjs';
 import { runWorker } from '../../app/worker.mjs';
-import { hostWorker } from '../../app/worker-host.mjs';
 import { getBatch, listBatches } from '../../infra/db/batches.mjs';
 import { decide, listParked, listProposals } from '../../infra/db/board.mjs';
 import {
@@ -77,8 +73,6 @@ function parsePositiveInt(raw, label) {
 /** Returns whether a parsed command only reads from the database. */
 export function isReadOnlyCommand(positionals, values = {}) {
   const [cmd, sub] = positionals;
-  if (cmd === 'cockpit') return Boolean(values?.snapshot);
-  if (cmd === 'chat') return false;
   if (cmd === 'decide') return false;
   if (cmd === 'step') return false;
   if (cmd === 'batch') return sub === 'list' || sub === 'show';
@@ -441,50 +435,6 @@ function handleBrief(db, _positionals, values, json) {
     );
   }
   return text ? `${text}\n` : '';
-}
-
-async function handleCockpit(db, _positionals, values, _json, ctx = {}) {
-  const tab = values.tab ?? 'goals';
-  if (!['sessions', 'goals', 'board', 'config', 'files'].includes(tab)) {
-    throw new CliError(`Invalid tab "${tab}". Expected goals, sessions, config, or files.`);
-  }
-  if (values.snapshot) {
-    return `${snapshotCockpit({ db, tab, workspace: ctx.workspace })}\n`;
-  }
-  const stopWorker = hostWorker({ db, workspace: ctx.workspace });
-  try {
-    await runCockpit({
-      db,
-      workspace: ctx.workspace,
-      stdin: ctx.stdin,
-      stdout: ctx.stdout,
-      spawn: ctx.spawn,
-      tab,
-      seenFile: ctx.seenFile === undefined ? defaultSeenPath() : ctx.seenFile,
-    });
-  } finally {
-    await stopWorker();
-  }
-  return '';
-}
-
-async function handleChat(db, positionals, _values, _json, ctx = {}) {
-  const id = positionals[1];
-  if (!id) throw new CliError('Usage: relie chat <id>');
-  if (!getSession(db, id)) throw new CliError(`Session not found: ${id}`);
-  let api = ctx.api;
-  if (!api) {
-    api = await connectApi({ db, workspace: ctx.workspace });
-  }
-  await runChat({
-    db,
-    id,
-    api,
-    workspace: ctx.workspace,
-    stdin: ctx.stdin,
-    stdout: ctx.stdout,
-  });
-  return '';
 }
 
 async function handleResume(db, positionals, _values, _json, ctx = {}) {
@@ -882,8 +832,6 @@ const HANDLERS = {
   ls: handleLs,
   sessions: handleSessions,
   session: handleSession,
-  cockpit: handleCockpit,
-  chat: handleChat,
   resume: handleResume,
   goal: handleGoal,
   board: handleBoard,

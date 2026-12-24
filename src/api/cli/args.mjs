@@ -19,8 +19,6 @@ Commands:
   ls                                     Show category -> project -> session tree
   sessions [--open|--closed] [-q <text>] List sessions
   session <id> [--full]                  Show session details and turns
-  cockpit [--snapshot] [--tab <t>]      Open interactive cockpit (goals|sessions|config|files); ? lists its keys
-  chat <id>                              Chat window for a session (live transcript + send box)
   resume <id>                            Resume a Claude session in this terminal
   goal list                              List goals and groups
   goal show <id>                         Show goal details and recent events
@@ -109,8 +107,6 @@ const CLI_OPTIONS = {
   since: { type: 'string' },
   all: { type: 'boolean', default: false },
   tldr: { type: 'boolean', default: false },
-  snapshot: { type: 'boolean', default: false },
-  tab: { type: 'string' },
   concurrency: { type: 'string' },
   engine: { type: 'string' },
   model: { type: 'string' },

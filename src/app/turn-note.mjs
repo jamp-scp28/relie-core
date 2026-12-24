@@ -358,7 +358,7 @@ export function buildTurnNote({
     note += `\n\n${BACKGROUND_PROCESS_TIMEOUT_RULE}`;
     note += `\n\nRelie CLI command (use full command when relie is not on PATH):\n${relieCliCommand()}`;
     if (isBatchPlanPrompt(prompt)) {
-      note += `\n\n${NEXT_STEPS_RULE}\n\n${WAVE_PLAN_RULE}`;
+      note += `\n\n${batchMapRule(workspace)}\n\n${NEXT_STEPS_RULE}\n\n${WAVE_PLAN_RULE}`;
       const stack = readStackSettings(workspace);
       if (stack.enabled) {
         note += `\n\n${formatStackPlanRule(stack.maxFiles)}`;
@@ -366,4 +366,18 @@ export function buildTurnNote({
     }
   }
   return note;
+}
+
+function batchMapRule(workspace) {
+  const tool = workspace && join(workspace, 'plugins', 'codemap', 'tools', 'codemap.ps1');
+  const refresh = tool && existsSync(tool)
+    ? 'From the workspace, run the codemap plugin once for the target link in PowerShell: & "./plugins/codemap/tools/codemap.ps1" build "<link>" (pass the approved link name as a literal argument). '
+    : '';
+  return 'Before splitting repository work into waves, inspect only the target repo. Read its ARCHITECTURE.md if present. ' +
+    refresh + 'Check maps/<link>/CODEMAP.md in the workspace against relevant entry points, definitions and tests. ' +
+    'If refresh is unavailable, use targeted symbol searches. For a linked repo with a safe single-folder link name, create a missing workspace map or update an existing planner fallback there, marked "Planner fallback" with revision, relevant paths and symbols. ' +
+    'Preserve generated maps and caches. Carry any corrections in the affected next steps. Never claim a successful refresh without evidence. ' +
+    'Evaluate the architecture against the actual flow. If missing or inaccurate, assign exactly one first-wave owner to create or correct ARCHITECTURE.md in its worktree, including that file in Owned Files. Leave accurate sections alone. ' +
+    'Report map and architecture status before the wave table. Include verified starting files and symbols in each matching next step so isolated workers can start even before doc changes merge. ' +
+    'Skip this for non-repository work.';
 }

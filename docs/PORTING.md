@@ -35,7 +35,3 @@ Port from `infra\db\proposals.rs` and the parked functions in `infra\db\goals.rs
 ## 5. Brief + CLI (wave 2; owns `src/app/brief.mjs`, `src/api/cli/*.mjs`, `bin/relie.mjs`, `test/cli.test.mjs`)
 Port `app\brief.rs` `build()`/`Opts` into `buildBrief(db,{project,goal,only,since,all,tldr})`. The output text must match the Rust format.
 CLI (`node:util` `parseArgs`): `relie ls`, `relie sessions [--open] [-q]`, `relie session <id>`, `relie goal list|show <id>|add <title> [--project]|status <id> <to>|note <id> <text>`, `relie board`, `relie decide <id> accept|decline|park`, `relie brief [--project] [--goal] [--only] [--since]`. Every command accepts `--json`, `--db <path>` and `--workspace <path>`.
-
-## 6. Cockpit (wave 2; owns `src/app/cockpit.mjs`, `src/app/resume.mjs`, `test/cockpit.test.mjs`)
-- resume.mjs: `resumeCommand(session)` returns `{cmd:'claude', args:['--resume', session.cliId]}` for engine `claude` with a `cliId`, else `null`. `runResume(session,{spawn})` uses `stdio:'inherit'` in the same terminal. No hidden windows and no `shell:true`.
-- cockpit.mjs: `runCockpit({db,stdin,stdout,spawn})`, built on readline and ANSI only. It shows the `projectTree` (category → project → sessions, with ● for running). ↑/↓ moves, Enter resumes, `q` quits. Keep the rendering in a pure `render(state)` so tests can snapshot it.

@@ -5,14 +5,14 @@
  *
  * actions (from main.mjs): currentGoal, selectGoal, openSession, openOmnibar, goalAction, answer,
  * flowAction, openGateModalFor, openPlanForReview, openPauseReviewModalFor, openBatchModalFor,
- * isResuming, toast, setLayout, toggleTheme, toggleCompact, openSpawnForGoal, toggleRightPanel,
- * openConfigModalFor, toggleCollapsed. The outputs panel (classic `side-out`) is hosted in `drawer` by main.mjs.
+ * isResuming, toast, toggleTheme, toggleCompact, openSpawnForGoal, toggleRightPanel,
+ * openConfigModalFor, toggleCollapsed. The outputs panel is hosted in `drawer` by main.mjs.
  * Layout: goal panel (goals.mjs: goals, search, workspace controls) | toolbar (goal heading, Map/Chat/Batch,
  * goal actions) over the drawing or the inline chat. There is no bottom bar.
  */
 import { h } from '../../lib/h.mjs';
 import { reveal } from '../../lib/motion.mjs';
-import { sessionTitle, svgIcon } from '../cockpit/shared.mjs';
+import { sessionTitle, svgIcon } from './shared.mjs';
 import { renderApprovalCard } from '../approval-card.mjs';
 import { createGoalRail } from './goals.mjs';
 import { createChatPanel } from './chat-panel.mjs';
@@ -47,7 +47,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
   const page = h('div', { class: 'study-page' }, art, recenter);
   const frame = h('div', { class: 'study-frame' }, page);
   const drawer = h('div', { class: 'study-drawer' });
-  // "Needs you": the classic approval cards and quick decisions, as a column beside the canvas.
+  // "Needs you": the approval cards and quick decisions, as a column beside the canvas.
   const dock = h('aside', { class: 'study-dock', 'aria-label': 'Needs you', hidden: true });
   // Batch controls, plan review, gates, pause review and loop details open here (main.mjs `sheetModal`).
   const sheet = h('div', { class: 'study-sheet' });
@@ -361,7 +361,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     if (ctrl && lower === 'p' && !e.shiftKey) { e.preventDefault(); rail.toggleSearch(); return true; }
     if (e.target?.closest?.('.sg-menu, .sl-reader')) return true;
     if (rail.root.contains(e.target) && isEditable(e.target)) return false;
-    // j/k always walk the left rail (goals or sessions) in every view, as in the classic layout.
+    // j/k always walk the left rail (goals or sessions) in every view.
     const railKeys = ['j', 'k'].includes(key) && !ctrl && !e.altKey;
     if (vm.view === 'chat' && !railKeys && chat.handleKey(e)) return true;
     if (key === ' ' && e.target?.closest?.('button')) return true;
@@ -395,8 +395,6 @@ export function createStudyCockpit({ doc, win, store, actions }) {
       rail.openRow(next);
       return true;
     }
-    // Keys that drive hidden parts of the classic layout (list mode, dock, filters) do nothing here.
-    if (['m', 'f', 's', 'g', 'p', 'Enter'].includes(key)) return true;
     return false;
   }
 
@@ -517,7 +515,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
       if (dec.kind !== 'approval') return quickCard(vm, dec);
       const a = dec.payload;
       const owner = sessions.find((x) => x.id === a.sessionId);
-      // The real approval card from the classic layout: Allow / Allow for session / Deny, open the session.
+      // Approval actions: Allow / Allow for session / Deny, open the session.
       const card = renderApprovalCard(h, a, {
         className: 'study-dock-approval',
         sessionLabel: owner ? sessionTitle(owner, { goal: vm.goal }) : String(a.sessionId ?? '').slice(0, 13),
@@ -548,7 +546,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     }
   }
 
-  /** View switch, attention chip and the classic goal buttons (side session, pause/resume, new session, outputs, more). */
+  /** View switch, attention chip and goal actions (side session, pause/resume, new session, outputs, more). */
   function renderToolbar(vm, st) {
     const g = vm.goal;
     const standalone = !g && vm.view === 'chat';

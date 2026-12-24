@@ -2,8 +2,8 @@
  * HTTP routes and data loader for workspace configuration (links, projects, notes,
  * reminders, settings, loops, playbook, memories, read-only batch plans, and jobs).
  *
- * Mirrors `ui/views/config.mjs` without importing Ink/React, delegating mutations
- * to `ui/config-actions.mjs` and `src/infra/db/*`.
+ * Delegates configuration changes
+ * to `src/app/config-actions.mjs` and `src/infra/db/*`.
  */
 import { listBatchPlans } from '../../src/app/batch-draft.mjs';
 import { redistill, runAutoDistill } from '../../src/app/brain.mjs';
@@ -59,7 +59,7 @@ import {
 import { listProjectMeta } from '../../src/infra/db/projects.mjs';
 import { listTasks, updateTask } from '../../src/infra/db/tasks.mjs';
 import { buildSettingsItems } from '../../src/infra/settings.mjs';
-import { deleteItem, retireItem, saveItem } from '../../ui/config-actions.mjs';
+import { deleteItem, retireItem, saveItem } from '../../src/app/config-actions.mjs';
 
 export const CONFIG_SECTIONS = Object.freeze([
   'links',
@@ -235,7 +235,7 @@ function loadAllMemories(db) {
 }
 
 /**
- * Loads all config sections from SQLite and workspace settings without importing Ink.
+ * Loads all config sections from SQLite and workspace settings.
  *
  * @param {import('node:sqlite').DatabaseSync | null | undefined} db
  * @param {string | null | undefined} workspace

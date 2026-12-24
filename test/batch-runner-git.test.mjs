@@ -224,15 +224,22 @@ describe('batch runner stores the plan', () => {
 describe('batch runner worktree isolation, wave merging, fixWave, and review verdicts', () => {
   it('excludes main repoRoot from isolated task dirs and merges integrationBranch into wave > 1 worktrees', async () => {
     const { root, repo } = makeRepo();
+    const db = createFixture();
     try {
-      const db = createFixture();
+      const workspace = join(root, 'workspace');
+      const map = join(workspace, 'maps', 'linked-alias', 'CODEMAP.md');
+      mkdirSync(join(workspace, 'maps', 'linked-alias'), { recursive: true });
+      writeFileSync(map, 'MAP_CONTENT_MARKER');
+      db.prepare('INSERT INTO links(name,path,created_at) VALUES (?,?,?)').run('linked-alias',repo,'now');
       const seen = [];
       const runner = {
         send: async (_sessionId, prompt, opts) => {
-          seen.push({ prompt, cwd: opts.cwd, dirs: opts.dirs });
+          seen.push({ prompt, cwd: opts.cwd, dirs: opts.dirs, note: opts.note });
           if (prompt === 'wave-1') {
+            writeFileSync(join(opts.cwd, 'ARCHITECTURE.md'), 'Current architecture');
             writeFileSync(join(opts.cwd, 'w1.txt'), 'from wave 1\n');
           } else if (prompt === 'wave-2') {
+            assert.equal(readFileSync(join(opts.cwd, 'ARCHITECTURE.md'), 'utf8'), 'Current architecture');
             assert.equal(existsSync(join(opts.cwd, 'w1.txt')), true, 'wave 2 worktree should have wave 1 changes');
             writeFileSync(join(opts.cwd, 'w2.txt'), 'from wave 2\n');
           }
@@ -240,9 +247,10 @@ describe('batch runner worktree isolation, wave merging, fixWave, and review ver
         },
         stop: () => true,
       };
-      const br = createBatchRunner({ db, runner, workspace: repo });
+      const br = createBatchRunner({ db, runner, workspace });
       const { id } = await br.startBatch({
         title: 'Multi-wave',
+        repoRoot: repo,
         tasks: [
           { title: 'W1', prompt: 'wave-1', wave: 1 },
           { title: 'W2', prompt: 'wave-2', wave: 2 },
@@ -254,11 +262,15 @@ describe('batch runner worktree isolation, wave merging, fixWave, and review ver
       });
       assert.equal(seen.length, 2);
       for (const call of seen) {
+        assert.ok(call.note.includes(map));
+        assert.match(call.note, /ARCHITECTURE\.md in this worktree/);
+        assert.doesNotMatch(call.note, /MAP_CONTENT_MARKER/);
         assert.equal(call.dirs.some((d) => d.replace(/\\/g, '/').toLowerCase() === repo.replace(/\\/g, '/').toLowerCase()), false, 'repoRoot excluded from dirs');
       }
       assert.equal(existsSync(join(batch.integrationWorktree, 'w1.txt')), true);
       assert.equal(existsSync(join(batch.integrationWorktree, 'w2.txt')), true);
     } finally {
+      db.close();
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -271,7 +283,7 @@ describe('batch runner worktree isolation, wave merging, fixWave, and review ver
       const runner = {
         send: async (_sessionId, prompt, opts) => {
           if (prompt.includes('Fix the issues reported')) {
-            fixCalls.push({ cwd: opts.cwd, dirs: opts.dirs });
+            fixCalls.push({ cwd: opts.cwd, dirs: opts.dirs, note: opts.note });
             writeFileSync(join(opts.cwd, 'fixed.txt'), 'fixed in intWt\n');
           } else {
             writeFileSync(join(opts.cwd, 'initial.txt'), 'initial\n');
@@ -297,6 +309,8 @@ describe('batch runner worktree isolation, wave merging, fixWave, and review ver
       });
 
       assert.equal(fixCalls.length, 1);
+      assert.match(fixCalls[0].note, /ARCHITECTURE\.md in this worktree/);
+      assert.doesNotMatch(fixCalls[0].note, /CODEMAP\.md/);
       assert.equal(fixCalls[0].cwd, completed.integrationWorktree);
       assert.equal(fixCalls[0].dirs.some((d) => d.replace(/\\/g, '/').toLowerCase() === repo.replace(/\\/g, '/').toLowerCase()), false);
       assert.equal(git(completed.integrationWorktree, 'status', '--porcelain'), '', 'fixWave changes committed');

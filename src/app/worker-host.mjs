@@ -10,7 +10,7 @@ const LOCK_RETRY_MS = 15000;
 /**
  * With `autoWorker: true`, runs the worker loop inside this process (the cockpit), so there is no
  * detached background process and agent children share the cockpit's console.
- * Output goes to `<workspace>/.relie-core/worker.log`, never to the TUI.
+ * Output goes to `<workspace>/.relie-core/worker.log`.
  * While another worker holds the lock, it retries until that one is gone.
  * Returns an async `stop()` that aborts the loop and stops the agents it started.
  */

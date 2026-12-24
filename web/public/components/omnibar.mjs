@@ -54,7 +54,7 @@ export function typeChoices(goalId) {
 
 /**
  * The API call that creates what the draft describes, or `{error}` when it cannot be sent yet.
- * Mirrors the Ink composer: a goal prompt is `goal: <title>\n<message>` (or `goal: <message>`).
+ * A goal prompt is `goal: <title>\n<message>` (or `goal: <message>`).
  */
 export function buildRequest(draft) {
   const message = String(draft.message ?? '').trim();

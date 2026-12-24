@@ -1,6 +1,6 @@
 /**
  * relie-web routes that have no Relie Desktop equivalent: MAIN pins and "seen" state (shared with
- * the Ink cockpit through ~/.relie-core/cockpit-*.json), goal drill-down detail, and goal notes.
+ * previous versions through ~/.relie-core/cockpit-*.json), goal drill-down detail, and goal notes.
  */
 import { createPinsStore, defaultPinsPath } from '../../src/app/pins.mjs';
 import { createSeenStore, defaultSeenPath } from '../../src/app/seen.mjs';
@@ -9,7 +9,7 @@ import { approvePendingJobs } from '../../src/app/goal-jobs.mjs';
 import { cycleStatus } from '../../src/app/loop-cycles.mjs';
 import { clearLoopLedger, getLoopLedger, seedLoopLedger } from '../../src/app/loop-ledger.mjs';
 import { readGoalPause } from '../../src/app/loop-pause.mjs';
-import { batchLaunchRequest } from '../../src/app/views/batch.mjs';
+import { batchLaunchRequest } from '../../src/app/batch-launch.mjs';
 import { groupGoalPrEntries } from '../../src/api/cli/format.mjs';
 import { visiblePrs } from '../../src/domain/goal-prs.mjs';
 import { isClosed } from '../../src/domain/goals.mjs';
@@ -100,7 +100,7 @@ export function withLoopSteps(db, goals) {
   });
 }
 
-/** Everything the goal drill-down shows, mirroring `loadGoalDetails` in ui/views/goals.mjs. */
+/** Everything the goal drill-down shows. */
 export function loadGoalDetail(db, goalId) {
   const goal = safe(() => getGoal(db, goalId), null);
   if (!goal) return null;
@@ -142,7 +142,7 @@ export function loadGoalDetail(db, goalId) {
   };
 }
 
-/** Unseen = finished after you last opened it (same rule as the Ink cockpit). */
+/** Unseen = finished after you last opened it (based on the last seen timestamp). */
 export function unseenSessionIds(sessions, seenFile = defaultSeenPath()) {
   const store = createSeenStore({ file: seenFile });
   return (sessions ?? []).filter((s) => store.isUnseen(s)).map((s) => s.id);
@@ -194,7 +194,7 @@ function applyPlanLaunchOverrides(draft, body) {
 
 /**
  * Returns a handler `({method, pathname, body, res}) => result | true | false`.
- * Stores are re-read on every call so pins toggled in the Ink cockpit show up here too.
+ * Stores are re-read on every call so pins changed elsewhere show up here too.
  */
 export function createGoalRoutes({ db, api = null, pinsFile = defaultPinsPath(), seenFile = defaultSeenPath() } = {}) {
   const pins = () => createPinsStore({ file: pinsFile });

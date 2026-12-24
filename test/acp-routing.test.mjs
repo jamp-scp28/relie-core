@@ -7,8 +7,7 @@ import { join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 
 import { extractWavePlan } from '../src/domain/batch-plan.mjs';
-import { renderConfigView } from '../src/app/views/config.mjs';
-import { fieldsFor, saveItem } from '../ui/config-actions.mjs';
+import { fieldsFor, saveItem } from '../src/app/config-actions.mjs';
 import { buildComposerModels, buildModelsMap, listEngineIds, modelSettingKey } from '../src/domain/engines.mjs';
 import { buildSettingsItems, readProviderSecrets, writeProviderSecrets, writeWorkspaceSettings } from '../src/infra/settings.mjs';
 import { createBatchRunner } from '../src/infra/batch-runner.mjs';
@@ -544,12 +543,6 @@ describe('infra/settings + views/config ACP and DeepSeek secrets', () => {
       saveItem({ workspace: ws }, 'settings', keyItem, { deepseekApiKey: 'sk-ui-saved-1111' });
       assert.equal(readProviderSecrets(ws).deepseekApiKey, 'sk-ui-saved-1111');
       writeProviderSecrets(ws, { deepseekApiKey: 'sk-test-secret-9876' });
-
-      const rendered = renderConfigView({ section: 'settings', settings: items });
-      assert.ok(rendered.includes('ACP transport: on'));
-      assert.ok(rendered.includes('DeepSeek model: deepseek-v4-pro'));
-      assert.ok(rendered.includes('DeepSeek API key: sk-t•••9876'));
-      assert.ok(!rendered.includes('sk-test-secret-9876'));
 
       const db = createFixture();
       createSession(db, { id: 's-ws-acp', title: 'Workspace ACP', engine: 'agy' });

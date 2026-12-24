@@ -1,5 +1,5 @@
 /**
- * Wake signal for the background worker. The worker may run in another process (relie-ui or
+ * Wake signal for the background worker. The worker may run in another process (relie worker or
  * relie-web), so the signal is a file: the API touches it when a person resumes a loop or answers a
  * pause, and a sleeping worker starts its next tick within a second instead of after a full tick.
  */

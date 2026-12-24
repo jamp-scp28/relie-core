@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 
 import { listBatchPlans, openBatchDraft, planAutonomy, withPlan } from '../src/app/batch-draft.mjs';
-import { batchLaunchRequest } from '../src/app/views/batch.mjs';
+import { batchLaunchRequest } from '../src/app/batch-launch.mjs';
 import { saveTurnProposals } from '../src/infra/db/board.mjs';
 import { createBatchRecord, ensureBatchAutonomyColumn, getBatch, setBatchAutonomy } from '../src/infra/db/batches.mjs';
 import { addTurn, createSession } from '../src/infra/db/sessions.mjs';

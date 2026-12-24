@@ -10,7 +10,7 @@ import { runWeb } from '../web/server/index.mjs';
 
 const HELP = `Usage: relie-web [options]
 
-Serves the Relie tree UI on http://127.0.0.1 and prints a sign-in link.
+Serves the Relie Study UI on http://127.0.0.1 and prints a sign-in link.
 Reuses the saved port and token in <workspace>/.relie-core/web.json so an
 installed PWA stays synced across restarts.
 

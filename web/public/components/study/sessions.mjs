@@ -5,7 +5,7 @@ import { itemState } from '../../lib/study-model.mjs';
 export const sessionFilters = ['active', 'all', 'running', 'review', 'idle', 'error', 'closed'];
 const timestamp = (value) => Date.parse(value) || 0;
 
-/** Keep history separate from the live snapshot used by the map and the classic layout. */
+/** Keep history separate from the live snapshot used by the map. */
 export function sessionList(st, index, { filter, query, noGoal, jobs }) {
   const sessions = new Map(index.map((s) => [s.id, s]));
   for (const s of st.sessions ?? []) sessions.set(s.id, { ...sessions.get(s.id), ...s });

@@ -1,5 +1,5 @@
 /**
- * Goal and session list logic for relie-web, ported from the Ink cockpit (`ui/views/goals.mjs`):
+ * Goal and session list logic for relie-web:
  * status labels/glyphs, last-active sorting, project/status filtering, MAIN pins and project grouping.
  * Pure: no DOM, no fetch.
  */

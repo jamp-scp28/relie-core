@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { openModal, openConfirmModal } from '../web/public/components/modal.mjs';
-import { openChatModal, openSpawnModal } from '../web/public/components/chat-modal.mjs';
+import { openChatModal } from '../web/public/components/chat-modal.mjs';
 
 function createMockDocument() {
   const doc = {
@@ -583,7 +583,7 @@ describe('web/public/components/chat-modal.mjs — openChatModal', () => {
     });
   });
 
-  it('mirrors Ink UI live activity: partialText streaming, thoughtText, stalled warning, and log tones', async () => {
+  it('shows live activity: partialText streaming, thoughtText, stalled warning, and log tones', async () => {
     await withMockDocument(async (doc) => {
       const staleIso = new Date(Date.now() - 75_000).toISOString();
       const fetchJson = async (url) => {
@@ -624,7 +624,7 @@ describe('web/public/components/chat-modal.mjs — openChatModal', () => {
         assert.equal(hasClass(modal.elements.activity, 'is-stalled'), true);
         assert.ok(textOf(modal.elements.activity).includes('No updates for'));
 
-        // Log lines carry Ink UI semantic tones (accent, success, warning)
+        // Log lines carry semantic tones (accent, success, warning)
         const logNodes = findAll(modal.elements.activityLogs, (n) => hasClass(n, 'output-line'));
         assert.equal(logNodes.length, 3);
         assert.equal(hasClass(logNodes[0], 'log-tone-accent'), true);
@@ -1089,81 +1089,6 @@ describe('web/public/components/chat-modal.mjs — background commands', () => {
         assert.deepEqual(chips.map((c) => textOf(c)), ['⚙ Sleep then echo']);
       } finally {
         modal?.close();
-      }
-    });
-  });
-});
-
-describe('web/public/components/chat-modal.mjs — openSpawnModal', () => {
-  it('populates parent options, validates empty prompt, and invokes onSpawn({parentId, prompt, parent})', async () => {
-    await withMockDocument(async () => {
-      const spawned = [];
-      let modal;
-      try {
-        modal = openSpawnModal({
-          parents: [
-            { id: 'node-1', title: 'Orchestrator' },
-            { id: 'node-2', title: 'Researcher' },
-          ],
-          onSpawn: async (payload) => { spawned.push(payload); },
-        });
-
-        const options = findAll(modal.elements.select, (n) => n.tagName === 'OPTION');
-        assert.equal(options.length, 2);
-        assert.equal(textOf(options[0]), 'Orchestrator');
-        assert.equal(textOf(options[1]), 'Researcher');
-
-        // Empty prompt shows validation error and stays open
-        await modal.submit();
-        assert.equal(spawned.length, 0);
-        assert.equal(modal.isClosed(), false);
-        assert.ok(textOf(modal.elements.error).length > 0);
-
-        // Select second parent and enter question, then submit via Enter
-        modal.elements.select.value = 'node-2';
-        modal.elements.input.value = 'Compare unit economics';
-        modal.elements.input.keydown({ key: 'Enter' });
-        await new Promise((r) => setTimeout(r, 10));
-
-        assert.equal(spawned.length, 1);
-        assert.deepEqual(spawned[0], {
-          parentId: 'node-2',
-          prompt: 'Compare unit economics',
-          parent: { id: 'node-2', title: 'Researcher' },
-        });
-        assert.equal(modal.isClosed(), true);
-      } finally {
-        modal?.close();
-      }
-    });
-  });
-
-  it('cancels cleanly without calling onSpawn and keeps modal open if onSpawn rejects', async () => {
-    await withMockDocument(async () => {
-      let called = 0;
-      const m1 = openSpawnModal({
-        parents: ['p1'],
-        onSpawn: () => { called++; },
-      });
-      try {
-        m1.elements.cancelBtn.click();
-        assert.equal(m1.isClosed(), true);
-        assert.equal(called, 0);
-      } finally {
-        m1.close();
-      }
-
-      const m2 = openSpawnModal({
-        parents: ['p1'],
-        onSpawn: async () => { throw new Error('spawn failed'); },
-      });
-      try {
-        m2.elements.input.value = 'Why?';
-        await m2.submit();
-        assert.equal(m2.isClosed(), false);
-        assert.equal(textOf(m2.elements.error), 'spawn failed');
-      } finally {
-        m2.close();
       }
     });
   });

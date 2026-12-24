@@ -1,5 +1,5 @@
 /**
- * Browser-side port of Ink UI's live activity logic (`ui/views/sessions.mjs`):
+ * Live session activity:
  * health diagnostics (active / quiet / waiting / stalled), elapsed & silent timers,
  * status line formatting, tool-step tracking, partialText / thoughtText / agentNotes,
  * and log line tone classification (`✕`/`!`/`⏳` warning, `✓` success, `▸` accent).
@@ -75,7 +75,7 @@ function formatWaitElapsed(updatedAt, nowMs = Date.now()) {
 }
 
 /**
- * Computes live health diagnostics matching Ink UI's `evaluateLiveHealth`:
+ * Computes live health diagnostics:
  * `active` | `quiet` (>=15s) | `waiting` | `stalled` (>=60s).
  */
 export function evaluateLiveHealth(activity, { nowMs = Date.now(), fallbackStartedAt = null } = {}) {
@@ -108,7 +108,7 @@ export function evaluateLiveHealth(activity, { nowMs = Date.now(), fallbackStart
   };
 }
 
-/** Formats the primary live status line, mirroring Ink UI's `liveStatus`. */
+/** Formats the primary live status line. */
 export function liveStatus(activity, nowMs = Date.now()) {
   if (!activity) return 'Working…';
   const lastSignal = activity.lastEventAt ?? activity.updatedAt;
@@ -155,7 +155,7 @@ export function liveStatus(activity, nowMs = Date.now()) {
   return `Working · changed ${files.slice(-3).join(', ')}${more}${suffix}`;
 }
 
-/** Classifies a log entry's tone just like Ink UI's `classifyLogLineColor`. */
+/** Classifies a log entry's tone. */
 export function classifyLogLineTone(line) {
   const body = String(line ?? '').replace(/^\d{2}:\d{2}:\d{2}\s+/, '');
   if (body.startsWith('✕ ') || body.startsWith('! ') || body.startsWith('⏳ ')) return 'warning';

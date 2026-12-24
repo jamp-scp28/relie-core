@@ -50,7 +50,7 @@ describe('relie-web end to end', () => {
 
       assert.equal((await get('/api/tree/nope')).status, 404);
 
-      const js = await fetch(`${web.url}/components/canvas.mjs`, { headers: { cookie } });
+      const js = await fetch(`${web.url}/components/study/cockpit.mjs`, { headers: { cookie } });
       assert.equal(js.status, 200);
       assert.match(js.headers.get('content-type'), /javascript/);
 

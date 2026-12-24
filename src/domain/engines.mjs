@@ -1,5 +1,5 @@
 /**
- * Pure, config-driven Engine & Model Registry shared across CLI, TUI composer,
+ * Pure, config-driven Engine & Model Registry shared across CLI, Study composer,
  * batch views, API clients, and the quota router.
  */
 

@@ -15,7 +15,6 @@ import {
 import { escapeHtml, renderInline, renderMarkdown } from '../web/public/lib/markdown.mjs';
 import { createStore } from '../web/public/lib/store.mjs';
 import { paletteItems } from '../web/public/main.mjs';
-import { flattenBranches } from '../web/public/components/canvas.mjs';
 import { backgroundLabel, filterGoals, goalRows, projectOptions, sessionRows, statusText } from '../web/public/lib/goals.mjs';
 import { buildRequest, createOmnibar, cycle, emptyDraft, heroCopy, loadDraft, resolveOmnibarKey, saveDraft, typeChoices } from '../web/public/components/omnibar.mjs';
 
@@ -358,7 +357,7 @@ describe('web/public/lib/store.mjs', () => {
 });
 
 describe('web/public shell files', () => {
-  it('defines tokens in app.css, loads main.mjs + layout.css, and lays out goals/main/side', () => {
+  it('defines tokens in app.css, loads main.mjs + layout.css, and styles the outputs drawer', () => {
     const html = readFileSync(join(process.cwd(), 'web/public/index.html'), 'utf8');
     const css = readFileSync(join(process.cwd(), 'web/public/app.css'), 'utf8');
     const layout = readFileSync(join(process.cwd(), 'web/public/layout.css'), 'utf8');
@@ -371,22 +370,11 @@ describe('web/public shell files', () => {
     assert.ok(css.includes('--color-violet: #8B5CF6'));
     assert.ok(css.includes('--color-emerald: #10B981'));
     assert.ok(css.includes('--color-danger: #F87171'));
-    assert.ok(layout.includes('"left main side"'));
-    assert.ok(layout.includes('290px'));
-    assert.ok(layout.includes('370px'));
-    assert.ok(layout.includes('[data-view="goal"]'));
-    for (const cls of ['.shell-grid', '.app-header', '.goal-card', '.milestones', '.flow-pane', '.flow-toolbar', '.side-out', '.activity']) {
+    assert.ok(!layout.includes('.shell-grid'));
+    for (const cls of ['.side-out', '.activity', '.loop-panel']) {
       assert.ok(layout.includes(cls), `missing ${cls}`);
     }
     assert.ok(!/trunk/i.test(html + layout));
-  });
-
-  it('flattens nested branches depth-first with parent rows', () => {
-    const rows = flattenBranches([
-      { id: 'a', children: [{ id: 'a1', children: [] }] },
-      { id: 'b', children: [] },
-    ]);
-    assert.deepEqual(rows.map((r) => [r.branch.id, r.depth, r.parentRow]), [['a', 1, -1], ['a1', 2, 0], ['b', 1, -1]]);
   });
 
   it('ranks palette items: pinned goals first on an empty query, matches first, closed goals hidden', () => {

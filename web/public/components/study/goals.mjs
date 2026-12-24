@@ -1,7 +1,7 @@
 import { h } from '../../lib/h.mjs';
 import { icon } from '../../lib/sidebar-icons.mjs';
 import { filterGoals, GOAL_STATUS_FILTERS, isClosed } from '../../lib/goals.mjs';
-import { goalTitle, svgIcon } from '../cockpit/shared.mjs';
+import { goalTitle, svgIcon } from './shared.mjs';
 import { goalState, goalStateLabel, hasLiveSession } from '../../lib/study-model.mjs';
 import { syncMotion } from './svg.mjs';
 import { reveal } from '../../lib/motion.mjs';
@@ -75,7 +75,7 @@ export function filterGroups(groups, query, sessions = []) {
 
 /**
  * Left panel of the study layout: goals by project or sessions by recency, search, and the
- * workspace controls (connection, compact loop, theme, classic layout, configuration).
+ * workspace controls (connection, compact loop, theme, configuration).
  */
 export function createGoalRail({ act, actions, doc }) {
   const pins = h('section', { class: 'sg-pins', hidden: true });
@@ -164,7 +164,6 @@ export function createGoalRail({ act, actions, doc }) {
   const compactBtn = control('Compact loop line', svgIcon('loop', 17), () => actions.toggleCompact());
   const themeBtn = control('Dark theme', svgIcon('moon', 17), () => actions.toggleTheme());
   const toggles = h('div', { class: 'sg-tools' }, compactBtn, themeBtn,
-    control('Classic layout (Ctrl+Shift+L)', icon('layout', { size: 17 }), () => actions.setLayout('classic'), 'Control+Shift+L'),
     control('Workspace configuration (Ctrl+,)', icon('sliders', { size: 17 }), () => actions.openConfigModalFor(), 'Control+,'));
   const caption = h('span');
   const find = control('Find', svgIcon('search', 17), openSearch, 'Control+P');

@@ -12,6 +12,27 @@ import {
   STACK_PLAN_RULE,
 } from '../src/app/turn-note.mjs';
 
+it('requests target-only map refresh and architecture ownership for manual and auto plans', () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'relie-map-'));
+  try {
+    const build = prompt => buildTurnNote({ workspace, prompt, includeNextSteps: true });
+    assert.doesNotMatch(build('ordinary request'), /CODEMAP.md/);
+    assert.match(build('/batch-plan x'), /targeted symbol searches/);
+    assert.match(build('/batch-plan x'), /Planner fallback.*Preserve generated maps/);
+    const tools = join(workspace, 'plugins', 'codemap', 'tools');
+    mkdirSync(tools, { recursive: true });
+    writeFileSync(join(tools, 'codemap.ps1'), '');
+    for (const prompt of ['/batch-plan x', '/batch-plan --auto x']) {
+      const note = build(prompt);
+      assert.match(note, /codemap\.ps1" build "<link>"/);
+      assert.match(note, /exactly one first-wave owner.*ARCHITECTURE\.md/);
+      assert.match(note, /starting files and symbols/);
+    }
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
 describe('skillRefs and skillBody', () => {
   it('parses /skill references and skips paths and reserved commands', () => {
     assert.deepEqual(skillRefs('Run /lint then /docs:plan. Ignore /api/v1 and /help'), [

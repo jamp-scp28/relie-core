@@ -368,7 +368,7 @@ export function readRetroSettings(workspace) {
 }
 
 /**
- * Returns the configurable runner settings for display in the Config TUI and CLI.
+ * Returns the configurable runner settings for display in the web configuration and CLI.
  */
 export function getConfigurableSettings(workspace) {
   const raw = readWorkspaceSettings(workspace);
@@ -419,7 +419,7 @@ export function getConfigurableSettings(workspace) {
 }
 
 /**
- * Builds the list of editable rows for the Config TUI `settings` section.
+ * Builds the list of editable rows for the web configuration `settings` section.
  */
 export function buildSettingsItems(workspace) {
   const s = getConfigurableSettings(workspace);

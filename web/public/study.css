@@ -87,7 +87,7 @@
   z-index: 4;
 }
 .study-root.drawer-open .study-drawer { display: flex; }
-/* Override command.css `body .side-out` absolute positioning and classic card chrome inside Study. */
+/* Outputs drawer positioning. */
 .study-root .study-drawer .side-out {
   position: static;
   inset: auto;
@@ -1418,7 +1418,7 @@
   .sl-progress { max-width: none; flex-basis: 100%; }
 }
 
-/* "Needs you": the classic approval card and quick decisions, floating over the top-right of the canvas.
+/* "Needs you": the approval card and quick decisions, floating over the top-right of the canvas.
    It takes no width from the canvas and never changes its layout; its header collapses it to one line. */
 .study-dock {
   position: absolute; top: 0; right: 0; z-index: 3; width: clamp(300px, 24vw, 380px); max-height: 100%;
