@@ -4,6 +4,7 @@
  */
 import { applyPlanToTasks, planFromTurns } from '../domain/batch-plan.mjs';
 import { buildBatchDraft, isWaveStep } from '../domain/batches.mjs';
+import { validateTaskPolicies } from '../domain/execution-policy.mjs';
 import { listProposals } from '../infra/db/board.mjs';
 import { getTurns } from '../infra/db/sessions.mjs';
 import { draftEngine } from './batch-launch.mjs';
@@ -63,7 +64,16 @@ export function openBatchDraft(db, goal, steps) {
   if (Array.isArray(plan?.layerErrors) && plan.layerErrors.length > 0) {
     throw new Error(`Invalid plan layers: ${plan.layerErrors.join('; ')}`);
   }
-  const draft = withPlan(built, plan);
+  const fallbacks = built.tasks.map((t) => t.engine || 'claude');
+  const draft = withPlan(
+    { ...built, tasks: built.tasks.map((t) => ({ ...t, engine: '' })) },
+    plan,
+  );
+  draft.tasks = draft.tasks.map((t, i) => ({ ...t, engine: t.engine || fallbacks[i] }));
+  const policyCheck = validateTaskPolicies(draft.tasks);
+  if (!policyCheck.ok) {
+    throw new Error(`Invalid execution policy: ${policyCheck.errors.join('; ')}`);
+  }
   return {
     ...draft,
     concurrency: draft.maxConcurrency ?? 3,
