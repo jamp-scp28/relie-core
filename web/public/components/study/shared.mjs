@@ -84,6 +84,9 @@ const ICONS = {
     ['circle', { cx: 12, cy: 12, r: 1 }],
     ['circle', { cx: 19, cy: 12, r: 1 }],
   ],
+  pulse: [
+    ['polyline', { points: '22 12 18 12 15 21 9 3 6 12 2 12' }],
+  ],
 };
 
 export function svgIcon(name, size = 14) {

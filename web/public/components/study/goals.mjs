@@ -162,8 +162,10 @@ export function createGoalRail({ act, actions, doc }) {
   const count = h('span', { class: 'sg-count' });
   const status = h('span', { class: 'sg-status', role: 'status' });
   const compactBtn = control('Compact loop line', svgIcon('loop', 17), () => actions.toggleCompact());
+  const adaptiveBtn = control('Adaptive Brain dashboard', svgIcon('pulse', 17), () => actions.openAdaptiveDashboard?.());
+  adaptiveBtn.dataset.key = 'adaptive-dashboard';
   const themeBtn = control('Dark theme', svgIcon('moon', 17), () => actions.toggleTheme());
-  const toggles = h('div', { class: 'sg-tools' }, compactBtn, themeBtn,
+  const toggles = h('div', { class: 'sg-tools' }, adaptiveBtn, compactBtn, themeBtn,
     control('Workspace configuration (Ctrl+,)', icon('sliders', { size: 17 }), () => actions.openConfigModalFor(), 'Control+,'));
   const caption = h('span');
   const find = control('Find', svgIcon('search', 17), openSearch, 'Control+P');

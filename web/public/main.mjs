@@ -5,6 +5,7 @@ import { openChatModal } from './components/chat-modal.mjs';
 import { activeStepIndex, renderLoopPanel, stepLabel } from './components/loop-panel.mjs';
 import { openConfirmModal, openModal } from './components/modal.mjs';
 import { describeLoopActivity } from './lib/loop-activity.mjs';
+import { openAdaptiveDashboard as openAdaptiveDashboardModal } from './components/adaptive-dashboard.mjs';
 import { openBatchModal, openGateModal } from './components/batch-modal.mjs';
 import { openConfigModal } from './components/config-modal.mjs';
 import { createOnboarding } from './components/onboarding.mjs';
@@ -231,6 +232,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         pins: snap.pins ?? [],
         unseen: snap.unseen ?? [],
         worker: snap.worker ?? null,
+        adaptive: snap.adaptive ?? null,
         error: null,
       });
     } catch (err) {
@@ -600,6 +602,25 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       onOpenSession: (sid) => openChatModalForSession(sid),
       onAction: async (action) => {
         toast(`Batch ${action} completed`);
+        await Promise.all([loadSnapshot(), loadGoal()]);
+      },
+      onClose: () => {
+        if (activeModal === modal) activeModal = null;
+      },
+    });
+    activeModal = modal;
+    return modal;
+  };
+
+  const openAdaptiveDashboard = () => {
+    closeActiveModal();
+    store.setState({ paletteOpen: false, omniOpen: false });
+    const modal = openAdaptiveDashboardModal({
+      fetchJson: store.fetchJson,
+      call,
+      doc,
+      openModal: sheetModal(),
+      onMutate: async () => {
         await Promise.all([loadSnapshot(), loadGoal()]);
       },
       onClose: () => {
@@ -1399,6 +1420,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       toggleCollapsed,
       openSpawnForGoal: (goal, detail) => openSpawnForGoal(goal, detail),
       toggleRightPanel: () => toggleRightPanel(),
+      openAdaptiveDashboard: () => openAdaptiveDashboard(),
       openConfigModalFor: (section) => openConfigModalFor(section),
       openLoopSheet: (step) => openLoopSheet(step),
       closeSheet: () => closeActiveModal(),

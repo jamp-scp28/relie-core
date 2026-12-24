@@ -1,6 +1,7 @@
 import { listGoals } from '../../src/infra/db/goals.mjs';
 import { getSession, getTurns, listSessionIndex, listSessions } from '../../src/infra/db/sessions.mjs';
 import { getSessionOrigins } from '../../src/infra/db/provenance.mjs';
+import { ADAPTIVE_ROUTES } from './adaptive-routes.mjs';
 import { RETRO_ROUTES } from './retro-routes.mjs';
 
 function sendJson(res, status, data) {
@@ -202,6 +203,7 @@ const ROUTES = [
   ['POST', '/api/attachments/clipboard', ({ api }) => api.attachFromClipboard()],
   ['POST', '/api/attachments', ({ api, url, body }) => api.attach(url.searchParams.get('name') ?? '', body)],
 
+  ...ADAPTIVE_ROUTES,
   ...RETRO_ROUTES,
 ];
 
@@ -222,7 +224,7 @@ function matchRoute(method, pathname) {
  * Creates an async HTTP request handler for `/api/*` routes.
  * Mirrors every `/api` path and verb in `src/infra/api.mjs` plus read endpoints for sessions and goals.
  */
-export function createRoutes({ api, db, workspace } = {}) {
+export function createRoutes({ api, db, workspace, supervisor = null } = {}) {
   return async (req, res, url, body) => {
     const parsedUrl = typeof url === 'string' ? new URL(url, 'http://localhost') : url;
     const pathname = parsedUrl?.pathname ?? '';
@@ -237,7 +239,7 @@ export function createRoutes({ api, db, workspace } = {}) {
         sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
         return true;
       }
-      const result = await matched.handler({ api, db, workspace, req, res, url: parsedUrl, body }, matched.params);
+      const result = await matched.handler({ api, db, workspace, supervisor, req, res, url: parsedUrl, body }, matched.params);
       sendJson(res, 200, result);
       return true;
     } catch (err) {
