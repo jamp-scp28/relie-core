@@ -1,6 +1,7 @@
-import { spawn as nodeSpawn } from 'node:child_process';
+import { ChildProcess, spawn as nodeSpawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve as resolvePath } from 'node:path';
+import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { createAcpBackgroundTracker } from './acp-background.mjs';
 import { createAcpClient } from './acp-client.mjs';
@@ -401,6 +402,119 @@ function extractAssistantText(event) {
 }
 
 /**
+ * Writes `chunk` to a child stdin stream/stub and resolves once the transport accepts it,
+ * or rejects if stdin is missing/closed/destroyed, throws synchronously, emits an error,
+ * closes prematurely before the write callback completes, or passes an error to the write callback.
+ */
+function writePromptChunk(stdin, chunk) {
+  return new Promise((resolve, reject) => {
+    if (
+      !stdin ||
+      typeof stdin.write !== 'function' ||
+      stdin.destroyed ||
+      stdin.writableEnded ||
+      stdin.writableFinished ||
+      stdin.writable === false
+    ) {
+      reject(new Error('Child stdin is not writable'));
+      return;
+    }
+
+    let settled = false;
+    const cleanup = () => {
+      stdin.removeListener?.('error', onError);
+      stdin.removeListener?.('close', onClose);
+    };
+    const settle = (err = null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) reject(err);
+      else resolve();
+    };
+    const onError = (err) => {
+      settle(err || new Error('Child stdin write failed'));
+    };
+    const onClose = () => {
+      settle(new Error('Child stdin closed before prompt write completed'));
+    };
+
+    if (typeof stdin.listenerCount === 'function' && stdin.listenerCount('error') === 0) {
+      stdin.on?.('error', () => {});
+    }
+    stdin.once?.('error', onError);
+    stdin.once?.('close', onClose);
+
+    const writeFn = stdin.write;
+    const writeArity = writeFn.length;
+    try {
+      writeFn.call(stdin, chunk, (err) => {
+        settle(err || null);
+      });
+    } catch (err) {
+      settle(err || new Error('Child stdin write threw'));
+      return;
+    }
+
+    if (!settled && writeArity < 2) {
+      if (stdin instanceof Writable) {
+        setImmediate(() => settle(null));
+      } else {
+        process.nextTick(() => settle(null));
+      }
+    }
+  });
+}
+
+/**
+ * Confirms that a spawned child process started without a spawn error.
+ * Real Node `ChildProcess` instances wait for `'spawn'` (or reject immediately when `pid === undefined`);
+ * test EventEmitter doubles resolve on `nextTick` unless `'error'` fires first.
+ */
+function confirmChildSpawn(child) {
+  return new Promise((resolve, reject) => {
+    if (!child) {
+      reject(new Error('Child process was not created'));
+      return;
+    }
+    if (child instanceof ChildProcess && child.pid === undefined) {
+      let settled = false;
+      child.once?.('error', (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err || new Error('Child process failed to spawn'));
+      });
+      return;
+    }
+
+    let settled = false;
+    const cleanup = () => {
+      child.removeListener?.('spawn', onSpawn);
+      child.removeListener?.('error', onError);
+    };
+    const onSpawn = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err || new Error('Child process failed to spawn'));
+    };
+
+    child.once?.('spawn', onSpawn);
+    child.once?.('error', onError);
+
+    if (!(child instanceof ChildProcess)) {
+      process.nextTick(onSpawn);
+    }
+  });
+}
+
+/**
  * Creates a zero-dependency headless `claude` process runner backed by `relie.db`.
  * Supports `send`, `stop`, `getQueue`, and `removeQueueItem` per session.
  */
@@ -410,6 +524,7 @@ export function createRunner({
   spawn = nodeSpawn,
   env = process.env,
   onPermissionRequest = null,
+  onPromptDelivered = null,
   allowBypass = true,
   acpIdleTtlMs = null,
   acpBackgroundMaxMs = null,
@@ -494,6 +609,30 @@ export function createRunner({
       recordTurnAuthor(db, { turnId, author });
     }
     return turnId;
+  }
+
+  function createPromptDeliveryNotifier(id, opts, getTurnId) {
+    const handler =
+      opts && opts.onPromptDelivered !== undefined
+        ? (typeof opts.onPromptDelivered === 'function' ? opts.onPromptDelivered : null)
+        : (typeof onPromptDelivered === 'function' ? onPromptDelivered : null);
+    const state = opts?._deliveryState ?? { delivered: false };
+    const notify = () => {
+      if (state.delivered) return;
+      const turnId = getTurnId();
+      if (turnId == null) return;
+      state.delivered = true;
+      if (!handler) return;
+      try {
+        const out = handler({ sessionId: id, turnId });
+        if (out && typeof out.catch === 'function') {
+          out.catch(() => {});
+        }
+      } catch {
+        // Delivery observer errors must not disrupt an active turn after handoff.
+      }
+    };
+    return { state, hasHandler: Boolean(handler), notify };
   }
 
   function recordAcpAssistantTurn(id, rawText) {
@@ -992,9 +1131,11 @@ export function createRunner({
     }
 
     setStatus(db, id, 'running');
+    let userTurnId = opts._userTurnId ?? null;
     if (!opts._skipUserTurn) {
-      appendTurn(id, 'user', prompt, opts.author ?? null);
+      userTurnId = appendTurn(id, 'user', prompt, opts.author ?? null);
     }
+    const delivery = createPromptDeliveryNotifier(id, opts, () => userTurnId);
 
     const { cmd, args } = buildRunnerCommand(engine, { transport: 'acp', env, autoInstall: false, permissionMode });
     const mcpServers = readMcpServers(mcpConfig);
@@ -1100,6 +1241,7 @@ export function createRunner({
         appliedEffort: null,
         closed: false,
         stopped: false,
+        spawnFailed: false,
         suppressReplay: false,
         idleTimer: null,
         bgMaxTimer: null,
@@ -1135,6 +1277,11 @@ export function createRunner({
         return;
       }
       entry.acp = acp;
+      entry.spawnFailed = acp.child instanceof ChildProcess && acp.child.pid === undefined;
+      acp.child?.on?.('error', () => {
+        entry.spawnFailed = true;
+      });
+      acp.child?.stdin?.on?.('error', () => {});
       acpPool.set(id, entry);
       acp.exitPromise?.then?.(({ code, error }) => {
         entry.closed = true;
@@ -1390,6 +1537,12 @@ export function createRunner({
         );
         entry.appliedEffort = opts.effort;
       }
+      if (settled || state.stopped || entry.closed || entry.spawnFailed) {
+        if (!settled) {
+          finalize({ status: state.stopped ? 'idle' : 'error', code: state.stopped ? 0 : 1 });
+        }
+        return;
+      }
       persistActivity(
         updateActivityState(turnRef.currentActivity, {
           phase: 'thinking',
@@ -1398,7 +1551,51 @@ export function createRunner({
           logText: 'Prompt sent — waiting for agent…',
         }),
       );
-      await acp.prompt({ sessionId: acpSessionId, prompt: effectivePrompt });
+      const acpStdin = acp.child?.stdin;
+      if (
+        !acpStdin ||
+        typeof acpStdin.write !== 'function' ||
+        acpStdin.destroyed ||
+        acpStdin.writableEnded ||
+        acpStdin.writableFinished ||
+        acpStdin.writable === false
+      ) {
+        throw new Error('ACP stdin is not writable');
+      }
+
+      let promptWritePromise;
+      const promptPromise = acp.prompt({
+        sessionId: acpSessionId,
+        prompt: effectivePrompt,
+        writeChunk(stdin, chunk) {
+          promptWritePromise = writePromptChunk(stdin, chunk);
+        },
+      });
+      promptPromise.catch(() => {});
+
+      if (!promptWritePromise) {
+        await promptPromise;
+        throw new Error('ACP prompt was not written to transport');
+      }
+
+      let onChildErrorDuringWrite = null;
+      const childErrorPromise = new Promise((_, rejectChildErr) => {
+        onChildErrorDuringWrite = (err) =>
+          rejectChildErr(err || new Error('ACP process error during prompt write'));
+        acp.child?.once?.('error', onChildErrorDuringWrite);
+      });
+      try {
+        await Promise.race([promptWritePromise, childErrorPromise]);
+      } finally {
+        if (onChildErrorDuringWrite) {
+          acp.child?.removeListener?.('error', onChildErrorDuringWrite);
+        }
+      }
+
+      if (!entry.spawnFailed && !state.stopped) {
+        delivery.notify();
+      }
+      await promptPromise;
       finalize({ status: 'idle', code: 0 });
     })().catch((err) => {
       finalize({ status: 'error', code: 1, errorText: err?.message ?? String(err) });
@@ -1495,9 +1692,11 @@ export function createRunner({
     });
 
     setStatus(db, id, 'running');
+    let userTurnId = opts._userTurnId ?? null;
     if (!opts._skipUserTurn) {
-      appendTurn(id, 'user', prompt, opts.author ?? null);
+      userTurnId = appendTurn(id, 'user', prompt, opts.author ?? null);
     }
+    const delivery = createPromptDeliveryNotifier(id, opts, () => userTurnId);
 
     const childEnv = cleanChildEnv(env);
     childEnv.RELIE_SESSION_ID = id;
@@ -1517,6 +1716,9 @@ export function createRunner({
     let child;
     try {
       child = spawn(cmd, args, spawnOpts);
+      if (!child) {
+        throw new Error('spawn returned no child process');
+      }
     } catch (err) {
       clearActivity(workspace, id);
       appendTurn(id, 'assistant', `[error] Failed to start ${cmd}: ${err?.message ?? err}`, 'system');
@@ -1525,6 +1727,12 @@ export function createRunner({
       drainNext(id);
       return;
     }
+
+    let spawnFailed = child instanceof ChildProcess && child.pid === undefined;
+    child.on?.('error', () => {
+      spawnFailed = true;
+    });
+    child.stdin?.on?.('error', () => {});
 
     const state = { child, stopped: false };
     active.set(id, state);
@@ -1570,28 +1778,77 @@ export function createRunner({
 
     const writeStdinLine = (payload) => {
       if (settled || stdinEnded || state.stopped) return;
-      child.stdin?.write?.(`${JSON.stringify(payload)}\n`);
+      try {
+        child.stdin?.write?.(`${JSON.stringify(payload)}\n`);
+      } catch {
+        // Ignore control write errors after shutdown.
+      }
     };
 
     const endStdin = () => {
-      if (stdinEnded) return;
+      if (stdinEnded) return null;
       stdinEnded = true;
-      child.stdin?.end?.();
+      try {
+        child.stdin?.end?.();
+        return null;
+      } catch (err) {
+        return err || new Error('Failed to end child stdin');
+      }
     };
 
+    const spawnUndefinedStdin = engine !== 'agy' && child.stdin === undefined;
+    const spawnConfirmPromise = confirmChildSpawn(child);
+    let promptWritePromise;
     if (engine === 'agy') {
-      endStdin();
+      const endErr = endStdin();
+      promptWritePromise = endErr ? Promise.reject(endErr) : Promise.resolve();
     } else if (engine === 'codex') {
-      if (!settled && !stdinEnded && !state.stopped) {
-        child.stdin?.write?.(String(effectivePrompt));
+      if (spawnFailed || settled || stdinEnded || state.stopped) {
+        endStdin();
+        promptWritePromise = Promise.reject(new Error('Codex stdin is not available'));
+      } else {
+        const rawWrite = writePromptChunk(child.stdin, String(effectivePrompt));
+        const endErr = endStdin();
+        if (endErr) {
+          rawWrite.catch(() => {});
+          promptWritePromise = Promise.reject(endErr);
+        } else {
+          promptWritePromise = rawWrite;
+        }
       }
-      endStdin();
+    } else if (spawnFailed || settled || stdinEnded || state.stopped) {
+      promptWritePromise = Promise.reject(new Error('CLI stdin is not available'));
     } else {
-      writeStdinLine({
-        type: 'user',
-        message: { role: 'user', content: effectivePrompt },
-      });
+      promptWritePromise = writePromptChunk(
+        child.stdin,
+        `${JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: effectivePrompt },
+        })}\n`,
+      );
     }
+
+    let abortedForRetry = false;
+    let handoffSettled = false;
+    const handoffPromise = Promise.all([spawnConfirmPromise, promptWritePromise]).then(
+      () => {
+        handoffSettled = true;
+        if (!spawnFailed && !state.stopped && !abortedForRetry) {
+          delivery.notify();
+        }
+      },
+      (handoffErr) => {
+        handoffSettled = true;
+        if (!settled && !spawnFailed && !state.stopped && !spawnUndefinedStdin) {
+          try {
+            child.kill?.('SIGTERM');
+          } catch {
+            // Ignore kill errors.
+          }
+          finish(null, null, handoffErr);
+        }
+      },
+    );
 
     const permHandler = typeof opts.onPermissionRequest === 'function'
       ? opts.onPermissionRequest
@@ -1958,6 +2215,7 @@ export function createRunner({
         !isBypassPermissionMode(permissionMode) &&
         /--mode auto is not available/i.test(`${stderrBuf}\n${resultError}`);
       if (shouldRetryAgyBypass) {
+        abortedForRetry = true;
         runTurn(
           id,
           prompt,
@@ -1967,6 +2225,8 @@ export function createRunner({
             cliId: currentCliId,
             _agyBypassRetry: true,
             _skipUserTurn: true,
+            _userTurnId: userTurnId,
+            _deliveryState: delivery.state,
           },
           resolve,
           reject,
@@ -2001,14 +2261,22 @@ export function createRunner({
       }
 
       setStatus(db, id, finalStatus);
-      resolve({
+      const resultPayload = {
         status: finalStatus,
         code: code ?? 0,
         signal: signal ?? null,
         cliId: currentCliId,
         stopped: state.stopped,
         backgroundAgents: 0,
-      });
+      };
+      if (!handoffSettled && delivery.hasHandler && !err && !spawnFailed && !state.stopped) {
+        handoffPromise.finally(() => {
+          resolve(resultPayload);
+          drainNext(id);
+        });
+        return;
+      }
+      resolve(resultPayload);
       // stop() already clears any previously queued prompts, so anything left in
       // the queue here was enqueued after stop() (e.g. an immediate redirect).
       drainNext(id);
@@ -2030,7 +2298,14 @@ export function createRunner({
     if (!q || q.length === 0) return;
     const next = q.shift();
     if (q.length === 0) queues.delete(id);
-    runTurn(id, next.prompt, next.opts, next.resolve, next.reject);
+    // A preceding write may have succeeded or failed while this message waited.
+    try {
+      const refreshed = next.opts.refreshQueuedTurn?.();
+      runTurn(id, next.prompt, refreshed ? { ...next.opts, ...refreshed } : next.opts, next.resolve, next.reject);
+    } catch (err) {
+      next.reject(err);
+      queueMicrotask(() => drainNext(id));
+    }
   }
 
   function send(id, prompt, opts = {}) {

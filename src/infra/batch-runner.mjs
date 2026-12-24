@@ -3,6 +3,7 @@
  * Manages wave scheduling, concurrency, optional git worktree isolation,
  * cancel/resolve/merge, and batch reviews/fix waves backed by `relie.db`.
  */
+import { prepareBrainDelivery } from '../app/brain.mjs';
 import { withPlan } from '../app/batch-draft.mjs';
 import { planFromTurns } from '../domain/batch-plan.mjs';
 import { acceptanceSnapshot, evidencePasses, reviewInstructions, taskContext } from '../domain/batch-acceptance.mjs';
@@ -95,7 +96,7 @@ function isMergeTask(task) {
  * task's work. Retrying on the same engine fails the same way, so these need another engine.
  */
 const PROVIDER_ERROR_RE =
-  /\b(?:402|429)\b|insufficient[_\s-]*(?:balance|credit|quota|funds)|out of (?:usage )?credits|usage limit|hit your [\w\s-]*limit|rate[_\s-]*limit|quota exceeded|exceeded your (?:current )?quota|credit balance is too low/i;
+  /\b(?:402|429)\b|insufficient[_\s-]*(?:balance|credit|quota|funds)|out of (?:usage )?credits|usage limit|hit your [\w\s-]*limit|rate[_\s-]*limit|quota (?:exceeded|reached)|exceeded your (?:current )?quota|credit balance is too low/i;
 
 /** True when a task error looks like a provider failure (credit, usage or rate limit). */
 export function isProviderError(text) {
@@ -654,7 +655,8 @@ export function createBatchRunner({
       ? `\n\nCommit policy: commit your finished changes on your task branch (do not merge into ${batch.baseBranch || 'base'} or push).`
       : '';
     const prompt = task.extraContext ? `${task.prompt}\n\n${task.extraContext}` : task.prompt;
-    const taskNote = `${handoffNote}${commitPolicy}\n\n${BACKGROUND_PROCESS_TIMEOUT_RULE}`;
+    const brain = prepareBrainDelivery(db, { sessionId, prompt: task.prompt, goalId: batch.goalId });
+    const taskNote = `${brain.block ? '\n\n' + brain.block : ''}${handoffNote}${commitPolicy}\n\n${BACKGROUND_PROCESS_TIMEOUT_RULE}`;
 
     const prepare =
       task.wave > 1 &&
@@ -673,6 +675,7 @@ export function createBatchRunner({
           ...(cwd ? { cwd } : {}),
           ...(batch.repoRoot ? { repoRoot: batch.repoRoot } : {}),
           ...(effectiveModel ? { model: effectiveModel } : {}),
+          onPromptDelivered: brain.onPromptDelivered,
           ...(taskNote ? { note: taskNote } : {}),
           dirs,
           author: 'system',
@@ -682,6 +685,13 @@ export function createBatchRunner({
         const current = db.prepare('SELECT status FROM batch_tasks WHERE id = ?1').get(task.id);
         if (!current || current.status === 'cancelled') return;
 
+        // Some providers emit an idle exit with only a quota notice.
+        if (res?.status === 'idle' && !res.stopped) {
+          const reply = getTurns(db, sessionId).filter(t => t.role === 'assistant').at(-1)?.text ?? '';
+          if (/^\s*(?:⚠\uFE0F?\s*)?Individual quota reached\.\s*Please upgrade your subscription/i.test(reply)) {
+            res = { ...res, status: 'error' };
+          }
+        }
         if (res?.stopped) {
           db.prepare("UPDATE batch_tasks SET status = 'cancelled', updated_at = ?1 WHERE id = ?2").run(doneAt, task.id);
         } else if (res?.status === 'idle' && isResolverTask(task)) {
@@ -2114,8 +2124,9 @@ export function createBatchRunner({
       REVIEW_RESULT_RULE,
     ].join('\n');
 
+    const brain = prepareBrainDelivery(db, { sessionId, prompt, goalId: batch.goalId });
     const completion = Promise.resolve()
-      .then(() => runner.send(sessionId, prompt, { ...(cwd ? { cwd } : {}), ...(model ? { model } : {}), author: 'system' }))
+      .then(() => runner.send(sessionId, prompt, { note: brain.block ? '\n\n' + brain.block : '', onPromptDelivered: brain.onPromptDelivered, ...(cwd ? { cwd } : {}), ...(model ? { model } : {}), author: 'system' }))
       .then((runRes) => {
         const turns = getTurns(db, sessionId);
         const summary = turns.filter((t) => t.role === 'assistant').pop()?.text ?? '';

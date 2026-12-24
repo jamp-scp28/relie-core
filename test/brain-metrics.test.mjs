@@ -5,6 +5,7 @@ import { describe, it } from 'node:test';
 import { handleBrain } from '../src/api/cli/brain-commands.mjs';
 import {
   assembleBrainForTurn,
+  prepareBrainDelivery,
   captureCorrectionIfNeeded,
   checkBrainGatesForTool,
   ensureCollapsedOnce,
@@ -399,6 +400,33 @@ describe('brain stats CLI output', () => {
       db.close();
     }
   });
+});
+
+it('failed attempts do not advance delivery cadence, duplicate callbacks count once', () => {
+  const db = createFixture();
+  try {
+    const sessionId = 'retry';
+    createSession(db, {id: sessionId, title:'Retry', engine:'claude'});
+    const prepare = () => prepareBrainDelivery(db, {sessionId, prompt:'audit checks'});
+    const attempt = () => db.prepare("INSERT INTO turns(session_id,role,text,created_at) VALUES (?, 'user', 'audit checks', 'now')").run(sessionId).lastInsertRowid;
+    const failed = prepare();
+    attempt();
+    const retry = prepare();
+    assert.equal(retry.turnNumber, 1);
+    assert.deepEqual(retry.injectedIds, failed.injectedIds);
+    assert.ok(retry.injectedIds.length >= 2);
+    const turnId = attempt();
+    retry.onPromptDelivered({sessionId, turnId});
+    retry.onPromptDelivered({sessionId, turnId});
+    assert.equal(prepare().turnNumber, 2);
+    assert.equal(db.prepare('SELECT count(*) n FROM brain_turn_metrics').get().n, 1);
+    assert.equal(db.prepare('SELECT count(*) n FROM brain_injections WHERE turn_id=?').get(turnId).n, retry.injectedIds.length);
+    const constrained = prepareBrainDelivery(db, {sessionId, prompt:'audit checks', isCorrection:true, tokenBudget:1});
+    const limitedTurn = attempt();
+    constrained.onPromptDelivered({sessionId, turnId:limitedTurn});
+    const {omitted_checks_json} = db.prepare('SELECT omitted_checks_json FROM brain_turn_deliveries WHERE turn_id=?').get(limitedTurn);
+    assert.equal(JSON.parse(omitted_checks_json).filter(x => x.reason === 'token_budget').length, 2);
+  } finally { db.close(); }
 });
 
 describe('brain/app wiring: extractUserIntent, turnNumber cadence, isCorrection, ensureGitChecks, legacy fingerprint, RELIE_SESSION_ID scope', () => {

@@ -282,7 +282,9 @@ describe('permission mode resolution', () => {
 
 describe('createRunner', () => {
   it('spawns claude with stdio pipe, stream-json stdin prompt, cleanChildEnv, and --resume/--model/--add-dir', async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'runner-delivery-'));
     const db = createFixture();
+    try {
     createSession(db, { id: 's1', title: 'Test', engine: 'claude' });
     setCliId(db, 's1', 'cli-prev');
     db.prepare('UPDATE sessions SET dirs = ?2, model = ?3 WHERE id = ?1').run(
@@ -294,7 +296,7 @@ describe('createRunner', () => {
     const { spawn, calls, children } = makeFakeSpawn();
     const runner = createRunner({
       db,
-      workspace: 'C:\\workspace',
+      workspace: workspace,
       spawn,
       env: {
         PATH: 'C:\\Windows\\System32',
@@ -327,7 +329,7 @@ describe('createRunner', () => {
       '--disallowedTools',
       CLAUDE_DISALLOWED_TOOLS.join(','),
       '--settings',
-      buildClaudeSettings({ workspace: 'C:\\workspace', sessionId: 's1' }),
+      buildClaudeSettings({ workspace: workspace, sessionId: 's1' }),
       '--append-system-prompt',
       CLAUDE_EFFICIENCY_SYSTEM_PROMPT,
       '--resume',
@@ -348,7 +350,7 @@ describe('createRunner', () => {
     assert.equal(getTurns(db, 's1')[0].text, 'Inspect logs');
     assert.equal(calls[0].opts.shell, false);
     assert.equal(calls[0].opts.windowsHide, false);
-    assert.equal(calls[0].opts.cwd, 'C:\\workspace');
+    assert.equal(calls[0].opts.cwd, workspace);
     assert.equal(calls[0].opts.env.CLAUDECODE, undefined);
     assert.equal(calls[0].opts.env.CLAUDE_CODE_ENTRYPOINT, undefined);
     assert.equal(calls[0].opts.env.ENABLE_CLAUDEAI_MCP_SERVERS, undefined);
@@ -361,6 +363,7 @@ describe('createRunner', () => {
     assert.equal(children[0].stdin.writableEnded, true);
     assert.equal(res.status, 'idle');
     assert.equal(getSession(db, 's1').status, 'idle');
+    } finally { db.close(); rmSync(workspace, {recursive:true, force:true}); }
   });
 
   it('parses chunked NDJSON to call setCliId, addTurn, and setStatus without duplicating result', async () => {

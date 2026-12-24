@@ -8,7 +8,8 @@
  *      scope  : global | project | repo | goal | loop | step
  *  - `brain_items_fts`: SQLite FTS5 virtual table (lemmatized via wink-nlp) for <5ms BM25 lookup
  *  - `brain_cases`: turn-N+1 correction inbox (strictly local, never exported)
- *  - `brain_injections`: per-session injection telemetry & once-per-session dedup
+ *  - `brain_injections`: per-session, per-turn injection telemetry & dedup
+ *  - `brain_turn_deliveries`: per-session, per-turn delivery & cadence tracking
  *  - `brain_turn_metrics`: per-turn token instrumentation by context source
  *  - `brain_gate_log`: per-tool gate evaluation telemetry (allowed & blocked)
  *  - `brain_meta`: migration & state metadata
@@ -52,6 +53,52 @@ function normalizeOptionalInt(value, label) {
     throw new Error(`Brain ${label} must be an integer`);
   }
   return num;
+}
+
+function normalizeDeliveryTurnId(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value) || value <= 0) return null;
+    return value;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isSafeInteger(num) && num > 0) return num;
+    }
+    if (/^-\d+$/.test(trimmed) || trimmed === '0') return null;
+    return trimmed;
+  }
+  return null;
+}
+
+function normalizeDeliveryTurnNumber(value) {
+  if (value === null || value === undefined || value === '' || value === 0 || value === '0') {
+    return null;
+  }
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isInteger(num) || num <= 0) {
+    throw new Error('Brain turnNumber must be a positive integer');
+  }
+  return num;
+}
+
+function withSavepoint(db, name, fn) {
+  db.exec(`SAVEPOINT ${name}`);
+  try {
+    const result = fn();
+    db.exec(`RELEASE SAVEPOINT ${name}`);
+    return result;
+  } catch (err) {
+    try {
+      db.exec(`ROLLBACK TO SAVEPOINT ${name}; RELEASE SAVEPOINT ${name}`);
+    } catch {
+      // Ignore rollback errors if savepoint is no longer active.
+    }
+    throw err;
+  }
 }
 
 function normalizeKind(raw) {
@@ -250,11 +297,24 @@ export function ensureBrainSchema(db) {
       score REAL NOT NULL DEFAULT 0,
       trigger_reason TEXT NOT NULL DEFAULT '',
       token_est INTEGER NOT NULL DEFAULT 0,
+      turn_number INTEGER,
       created_at TEXT NOT NULL
     );
 
     CREATE INDEX IF NOT EXISTS brain_injections_session
       ON brain_injections(session_id, item_id);
+
+    CREATE TABLE IF NOT EXISTS brain_turn_deliveries (
+      session_id TEXT NOT NULL,
+      turn_id INTEGER NOT NULL,
+      turn_number INTEGER NOT NULL,
+      omitted_checks_json TEXT,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (session_id, turn_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS brain_turn_deliveries_session
+      ON brain_turn_deliveries(session_id, turn_number DESC);
 
     CREATE TABLE IF NOT EXISTS brain_turn_metrics (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -289,6 +349,29 @@ export function ensureBrainSchema(db) {
       value TEXT NOT NULL
     );
   `);
+
+  // Non-destructive upgrades for existing databases: preserve all historical rows.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('brain_turn_deliveries') WHERE name='omitted_checks_json'").get()) {
+    db.exec('ALTER TABLE brain_turn_deliveries ADD COLUMN omitted_checks_json TEXT');
+  }
+  const injectionCols = db.prepare("SELECT name FROM pragma_table_info('brain_injections')").all();
+  if (!injectionCols.some((c) => c.name === 'turn_number')) {
+    db.exec('ALTER TABLE brain_injections ADD COLUMN turn_number INTEGER');
+  }
+  try {
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS brain_injections_session_turn_item
+        ON brain_injections(session_id, turn_id, item_id)
+        WHERE turn_id IS NOT NULL;
+    `);
+  } catch {
+    // Existing DB already contains duplicate non-null (session_id, turn_id, item_id) rows;
+    // keep historical rows intact and add a non-unique index for transactional dedup lookups.
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS brain_injections_session_turn_lookup
+        ON brain_injections(session_id, turn_id, item_id);
+    `);
+  }
 
   // FTS5 virtual table for fast BM25 search over lemmatized text.
   try {
@@ -675,8 +758,16 @@ export function deleteBrainCase(db, id) {
 }
 
 export function recordBrainInjections(db, { sessionId, turnId = null, items = [], now = new Date().toISOString() } = {}) {
-  if (!sessionId || !Array.isArray(items) || items.length === 0) return;
+  const sid = normalizeOptional(sessionId == null ? null : String(sessionId));
+  if (!sid || !Array.isArray(items) || items.length === 0) return;
   ensureBrainSchema(db);
+  const cleanTurnId = normalizeDeliveryTurnId(turnId);
+  const exists =
+    cleanTurnId === null
+      ? null
+      : db.prepare(
+          'SELECT 1 FROM brain_injections WHERE session_id = ?1 AND turn_id = ?2 AND item_id = ?3 LIMIT 1',
+        );
   const insert = db.prepare(
     `INSERT INTO brain_injections (session_id, turn_id, item_id, score, trigger_reason, token_est, created_at)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
@@ -687,9 +778,10 @@ export function recordBrainInjections(db, { sessionId, turnId = null, items = []
   for (const item of items) {
     const itemId = Number(item.id);
     if (!Number.isInteger(itemId)) continue;
+    if (exists && exists.get(sid, cleanTurnId, itemId)) continue;
     insert.run(
-      String(sessionId),
-      turnId == null ? null : Number(turnId),
+      sid,
+      cleanTurnId,
       itemId,
       Number(item.score ?? 0),
       String(item.triggerReason ?? ''),
@@ -698,6 +790,161 @@ export function recordBrainInjections(db, { sessionId, turnId = null, items = []
     );
     bump.run(itemId, now);
   }
+}
+
+/**
+ * Atomically and idempotently records a successfully delivered turn's Brain injections,
+ * item usage increments (`use_count`, `last_used_at`), and session turn cadence
+ * (`brain_turn_deliveries` + `brain_meta` `session_turn_count:<sessionId>`).
+ *
+ * Keyed by `(sessionId, turnId, itemId)` so duplicate delivery callbacks and retries on the
+ * same turn never insert duplicate rows or double-increment usage/cadence, while historical
+ * rows (including `turn_id IS NULL` rows and earlier refresh turns in the same session) are preserved.
+ */
+export function recordBrainDelivery(
+  db,
+  { sessionId, turnId = null, items = [], turnNumber = null, omittedChecks = [], now = new Date().toISOString() } = {},
+) {
+  const sid = normalizeOptional(sessionId == null ? null : String(sessionId));
+  const cleanTurnId = normalizeDeliveryTurnId(turnId);
+  const explicitTurnNumber = normalizeDeliveryTurnNumber(turnNumber);
+  if (!sid || cleanTurnId === null) {
+    return {
+      recorded: false,
+      turnRecorded: false,
+      sessionId: sid,
+      turnId: cleanTurnId,
+      turnNumber: null,
+      sessionTurnCount: 0,
+      insertedCount: 0,
+      duplicateCount: 0,
+      insertedItemIds: [],
+    };
+  }
+
+  const normalizedItems = [];
+  if (Array.isArray(items)) {
+    for (const entry of items) {
+      const rawObj = typeof entry === 'object' && entry !== null ? entry : { id: entry };
+      const itemId = Number(rawObj.id ?? rawObj.itemId ?? rawObj.item_id);
+      if (!Number.isInteger(itemId) || itemId <= 0) continue;
+      const score = Number.isFinite(Number(rawObj.score)) ? Number(rawObj.score) : 0;
+      const triggerReason = String(rawObj.triggerReason ?? rawObj.trigger_reason ?? '');
+      const tokenEst = Number.isFinite(Number(rawObj.tokenEst ?? rawObj.token_est))
+        ? Math.max(0, Math.trunc(Number(rawObj.tokenEst ?? rawObj.token_est)))
+        : 0;
+      normalizedItems.push({ itemId, score, triggerReason, tokenEst });
+    }
+  }
+
+  ensureBrainSchema(db);
+
+  return withSavepoint(db, 'brain_delivery', () => {
+    const metaKey = `session_turn_count:${sid}`;
+    const metaRow = db.prepare('SELECT value FROM brain_meta WHERE key = ?1').get(metaKey);
+    const metaCount =
+      Number.isFinite(Number(metaRow?.value)) && Number(metaRow?.value) > 0
+        ? Math.floor(Number(metaRow.value))
+        : 0;
+    const maxDeliveryRow = db
+      .prepare(
+        'SELECT COALESCE(MAX(turn_number), 0) AS max_turn FROM brain_turn_deliveries WHERE session_id = ?1',
+      )
+      .get(sid);
+    const maxInjRow = db
+      .prepare(
+        'SELECT COALESCE(MAX(turn_number), 0) AS max_turn FROM brain_injections WHERE session_id = ?1',
+      )
+      .get(sid);
+    const priorCount = Math.max(
+      metaCount,
+      Math.max(0, Math.trunc(Number(maxDeliveryRow?.max_turn ?? 0))),
+      Math.max(0, Math.trunc(Number(maxInjRow?.max_turn ?? 0))),
+    );
+
+    const existingDelivery = db
+      .prepare('SELECT turn_number FROM brain_turn_deliveries WHERE session_id = ?1 AND turn_id = ?2')
+      .get(sid, cleanTurnId);
+
+    let turnRecorded = false;
+    let effectiveTurnNumber;
+
+    if (existingDelivery) {
+      effectiveTurnNumber = Number(existingDelivery.turn_number);
+    } else {
+      const legacyTurnRow = db
+        .prepare('SELECT turn_number FROM brain_injections WHERE session_id = ?1 AND turn_id = ?2 LIMIT 1')
+        .get(sid, cleanTurnId);
+      if (legacyTurnRow) {
+        effectiveTurnNumber =
+          explicitTurnNumber ??
+          (legacyTurnRow.turn_number != null && Number(legacyTurnRow.turn_number) > 0
+            ? Math.trunc(Number(legacyTurnRow.turn_number))
+            : Math.max(1, priorCount));
+      } else {
+        turnRecorded = true;
+        effectiveTurnNumber = explicitTurnNumber ?? priorCount + 1;
+      }
+      db.prepare(
+        `INSERT INTO brain_turn_deliveries (session_id, turn_id, turn_number, created_at, omitted_checks_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)`,
+      ).run(sid, cleanTurnId, effectiveTurnNumber, now, omittedChecks.length ? JSON.stringify(omittedChecks) : null);
+    }
+
+    const sessionTurnCount = Math.max(priorCount, effectiveTurnNumber);
+    db.prepare(
+      `INSERT INTO brain_meta (key, value) VALUES (?1, ?2)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(metaKey, String(sessionTurnCount));
+
+    const existsStmt = db.prepare(
+      'SELECT 1 FROM brain_injections WHERE session_id = ?1 AND turn_id = ?2 AND item_id = ?3 LIMIT 1',
+    );
+    const insertStmt = db.prepare(
+      `INSERT INTO brain_injections (
+         session_id, turn_id, item_id, score, trigger_reason, token_est, turn_number, created_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+    );
+    const bumpStmt = db.prepare(
+      'UPDATE brain_items SET use_count = use_count + 1, last_used_at = ?2 WHERE id = ?1',
+    );
+
+    let insertedCount = 0;
+    let duplicateCount = 0;
+    const insertedItemIds = [];
+
+    for (const item of normalizedItems) {
+      if (existsStmt.get(sid, cleanTurnId, item.itemId)) {
+        duplicateCount += 1;
+        continue;
+      }
+      insertStmt.run(
+        sid,
+        cleanTurnId,
+        item.itemId,
+        item.score,
+        item.triggerReason,
+        item.tokenEst,
+        effectiveTurnNumber,
+        now,
+      );
+      bumpStmt.run(item.itemId, now);
+      insertedCount += 1;
+      insertedItemIds.push(item.itemId);
+    }
+
+    return {
+      recorded: true,
+      turnRecorded,
+      sessionId: sid,
+      turnId: cleanTurnId,
+      turnNumber: effectiveTurnNumber,
+      sessionTurnCount,
+      insertedCount,
+      duplicateCount,
+      insertedItemIds,
+    };
+  });
 }
 
 export function listSessionInjectedIds(db, sessionId) {

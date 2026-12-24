@@ -914,7 +914,10 @@ describe('app/worker loop batches', () => {
         db,
         workspace: ws,
         once: true,
-        runner: makeFakeRunner({ delayMs: 5 }),
+        runner: makeFakeRunner({ delayMs: 5, onSend({id, prompt}) {
+          if (prompt.startsWith('Review batch')) addTurn(db, {session:id, role:'assistant',
+            text:'[T1] PASS - observed expected a.mjs output\nRESULT: APPROVE'});
+        }}),
         whenIdleOpts: { pollMs: 5, settleMs: 15 },
         stdout: { write: (s) => logs.push(s) },
       });

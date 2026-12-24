@@ -23,7 +23,8 @@ function makeTurnInsertingRunner(db) {
   return {
     sent,
     send: async (id, prompt, opts = {}) => {
-      addTurn(db, { session: id, role: 'user', text: prompt });
+      const turnId = addTurn(db, { session: id, role: 'user', text: prompt });
+      opts.onPromptDelivered?.({ sessionId: id, turnId });
       sent.push({ id, prompt, opts });
       return { status: 'idle' };
     },
