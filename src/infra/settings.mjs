@@ -60,10 +60,60 @@ export function normalizeReviewCardMode(value) {
   return REVIEW_CARD_MODES.includes(v) ? v : null;
 }
 
-/** Reads `reviewCards` from `<workspace>/settings.json` (default `auto`). */
+/**
+ * Reads `reviewCards` from `<workspace>/settings.json` (default `auto`).
+ */
 export function readReviewCardMode(workspace) {
   const raw = readWorkspaceSettings(workspace).reviewCards;
   return (raw == null ? null : normalizeReviewCardMode(raw)) ?? DEFAULT_REVIEW_CARD_MODE;
+}
+
+/**
+ * Normalizes and deduplicates a list of approved desk apps by `app` id.
+ * Entries are kept as `{ app, displayName, addedAt }` and never added automatically.
+ */
+function normalizeDeskApprovedApps(apps, { fillAddedAt = false } = {}) {
+  if (!Array.isArray(apps)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const entry of apps) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const app = typeof entry.app === 'string' ? entry.app.trim() : '';
+    if (!app) continue;
+    const key = app.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const displayName =
+      typeof entry.displayName === 'string' && entry.displayName.trim()
+        ? entry.displayName.trim()
+        : app;
+    const rawAddedAt = typeof entry.addedAt === 'string' ? entry.addedAt.trim() : '';
+    const addedAt = rawAddedAt || (fillAddedAt ? new Date().toISOString() : '');
+    out.push({ app, displayName, addedAt });
+  }
+  return out;
+}
+
+/**
+ * Reads `deskApprovedApps` from `<workspace>/settings.json`.
+ * Returns deduped `[{ app, displayName, addedAt }]` kept as "always".
+ */
+export function readDeskApprovedApps(workspace) {
+  const raw = readWorkspaceSettings(workspace).deskApprovedApps;
+  return normalizeDeskApprovedApps(raw, { fillAddedAt: false });
+}
+
+/**
+ * Persists `deskApprovedApps` to `<workspace>/settings.json` (deduped by `app` id),
+ * preserving all unrelated settings. Only call in response to an explicit user action.
+ */
+export function writeDeskApprovedApps(workspace, apps) {
+  if (!Array.isArray(apps)) {
+    throw new TypeError('deskApprovedApps must be an array');
+  }
+  const normalized = normalizeDeskApprovedApps(apps, { fillAddedAt: true });
+  writeWorkspaceSettings(workspace, { deskApprovedApps: normalized });
+  return normalized;
 }
 
 export const WORKER_PERMISSION_MODES = Object.freeze([
