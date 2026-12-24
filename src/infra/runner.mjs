@@ -14,7 +14,10 @@ import {
 } from './codex-config.mjs';
 import { readMcpServers, resolveMcpConfigPath } from './mcp-config.mjs';
 import { cleanChildEnv, RELIE_BIN } from '../app/windows.mjs';
+import { recordAttempt } from '../app/adaptive-brain.mjs';
+import { checkpointTask } from '../app/recovery.mjs';
 import { normalizeEngineId } from '../domain/engines.mjs';
+import { setPersistedCooldown } from './db/usage.mjs';
 import {
   clearActivity,
   createInitialActivity,
@@ -536,6 +539,118 @@ export function createRunner({
   const queues = new Map();
   /** @type {Map<string, { cliId: string, contextTokens: number, updatedAt: number }>} */
   const lastContextBySession = new Map();
+  /** @type {Map<string, object>} */
+  const nextTurnOptionsBySession = new Map();
+
+  const RATE_LIMIT_RE = /\b(rate[_\s-]?limit|429|quota[_\s-]?exceeded|too many requests|exhausted|usage limit)\b/i;
+
+  function safeRecordTurnMetric({
+    id,
+    opts = {},
+    engine,
+    model = null,
+    effort = null,
+    outcome = 'pending',
+    durationMs = 0,
+    usage = null,
+    receipt = null,
+    errorText = null,
+  }) {
+    try {
+      recordAttempt(db, {
+        sessionId: id,
+        taskId: opts.taskId ?? null,
+        attemptId: opts.attemptId ?? null,
+        role: opts.role ?? null,
+        difficulty: opts.difficulty ?? null,
+        engine,
+        model: receipt?.effective?.model ?? model ?? null,
+        effort: receipt?.effective?.effort ?? effort ?? null,
+        pool: opts.pool ?? null,
+        providerAccount: opts.providerAccount ?? opts.accountId ?? 'default',
+        outcome,
+        accepted: null,
+        durationMs: Math.max(0, Math.round(durationMs)),
+        retryCount: Number.isFinite(Number(opts.retryCount)) ? Number(opts.retryCount) : 0,
+        costUsd: usage?.costUsd ?? null,
+        inputTokens: usage?.inputTokens ?? 0,
+        outputTokens: usage?.outputTokens ?? 0,
+        decisionId: opts.decisionId ?? null,
+        evidence: errorText ? { error: String(errorText).slice(0, 500) } : undefined,
+      });
+    } catch {
+      // Non-fatal: legacy fixtures or closed DBs may not have brain_turn_metrics.
+    }
+  }
+
+  function safeCheckpointOnInterrupt({ id, opts = {}, engine, model = null, reason = 'interrupted', errorText = null, contextTokens = 0 }) {
+    const info = {
+      sessionId: id,
+      engine,
+      model,
+      reason,
+      error: errorText || null,
+      contextTokens,
+      at: new Date().toISOString(),
+    };
+    if (typeof opts.onContextCheckpoint === 'function') {
+      try {
+        opts.onContextCheckpoint(info);
+      } catch {
+        // Best-effort callback.
+      }
+    }
+    if (opts.batchId != null && opts.taskId != null) {
+      try {
+        checkpointTask(db, {
+          batchId: opts.batchId,
+          taskId: opts.taskId,
+          sessionId: id,
+          reason,
+          route: { engine, model },
+          summary: errorText ? `Interrupted: ${String(errorText).slice(0, 240)}` : `Interrupted (${reason})`,
+          error: errorText || null,
+        });
+      } catch {
+        // Non-fatal: checkpointing is best-effort during runner teardown.
+      }
+    }
+  }
+
+  function safeRecordRateLimitCooldown({ opts = {}, engine, errorText = '' }) {
+    if (!errorText || !RATE_LIMIT_RE.test(errorText)) return;
+    try {
+      setPersistedCooldown(db, {
+        engine,
+        accountId: opts.providerAccount ?? opts.accountId ?? null,
+        pool: opts.pool ?? null,
+        reason: 'rate_limit',
+        durationMs: Number.isFinite(Number(opts.cooldownMs)) ? Number(opts.cooldownMs) : 5 * 60 * 1000,
+      });
+    } catch {
+      // Non-fatal: usage_cooldowns table may not exist in minimal fixtures.
+    }
+  }
+
+  function consumeNextTurnOptions(id, opts = {}) {
+    const pending = nextTurnOptionsBySession.get(id);
+    if (!pending) return opts;
+    nextTurnOptionsBySession.delete(id);
+    return { ...pending, ...opts, _nextTurnApplied: true };
+  }
+
+  function setNextTurnOptions(id, patch = {}) {
+    if (!id) throw new Error('Session id is required');
+    const prev = nextTurnOptionsBySession.get(id) || {};
+    const next = { ...prev, ...(patch && typeof patch === 'object' ? patch : {}) };
+    nextTurnOptionsBySession.set(id, next);
+    return { ...next };
+  }
+
+  function getNextTurnOptions(id) {
+    const pending = nextTurnOptionsBySession.get(id);
+    return pending ? { ...pending } : null;
+  }
   /** @type {Map<string, {
    *   sessionId: string,
    *   acp: any,
@@ -1156,6 +1271,25 @@ export function createRunner({
     };
 
     const rawHandshakeTimeout = opts.handshakeTimeoutMs ?? env?.RELIE_ACP_HANDSHAKE_TIMEOUT_MS;
+    const turnStartedAt = Date.now();
+    const acpReceipt = {
+      boundary: 'session_start',
+      transport: 'acp',
+      requested: {
+        engine,
+        model: model ?? null,
+        effort: opts.effort ?? null,
+        permissionMode: permissionMode ?? null,
+      },
+      effective: {
+        engine,
+        model: null,
+        effort: null,
+        permissionMode: permissionMode ?? null,
+      },
+      applied: [],
+      warnings: [],
+    };
     const parsedHandshakeTimeout =
       rawHandshakeTimeout !== undefined && rawHandshakeTimeout !== null && rawHandshakeTimeout !== ''
         ? Number(rawHandshakeTimeout)
@@ -1385,7 +1519,27 @@ export function createRunner({
 
       if (state.stopped) {
         if (current && current.status !== 'closed') setStatus(db, id, 'idle');
-        resolve({ cliId: acpSessionId, status: 'idle', code, stopped: true, backgroundAgents: 0 });
+        const usage = acp.getUsage?.() ?? null;
+        safeRecordTurnMetric({
+          id,
+          opts,
+          engine,
+          model,
+          effort: opts.effort ?? null,
+          outcome: 'cancelled',
+          durationMs: Date.now() - turnStartedAt,
+          usage,
+          receipt: acpReceipt,
+        });
+        safeCheckpointOnInterrupt({
+          id,
+          opts,
+          engine,
+          model: acpReceipt.effective.model ?? model,
+          reason: 'stopped',
+          contextTokens: usage?.contextTokens ?? 0,
+        });
+        resolve({ cliId: acpSessionId, status: 'idle', code, stopped: true, backgroundAgents: 0, usage, receipt: acpReceipt });
         drainNext(id);
         return;
       }
@@ -1394,14 +1548,56 @@ export function createRunner({
         const msg = errorText || turnRef.stderrBuf.trim() || `${cmd} exited with code ${code}`;
         appendTurn(id, 'assistant', `[error] ${msg}`, 'system');
         if (current && current.status !== 'closed') setStatus(db, id, 'error');
-        resolve({ cliId: acpSessionId, status: 'error', code, stopped: false, backgroundAgents: 0 });
+        const usage = acp.getUsage?.() ?? null;
+        safeRecordRateLimitCooldown({ opts, engine, errorText: msg });
+        safeRecordTurnMetric({
+          id,
+          opts,
+          engine,
+          model,
+          effort: opts.effort ?? null,
+          outcome: 'failed',
+          durationMs: Date.now() - turnStartedAt,
+          usage,
+          receipt: acpReceipt,
+          errorText: msg,
+        });
+        safeCheckpointOnInterrupt({
+          id,
+          opts,
+          engine,
+          model: acpReceipt.effective.model ?? model,
+          reason: RATE_LIMIT_RE.test(msg) ? 'quota_exhausted' : 'error',
+          errorText: msg,
+          contextTokens: usage?.contextTokens ?? 0,
+        });
+        resolve({ cliId: acpSessionId, status: 'error', code, stopped: false, backgroundAgents: 0, usage, receipt: acpReceipt });
         drainNext(id);
         return;
       }
 
       recordAcpAssistantTurn(id, turnRef.streamTextBuf);
       if (current && current.status !== 'closed') setStatus(db, id, 'idle');
-      resolve({ cliId: acpSessionId, status: 'idle', code: 0, stopped: false, backgroundAgents: bgCount });
+      const usage = acp.getUsage?.() ?? null;
+      if (usage?.contextTokens > 0) {
+        lastContextBySession.set(id, {
+          cliId: acpSessionId,
+          contextTokens: usage.contextTokens,
+          updatedAt: Date.now(),
+        });
+      }
+      safeRecordTurnMetric({
+        id,
+        opts,
+        engine,
+        model,
+        effort: opts.effort ?? null,
+        outcome: 'pending',
+        durationMs: Date.now() - turnStartedAt,
+        usage,
+        receipt: acpReceipt,
+      });
+      resolve({ cliId: acpSessionId, status: 'idle', code: 0, stopped: false, backgroundAgents: bgCount, usage, receipt: acpReceipt });
       drainNext(id);
     };
 
@@ -1422,6 +1618,13 @@ export function createRunner({
 
     (async () => {
       let configOptions = entry.configOptions;
+      acpReceipt.boundary = isWarm ? 'next_turn' : 'session_start';
+      acpReceipt.effective.model = isWarm ? (entry.appliedModel ?? model ?? null) : null;
+      acpReceipt.effective.effort = isWarm ? (entry.appliedEffort ?? null) : null;
+      acpReceipt.effective.permissionMode = isWarm
+        ? (entry.appliedPermissionMode ?? permissionMode ?? null)
+        : (permissionMode ?? null);
+      acp.resetUsage?.({ keepContext: isWarm });
       if (!isWarm) {
         persistActivity(
           updateActivityState(turnRef.currentActivity, {
@@ -1524,6 +1727,10 @@ export function createRunner({
           'session/set_config_option(model)',
         );
         entry.appliedModel = model;
+        acpReceipt.effective.model = model;
+        acpReceipt.applied.push('model');
+      } else if (model) {
+        acpReceipt.effective.model = entry.appliedModel ?? model;
       }
       if (
         typeof opts.effort === 'string' &&
@@ -1531,11 +1738,21 @@ export function createRunner({
         acpSessionId &&
         (!isWarm || entry.appliedEffort !== opts.effort)
       ) {
-        await withHandshakeTimeout(
-          acp.setConfigOption({ sessionId: acpSessionId, configId: 'effort', value: opts.effort }),
-          'session/set_config_option(effort)',
-        );
-        entry.appliedEffort = opts.effort;
+        const effortOpt = configOptions.find((o) => o?.id === 'effort' || o?.category === 'effort');
+        if (configOptions.length > 0 && !effortOpt && !opts.strictEffort) {
+          acpReceipt.warnings.push(`ACP adapter does not advertise "effort" config option; requested "${opts.effort}" was not applied`);
+          acpReceipt.effective.effort = entry.appliedEffort ?? null;
+        } else {
+          await withHandshakeTimeout(
+            acp.setConfigOption({ sessionId: acpSessionId, configId: effortOpt?.id || 'effort', value: opts.effort }),
+            'session/set_config_option(effort)',
+          );
+          entry.appliedEffort = opts.effort;
+          acpReceipt.effective.effort = opts.effort;
+          acpReceipt.applied.push('effort');
+        }
+      } else if (opts.effort) {
+        acpReceipt.effective.effort = entry.appliedEffort ?? null;
       }
       if (settled || state.stopped || entry.closed || entry.spawnFailed) {
         if (!settled) {
@@ -1738,7 +1955,34 @@ export function createRunner({
     active.set(id, state);
 
     let currentCliId = cliId || null;
+    const turnStartedAt = Date.now();
     let lastTurnContextTokens = 0;
+    let lastOutputTokens = 0;
+    let lastCostUsd = null;
+    const nativeReceipt = {
+      boundary: opts._nextTurnApplied ? 'next_turn' : 'session_start',
+      transport: 'native',
+      requested: {
+        engine,
+        model: model ?? null,
+        effort: (engine === 'codex' ? reasoningEffort : effort) ?? null,
+        permissionMode: permissionMode ?? null,
+      },
+      effective: {
+        engine,
+        model: model ?? null,
+        effort: engine === 'agy' ? null : ((engine === 'codex' ? reasoningEffort : effort) ?? null),
+        permissionMode: permissionMode ?? null,
+      },
+      applied: [],
+      warnings: [],
+    };
+    if (engine === 'agy' && effort) {
+      nativeReceipt.warnings.push('agy CLI does not support --effort flag on native transport');
+    } else if (nativeReceipt.effective.effort) {
+      nativeReceipt.applied.push('effort');
+    }
+    if (nativeReceipt.effective.model) nativeReceipt.applied.push('model');
     let currentActivity = workspace ? createInitialActivity({ engine, transport: 'cli' }) : null;
     let stdoutBuf = '';
     let stderrBuf = '';
@@ -1981,6 +2225,12 @@ export function createRunner({
           (eventUsage.cache_read_input_tokens || 0);
         if (ctxTokens > 0) {
           lastTurnContextTokens = ctxTokens;
+        }
+        if (typeof eventUsage.output_tokens === 'number' && eventUsage.output_tokens > 0) {
+          lastOutputTokens = eventUsage.output_tokens;
+        }
+        if (typeof event.total_cost_usd === 'number' && Number.isFinite(event.total_cost_usd)) {
+          lastCostUsd = event.total_cost_usd;
         }
       }
 
@@ -2261,6 +2511,41 @@ export function createRunner({
       }
 
       setStatus(db, id, finalStatus);
+      const nativeUsage =
+        lastTurnContextTokens > 0 || lastOutputTokens > 0 || lastCostUsd !== null
+          ? {
+              inputTokens: lastTurnContextTokens,
+              outputTokens: lastOutputTokens,
+              totalTokens: lastTurnContextTokens + lastOutputTokens,
+              contextTokens: lastTurnContextTokens,
+              costUsd: lastCostUsd,
+            }
+          : null;
+      safeRecordTurnMetric({
+        id,
+        opts,
+        engine,
+        model,
+        effort: nativeReceipt.effective.effort,
+        outcome: state.stopped ? 'cancelled' : failed ? 'failed' : 'pending',
+        durationMs: Date.now() - turnStartedAt,
+        usage: nativeUsage,
+        receipt: nativeReceipt,
+        errorText: failed ? (resultError || stderrBuf.trim() || `exit code ${code ?? 1}`) : null,
+      });
+      if (state.stopped || failed) {
+        const errText = failed ? (resultError || stderrBuf.trim() || `exit code ${code ?? 1}`) : null;
+        if (failed && errText) safeRecordRateLimitCooldown({ opts, engine, errorText: errText });
+        safeCheckpointOnInterrupt({
+          id,
+          opts,
+          engine,
+          model,
+          reason: state.stopped ? 'stopped' : (errText && RATE_LIMIT_RE.test(errText) ? 'quota_exhausted' : 'error'),
+          errorText: errText,
+          contextTokens: lastTurnContextTokens,
+        });
+      }
       const resultPayload = {
         status: finalStatus,
         code: code ?? 0,
@@ -2268,6 +2553,8 @@ export function createRunner({
         cliId: currentCliId,
         stopped: state.stopped,
         backgroundAgents: 0,
+        usage: nativeUsage,
+        receipt: nativeReceipt,
       };
       if (!handoffSettled && delivery.hasHandler && !err && !spawnFailed && !state.stopped) {
         handoffPromise.finally(() => {
@@ -2301,7 +2588,8 @@ export function createRunner({
     // A preceding write may have succeeded or failed while this message waited.
     try {
       const refreshed = next.opts.refreshQueuedTurn?.();
-      runTurn(id, next.prompt, refreshed ? { ...next.opts, ...refreshed } : next.opts, next.resolve, next.reject);
+      const merged = consumeNextTurnOptions(id, refreshed ? { ...next.opts, ...refreshed } : next.opts);
+      runTurn(id, next.prompt, merged, next.resolve, next.reject);
     } catch (err) {
       next.reject(err);
       queueMicrotask(() => drainNext(id));
@@ -2328,8 +2616,9 @@ export function createRunner({
       });
     }
 
+    const effectiveOpts = consumeNextTurnOptions(id, opts);
     return new Promise((resolve, reject) => {
-      runTurn(id, prompt, opts, resolve, reject);
+      runTurn(id, prompt, effectiveOpts, resolve, reject);
     });
   }
 
@@ -2454,5 +2743,7 @@ export function createRunner({
     stopBackgroundAgents,
     getQueue,
     removeQueueItem,
+    setNextTurnOptions,
+    getNextTurnOptions,
   };
 }

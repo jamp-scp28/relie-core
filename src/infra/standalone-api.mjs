@@ -111,6 +111,27 @@ import {
   setStatus,
 } from './db/sessions.mjs';
 import { createRunner } from './runner.mjs';
+import {
+  chooseRoute as chooseAdaptiveRoute,
+  explainDecision as explainAdaptiveDecision,
+  getAdaptivePolicy,
+  getAdaptiveStats,
+  setAdaptivePolicy,
+} from '../app/adaptive-brain.mjs';
+import { createAgentSupervisor } from '../app/agent-supervisor.mjs';
+import {
+  checkpointTask as checkpointTaskApp,
+  getTaskRecoveryState,
+  processDueResets as processDueResetsApp,
+} from '../app/recovery.mjs';
+import {
+  clearPersistedCooldowns,
+  listPersistedCooldowns,
+  listUsageWindows,
+  setPersistedCooldown,
+} from './db/usage.mjs';
+import { readQuotaSnapshot } from './quota-router.mjs';
+import { collectLocalUsage } from './usage-monitor.mjs';
 
 const GOAL_LINE_RE = /^\s*goal:\s*/i;
 const APPROVAL_POLL_MS = 250;
@@ -2115,32 +2136,164 @@ export function createStandaloneApi({
     },
 
     limits: async () => {
+      const out = {};
+      let windows = [];
+      let cooldowns = [];
       try {
-        const rows = db
-          .prepare(
-            `SELECT engine, pool, win, remaining, status, resets_at, updated_at
-             FROM usage_limits
-             ORDER BY engine, updated_at DESC`,
-          )
-          .all();
-        const out = {};
-        for (const row of rows) {
-          if (!out[row.engine]) {
-            out[row.engine] = {
-              pool: row.pool,
-              win: row.win,
+        windows = listUsageWindows(db);
+      } catch {
+        windows = [];
+      }
+      try {
+        cooldowns = listPersistedCooldowns(db);
+      } catch {
+        cooldowns = [];
+      }
+      if (windows.length === 0) {
+        try {
+          const rows = db
+            .prepare(
+              `SELECT engine, pool, win, remaining, status, resets_at, models, updated_at
+               FROM usage_limits
+               ORDER BY engine, pool, win, updated_at DESC`,
+            )
+            .all();
+          windows = rows.map((row) => {
+            let models = [];
+            try {
+              const parsed = row.models ? JSON.parse(row.models) : [];
+              if (Array.isArray(parsed)) models = parsed;
+            } catch {
+              models = [];
+            }
+            return {
+              engine: row.engine,
+              accountId: 'default',
+              pool: row.pool || 'default',
+              win: row.win || 'default',
+              scope: row.win === 'context' ? 'context' : 'subscription',
               remaining: row.remaining,
               status: row.status,
               resetsAt: row.resets_at ?? null,
+              models,
               updatedAt: row.updated_at,
             };
-          }
+          });
+        } catch {
+          return {};
         }
-        return out;
+      }
+
+      const byEngine = new Map();
+      for (const w of windows) {
+        if (!byEngine.has(w.engine)) byEngine.set(w.engine, []);
+        byEngine.get(w.engine).push(w);
+      }
+
+      for (const [engine, engWindows] of byEngine) {
+        const subWindows = engWindows.filter((w) => w.scope !== 'context');
+        const ctxWindows = engWindows.filter((w) => w.scope === 'context');
+        const pools = {};
+        for (const w of subWindows) {
+          const poolKey = w.pool || 'default';
+          if (!pools[poolKey]) pools[poolKey] = [];
+          pools[poolKey].push({
+            accountId: w.accountId ?? 'default',
+            pool: poolKey,
+            win: w.win,
+            scope: w.scope,
+            remaining: w.remaining,
+            status: w.status,
+            resetsAt: w.resetsAt ?? null,
+            models: Array.isArray(w.models) ? w.models : [],
+            updatedAt: w.updatedAt,
+          });
+        }
+        const sortedSub = [...subWindows].sort((a, b) => {
+          const remA = typeof a.remaining === 'number' ? a.remaining : 2;
+          const remB = typeof b.remaining === 'number' ? b.remaining : 2;
+          if (remA !== remB) return remA - remB;
+          return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+        });
+        const primary = sortedSub[0] ?? engWindows[0];
+        const engCooldowns = cooldowns.filter((c) => c.engine === engine);
+        out[engine] = {
+          pool: primary.pool,
+          win: primary.win,
+          remaining: primary.remaining,
+          status: primary.status,
+          resetsAt: primary.resetsAt ?? null,
+          updatedAt: primary.updatedAt,
+          pools,
+          windows: engWindows.map((w) => ({
+            accountId: w.accountId ?? 'default',
+            pool: w.pool || 'default',
+            win: w.win,
+            scope: w.scope,
+            remaining: w.remaining,
+            status: w.status,
+            resetsAt: w.resetsAt ?? null,
+            models: Array.isArray(w.models) ? w.models : [],
+            updatedAt: w.updatedAt,
+          })),
+          subscription: subWindows.map((w) => ({
+            accountId: w.accountId ?? 'default',
+            pool: w.pool || 'default',
+            win: w.win,
+            remaining: w.remaining,
+            status: w.status,
+            resetsAt: w.resetsAt ?? null,
+            models: Array.isArray(w.models) ? w.models : [],
+            updatedAt: w.updatedAt,
+          })),
+          context: ctxWindows.map((w) => ({
+            accountId: w.accountId ?? 'default',
+            pool: w.pool || 'default',
+            win: w.win,
+            remaining: w.remaining,
+            status: w.status,
+            resetsAt: w.resetsAt ?? null,
+            updatedAt: w.updatedAt,
+          })),
+          cooldowns: engCooldowns,
+        };
+      }
+      return out;
+    },
+
+    usageSnapshot: async (opts = {}) => readQuotaSnapshot(db, opts),
+
+    collectUsage: async (opts = {}) =>
+      collectLocalUsage({ db, workspace, env, ...opts }),
+
+    cooldowns: async () => {
+      try {
+        return listPersistedCooldowns(db);
       } catch {
-        return {};
+        return [];
       }
     },
+
+    setCooldown: async (opts = {}) => setPersistedCooldown(db, opts),
+
+    clearCooldowns: async (opts = {}) => clearPersistedCooldowns(db, opts),
+
+    adaptivePolicy: async (patch = null) =>
+      patch && typeof patch === 'object' ? setAdaptivePolicy(db, patch) : getAdaptivePolicy(db),
+
+    adaptiveStats: async (opts = {}) => getAdaptiveStats(db, opts),
+
+    chooseRoute: async (opts = {}) => chooseAdaptiveRoute(db, opts),
+
+    explainDecision: async (id) => explainAdaptiveDecision(db, id),
+
+    taskRecovery: async (opts = {}) => getTaskRecoveryState(db, opts),
+
+    checkpointTask: async (opts = {}) => checkpointTaskApp(db, opts),
+
+    processDueResets: async (opts = {}) => processDueResetsApp(db, opts),
+
+    supervisor: createAgentSupervisor({ db }),
 
     attach: async (name, bytes) => saveWorkspaceAttachment(workspace, name, bytes),
 
