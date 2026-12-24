@@ -254,7 +254,7 @@ function formatPlaybookEntries(rows, emptyText = '(no playbook entries)\n') {
   return `${lines.join('\n')}\n`;
 }
 
-async function resolveRetroApi(db, values, ctx = {}, { requiredMethod = 'createSession' } = {}) {
+async function resolveRetroApi(db, values, ctx = {}) {
   let api = ctx.api;
   if (api === undefined && ctx.runner) {
     api = createStandaloneApi({ db, workspace: ctx.workspace ?? null, runner: ctx.runner });
@@ -262,7 +262,7 @@ async function resolveRetroApi(db, values, ctx = {}, { requiredMethod = 'createS
   if (api === undefined && ctx.workspace) {
     api = await connectApi({ db, workspace: ctx.workspace });
   }
-  if (!api || typeof api[requiredMethod] !== 'function') {
+  if (!api || typeof api.createSession !== 'function') {
     throw new CliError('No API or runner available to start retro');
   }
 
@@ -705,7 +705,7 @@ export async function handleRetro(db, positionals, values = {}, json = false, ct
         retro = collectRetro(db, id) ?? retro;
       }
       if (retro.status === 'needs_repair') {
-        const api = await resolveRetroApi(db, values, ctx, { requiredMethod: 'sendMessage' });
+        const api = await resolveRetroApi(db, values, ctx);
         retro = (await repairRetro(db, api, retro.id)) ?? retro;
       }
       return json ? JSON.stringify(retro, null, 2) + '\n' : formatRetro(retro);
@@ -715,7 +715,7 @@ export async function handleRetro(db, positionals, values = {}, json = false, ct
     const needsRepair = hasTable(db, 'retros') ? listRetros(db, { status: 'needs_repair' }) : [];
     const resultsById = new Map(collected.map((r) => [r.id, r]));
     if (needsRepair.length > 0 && (ctx.api || ctx.runner || ctx.workspace)) {
-      const api = await resolveRetroApi(db, values, ctx, { requiredMethod: 'sendMessage' });
+      const api = await resolveRetroApi(db, values, ctx);
       if (typeof api.sendMessage === 'function') {
         for (const r of needsRepair) {
           const repaired = await repairRetro(db, api, r.id);

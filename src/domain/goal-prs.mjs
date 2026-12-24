@@ -128,8 +128,7 @@ export function mayOpenPr(prs, { repo = '', ticket = '', branch = '', stackKey =
 function signalState(raw) {
   const state = text(raw?.state).toLowerCase();
   const mergeCommit = text(raw?.mergeCommit ?? raw?.merge_commit);
-  if (state === 'merged' || raw?.merged === true || mergeCommit) return 'merged';
-  if (raw?.closed === true) return 'superseded';
+  if (state === 'merged' || mergeCommit) return 'merged';
   if (state === 'open' || state === '' || state === 'created') return 'open';
   // closed / canceled / declined / superseded without a merge commit -> superseded.
   return 'superseded';

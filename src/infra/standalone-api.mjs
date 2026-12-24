@@ -39,7 +39,6 @@ import {
   normalizeDefaultAgent,
   normalizePermissionMode,
   readWorkspacePermissionMode,
-  readDeskApprovedApps,
   readReviewCardMode,
   resolveUnattendedClaudePermissionMode,
   writeWorkspaceSettings,
@@ -931,7 +930,6 @@ export function createStandaloneApi({
           repos: allBrainRepos,
         });
 
-    const isDeskSession = sessionOrigin === 'desk';
     const note = buildTurnNoteImpl({
       workspace,
       prompt,
@@ -946,17 +944,9 @@ export function createStandaloneApi({
       loopTemplate: includeGoalContext && goal ? loopTemplate : null,
       includeNextSteps: true,
       // Human chats follow the `reviewCards` setting (always|auto|off, read per turn so toggles apply
-      // immediately); desk, batch/job/retro workers never get review cards.
+      // immediately); batch/job/retro workers never get review cards.
       includeChatReview: sessionOrigin == null || sessionOrigin === 'user',
       reviewCards: sessionOrigin == null || sessionOrigin === 'user' ? readReviewCardMode(workspace) : 'off',
-      ...(isDeskSession
-        ? {
-            desk: {
-              mode: 'look',
-              approvedApps: readDeskApprovedApps(workspace).map((a) => a.app),
-            },
-          }
-        : {}),
     });
 
     const onPromptDelivered = event => {
@@ -1396,11 +1386,9 @@ export function createStandaloneApi({
       const resolvedModel = resolveModelFor(resolvedEngine, model);
       const title = deriveTitle(prompt);
       const cleanParentId = typeof parentId === 'string' && parentId.trim() !== '' ? parentId.trim() : null;
+      const cleanPermissionMode =
+        typeof permissionMode === 'string' && permissionMode.trim() !== '' ? permissionMode.trim() : null;
       const resolvedOrigin = origin || (isUnattended ? 'unknown' : 'user');
-      // Desk control is look-only: always read-only (`plan`), whatever the client or workspace default asks.
-      const cleanPermissionMode = resolvedOrigin === 'desk'
-        ? 'plan'
-        : typeof permissionMode === 'string' && permissionMode.trim() !== '' ? permissionMode.trim() : null;
       const resolvedAuthor =
         author || (resolvedOrigin === 'user' ? 'human' : resolvedOrigin === 'agent' ? 'agent' : 'system');
 

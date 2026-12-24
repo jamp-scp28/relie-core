@@ -223,7 +223,7 @@ export function createGoalRoutes({ db, api = null, pinsFile = defaultPinsPath(),
     if (m && method === 'GET') {
       const goalId = Number(m[1]);
       if (!safe(() => getGoal(db, goalId), null)) return json(res, 404, { error: `Goal #${goalId} not found` });
-      return { facts: safe(() => listGoalFacts(db, goalId), {}) };
+      return { facts: safe(() => listGoalFacts(db, goalId), []) };
     }
 
     m = /^\/api\/goals\/(\d+)\/jobs$/.exec(pathname);

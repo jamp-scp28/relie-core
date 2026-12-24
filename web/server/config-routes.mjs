@@ -553,8 +553,7 @@ export function createConfigRoutes({ db, workspace, runModel = null } = {}) {
       if (bm && verb === 'POST') {
         if (!db) throw httpError(503, 'Database is required');
         const numId = parsePositiveInt(decodeSegment(bm[1]), 'brain item');
-        const values = normalizeBodyObject(body);
-        const item = approveBrainItem(db, numId, { revive: Boolean(values.revive) });
+        const item = approveBrainItem(db, numId);
         if (!item) throw httpError(404, `Brain item #${numId} not found`);
         return { ok: true, item };
       }

@@ -231,8 +231,8 @@ describe('CLI T9 goal, batch, loop, and retro commands', () => {
       recordRetroAutoApply(db, {
         retroId: retro.id,
         loopId: tpl.id,
-        revisionBefore: 1,
-        revisionAfter: 2,
+        fromRevision: 1,
+        toRevision: 2,
       });
       const autoRes = await invoke(db, ['retro', 'auto-applies']);
       assert.equal(autoRes.code, 0, autoRes.stderr);

@@ -8,7 +8,6 @@ import { describeLoopActivity } from './lib/loop-activity.mjs';
 import { openAdaptiveDashboard as openAdaptiveDashboardModal } from './components/adaptive-dashboard.mjs';
 import { openBatchModal, openGateModal } from './components/batch-modal.mjs';
 import { openConfigModal } from './components/config-modal.mjs';
-import { createDeskPanel } from './components/desk-panel.mjs';
 import { createOnboarding } from './components/onboarding.mjs';
 import { buildRequest, createOmnibar, loadDraft, saveDraft } from './components/omnibar.mjs';
 import { openPauseReviewModal } from './components/pause-review.mjs';
@@ -1254,7 +1253,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     omni: h('div', { class: 'omni-host' }),
     palette: h('div', { class: 'palette-host' }),
     toast: h('div', { class: 'toast-host' }),
-    desk: h('div', { class: 'desk-host' }),
     onboarding: h('div', { class: 'onboarding-host' }),
   };
 
@@ -1459,44 +1457,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       },
     },
   });
-  const deskPanel = createDeskPanel({
-    win,
-    autoLoadModels: false,
-    api: {
-      get: (url) => store.fetchJson(url),
-      post: (url, body) =>
-        store.fetchJson(url, {
-          method: 'POST',
-          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        }),
-    },
-    onSessionChange: () => void loadSnapshot(),
-  });
-  regions.desk.appendChild(deskPanel.el);
-
-  const loadDeskStatus = async () => {
-    try {
-      const [status, models] = await Promise.all([
-        store.fetchJson('/api/desk/status').catch(() => null),
-        store.getState().models
-          ? Promise.resolve(store.getState().models)
-          : store.fetchJson('/api/models').catch(() => null),
-      ]);
-      if (destroyed) return null;
-      const patch = {};
-      if (status && typeof status === 'object') patch.deskStatus = status;
-      if (models && typeof models === 'object') {
-        patch.models = models;
-        if (!store.getState().models) store.setState({ models });
-      }
-      if (Object.keys(patch).length > 0) deskPanel.update(patch);
-      return status;
-    } catch {
-      return null;
-    }
-  };
-
-  root.replaceChildren(study.root, regions.desk, regions.palette, regions.toast, regions.onboarding);
+  root.replaceChildren(study.root, regions.palette, regions.toast, regions.onboarding);
   study.composer.appendChild(regions.omni);
 
   // ---------- render loop ----------
@@ -1557,24 +1518,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       });
     }
     if (changed('palette', st.paletteOpen, st.paletteQuery, st.paletteIndex)) renderPalette(st);
-    const deskState = deskPanel.getState();
-    const deskSessionId = deskState.sessionId;
-    if (deskSessionId) {
-      const deskSession = (st.sessions ?? []).find(
-        (s) => s && String(s.id ?? s.sessionId ?? '') === deskSessionId,
-      ) ?? null;
-      const deskApprovals = (st.approvals ?? []).filter(
-        (a) => a && String(a.sessionId ?? a.session_id ?? '') === deskSessionId,
-      );
-      const nextDeskStatus = deskSession?.status ?? null;
-      const nextDeskLabel = deskSession?.title ?? deskSession?.label ?? null;
-      if (changed('deskPanel', deskSessionId, nextDeskStatus, nextDeskLabel, deskApprovals)) {
-        const patch = { approvals: deskApprovals };
-        if (nextDeskStatus) patch.status = nextDeskStatus;
-        if (nextDeskLabel) patch.sessionLabel = nextDeskLabel;
-        deskPanel.update(patch);
-      }
-    }
     if (changed('toast', st.toast)) mount(regions.toast, st.toast ? h('div', { class: 'toast' }, st.toast) : h('div', null));
   };
   const unsubscribe = store.subscribe(render);
@@ -1645,7 +1588,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
     void loadCompletionSources();
     void loadSettings();
-    void loadDeskStatus();
     void loadSnapshot().then(() => {
       if (destroyed) return;
       const hash = win?.location?.hash ?? '';
@@ -1988,7 +1930,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     closeOnboarding();
     unsubscribe();
     closeActiveModal();
-    deskPanel.destroy();
     study.destroy();
     win?.removeEventListener?.('keydown', onKeyDown);
     store.disconnect();
