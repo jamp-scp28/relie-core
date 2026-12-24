@@ -44,6 +44,7 @@ import {
   settleLoopLedger,
 } from './loop-ledger.mjs';
 import { batchLaunchRequest } from './batch-launch.mjs';
+import { recoverWaitingTasks } from './adaptive-scheduler.mjs';
 import { createLaneScheduler, goalLaneKeys } from './worker-lanes.mjs';
 import { touchWorkerWake, workerWakePath } from '../infra/worker-wake.mjs';
 
@@ -1695,6 +1696,28 @@ export async function runWorker({
       recoverInterruptedSessions();
       const resumed = (await processResumeAfter()) > 0;
       if (signal?.aborted) return false;
+      let resetResumed = false;
+      try {
+        const due = recoverWaitingTasks(db, {
+          nowMs: now(),
+          now: new Date(now()).toISOString(),
+          workerId: `worker:${pid}`,
+          onClaim: (claim) => {
+            const taskId = claim.checkpoint?.taskId;
+            const batchId = claim.checkpoint?.batchId;
+            if (!taskId || !batchId) return;
+            const row = db.prepare('SELECT status FROM batch_tasks WHERE id = ?1').get(taskId);
+            if (!row || row.status !== 'waiting_reset') return;
+            const ts = new Date(now()).toISOString();
+            db.prepare("UPDATE batch_tasks SET status = 'queued', error = NULL, updated_at = ?1 WHERE id = ?2").run(ts, taskId);
+            db.prepare("UPDATE batches SET status = 'running', updated_at = ?1 WHERE id = ?2 AND status = 'waiting_reset'").run(ts, batchId);
+            writeLog(stdout, `worker: resumed task #${taskId} in batch #${batchId} after reset`);
+          },
+        });
+        resetResumed = due.claimed.length > 0;
+      } catch (err) {
+        writeLog(stdout, `worker: reset recovery check failed: ${err?.message ?? err}`);
+      }
       reconcileGoalLoops(db, { runner, stdout, now, lanes: laneMode ? goalLanes : null });
       await maybeRunRetroAutomation();
 
@@ -1703,7 +1726,7 @@ export async function runWorker({
         const startedJobs = startDueJobsLane();
         if (startedGoals) lastTurnKind = 'goal';
         else if (startedJobs) lastTurnKind = 'job';
-        return startedGoals || startedJobs || resumed;
+        return startedGoals || startedJobs || resumed || resetResumed;
       }
 
       // Reserve a slot for due jobs after a goal step so neither goals nor jobs can starve the other.
@@ -1716,7 +1739,7 @@ export async function runWorker({
           lastTurnKind = 'goal';
           return true;
         }
-        return resumed;
+        return resumed || resetResumed;
       }
 
       if (await runNextGoalStep()) {
@@ -1727,7 +1750,7 @@ export async function runWorker({
         lastTurnKind = 'job';
         return true;
       }
-      return resumed;
+      return resumed || resetResumed;
     } finally {
       tickRunning = false;
     }
