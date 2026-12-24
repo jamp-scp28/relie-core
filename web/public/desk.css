@@ -1,0 +1,231 @@
+/* Desk control panel & Picture-in-Picture / inline fallback styles */
+
+.desk-panel-host {
+  display: block;
+  position: relative;
+}
+
+.desk-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
+  background: var(--surface-2, rgba(15, 23, 42, 0.72));
+  color: var(--fg, #e2e8f0);
+  font-size: 0.85rem;
+  box-sizing: border-box;
+}
+
+.desk-panel.is-pip {
+  width: 100%;
+  min-height: 100vh;
+  border-radius: 0;
+  border: none;
+}
+
+.desk-panel.is-inline-fallback {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  z-index: 900;
+  box-shadow: 0 18px 42px rgba(2, 6, 23, 0.55);
+  border-color: var(--accent, rgba(96, 165, 250, 0.45));
+}
+
+.desk-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.desk-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.desk-title {
+  font-weight: 600;
+  font-size: 0.92rem;
+}
+
+.desk-session-tag {
+  font-size: 0.74rem;
+  opacity: 0.75;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 140px;
+}
+
+.desk-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.desk-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.28));
+  background: rgba(148, 163, 184, 0.12);
+}
+
+.desk-status.is-running {
+  border-color: rgba(34, 197, 94, 0.45);
+  color: #86efac;
+}
+
+.desk-status.is-waiting {
+  border-color: rgba(245, 158, 11, 0.5);
+  color: #fcd34d;
+}
+
+.desk-status.is-stopped,
+.desk-status.is-error {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+.desk-status.is-done {
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
+}
+
+.desk-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.desk-status-dot.is-pulsing {
+  animation: desk-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes desk-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.desk-status-detail {
+  font-size: 0.78rem;
+  opacity: 0.8;
+}
+
+.desk-error {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fca5a5;
+  font-size: 0.78rem;
+}
+
+.desk-controls {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  align-items: end;
+}
+
+.desk-control-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.desk-control-label {
+  font-size: 0.72rem;
+  opacity: 0.72;
+}
+
+.desk-select {
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.3));
+  background: var(--surface-1, rgba(15, 23, 42, 0.85));
+  color: inherit;
+  font-size: 0.8rem;
+}
+
+.desk-select:disabled {
+  opacity: 0.55;
+}
+
+.desk-models-hint {
+  grid-column: 1 / -1;
+  font-size: 0.72rem;
+  opacity: 0.65;
+}
+
+.desk-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.desk-composer-input {
+  width: 100%;
+  min-height: 72px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.3));
+  background: var(--surface-1, rgba(15, 23, 42, 0.85));
+  color: inherit;
+  font-family: inherit;
+  font-size: 0.84rem;
+  line-height: 1.4;
+  box-sizing: border-box;
+}
+
+.desk-composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.desk-composer-hint {
+  font-size: 0.72rem;
+  opacity: 0.65;
+}
+
+.desk-approvals {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border, rgba(148, 163, 184, 0.18));
+}
+
+.desk-approvals-head {
+  font-size: 0.76rem;
+  font-weight: 600;
+  opacity: 0.85;
+}
+
+.desk-approvals-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.desk-popout-btn.is-active {
+  border-color: var(--accent, rgba(96, 165, 250, 0.6));
+}
