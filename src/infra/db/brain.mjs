@@ -19,6 +19,7 @@
 import { buildFtsQuery, buildFtsText, estimateTokens } from '../../domain/brain/nlp.mjs';
 import { parseTriggers } from '../../domain/brain/decide.mjs';
 import { buildPortableExport, parsePortableImport } from '../../domain/brain/hooks.mjs';
+import { buildRouteKey } from '../../domain/brain/adaptive.mjs';
 
 export const BRAIN_KINDS = Object.freeze([
   'gotcha',
@@ -323,11 +324,57 @@ export function ensureBrainSchema(db) {
       total_tokens INTEGER NOT NULL DEFAULT 0,
       by_source_json TEXT NOT NULL DEFAULT '{}',
       brain_injected_count INTEGER NOT NULL DEFAULT 0,
+      task_id TEXT,
+      attempt_id TEXT,
+      role TEXT,
+      difficulty TEXT,
+      engine TEXT,
+      model TEXT,
+      effort TEXT,
+      pool TEXT,
+      provider_account TEXT,
+      outcome TEXT,
+      accepted INTEGER,
+      duration_ms INTEGER,
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      cost_usd REAL,
+      input_tokens INTEGER,
+      output_tokens INTEGER,
+      evidence_json TEXT,
+      route_key TEXT,
+      decision_id TEXT,
       created_at TEXT NOT NULL
     );
 
     CREATE INDEX IF NOT EXISTS brain_turn_metrics_created
       ON brain_turn_metrics(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS brain_routing_decisions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      decision_id TEXT NOT NULL UNIQUE,
+      task_id TEXT,
+      session_id TEXT,
+      goal_id INTEGER,
+      role TEXT NOT NULL,
+      difficulty TEXT NOT NULL,
+      selected_route_key TEXT,
+      engine TEXT,
+      model TEXT,
+      effort TEXT,
+      pool TEXT,
+      adaptive_enabled INTEGER NOT NULL DEFAULT 1,
+      override_applied INTEGER NOT NULL DEFAULT 0,
+      stats_scope TEXT,
+      candidates_json TEXT NOT NULL DEFAULT '[]',
+      explanation_json TEXT NOT NULL DEFAULT '{}',
+      weights_json TEXT NOT NULL DEFAULT '{}',
+      budget_json TEXT NOT NULL DEFAULT '{}',
+      policy_version TEXT NOT NULL DEFAULT 'v1',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS brain_routing_decisions_role_created
+      ON brain_routing_decisions(role, difficulty, created_at DESC);
 
     CREATE TABLE IF NOT EXISTS brain_gate_log (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -358,6 +405,42 @@ export function ensureBrainSchema(db) {
   if (!injectionCols.some((c) => c.name === 'turn_number')) {
     db.exec('ALTER TABLE brain_injections ADD COLUMN turn_number INTEGER');
   }
+  const metricsCols = new Set(
+    db.prepare("SELECT name FROM pragma_table_info('brain_turn_metrics')").all().map((c) => c.name),
+  );
+  const metricsAdditions = [
+    ['task_id', 'TEXT'],
+    ['attempt_id', 'TEXT'],
+    ['role', 'TEXT'],
+    ['difficulty', 'TEXT'],
+    ['engine', 'TEXT'],
+    ['model', 'TEXT'],
+    ['effort', 'TEXT'],
+    ['pool', 'TEXT'],
+    ['provider_account', 'TEXT'],
+    ['outcome', 'TEXT'],
+    ['accepted', 'INTEGER'],
+    ['duration_ms', 'INTEGER'],
+    ['retry_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['cost_usd', 'REAL'],
+    ['input_tokens', 'INTEGER'],
+    ['output_tokens', 'INTEGER'],
+    ['evidence_json', 'TEXT'],
+    ['route_key', 'TEXT'],
+    ['decision_id', 'TEXT'],
+  ];
+  for (const [col, def] of metricsAdditions) {
+    if (!metricsCols.has(col)) {
+      db.exec(`ALTER TABLE brain_turn_metrics ADD COLUMN ${col} ${def}`);
+    }
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS brain_turn_metrics_route_lookup
+      ON brain_turn_metrics(role, difficulty, route_key, created_at DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS brain_turn_metrics_attempt_id
+      ON brain_turn_metrics(attempt_id)
+      WHERE attempt_id IS NOT NULL;
+  `);
   try {
     db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS brain_injections_session_turn_item
@@ -1018,22 +1101,401 @@ export function listBrainGateEvents(
   return rows.map(gateEventFromRow);
 }
 
+const VALID_ATTEMPT_OUTCOMES = new Set([
+  'accepted',
+  'rejected',
+  'failed',
+  'timeout',
+  'cancelled',
+  'interrupted',
+  'retry',
+  'pending',
+]);
+
+function normalizeOutcome(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const clean = String(raw).trim().toLowerCase();
+  if (!clean) return null;
+  if (!VALID_ATTEMPT_OUTCOMES.has(clean)) {
+    throw new Error(
+      `Invalid attempt outcome "${raw}": expected one of ${[...VALID_ATTEMPT_OUTCOMES].join(', ')}`,
+    );
+  }
+  return clean;
+}
+
+function normalizeAccepted(rawAccepted, outcome) {
+  if (rawAccepted === true || rawAccepted === 1) return 1;
+  if (rawAccepted === false || rawAccepted === 0) return 0;
+  if (rawAccepted === null) return null;
+  if (outcome === 'accepted') return 1;
+  if (outcome === 'rejected' || outcome === 'failed' || outcome === 'timeout') return 0;
+  return null;
+}
+
+function normalizeOptionalNumber(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function normalizeOptionalNonNegInt(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return null;
+  return Math.max(0, Math.trunc(num));
+}
+
+function attemptFromRow(row) {
+  if (!row) return null;
+  let bySource = {};
+  let evidence = null;
+  try {
+    bySource = JSON.parse(row.by_source_json || '{}');
+  } catch {
+    bySource = {};
+  }
+  if (row.evidence_json) {
+    try {
+      evidence = JSON.parse(row.evidence_json);
+    } catch {
+      evidence = row.evidence_json;
+    }
+  }
+  return {
+    id: Number(row.id),
+    sessionId: row.session_id ?? null,
+    goalId: row.goal_id == null ? null : Number(row.goal_id),
+    totalTokens: Number(row.total_tokens ?? 0),
+    bySource,
+    brainInjectedCount: Number(row.brain_injected_count ?? 0),
+    taskId: row.task_id ?? null,
+    attemptId: row.attempt_id ?? null,
+    role: row.role ?? null,
+    difficulty: row.difficulty ?? null,
+    engine: row.engine ?? null,
+    model: row.model ?? null,
+    effort: row.effort ?? null,
+    pool: row.pool ?? null,
+    providerAccount: row.provider_account ?? null,
+    outcome: row.outcome ?? null,
+    accepted: row.accepted === null || row.accepted === undefined ? null : Boolean(row.accepted),
+    durationMs: row.duration_ms == null ? null : Number(row.duration_ms),
+    retryCount: Number(row.retry_count ?? 0),
+    costUsd: row.cost_usd == null ? null : Number(row.cost_usd),
+    inputTokens: row.input_tokens == null ? null : Number(row.input_tokens),
+    outputTokens: row.output_tokens == null ? null : Number(row.output_tokens),
+    evidence,
+    routeKey: row.route_key ?? null,
+    decisionId: row.decision_id ?? null,
+    createdAt: row.created_at,
+  };
+}
+
+function decisionFromRow(row) {
+  if (!row) return null;
+  const parseJson = (raw, fallback) => {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return fallback;
+    }
+  };
+  return {
+    id: Number(row.id),
+    decisionId: row.decision_id,
+    taskId: row.task_id ?? null,
+    sessionId: row.session_id ?? null,
+    goalId: row.goal_id == null ? null : Number(row.goal_id),
+    role: row.role,
+    difficulty: row.difficulty,
+    selected: row.selected_route_key
+      ? {
+          routeKey: row.selected_route_key,
+          engine: row.engine ?? null,
+          model: row.model ?? null,
+          effort: row.effort ?? null,
+          pool: row.pool ?? null,
+        }
+      : null,
+    adaptiveEnabled: Boolean(row.adaptive_enabled),
+    overrideApplied: Boolean(row.override_applied),
+    statsScope: row.stats_scope ?? null,
+    candidates: parseJson(row.candidates_json || '[]', []),
+    explanation: parseJson(row.explanation_json || '{}', {}),
+    weights: parseJson(row.weights_json || '{}', {}),
+    budget: parseJson(row.budget_json || '{}', {}),
+    policyVersion: row.policy_version ?? 'v1',
+    createdAt: row.created_at,
+  };
+}
+
 export function recordTurnMetrics(
   db,
-  { sessionId = null, goalId = null, totalTokens = 0, bySource = {}, brainInjectedCount = 0, now = new Date().toISOString() } = {},
+  {
+    sessionId = null,
+    goalId = null,
+    totalTokens = 0,
+    bySource = {},
+    brainInjectedCount = 0,
+    taskId = null,
+    attemptId = null,
+    role = null,
+    difficulty = null,
+    engine = null,
+    model = null,
+    effort = null,
+    pool = null,
+    providerAccount = null,
+    outcome = null,
+    accepted = undefined,
+    durationMs = null,
+    retryCount = 0,
+    costUsd = null,
+    inputTokens = null,
+    outputTokens = null,
+    evidence = null,
+    routeKey = null,
+    decisionId = null,
+    now = new Date().toISOString(),
+  } = {},
 ) {
   ensureBrainSchema(db);
-  db.prepare(
-    `INSERT INTO brain_turn_metrics (session_id, goal_id, total_tokens, by_source_json, brain_injected_count, created_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
-  ).run(
-    normalizeOptional(sessionId),
-    normalizeOptionalInt(goalId, 'goalId'),
-    Math.max(0, Math.trunc(Number(totalTokens) || 0)),
-    JSON.stringify(bySource && typeof bySource === 'object' ? bySource : {}),
-    Math.max(0, Math.trunc(Number(brainInjectedCount) || 0)),
-    now,
-  );
+  const normEngine = normalizeOptional(engine)?.toLowerCase() ?? null;
+  const normModel = normalizeOptional(model)?.toLowerCase() ?? null;
+  const normEffort = normalizeOptional(effort)?.toLowerCase() ?? null;
+  const normPool = normalizeOptional(pool)?.toLowerCase() ?? null;
+  const normOutcome = normalizeOutcome(outcome);
+  const normAccepted = normalizeAccepted(accepted, normOutcome);
+  const normRouteKey =
+    normalizeOptional(routeKey)?.toLowerCase() ??
+    (normEngine ? buildRouteKey({ engine: normEngine, model: normModel, effort: normEffort }) : null);
+  const normAttemptId = normalizeOptional(attemptId);
+  const normEvidenceJson =
+    evidence === null || evidence === undefined
+      ? null
+      : typeof evidence === 'string'
+        ? evidence
+        : JSON.stringify(evidence);
+
+  const row = db
+    .prepare(
+      `INSERT INTO brain_turn_metrics (
+         session_id, goal_id, total_tokens, by_source_json, brain_injected_count,
+         task_id, attempt_id, role, difficulty, engine, model, effort, pool, provider_account,
+         outcome, accepted, duration_ms, retry_count, cost_usd, input_tokens, output_tokens,
+         evidence_json, route_key, decision_id, created_at
+       ) VALUES (
+         ?1, ?2, ?3, ?4, ?5,
+         ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+         ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+         ?22, ?23, ?24, ?25
+       )
+       ON CONFLICT(attempt_id) WHERE attempt_id IS NOT NULL DO UPDATE SET
+         session_id = COALESCE(excluded.session_id, brain_turn_metrics.session_id),
+         goal_id = COALESCE(excluded.goal_id, brain_turn_metrics.goal_id),
+         total_tokens = CASE WHEN excluded.total_tokens > 0 THEN excluded.total_tokens ELSE brain_turn_metrics.total_tokens END,
+         by_source_json = CASE WHEN excluded.by_source_json != '{}' THEN excluded.by_source_json ELSE brain_turn_metrics.by_source_json END,
+         brain_injected_count = CASE WHEN excluded.brain_injected_count > 0 THEN excluded.brain_injected_count ELSE brain_turn_metrics.brain_injected_count END,
+         task_id = COALESCE(excluded.task_id, brain_turn_metrics.task_id),
+         role = COALESCE(excluded.role, brain_turn_metrics.role),
+         difficulty = COALESCE(excluded.difficulty, brain_turn_metrics.difficulty),
+         engine = COALESCE(excluded.engine, brain_turn_metrics.engine),
+         model = COALESCE(excluded.model, brain_turn_metrics.model),
+         effort = COALESCE(excluded.effort, brain_turn_metrics.effort),
+         pool = COALESCE(excluded.pool, brain_turn_metrics.pool),
+         provider_account = COALESCE(excluded.provider_account, brain_turn_metrics.provider_account),
+         outcome = COALESCE(excluded.outcome, brain_turn_metrics.outcome),
+         accepted = COALESCE(excluded.accepted, brain_turn_metrics.accepted),
+         duration_ms = COALESCE(excluded.duration_ms, brain_turn_metrics.duration_ms),
+         retry_count = MAX(brain_turn_metrics.retry_count, excluded.retry_count),
+         cost_usd = COALESCE(excluded.cost_usd, brain_turn_metrics.cost_usd),
+         input_tokens = COALESCE(excluded.input_tokens, brain_turn_metrics.input_tokens),
+         output_tokens = COALESCE(excluded.output_tokens, brain_turn_metrics.output_tokens),
+         evidence_json = COALESCE(excluded.evidence_json, brain_turn_metrics.evidence_json),
+         route_key = COALESCE(excluded.route_key, brain_turn_metrics.route_key),
+         decision_id = COALESCE(excluded.decision_id, brain_turn_metrics.decision_id)
+       RETURNING *`,
+    )
+    .get(
+      normalizeOptional(sessionId),
+      normalizeOptionalInt(goalId, 'goalId'),
+      Math.max(0, Math.trunc(Number(totalTokens) || 0)),
+      JSON.stringify(bySource && typeof bySource === 'object' ? bySource : {}),
+      Math.max(0, Math.trunc(Number(brainInjectedCount) || 0)),
+      normalizeOptional(taskId),
+      normAttemptId,
+      normalizeOptional(role)?.toLowerCase() ?? null,
+      normalizeOptional(difficulty)?.toLowerCase() ?? null,
+      normEngine,
+      normModel,
+      normEffort,
+      normPool,
+      normalizeOptional(providerAccount),
+      normOutcome,
+      normAccepted,
+      normalizeOptionalNonNegInt(durationMs),
+      Math.max(0, Math.trunc(Number(retryCount) || 0)),
+      normalizeOptionalNumber(costUsd),
+      normalizeOptionalNonNegInt(inputTokens),
+      normalizeOptionalNonNegInt(outputTokens),
+      normEvidenceJson,
+      normRouteKey,
+      normalizeOptional(decisionId),
+      now,
+    );
+  return attemptFromRow(row);
+}
+
+/**
+ * Attributes a final or review outcome to an attempt (upserting by `attemptId`).
+ */
+export function recordAttemptOutcome(db, input = {}) {
+  const attemptId = normalizeOptional(input.attemptId);
+  if (!attemptId) {
+    throw new Error('recordAttemptOutcome requires attemptId');
+  }
+  return recordTurnMetrics(db, { ...input, attemptId });
+}
+
+/**
+ * Lists attempt history rows from `brain_turn_metrics` with deterministic ordering.
+ */
+export function listAttemptHistory(
+  db,
+  {
+    role = null,
+    difficulty = null,
+    engine = null,
+    model = null,
+    effort = null,
+    routeKey = null,
+    taskId = null,
+    sessionId = null,
+    goalId = null,
+    outcome = null,
+    acceptedOnly = false,
+    resolvedOnly = false,
+    withRouteOnly = false,
+    since = null,
+    order = 'asc',
+    limit = 1000,
+  } = {},
+) {
+  ensureBrainSchema(db);
+  const where = [];
+  const params = [];
+  const addEq = (col, val) => {
+    params.push(val);
+    where.push(`${col} = ?${params.length}`);
+  };
+  if (role) addEq('role', String(role).trim().toLowerCase());
+  if (difficulty) addEq('difficulty', String(difficulty).trim().toLowerCase());
+  if (engine) addEq('engine', String(engine).trim().toLowerCase());
+  if (model) addEq('model', String(model).trim().toLowerCase());
+  if (effort) addEq('effort', String(effort).trim().toLowerCase());
+  if (routeKey) addEq('route_key', String(routeKey).trim().toLowerCase());
+  if (taskId) addEq('task_id', String(taskId).trim());
+  if (sessionId) addEq('session_id', String(sessionId).trim());
+  if (goalId != null) addEq('goal_id', Number(goalId));
+  if (outcome) addEq('outcome', normalizeOutcome(outcome));
+  if (acceptedOnly) where.push('accepted = 1');
+  if (resolvedOnly) where.push('accepted IS NOT NULL');
+  if (withRouteOnly) where.push('route_key IS NOT NULL');
+  if (since) {
+    params.push(String(since));
+    where.push(`created_at >= ?${params.length}`);
+  }
+
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const dir = String(order).toLowerCase() === 'desc' ? 'DESC' : 'ASC';
+  params.push(Math.max(1, Math.trunc(Number(limit) || 1000)));
+  const rows = db
+    .prepare(
+      `SELECT * FROM brain_turn_metrics ${whereSql} ORDER BY created_at ${dir}, id ${dir} LIMIT ?${params.length}`,
+    )
+    .all(...params);
+  return rows.map(attemptFromRow);
+}
+
+export function recordRoutingDecision(db, decision = {}) {
+  ensureBrainSchema(db);
+  const decisionId = normalizeOptional(decision.decisionId);
+  if (!decisionId) throw new Error('recordRoutingDecision requires decisionId');
+  const now = decision.now ?? decision.createdAt ?? new Date().toISOString();
+  const sel = decision.selected ?? null;
+  const row = db
+    .prepare(
+      `INSERT INTO brain_routing_decisions (
+         decision_id, task_id, session_id, goal_id, role, difficulty,
+         selected_route_key, engine, model, effort, pool,
+         adaptive_enabled, override_applied, stats_scope,
+         candidates_json, explanation_json, weights_json, budget_json, policy_version, created_at
+       ) VALUES (
+         ?1, ?2, ?3, ?4, ?5, ?6,
+         ?7, ?8, ?9, ?10, ?11,
+         ?12, ?13, ?14,
+         ?15, ?16, ?17, ?18, ?19, ?20
+       )
+       RETURNING *`,
+    )
+    .get(
+      decisionId,
+      normalizeOptional(decision.taskId),
+      normalizeOptional(decision.sessionId),
+      normalizeOptionalInt(decision.goalId, 'goalId'),
+      String(decision.role ?? 'implement').toLowerCase(),
+      String(decision.difficulty ?? 'medium').toLowerCase(),
+      sel?.routeKey ?? null,
+      sel?.engine ?? null,
+      sel?.model ?? null,
+      sel?.effort ?? null,
+      sel?.pool ?? null,
+      decision.adaptiveEnabled === false ? 0 : 1,
+      decision.overrideApplied ? 1 : 0,
+      normalizeOptional(decision.statsScope),
+      JSON.stringify(Array.isArray(decision.candidates) ? decision.candidates : []),
+      JSON.stringify(decision.explanation && typeof decision.explanation === 'object' ? decision.explanation : {}),
+      JSON.stringify(decision.weights && typeof decision.weights === 'object' ? decision.weights : {}),
+      JSON.stringify(decision.budget && typeof decision.budget === 'object' ? decision.budget : {}),
+      String(decision.policyVersion ?? 'v1'),
+      now,
+    );
+  return decisionFromRow(row);
+}
+
+export function getRoutingDecision(db, decisionId) {
+  ensureBrainSchema(db);
+  const id = normalizeOptional(decisionId);
+  if (!id) return null;
+  const row = db.prepare('SELECT * FROM brain_routing_decisions WHERE decision_id = ?1').get(id);
+  return decisionFromRow(row);
+}
+
+export function listRoutingDecisions(
+  db,
+  { role = null, difficulty = null, taskId = null, sessionId = null, order = 'desc', limit = 100 } = {},
+) {
+  ensureBrainSchema(db);
+  const where = [];
+  const params = [];
+  const addEq = (col, val) => {
+    params.push(val);
+    where.push(`${col} = ?${params.length}`);
+  };
+  if (role) addEq('role', String(role).trim().toLowerCase());
+  if (difficulty) addEq('difficulty', String(difficulty).trim().toLowerCase());
+  if (taskId) addEq('task_id', String(taskId).trim());
+  if (sessionId) addEq('session_id', String(sessionId).trim());
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const dir = String(order).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
+  params.push(Math.max(1, Math.trunc(Number(limit) || 100)));
+  const rows = db
+    .prepare(
+      `SELECT * FROM brain_routing_decisions ${whereSql} ORDER BY created_at ${dir}, id ${dir} LIMIT ?${params.length}`,
+    )
+    .all(...params);
+  return rows.map(decisionFromRow);
 }
 
 /**
