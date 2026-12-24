@@ -8,7 +8,7 @@
  * when an app requires approval.
  *
  * Usage:
- *   node scripts/desk-live-check.mjs [--dry-run] [--app <name>] [--model <id>] [--timeout-ms <ms>] [--out <file>]
+ *   node scripts/desk-live-check.mjs [--dry-run] [--app <name>] [--prompt <text>] [--model <id>] [--timeout-ms <ms>] [--out <file>]
  */
 import { spawn as nodeSpawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -31,6 +31,7 @@ function parseArgs(argv) {
   const opts = {
     dryRun: false,
     app: null,
+    prompt: null,
     model: null,
     timeoutMs: DEFAULT_TIMEOUT_MS,
     out: null,
@@ -41,6 +42,9 @@ function parseArgs(argv) {
       opts.dryRun = true;
     } else if (arg === '--app' && argv[i + 1]) {
       opts.app = argv[i + 1];
+      i += 1;
+    } else if (arg === '--prompt' && argv[i + 1]) {
+      opts.prompt = argv[i + 1];
       i += 1;
     } else if (arg === '--model' && argv[i + 1]) {
       opts.model = argv[i + 1];
@@ -153,7 +157,7 @@ async function main() {
   }
 
   const record = {
-    prompt: buildLookOnlyPrompt(opts.app),
+    prompt: opts.prompt || buildLookOnlyPrompt(opts.app),
     timeoutMs: opts.timeoutMs,
     spawnCommand: null,
     spawnArgs: [],
