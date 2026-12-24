@@ -679,4 +679,68 @@ describe('web/public/components/onboarding', () => {
     await tick();
     assert.equal(ob.getState().completed, true);
   });
+
+  it('supports Browse folder picker, navigation, relie.db detection, and Escape dismissal', async () => {
+    const browseCalls = [];
+    const { win, ob } = mountOnboarding({
+      initialState: {
+        workspacePath: '/home/dev/source/relie-workspace',
+      },
+      browseDirectories: async (dirPath) => {
+        browseCalls.push(dirPath);
+        if (!dirPath || dirPath === '/home/dev/source/relie-workspace' || dirPath === '/home/dev/source') {
+          return {
+            ok: true,
+            path: '/home/dev/source',
+            parent: '/home/dev',
+            home: '/home/dev',
+            entries: [
+              { name: 'existing-ws', path: '/home/dev/source/existing-ws', hasDb: true },
+              { name: 'scratch', path: '/home/dev/source/scratch', hasDb: false },
+            ],
+          };
+        }
+        return {
+          ok: true,
+          path: dirPath,
+          parent: '/home/dev/source',
+          home: '/home/dev',
+          entries: [],
+        };
+      },
+    });
+
+    const browseBtn = button(ob.root, 'Browse');
+    assert.ok(browseBtn, 'Browse button is rendered on Screen 1');
+    browseBtn.dispatchEvent('click');
+    await tick();
+
+    assert.deepEqual(browseCalls, ['/home/dev/source/relie-workspace']);
+    const browserBox = byClass(ob.root, 'onboarding-browser')[0];
+    assert.equal(browserBox.hidden, false);
+    const folderItems = byClass(ob.root, 'onboarding-browser-item');
+    assert.equal(folderItems.length, 2);
+    assert.match(text(folderItems[0]), /existing-ws/);
+    assert.match(text(folderItems[0]), /relie\.db/);
+
+    // Clicking a folder with relie.db updates workspacePath and switches to open mode
+    folderItems[0].dispatchEvent('click');
+    await tick();
+    assert.equal(ob.getState().workspacePath, '/home/dev/source/existing-ws');
+    assert.equal(ob.getState().mode, 'open');
+
+    // Escape closes the browser without leaving Screen 1
+    win.dispatchKey('Escape');
+    assert.equal(browserBox.hidden, true);
+    assert.equal(ob.getState().step, 'workspace');
+
+    // Re-open and click Use this folder
+    button(ob.root, 'Browse').dispatchEvent('click');
+    await tick();
+    button(ob.root, 'Up').dispatchEvent('click');
+    await tick();
+    button(ob.root, 'Use this folder').dispatchEvent('click');
+    assert.equal(ob.getState().workspacePath, '/home/dev/source');
+    assert.equal(browserBox.hidden, true);
+  });
 });

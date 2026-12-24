@@ -59,7 +59,11 @@ export function readOnboarding({ env = process.env, homeDir, file } = {}) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return null;
     }
-    const version = Number.isInteger(raw.version) ? raw.version : null;
+    const version = Number.isInteger(raw.version)
+      ? raw.version
+      : Number.isInteger(raw.onboardingVersion)
+        ? raw.onboardingVersion
+        : null;
     const completedAt =
       typeof raw.completedAt === 'string' && raw.completedAt.trim()
         ? raw.completedAt.trim()

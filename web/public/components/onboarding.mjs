@@ -304,6 +304,7 @@ export function createOnboarding(opts = {}) {
   const cb = {
     createWorkspace: resolveCallback(opts, 'createWorkspace', 'onCreateWorkspace'),
     openWorkspace: resolveCallback(opts, 'openWorkspace', 'onOpenWorkspace'),
+    browseDirectories: resolveCallback(opts, 'browseDirectories', 'onBrowseDirectories', 'browse'),
     getAgentStatuses: resolveCallback(opts, 'getAgentStatuses', 'onGetAgentStatuses', 'checkAgents'),
     selectDefaultAgent: resolveCallback(opts, 'selectDefaultAgent', 'onSelectDefaultAgent'),
     retryAgents: resolveCallback(opts, 'retryAgents', 'onRetryAgents'),
@@ -345,6 +346,14 @@ export function createOnboarding(opts = {}) {
     statusMessage: '',
     reopened: Boolean(init.reopened ?? opts.reopened),
     canClose: Boolean(init.canClose ?? opts.canClose ?? init.reopened ?? opts.reopened ?? cb.onClose),
+    browserOpen: false,
+    browserLoading: false,
+    browserPath: '',
+    browserParent: null,
+    browserHome: null,
+    browserEntries: [],
+    browserError: null,
+    browserTruncated: false,
     skipped: false,
     completed: false,
   };
@@ -359,6 +368,7 @@ export function createOnboarding(opts = {}) {
 
   let destroyed = false;
   let agentsRequestSeq = 0;
+  let browseRequestSeq = 0;
 
   return withDoc(doc, () => {
     const eyebrow = h('div', { class: 'onboarding-eyebrow' });
@@ -517,12 +527,93 @@ export function createOnboarding(opts = {}) {
         update({ workspacePath: val, ...(state.errorField === 'path' ? { error: null, errorField: null } : {}) });
       },
     });
+    const browseBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn onboarding-btn-secondary onboarding-browse-btn',
+        'aria-expanded': 'false',
+        onClick: () => {
+          if (state.browserOpen) closeBrowser();
+          else void openBrowser(state.workspacePath);
+        },
+      },
+      'Browse',
+    );
+    const pathRow = h('div', { class: 'onboarding-path-row' }, pathInput, browseBtn);
+    const browserUpBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn-small onboarding-btn-secondary',
+        onClick: () => {
+          if (state.browserParent) void openBrowser(state.browserParent);
+        },
+      },
+      'Up',
+    );
+    const browserHomeBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn-small onboarding-btn-secondary',
+        onClick: () => {
+          if (state.browserHome) void openBrowser(state.browserHome);
+        },
+      },
+      'Home',
+    );
+    const browserUseBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn-small btn-primary onboarding-btn-primary',
+        onClick: () => {
+          if (state.browserPath) {
+            update({
+              workspacePath: state.browserPath,
+              browserOpen: false,
+              error: null,
+              errorField: null,
+              statusMessage: `Selected ${state.browserPath}`,
+            });
+            pathInput.focus?.();
+          }
+        },
+      },
+      'Use this folder',
+    );
+    const browserCloseBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn-small onboarding-btn-ghost',
+        onClick: () => closeBrowser(),
+      },
+      'Close',
+    );
+    const browserCurrentPath = h('code', { class: 'onboarding-browser-path' });
+    const browserHeader = h(
+      'div',
+      { class: 'onboarding-browser-head' },
+      h('div', { class: 'onboarding-browser-nav' }, browserUpBtn, browserHomeBtn, browserCurrentPath),
+      h('div', { class: 'onboarding-browser-actions' }, browserUseBtn, browserCloseBtn),
+    );
+    const browserList = h('div', { class: 'onboarding-browser-list' });
+    const browserBox = h(
+      'div',
+      { class: 'onboarding-browser', role: 'region', 'aria-label': 'Browse workspace folders' },
+      browserHeader,
+      browserList,
+    );
+    setHidden(browserBox, true);
+
     const pathHint = h(
       'p',
       { class: 'onboarding-field-hint', id: pathHintId },
       'Relie creates the folder and initializes the local database automatically.',
     );
-    const pathField = h('div', { class: 'onboarding-field' }, pathLabel, pathInput, pathHint);
+    const pathField = h('div', { class: 'onboarding-field' }, pathLabel, pathRow, browserBox, pathHint);
 
     const nameLabel = h('label', { class: 'onboarding-label', for: nameInputId }, 'Workspace name (optional)');
     const nameInput = h('input', {
@@ -671,6 +762,65 @@ export function createOnboarding(opts = {}) {
     function switchMode(nextMode) {
       if (state.busy || state.mode === nextMode) return;
       update({ mode: nextMode, error: null, errorField: null });
+    }
+
+    function closeBrowser() {
+      if (!state.browserOpen) return;
+      update({ browserOpen: false, browserLoading: false, browserError: null });
+    }
+
+    async function openBrowser(targetPath = state.workspacePath) {
+      if (state.busy) return;
+      if (!cb.browseDirectories) {
+        update({
+          browserOpen: true,
+          browserLoading: false,
+          browserPath: String(targetPath ?? '').trim(),
+          browserParent: null,
+          browserHome: null,
+          browserEntries: [],
+          browserError: 'Folder browsing requires the setup server; enter a workspace path above.',
+        });
+        return;
+      }
+
+      const seq = ++browseRequestSeq;
+      const requested = String(targetPath ?? '').trim();
+      update({
+        browserOpen: true,
+        browserLoading: true,
+        browserError: null,
+        statusMessage: 'Loading folders…',
+      });
+
+      try {
+        const res = await Promise.resolve(cb.browseDirectories(requested));
+        if (destroyed || seq !== browseRequestSeq) return;
+        const errMsg = extractResultError(res);
+        if (errMsg) throw new Error(errMsg);
+        const entries = Array.isArray(res?.entries) ? res.entries : [];
+        update({
+          browserOpen: true,
+          browserLoading: false,
+          browserPath: String(res?.path ?? requested),
+          browserParent: res?.parent ?? null,
+          browserHome: res?.home ?? null,
+          browserEntries: entries,
+          browserTruncated: Boolean(res?.truncated),
+          browserError: null,
+          statusMessage: `Loaded ${entries.length} folders in ${String(res?.path ?? requested)}.`,
+        });
+      } catch (err) {
+        if (destroyed || seq !== browseRequestSeq) return;
+        const message = String(err?.message ?? err ?? 'Could not browse folders.');
+        update({
+          browserOpen: true,
+          browserLoading: false,
+          browserEntries: [],
+          browserError: message,
+          statusMessage: message,
+        });
+      }
     }
 
     async function setStep(nextStep) {
@@ -1040,6 +1190,11 @@ export function createOnboarding(opts = {}) {
       const ctrl = Boolean(e?.ctrlKey || e?.metaKey);
 
       if (key === 'Escape') {
+        if (state.browserOpen) {
+          e.preventDefault?.();
+          closeBrowser();
+          return;
+        }
         if (state.error) {
           e.preventDefault?.();
           update({ error: null, errorField: null });
@@ -1217,6 +1372,52 @@ export function createOnboarding(opts = {}) {
           pathInput.value = state.workspacePath;
         }
         pathInput.disabled = state.busy;
+        browseBtn.disabled = state.busy;
+        browseBtn.textContent = state.browserOpen ? 'Hide' : 'Browse';
+        setAttr(browseBtn, 'aria-expanded', state.browserOpen ? 'true' : 'false');
+        setHidden(browserBox, !isWs || !state.browserOpen);
+        if (state.browserOpen) {
+          browserCurrentPath.textContent = state.browserPath || '…';
+          browserUpBtn.disabled = state.busy || state.browserLoading || !state.browserParent;
+          browserHomeBtn.disabled = state.busy || state.browserLoading || !state.browserHome;
+          browserUseBtn.disabled = state.busy || state.browserLoading || !state.browserPath;
+          browserCloseBtn.disabled = state.busy;
+
+          if (state.browserLoading) {
+            browserList.replaceChildren(h('p', { class: 'onboarding-browser-empty' }, 'Loading folders…'));
+          } else if (state.browserError) {
+            browserList.replaceChildren(h('p', { class: 'onboarding-browser-error' }, state.browserError));
+          } else if (state.browserEntries.length === 0) {
+            browserList.replaceChildren(h('p', { class: 'onboarding-browser-empty' }, 'No subfolders found here.'));
+          } else {
+            browserList.replaceChildren(
+              ...state.browserEntries.map((entry) =>
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: ['onboarding-browser-item', entry.hasDb ? 'has-db' : ''],
+                    disabled: state.busy,
+                    onClick: () => {
+                      update({
+                        workspacePath: entry.path,
+                        ...(entry.hasDb ? { mode: 'open' } : {}),
+                        error: null,
+                        errorField: null,
+                      });
+                      void openBrowser(entry.path);
+                    },
+                  },
+                  h('span', { class: 'onboarding-browser-name' }, entry.name),
+                  entry.hasDb ? h('span', { class: 'onboarding-badge onboarding-badge--ready' }, 'relie.db') : null,
+                ),
+              ),
+              ...(state.browserTruncated
+                ? [h('p', { class: 'onboarding-browser-empty' }, 'Showing first 200 folders.')]
+                : []),
+            );
+          }
+        }
         const pathHasError = Boolean(state.error && state.errorField === 'path');
         setAttr(pathInput, 'aria-invalid', pathHasError ? 'true' : null);
         setAttr(pathInput, 'aria-describedby', pathHasError ? `${alertId} ${pathHintId}` : pathHintId);
@@ -1299,6 +1500,7 @@ export function createOnboarding(opts = {}) {
         agents: state.agents.map((a) => ({ ...a })),
       }),
       setStep,
+      browse: openBrowser,
       loadAgents,
       selectAgent,
       retry,

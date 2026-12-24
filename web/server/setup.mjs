@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { DEFAULT_ENGINES, normalizeEngineId } from '../../src/domain/engines.mjs';
 import { dbPath, onboardingPath, resolveHomeDir } from '../../src/domain/paths.mjs';
@@ -120,6 +120,129 @@ export function validateWorkspacePath(
   }
 
   return resolved;
+}
+
+const MAX_BROWSE_ENTRIES = 200;
+
+function validateBrowsePath(rawPath, { env = process.env, homeDir, allowedRoots } = {}) {
+  if (rawPath === undefined || rawPath === null || String(rawPath).trim() === '') {
+    const fallback =
+      (Array.isArray(allowedRoots) && allowedRoots.length > 0 ? resolve(allowedRoots[0]) : null) ??
+      resolveHomeDir({ env, homeDir });
+    if (!fallback) {
+      throw new SetupHttpError(400, 'Browse path is required');
+    }
+    return fallback;
+  }
+
+  const trimmed = String(rawPath).trim();
+  if (CONTROL_CHAR_RE.test(trimmed)) {
+    throw new SetupHttpError(400, 'Invalid browse path');
+  }
+  if (TRAVERSAL_SEGMENT_RE.test(trimmed)) {
+    throw new SetupHttpError(400, 'Browse path cannot contain ".." traversal segments');
+  }
+
+  let candidate = trimmed;
+  if (trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    const home = resolveHomeDir({ env, homeDir });
+    if (!home) {
+      throw new SetupHttpError(400, 'Cannot expand "~" without a home directory');
+    }
+    const rest = trimmed.slice(1).replace(/^[\\/]+/, '');
+    candidate = rest ? join(home, rest) : home;
+  }
+
+  if (!isAbsolute(candidate)) {
+    throw new SetupHttpError(400, 'Browse path must be an absolute path');
+  }
+
+  const resolved = resolve(candidate);
+  if (Array.isArray(allowedRoots) && allowedRoots.length > 0) {
+    const ok = allowedRoots.some((root) => isWithinRoot(resolve(root), resolved));
+    if (!ok) {
+      throw new SetupHttpError(403, 'Browse path is outside allowed directories');
+    }
+  }
+  return resolved;
+}
+
+function listBrowseDirectories(rawPath, { env = process.env, homeDir, allowedRoots } = {}) {
+  let target = validateBrowsePath(rawPath, { env, homeDir, allowedRoots });
+
+  while (!isExistingDirectory(target)) {
+    const parent = dirname(target);
+    if (parent === target) break;
+    if (
+      Array.isArray(allowedRoots) &&
+      allowedRoots.length > 0 &&
+      !allowedRoots.some((root) => isWithinRoot(resolve(root), parent))
+    ) {
+      break;
+    }
+    target = parent;
+  }
+
+  if (!isExistingDirectory(target)) {
+    throw new SetupHttpError(404, `Directory does not exist: ${target}`);
+  }
+
+  let rawEntries = [];
+  try {
+    rawEntries = readdirSync(target, { withFileTypes: true });
+  } catch (err) {
+    throw new SetupHttpError(403, `Cannot read directory "${target}": ${err?.message ?? err}`);
+  }
+
+  const dirs = [];
+  for (const entry of rawEntries) {
+    let isDir = entry.isDirectory();
+    if (!isDir && entry.isSymbolicLink?.()) {
+      isDir = isExistingDirectory(join(target, entry.name));
+    }
+    if (!isDir) continue;
+    const fullPath = join(target, entry.name);
+    dirs.push({
+      name: entry.name,
+      path: fullPath,
+      hasDb: isExistingFile(dbPath(fullPath)),
+    });
+  }
+
+  dirs.sort((a, b) => {
+    if (a.hasDb !== b.hasDb) return a.hasDb ? -1 : 1;
+    const aDot = a.name.startsWith('.');
+    const bDot = b.name.startsWith('.');
+    if (aDot !== bDot) return aDot ? 1 : -1;
+    return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+  });
+
+  const truncated = dirs.length > MAX_BROWSE_ENTRIES;
+  const entries = truncated ? dirs.slice(0, MAX_BROWSE_ENTRIES) : dirs;
+  const rawParent = dirname(target);
+  const hasAllowedParent =
+    rawParent !== target &&
+    (!Array.isArray(allowedRoots) ||
+      allowedRoots.length === 0 ||
+      allowedRoots.some((root) => isWithinRoot(resolve(root), rawParent)));
+
+  const rawHome = resolveHomeDir({ env, homeDir });
+  const home =
+    rawHome &&
+    (!Array.isArray(allowedRoots) ||
+      allowedRoots.length === 0 ||
+      allowedRoots.some((root) => isWithinRoot(resolve(root), rawHome)))
+      ? rawHome
+      : null;
+
+  return {
+    ok: true,
+    path: target,
+    parent: hasAllowedParent ? rawParent : null,
+    home,
+    entries,
+    truncated,
+  };
 }
 
 function formatAgentForSetup(item) {
@@ -312,6 +435,7 @@ export function createSetupRoutes(options = {}) {
       workerStarted: Boolean(isWorkerStarted()),
       pendingWorkspace,
       suggestedPath,
+      ...(status.reason === 'interrupted' && status.workspaceValid ? { step: 'agents' } : {}),
       recentWorkspaces: buildRecentWorkspaces({
         activeWorkspace,
         pendingWorkspace,
@@ -528,6 +652,10 @@ export function createSetupRoutes(options = {}) {
         const reopen =
           isTruthyQuery(ctx.query?.get('reopen')) || isTruthyQuery(ctx.query?.get('setup'));
         return buildStatusPayload({ reopen });
+      }
+      if (method === 'GET' && pathname === '/api/setup/browse') {
+        const targetPath = ctx.query?.get('path') ?? undefined;
+        return listBrowseDirectories(targetPath, { env, homeDir, allowedRoots });
       }
       if (method === 'POST' && pathname === '/api/setup/workspace') {
         return await handleWorkspace(ctx);

@@ -1960,6 +1960,10 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       },
       createWorkspace: (payload) => submitWorkspace('create', payload),
       openWorkspace: (payload) => submitWorkspace('open', payload),
+      browseDirectories: (dirPath) =>
+        store.fetchJson(
+          dirPath ? `/api/setup/browse?path=${encodeURIComponent(dirPath)}` : '/api/setup/browse',
+        ),
       getAgentStatuses: () => fetchAgents(),
       retryAgents: () => fetchAgents(),
       skipAgents: async ({ workspace, agents }) =>

@@ -366,6 +366,27 @@ describe('onboarding & saved workspace discovery', () => {
       assert.equal(corruptStatus.needsSetup, false);
       assert.equal(corruptStatus.reason, 'legacy');
       assert.equal(corruptStatus.workspace, legacyWs);
+
+      // 6. Interrupted setup (completedAt: null) on default legacy path does NOT skip onboarding
+      saveOnboarding({ workspace: legacyWs, completedAt: null }, { homeDir: home });
+      const interruptedStatus = getSetupStatus({ env: { HOME: home }, cwd: neutralCwd });
+      assert.equal(interruptedStatus.needsSetup, true);
+      assert.equal(interruptedStatus.ready, false);
+      assert.equal(interruptedStatus.reason, 'interrupted');
+      assert.equal(interruptedStatus.workspace, legacyWs);
+      assert.equal(interruptedStatus.workspaceValid, true);
+      assert.equal(interruptedStatus.completed, false);
+      assert.equal(findWorkspace({ env: { HOME: home }, cwd: neutralCwd }), legacyWs);
+
+      // 7. onboardingVersion alias is accepted when reading hand-authored files
+      writeFileSync(
+        file,
+        JSON.stringify({ onboardingVersion: 1, completedAt: '2026-12-24T12:00:00Z', workspace: recoveredWs }),
+      );
+      const aliasStatus = getSetupStatus({ env: { HOME: home }, cwd: neutralCwd });
+      assert.equal(aliasStatus.needsSetup, false);
+      assert.equal(aliasStatus.reason, 'completed');
+      assert.equal(aliasStatus.workspace, recoveredWs);
     });
   });
 });

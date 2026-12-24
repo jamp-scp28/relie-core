@@ -375,6 +375,102 @@
   color: var(--study-soft, var(--color-ink));
 }
 
+.onboarding-path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.onboarding-path-row .onboarding-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.onboarding-browse-btn {
+  flex: none;
+  white-space: nowrap;
+}
+
+.onboarding-browser {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--study-rule, var(--color-line));
+  background: color-mix(in srgb, var(--study-bg, var(--color-paper)) 78%, transparent);
+}
+
+.onboarding-browser[hidden] {
+  display: none;
+}
+
+.onboarding-browser-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.onboarding-browser-nav,
+.onboarding-browser-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.onboarding-browser-path {
+  font: 11.5px/1.3 "DM Mono", var(--font-mono);
+  color: var(--study-muted, var(--color-muted));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 280px;
+}
+
+.onboarding-browser-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 196px;
+  overflow-y: auto;
+}
+
+.onboarding-browser-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--study-ink, var(--color-ink));
+  font: 13px/1.3 "DM Sans", var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+
+.onboarding-browser-item:hover:not(:disabled) {
+  border-color: var(--study-rule, var(--color-line));
+  background: var(--color-azure-soft);
+}
+
+.onboarding-browser-empty,
+.onboarding-browser-error {
+  margin: 4px 2px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--study-muted, var(--color-muted));
+}
+
+.onboarding-browser-error {
+  color: var(--color-danger);
+}
+
 .onboarding-input {
   width: 100%;
   padding: 10px 12px;

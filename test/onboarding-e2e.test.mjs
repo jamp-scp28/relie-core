@@ -37,7 +37,7 @@ function withTempDir(fn) {
   return Promise.resolve()
     .then(() => fn(dir))
     .finally(() => {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
     });
 }
 
@@ -613,6 +613,22 @@ describe('onboarding end-to-end (subprocess -> setup API -> Study UI -> persiste
 
           await waitFor(() => root1.querySelector('.onboarding-root'), { message: 'onboarding UI mounted' });
           assert.equal(esUrls.length, 0, 'SSE does not connect before setup completes');
+
+          // Screen 1: verify Browse button queries /api/setup/browse and can be dismissed
+          const browseBtn = root1.querySelectorAll('button').find((b) => b.textContent === 'Browse');
+          assert.ok(browseBtn, 'Browse button is present on Screen 1');
+          browseBtn.click();
+          await waitFor(
+            () => {
+              const box = root1.querySelector('.onboarding-browser');
+              return box && !box.hidden && root1.querySelector('.onboarding-browser-path')?.textContent === homeDir;
+            },
+            { message: 'Browse panel loaded home directory from /api/setup/browse' },
+          );
+          root1.querySelectorAll('button').find((b) => b.textContent === 'Close').click();
+          await waitFor(() => root1.querySelector('.onboarding-browser')?.hidden === true, {
+            message: 'Browse panel closed',
+          });
 
           // Screen 1: create workspace via POST /api/setup/workspace
           root1.querySelectorAll('.onboarding-mode-btn').find((b) => b.dataset.mode === 'create').click();

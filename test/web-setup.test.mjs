@@ -32,7 +32,7 @@ function withTempDir(fn) {
   return Promise.resolve()
     .then(() => fn(dir))
     .finally(() => {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
     });
 }
 
@@ -205,6 +205,27 @@ describe('web/server/setup.mjs path validation & authenticated pre-DB setup', ()
         assert.deepEqual(events, []);
 
         // Bad workspace payloads rejected over HTTP
+        const unauthBrowse = await apiJson(web.url, '/api/setup/browse');
+        assert.equal(unauthBrowse.status, 401);
+
+        const traversalBrowse = await apiJson(web.url, `/api/setup/browse?path=${encodeURIComponent(`${dir}/a/../b`)}`, { cookie });
+        assert.equal(traversalBrowse.status, 400);
+
+        mkdirSync(join(dir, 'browse-parent', 'existing-ws'), { recursive: true });
+        writeFileSync(join(dir, 'browse-parent', 'existing-ws', 'relie.db'), '');
+        mkdirSync(join(dir, 'browse-parent', 'empty-dir'), { recursive: true });
+        const browseRes = await apiJson(
+          web.url,
+          `/api/setup/browse?path=${encodeURIComponent(join(dir, 'browse-parent', 'not-created-yet'))}`,
+          { cookie },
+        );
+        assert.equal(browseRes.status, 200);
+        assert.equal(browseRes.json.path, join(dir, 'browse-parent'));
+        assert.equal(browseRes.json.entries[0].name, 'existing-ws');
+        assert.equal(browseRes.json.entries[0].hasDb, true);
+        assert.equal(browseRes.json.entries[1].name, 'empty-dir');
+        assert.equal(browseRes.json.entries[1].hasDb, false);
+
         const relWs = await apiJson(web.url, '/api/setup/workspace', {
           method: 'POST',
           cookie,
@@ -645,6 +666,79 @@ describe('web/server/setup.mjs path validation & authenticated pre-DB setup', ()
         thirdCtrl.abort();
       }
       assert.equal(readOnboarding({ homeDir: home }).workspace, ws2);
+    });
+  });
+
+  it('resumes interrupted setup on default legacy path at Screen 2 after restart', async () => {
+    await withTempDir(async (dir) => {
+      const home = join(dir, 'home');
+      const neutralCwd = join(dir, 'cwd');
+      const defaultWs = join(home, 'source', 'relie-workspace');
+      mkdirSync(home, { recursive: true });
+      mkdirSync(neutralCwd, { recursive: true });
+
+      const ac1 = new AbortController();
+      const firstPromise = relieWebMain(['--port', '0'], {
+        env: { HOME: home },
+        cwd: neutralCwd,
+        homeDir: home,
+        stdout: createSilentStream(),
+        stderr: createSilentStream(),
+        signal: ac1.signal,
+        hostWorker: () => async () => {},
+        connectApi: async () => ({
+          isStandalone: true,
+          listApprovals: async () => [],
+          getActivity: async () => null,
+          shutdown: () => {},
+        }),
+        onReady: async ({ web, setupRequired }) => {
+          assert.equal(setupRequired, true);
+          const wsRes = await apiJson(web.url, '/api/setup/workspace', {
+            method: 'POST',
+            token: web.token,
+            body: { mode: 'create', path: defaultWs },
+          });
+          assert.equal(wsRes.status, 200);
+          ac1.abort();
+        },
+      });
+      assert.equal(await firstPromise, 0);
+
+      // Restart before Screen 2 completion -> must NOT skip setup as legacy
+      const ac2 = new AbortController();
+      let resumedWorkerStarted = false;
+      const secondPromise = relieWebMain(['--port', '0'], {
+        env: { HOME: home },
+        cwd: neutralCwd,
+        homeDir: home,
+        stdout: createSilentStream(),
+        stderr: createSilentStream(),
+        signal: ac2.signal,
+        hostWorker: () => {
+          resumedWorkerStarted = true;
+          return async () => {};
+        },
+        connectApi: async () => ({
+          isStandalone: true,
+          listApprovals: async () => [],
+          getActivity: async () => null,
+          shutdown: () => {},
+        }),
+        onReady: async ({ web, setupRequired, setupStatus }) => {
+          assert.equal(setupRequired, true);
+          assert.equal(setupStatus.reason, 'interrupted');
+          assert.equal(resumedWorkerStarted, false);
+          const status = await apiJson(web.url, '/api/setup/status', { token: web.token });
+          assert.equal(status.status, 200);
+          assert.equal(status.json.needsSetup, true);
+          assert.equal(status.json.reason, 'interrupted');
+          assert.equal(status.json.step, 'agents');
+          assert.equal(status.json.workspace, defaultWs);
+          ac2.abort();
+        },
+      });
+      assert.equal(await secondPromise, 0);
     });
   });
 
