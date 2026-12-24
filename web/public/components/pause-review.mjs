@@ -8,6 +8,8 @@
  *
  * Pure browser-safe ESM: no Node built-ins.
  */
+import { createQuestionState, normalizeQuestion } from '../lib/question-state.mjs';
+import { renderQuestionInput } from './question-input.mjs';
 import { h } from '../lib/h.mjs';
 import { renderMarkdown } from '../lib/markdown.mjs';
 import { openModal } from './modal.mjs';
@@ -38,44 +40,6 @@ function formatTurnTime(turn) {
     return str.slice(11, 16);
   }
   return str;
-}
-
-function normalizeOption(opt) {
-  if (typeof opt === 'string') {
-    const val = opt.trim();
-    return val ? { value: val, label: val, description: '' } : null;
-  }
-  if (opt && typeof opt === 'object') {
-    const label = cleanStr(opt.label ?? opt.title ?? opt.value);
-    const value = cleanStr(opt.value ?? opt.label ?? opt.title);
-    if (!label && !value) return null;
-    return {
-      value: value || label,
-      label: label || value,
-      description: cleanStr(opt.description ?? opt.hint),
-    };
-  }
-  return null;
-}
-
-function normalizeQuestion(q, idx) {
-  if (typeof q === 'string') {
-    const text = q.trim();
-    return {
-      key: text || `q${idx + 1}`,
-      header: '',
-      question: text,
-      options: [],
-      defaultValue: '',
-    };
-  }
-  const obj = q && typeof q === 'object' ? q : {};
-  const question = cleanStr(obj.question ?? obj.prompt ?? obj.title ?? obj.text);
-  const header = cleanStr(obj.header ?? obj.label);
-  const key = cleanStr(obj.id ?? obj.key) || question || header || `q${idx + 1}`;
-  const options = (Array.isArray(obj.options) ? obj.options : []).map(normalizeOption).filter(Boolean);
-  const defaultValue = cleanStr(obj.defaultValue ?? obj.default ?? obj.answer);
-  return { key, header, question: question || header || `Question ${idx + 1}`, options, defaultValue };
 }
 
 function setRadioChecked(radio, checked) {
@@ -361,31 +325,6 @@ function renderTurn(turn) {
   );
 }
 
-/** A question as the modal renders it: server shape (`text`, string options) or richer objects. */
-function modalQuestion(raw, idx) {
-  const q = normalizeQuestion(raw, idx);
-  const obj = raw && typeof raw === 'object' ? raw : {};
-  const descs = Array.isArray(obj.optionDescriptions) ? obj.optionDescriptions : [];
-  const options = q.options.map((o, i) => ({ ...o, description: o.description || cleanStr(descs[i]) }));
-  const flagged = (Array.isArray(obj.options) ? obj.options : []).find((o) => o && typeof o === 'object' && (o.recommended === true || o.suggested === true));
-  const recommended = cleanStr(obj.recommended ?? obj.suggested) || cleanStr(flagged?.label ?? flagged?.value ?? flagged?.title);
-  return {
-    ...q,
-    options,
-    recommended: options.some((o) => o.value === recommended) ? recommended : '',
-    hint: cleanStr(obj.hint),
-    allowOther: obj.allowOther !== false || options.length === 0,
-  };
-}
-
-/** Short option sets with short labels read best as a segmented control; the rest as cards. */
-function isSegmented(q) {
-  return q.options.length > 0 && q.options.length <= 3 && q.options.every((o) => o.label.length <= 16 && !o.description);
-}
-
-/** Identifier-like labels (camelCase, snake_case, paths, booleans) render in mono. */
-const looksLikeCode = (label) => /^[\w.\-:/@#]+$/.test(label) && /[a-z][A-Z]|[_.:/-]|^\d|^(true|false|null)$/.test(label);
-
 /**
  * Opens the loop checkpoint ("pause review") modal.
  *
@@ -419,9 +358,8 @@ export function openPauseReviewModal({
   return withDoc(doc, () => {
     let currentPause = pause && typeof pause === 'object' ? pause : {};
     let state = { busy: false, error: null };
-    /** key -> { mode: 'option' | 'other' | null, value, other }; survives re-renders. */
-    const selections = new Map();
-    const questionNodes = new Map();
+    let questionSession;
+    let questionNodes = [];
     let questions = [];
     let questionsSig = null;
 
@@ -551,26 +489,21 @@ export function openPauseReviewModal({
     const answerable = () => questions.length > 0 && Boolean(currentPause.sessionId) && typeof onAnswer === 'function';
 
     const readAnswers = () => {
-      const answers = {};
-      for (const q of questions) {
-        const sel = selections.get(q.key);
-        if (!sel) continue;
-        const val = sel.mode === 'other' ? cleanStr(sel.other) : sel.mode === 'option' ? sel.value : '';
-        if (val) answers[q.key] = val;
-      }
-      return answers;
+      return Object.fromEntries(questions.flatMap(({ question, answer }) => {
+        return answer == null ? [] : [[question.key, answer]];
+      }));
     };
 
     const setText = (el, value) => el.replaceChildren(doc.createTextNode(value));
 
     function updateDecision() {
       if (answerable()) {
-        const answers = readAnswers();
-        const vals = questions.map((q) => answers[q.key]).filter(Boolean);
+        const vals = questions.map(q => q.answer).filter(value => value != null)
+          .map(value => Array.isArray(value) ? value.join(', ') : value);
         const ready = vals.length > 0 || Boolean(cleanStr(discussInput.value));
         setText(decisionValue, vals.length ? vals.join(' • ') : 'Pick an answer to continue');
         decisionValue.className = vals.length ? 'pause-review-decision-value' : 'pause-review-decision-value is-empty';
-        primaryBtn.disabled = state.busy || !ready;
+        primaryBtn.disabled = state.busy || !ready || questions.some(q => q.question.requiresConsent && q.answer == null);
         sendOnlyBtn.disabled = state.busy || !ready;
       } else {
         const instr = cleanStr(instructionsInput.value);
@@ -581,151 +514,8 @@ export function openPauseReviewModal({
       setText(primaryLabel, state.busy ? 'Resuming…' : 'Resume loop');
     }
 
-    function refreshQuestion(q) {
-      const parts = questionNodes.get(q.key);
-      if (!parts) return;
-      const sel = selections.get(q.key) ?? {};
-      for (const { btn, value } of parts.choices) {
-        const on = sel.mode === 'option' && sel.value === value;
-        btn.setAttribute('aria-checked', on ? 'true' : 'false');
-        btn.className = on ? `${parts.choiceClass} is-selected` : parts.choiceClass;
-      }
-      const otherOn = sel.mode === 'other';
-      if (parts.otherBtn) {
-        parts.otherBtn.setAttribute('aria-checked', otherOn ? 'true' : 'false');
-        parts.otherBtn.className = `${parts.choiceClass} is-other${otherOn ? ' is-selected' : ''}`;
-      }
-      if (parts.otherWrap) {
-        parts.otherWrap.className = otherOn ? `${parts.otherWrapClass} is-selected` : parts.otherWrapClass;
-        if (parts.segmented) {
-          parts.otherWrap.hidden = !otherOn;
-          parts.otherWrap.style.display = otherOn ? '' : 'none';
-        }
-      }
-    }
-
-    const select = (q, patch) => {
-      selections.set(q.key, { ...(selections.get(q.key) ?? { mode: null, value: '', other: '' }), ...patch });
-      refreshQuestion(q);
-      updateDecision();
-    };
-
-    const renderQuestion = (q, idx) => {
-      const segmented = isSegmented(q);
-      const choiceClass = segmented ? 'pause-seg-opt' : 'pause-card';
-      const choices = [];
-
-      const choiceNodes = q.options.map((opt) => {
-        const code = looksLikeCode(opt.label) ? ' is-code' : '';
-        const btn = h(
-          'button',
-          {
-            type: 'button',
-            role: 'radio',
-            'aria-checked': 'false',
-            class: choiceClass,
-            'data-value': opt.value,
-            onClick: () => select(q, { mode: 'option', value: opt.value }),
-          },
-          segmented
-            ? h('span', { class: `pause-seg-label${code}` }, opt.label)
-            : [
-                h(
-                  'span',
-                  { class: 'pause-card-body' },
-                  h('span', { class: `pause-card-label${code}` }, opt.label),
-                  opt.description ? h('span', { class: 'pause-card-desc' }, opt.description) : null,
-                ),
-                q.recommended === opt.value ? h('span', { class: 'pause-card-badge' }, 'Suggested') : null,
-              ],
-        );
-        choices.push({ btn, value: opt.value });
-        return btn;
-      });
-
-      let otherBtn = null;
-      let otherWrap = null;
-      let otherWrapClass = '';
-      if (q.allowOther) {
-        const sel = selections.get(q.key) ?? {};
-        const otherInput = h('input', {
-          type: 'text',
-          class: 'pause-question-other-input pause-review-other-input',
-          placeholder: segmented ? 'Enter a custom answer…' : q.options.length ? 'Custom answer…' : 'Type your answer…',
-          'aria-label': `Custom answer for ${q.question}`,
-          onInput: (ev) => {
-            const val = String(ev?.target?.value ?? otherInput.value ?? '');
-            const cur = selections.get(q.key) ?? {};
-            // Typing a custom answer selects it; clearing it keeps whatever was chosen.
-            selections.set(q.key, { ...cur, other: val, mode: val.trim() ? 'other' : cur.mode });
-            refreshQuestion(q);
-            updateDecision();
-          },
-        });
-        otherInput.value = sel.other ?? '';
-        if (segmented) {
-          otherBtn = h(
-            'button',
-            {
-              type: 'button',
-              role: 'radio',
-              'aria-checked': 'false',
-              class: `${choiceClass} is-other`,
-              onClick: () => {
-                select(q, { mode: 'other' });
-                otherInput.focus?.();
-              },
-            },
-            h('span', { class: 'pause-seg-label' }, 'Other'),
-          );
-          otherWrapClass = 'pause-seg-custom';
-          otherWrap = h('div', { class: otherWrapClass }, otherInput);
-        } else {
-          otherWrapClass = 'pause-card pause-card-custom';
-          otherWrap = h('label', { class: otherWrapClass }, icon('edit', 13), otherInput);
-        }
-        questionNodes.set(q.key, { choices, otherBtn, otherWrap, otherWrapClass, choiceClass, segmented, otherInput });
-      } else {
-        questionNodes.set(q.key, { choices, otherBtn, otherWrap, otherWrapClass, choiceClass, segmented, otherInput: null });
-      }
-
-      const head = h(
-        'div',
-        { class: 'pause-q-head' },
-        h('span', { class: 'pause-q-title' }, `${idx + 1}. ${q.question}`),
-        !segmented && q.hint ? h('span', { class: 'pause-q-hint is-mono' }, q.hint) : null,
-      );
-      const control = segmented
-        ? h(
-            'div',
-            {
-              class: 'pause-seg',
-              role: 'radiogroup',
-              'aria-label': q.question,
-            },
-            ...choiceNodes,
-            otherBtn,
-          )
-        : h(
-            'div',
-            { class: q.options.length ? 'pause-cards' : 'pause-cards is-free', role: 'radiogroup', 'aria-label': q.question },
-            ...choiceNodes,
-            otherWrap,
-          );
-      const node = h(
-        'fieldset',
-        { class: `pause-question pause-q ${segmented ? 'is-segmented' : 'is-cards'}` },
-        head,
-        control,
-        segmented ? otherWrap : null,
-        segmented && q.hint ? h('span', { class: 'pause-q-hint' }, q.hint) : null,
-      );
-      refreshQuestion(q);
-      return { node, segmented };
-    };
-
     const renderQuestions = () => {
-      questionNodes.clear();
+      questionNodes = [];
       if (!questions.length) {
         questionsSection.hidden = true;
         questionsSection.style.display = 'none';
@@ -735,14 +525,14 @@ export function openPauseReviewModal({
       questionsSection.hidden = false;
       questionsSection.style.display = '';
       // Consecutive segmented questions pair up side by side; card questions take the full width.
-      const rendered = questions.map((q, i) => renderQuestion(q, i));
+      questionNodes = questions.map((q, index) => renderQuestionInput(q, { index, onChange: updateDecision }));
       const rows = [];
-      for (let i = 0; i < rendered.length; i += 1) {
-        if (rendered[i].segmented && rendered[i + 1]?.segmented) {
-          rows.push(h('div', { class: 'pause-q-row is-pair' }, rendered[i].node, rendered[i + 1].node));
+      for (let i = 0; i < questionNodes.length; i += 1) {
+        if (questionNodes[i].segmented && questionNodes[i + 1]?.segmented) {
+          rows.push(h('div', { class: 'pause-q-row is-pair' }, questionNodes[i].node, questionNodes[i + 1].node));
           i += 1;
         } else {
-          rows.push(rendered[i].node);
+          rows.push(questionNodes[i].node);
         }
       }
       questionsSection.replaceChildren(...rows);
@@ -750,17 +540,14 @@ export function openPauseReviewModal({
 
     /** Rebuilds question controls only when the question set changes; selections carry over. */
     const syncQuestions = () => {
-      const next = (Array.isArray(currentPause.questions) ? currentPause.questions : []).map(modalQuestion);
-      const sig = JSON.stringify(next.map((q) => [q.key, q.question, q.options.map((o) => o.value), q.recommended, q.allowOther]));
+      const raw = Array.isArray(currentPause.questions) ? currentPause.questions : [];
+      const sig = JSON.stringify([currentPause.sessionId, raw]);
       if (sig === questionsSig) return false;
       questionsSig = sig;
-      questions = next;
-      for (const q of questions) {
-        if (selections.has(q.key)) continue;
-        const preset = q.defaultValue || q.recommended;
-        if (preset && q.options.some((o) => o.value === preset)) selections.set(q.key, { mode: 'option', value: preset, other: '' });
-        else if (preset) selections.set(q.key, { mode: 'other', value: '', other: preset });
-      }
+      const drafts = new Map(questions.map(q => [q.question.key, q.draft]));
+      if (questionSession !== currentPause.sessionId) drafts.clear();
+      questionSession = currentPause.sessionId;
+      questions = raw.map((item, index) => createQuestionState(item, { index, draft: drafts, preselect: 'legacy' }));
       return true;
     };
 
@@ -806,6 +593,7 @@ export function openPauseReviewModal({
       });
 
     function handlePrimary() {
+      if (primaryBtn.disabled) return;
       return answerable() ? handleAnswer(true) : handleResume();
     }
 
@@ -855,11 +643,7 @@ export function openPauseReviewModal({
         else reasonEl.removeAttribute?.('title');
 
         if (changed) renderQuestions();
-        for (const parts of questionNodes.values()) {
-          for (const { btn } of parts.choices) btn.disabled = state.busy;
-          if (parts.otherBtn) parts.otherBtn.disabled = state.busy;
-          if (parts.otherInput) parts.otherInput.disabled = state.busy;
-        }
+        for (const control of questionNodes) control.setDisabled(state.busy);
 
         // Resume controls sit inline when there is nothing to answer; under More options otherwise.
         if (answerable()) {
