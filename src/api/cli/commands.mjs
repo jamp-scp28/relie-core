@@ -9,7 +9,17 @@ import {
 } from '../../domain/batch-plan.mjs';
 import { applyRunOptions, buildBatchDraft } from '../../domain/batches.mjs';
 import { ensureClaudeAcpInstalled } from '../../infra/acp-deps.mjs';
-import { selectRouteForTask } from '../../infra/quota-router.mjs';
+import {
+  DEFAULT_RESERVE_THRESHOLD,
+  STALE_QUOTA_MS,
+  readQuotaSnapshot,
+  selectRouteForTask,
+} from '../../infra/quota-router.mjs';
+import { listPersistedCooldowns } from '../../infra/db/usage.mjs';
+import { collectLocalUsage } from '../../infra/usage-monitor.mjs';
+import { allowedEffortsForEngine } from '../../domain/execution-policy.mjs';
+import { chooseRoute, explainDecision, getAdaptivePolicy } from '../../app/adaptive-brain.mjs';
+import { readBudgetSettings, readDelegationSettings } from '../../infra/settings.mjs';
 import { DEFAULT_ENGINES as ENGINES } from '../../domain/engines.mjs';
 import { normalizeEngineId } from '../../domain/engines.mjs';
 import { GOAL_STATUSES, isValidStatus } from '../../domain/goals.mjs';
@@ -81,7 +91,22 @@ export function isReadOnlyCommand(positionals, values = {}) {
   if (cmd === 'retro') return false;
   if (cmd === 'playbook') return sub === 'list';
   if (cmd === 'postmortem') return sub === 'list';
-  if (cmd === 'brain') return sub === 'list' || sub === 'inbox' || sub === 'stats' || (sub === 'distill' && !values?.run) || sub === 'export';
+  if (cmd === 'brain') {
+    if (sub === 'list' || sub === 'inbox' || sub === 'stats' || sub === 'adaptive-stats' || sub === 'explain' || sub === 'export') {
+      return true;
+    }
+    if (sub === 'distill' && !values?.run) return true;
+    if (sub === 'policy' || sub === 'budget') return positionals[2] !== 'set';
+    if (sub === 'learning') {
+      const act = String(positionals[2] ?? 'status').toLowerCase();
+      return act !== 'on' && act !== 'off' && act !== 'enable' && act !== 'disable';
+    }
+    return false;
+  }
+  if (cmd === 'usage') return !values?.refresh;
+  if (cmd === 'route') return true;
+  if (cmd === 'reassign') return false;
+  if (cmd === 'session' && (sub === 'effort' || sub === 'set' || sub === 'reassign')) return false;
   if (cmd === 'hook') return false;
   if (cmd === 'worker' || cmd === 'delegate' || cmd === 'acp') return false;
   if (
@@ -116,9 +141,165 @@ function handleSessions(db, _positionals, values, json) {
   return json ? JSON.stringify(sessions, null, 2) + '\n' : formatSessions(sessions);
 }
 
-function handleSession(db, positionals, values, json) {
-  const id = positionals[1];
-  if (!id) throw new CliError('Usage: relie session <id> [--full]');
+function ensureSessionEffortColumn(db) {
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'effort'").get()) {
+    db.exec('ALTER TABLE sessions ADD COLUMN effort TEXT');
+  }
+}
+
+function parseOptionalNonNegNumber(raw, label) {
+  if (raw == null || raw === '') return null;
+  const n = Number(String(raw).trim());
+  if (!Number.isFinite(n) || n < 0) {
+    throw new CliError(`Invalid ${label}: ${raw}`);
+  }
+  return n;
+}
+
+function validateEffortForEngine(effort, engine) {
+  const clean = String(effort ?? '').trim().toLowerCase();
+  if (!clean) return { ok: true, effort: null, allowed: allowedEffortsForEngine(engine) };
+  const allowed = allowedEffortsForEngine(engine);
+  if (!allowed.includes(clean)) {
+    return { ok: false, effort: clean, allowed };
+  }
+  return { ok: true, effort: clean, allowed };
+}
+
+function selectPolicyRoute({ db, task, minRemainingThreshold, staleMs }) {
+  const allowFallback = task.allowFallback !== false;
+  const enginePin = Boolean(task.enginePin);
+  if (!allowFallback || enginePin) {
+    return selectRouteForTask({
+      db,
+      task,
+      fallbackChain: [],
+      tierMap: {},
+      minRemainingThreshold,
+      staleMs,
+    });
+  }
+  return selectRouteForTask({
+    db,
+    task,
+    minRemainingThreshold,
+    staleMs,
+  });
+}
+
+function blockedResult(json, payload, message) {
+  if (json) {
+    return JSON.stringify({ ok: false, blocked: true, ...payload }, null, 2) + '\n';
+  }
+  throw new CliError(message);
+}
+
+function handleSession(db, positionals, values, json, ctx = {}) {
+  const sub = positionals[1];
+  if (!sub) throw new CliError('Usage: relie session <id> [--full] | effort <id> <level> | set <id> [--effort <l>] [--engine <e>] [--model <m>]');
+
+  if (sub === 'effort') {
+    const id = positionals[2];
+    const level = positionals[3] ?? values.effort;
+    if (!id || !level) {
+      throw new CliError('Usage: relie session effort <id> <level> [--next-turn]');
+    }
+    const session = getSession(db, id);
+    if (!session) throw new CliError(`Session not found: ${id}`);
+    const check = validateEffortForEngine(level, session.engine);
+    if (!check.ok) {
+      return blockedResult(
+        json,
+        {
+          blockReason: 'unsupported_effort',
+          id,
+          engine: session.engine,
+          requestedEffort: check.effort,
+          allowedEfforts: [...check.allowed],
+          effective: { engine: session.engine, model: session.model ?? null, effort: session.effort ?? null },
+        },
+        `Effort "${check.effort}" is not supported for engine "${session.engine}" (allowed: ${check.allowed.join(', ')})`,
+      );
+    }
+    ensureSessionEffortColumn(db);
+    const now = new Date().toISOString();
+    db.prepare('UPDATE sessions SET effort = ?1, updated_at = ?2 WHERE id = ?3').run(check.effort, now, id);
+    const updated = getSession(db, id);
+    const receipt = {
+      ok: true,
+      blocked: false,
+      id,
+      nextTurn: true,
+      appliedTo: 'next_turn',
+      requested: { effort: check.effort },
+      effective: { engine: updated.engine, model: updated.model ?? null, effort: updated.effort ?? check.effort },
+    };
+    return json
+      ? JSON.stringify(receipt, null, 2) + '\n'
+      : `Set next-turn effort for session ${id} (${updated.engine}) to ${check.effort}\n`;
+  }
+
+  if (sub === 'set') {
+    const id = positionals[2];
+    if (!id) {
+      throw new CliError('Usage: relie session set <id> [--effort <level>] [--engine <e>] [--model <m>] [--next-turn]');
+    }
+    const session = getSession(db, id);
+    if (!session) throw new CliError(`Session not found: ${id}`);
+    const targetEngine = values.engine ? normalizeEngineId(String(values.engine)) : session.engine;
+    if (values.engine && !ENGINES.includes(targetEngine)) {
+      throw new CliError(`Invalid engine: ${values.engine} (use ${ENGINES.join(' or ')})`);
+    }
+    const targetModel = values.model !== undefined ? String(values.model).trim() || null : (session.model ?? null);
+    const requestedEffort = values.effort !== undefined ? String(values.effort).trim().toLowerCase() : (session.effort ?? null);
+    const check = validateEffortForEngine(requestedEffort, targetEngine);
+    if (!check.ok) {
+      return blockedResult(
+        json,
+        {
+          blockReason: 'unsupported_effort',
+          id,
+          engine: targetEngine,
+          requestedEffort: check.effort,
+          allowedEfforts: [...check.allowed],
+          effective: { engine: session.engine, model: session.model ?? null, effort: session.effort ?? null },
+        },
+        `Effort "${check.effort}" is not supported for engine "${targetEngine}" (allowed: ${check.allowed.join(', ')})`,
+      );
+    }
+    ensureSessionEffortColumn(db);
+    const now = new Date().toISOString();
+    db.prepare('UPDATE sessions SET engine = ?1, model = ?2, effort = ?3, updated_at = ?4 WHERE id = ?5').run(
+      targetEngine,
+      targetModel,
+      check.effort,
+      now,
+      id,
+    );
+    const updated = getSession(db, id);
+    const receipt = {
+      ok: true,
+      blocked: false,
+      id,
+      nextTurn: true,
+      appliedTo: 'next_turn',
+      requested: {
+        engine: values.engine ? targetEngine : undefined,
+        model: values.model !== undefined ? targetModel : undefined,
+        effort: values.effort !== undefined ? check.effort : undefined,
+      },
+      effective: { engine: updated.engine, model: updated.model ?? null, effort: updated.effort ?? null },
+    };
+    return json
+      ? JSON.stringify(receipt, null, 2) + '\n'
+      : `Updated session ${id} next-turn settings: engine=${updated.engine}, model=${updated.model ?? 'default'}, effort=${updated.effort ?? 'default'}\n`;
+  }
+
+  if (sub === 'reassign') {
+    return handleReassign(db, ['reassign', ...positionals.slice(2)], values, json, ctx);
+  }
+
+  const id = sub;
   const session = getSession(db, id);
   if (!session) throw new CliError(`Session not found: ${id}`);
   const rawTurns = getTurns(db, id);
@@ -795,36 +976,576 @@ async function handleAcp(_db, positionals, _values, json, ctx) {
   throw new CliError('Usage: relie acp install');
 }
 
+async function handleUsage(db, _positionals, values, json, ctx = {}) {
+  const budgetSettings = readBudgetSettings(ctx.workspace);
+  const reserveThreshold =
+    values.reserve !== undefined
+      ? Math.min(1, parseOptionalNonNegNumber(values.reserve, 'reserve') ?? DEFAULT_RESERVE_THRESHOLD)
+      : budgetSettings.reserveThreshold;
+  const staleMs =
+    values['stale-ms'] !== undefined
+      ? parsePositiveInt(values['stale-ms'], 'stale-ms')
+      : budgetSettings.staleQuotaMs;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const accountId = values.account ? String(values.account).trim() : null;
+  const engineFilter = values.engine ? normalizeEngineId(String(values.engine)) : null;
+  const poolFilter = values.pool ? String(values.pool).trim().toLowerCase() : null;
+  const scopeFilter = values.scope ? String(values.scope).trim().toLowerCase() : null;
+
+  let refreshed = null;
+  if (values.refresh) {
+    refreshed = await collectLocalUsage({
+      db,
+      workspace: ctx.workspace,
+      env: ctx.env ?? process.env,
+      cwd: ctx.cwd ?? process.cwd(),
+      checkReadiness: Boolean(values['check-readiness']),
+      reserveThreshold,
+      nowSec,
+    });
+  }
+
+  const snapshot = readQuotaSnapshot(db, nowSec, {
+    staleMs,
+    reserveThreshold,
+    ...(accountId ? { accountId } : {}),
+  });
+
+  const engines = {};
+  const blocked = [];
+  for (const [eng, info] of Object.entries(snapshot)) {
+    if (engineFilter && eng !== engineFilter) continue;
+    const filteredPools = {};
+    for (const [poolName, poolObj] of Object.entries(info.pools || {})) {
+      if (poolFilter && poolName !== poolFilter) continue;
+      const winList = scopeFilter === 'context'
+        ? (poolObj.contextWindows || [])
+        : scopeFilter === 'subscription'
+          ? (poolObj.windows || [])
+          : [...(poolObj.windows || []), ...(poolObj.contextWindows || [])];
+      filteredPools[poolName] = {
+        ...poolObj,
+        windows: scopeFilter === 'context' ? [] : (poolObj.windows || []),
+        contextWindows: scopeFilter === 'subscription' ? [] : (poolObj.contextWindows || []),
+        filteredWindowCount: winList.length,
+      };
+      if (poolObj.exhausted || poolObj.available === false) {
+        blocked.push({
+          engine: eng,
+          pool: poolName,
+          reason: poolObj.exhausted ? 'exhausted' : 'reserve',
+          minRemaining: poolObj.minRemaining,
+          nextResetAt: poolObj.nextResetAt ?? null,
+        });
+      }
+    }
+    engines[eng] = {
+      ...info,
+      pools: filteredPools,
+    };
+  }
+
+  let cooldowns = [];
+  try {
+    cooldowns = listPersistedCooldowns(db, { nowMs: nowSec * 1000, engine: engineFilter || undefined });
+  } catch {
+    cooldowns = [];
+  }
+
+  const payload = {
+    ok: true,
+    nowSec,
+    reserveThreshold,
+    staleMs,
+    refreshed: refreshed
+      ? {
+          collectedAt: refreshed.collectedAt,
+          windows: refreshed.windows.length,
+          sources: refreshed.sources,
+          errors: refreshed.errors,
+        }
+      : null,
+    engines,
+    blocked,
+    cooldowns,
+    effectiveSettings: {
+      reserveThreshold,
+      staleQuotaMs: staleMs,
+      accountId: accountId || 'all',
+    },
+  };
+
+  if (json) return JSON.stringify(payload, null, 2) + '\n';
+
+  const lines = [
+    `Usage snapshot (reserve=${Math.round(reserveThreshold * 100)}%, staleMs=${staleMs}):`,
+  ];
+  const entries = Object.entries(engines);
+  if (entries.length === 0) {
+    lines.push('  (no usage windows recorded)');
+  } else {
+    for (const [eng, info] of entries) {
+      const state = info.exhausted ? 'exhausted' : info.available ? 'available' : 'low';
+      const rem = typeof info.minRemaining === 'number' ? `${Math.round(info.minRemaining * 100)}%` : 'unknown';
+      lines.push(`  ${eng}: ${state} (min remaining: ${rem})`);
+      for (const [poolName, p] of Object.entries(info.pools || {})) {
+        const pRem = typeof p.minRemaining === 'number' ? `${Math.round(p.minRemaining * 100)}%` : 'unknown';
+        const pState = p.exhausted ? 'exhausted' : p.available ? 'ok' : 'reserve';
+        lines.push(`    pool ${poolName}: ${pState} (${pRem})${p.nextResetAt ? ` reset=${p.nextResetAt}` : ''}`);
+      }
+    }
+  }
+  if (blocked.length > 0) {
+    lines.push(`Blocked routes: ${blocked.map((b) => `${b.engine}:${b.pool}(${b.reason})`).join(', ')}`);
+  }
+  return lines.join('\n') + '\n';
+}
+
+function handleRoute(db, _positionals, values, json, ctx = {}) {
+  const budgetSettings = readBudgetSettings(ctx.workspace);
+  const role = values.role ? String(values.role).trim().toLowerCase() : 'execute';
+  const difficulty = values.difficulty ? String(values.difficulty).trim().toLowerCase() : undefined;
+  const engine = values.engine ? normalizeEngineId(String(values.engine)) : '';
+  const model = values.model ? String(values.model).trim() : '';
+  const effort = values.effort ? String(values.effort).trim().toLowerCase() : '';
+  const pool = values.pool ? String(values.pool).trim() : undefined;
+  const accountId = values.account ? String(values.account).trim() : undefined;
+  const allowFallback = values['no-fallback'] ? false : true;
+  const enginePin = Boolean(values['pin-engine']);
+  const modelPin = Boolean(values['pin-model']);
+
+  const quotaRoute = selectPolicyRoute({
+    db,
+    task: {
+      role,
+      ...(engine ? { engine } : {}),
+      ...(model ? { model } : {}),
+      ...(pool ? { pool } : {}),
+      ...(accountId ? { accountId } : {}),
+      allowFallback,
+      enginePin,
+      modelPin,
+    },
+    minRemainingThreshold: budgetSettings.reserveThreshold,
+    staleMs: budgetSettings.staleQuotaMs,
+  });
+
+  const decision = chooseRoute(db, {
+    task: {
+      role,
+      ...(difficulty ? { difficulty } : {}),
+      ...(engine ? { engine } : {}),
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+      ...(values.task ? { taskId: values.task } : {}),
+    },
+    override:
+      values.override || (engine && model)
+        ? {
+            ...(engine ? { engine } : {}),
+            ...(model ? { model } : {}),
+            ...(effort ? { effort } : {}),
+          }
+        : null,
+    persist: false,
+  });
+  const explanation = explainDecision(db, decision);
+  const blocked = Boolean(quotaRoute.waiting || !quotaRoute.engine);
+  const payload = {
+    ok: !blocked,
+    blocked,
+    ...(blocked ? { blockReason: quotaRoute.reason || 'quota_exhausted' } : {}),
+    requested: { role, difficulty: difficulty ?? null, engine: engine || null, model: model || null, effort: effort || null, allowFallback, enginePin, modelPin },
+    effective: blocked
+      ? null
+      : {
+          engine: quotaRoute.engine,
+          model: quotaRoute.model || null,
+          pool: quotaRoute.pool || null,
+          accountId: quotaRoute.accountId || 'default',
+          effort: effort || decision.selected?.effort || null,
+          fallbackUsed: Boolean(quotaRoute.fallbackUsed),
+        },
+    route: quotaRoute,
+    explanation,
+    effectivePolicy: getAdaptivePolicy(db),
+    effectiveSettings: {
+      budget: budgetSettings,
+      delegation: readDelegationSettings(ctx.workspace),
+    },
+  };
+  if (json) return JSON.stringify(payload, null, 2) + '\n';
+  if (blocked) {
+    return `Route blocked (${payload.blockReason}): ${explanation?.summary || quotaRoute.reason || 'no eligible route'}\n`;
+  }
+  return `Effective route: ${quotaRoute.engine}${quotaRoute.model ? `/${quotaRoute.model}` : ''}${payload.effective.effort ? ` (effort=${payload.effective.effort})` : ''}\n${explanation?.text || ''}\n`;
+}
+
+function handleReassign(db, positionals, values, json, ctx = {}) {
+  const targetId = positionals[1] || values.task || values.session;
+  if (!targetId) {
+    throw new CliError('Usage: relie reassign <sessionId|taskId> [--engine <e>] [--model <m>] [--effort <l>] [--reason <txt>] [--override] [--no-fallback]');
+  }
+  const budgetSettings = readBudgetSettings(ctx.workspace);
+  const requestedEngine = values.engine ? normalizeEngineId(String(values.engine)) : '';
+  if (requestedEngine && !ENGINES.includes(requestedEngine)) {
+    throw new CliError(`Invalid engine: ${values.engine} (use ${ENGINES.join(' or ')})`);
+  }
+  const requestedModel = values.model !== undefined ? String(values.model).trim() : undefined;
+  const requestedEffort = values.effort !== undefined ? String(values.effort).trim().toLowerCase() : undefined;
+  const allowFallback = values['no-fallback'] ? false : true;
+  const reason = values.reason ? String(values.reason) : 'manual reassignment';
+  const isOverride = Boolean(values.override);
+
+  const isTaskLookup = Boolean(values.task) || (/^\d+$/.test(String(targetId).replace(/^#/, '')) && !getSession(db, targetId));
+
+  if (isTaskLookup) {
+    const taskId = parsePositiveInt(targetId, 'task id');
+    const row = db.prepare('SELECT * FROM batch_tasks WHERE id = ?1').get(taskId);
+    if (!row) throw new CliError(`Batch task #${taskId} not found`);
+    const targetEngine = requestedEngine || row.engine || '';
+    const check = validateEffortForEngine(requestedEffort, targetEngine);
+    if (!check.ok) {
+      return blockedResult(
+        json,
+        {
+          blockReason: 'unsupported_effort',
+          target: 'task',
+          targetId: taskId,
+          requested: { engine: requestedEngine || null, model: requestedModel ?? null, effort: check.effort },
+          allowedEfforts: [...check.allowed],
+          effective: { engine: row.engine ?? null, model: row.model ?? null },
+        },
+        `Effort "${check.effort}" is not supported for engine "${targetEngine}" (allowed: ${check.allowed.join(', ')})`,
+      );
+    }
+    const route = selectPolicyRoute({
+      db,
+      task: {
+        engine: targetEngine,
+        model: requestedModel !== undefined ? requestedModel : (row.model || ''),
+        allowFallback,
+        enginePin: Boolean(requestedEngine && !allowFallback),
+      },
+      minRemainingThreshold: budgetSettings.reserveThreshold,
+      staleMs: budgetSettings.staleQuotaMs,
+    });
+    if ((route.waiting || !route.engine) && !isOverride) {
+      return blockedResult(
+        json,
+        {
+          blockReason: route.reason || 'quota_exhausted',
+          target: 'task',
+          targetId: taskId,
+          requested: { engine: targetEngine || null, model: requestedModel ?? null, effort: check.effort },
+          effective: { engine: row.engine ?? null, model: row.model ?? null },
+          route,
+        },
+        `Reassignment blocked for task #${taskId}: ${route.reason || 'quota exhausted'}`,
+      );
+    }
+    const finalEngine = isOverride && targetEngine ? targetEngine : (route.engine || targetEngine);
+    const finalModel = isOverride && requestedModel !== undefined ? (requestedModel || null) : (route.model || (requestedModel !== undefined ? requestedModel || null : row.model ?? null));
+    const now = new Date().toISOString();
+    const hasEffortCol = Boolean(db.prepare("SELECT 1 FROM pragma_table_info('batch_tasks') WHERE name = 'effort'").get());
+    if (hasEffortCol && requestedEffort !== undefined) {
+      db.prepare('UPDATE batch_tasks SET engine = ?1, model = ?2, effort = ?3, updated_at = ?4 WHERE id = ?5').run(
+        finalEngine,
+        finalModel,
+        check.effort,
+        now,
+        taskId,
+      );
+    } else {
+      db.prepare('UPDATE batch_tasks SET engine = ?1, model = ?2, updated_at = ?3 WHERE id = ?4').run(
+        finalEngine,
+        finalModel,
+        now,
+        taskId,
+      );
+    }
+    const payload = {
+      ok: true,
+      blocked: false,
+      target: 'task',
+      targetId: taskId,
+      reason,
+      override: isOverride,
+      quotaWarning: Boolean(route.waiting) && isOverride,
+      requested: { engine: requestedEngine || null, model: requestedModel ?? null, effort: check.effort },
+      effective: { engine: finalEngine, model: finalModel, effort: check.effort ?? (row.effort ?? null) },
+      route,
+    };
+    return json
+      ? JSON.stringify(payload, null, 2) + '\n'
+      : `Reassigned task #${taskId} to ${finalEngine}${finalModel ? `/${finalModel}` : ''}${payload.effective.effort ? ` (effort=${payload.effective.effort})` : ''}\n`;
+  }
+
+  const session = getSession(db, targetId);
+  if (!session) throw new CliError(`Session not found: ${targetId}`);
+  const targetEngine = requestedEngine || session.engine;
+  const check = validateEffortForEngine(requestedEffort !== undefined ? requestedEffort : session.effort, targetEngine);
+  if (!check.ok) {
+    return blockedResult(
+      json,
+      {
+        blockReason: 'unsupported_effort',
+        target: 'session',
+        targetId: session.id,
+        requested: { engine: requestedEngine || null, model: requestedModel ?? null, effort: check.effort },
+        allowedEfforts: [...check.allowed],
+        effective: { engine: session.engine, model: session.model ?? null, effort: session.effort ?? null },
+      },
+      `Effort "${check.effort}" is not supported for engine "${targetEngine}" (allowed: ${check.allowed.join(', ')})`,
+    );
+  }
+  const route = selectPolicyRoute({
+    db,
+    task: {
+      engine: targetEngine,
+      model: requestedModel !== undefined ? requestedModel : (session.model || ''),
+      allowFallback,
+      enginePin: Boolean(requestedEngine && !allowFallback),
+    },
+    minRemainingThreshold: budgetSettings.reserveThreshold,
+    staleMs: budgetSettings.staleQuotaMs,
+  });
+  if ((route.waiting || !route.engine) && !isOverride) {
+    return blockedResult(
+      json,
+      {
+        blockReason: route.reason || 'quota_exhausted',
+        target: 'session',
+        targetId: session.id,
+        requested: { engine: targetEngine, model: requestedModel ?? null, effort: check.effort },
+        effective: { engine: session.engine, model: session.model ?? null, effort: session.effort ?? null },
+        route,
+      },
+      `Reassignment blocked for session ${session.id}: ${route.reason || 'quota exhausted'}`,
+    );
+  }
+  const finalEngine = isOverride && targetEngine ? targetEngine : (route.engine || targetEngine);
+  const finalModel = isOverride && requestedModel !== undefined ? (requestedModel || null) : (route.model || (requestedModel !== undefined ? requestedModel || null : session.model ?? null));
+  ensureSessionEffortColumn(db);
+  const now = new Date().toISOString();
+  db.prepare('UPDATE sessions SET engine = ?1, model = ?2, effort = ?3, updated_at = ?4 WHERE id = ?5').run(
+    finalEngine,
+    finalModel,
+    check.effort,
+    now,
+    session.id,
+  );
+  const payload = {
+    ok: true,
+    blocked: false,
+    target: 'session',
+    targetId: session.id,
+    reason,
+    override: isOverride,
+    quotaWarning: Boolean(route.waiting) && isOverride,
+    requested: { engine: requestedEngine || null, model: requestedModel ?? null, effort: check.effort },
+    effective: { engine: finalEngine, model: finalModel, effort: check.effort },
+    route,
+  };
+  return json
+    ? JSON.stringify(payload, null, 2) + '\n'
+    : `Reassigned session ${session.id} to ${finalEngine}${finalModel ? `/${finalModel}` : ''}${check.effort ? ` (effort=${check.effort})` : ''}\n`;
+}
+
 async function handleDelegate(db, positionals, values, json, ctx) {
+  const delegationPolicy = readDelegationSettings(ctx.workspace);
+  const budgetSettings = readBudgetSettings(ctx.workspace);
+  const maxDepth =
+    values['max-depth'] !== undefined
+      ? parsePositiveInt(values['max-depth'], 'max-depth')
+      : delegationPolicy.maxDepth;
+  const maxConcurrency =
+    values['max-concurrency'] !== undefined
+      ? parsePositiveInt(values['max-concurrency'], 'max-concurrency')
+      : delegationPolicy.maxConcurrentChildren;
+  const effectivePolicy = {
+    ...delegationPolicy,
+    maxDepth,
+    maxConcurrentChildren: maxConcurrency,
+  };
+
   const depth = Number(ctx.env?.RELIE_DELEGATE_DEPTH ?? process.env.RELIE_DELEGATE_DEPTH ?? 0);
-  if (depth >= 1) {
-    throw new CliError('Delegation depth limit (1) reached; answer directly without spawning another delegate.');
+  if (depth >= maxDepth) {
+    return blockedResult(
+      json,
+      {
+        blockReason: 'depth_limit',
+        depth,
+        maxDepth,
+        effectivePolicy,
+      },
+      `Delegation depth limit (${maxDepth}) reached; answer directly without spawning another delegate.`,
+    );
   }
   const question = positionals.slice(1).join(' ').trim();
   if (!question) {
-    throw new CliError('Usage: relie delegate [--role <search|plan|execute>] [--goal <id>] "<question>"');
+    throw new CliError('Usage: relie delegate [--role <search|plan|execute|review>] [--goal <id>] [--engine <e>] [--model <m>] [--effort <l>] [--dedupe-key <k>] "<question>"');
   }
   const role = values.role ? String(values.role).trim().toLowerCase() : 'search';
-  const route = selectRouteForTask({
+  if (!effectivePolicy.allowedRoles.includes(role)) {
+    return blockedResult(
+      json,
+      {
+        blockReason: 'role_not_allowed',
+        role,
+        allowedRoles: [...effectivePolicy.allowedRoles],
+        effectivePolicy,
+      },
+      `Delegation role "${role}" is not allowed (allowed: ${effectivePolicy.allowedRoles.join(', ')})`,
+    );
+  }
+
+  const parentId = (values.parent || ctx.env?.RELIE_SESSION_ID || process.env.RELIE_SESSION_ID || '').trim() || null;
+  if (parentId) {
+    const activeChildren = db
+      .prepare("SELECT COUNT(*) AS cnt FROM sessions WHERE parent_id = ?1 AND status IN ('running', 'queued', 'pending')")
+      .get(parentId)?.cnt ?? 0;
+    if (Number(activeChildren) >= maxConcurrency) {
+      return blockedResult(
+        json,
+        {
+          blockReason: 'concurrency_limit',
+          parentId,
+          activeChildren: Number(activeChildren),
+          maxConcurrentChildren: maxConcurrency,
+          effectivePolicy,
+        },
+        `Delegation concurrency limit (${maxConcurrency}) reached for parent ${parentId}`,
+      );
+    }
+  }
+
+  const dedupeKey = values['dedupe-key'] ? String(values['dedupe-key']).trim() : null;
+  if (dedupeKey) {
+    const existing = db
+      .prepare(
+        "SELECT id, status, engine, model FROM sessions WHERE title LIKE ?1 AND status IN ('running', 'queued', 'pending', 'idle') LIMIT 1",
+      )
+      .get(`%[dedupe:${dedupeKey}]%`);
+    if (existing) {
+      return blockedResult(
+        json,
+        {
+          blockReason: 'duplicate_launch',
+          dedupeKey,
+          existingSessionId: existing.id,
+          existingStatus: existing.status,
+          effectivePolicy,
+        },
+        `Duplicate delegate launch blocked for key "${dedupeKey}" (existing session ${existing.id})`,
+      );
+    }
+  }
+
+  const requestedEngine = values.engine ? normalizeEngineId(String(values.engine)) : '';
+  const requestedModel = values.model ? String(values.model).trim() : '';
+  const requestedEffort = values.effort ? String(values.effort).trim().toLowerCase() : null;
+  const allowFallback = values['no-fallback'] ? false : true;
+  const enginePin = Boolean(values['pin-engine']);
+  const modelPin = Boolean(values['pin-model']);
+
+  const route = selectPolicyRoute({
     db,
-    task: { role, engine: normalizeEngineId(values.engine || ''), model: values.model || '' },
+    task: {
+      role,
+      engine: requestedEngine,
+      model: requestedModel,
+      ...(values.pool ? { pool: String(values.pool).trim() } : {}),
+      ...(values.account ? { accountId: String(values.account).trim() } : {}),
+      allowFallback,
+      enginePin,
+      modelPin,
+    },
+    minRemainingThreshold: budgetSettings.reserveThreshold,
+    staleMs: budgetSettings.staleQuotaMs,
   });
+
+  if (route.waiting || !route.engine) {
+    return blockedResult(
+      json,
+      {
+        blockReason: route.reason || 'quota_exhausted',
+        role,
+        requested: {
+          engine: requestedEngine || null,
+          model: requestedModel || null,
+          effort: requestedEffort,
+          allowFallback,
+          enginePin,
+          modelPin,
+        },
+        route,
+        effectivePolicy,
+      },
+      `Delegation blocked: ${route.reason || 'all eligible routes exhausted'}`,
+    );
+  }
+
+  const effortCheck = validateEffortForEngine(requestedEffort, route.engine);
+  if (!effortCheck.ok) {
+    return blockedResult(
+      json,
+      {
+        blockReason: 'unsupported_effort',
+        engine: route.engine,
+        requestedEffort: effortCheck.effort,
+        allowedEfforts: [...effortCheck.allowed],
+        route,
+        effectivePolicy,
+      },
+      `Effort "${effortCheck.effort}" is not supported for engine "${route.engine}" (allowed: ${effortCheck.allowed.join(', ')})`,
+    );
+  }
+
   const goalId = values.goal != null ? parsePositiveInt(values.goal, 'goal id') : null;
-  const parentId = (ctx.env?.RELIE_SESSION_ID ?? process.env.RELIE_SESSION_ID ?? '').trim() || null;
+  const permissionMode = values['permission-mode'] ? String(values['permission-mode']).trim() : 'plan';
+  const prompt = dedupeKey ? `[dedupe:${dedupeKey}] ${question}` : question;
   const api = await resolveApi(db, ctx);
   const created = await api.createSession({
-    prompt: question,
+    prompt,
     engine: route.engine,
     ...(route.model ? { model: route.model } : {}),
+    ...(effortCheck.effort ? { effort: effortCheck.effort } : {}),
     ...(goalId != null ? { goalId } : {}),
     ...(parentId ? { parentId } : {}),
     origin: 'agent',
     author: 'agent',
-    permissionMode: 'plan',
+    permissionMode,
   });
+  const receipt = {
+    ok: true,
+    blocked: false,
+    ...created,
+    requested: {
+      role,
+      engine: requestedEngine || null,
+      model: requestedModel || null,
+      effort: requestedEffort,
+      allowFallback,
+      enginePin,
+      modelPin,
+      dedupeKey,
+    },
+    effective: {
+      role,
+      engine: route.engine,
+      model: route.model || null,
+      effort: effortCheck.effort,
+      permissionMode,
+      depth: depth + 1,
+      parentId,
+    },
+    delegationPolicy: effectivePolicy,
+    route,
+  };
   const out = json
-    ? JSON.stringify({ ...created, route }, null, 2) + '\n'
-    : `Delegated (${role} -> ${route.engine}${route.model ? `/${route.model}` : ''}): session ${created?.id ?? '(created)'}\n`;
+    ? JSON.stringify(receipt, null, 2) + '\n'
+    : `Delegated (${role} -> ${route.engine}${route.model ? `/${route.model}` : ''}${effortCheck.effort ? `, effort=${effortCheck.effort}` : ''}): session ${created?.id ?? '(created)'}\n`;
   return finishLocalWork(api, ctx, json, out);
 }
 
@@ -849,6 +1570,9 @@ const HANDLERS = {
   brief: handleBrief,
   acp: handleAcp,
   delegate: handleDelegate,
+  usage: handleUsage,
+  route: handleRoute,
+  reassign: handleReassign,
 };
 
 export async function dispatchCommand(db, { positionals, values }, ctx = {}) {

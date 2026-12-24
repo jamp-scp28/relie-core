@@ -10,6 +10,15 @@ import {
   runAutoDistill,
   runBrainHook,
 } from '../../app/brain.mjs';
+import {
+  chooseRoute,
+  explainDecision,
+  getAdaptivePolicy,
+  getAdaptiveStats,
+  setAdaptivePolicy,
+} from '../../app/adaptive-brain.mjs';
+import { normalizeEngineId } from '../../domain/engines.mjs';
+import { readBudgetSettings, readDelegationSettings } from '../../infra/settings.mjs';
 import { getSession, getTurns } from '../../infra/db/sessions.mjs';
 import { buildDistillPrompt, normalizeHookEngine } from '../../domain/brain/hooks.mjs';
 import {
@@ -36,6 +45,74 @@ function parseOptionalInt(raw, label) {
     throw new CliError(`Invalid ${label}: ${raw}`);
   }
   return Number.parseInt(cleaned, 10);
+}
+
+function parseOptionalNumber(raw, label) {
+  if (raw == null || raw === '') return null;
+  const n = Number(String(raw).trim());
+  if (!Number.isFinite(n) || n < 0) {
+    throw new CliError(`Invalid ${label}: ${raw}`);
+  }
+  return n;
+}
+
+function parseOptionalJsonObject(raw, label) {
+  if (raw == null || raw === '') return null;
+  try {
+    const parsed = JSON.parse(String(raw));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('must be a JSON object');
+    }
+    return parsed;
+  } catch (err) {
+    throw new CliError(`Invalid ${label} JSON: ${err.message}`);
+  }
+}
+
+function buildPolicyPatchFromValues(values) {
+  const patch = {};
+  if (values.enable && values.disable) {
+    throw new CliError('Cannot pass both --enable and --disable');
+  }
+  if (values.enable) patch.enabled = true;
+  if (values.disable) patch.enabled = false;
+
+  if (values['strict-budget'] && values['no-strict-budget']) {
+    throw new CliError('Cannot pass both --strict-budget and --no-strict-budget');
+  }
+  if (values['strict-budget']) patch.strictBudget = true;
+  if (values['no-strict-budget']) patch.strictBudget = false;
+
+  const budget = {};
+  if (values['max-cost'] !== undefined) {
+    budget.maxCostUsd = parseOptionalNumber(values['max-cost'], 'max-cost');
+  }
+  if (values['max-tokens'] !== undefined) {
+    budget.maxTokens = parseOptionalInt(values['max-tokens'], 'max-tokens');
+  }
+  if (values['max-duration-ms'] !== undefined) {
+    budget.maxDurationMs = parseOptionalInt(values['max-duration-ms'], 'max-duration-ms');
+  }
+  if (values['max-retries'] !== undefined) {
+    budget.maxRetries = parseOptionalInt(values['max-retries'], 'max-retries');
+  }
+  if (Object.keys(budget).length > 0) {
+    patch.budget = budget;
+  }
+
+  if (values.weights !== undefined) {
+    patch.weights = parseOptionalJsonObject(values.weights, '--weights');
+  }
+  if (values.prior !== undefined) {
+    patch.prior = parseOptionalJsonObject(values.prior, '--prior');
+  }
+  if (values['half-life-ms'] !== undefined) {
+    patch.halfLifeMs = parseOptionalNumber(values['half-life-ms'], 'half-life-ms');
+  }
+  if (values['policy-version'] !== undefined) {
+    patch.policyVersion = String(values['policy-version']).trim();
+  }
+  return patch;
 }
 
 function parseTriggersArg(values) {
@@ -434,9 +511,181 @@ export async function handleBrain(db, positionals, values, json, ctx = {}) {
         : `Imported ${result.imported} approved brain item(s) (${result.skipped} skipped as duplicates).\n`;
     }
 
+    case 'explain': {
+      const decisionId = positionals[2] || values.decision || null;
+      if (decisionId) {
+        const explained = explainDecision(db, decisionId);
+        if (!explained) {
+          if (json) {
+            return (
+              JSON.stringify(
+                { ok: false, blocked: false, found: false, decisionId, error: `Decision not found: ${decisionId}` },
+                null,
+                2,
+              ) + '\n'
+            );
+          }
+          throw new CliError(`Decision not found: ${decisionId}`);
+        }
+        const payload = { ok: true, found: true, ...explained, effectivePolicy: getAdaptivePolicy(db) };
+        return json ? JSON.stringify(payload, null, 2) + '\n' : `${explained.text}\n`;
+      }
+
+      const engine = values.engine ? normalizeEngineId(String(values.engine)) : '';
+      const model = values.model ? String(values.model).trim() : '';
+      const effort = values.effort ? String(values.effort).trim().toLowerCase() : '';
+      const override =
+        values.override || (engine && model)
+          ? {
+              ...(engine ? { engine } : {}),
+              ...(model ? { model } : {}),
+              ...(effort ? { effort } : {}),
+            }
+          : null;
+      const decision = chooseRoute(db, {
+        task: {
+          ...(values.task ? { taskId: values.task } : {}),
+          ...(values.role ? { role: String(values.role).trim().toLowerCase() } : {}),
+          ...(values.difficulty ? { difficulty: String(values.difficulty).trim().toLowerCase() } : {}),
+          ...(engine ? { engine } : {}),
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+        },
+        override,
+        persist: false,
+      });
+      const explained = explainDecision(db, decision);
+      const effectivePolicy = getAdaptivePolicy(db);
+      const payload = {
+        ok: Boolean(decision.selected),
+        blocked: !decision.selected,
+        ...(decision.selected ? {} : { blockReason: decision.reason || 'no_eligible_route' }),
+        ...explained,
+        candidates: decision.candidates ?? [],
+        budget: decision.budget ?? effectivePolicy.budget,
+        effectivePolicy,
+      };
+      return json ? JSON.stringify(payload, null, 2) + '\n' : `${explained.text}\n`;
+    }
+
+    case 'policy': {
+      const action = String(positionals[2] ?? 'show').trim().toLowerCase();
+      if (action === 'set') {
+        const patch = buildPolicyPatchFromValues(values);
+        const policy = setAdaptivePolicy(db, patch);
+        const payload = {
+          ok: true,
+          policy,
+          effectiveSettings: {
+            adaptive: policy,
+            budget: readBudgetSettings(ctx.workspace),
+            delegation: readDelegationSettings(ctx.workspace),
+          },
+        };
+        return json
+          ? JSON.stringify(payload, null, 2) + '\n'
+          : `Updated adaptive policy (enabled=${policy.enabled}, strictBudget=${policy.strictBudget}, version=${policy.policyVersion}).\n`;
+      }
+      if (action !== 'show') {
+        throw new CliError('Usage: relie brain policy [show|set] [--enable|--disable] [--max-cost <usd>] [--max-tokens <n>] [--max-duration-ms <ms>] [--max-retries <n>] [--strict-budget|--no-strict-budget] [--weights <json>] [--prior <json>]');
+      }
+      const policy = getAdaptivePolicy(db);
+      const payload = {
+        ok: true,
+        policy,
+        effectiveSettings: {
+          adaptive: policy,
+          budget: readBudgetSettings(ctx.workspace),
+          delegation: readDelegationSettings(ctx.workspace),
+        },
+      };
+      return json
+        ? JSON.stringify(payload, null, 2) + '\n'
+        : `Adaptive policy: enabled=${policy.enabled}, strictBudget=${policy.strictBudget}, version=${policy.policyVersion}, budget=${JSON.stringify(policy.budget)}\n`;
+    }
+
+    case 'learning': {
+      const action = String(positionals[2] ?? 'status').trim().toLowerCase();
+      if (action === 'on' || action === 'enable') {
+        const policy = setAdaptivePolicy(db, { enabled: true });
+        return json
+          ? JSON.stringify({ ok: true, enabled: true, policy }, null, 2) + '\n'
+          : 'Adaptive learning enabled.\n';
+      }
+      if (action === 'off' || action === 'disable') {
+        const policy = setAdaptivePolicy(db, { enabled: false });
+        return json
+          ? JSON.stringify({ ok: true, enabled: false, policy }, null, 2) + '\n'
+          : 'Adaptive learning disabled.\n';
+      }
+      if (action !== 'status') {
+        throw new CliError('Usage: relie brain learning [status|on|off]');
+      }
+      const policy = getAdaptivePolicy(db);
+      return json
+        ? JSON.stringify({ ok: true, enabled: policy.enabled, policy }, null, 2) + '\n'
+        : `Adaptive learning is ${policy.enabled ? 'enabled' : 'disabled'}.\n`;
+    }
+
+    case 'budget': {
+      const action = String(positionals[2] ?? 'show').trim().toLowerCase();
+      if (action === 'set') {
+        const patch = buildPolicyPatchFromValues(values);
+        const policy = setAdaptivePolicy(db, patch);
+        const payload = {
+          ok: true,
+          budget: policy.budget,
+          strictBudget: policy.strictBudget,
+          policy,
+          effectiveSettings: {
+            budget: { ...readBudgetSettings(ctx.workspace), ...policy.budget },
+            strictBudget: policy.strictBudget,
+          },
+        };
+        return json
+          ? JSON.stringify(payload, null, 2) + '\n'
+          : `Updated adaptive budget: ${JSON.stringify(policy.budget)} (strict=${policy.strictBudget})\n`;
+      }
+      if (action !== 'show') {
+        throw new CliError('Usage: relie brain budget [show|set] [--max-cost <usd>] [--max-tokens <n>] [--max-duration-ms <ms>] [--max-retries <n>] [--strict-budget|--no-strict-budget]');
+      }
+      const policy = getAdaptivePolicy(db);
+      const workspaceBudget = readBudgetSettings(ctx.workspace);
+      const payload = {
+        ok: true,
+        budget: policy.budget,
+        strictBudget: policy.strictBudget,
+        workspaceBudget,
+        effectiveSettings: {
+          budget: { ...workspaceBudget, ...policy.budget },
+          strictBudget: policy.strictBudget,
+        },
+      };
+      return json
+        ? JSON.stringify(payload, null, 2) + '\n'
+        : `Adaptive budget: ${JSON.stringify(policy.budget)} (strict=${policy.strictBudget})\n`;
+    }
+
+    case 'adaptive-stats': {
+      const stats = getAdaptiveStats(db, {
+        role: values.role ? String(values.role).trim().toLowerCase() : null,
+        difficulty: values.difficulty ? String(values.difficulty).trim().toLowerCase() : null,
+        limit: values.limit ? parseOptionalInt(values.limit, 'limit') : 2000,
+      });
+      if (json) return JSON.stringify({ ok: true, ...stats }, null, 2) + '\n';
+      return (
+        `Adaptive stats: ${stats.totalAttempts} attempt(s), ${stats.routes.length} route(s), enabled=${stats.policy.enabled}\n` +
+        stats.routes
+          .slice(0, 10)
+          .map((r) => `  ${r.routeKey}: mean=${r.posterior.mean.toFixed(3)} (n=${r.totalCount})`)
+          .join('\n') +
+        (stats.routes.length > 0 ? '\n' : '')
+      );
+    }
+
     default:
       throw new CliError(
-        'Usage: relie brain list|add|approve|retire|inbox|log|dismiss|distill|collapse|stats|export|import',
+        'Usage: relie brain list|add|approve|retire|inbox|log|dismiss|distill|collapse|stats|adaptive-stats|explain|policy|learning|budget|export|import',
       );
   }
 }
