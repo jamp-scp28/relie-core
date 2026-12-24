@@ -431,6 +431,32 @@ describe('web/public/components/pause-review.mjs — openPauseReviewModal', () =
     }
   });
 
+  it('keeps confirmation explicit across modal refreshes and isolates drafts by session', () => {
+    const pause = {
+      sessionId: 's1',
+      questions: [
+        { id: 'mode', text: 'Mode?', options: ['Fast', 'Full'], recommended: 'Fast' },
+        { id: 'publish', type: 'confirm', text: 'Publish?', default: 'Yes', impact: 'Public' },
+      ],
+    };
+    const modal = openPauseReviewModal({ pause, onAnswer: async () => ({}), doc: createMockDocument() });
+    try {
+      assert.deepEqual(modal.getAnswers(), { mode: 'Fast' });
+      assert.equal(modal.elements.primary.disabled, true);
+      button(modal.dialog, 'Full').dispatchEvent('click');
+      button(modal.dialog, 'No').dispatchEvent('click');
+      assert.deepEqual(modal.getAnswers(), { mode: 'Full', publish: 'No' });
+      assert.equal(modal.elements.primary.disabled, false);
+      modal.setPause({ ...pause, questions: [pause.questions[0], { ...pause.questions[1], impact: 'New terms' }] });
+      assert.deepEqual(modal.getAnswers(), { mode: 'Full' });
+      assert.equal(modal.elements.primary.disabled, true);
+      modal.setPause({ ...pause, sessionId: 's2' });
+      assert.deepEqual(modal.getAnswers(), { mode: 'Fast' });
+    } finally {
+      modal.close();
+    }
+  });
+
   it('disables Resume loop until an answer or note exists when nothing is preselected', () => {
     const doc = createMockDocument();
     const modal = openPauseReviewModal({
