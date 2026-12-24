@@ -186,55 +186,6 @@
   font-size: var(--text-body-sm);
 }
 
-.pause-question-options {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.pause-question-option {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  cursor: pointer;
-  font-size: var(--text-body-sm);
-  line-height: var(--lh-body-sm);
-  color: var(--color-ink);
-}
-
-.pause-question-radio {
-  margin: 2px 0 0;
-  accent-color: var(--color-azure);
-  flex: none;
-}
-
-.pause-question-option-body {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.pause-question-option-label {
-  font-weight: 500;
-}
-
-.pause-question-option-desc {
-  font-size: var(--text-label-sm);
-  color: var(--color-muted);
-}
-
-.pause-question-other {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.pause-question-other-label {
-  flex: none;
-}
-
 .pause-question-other-input {
   flex: 1 1 180px;
   min-width: 0;

@@ -8,13 +8,12 @@
  *
  * Pure browser-safe ESM: no Node built-ins.
  */
-import { createQuestionState, normalizeQuestion } from '../lib/question-state.mjs';
+import { createQuestionState } from '../lib/question-state.mjs';
 import { renderQuestionInput } from './question-input.mjs';
 import { h } from '../lib/h.mjs';
 import { renderMarkdown } from '../lib/markdown.mjs';
 import { openModal } from './modal.mjs';
-
-let nextGroupSeq = 0;
+import { renderReviewArtifact } from './review-artifact.mjs';
 
 function withDoc(doc, fn) {
   if (!doc || globalThis.document === doc) return fn();
@@ -42,17 +41,8 @@ function formatTurnTime(turn) {
   return str;
 }
 
-function setRadioChecked(radio, checked) {
-  if (!radio) return;
-  radio.checked = Boolean(checked);
-  if (typeof radio.setAttribute === 'function') {
-    if (checked) radio.setAttribute('checked', '');
-    else radio.removeAttribute?.('checked');
-  }
-}
-
 /**
- * Renders structured pause questions (summary, radio group per question + "Other" input,
+ * Renders structured pause questions (summary, shared question controls with custom answers,
  * free-text discuss box, "Resume loop when this reply finishes" checkbox, and Send button).
  *
  * @param {Function} hFn hyperscript helper from `../lib/h.mjs`
@@ -65,136 +55,14 @@ export function renderPauseQuestions(hFn, pause = {}, handlers = {}, opts = {}) 
   const cb = handlers && typeof handlers === 'object' ? handlers : {};
   const compact = Boolean(opts?.compact);
   const busy = Boolean(opts?.busy ?? cb.busy);
-  const seq = ++nextGroupSeq;
 
   const summary = cleanStr(data.summary ?? data.questionsSummary);
-  const questions = (Array.isArray(data.questions) ? data.questions : []).map(normalizeQuestion);
+  const rawQuestions = Array.isArray(data.questions) ? data.questions : [];
 
-  const qControls = questions.map((q, idx) => {
-    const groupName = `pause-q-${seq}-${idx}`;
-    const state = { mode: null, optionValue: '', otherText: '' };
-    const optionRadios = [];
-    let otherRadio = null;
-    let otherInput = null;
-
-    const selectOption = (radio, value) => {
-      state.mode = 'option';
-      state.optionValue = value;
-      for (const r of optionRadios) setRadioChecked(r, r === radio);
-      setRadioChecked(otherRadio, false);
-    };
-
-    const selectOther = (focusInput = false) => {
-      state.mode = 'other';
-      for (const r of optionRadios) setRadioChecked(r, false);
-      setRadioChecked(otherRadio, true);
-      if (focusInput) otherInput?.focus?.();
-    };
-
-    const optionNodes = q.options.map((opt) => {
-      const preselected = Boolean(q.defaultValue && q.defaultValue === opt.value);
-      const radio = hFn('input', {
-        type: 'radio',
-        class: 'pause-question-radio',
-        name: groupName,
-        value: opt.value,
-        checked: preselected,
-        disabled: busy,
-        onChange: () => selectOption(radio, opt.value),
-      });
-      setRadioChecked(radio, preselected);
-      if (preselected) {
-        state.mode = 'option';
-        state.optionValue = opt.value;
-      }
-      optionRadios.push(radio);
-
-      return hFn(
-        'label',
-        { class: 'pause-question-option' },
-        radio,
-        hFn(
-          'span',
-          { class: 'pause-question-option-body' },
-          hFn('span', { class: 'pause-question-option-label' }, opt.label),
-          opt.description ? hFn('span', { class: 'pause-question-option-desc' }, opt.description) : null,
-        ),
-      );
-    });
-
-    const hasCustomDefault = Boolean(q.defaultValue && !q.options.some((o) => o.value === q.defaultValue));
-    otherRadio = hFn('input', {
-      type: 'radio',
-      class: 'pause-question-radio pause-question-other-radio',
-      name: groupName,
-      value: '__other__',
-      checked: hasCustomDefault,
-      disabled: busy,
-      onChange: () => selectOther(true),
-    });
-    setRadioChecked(otherRadio, hasCustomDefault);
-
-    otherInput = hFn('input', {
-      type: 'text',
-      class: 'pause-question-other-input',
-      placeholder: 'Other answer…',
-      value: hasCustomDefault ? q.defaultValue : '',
-      disabled: busy,
-      'aria-label': `Other answer for ${q.question}`,
-      onFocus: () => {
-        if (!otherRadio.checked && state.mode !== 'other') selectOther(false);
-      },
-      onInput: (ev) => {
-        state.otherText = String(ev?.target?.value ?? otherInput.value ?? '');
-        selectOther(false);
-      },
-    });
-    if (hasCustomDefault) {
-      state.mode = 'other';
-      state.otherText = q.defaultValue;
-      otherInput.value = q.defaultValue;
-    }
-
-    const otherRow = hFn(
-      'div',
-      { class: 'pause-question-other' },
-      hFn(
-        'label',
-        { class: 'pause-question-option pause-question-other-label' },
-        otherRadio,
-        hFn('span', { class: 'pause-question-option-label' }, 'Other'),
-      ),
-      otherInput,
-    );
-
-    const readAnswer = () => {
-      const checkedOpt = optionRadios.find((r) => Boolean(r.checked));
-      if (checkedOpt) {
-        return String(checkedOpt.value ?? checkedOpt.attributes?.value ?? '').trim();
-      }
-      if (otherRadio?.checked) {
-        return String(otherInput?.value ?? state.otherText ?? '').trim();
-      }
-      if (state.mode === 'option' && state.optionValue) {
-        return state.optionValue;
-      }
-      if (state.mode === 'other') {
-        return String(otherInput?.value ?? state.otherText ?? '').trim();
-      }
-      const typedOther = String(otherInput?.value ?? '').trim();
-      if (typedOther) return typedOther;
-      return '';
-    };
-
-    const fieldset = hFn(
-      'fieldset',
-      { class: 'pause-question', role: 'radiogroup', 'aria-label': q.question },
-      q.header && q.header !== q.question ? hFn('div', { class: 'pause-question-header' }, q.header) : null,
-      hFn('legend', { class: 'pause-question-prompt' }, q.question),
-      hFn('div', { class: 'pause-question-options' }, ...optionNodes, otherRow),
-    );
-
-    return { key: q.key, readAnswer, node: fieldset };
+  const states = rawQuestions.map((item, index) => createQuestionState(item, { index, preselect: 'legacy' }));
+  const qControls = states.map((state, index) => {
+    const control = renderQuestionInput(state, { index, disabled: busy, hFn });
+    return { key: state.question.key, readAnswer: () => state.answer, node: control.node };
   });
 
   const discussInput = hFn('textarea', {
@@ -339,6 +207,7 @@ function renderTurn(turn) {
  * @param {(payload: { answers: Record<string, string>, message: string, resumeAfter: boolean }) => any} [opts.onAnswer]
  * @param {(payload: { instructions: string, markStepDone: boolean }) => any} [opts.onResume]
  * @param {(sessionId: string) => any} [opts.onOpenSession]
+ * @param {(req: { artifact_id: string, rev: number, target_id: string }) => Promise<any>} [opts.loadDetail] lazy evidence for `pause.review`
  * @param {() => void} [opts.onClose]
  * @param {Node} [opts.container]
  * @param {Document} [opts.doc]
@@ -348,6 +217,7 @@ export function openPauseReviewModal({
   onAnswer = null,
   onResume = null,
   onOpenSession = null,
+  loadDetail = null,
   onClose = null,
   container = null,
   doc = globalThis.document,
@@ -362,9 +232,12 @@ export function openPauseReviewModal({
     let questionNodes = [];
     let questions = [];
     let questionsSig = null;
+    let artifactSig = null;
+    let artifactNotes = [];
 
     const reasonEl = h('div', { class: 'pause-review-reason' });
     const questionsSection = h('section', { class: 'pause-review-section pause-review-questions' });
+    const artifactSection = h('section', { class: 'pause-review-section pause-review-artifact' });
     const replySection = h('section', { class: 'pause-review-section pause-review-reply' });
     const followUpSection = h('section', { class: 'pause-review-section pause-review-followup' });
 
@@ -431,6 +304,7 @@ export function openPauseReviewModal({
       'div',
       { class: 'pause-review-root' },
       reasonEl,
+      artifactSection,
       questionsSection,
       resumeSection,
       moreSection,
@@ -642,6 +516,21 @@ export function openPauseReviewModal({
         if (summary && reasonText !== summary) reasonEl.setAttribute('title', `Paused: ${reasonText}`);
         else reasonEl.removeAttribute?.('title');
 
+        const review = currentPause.review ?? currentPause.artifact;
+        const hasReview = review && typeof review === 'object' && Array.isArray(review.blocks) && review.id != null;
+        const nextArtifactSig = hasReview ? JSON.stringify(review) : null;
+        if (nextArtifactSig !== artifactSig) {
+          artifactSig = nextArtifactSig;
+          artifactNotes = hasReview ? review.notes ?? [] : [];
+          artifactSection.hidden = !hasReview;
+          artifactSection.style.display = hasReview ? '' : 'none';
+          artifactSection.replaceChildren(...(hasReview ? [renderReviewArtifact(review, {
+            loadDetail: (req) => (typeof loadDetail === 'function' ? loadDetail(req) : Promise.reject(new Error('Evidence unavailable'))),
+            notes: artifactNotes,
+            onNotesChange: (notes) => { artifactNotes = notes; },
+          })] : []));
+        }
+
         if (changed) renderQuestions();
         for (const control of questionNodes) control.setDisabled(state.busy);
 
@@ -734,9 +623,11 @@ export function openPauseReviewModal({
       setPause,
       getState: () => state,
       getAnswers: readAnswers,
+      getArtifactNotes: () => artifactNotes,
       elements: {
         root: bodyNode,
         reason: reasonEl,
+        artifact: artifactSection,
         reply: replySection,
         followUp: followUpSection,
         questions: questionsSection,
