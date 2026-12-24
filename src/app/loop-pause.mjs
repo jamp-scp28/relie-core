@@ -6,6 +6,7 @@
 import { isClosed } from '../domain/goals.mjs';
 import { normalizeTemplateSteps } from '../domain/loop-ledger.mjs';
 import { parseLoopQuestions } from '../domain/loop-questions.mjs';
+import { parseReview } from '../domain/review.mjs';
 import { getGoal } from '../infra/db/goals.mjs';
 import { getGoalLoop, getLoopTemplate } from '../infra/db/loops.mjs';
 import { getSession, getTurns } from '../infra/db/sessions.mjs';
@@ -148,6 +149,7 @@ export function readGoalPause(db, goalId) {
   let summary = cleanStr(pauseMeta?.summary);
   let questions = [];
   let followUp = [];
+  let review = null;
 
   if (sessionId) {
     const sess = getSession(db, sessionId);
@@ -173,6 +175,8 @@ export function readGoalPause(db, goalId) {
       summary = parsed.summary || summary;
       questions = parsed.questions;
     }
+    // Optional v1 review the coordinator appends after its decision (rendered in Pause Review).
+    review = newestAssistant ? parseReview(String(newestAssistant.text ?? '')) : null;
 
     const afterTurnId =
       typeof pauseMeta?.afterTurnId === 'number' && Number.isFinite(pauseMeta.afterTurnId)
@@ -197,6 +201,7 @@ export function readGoalPause(db, goalId) {
     session,
     summary,
     questions,
+    review,
     followUp,
     resumeAfter: Boolean(loop?.state?.resumeAfter),
   };

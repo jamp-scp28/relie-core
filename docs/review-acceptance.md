@@ -73,3 +73,26 @@ Branch: `feature/relie-core-brain-updates-4-t8` (integrated base `c9dbc6e`, Batc
 - **Live LLM compliance:** No live Claude / Codex / Antigravity session was run to measure how reliably models emit valid v1 `<review>` JSON or respond to `<review-reply>` deltas.
 - **Terminal Ink TUI (`relie-ui`):** `ARCHITECTURE.md` references `bin/relie-ui.mjs` / `src/app/cockpit.mjs` / `ui/index.mjs`, none of which exist in this worktree (`bin/` contains only `relie.mjs` and `relie-web.mjs`). Terminal fallback was therefore verified on the actual CLI (`src/api/cli/format.mjs` `formatSession` and `formatQuestionAnswers`), not a deprecated Ink TUI.
 - **Multi-window / real SSE concurrent user races:** Replay protection was verified via concurrent `Promise.all` requests and sequential HTTP replays on one `runWeb` server instance, not across multiple server restarts (note `createReviewActions` holds its `submitted` and `evidence` maps in process memory).
+
+## Post-merge resolution (2026-12-24, on `main` after batch #99)
+
+Batch #99 merged with G1–G11 still open: the fix task (#587) died on a Codex usage limit, and the resolvers only checked for new test failures. All gaps are now fixed on `main`:
+
+| Gap | Fix |
+| --- | --- |
+| G1/G2 | `web/public/main.mjs` `mountSessionChat` passes `loadReviewDetail` (`POST /api/sessions/:id/review` `expand`) and `onSubmitReview` (`submit`), so validation, `<review-reply>` framing and `409` replay protection apply in Study. |
+| G3 | `createReviewActions` passes `turnText` to `generateDetail`. `standalone-api` uses the new `detailFromTurn`, which expands a disclosure into the best-matching paragraphs of the agent's own reply (falling back to the target summary). No extra model call. `CHAT_REVIEW_RULE` tells agents to keep disclosure evidence in their prose. |
+| G4 | `standalone-api` passes `includeChatReview` for human sessions (origin `user`/unset). Batch, job and retro workers don't get it. |
+| G5 | Pause Review has "Accept defaults & resume": it fills only safe defaults via `applyDefault()`, never overwrites edits, and stays disabled until consent questions are answered explicitly. |
+| G6 | `readGoalPause` returns `review` (via `parseReview`), and `main.mjs` passes `loadDetail` to `openPauseReviewModal` (scoped to the pause session). |
+| G7 | Reviews with notes but no questions render "Send notes" (no accept-defaults button). |
+| G8 | `artifactSig` starts as `undefined`, so the first render hides the empty artifact section. |
+| G9 | `.review-risk strong` no longer wraps one letter per line. Below 480px the Pause Review header text shrinks and "Open session" collapses to its icon (the label stays as an accessible name). |
+| G10 | `<review-reply>` is a hidden tag in Markdown. User bubbles (chat and Pause Review follow-up) show `summarizeReviewReply`, e.g. `Review reply · r2 · mode: keys · accepted defaults · 1 note`. |
+| G11 | Live streaming bubbles show "Preparing review…" while a `<review>` is unclosed. |
+
+Tests changed: `review-flow` (asserts the fixed behavior instead of the gaps, including the server-returned pause review), `review-actions` (`detailFromTurn`, standalone lazy expand), `web-pause-review` (G5, G8), `web-review-stream` (G10), `standalone-api` (G4).
+
+Also fixed: the batch-plan prompt (`turn-note.mjs` `batchMapRule`) no longer tells agents to run `codemap.ps1` in PowerShell (EDR first). `edr-guard` allows only `src/domain/brain/gates.mjs`, which classifies agent tool names for brain checks and spawns nothing.
+
+Not covered here: no live Chromium re-run of the Study app. The `main.mjs` wiring is checked by syntax check and import, plus the component/route tests above.

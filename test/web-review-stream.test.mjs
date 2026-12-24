@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { extractReviewBlocks } from '../web/public/lib/review-stream.mjs';
+import { extractReviewBlocks, summarizeReviewReply } from '../web/public/lib/review-stream.mjs';
 import { renderMarkdown } from '../web/public/lib/markdown.mjs';
 
 import { parseReview, REVIEW_EXAMPLE as good } from '../src/domain/review.mjs';
@@ -58,6 +58,18 @@ describe('extractReviewBlocks', () => {
     assert.equal(r.blocks.length, 0);
     assert.equal(r.text, src);
   });
+  it('hides raw <review-reply> JSON and summarizes it readably (G10)', () => {
+    const text = '<review-reply>{"artifact_id":"retry_policy","rev":2,"answers":{"key_header":"Idempotency-Key","areas":["api","ui"]},"accept_defaults":true,"notes":[{"target_id":"t","text":"n"}]}</review-reply>';
+    const html = renderMarkdown(text);
+    assert.doesNotMatch(html, /review-reply|artifact_id|<em>/);
+    assert.equal(
+      summarizeReviewReply(text),
+      'Review reply · r2 · key_header: Idempotency-Key · areas: api, ui · accepted defaults · 1 note',
+    );
+    assert.equal(summarizeReviewReply('plain message'), null);
+    assert.equal(summarizeReviewReply('<review-reply>not json</review-reply>'), 'Review reply');
+  });
+
   it('renderMarkdown hides review blocks and batch tags', () => {
     const html = renderMarkdown(`Hi\n${good}\n<next-steps>\n- [W1] x\n</next-steps>`);
     assert.match(html, /Hi/);

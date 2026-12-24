@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { createReviewActions } from '../src/app/review-actions.mjs';
+import { createReviewActions, detailFromTurn } from '../src/app/review-actions.mjs';
 import { createSession, addTurn } from '../src/infra/db/sessions.mjs';
 import { createFixture } from './fixtures/schema.mjs';
 import { createStandaloneApi } from '../src/infra/standalone-api.mjs';
@@ -110,6 +110,32 @@ describe('review actions', () => {
       await actions.submit(id, { artifact_id: 'r1', rev: 1, answers: { mode: 'a' }, approval_id: 'a1' });
       assert.equal(calls.length, 1);
       assert.deepEqual(calls[0].o.answers, { mode: 'a' });
+    } finally { db.close(); }
+  });
+
+  it('detailFromTurn expands a disclosure into the matching prose of the agent turn', () => {
+    const turnText = [
+      'Intro paragraph about the overall plan.',
+      'The timeout trace shows request 42 stalled for 30s on the upstream retry.',
+      'Unrelated note about styling.',
+      `<review>${JSON.stringify(review(1))}</review>`,
+    ].join('\n\n');
+    const text = detailFromTurn({ turnText, target: { target_id: 'trace', title: 'Timeout trace', summary: 'Why it stalled.' } });
+    assert.match(text, /request 42 stalled/);
+    assert.doesNotMatch(text, /styling|"v":1/);
+    // Nothing relevant in the prose: fall back to the target's own summary.
+    assert.equal(detailFromTurn({ turnText: 'Hi.', target: { title: 'Zzz', summary: 'Only summary.' } }), 'Only summary.');
+  });
+
+  it('standalone api expands lazy disclosures from the turn prose (no 404)', async () => {
+    const db = createFixture();
+    try {
+      const id = 's1'; createSession(db, { id, title: 'T', engine: 'claude', project: 'core' });
+      addTurn(db, { session: id, role: 'assistant', text: `The Trace shows the retry loop.\n\n${wrap(review(1))}` });
+      const api = createStandaloneApi({ db, runner: { sessionIds: () => [], stop: () => true, send: async () => ({}), getQueue: () => [], removeQueueItem: () => [] } });
+      const res = await api.reviewAction(id, { action: 'expand', artifact_id: 'r1', rev: 1, target_id: 'trace' });
+      assert.equal(res.source, 'generated');
+      assert.match(res.text, /retry loop/);
     } finally { db.close(); }
   });
 

@@ -49,7 +49,44 @@ function currentReview(db, sessionId, turnId) {
     throw bad(`Stale review: turn ${turnId} is not the latest assistant turn`, 409);
   }
   const lastTurnId = turns[turns.length - 1]?.id;
-  return { review, turnId: last.id, newerTurns: lastTurnId !== last.id };
+  return { review, turnId: last.id, turnText: String(last.text ?? ''), newerTurns: lastTurnId !== last.id };
+}
+
+const WORD_RE = /[\p{L}\p{N}][\p{L}\p{N}_-]{2,}/gu;
+const STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'this', 'that', 'from', 'into', 'are', 'was', 'not', 'but', 'you', 'our', 'its']);
+
+function keywords(text) {
+  return new Set((String(text ?? '').toLowerCase().match(WORD_RE) ?? []).filter((w) => !STOP_WORDS.has(w)));
+}
+
+/**
+ * Default lazy evidence source: the agent's own reply prose around the review.
+ * Picks the paragraphs that best match the target's title/summary/label, so a disclosure
+ * expands into what the agent actually wrote, with no extra model call or quota use.
+ * Falls back to the target's own summary text. Returns '' when nothing relevant exists.
+ */
+export function detailFromTurn({ turnText = '', target = {} } = {}) {
+  const prose = String(turnText)
+    .replace(/<review(?:\s[^>]*)?>[\s\S]*?<\/review\s*>/gi, '')
+    .replace(/<(loop-decision|loop-questions|next-steps|wave-plan|batch-plan|loop-outcome)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi, '');
+  const wanted = keywords([target.title, target.summary, target.label, target.text, target.path, target.target_id].filter(Boolean).join(' '));
+  const scored = prose
+    .split(/\n\s*\n/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p, i) => {
+      const words = keywords(p);
+      let hits = 0;
+      for (const w of wanted) if (words.has(w)) hits += 1;
+      return { p, i, hits };
+    })
+    .filter((x) => x.hits > 0)
+    .sort((a, b) => b.hits - a.hits || a.i - b.i)
+    .slice(0, 3)
+    .sort((a, b) => a.i - b.i)
+    .map((x) => x.p);
+  if (scored.length) return scored.join('\n\n');
+  return [target.summary, target.text].filter((v) => typeof v === 'string' && v.trim()).join('\n\n');
 }
 
 function formatDeltaMessage(delta) {
@@ -107,7 +144,7 @@ export function createReviewActions({
     }
     if (!pending.has(key)) {
       const run = (async () => {
-        const text = await generateDetail({ sessionId, turnId: cur.turnId, review: cur.review, target: item, targetId });
+        const text = await generateDetail({ sessionId, turnId: cur.turnId, turnText: cur.turnText, review: cur.review, target: item, targetId });
         if (typeof text !== 'string' || !text.trim()) throw bad(`No evidence generated for ${targetId}`, 404);
         const value = { artifact_id: artifactId, rev, target_id: targetId, text: text.slice(0, MAX_DETAIL), source: 'generated' };
         remember(key, value);

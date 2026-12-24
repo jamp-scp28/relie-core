@@ -221,6 +221,14 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     }
   };
 
+  const reviewPath = (sid) => `/api/sessions/${encodeURIComponent(sid)}/review`;
+  // Lazy evidence fetch; failures stay local to the disclosure (it offers Retry) instead of a global error.
+  const loadReviewEvidence = (sid, { artifact_id, rev, target_id }) =>
+    store.fetchJson(reviewPath(sid), {
+      method: 'POST',
+      body: JSON.stringify({ action: 'expand', artifact_id, rev, target_id }),
+    });
+
   // ---------- data ----------
   const loadSnapshot = async () => {
     try {
@@ -447,6 +455,12 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         await call(`/api/approvals/${encodeURIComponent(approval.id)}`, { allow: true, answers });
         await Promise.all([loadSnapshot(), loadGoal()]);
       },
+      // Review deltas go through the validated route (stale/duplicate rejection, <review-reply> framing).
+      onSubmitReview: async (delta) => {
+        await call(reviewPath(sessionId), { action: 'submit', ...delta });
+        void Promise.all([loadSnapshot(), loadGoal()]);
+      },
+      loadReviewDetail: (target) => loadReviewEvidence(sessionId, target),
       onClose: () => {
         unsubPause?.();
         unsubPause = null;
@@ -942,6 +956,10 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       doc,
       openModal: sheetModal(),
       onOpenSession: (sid) => openChatModalForSession(sid),
+      // The coordinator review lives in the pause session's latest assistant turn.
+      loadDetail: (target) => latestPause?.sessionId
+        ? loadReviewEvidence(latestPause.sessionId, target)
+        : Promise.reject(new Error('Evidence unavailable')),
       onAnswer: async ({ answers, message, resumeAfter }) => {
         if (resumeAfter) setResuming(goal.id, true);
         let res;

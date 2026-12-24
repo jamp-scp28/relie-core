@@ -14,6 +14,7 @@ import { h } from '../lib/h.mjs';
 import { renderMarkdown } from '../lib/markdown.mjs';
 import { openModal } from './modal.mjs';
 import { renderReviewArtifact } from './review-artifact.mjs';
+import { summarizeReviewReply } from '../lib/review-stream.mjs';
 
 function withDoc(doc, fn) {
   if (!doc || globalThis.document === doc) return fn();
@@ -190,6 +191,7 @@ function renderTurn(turn) {
       timeText ? h('span', { class: 'pause-review-turn-time' }, timeText) : null,
     ),
     h('div', { class: 'pause-review-turn-body md', html: renderMarkdown(text) }),
+    isUser && summarizeReviewReply(text) ? h('p', { class: 'chat-review-reply' }, summarizeReviewReply(text)) : null,
   );
 }
 
@@ -232,7 +234,8 @@ export function openPauseReviewModal({
     let questionNodes = [];
     let questions = [];
     let questionsSig = null;
-    let artifactSig = null;
+    // undefined (not null) so the first render always applies hidden/shown, even with no review.
+    let artifactSig;
     let artifactNotes = [];
 
     const reasonEl = h('div', { class: 'pause-review-reason' });
@@ -358,9 +361,19 @@ export function openPauseReviewModal({
       icon('play', 12),
       primaryLabel,
     );
-    modal.setActions([decisionEl, h('div', { class: 'pause-review-footer-buttons' }, closeBtn, primaryBtn)]);
+    const defaultsBtn = h(
+      'button',
+      { type: 'button', class: 'btn pause-review-accept-defaults', onClick: () => void handleAcceptDefaults() },
+      'Accept defaults & resume',
+    );
+    modal.setActions([decisionEl, h('div', { class: 'pause-review-footer-buttons' }, closeBtn, defaultsBtn, primaryBtn)]);
 
     const answerable = () => questions.length > 0 && Boolean(currentPause.sessionId) && typeof onAnswer === 'function';
+    // A question can be settled by "accept defaults" only if it is already answered or has a safe default.
+    // Consent questions never take a default, so they must be answered explicitly first.
+    const hasSafeDefault = ({ question: q }) => q.allowDefault &&
+      (Array.isArray(q.defaultValue) ? q.defaultValue.length > 0 : Boolean(q.defaultValue) || q.options.some(o => o.suggested));
+    const defaultsReady = () => answerable() && questions.every(q => q.answer != null || hasSafeDefault(q));
 
     const readAnswers = () => {
       return Object.fromEntries(questions.flatMap(({ question, answer }) => {
@@ -379,7 +392,12 @@ export function openPauseReviewModal({
         decisionValue.className = vals.length ? 'pause-review-decision-value' : 'pause-review-decision-value is-empty';
         primaryBtn.disabled = state.busy || !ready || questions.some(q => q.question.requiresConsent && q.answer == null);
         sendOnlyBtn.disabled = state.busy || !ready;
+        defaultsBtn.hidden = false;
+        defaultsBtn.style.display = '';
+        defaultsBtn.disabled = state.busy || !defaultsReady();
       } else {
+        defaultsBtn.hidden = true;
+        defaultsBtn.style.display = 'none';
         const instr = cleanStr(instructionsInput.value);
         setText(decisionValue, markDoneCheckbox.checked ? 'Mark step done • resume' : instr ? 'Resume with instructions' : 'Resume as is');
         decisionValue.className = 'pause-review-decision-value';
@@ -469,6 +487,17 @@ export function openPauseReviewModal({
     function handlePrimary() {
       if (primaryBtn.disabled) return;
       return answerable() ? handleAnswer(true) : handleResume();
+    }
+
+    /** Fill every untouched question with its safe default (never overwrites edits), then send and resume. */
+    function handleAcceptDefaults() {
+      if (defaultsBtn.disabled || !defaultsReady()) return;
+      let changed = false;
+      for (const q of questions) changed = q.applyDefault() || changed;
+      if (changed) withDoc(doc, renderQuestions);
+      updateDecision();
+      if (questions.some(q => q.answer == null)) return;
+      return handleAnswer(true);
     }
 
     function renderDynamic() {

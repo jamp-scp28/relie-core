@@ -950,6 +950,8 @@ describe('connectApi', () => {
     assert.equal(memoriesBlock, undefined);
     assert.equal(playbookBlock, undefined);
     assert.equal(project, 'Engineering');
+    // Human chat sessions receive the optional v1 review rule (G4).
+    assert.equal(turnNoteCalls[0].includeChatReview, true);
     assert.deepEqual(
       linked.map((l) => l.name),
       ['relie-core', 'lumigna'],

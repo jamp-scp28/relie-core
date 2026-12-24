@@ -18,7 +18,7 @@ import {
   seedLoopLedger,
 } from '../app/loop-ledger.mjs';
 import { isTimestampAtOrBefore, readGoalPause, resolveCurrentStepKey } from '../app/loop-pause.mjs';
-import { createReviewActions } from '../app/review-actions.mjs';
+import { createReviewActions, detailFromTurn } from '../app/review-actions.mjs';
 import { buildTurnNote } from '../app/turn-note.mjs';
 import { resolveGrants } from '../domain/grants.mjs';
 import { isDisallowedByEffects } from '../domain/command-policy.mjs';
@@ -942,6 +942,8 @@ export function createStandaloneApi({
       loop: includeGoalContext && goal ? loop : null,
       loopTemplate: includeGoalContext && goal ? loopTemplate : null,
       includeNextSteps: true,
+      // Human chats get the optional v1 review rule; batch/job/retro workers stay lean.
+      includeChatReview: sessionOrigin == null || sessionOrigin === 'user',
     });
 
     const onPromptDelivered = event => {
@@ -1596,6 +1598,7 @@ export function createStandaloneApi({
         sendMessage: (sid, text, opts) => api.sendMessage(sid, text, opts),
         listApprovals: () => api.listApprovals(),
         answerApproval: (aid, opts) => api.answerApproval(aid, opts),
+        generateDetail: detailFromTurn,
       });
       return reviewActions.handle(id, body);
     },

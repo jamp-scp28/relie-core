@@ -14,7 +14,7 @@ import {
 } from '../lib/live-activity.mjs';
 import { renderApprovalCard } from './approval-card.mjs';
 import { createQuestionState } from '../lib/question-state.mjs';
-import { extractReviewBlocks } from '../lib/review-stream.mjs';
+import { extractReviewBlocks, summarizeReviewReply } from '../lib/review-stream.mjs';
 import { renderQuestionInput } from './question-input.mjs';
 import { renderReviewArtifact } from './review-artifact.mjs';
 import { svgIcon } from './study/shared.mjs';
@@ -174,12 +174,14 @@ function deltaAnswer(q, state) {
 /** Inline typed questions for one review revision. Drafts live outside the DOM so polling can rebuild it. */
 function buildReviewQuestions(artifact, draft, ctx, interactive) {
   const questions = artifact.questions ?? [];
-  if (!questions.length || !interactive) return null;
+  if (!interactive) return null;
+  // Notes-only reviews (questions: []) still submit anchored notes as a minimal delta.
+  const notesOnly = !questions.length;
   const consentTargets = new Set((artifact.risks ?? []).filter((r) => r.requires_consent).map((r) => r.target_id));
   const consentRisks = (artifact.risks ?? []).filter((r) => r.requires_consent);
   const status = h('span', { class: 'chat-review-status', role: 'status' });
   const defaultsBtn = h('button', { type: 'button', class: 'btn btn-small', onClick: () => submit(true) }, 'Accept defaults & continue');
-  const sendBtn = h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => submit(false) }, 'Send answers');
+  const sendBtn = h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => submit(false) }, notesOnly ? 'Send notes' : 'Send answers');
   const inputs = questions.map((q, i) => {
     let state = draft.states.get(q.id);
     if (!state) {
@@ -232,7 +234,7 @@ function buildReviewQuestions(artifact, draft, ctx, interactive) {
   update();
   return h('div', { class: 'chat-review-questions' },
     inputs.map(({ input }) => input.node),
-    h('div', { class: 'chat-review-actions' }, defaultsBtn, sendBtn, status));
+    h('div', { class: 'chat-review-actions' }, notesOnly ? null : defaultsBtn, sendBtn, status));
 }
 
 function buildReviewNode(artifact, ctx) {
@@ -270,6 +272,7 @@ function buildTurnBubble(turn, doc, isClosed, review = null) {
   const rawText = String(turn?.text ?? '');
   const extracted = !isUser && review ? extractReviewBlocks(rawText) : null;
   const hasReview = Boolean(extracted && (extracted.blocks.length || extracted.pending));
+  const replySummary = isUser ? summarizeReviewReply(rawText) : null;
   let copiedTimer = null;
 
   const copyBtn = rawText
@@ -314,6 +317,7 @@ function buildTurnBubble(turn, doc, isClosed, review = null) {
         )
       : null,
     h('div', { class: 'chat-bubble-body md', html: renderMarkdown(hasReview ? extracted.text : rawText) }),
+    isUser && replySummary ? h('p', { class: 'chat-review-reply' }, replySummary) : null,
     hasReview ? extracted.blocks.map((artifact) => buildReviewNode(artifact, review)) : null,
     hasReview && extracted.pending ? h('p', { class: 'chat-review-pending', role: 'status' }, 'Preparing review…') : null,
   );
@@ -1070,11 +1074,14 @@ export function openChatModal({
                 );
               });
               if (liveModel.partialText) {
+                // An unclosed <review> mid-stream is hidden by Markdown; say it is coming, like final turns do.
+                const reviewPending = extractReviewBlocks(liveModel.partialText).pending;
                 liveBubbles.push(
                   h(
                     'div',
                     { class: ['chat-bubble', 'chat-bubble--agent', 'chat-bubble--streaming'] },
                     h('div', { class: 'chat-bubble-body md', html: renderMarkdown(liveModel.partialText) }),
+                    reviewPending ? h('p', { class: 'chat-review-pending', role: 'status' }, 'Preparing review…') : null,
                   ),
                 );
               }

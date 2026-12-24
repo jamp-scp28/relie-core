@@ -356,6 +356,22 @@
   color: var(--color-ink);
 }
 
+/* Narrow sheets: the kicker wraps inside the header text and "Open session" collapses to its icon. */
+@media (max-width: 480px) {
+  .pause-review-dialog .modal-header-text {
+    min-width: 0;
+    flex: 1 1 0;
+  }
+  .pause-review-open-session > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
 .pause-review-dialog .modal-body {
   padding: 16px 20px;
   gap: 16px;

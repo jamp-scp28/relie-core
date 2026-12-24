@@ -43,6 +43,28 @@ function parseBlock(body) {
   }
 }
 
+const REPLY_RE = /<review-reply>([\s\S]*?)<\/review-reply\s*>/i;
+
+/**
+ * Readable one-line summary of a submitted `<review-reply>` delta, or null when the text has none.
+ * Example: "Review reply · r2 · retry_policy: exponential · accepted defaults · 1 note".
+ */
+export function summarizeReviewReply(input) {
+  const m = REPLY_RE.exec(String(input ?? ''));
+  if (!m) return null;
+  let delta;
+  try { delta = JSON.parse(m[1]); } catch { return 'Review reply'; }
+  if (!delta || typeof delta !== 'object') return 'Review reply';
+  const show = (v) => (Array.isArray(v) ? v.join(', ') : v && typeof v === 'object' ? (v.other ?? JSON.stringify(v)) : String(v));
+  const parts = ['Review reply'];
+  if (Number.isSafeInteger(delta.rev)) parts.push(`r${delta.rev}`);
+  for (const [k, v] of Object.entries(delta.answers ?? {})) parts.push(`${k}: ${show(v)}`);
+  if (delta.accept_defaults) parts.push('accepted defaults');
+  const n = Array.isArray(delta.notes) ? delta.notes.length : 0;
+  if (n) parts.push(`${n} note${n === 1 ? '' : 's'}`);
+  return parts.join(' · ');
+}
+
 /** Extract only outside Markdown code. A review may itself contain fenced JSON. */
 export function extractReviewBlocks(input) {
   const source = String(input ?? '');

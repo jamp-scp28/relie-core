@@ -457,8 +457,10 @@ describe('review-flow: loop pause review modal, shared questions and goal pause 
         );
         assert.equal(byClass(inlineEl, 'question-input').length, 4);
 
-        const review = parseReview(LOOP_ASSISTANT_TURN);
+        // The pause route itself returns the coordinator's v1 review (G6), not just a client-side parse.
+        const review = pauseRes.json.review;
         assert.ok(review);
+        assert.deepEqual(review, parseReview(LOOP_ASSISTANT_TURN));
 
         const answerPayloads = [];
         modal = openPauseReviewModal({
@@ -615,14 +617,15 @@ describe('review-flow: malformed streams, ordinary Markdown, batch plans and ter
         // Zero broken review-artifact widgets created from code fences or malformed blocks.
         assert.equal(byClass(transcript, 'review-artifact').length, 0);
 
-        // Finalized unclosed stream renders the pending indicator without throwing.
+        // Finalized unclosed stream and the live streaming bubble both render the pending indicator (G11).
         const pendingNodes = byClass(transcript, 'chat-review-pending');
-        assert.equal(pendingNodes.length, 1);
-        assert.equal(textOf(pendingNodes[0]), 'Preparing review…');
+        assert.equal(pendingNodes.length, 2);
+        for (const node of pendingNodes) assert.equal(textOf(node), 'Preparing review…');
 
         // Live streaming bubble hides the partial JSON while keeping prose readable.
         const liveBubbles = byClass(transcript, 'chat-bubble--streaming');
         assert.equal(liveBubbles.length, 1);
+        assert.equal(byClass(liveBubbles[0], 'chat-review-pending').length, 1);
         assert.match(textOf(liveBubbles[0]), /Live prose before review/);
         assert.doesNotMatch(textOf(liveBubbles[0]), /stream_1/);
 
@@ -719,7 +722,7 @@ describe('review-flow: malformed streams, ordinary Markdown, batch plans and ter
 });
 
 describe('review-flow: standalone API + createRoutes integration boundaries', () => {
-  it('routes inline target expand and review submit through createStandaloneApi, and surfaces 404 for unbacked lazy disclosures', async () => {
+  it('routes inline target expand, lazy disclosure evidence and review submit through createStandaloneApi', async () => {
     const db = createFixture();
     try {
       const sessionId = 'sess-standalone-1';
@@ -764,15 +767,16 @@ describe('review-flow: standalone API + createRoutes integration boundaries', ()
       assert.equal(inlineExpand.json.source, 'inline');
       assert.match(inlineExpand.json.text, /Persist caller-supplied keys/);
 
-      // Lazy disclosure (no inline detail allowed by v1 schema) currently returns 404 because standalone-api omits generateDetail.
+      // Lazy disclosure (no inline detail in the v1 schema) expands from the agent's own turn (G3).
       const lazyDisclosure = await callRoute('POST', `/api/sessions/${sessionId}/review`, {
         action: 'expand',
         artifact_id: 'retry_policy',
         rev: 1,
         target_id: 'disc_trace',
       });
-      assert.equal(lazyDisclosure.status, 404);
-      assert.match(lazyDisclosure.json.error, /No evidence available/);
+      assert.equal(lazyDisclosure.status, 200);
+      assert.equal(lazyDisclosure.json.source, 'generated');
+      assert.ok(lazyDisclosure.json.text.trim().length > 0);
 
       // Valid submit succeeds and wraps minimal JSON in <review-reply>, then duplicate returns 409.
       const submitBody = {
@@ -870,7 +874,7 @@ describe('review-flow: standalone API + createRoutes integration boundaries', ()
     }
   });
 
-  it('renders no-questions review in openChatModal with lazy disclosures and notes, confirming submit UI requires questions', async () => {
+  it('renders no-questions review in openChatModal with lazy disclosures and submits notes-only deltas', async () => {
     await withDom(async (doc) => {
       const harness = createReviewFlowHarness({
         approvals: [],
@@ -901,11 +905,16 @@ describe('review-flow: standalone API + createRoutes integration boundaries', ()
         await disc.toggle(true);
         assert.match(textOf(disc), /EXPLAIN QUERY PLAN|idx_turns_session/);
 
-        // Contextual note can be anchored on risk_memory, but openChatModal omits the submit footer when questions is empty.
+        // Notes-only reviews get a "Send notes" action (G7) and no accept-defaults button.
+        const footer = () => byClass(modal.elements.transcript, 'chat-review-questions')[0];
+        const sendNotes = () => byTag(footer(), 'button').find((b) => textOf(b) === 'Send notes');
+        assert.ok(sendNotes());
+        assert.equal(sendNotes().disabled, true);
+        assert.equal(byTag(footer(), 'button').some((b) => /Accept defaults/.test(textOf(b))), false);
         findTargetButton(art, 'risk_memory').click();
         byTag(art, 'textarea')[0].input('Watch cache cap in metrics.');
         assert.equal(findTargetButton(art, 'risk_memory').dataset.noted, 'true');
-        assert.equal(byClass(modal.elements.transcript, 'chat-review-questions').length, 0);
+        assert.equal(sendNotes().disabled, false);
       } finally {
         modal?.close();
         harness.close();

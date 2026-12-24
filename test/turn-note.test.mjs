@@ -25,7 +25,8 @@ it('requests target-only map refresh and architecture ownership for manual and a
     writeFileSync(join(tools, 'codemap.ps1'), '');
     for (const prompt of ['/batch-plan x', '/batch-plan --auto x']) {
       const note = build(prompt);
-      assert.match(note, /codemap\.ps1" build "<link>"/);
+      // EDR first: even with a map tool present, never tell agents to run scripts.
+      assert.doesNotMatch(note, /codemap\.ps|PowerShell/i);
       assert.match(note, /exactly one first-wave owner.*ARCHITECTURE\.md/);
       assert.match(note, /starting files and symbols/);
     }

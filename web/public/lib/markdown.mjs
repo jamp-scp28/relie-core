@@ -157,7 +157,8 @@ function isTableSeparator(line) {
   return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
 }
 
-const HIDDEN_TAG_NAMES = '(?:wave-plan|next-steps|loop-decision|loop-outcome|batch-plan|loop-questions)';
+// review-reply is shown as a readable summary by the chat bubble (summarizeReviewReply), never as raw JSON.
+const HIDDEN_TAG_NAMES = '(?:wave-plan|next-steps|loop-decision|loop-outcome|batch-plan|loop-questions|review-reply)';
 const HIDDEN_PAIRED_RE = new RegExp(`<(${HIDDEN_TAG_NAMES})(?:\\s[^>]*)?>[\\s\\S]*?<\\/\\1\\s*>`, 'gi');
 const HIDDEN_UNCLOSED_RE = new RegExp(`<(${HIDDEN_TAG_NAMES})(?:\\s[^>]*)?>[\\s\\S]*$`, 'gi');
 const HIDDEN_STRAY_RE = new RegExp(`<\\/?(${HIDDEN_TAG_NAMES})(?:\\s[^>]*)?>`, 'gi');

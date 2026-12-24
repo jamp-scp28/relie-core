@@ -599,4 +599,51 @@ describe('pause review — rich questions and shared artifact', () => {
       globalThis.document = prev;
     }
   });
+
+  it('hides the artifact section on first render when the pause has no review (G8)', () => {
+    const modal = openPauseReviewModal({
+      pause: { sessionId: 's1', questions: [{ id: 'q', text: 'Pick?', options: ['A', 'B'] }] },
+      onAnswer: async () => ({}),
+      doc: createMockDocument(),
+    });
+    try {
+      assert.equal(modal.elements.artifact.hidden, true);
+    } finally {
+      modal.close();
+    }
+  });
+
+  it('Accept defaults & resume fills safe defaults, waits for explicit consent, then resumes (G5)', async () => {
+    const doc = createMockDocument();
+    const answered = [];
+    const modal = openPauseReviewModal({
+      pause: {
+        goalId: 1,
+        sessionId: 's1',
+        questions: [
+          { id: 'mode', type: 'single', question: 'Mode?', options: ['fast', 'safe'], recommended: 'safe' },
+          { id: 'areas', type: 'multi', question: 'Areas?', options: ['api', 'ui', 'db'], recommended: ['api', 'ui'] },
+          { id: 'ok', type: 'confirm', question: 'Write to prod?' },
+        ],
+      },
+      onAnswer: async (p) => { answered.push(p); return {}; },
+      doc,
+    });
+    try {
+      const defaults = () => button(modal.dialog, 'Accept defaults & resume');
+      assert.ok(defaults());
+      // Typed questions are not preselected, and consent can never be defaulted.
+      assert.equal(defaults().disabled, true);
+      const choices = () => [...byClass(modal.dialog, 'pause-card'), ...byClass(modal.dialog, 'pause-seg-opt')];
+      choices().find((b) => text(b) === 'Yes').dispatchEvent('click');
+      assert.equal(defaults().disabled, false);
+      defaults().dispatchEvent('click');
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(answered.length, 1);
+      assert.equal(answered[0].resumeAfter, true);
+      assert.deepEqual(answered[0].answers, { mode: 'safe', areas: ['api', 'ui'], ok: 'Yes' });
+    } finally {
+      if (!modal.isClosed()) modal.close();
+    }
+  });
 });

@@ -25,8 +25,10 @@ const FORBIDDEN_PATTERNS = [
       relPath.startsWith('web/public/') && !/['"`][^'"`\n]*\.node['"`]/i.test(line),
   },
   { name: 'shell: true', regex: /\bshell\s*:\s*true\b/ },
-  { name: 'powershell', regex: /\bpowershell\b/i },
-  { name: 'pwsh', regex: /\bpwsh\b/i },
+  // gates.mjs only classifies agent tool-call names (so brain checks like the force-push block also
+  // cover PowerShell tool calls); it never launches a shell. Every other file stays forbidden.
+  { name: 'powershell', regex: /\bpowershell\b/i, allowLine: (relPath) => relPath === 'src/domain/brain/gates.mjs' },
+  { name: 'pwsh', regex: /\bpwsh\b/i, allowLine: (relPath) => relPath === 'src/domain/brain/gates.mjs' },
   {
     name: '.ps1 script',
     regex: /\.ps1\b/i,
