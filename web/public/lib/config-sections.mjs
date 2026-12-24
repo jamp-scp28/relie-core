@@ -183,6 +183,76 @@ export const SETTINGS_REOPEN_SETUP_ACTION = Object.freeze({
   title: 'Reopen workspace and agent setup',
 });
 
+export const SETTINGS_DESK_APPS_SECTION = Object.freeze({
+  id: 'desk-apps',
+  settingKey: 'deskApprovedApps',
+  label: 'Desk apps',
+  emptyText: 'No approved desk apps yet.',
+  removeLabel: 'Remove',
+  canAdd: false,
+  canRemove: true,
+  requiresUserClick: true,
+});
+
+/**
+ * Builds the pure display list for Settings → Desk apps from `deskApprovedApps`.
+ * Deduplicates by `app` id, labels every entry "always", and includes a Remove action.
+ * Never adds an app without an explicit user click.
+ *
+ * @param {Array<{ app?: string, displayName?: string, addedAt?: string }> | null | undefined} apps
+ * @returns {Array<{ app: string, displayName: string, addedAt: string, title: string, subtitle: string, meta: string, badges: string[], actions: Array<{ id: string, label: string, app: string }> }>}
+ */
+export function buildDeskAppsList(apps) {
+  if (!Array.isArray(apps)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const entry of apps) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const app = typeof entry.app === 'string' ? entry.app.trim() : '';
+    if (!app) continue;
+    const key = app.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const displayName =
+      typeof entry.displayName === 'string' && entry.displayName.trim()
+        ? entry.displayName.trim()
+        : app;
+    const addedAt = typeof entry.addedAt === 'string' ? entry.addedAt.trim() : '';
+    out.push({
+      app,
+      displayName,
+      addedAt,
+      title: displayName,
+      subtitle: app,
+      meta: addedAt ? `added ${addedAt}` : 'always',
+      badges: ['always'],
+      actions: [
+        {
+          id: 'remove-desk-app',
+          label: SETTINGS_DESK_APPS_SECTION.removeLabel,
+          app,
+        },
+      ],
+    });
+  }
+  return out;
+}
+
+/**
+ * Returns a new `deskApprovedApps` array with `appId` removed (case-insensitive match).
+ *
+ * @param {Array<{ app?: string, displayName?: string, addedAt?: string }> | null | undefined} apps
+ * @param {string} appId
+ * @returns {Array<{ app: string, displayName: string, addedAt: string }>}
+ */
+export function removeDeskApp(apps, appId) {
+  if (!Array.isArray(apps)) return [];
+  const target = typeof appId === 'string' ? appId.trim().toLowerCase() : '';
+  return buildDeskAppsList(apps)
+    .filter((entry) => !target || entry.app.toLowerCase() !== target)
+    .map(({ app, displayName, addedAt }) => ({ app, displayName, addedAt }));
+}
+
 const SECTION_BY_ID = new Map(CONFIG_SECTIONS.map((sec) => [sec.id, sec]));
 
 function resolveSectionId(section) {
@@ -223,6 +293,10 @@ function linkProjectOf(item) {
 }
 
 function formatSettingDisplay(item) {
+  if (item.kind === 'deskApps') {
+    const count = buildDeskAppsList(item.value).length;
+    return count === 0 ? 'none' : plural(count, 'app', 'apps');
+  }
   if (item.kind === 'secret') {
     return item.value ? String(item.value) : '(not set)';
   }

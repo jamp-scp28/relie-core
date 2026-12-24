@@ -16,6 +16,7 @@ export const SESSION_ORIGINS = Object.freeze([
   'coordinator',
   'retro',
   'job',
+  'desk',
   'followup',
   'unknown',
 ]);
@@ -147,7 +148,9 @@ function queryInChunks(db, items, runChunk) {
 
 /**
  * Ensure `session_origins` and `turn_authors` tables and indexes exist without
- * modifying `PRAGMA user_version`. Idempotent.
+ * modifying `PRAGMA user_version`. Idempotent. Also migrates pre-existing
+ * `session_origins` tables whose CHECK constraint predates new origins such as
+ * `'desk'`.
  * @param {import('node:sqlite').DatabaseSync} db
  */
 export function ensureProvenanceSchema(db) {
@@ -160,7 +163,43 @@ export function ensureProvenanceSchema(db) {
       step_key TEXT,
       created_at TEXT NOT NULL
     );
+  `);
 
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'session_origins'")
+    .get();
+  const tableSql = typeof row?.sql === 'string' ? row.sql : '';
+  const needsMigration =
+    tableSql.length > 0 && SESSION_ORIGINS.some((origin) => !tableSql.includes(`'${origin}'`));
+
+  if (needsMigration) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`
+        CREATE TABLE session_origins_new (
+          session_id TEXT PRIMARY KEY,
+          origin TEXT NOT NULL CHECK (origin IN (${ORIGIN_CHECK_SQL})),
+          parent_session_id TEXT,
+          batch_id INTEGER,
+          step_key TEXT,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO session_origins_new (
+          session_id, origin, parent_session_id, batch_id, step_key, created_at
+        )
+        SELECT session_id, origin, parent_session_id, batch_id, step_key, created_at
+        FROM session_origins;
+        DROP TABLE session_origins;
+        ALTER TABLE session_origins_new RENAME TO session_origins;
+      `);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  db.exec(`
     CREATE INDEX IF NOT EXISTS session_origins_origin
       ON session_origins(origin);
 

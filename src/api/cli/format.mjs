@@ -169,10 +169,15 @@ export function formatRetroEvidence(digests, retroId) {
 }
 
 export function formatGoalFacts(facts, goalId) {
-  if (!Array.isArray(facts) || facts.length === 0) {
+  const entries = Array.isArray(facts)
+    ? facts
+    : facts && typeof facts === 'object'
+      ? Object.entries(facts).map(([jobName, value]) => ({ jobName, facts: value }))
+      : [];
+  if (entries.length === 0) {
     return goalId != null ? `(no facts for goal #${goalId})\n` : '(no facts)\n';
   }
-  const lines = facts.map((f) => {
+  const lines = entries.map((f) => {
     const val = typeof f.facts === 'string' ? f.facts : JSON.stringify(f.facts);
     const ts = f.updatedAt ? ` (${f.updatedAt})` : '';
     return `${f.jobName}: ${clip(val, 100)}${ts}`;
@@ -274,7 +279,9 @@ export function formatRetroAutoApplies(autoApplies) {
     return '(no retro auto-applies)\n';
   }
   const lines = autoApplies.map((row) => {
-    const rev = row.toRevision != null ? ` r${row.fromRevision ?? '?'}->r${row.toRevision}` : '';
+    const before = row.revisionBefore ?? row.fromRevision;
+    const after = row.revisionAfter ?? row.toRevision;
+    const rev = after != null ? ` r${before ?? '?'}->r${after}` : '';
     const ts = row.createdAt ? ` (${row.createdAt})` : '';
     return `#${row.id} [${row.status}] retro:#${row.retroId} loop:#${row.loopId}${rev}${ts}`;
   });

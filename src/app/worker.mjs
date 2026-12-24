@@ -25,6 +25,7 @@ import { addEvent, getGoal, recentUserNotes, setGoalStatus } from '../infra/db/g
 import { claimJob, dueRunnableJobs, finishJob, listGoalJobs, upsertGoalJob } from '../infra/db/jobs.mjs';
 import { ensureLoopProgressSchema } from '../infra/db/loop-progress.mjs';
 import { getGoalLoop, getLoopTemplate, patchGoalLoopState, updateGoalLoopState } from '../infra/db/loops.mjs';
+import { getSessionOrigins } from '../infra/db/provenance.mjs';
 import { getSession, getTurns, listGoalSessions, setStatus as setSessionStatus } from '../infra/db/sessions.mjs';
 import { readMaxParallelGoals, readRetroSettings, readReviewCardMode, readWorkspaceSettings } from '../infra/settings.mjs';
 import { runPluginTool } from '../infra/plugin-tools.mjs';
@@ -436,14 +437,23 @@ function hasRunningStepSession(db, goalId, runner = null) {
   try {
     const liveIds = new Set(runner?.sessionIds?.() ?? []);
     const rows = db
-      .prepare("SELECT id, origin, status FROM sessions WHERE goal_id = ?1 AND status != 'closed'")
+      .prepare("SELECT id, status FROM sessions WHERE goal_id = ?1 AND status != 'closed'")
       .all(goalId);
-    return rows.some(
-      (s) =>
-        s.origin !== 'coordinator' &&
-        s.origin !== 'job' &&
-        (s.status === 'running' || liveIds.has(s.id)),
-    );
+    if (rows.length === 0) return false;
+    let origins = new Map();
+    try {
+      origins = getSessionOrigins(db, rows.map((r) => r.id));
+    } catch {
+      origins = new Map();
+    }
+    return rows.some((s) => {
+      const origin = origins.get(s.id)?.origin ?? null;
+      return (
+        origin !== 'coordinator' &&
+        origin !== 'job' &&
+        (s.status === 'running' || liveIds.has(s.id))
+      );
+    });
   } catch {
     return false;
   }
@@ -982,7 +992,18 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', reviewCa
   }
 
   if ((nextStepKey && prevStepKey && nextStepKey !== prevStepKey) || nextStep !== prevStep) {
-    const stepSession = recentSessions.find((s) => s.origin !== 'coordinator') ?? recentSessions[0] ?? null;
+    let recentOrigins = new Map();
+    try {
+      recentOrigins = getSessionOrigins(db, recentSessions.map((s) => s.id));
+    } catch {
+      recentOrigins = new Map();
+    }
+    const stepSession =
+      recentSessions.find((s) => {
+        if (s.id === coordSessionId || s.id === loop.coordinatorSessionId) return false;
+        const origin = recentOrigins.get(s.id)?.origin ?? null;
+        return origin !== 'coordinator' && origin !== 'job';
+      }) ?? null;
     const transition = onStepTransition(db, goal.id, {
       cycles: template?.cycles ?? [],
       steps: template?.steps ?? [],

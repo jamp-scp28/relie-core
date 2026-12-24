@@ -182,7 +182,8 @@ describe('web/server/goal-routes loop endpoints', () => {
 
       const factsRes = await call(`/api/goals/${goalId}/facts`);
       assert.equal(factsRes.status, 200);
-      assert.equal(factsRes.json.facts.length, 1);
+      assert.equal(Object.keys(factsRes.json.facts).length, 1);
+      assert.equal(factsRes.json.facts.ci.status, 'green');
 
       const jobsRes = await call(`/api/goals/${goalId}/jobs`);
       assert.equal(jobsRes.status, 200);

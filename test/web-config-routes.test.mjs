@@ -792,7 +792,7 @@ describe('web/server/config-routes', () => {
       const reapproved = await handle({
         method: 'POST',
         pathname: `/api/config/brain/items/${createdId}/approve`,
-        body: {},
+        body: { revive: true },
       });
       assert.equal(reapproved.item.status, 'approved');
 
