@@ -736,6 +736,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     store.setState({ draft, omniError: null });
   };
 
+  let modelsFetchedAt = 0;
+
   const openOmnibar = ({ goalId, type, project, parents = null } = {}) => {
     const st = store.getState();
     const patch = {};
@@ -750,7 +752,17 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const active = st.study?.view === 'chat' ? st.study.chatId : null;
     const parentId = parents?.find((p) => p.id === active)?.id ?? parents?.[0]?.id;
     store.setState({ omniOpen: true, omniParents: parents, omniParentId: parentId, paletteOpen: false, omniError: null, omniMatchIndex: -1 });
-    if (!st.models) store.fetchJson('/api/models').then((m) => store.setState({ models: m ?? {} })).catch(() => store.setState({ models: {} }));
+    if (!st.models || Date.now() - modelsFetchedAt > 60_000) {
+      store
+        .fetchJson('/api/models')
+        .then((m) => {
+          modelsFetchedAt = Date.now();
+          store.setState({ models: m ?? {} });
+        })
+        .catch(() => {
+          if (!store.getState().models) store.setState({ models: {} });
+        });
+    }
     if (!st.loops) void loadLoops();
     if (!st.completionSources) void loadCompletionSources();
     omnibar.focus();

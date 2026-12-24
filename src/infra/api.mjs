@@ -124,6 +124,8 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     },
     /** { claude: [{id,label}], agy: [{id,label}] } */
     models: () => call('GET', '/models'),
+    /** Refreshes agy models from `agy models` and returns the updated map. */
+    refreshModels: () => call('POST', '/models/refresh'),
     /** [{ name, description }] */
     skills: async () => (await call('GET', '/skills'))?.skills ?? [],
     /** [{ name, path }] */

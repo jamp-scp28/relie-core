@@ -27,6 +27,7 @@ import { formatQuestionAnswers } from '../domain/loop-questions.mjs';
 import { clearActivity, clearActivityBackgroundAgents, readActivity, writeActivity } from './activity.mjs';
 import { touchWorkerWake } from './worker-wake.mjs';
 import { buildModelsMap, normalizeEngineId } from '../domain/engines.mjs';
+import { refreshAgyModelsCache } from './agy-models.mjs';
 import { createApi, modelSettingKey, RelieApiError } from './api.mjs';
 import { readCodexModelsCache } from './codex-config.mjs';
 import {
@@ -182,7 +183,10 @@ function buildPermissionDecision(answer, input, request) {
   return decision;
 }
 
-export function loadWorkspaceModels(workspace, { readCodexModels = readCodexModelsCache } = {}) {
+export function loadWorkspaceModels(
+  workspace,
+  { readCodexModels = readCodexModelsCache, agyModels = null } = {},
+) {
   let overrides = null;
   if (workspace) {
     const file = join(workspace, 'models.json');
@@ -203,6 +207,14 @@ export function loadWorkspaceModels(workspace, { readCodexModels = readCodexMode
     if (Array.isArray(cached) && cached.length > 0) {
       overrides = { ...(overrides || {}), codex: cached };
     }
+  }
+  const hasManualAgy = Boolean(
+    overrides &&
+      Object.prototype.hasOwnProperty.call(overrides, 'agy') &&
+      typeof overrides.agyRefreshedAt !== 'number',
+  );
+  if (!hasManualAgy && Array.isArray(agyModels) && agyModels.length > 0) {
+    overrides = { ...(overrides || {}), agy: agyModels };
   }
   return buildModelsMap(overrides);
 }
@@ -420,6 +432,8 @@ export function createStandaloneApi({
   createBatchRunnerImpl = createBatchRunner,
   buildTurnNoteImpl = buildTurnNote,
   startAutoWorkerImpl = startAutoWorker,
+  refreshAgyModels = refreshAgyModelsCache,
+  readCodexModels = readCodexModelsCache,
   unattended = null,
 } = {}) {
   if (!db) throw new RelieApiError('Database is required');
@@ -1019,7 +1033,21 @@ export function createStandaloneApi({
     available: () => true,
     reachable: async () => true,
 
-    models: async () => loadWorkspaceModels(workspace),
+    models: async () => {
+      const agyModels =
+        typeof refreshAgyModels === 'function'
+          ? await refreshAgyModels(workspace, { env, force: false })
+          : null;
+      return loadWorkspaceModels(workspace, { readCodexModels, agyModels });
+    },
+
+    refreshModels: async () => {
+      const agyModels =
+        typeof refreshAgyModels === 'function'
+          ? await refreshAgyModels(workspace, { env, force: true })
+          : null;
+      return loadWorkspaceModels(workspace, { readCodexModels, agyModels });
+    },
 
     skills: async () => listWorkspaceSkills(workspace),
 

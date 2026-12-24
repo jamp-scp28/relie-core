@@ -47,6 +47,11 @@ async function readBackgroundCommands(api, id) {
 
 const ROUTES = [
   ['GET', '/api/models', ({ api }) => api.models()],
+  [
+    'POST',
+    '/api/models/refresh',
+    ({ api }) => (typeof api.refreshModels === 'function' ? api.refreshModels() : api.models()),
+  ],
   ['GET', '/api/skills', async ({ api }) => ({ skills: await api.skills() })],
   ['GET', '/api/links', async ({ api }) => ({ links: await api.links() })],
   ['POST', '/api/links', ({ api, body }) => api.addLink(body?.name, body?.path, body?.project != null ? { project: body.project } : {})],
