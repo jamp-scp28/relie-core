@@ -68,10 +68,14 @@ I found these open windows:
 
 ### Approval Behaviour (Live Observation)
 
-- `scripts/desk-live-check.mjs` runs `runner.send(sessionId, prompt, { permissionMode: 'auto' })`, which spawned `codex.exe` with `--approve-for-me`.
-- `permissionCallbacks`: `[]` — **no** Relie `onPermissionRequest` callback fired during the turn.
+- *Historical note:* The live run recorded above (`d912139`) executed **before** `a7a318a` and `bf08e94`, when `scripts/desk-live-check.mjs` passed `permissionMode: 'auto'` (`--approve-for-me`) and forwarded `--prompt` verbatim without `deskNote()`.
+- **Current code (`a7a318a`, `bf08e94`):**
+  - `scripts/desk-live-check.mjs` always prepends `deskNote({ mode: 'look', approvedApps })` even when `--prompt` is passed, and defaults `permissionMode` to `'plan'` (configurable via `--permission-mode <mode>`).
+  - `src/infra/standalone-api.mjs` forces `permissionMode: 'plan'` for all `origin === 'desk'` sessions regardless of client or workspace defaults.
+  - `deskNote()` (`src/domain/desk.mjs`) forbids shell commands, scripts, and process listings, and instructs the model to stop and tell the user to start Codex Desktop when Computer Use is unavailable.
+- `permissionCallbacks`: `[]` — **no** Relie `onPermissionRequest` callback fired during the recorded turn.
 - No Computer Use per-app `approvalRequest` or elicitation event was emitted because the native pipe failed immediately with `os error 2` before reaching any app-approval gate.
-- **Note:** Because the native pipe was down and `--approve-for-me` was active, Codex fell back to `pwsh` `Get-Process` without asking the user to inspect window titles.
+- Because the native pipe was down and `--approve-for-me` was active in that pre-fix run, Codex fell back to `pwsh` `Get-Process` without asking the user to inspect window titles.
 
 ### Simulated (Unit & Integration Tests)
 - `test/desk-probe.test.mjs` uses fake `EventEmitter` sockets and temp `config.toml` fixtures.
@@ -107,5 +111,7 @@ Evaluated directly against [src/domain/desk.mjs](../../src/domain/desk.mjs):
 ## Unverified Cases
 
 - **Live `sky.list_windows()` / `sky.get_window_state()` with Codex Desktop running and Notepad open:** Could not be verified because Codex Desktop and Notepad were not open during this session (pipe `ENOENT`).
+- **Live re-run with current `plan` mode + `deskNote()` enforcement (`a7a318a`, `bf08e94`):** Re-run `node scripts/desk-live-check.mjs --prompt "what windows are open and what is in Notepad?" --timeout-ms 90000` once Codex Desktop and Notepad are open to confirm the updated look-only / no-shell-fallback behavior end-to-end.
 - **Live per-app `approvalRequest` / elicitation event:** Never reached because the native pipe failed before any app-inspection call succeeded.
+- **Live Chromium PiP pop-out rendering:** Not exercised in a real browser window (covered by unit tests with a fake DOM).
 - **Live `claude` / `agy` desk turns:** Not run; both report `supported: false` in `deskEngineStatus`.
