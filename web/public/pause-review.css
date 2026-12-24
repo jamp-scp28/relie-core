@@ -1,3 +1,6 @@
+@import "./question-input.css";
+@import "./review-artifact.css";
+
 /* Loop pause review modal & inline pause questions widget */
 
 .pause-review-root {

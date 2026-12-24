@@ -1,3 +1,4 @@
+import { REVIEW_EXAMPLE } from '../domain/review.mjs';
 import { fileURLToPath } from 'node:url';
 /**
  * Per-turn system context appended to headless agent prompts.
@@ -205,11 +206,8 @@ export const LOOP_QUESTIONS_RULE =
 
 export const CHAT_REVIEW_RULE =
   'Optional interactive review (use only when it helps; plain Markdown is always fine): lead with a direct thesis and keep it compact. ' +
-  'When a response benefits from structure, append one `<relie-review>` v1 JSON block (never inside code fences) after the prose:\n' +
-  '<relie-review>\n' +
-  '{"v":1,"thesis":"One-sentence answer","sources":["provenance"],"risks":[{"text":"Critical risk","severity":"high"}],"details":[{"title":"Evidence section","body":"Markdown"}]}\n' +
-  '</relie-review>\n' +
-  'If you are blocked on a human decision, you may also emit a `<loop-questions>` block in the same format as in loops. ' +
+  'When useful, append one v1 JSON block after the prose, with a stable id and increasing rev. Example:\n' +
+  REVIEW_EXAMPLE + '\n' + LOOP_QUESTIONS_RULE + '\n' +
   'Never replace or reformat `<next-steps>`, `<wave-plan>` or other protocol blocks.';
 
 export const BACKGROUND_PROCESS_TIMEOUT_RULE =

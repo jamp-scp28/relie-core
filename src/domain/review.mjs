@@ -1,5 +1,11 @@
 import { QUESTION_KINDS, validQuestionValue } from './loop-questions.mjs';
 
+export const REVIEW_EXAMPLE = '<review>' + JSON.stringify({
+  v: 1, id: 'rollout', rev: 1, thesis: 'Start with a pilot.',
+  blocks: [{ kind: 'bullets', target_id: 'plan', items: ['Monitor errors before expanding.'] }],
+  risks: [{ target_id: 'coverage', severity: 'high', text: 'Rare errors may go undetected.' }],
+}) + '</review>';
+
 function check(condition, field) {
   if (!condition) throw new TypeError(`Invalid review ${field}`);
 }

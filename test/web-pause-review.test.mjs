@@ -509,6 +509,11 @@ describe('pause-review.css and index.html integration', () => {
     assert.equal(html.split('./pause-review.css').length - 1, 1);
 
     const css = readFileSync(join(process.cwd(), 'web/public/pause-review.css'), 'utf8');
+    for (const name of ['question-input.css', 'review-artifact.css']) {
+      assert.ok(!html.includes(name));
+      assert.equal(css.split('@import "./' + name + '";').length - 1, 1);
+      assert.ok(readFileSync(join(process.cwd(), 'web/public', name), 'utf8').trim());
+    }
     for (const selector of [
       '.pause-review-root',
       '.pause-review-reason',

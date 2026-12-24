@@ -1,102 +1,80 @@
 /**
- * Progressive extraction of optional v1 `<relie-review>` blocks from chat text.
+ * Progressive extraction of optional v1 `<review>` blocks from chat text.
  * Pure and display-only: stored transcripts are never mutated. Fenced code and inline code are left
  * alone, other protocol tags (`<next-steps>`, `<loop-questions>`, ...) pass through untouched, and
  * malformed or still-streaming blocks fall back safely to plain text / a pending flag.
  */
 
-export const REVIEW_TAG = 'relie-review';
-const FENCE_RE = /^```/;
-const OPEN_RE = new RegExp(`<${REVIEW_TAG}(?:\s[^>]*)?>`, 'i');
+export const REVIEW_TAG = 'review';
+const OPEN = `<${REVIEW_TAG}>`;
 const CLOSE = `</${REVIEW_TAG}>`;
+
+// Check the shapes used by the visual components before iterating nested data.
+function renderable(block) {
+  if (!block?.target_id) return false;
+  const rows = value => Array.isArray(value) && value.every(row => row && typeof row === 'object');
+  switch (block.kind) {
+    case 'comparison':
+      return Array.isArray(block.criteria) && rows(block.options) &&
+        block.options.every(option => Array.isArray(option.values) && option.values.every(cell => cell != null));
+    case 'flow': return rows(block.nodes) && rows(block.edges ?? []);
+    case 'diff': return typeof block.before === 'string' && typeof block.after === 'string';
+    case 'metrics': return rows(block.items);
+    case 'bullets': return Array.isArray(block.items) && block.items.every(item => typeof item === 'string');
+    default: return false;
+  }
+}
 
 function parseBlock(body) {
   const trimmed = body.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1').trim();
   try {
     const data = JSON.parse(trimmed);
     if (!data || typeof data !== 'object' || Array.isArray(data) || data.v !== 1) return null;
+    if (typeof data.id !== 'string' || !data.id || !Number.isSafeInteger(data.rev) || data.rev < 1 ||
+        typeof data.thesis !== 'string' || !data.thesis.trim() ||
+        !Array.isArray(data.blocks) || !data.blocks.length || data.blocks.length > 2 ||
+        !data.blocks.every(renderable)) return null;
+    for (const key of ['notes', 'risks', 'disclosures', 'questions']) {
+      if (key in data && (!Array.isArray(data[key]) || data[key].some(item => !item || typeof item !== 'object'))) return null;
+    }
     return data;
   } catch {
     return null;
   }
 }
 
-function extractFromChunk(chunk, out) {
-  let rest = chunk;
-  let text = '';
-  for (;;) {
-    const open = OPEN_RE.exec(rest);
-    if (!open) return text + rest;
-    // Skip tags that sit inside an inline code span on the same line.
-    const lineStart = rest.lastIndexOf('\n', open.index) + 1;
-    if (((rest.slice(lineStart, open.index).match(/`/g) || []).length) % 2 === 1) {
-      text += rest.slice(0, open.index + open[0].length);
-      rest = rest.slice(open.index + open[0].length);
-      continue;
-    }
-    text += rest.slice(0, open.index);
-    const after = rest.slice(open.index + open[0].length);
-    const end = after.toLowerCase().indexOf(CLOSE);
-    if (end === -1) {
-      // Streaming: the block is not complete yet, hide it and flag it.
-      out.pending = true;
-      return text.replace(/\s+$/, '');
-    }
-    const body = after.slice(0, end);
-    const block = parseBlock(body);
-    if (block) out.blocks.push(block);
-    else {
-      out.malformed += 1;
-      text += `\n\`\`\`json\n${body.trim()}\n\`\`\`\n`;
-    }
-    rest = after.slice(end + CLOSE.length);
-  }
-}
-
-/**
- * @param {string} input
- * @returns {{ text: string, blocks: object[], pending: boolean, malformed: number }}
- */
+/** Extract only outside Markdown code. A review may itself contain fenced JSON. */
 export function extractReviewBlocks(input) {
   const source = String(input ?? '');
   const out = { text: source, blocks: [], pending: false, malformed: 0 };
-  if (!source.toLowerCase().includes(`<${REVIEW_TAG}`)) return out;
+  if (!source.includes(OPEN)) return out;
 
-  const lines = source.split('\n');
-  const parts = [];
-  let buf = [];
-  const flush = () => {
-    if (buf.length) parts.push({ code: false, text: buf.join('\n') });
-    buf = [];
-  };
-  for (let i = 0; i < lines.length; ) {
-    if (FENCE_RE.test(lines[i])) {
-      flush();
-      const fence = [lines[i++]];
-      while (i < lines.length) {
-        fence.push(lines[i]);
-        if (/^```\s*$/.test(lines[i++])) break;
-      }
-      parts.push({ code: true, text: fence.join('\n') });
-    } else buf.push(lines[i++]);
-  }
-  flush();
-
-  // Non-code parts are joined first so a block may span lines; code fences stay verbatim.
+  const token = /^( {0,3}```[^\n]*)|`+[^`\n]*`+|<review>/gm;
+  let fenced = false;
+  let cursor = 0;
   let text = '';
-  let stopped = false;
-  let pendingText = '';
-  for (const part of parts) {
-    if (stopped) break;
-    if (part.code) {
-      pendingText += (pendingText ? '\n' : '') + part.text;
+  for (let match; (match = token.exec(source)); ) {
+    if (match[1]) {
+      if (!fenced || /^ {0,3}`{3}\s*$/.test(match[0])) fenced = !fenced;
       continue;
     }
-    const piece = extractFromChunk(part.text, out);
-    pendingText += (pendingText ? '\n' : '') + piece;
-    if (out.pending) stopped = true;
+    if (fenced || match[0] !== OPEN) continue;
+    text += source.slice(cursor, match.index);
+    const end = source.indexOf(CLOSE, token.lastIndex);
+    if (end < 0) {
+      out.pending = true;
+      out.text = text.trimEnd();
+      return out;
+    }
+    const body = source.slice(token.lastIndex, end);
+    const block = parseBlock(body);
+    if (block) out.blocks.push(block);
+    else {
+      out.malformed++;
+      text += '\n```json\n' + body.trim() + '\n```\n';
+    }
+    cursor = token.lastIndex = end + CLOSE.length;
   }
-  text = pendingText;
-  out.text = text.replace(/\n{3,}/g, '\n\n').trim();
+  out.text = text + source.slice(cursor);
   return out;
 }
