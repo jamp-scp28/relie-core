@@ -60,6 +60,7 @@ export function batchLaunchRequest(draft) {
     ...(proposalIdsToConsume.length > 0 ? { proposalIdsToConsume } : {}),
     tasks: tasks.map((t) => ({
       ...(t.proposalId != null ? { proposalId: t.proposalId } : {}),
+      ...(t.verification ? { verification: t.verification } : {}),
       title: t.title,
       prompt: t.prompt,
       wave: Math.max(1, Number(t.wave) || 1),

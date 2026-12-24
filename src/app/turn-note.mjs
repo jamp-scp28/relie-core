@@ -168,6 +168,9 @@ export function relieCliCommand() {
  * Batches tab turns into a launchable draft, so ordinary turns must not be nudged into emitting them.
  */
 export const NEXT_STEPS_RULE =
+  'Preserve each original requirement, reproduction case and acceptance threshold in the Expected Result bullets. ' +
+  'Label each requirement [R1], [R2], etc. Include each ID in the Expected Outcome of its owning Wave | Task | Owned Files | Expected Outcome | Verification row and matching next step. ' +
+  'Use one row per step. Specify the concrete test and observable result, including production-like inputs. Distinguish live checks from simulations. Identify omissions or weaker guarantees before proposing launch. ' +
   'End this batch plan with a `<next-steps>` block, one self-contained task per line, ' +
   'each prefixed with its wave (`[W1]`, `[W2]`, ...):\n' +
   '<next-steps>\n- [W1] Concrete task description\n- [W2] Dependent task description\n</next-steps>';

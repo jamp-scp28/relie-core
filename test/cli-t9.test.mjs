@@ -160,7 +160,9 @@ describe('CLI T9 goal, batch, loop, and retro commands', () => {
       assert.equal(res.code, 0, res.stderr);
       assert.ok(capturedReq);
       assert.ok(Array.isArray(capturedReq.layers) && capturedReq.layers.length === 1);
-      assert.ok(capturedReq.budget && capturedReq.budget.maxLines === 400);
+      assert.deepEqual(capturedReq.budget, { lines: 400, files: 5, generated: [] });
+      assert.match(capturedReq.planText, /All layers pass/);
+      assert.equal(capturedReq.tasks[1].verification, 'npm test');
       assert.match(res.stderr, /Warning:.*Wave 2/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });

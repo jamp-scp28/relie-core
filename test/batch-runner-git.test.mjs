@@ -26,6 +26,40 @@ function makeRepo() {
   return { root, repo };
 }
 
+it('reviews the integration checkout and rechecks a corrective wave before auto merge', async () => {
+  const {root, repo} = makeRepo();
+  const db = createFixture();
+  try {
+    const observed = [];
+    const runner = {
+      async send(session, prompt, {cwd}) {
+        const file = join(cwd, 'README.md');
+        if (prompt.startsWith('Review batch')) {
+          observed.push(readFileSync(file, 'utf8').trim());
+          const text = observed.at(-1) === 'visible'
+            ? '[T1] PASS - README contains visible\nRESULT: APPROVE'
+            : '[T1] FAIL - eligibility alone\nRESULT: NEEDS_FIX';
+          addTurn(db, {session, role:'assistant', text});
+        } else {
+          writeFileSync(file, prompt.startsWith('Fix the issues') ? 'visible\n' : 'eligible\n');
+        }
+        return {status:'idle'};
+      },
+    };
+    const br = createBatchRunner({db, runner, workspace:repo});
+    const {id} = await br.startBatch({
+      title:'Acceptance', autonomy:'auto', tasks:[{title:'Visibility', prompt:'Update README.md'}],
+      planText: '| Wave | Task | Owned files | Expected Outcome | Verification |\n|---|---|---|---|---|\n| 1 | Visibility | README.md | visible | read file |',
+    });
+    await waitFor(() => getBatch(db,id).status === 'merged', 20000, () => JSON.stringify(getBatch(db,id).reviews));
+    assert.deepEqual(observed, ['eligible', 'visible']);
+    assert.equal(readFileSync(join(repo,'README.md'),'utf8').trim(), 'visible');
+  } finally {
+    db.close();
+    rmSync(root, {recursive:true, force:true});
+  }
+});
+
 async function waitFor(fn, ms = 10000, describeState = () => '') {
   const start = Date.now();
   for (;;) {

@@ -607,6 +607,7 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
       base = {
         title: goal.title || `Goal #${goalId} batch`,
         goalId,
+        planText,
         sourceSessionId: null,
         maxConcurrency,
         ...(expectedResult ? { expectedResult } : {}),
@@ -622,6 +623,7 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
           ...(row.model ? { model: row.model } : {}),
           ...(row.role ? { role: row.role } : {}),
           ownedFiles: row.ownedFiles ?? [],
+          verification: row.verification,
           expectedOutcome: row.expectedOutcome ?? '',
         })),
       };

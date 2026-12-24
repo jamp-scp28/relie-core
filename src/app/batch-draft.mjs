@@ -13,7 +13,7 @@ export function readSourcePlan(db, sessionId) {
   const id = String(sessionId ?? '').trim();
   if (!db || !id || id === 'standalone') return null;
   try {
-    return planFromTurns(getTurns(db, id));
+    return planFromTurns(getTurns(db, id), { snapshot: true });
   } catch {
     return null;
   }
@@ -101,7 +101,7 @@ export function listBatchPlans(db, { goalId = null, sessionId = null } = {}) {
     const goal = first.goal != null ? { id: first.goal, title: first.goalTitle } : { title: first.title };
     const { title, tasks } = buildBatchDraft(goal, steps);
     const sourcePlan = readSourcePlan(db, first.session);
-    return {
+    return withPlan({
       id: `plan:${first.session}`,
       ...(sourcePlan?.targetRepo ? { repo: sourcePlan.targetRepo } : {}),
       ...(sourcePlan?.landing === 'stack' ? { finish: 'stack' } : {}),
@@ -116,6 +116,6 @@ export function listBatchPlans(db, { goalId = null, sessionId = null } = {}) {
       goal,
       steps,
       tasks: tasks.map((t, i) => ({ ...t, id: `plan-task-${t.proposalId}`, ord: i, status: 'planned' })),
-    };
+    }, sourcePlan);
   });
 }

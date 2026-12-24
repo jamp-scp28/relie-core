@@ -138,10 +138,6 @@ function batchCols(db) {
   return `${BATCH_COLS}, ${autonomy}, ${finish}, ${layers}, ${budget}`;
 }
 
-const TASK_COLS = `id, batch_id, ord, wave, title, prompt, extra_context,
-  engine, model, status, session_id, worktree_path, branch_name,
-  error, owned_files, expected_outcome, updated_at`;
-
 const REVIEW_COLS = `id, batch_id, round, profile, session_id, status,
   verdict, summary, result_json, created_at, updated_at`;
 
@@ -235,7 +231,7 @@ function reviewToJson(row) {
 function listBatchTasks(db, batchId) {
   return db
     .prepare(
-      `SELECT ${TASK_COLS}
+      `SELECT *
        FROM batch_tasks
        WHERE batch_id = ?
        ORDER BY wave ASC, ord ASC, id ASC`,
@@ -412,6 +408,7 @@ export function insertBatchTask(
     worktreePath = '',
     branchName = '',
     ownedFiles = [],
+    extraContext = '',
     expectedOutcome = '',
     now = new Date().toISOString(),
   },
@@ -420,7 +417,7 @@ export function insertBatchTask(
     `INSERT INTO batch_tasks (
        batch_id, ord, wave, title, prompt, extra_context, engine, model,
        status, worktree_path, branch_name, owned_files, expected_outcome, created_at, updated_at
-     ) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, 'queued', ?8, ?9, ?11, ?12, ?10, ?10)`,
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?13, ?6, ?7, 'queued', ?8, ?9, ?11, ?12, ?10, ?10)`,
   ).run(
     batchId,
     ord,
@@ -434,6 +431,7 @@ export function insertBatchTask(
     now,
     JSON.stringify(ownedFiles),
     expectedOutcome,
+    extraContext,
   );
 }
 

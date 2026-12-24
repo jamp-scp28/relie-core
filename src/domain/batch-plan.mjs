@@ -157,6 +157,7 @@ function extractWavePlanJson(text) {
 export function extractWavePlan(text) {
   const fromJson = extractWavePlanJson(text);
   if (fromJson && fromJson.length > 0) return fromJson;
+  const rows = [];
   const lines = String(text ?? '').split(/\r?\n/);
   for (let i = 0; i < lines.length - 1; i += 1) {
     if (!lines[i].trim().startsWith('|')) continue;
@@ -170,7 +171,6 @@ export function extractWavePlan(text) {
       if (hit) index[hit[0]] = col;
     });
 
-    const rows = [];
     for (let j = i + 2; j < lines.length && lines[j].trim().startsWith('|'); j += 1) {
       const cells = splitRow(lines[j]);
       const cell = (key) => (index[key] != null ? cells[index[key]] ?? '' : '');
@@ -187,9 +187,8 @@ export function extractWavePlan(text) {
         ...(layer ? { layer } : {}),
       });
     }
-    return rows;
   }
-  return [];
+  return rows;
 }
 
 const TARGET_REPO_RE = /^\s*(?:[-*]\s*)?\**\s*target\s+repo(?:sitory)?\s*:?\s*\**\s*:?\s*(.+)$/im;
@@ -497,10 +496,11 @@ export function extractLanding(text, layers) {
  * or `null` when no turn looks like a plan.
  * @param {Array<{ role?: string, text?: string }>} turns chronological
  */
-export function planFromTurns(turns) {
+export function planFromTurns(turns, { snapshot = false } = {}) {
   const list = Array.isArray(turns) ? turns : [];
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const t = list[i];
+    if (t?.role === 'user' && /\/batch-plan\b/i.test(t.text)) break;
     if (!t || t.role === 'user' || typeof t.text !== 'string') continue;
     const expectedResult = extractExpectedResult(t.text);
     const rows = extractWavePlan(t.text);
@@ -508,6 +508,7 @@ export function planFromTurns(turns) {
       const layers = extractLayers(t.text, rows);
       const { errors: layerErrors } = validateLayers(layers, rows);
       return {
+        ...(snapshot ? { planText: t.text, request: sourceRequest(list.slice(0, i)) } : {}),
         expectedResult,
         rows,
         targetRepo: extractTargetRepo(t.text, rows),
@@ -521,6 +522,12 @@ export function planFromTurns(turns) {
   return null;
 }
 
+function sourceRequest(turns) {
+  const asks = turns.filter(t => t.role === 'user').map(t => t.text);
+  const start = asks.findLastIndex(text => /\/batch-plan\b/i.test(text));
+  return asks.slice(start).join('\n');
+}
+
 function words(s) {
   return new Set(
     String(s ?? '')
@@ -532,7 +539,11 @@ function words(s) {
 
 function matchScore(task, row) {
   const hay = `${task?.title ?? ''}\n${task?.prompt ?? ''}`.toLowerCase();
-  let score = 0;
+  const refs = hay.match(/\[r\d+\]/g) ?? [];
+  const outcome = row.expectedOutcome?.toLowerCase() ?? '';
+  if (refs.length && !refs.some(ref => outcome.includes(ref))) return 0;
+  let score = refs.length ? 10 : 0;
+  if (task.title?.toLowerCase() === row.task.toLowerCase() || hay.split('\n').includes(row.task.toLowerCase())) score += 20;
   for (const f of row.ownedFiles) {
     const file = f.toLowerCase();
     const base = file.split('/').pop();

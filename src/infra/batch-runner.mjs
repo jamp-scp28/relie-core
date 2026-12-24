@@ -3,6 +3,9 @@
  * Manages wave scheduling, concurrency, optional git worktree isolation,
  * cancel/resolve/merge, and batch reviews/fix waves backed by `relie.db`.
  */
+import { withPlan } from '../app/batch-draft.mjs';
+import { planFromTurns } from '../domain/batch-plan.mjs';
+import { acceptanceSnapshot, evidencePasses, reviewInstructions, taskContext } from '../domain/batch-acceptance.mjs';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -869,6 +872,16 @@ export function createBatchRunner({
     wakeOrigin(batch.id);
   }
 
+  async function reviewHead(batch) {
+    if (!batch.integrationBranch) return null;
+    const cwd = batch.integrationWorktree;
+    if (!cwd || !existsSync(cwd)) throw new Error('Missing integration checkout');
+    const branch = await gitRun(cwd, ['branch', '--show-current']);
+    const dirty = await gitRun(cwd, ['status', '--porcelain']);
+    if (branch.stdout !== batch.integrationBranch || dirty.stdout) throw new Error('Review requires a clean integration branch');
+    return (await gitRun(cwd, ['rev-parse', 'HEAD'])).stdout;
+  }
+
   async function autoAdvance(batchId, status) {
     const batch = getBatch(db, batchId);
     if (!batch || batch.status !== status) return;
@@ -893,6 +906,27 @@ export function createBatchRunner({
       return;
     }
     if (status !== 'completed') return;
+    if (batch.preflight?.acceptance) {
+      const head = await reviewHead(batch);
+      const reviewed = await startReview(batch.id, { profile: 'acceptance', wait: true });
+      const current = getBatch(db, batch.id);
+      if (current.status !== 'completed' || current.autonomy !== 'auto') return;
+      if (await reviewHead(current) !== head || current.tasks.length !== batch.tasks.length) {
+        handBack(batch, 'Integration changed during review. Review the new changes before landing.');
+        return;
+      }
+      const review = reviewed.review;
+      if (review?.verdict !== 'pass') {
+        const actionable = review?.status === 'completed' && /RESULT:\s*NEEDS_FIX\s*$/i.test(review.summary);
+        if (actionable && !current.tasks.some(t => t.title === 'Fix review findings')) {
+          goalNote(batch, 'Acceptance review requested a corrective wave');
+          await fixWave(batch.id, { reviewId: review.id });
+        } else {
+          handBack(batch, 'Acceptance evidence missing or incomplete. See review findings.');
+        }
+        return;
+      }
+    }
     const finishMode = normalizeFinish(batch.finish);
     const stacked = isStackedBatch(batch);
     if (finishMode === 'pr' && !stacked) {
@@ -1036,6 +1070,14 @@ export function createBatchRunner({
   }
 
   async function startBatch(body = {}) {
+    const source = body.sourceSessionId && body.sourceSessionId !== 'standalone'
+      ? getTurns(db, body.sourceSessionId)
+      : body.planText ? [{ role: 'assistant', text: body.planText }] : [];
+    const plan = planFromTurns(source, { snapshot: true });
+    const planned = source.some(t => t.role === 'user' && /\/batch-plan\b/i.test(t.text)) || body.planText;
+    if (planned && !plan?.rows.length) throw new RelieApiError('Batch plan has no readable task rows', 400);
+    if (plan?.layerErrors.length) throw new RelieApiError(plan.layerErrors.join('; '), 400);
+    if (plan?.rows.length) body = withPlan(body, plan);
     const tasksInput = Array.isArray(body?.tasks) ? body.tasks : [];
     if (tasksInput.length === 0) {
       throw new RelieApiError('Batch requires at least one task', 400);
@@ -1060,6 +1102,14 @@ export function createBatchRunner({
 
     const title = String(body.title ?? '').trim() || (goalId != null ? `Goal #${goalId} batch` : 'Batch run');
     const expectedResult = String(body.expectedResult ?? '').trim() || null;
+    let acceptance = null;
+    if (plan?.rows.length) {
+      try {
+        acceptance = acceptanceSnapshot(plan, tasksInput);
+      } catch (err) {
+        throw new RelieApiError(err.message, 400);
+      }
+    }
     const target = await resolveBatchRepo(body);
     if (target.error) throw new RelieApiError(target.error, 400);
     const { repoRoot, baseBranch } = target;
@@ -1079,6 +1129,9 @@ export function createBatchRunner({
       budget: body.budget && typeof body.budget === 'object' ? body.budget : null,
       now,
     });
+    if (acceptance) {
+      db.prepare('UPDATE batches SET preflight_json = ? WHERE id = ?').run(JSON.stringify({ acceptance }), batchId);
+    }
     const wtBase = worktreeRootFor(repoRoot, workspace);
     let integrationBranch = '';
     let integrationWorktree = '';
@@ -1137,6 +1190,8 @@ export function createBatchRunner({
         branchName,
         ownedFiles,
         expectedOutcome,
+        extraContext: acceptance ? [t.extraContext, taskContext(acceptance, i, expectedResult)].filter(Boolean).join('\n\n')
+          : [t.extraContext, expectedResult, expectedOutcome, t.verification].filter(Boolean).join('\n\n'),
         now,
       });
     }
@@ -2006,8 +2061,12 @@ export function createBatchRunner({
     return { ok: true, batch: updated };
   }
 
-  async function startReview(id, { profile = 'two-stage' } = {}) {
+  async function startReview(id, { profile = 'two-stage', wait = false } = {}) {
     const batch = requireBatch(id);
+    const snapshot = batch.preflight?.acceptance;
+    if (snapshot && batch.integrationBranch && !existsSync(batch.integrationWorktree || '')) {
+      throw new Error('Integration worktree missing for acceptance review');
+    }
     const now = nowFn();
     const round = (batch.reviews ?? []).reduce((m, r) => Math.max(m, Number(r.round) || 0), 0) + 1;
     const sessionId = `sess-${randomUUID()}`;
@@ -2047,19 +2106,25 @@ export function createBatchRunner({
         : (batch.repoRoot && existsSync(batch.repoRoot) ? batch.repoRoot : workspace);
     const prompt = [
       `Review batch #${batch.id} (${batch.title}) across its completed tasks and verify tests/changes.`,
-      '',
+      snapshot ? `Compare ${batch.baseBranch || 'base'}...HEAD in the integration worktree.` : '',
+      snapshot ? reviewInstructions(snapshot, batch.tasks.map(t => ({
+        title: t.title, prompt: t.prompt, status: t.status,
+        report: t.sessionId ? getTurns(db, t.sessionId).filter(x => x.role === 'assistant').at(-1)?.text?.slice(-1800) : '',
+      }))) : '',
       REVIEW_RESULT_RULE,
     ].join('\n');
 
-    runner
-      .send(sessionId, prompt, { ...(cwd ? { cwd } : {}), ...(model ? { model } : {}), author: 'system' })
+    const completion = Promise.resolve()
+      .then(() => runner.send(sessionId, prompt, { ...(cwd ? { cwd } : {}), ...(model ? { model } : {}), author: 'system' }))
       .then((runRes) => {
         const turns = getTurns(db, sessionId);
         const summary = turns.filter((t) => t.role === 'assistant').pop()?.text ?? '';
-        const verdict = runRes?.status === 'idle' && parseReviewResult(summary).pass ? 'pass' : 'needs_fix';
+        if (runRes?.status !== 'idle' || runRes.stopped) throw new Error('Review did not finish');
+        const passed = snapshot ? evidencePasses(snapshot, summary) : parseReviewResult(summary).pass;
+        const verdict = passed ? 'pass' : 'needs_fix';
         db.prepare(
           "UPDATE batch_reviews SET status = 'completed', verdict = ?1, summary = ?2, updated_at = ?3 WHERE id = ?4",
-        ).run(verdict, summary.slice(0, 1000), nowFn(), reviewId);
+        ).run(verdict, snapshot ? summary : summary.slice(0, 1000), nowFn(), reviewId);
       })
       .catch((err) => {
         db.prepare(
@@ -2067,6 +2132,7 @@ export function createBatchRunner({
         ).run(String(err?.message ?? err).slice(0, 500), nowFn(), reviewId);
       });
 
+    if (wait) await completion;
     const updated = getBatch(db, batch.id);
     return { ok: true, review: updated.reviews.find((r) => r.id === reviewId) ?? null, batch: updated };
   }
@@ -2080,6 +2146,7 @@ export function createBatchRunner({
       ? (batch.reviews ?? []).find((r) => r.id === Number(reviewId))
       : (batch.reviews ?? []).slice(-1)[0];
     const summary = review?.summary ? `\n\nReview findings:\n${review.summary}` : '';
+    const source = batch.preflight?.acceptance ? `\n\nAcceptance requirements (reference only)\n${JSON.stringify(batch.preflight.acceptance)}` : '';
     const pickedEngine = cleanOverride(engineOverride);
     const engine = pickedEngine || batch.tasks?.find((t) => t.engine)?.engine || null;
     const model = cleanOverride(modelOverride) || (pickedEngine ? null : batch.tasks?.find((t) => t.model)?.model || null);
@@ -2098,7 +2165,7 @@ export function createBatchRunner({
       maxOrd + 1,
       maxWave + 1,
       'Fix review findings',
-      `Fix the issues reported in the batch review.${workDirNote}${summary}`,
+      `Fix the issues reported in the batch review.${workDirNote}${summary}${source}`,
       engine,
       model,
       intWt,

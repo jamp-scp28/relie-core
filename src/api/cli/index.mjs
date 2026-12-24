@@ -107,6 +107,8 @@ export async function runCli(
       workspace,
       stdin,
       stdout,
+      stderr,
+      cwd,
       spawn,
       seenFile,
       api,
