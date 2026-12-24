@@ -43,6 +43,29 @@ export const CODEX_REASONING_EFFORTS = Object.freeze([
 
 export const ACP_MODES = Object.freeze(['off', 'on']);
 
+/**
+ * Interactive review cards (`<review>` v1) in agent replies:
+ * - `always`: every human chat reply and loop coordinator turn ends with a review card
+ * - `auto`: the agent decides when a card helps (default)
+ * - `off`: agents are never asked for review cards
+ */
+export const REVIEW_CARD_MODES = Object.freeze(['always', 'auto', 'off']);
+export const DEFAULT_REVIEW_CARD_MODE = 'auto';
+
+/** Normalizes a review card mode, accepting `all`/`on` → always and `partial` → auto. Returns null if invalid. */
+export function normalizeReviewCardMode(value) {
+  const v = String(value ?? '').trim().toLowerCase();
+  if (v === 'all' || v === 'on') return 'always';
+  if (v === 'partial' || v === 'agent' || v === 'default' || v === '') return 'auto';
+  return REVIEW_CARD_MODES.includes(v) ? v : null;
+}
+
+/** Reads `reviewCards` from `<workspace>/settings.json` (default `auto`). */
+export function readReviewCardMode(workspace) {
+  const raw = readWorkspaceSettings(workspace).reviewCards;
+  return (raw == null ? null : normalizeReviewCardMode(raw)) ?? DEFAULT_REVIEW_CARD_MODE;
+}
+
 export const WORKER_PERMISSION_MODES = Object.freeze([
   '',
   'auto',
@@ -552,6 +575,7 @@ export function getConfigurableSettings(workspace) {
     effectiveCodexPermissionMode: codexPermissionMode || permissionMode,
     effectiveWorkerPermissionMode,
     acpMode: raw.acpMode === 'on' ? 'on' : 'off',
+    reviewCards: readReviewCardMode(workspace),
     claudeModel: typeof raw.claudeModel === 'string' ? raw.claudeModel : '',
     agyModel: typeof raw.agyModel === 'string' ? raw.agyModel : '',
     codexModel: typeof raw.codexModel === 'string' ? raw.codexModel : '',
@@ -682,6 +706,18 @@ export function buildSettingsItems(workspace) {
       value: s.acpMode,
       options: ACP_MODES,
       hint: 'route claude & agy through ACP stdio (node.exe / agy acp)',
+    },
+    {
+      key: 'reviewCards',
+      label: 'Review cards',
+      kind: 'enum',
+      value: s.reviewCards,
+      options: REVIEW_CARD_MODES,
+      hint: s.reviewCards === 'always'
+        ? 'every chat reply and loop checkpoint ends with an interactive review card'
+        : s.reviewCards === 'off'
+          ? 'agents are never asked for review cards (plain Markdown only)'
+          : 'the agent adds an interactive review card only when it helps',
     },
     {
       key: 'deepseekApiKey',

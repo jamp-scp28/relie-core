@@ -39,6 +39,7 @@ import {
   normalizeDefaultAgent,
   normalizePermissionMode,
   readWorkspacePermissionMode,
+  readReviewCardMode,
   resolveUnattendedClaudePermissionMode,
   writeWorkspaceSettings,
 } from './settings.mjs';
@@ -942,8 +943,10 @@ export function createStandaloneApi({
       loop: includeGoalContext && goal ? loop : null,
       loopTemplate: includeGoalContext && goal ? loopTemplate : null,
       includeNextSteps: true,
-      // Human chats get the optional v1 review rule; batch/job/retro workers stay lean.
+      // Human chats follow the `reviewCards` setting (always|auto|off, read per turn so toggles apply
+      // immediately); batch/job/retro workers never get review cards.
       includeChatReview: sessionOrigin == null || sessionOrigin === 'user',
+      reviewCards: sessionOrigin == null || sessionOrigin === 'user' ? readReviewCardMode(workspace) : 'off',
     });
 
     const onPromptDelivered = event => {

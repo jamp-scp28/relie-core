@@ -548,6 +548,7 @@ export function formatResult(result, { json = false } = {}) {
         `agyModel: ${data.agyModel || '(CLI default)'}`,
         `codexModel: ${data.codexModel || '(CLI default)'}`,
         `codexReasoningEffort: ${data.codexReasoningEffort || '(CLI default)'}`,
+        `reviewCards: ${data.reviewCards || 'auto'}`,
       ];
       return kind === 'settings:set'
         ? `Updated settings:\n${lines.map((l) => `  ${l}`).join('\n')}`

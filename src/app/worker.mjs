@@ -26,7 +26,7 @@ import { claimJob, dueRunnableJobs, finishJob, listGoalJobs, upsertGoalJob } fro
 import { ensureLoopProgressSchema } from '../infra/db/loop-progress.mjs';
 import { getGoalLoop, getLoopTemplate, patchGoalLoopState, updateGoalLoopState } from '../infra/db/loops.mjs';
 import { getSession, getTurns, listGoalSessions, setStatus as setSessionStatus } from '../infra/db/sessions.mjs';
-import { readMaxParallelGoals, readRetroSettings, readWorkspaceSettings } from '../infra/settings.mjs';
+import { readMaxParallelGoals, readRetroSettings, readReviewCardMode, readWorkspaceSettings } from '../infra/settings.mjs';
 import { runPluginTool } from '../infra/plugin-tools.mjs';
 import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import { planGoals } from './autopilot.mjs';
@@ -734,7 +734,7 @@ async function launchLoopBatch({ db, api, goalId, planSessionId, stdout }) {
   return res;
 }
 
-async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdleOpts, runner = null, stdout, signal, now = () => Date.now(), onError = () => {}, onPhase = () => {} }) {
+async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', reviewCards = 'auto', whenIdleOpts, runner = null, stdout, signal, now = () => Date.now(), onError = () => {}, onPhase = () => {} }) {
   const goal = getGoal(db, goalId);
   const { loop, template } = loadLoopForGoal(db, goalId);
   if (!goal || !loop) return;
@@ -807,6 +807,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', whenIdle
     facts: formatGoalFactsForPrompt(factsMap),
     goalJobs,
     cycle,
+    reviewCards,
   });
 
   let coordSessionId = loop.coordinatorSessionId;
@@ -1482,6 +1483,8 @@ export async function runWorker({
       writeLog(stdout, `worker: running coordinator for goal #${plan.goalId} (step ${count + 1}/${maxStepsPerGoal})`);
       await runCoordinatorTurn({
         db, api, goalId: plan.goalId, engine: workerEngine,
+        // Read per tick so the Review cards setting applies without restarting the worker.
+        reviewCards: readReviewCardMode(workspace),
         whenIdleOpts, runner, stdout, signal, now,
         onError: (msg) => { errors[plan.goalId] = msg; },
         onPhase: (phase, sessionId) => setGoalPhase(plan.goalId, phase, sessionId ?? null),

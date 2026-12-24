@@ -44,6 +44,7 @@ const EDITABLE_SETTINGS = new Set([
   'codexReasoningEffort',
   'deepseekModel',
   'acpMode',
+  'reviewCards',
   'deepseekApiKey',
 ]);
 

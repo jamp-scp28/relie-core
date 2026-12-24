@@ -108,7 +108,7 @@ describe('web/server/config-routes', () => {
     assert.deepEqual(empty.projects, []);
     assert.deepEqual(empty.notes, []);
     assert.deepEqual(empty.reminders, []);
-    assert.equal(empty.settings.length, 15);
+    assert.equal(empty.settings.length, 16);
     assert.ok(empty.settings.some((s) => s.key === 'defaultAgent'));
     assert.deepEqual(empty.loops, []);
     assert.deepEqual(empty.playbook, []);
@@ -487,6 +487,15 @@ describe('web/server/config-routes', () => {
       assert.equal(acpPatch.status, 200);
       assert.equal(acpPatch.json.item.value, 'on');
 
+      // Review cards: three-way enum, "all" alias normalizes to always
+      const reviewPatch = await call('/api/config/settings/reviewCards', 'PATCH', { value: 'off' });
+      assert.equal(reviewPatch.status, 200);
+      assert.equal(reviewPatch.json.item.value, 'off');
+      assert.deepEqual(reviewPatch.json.item.options, ['always', 'auto', 'off']);
+      const reviewAll = await call('/api/config/settings/reviewCards', 'PATCH', { value: 'all' });
+      assert.equal(reviewAll.json.item.value, 'always');
+      assert.equal(JSON.parse(readFileSync(join(workspace, 'settings.json'), 'utf8')).reviewCards, 'always');
+
       // Secret setting: stored encrypted, never echoed in plaintext
       const rawSecret = 'sk-live-secret-987654321';
       const secretPatch = await call('/api/config/settings/deepseekApiKey', 'PATCH', { value: rawSecret });
@@ -667,6 +676,7 @@ describe('web/server/config-routes', () => {
         400,
       );
       assert.equal((await call('/api/config/settings/acpMode', 'PATCH', { value: 'maybe' })).status, 400);
+      assert.equal((await call('/api/config/settings/reviewCards', 'PATCH', { value: 'sometimes' })).status, 400);
       assert.equal((await call('/api/config/settings/claudeModel', 'PATCH', {})).status, 400);
 
       // Missing workspace on settings PATCH -> 400; missing db on DB mutation -> 503

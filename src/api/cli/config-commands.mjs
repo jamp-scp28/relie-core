@@ -12,6 +12,8 @@ import {
   normalizeCodexReasoningEffort,
   normalizeDefaultAgent,
   normalizePermissionMode,
+  normalizeReviewCardMode,
+  REVIEW_CARD_MODES,
   writeWorkspaceSettings,
 } from '../../infra/settings.mjs';
 import {
@@ -666,6 +668,13 @@ function runSettingsCommand(subcommand, parsed, ctx) {
           throw new Error(`Invalid acpMode "${options.acpMode}". Expected one of: on, off`);
         }
         patch.acpMode = mode;
+      }
+      if (options.reviewCards !== undefined) {
+        const mode = normalizeReviewCardMode(options.reviewCards);
+        if (!mode) {
+          throw new Error(`Invalid reviewCards "${options.reviewCards}". Expected one of: ${REVIEW_CARD_MODES.join(', ')}`);
+        }
+        patch.reviewCards = mode;
       }
       writeWorkspaceSettings(workspace, patch);
       return { kind: 'settings:set', data: getConfigurableSettings(workspace) };

@@ -63,7 +63,7 @@ describe('workspace settings', () => {
       assert.throws(() => normalizeDefaultAgent('bogus'));
 
       const items = buildSettingsItems(ws);
-      assert.equal(items.length, 15);
+      assert.equal(items.length, 16);
       const defaultAgentItem = items.find((i) => i.key === 'defaultAgent');
       assert.equal(defaultAgentItem.value, '');
       assert.deepEqual(defaultAgentItem.options, ['', 'claude', 'codex', 'agy']);

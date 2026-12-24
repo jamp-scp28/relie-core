@@ -211,6 +211,21 @@ export const CHAT_REVIEW_RULE =
   REVIEW_EXAMPLE + '\n' + LOOP_QUESTIONS_RULE + '\n' +
   'Never replace or reformat `<next-steps>`, `<wave-plan>` or other protocol blocks.';
 
+/** `reviewCards: always` — every reply ends with exactly one valid v1 review card. */
+export const CHAT_REVIEW_ALWAYS_RULE =
+  'Interactive review (required for this workspace): end EVERY reply with exactly one v1 JSON block after the prose, with a stable id and increasing rev. ' +
+  'Lead the prose with a direct thesis and keep it compact. For short answers use a minimal card: the thesis plus one bullets block. ' +
+  'Add risks, disclosures and questions only when they apply. ' +
+  'Disclosures expand into the matching paragraphs of your prose, so keep their supporting evidence there and reuse the disclosure title words. Example:\n' +
+  REVIEW_EXAMPLE + '\n' + LOOP_QUESTIONS_RULE + '\n' +
+  'Never replace or reformat `<next-steps>`, `<wave-plan>` or other protocol blocks.';
+
+/** Resolve the effective chat review mode from the setting and the legacy boolean. */
+export function resolveChatReviewMode(reviewCards, includeChatReview = false) {
+  if (reviewCards === 'always' || reviewCards === 'auto' || reviewCards === 'off') return reviewCards;
+  return includeChatReview ? 'auto' : 'off';
+}
+
 export const BACKGROUND_PROCESS_TIMEOUT_RULE =
   'System rule (max 5-minute timeout): Never wait indefinitely on any command, test run, build, or background process. ' +
   'Cap wait time at 5 minutes max (pass explicit timeouts where supported, e.g. `node --test --test-timeout=300000`, and set background notification timeouts <= 300s). ' +
@@ -270,6 +285,7 @@ export function buildTurnNote({
   includeNextSteps = false,
   includeAdaptiveCli = false,
   includeChatReview = false,
+  reviewCards = null,
   effectiveSettings = null,
   routeReceipt = null,
 } = {}) {
@@ -372,8 +388,9 @@ export function buildTurnNote({
     note += `\n\n${LOOP_QUESTIONS_RULE}`;
   }
 
-  if (includeChatReview && !loop) {
-    note += `\n\n${CHAT_REVIEW_RULE}`;
+  const reviewMode = resolveChatReviewMode(reviewCards, includeChatReview);
+  if (reviewMode !== 'off' && !loop) {
+    note += `\n\n${reviewMode === 'always' ? CHAT_REVIEW_ALWAYS_RULE : CHAT_REVIEW_RULE}`;
   }
 
   if (brainBlock && String(brainBlock).trim() !== '') {

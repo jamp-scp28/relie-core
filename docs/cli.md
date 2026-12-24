@@ -37,7 +37,7 @@ Run `relie --help` for the full command list.
 | `delegate [--role <search\|plan\|execute>] [--goal <id>] "<q>"` | Delegate a question to another session |
 | `acp install` | Install the optional ACP runtime in `acp/` |
 | `link`, `project`, `note`, `reminder`, `memory` | Workspace configuration (`list\|add\|set\|rm`, ...) |
-| `settings show\|set` | Permission modes, models, `autoWorker`, `acpMode`, stacked-PR options |
+| `settings show\|set` | Permission modes, models, `autoWorker`, `acpMode`, `reviewCards` (`always` / `auto` / `off`), stacked-PR options |
 | `brief [--project <p>] [--goal <id>] [--only <list>] [--since <days>] [--all] [--tldr]` | Print the agent brief |
 
 **Global options:** `--json`, `--db <path>`, `--workspace <path>`, `-h` / `--help`.

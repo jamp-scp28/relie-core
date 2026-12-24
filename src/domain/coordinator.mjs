@@ -834,6 +834,17 @@ function formatCycle(cycle) {
  * }} [input]
  * @returns {string}
  */
+/** Review card instructions for the coordinator per the `reviewCards` setting (always|auto|off). */
+function coordinatorReviewLines(reviewCards) {
+  if (reviewCards === 'off') return [];
+  return [
+    reviewCards === 'always'
+      ? 'Always append exactly one compact v1 review after the decision (it appears in Pause Review). Keep the decision valid on its own. Example:'
+      : 'Optionally append a compact v1 review after the decision. Keep the decision valid on its own. Example:',
+    REVIEW_EXAMPLE,
+  ];
+}
+
 export function buildCoordinatorPrompt({
   goal = null,
   loop = null,
@@ -847,6 +858,7 @@ export function buildCoordinatorPrompt({
   facts = [],
   goalJobs = [],
   cycle = null,
+  reviewCards = 'auto',
 } = {}) {
   const sections = [];
 
@@ -1032,8 +1044,7 @@ export function buildCoordinatorPrompt({
       '</loop-decision>',
       'When action is "pause" or "escalate" and human input is needed, also emit a `<loop-questions>` block:',
       '<loop-questions>{"summary":"brief context","questions":[{"id":"q1","text":"Question for the human?","options":["Option A","Option B"],"recommended":"Option A","allowOther":true}]}</loop-questions>',
-      'Optionally append a compact v1 review after the decision. Keep the decision valid on its own. Example:',
-      REVIEW_EXAMPLE,
+      ...coordinatorReviewLines(reviewCards),
     ].join('\n'),
   );
 

@@ -61,6 +61,7 @@ Commands:
         [--worker-permission-mode <inherit|auto|acceptEdits|plan>]
         [--claude-model <model>] [--agy-model <model>] [--codex-model <model>]
         [--codex-reasoning-effort <default|low|medium|high|xhigh>]
+        [--review-cards <always|auto|off>]
 
   memory
     list [--project <name>] [--repo <name>] [--kind <kind>]
@@ -133,7 +134,7 @@ Subcommands:
   set [--default-agent <none|claude|codex|agy>] [--permission-mode <mode>] [--agy-permission-mode <mode|inherit>]
       [--codex-permission-mode <mode|inherit>] [--worker-permission-mode <mode|inherit>]
       [--claude-model <model>] [--agy-model <model>] [--codex-model <model>]
-      [--codex-reasoning-effort <default|low|medium|high|xhigh>]
+      [--codex-reasoning-effort <default|low|medium|high|xhigh>] [--review-cards <always|auto|off>]
       Update workspace settings in <workspace>/settings.json.
 `,
   memory: `Usage: relie memory <subcommand> [options] [args]
@@ -186,6 +187,7 @@ const VALUE_FLAGS = new Set([
   'agy-model',
   'codex-model',
   'codex-reasoning-effort',
+  'review-cards',
   'repo',
   'id',
 ]);
@@ -593,7 +595,9 @@ function parseCommandArgs(command, subcommand, rest, flags) {
       const agyModel = flags['agy-model'];
       const codexModel = flags['codex-model'];
       const codexReasoningEffort = flags['codex-reasoning-effort'];
+      const reviewCards = flags['review-cards'];
       if (
+        reviewCards === undefined &&
         defaultAgent === undefined &&
         permissionMode === undefined &&
         agyPermissionMode === undefined &&
@@ -605,7 +609,7 @@ function parseCommandArgs(command, subcommand, rest, flags) {
         codexReasoningEffort === undefined
       ) {
         throw new Error(
-          'Usage: relie settings set [--default-agent <none|claude|codex|agy>] [--permission-mode <mode>] [--agy-permission-mode <mode|inherit>] [--codex-permission-mode <mode|inherit>] [--worker-permission-mode <mode|inherit>] [--claude-model <model>] [--agy-model <model>] [--codex-model <model>] [--codex-reasoning-effort <default|low|medium|high|xhigh>]',
+          'Usage: relie settings set [--default-agent <none|claude|codex|agy>] [--permission-mode <mode>] [--agy-permission-mode <mode|inherit>] [--codex-permission-mode <mode|inherit>] [--worker-permission-mode <mode|inherit>] [--claude-model <model>] [--agy-model <model>] [--codex-model <model>] [--codex-reasoning-effort <default|low|medium|high|xhigh>] [--review-cards <always|auto|off>]',
         );
       }
       return {
@@ -619,6 +623,7 @@ function parseCommandArgs(command, subcommand, rest, flags) {
           agyModel,
           codexModel,
           codexReasoningEffort,
+          reviewCards,
         },
         args: {},
       };
