@@ -45,11 +45,27 @@ function renderSelect(props, options, selectedValue) {
         {
           value: opt.value,
           ...(opt.value === current ? { selected: true } : {}),
+          ...(opt.disabled ? { disabled: true } : {}),
+          ...(opt.title ? { title: opt.title } : {}),
         },
         opt.label,
       ),
     ),
   );
+}
+
+function isEngineDisabled(deskStatus, eng) {
+  if (!deskStatus || typeof deskStatus !== 'object') return false;
+  const info = deskStatus.engines?.[eng];
+  return Boolean(info && typeof info === 'object' && info.supported === false);
+}
+
+function isPipeMissing(deskStatus) {
+  if (!deskStatus || typeof deskStatus !== 'object') return false;
+  if (deskStatus.pipeMissing === true) return true;
+  if (deskStatus.pipe && deskStatus.pipe.reachable === false) return true;
+  const reason = cleanStr(deskStatus.engine?.codex?.reason);
+  return reason === 'pipe_missing' || reason === 'pipe_unreachable' || reason === 'pipe_timeout';
 }
 
 function defaultStatusLabel(status, pendingCount) {
@@ -201,6 +217,7 @@ export function createDeskPanel(opts = {}) {
     prompt: cleanStr(opts.prompt),
     models: opts.models && typeof opts.models === 'object' ? opts.models : null,
     modelsLoading: autoLoadModels && !opts.models,
+    deskStatus: opts.deskStatus && typeof opts.deskStatus === 'object' ? opts.deskStatus : null,
     approvals: Array.isArray(opts.approvals) ? [...opts.approvals] : [],
     busy: false,
     stopping: false,
@@ -490,7 +507,17 @@ export function createDeskPanel(opts = {}) {
     const modelListEngine = getModelListEngine(catalog);
     const engineOptions = [
       { value: '', label: 'Default (CLI)' },
-      ...catalog.engines.map((eng) => ({ value: eng, label: eng })),
+      ...catalog.engines.map((eng) => {
+        const disabled = isEngineDisabled(state.deskStatus, eng);
+        const info = state.deskStatus?.engines?.[eng];
+        const reason = cleanStr(info?.reason);
+        return {
+          value: eng,
+          label: disabled ? `${eng} (unverified)` : eng,
+          ...(disabled ? { disabled: true } : {}),
+          ...(reason ? { title: reason } : {}),
+        };
+      }),
     ];
     if (state.engine && !catalog.engines.includes(state.engine)) {
       engineOptions.push({ value: state.engine, label: state.engine });
@@ -693,19 +720,25 @@ export function createDeskPanel(opts = {}) {
       ? h('div', { class: 'desk-status-detail' }, state.statusDetail)
       : null;
 
+    const pipeBanner = isPipeMissing(state.deskStatus)
+      ? h(
+          'div',
+          {
+            class: 'desk-pipe-warning',
+            role: 'status',
+            dataset: { reason: cleanStr(state.deskStatus?.engine?.codex?.reason) || 'pipe_missing' },
+          },
+          cleanStr(state.deskStatus?.hint) || 'Start Codex Desktop',
+        )
+      : null;
+
+    const children = [header, controls, pipeBanner, detailLine, errorBanner, composerForm, approvalsSection].filter(Boolean);
     if (typeof panelEl.replaceChildren === 'function') {
-      panelEl.replaceChildren(
-        header,
-        controls,
-        detailLine,
-        errorBanner,
-        composerForm,
-        approvalsSection,
-      );
+      panelEl.replaceChildren(...children);
     } else if (Array.isArray(panelEl.childNodes)) {
       panelEl.childNodes.length = 0;
-      for (const node of [header, controls, detailLine, errorBanner, composerForm, approvalsSection]) {
-        if (node) panelEl.appendChild(node);
+      for (const node of children) {
+        panelEl.appendChild(node);
       }
     }
 
@@ -724,6 +757,9 @@ export function createDeskPanel(opts = {}) {
       state.models = patch.models;
       state.modelsLoading = false;
     }
+    if ('deskStatus' in patch) {
+      state.deskStatus = patch.deskStatus && typeof patch.deskStatus === 'object' ? patch.deskStatus : null;
+    }
     if ('approvals' in patch && Array.isArray(patch.approvals)) {
       state.approvals = [...patch.approvals];
     }
@@ -734,6 +770,10 @@ export function createDeskPanel(opts = {}) {
 
   function setStatus(status, detail = '') {
     return update({ status, statusDetail: detail });
+  }
+
+  function setDeskStatus(deskStatus) {
+    return update({ deskStatus });
   }
 
   function setApprovals(approvals) {
@@ -787,6 +827,7 @@ export function createDeskPanel(opts = {}) {
     togglePopout,
     update,
     setStatus,
+    setDeskStatus,
     setApprovals,
     setSession,
     getState,

@@ -16,6 +16,7 @@ export const SESSION_ORIGINS = Object.freeze([
   'coordinator',
   'retro',
   'job',
+  'desk',
   'followup',
   'unknown',
 ]);

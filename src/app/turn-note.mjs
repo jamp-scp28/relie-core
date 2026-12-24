@@ -1,4 +1,5 @@
 import { REPLY_EXAMPLE, REVIEW_EXAMPLE } from '../domain/review.mjs';
+import { deskNote } from '../domain/desk.mjs';
 import { REPLY_SECTION_KINDS, SECTION_SYNTAX } from '../../web/public/lib/reply-sections.mjs';
 import { fileURLToPath } from 'node:url';
 /**
@@ -295,6 +296,7 @@ export function buildTurnNote({
   reviewCards = null,
   effectiveSettings = null,
   routeReceipt = null,
+  desk = null,
 } = {}) {
   let note = '';
 
@@ -445,6 +447,9 @@ export function buildTurnNote({
         note += `\n\n${formatStackPlanRule(stack.maxFiles)}`;
       }
     }
+  }
+  if (desk) {
+    note += `\n\n${deskNote(typeof desk === 'object' ? desk : undefined)}`;
   }
   return note;
 }
