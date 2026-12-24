@@ -1,13 +1,16 @@
 /**
- * Swappable brain detector behind `decide(context, candidates, opts) -> { items, confidence, stats }`.
+ * Swappable brain detector behind `decide(context, candidates, opts) -> { items, overflow, confidence, stats }`.
  *
- * Pass 1: deterministic scope / always / keyword / tool / path triggers (<1ms).
+ * Pass 1: deterministic scope / check / always / keyword / path triggers (<1ms).
  * Pass 2: wink-nlp lemma overlap + SQLite FTS5 BM25 scores + `does_not_apply` penalty (<5ms).
+ * Priority: applicable approved checks (`kind === 'check'`, unless `triggers.inject === false`)
+ *   receive priority ahead of `always` rules and semantic/keyword matches in their budget bucket.
  * Ranking: relevance * log2(2 + evidenceCount) * recencyDecay(updatedAt).
  * Session dedup: skips entries already injected in this session unless `triggers.repeat === true`
- *   or a matching goal/loop/step rule/check is refreshed on a correction or turn cadence.
- * Approved checks (`kind === 'check'`) are injected by default unless `triggers.inject === false`.
- * Fail-open: any unexpected error returns `{ items: [], confidence: 0 }`.
+ *   or an eligible entry (global check, `always` rule, or matching goal/loop/step rule/check)
+ *   refreshes on a correction or every fifth turn (`DEFAULT_REFRESH_EVERY = 5`).
+ * Overflow: exposes per-item overflow reasons (`token_budget`, `scoped_token_budget`, `max_triggered`).
+ * Fail-open: any unexpected error returns `{ items: [], overflow: [], confidence: 0 }`.
  */
 import { estimateTokens, tokenizeText } from './nlp.mjs';
 
@@ -17,11 +20,23 @@ export const DEFAULT_MAX_TRIGGERED = 4;
 export const DEFAULT_REFRESH_EVERY = 5;
 
 const APPROVED_STATUSES = new Set(['active', 'approved']);
-const REFRESHABLE_KINDS = new Set(['rule', 'check']);
+const REFRESHABLE_SCOPED_KINDS = new Set(['rule', 'check']);
+const REFRESHABLE_ALWAYS_KINDS = new Set(['rule', 'gotcha', 'pitfall', 'lesson', 'check']);
 
-function isRefreshableScopedEntry(entry, normalizedKind) {
-  if (!REFRESHABLE_KINDS.has(normalizedKind)) return false;
-  return Boolean(entry.stepKey || entry.goalId != null || entry.loopId != null);
+function isRefreshableEntry(entry, normalizedKind, triggers, scope) {
+  if (
+    REFRESHABLE_SCOPED_KINDS.has(normalizedKind) &&
+    Boolean(entry.stepKey || entry.goalId != null || entry.loopId != null)
+  ) {
+    return true;
+  }
+  if (normalizedKind === 'check' && scope.tier === 'global') {
+    return true;
+  }
+  if (triggers.always === true && REFRESHABLE_ALWAYS_KINDS.has(normalizedKind)) {
+    return true;
+  }
+  return false;
 }
 
 export function isApprovedStatus(status) {
@@ -155,11 +170,18 @@ export function decide(context = {}, candidates = [], opts = {}) {
     if (!Array.isArray(candidates) || candidates.length === 0) {
       return {
         items: [],
+        overflow: [],
         confidence: 0,
         stats: {
           evaluated: 0,
+          selected: 0,
           skippedDedup: 0,
           refreshed: 0,
+          overflowed: 0,
+          overflow: [],
+          overflowReasons: {},
+          usedTokens: 0,
+          usedScopedTokens: 0,
           budgetTokens: context.tokenBudget ?? DEFAULT_BRAIN_TOKEN_BUDGET,
           scopedBudgetTokens: context.scopedTokenBudget ?? DEFAULT_SCOPED_TOKEN_BUDGET,
         },
@@ -181,8 +203,8 @@ export function decide(context = {}, candidates = [], opts = {}) {
         ? context.scopedTokenBudget
         : DEFAULT_SCOPED_TOKEN_BUDGET;
     const maxTriggered =
-      Number.isFinite(context.maxTriggered) && context.maxTriggered > 0
-        ? context.maxTriggered
+      Number.isFinite(context.maxTriggered) && context.maxTriggered >= 0
+        ? Math.floor(context.maxTriggered)
         : DEFAULT_MAX_TRIGGERED;
 
     const isCorrection = context.isCorrection === true;
@@ -197,7 +219,7 @@ export function decide(context = {}, candidates = [], opts = {}) {
           ? Math.floor(context.refreshEvery)
           : DEFAULT_REFRESH_EVERY;
     const isCadenceRefresh = turnNumber > 0 && refreshEvery > 0 && turnNumber % refreshEvery === 0;
-    const shouldRefreshScoped = isCorrection || isCadenceRefresh;
+    const shouldRefresh = isCorrection || isCadenceRefresh;
 
     const alreadyInjected = new Set(
       Array.isArray(context.alreadyInjectedIds)
@@ -212,6 +234,7 @@ export function decide(context = {}, candidates = [], opts = {}) {
     const queryTok = tokenizeText(promptText);
     const ftsScores = opts.ftsScores instanceof Map ? opts.ftsScores : new Map();
 
+    const checkItems = [];
     const coreItems = [];
     const scopedItems = [];
     const triggeredItems = [];
@@ -223,14 +246,15 @@ export function decide(context = {}, candidates = [], opts = {}) {
       // Approved checks are injected by default unless explicitly opted out via `triggers.inject === false`.
       const triggers = parseTriggers(raw.triggers ?? raw.triggersJson ?? raw.triggers_json);
       const kind = String(raw.kind ?? 'rule').trim().toLowerCase();
-      if (kind === 'check' && triggers.inject === false) continue;
+      const isCheck = kind === 'check';
+      if (isCheck && triggers.inject === false) continue;
 
       const scope = scopeMatches(raw, context);
       if (!scope.matched) continue;
 
       const id = Number(raw.id);
       const wasPreviouslyInjected = alreadyInjected.has(id);
-      const canRefresh = shouldRefreshScoped && isRefreshableScopedEntry(raw, kind);
+      const canRefresh = shouldRefresh && isRefreshableEntry(raw, kind, triggers, scope);
       if (wasPreviouslyInjected && triggers.repeat !== true && !canRefresh) {
         skippedDedup += 1;
         continue;
@@ -239,7 +263,13 @@ export function decide(context = {}, candidates = [], opts = {}) {
       if (isRefreshed) refreshedIds.add(id);
 
       const det = matchDeterministicTriggers(triggers, promptText);
+      const hasPromptFilter =
+        (Array.isArray(triggers.keywords) && triggers.keywords.length > 0) ||
+        (Array.isArray(triggers.pathGlobs) && triggers.pathGlobs.length > 0);
+      const checkAppliesByDefault = isCheck && (!hasPromptFilter || det.core || isRefreshed);
+
       const reasons = [...det.reasons];
+      if (isCheck) reasons.unshift('check:approved');
       if (scope.reason) reasons.push(scope.reason);
       if (isRefreshed) {
         if (isCorrection) reasons.push('refresh:correction');
@@ -267,7 +297,12 @@ export function decide(context = {}, candidates = [], opts = {}) {
       }
 
       const semanticScore = Math.max(ftsNorm * 0.85, overlap * 0.8);
-      const rawRelevance = Math.max(0, Math.max(det.score, semanticScore) + (det.core ? 0 : scope.bonus * 0.35) - negativePenalty);
+      const effectiveDetScore =
+        isCheck && (checkAppliesByDefault || det.score > 0) ? Math.max(det.score, 0.85) : det.score;
+      const rawRelevance = Math.max(
+        0,
+        Math.max(effectiveDetScore, semanticScore) + (det.core ? 0 : scope.bonus * 0.35) - negativePenalty,
+      );
 
       const evidenceCount = Math.max(1, Number(raw.evidenceCount ?? raw.evidence_count ?? 1));
       const evidenceFactor = Math.log2(2 + evidenceCount);
@@ -282,6 +317,8 @@ export function decide(context = {}, candidates = [], opts = {}) {
       const scored = {
         ...raw,
         id,
+        kind,
+        isCheck,
         triggers,
         score: finalScore,
         relevance: Number(rawRelevance.toFixed(4)),
@@ -290,10 +327,20 @@ export function decide(context = {}, candidates = [], opts = {}) {
         scopeRank: scope.scopeRank,
       };
 
-      if (det.core) {
+      if (isCheck) {
+        const checkMatchesPrompt = checkAppliesByDefault || det.score > 0 || semanticScore >= 0.22;
+        if (!checkMatchesPrompt) continue;
+        if (scope.tier === 'scoped') {
+          if (negativePenalty < 0.35) {
+            scopedItems.push(scored);
+          }
+        } else if (det.core || negativePenalty < 0.35) {
+          checkItems.push(scored);
+        }
+      } else if (det.core) {
         coreItems.push(scored);
       } else if (scope.tier === 'scoped' && (raw.stepKey || raw.goalId != null || raw.loopId != null || raw.repo)) {
-        // Active goal/loop/step items qualify even on short follow-up prompts, as long as not strongly penalized.
+        // Active goal/loop/step/repo items qualify even on short follow-up prompts, as long as not strongly penalized.
         if (negativePenalty < 0.35) {
           scopedItems.push(scored);
         }
@@ -305,30 +352,78 @@ export function decide(context = {}, candidates = [], opts = {}) {
     }
 
     const byScoreDesc = (a, b) => b.score - a.score || a.id - b.id;
-    const byScopeThenScore = (a, b) => a.scopeRank - b.scopeRank || b.score - a.score || a.id - b.id;
+    const byCheckThenScopeThenScore = (a, b) =>
+      Number(b.isCheck) - Number(a.isCheck) ||
+      a.scopeRank - b.scopeRank ||
+      b.score - a.score ||
+      a.id - b.id;
+    checkItems.sort(byScoreDesc);
     coreItems.sort(byScoreDesc);
-    scopedItems.sort(byScopeThenScore);
+    scopedItems.sort(byCheckThenScopeThenScore);
     triggeredItems.sort(byScoreDesc);
 
     const selected = [];
+    const overflow = [];
+    const overflowReasons = {};
     const used = { coreAndTriggered: 0, scoped: 0 };
     const seen = new Set();
 
-    const tryAdd = (item, budget, bucket) => {
+    const recordOverflow = (item, bucket, reason, detail) => {
+      overflow.push({
+        id: item.id,
+        kind: item.kind,
+        title: item.title ?? '',
+        score: item.score,
+        tokenEst: item.tokenEst,
+        bucket,
+        reason,
+        detail,
+      });
+      overflowReasons[reason] = (overflowReasons[reason] ?? 0) + 1;
+    };
+
+    const tryAdd = (item, budget, usageKey, bucketLabel, overflowReason) => {
       if (seen.has(item.id)) return false;
-      if (used[bucket] + item.tokenEst > budget && selected.length > 0) return false;
+      if (used[usageKey] + item.tokenEst > budget) {
+        const budgetLabel = overflowReason === 'scoped_token_budget' ? 'scopedTokenBudget' : 'tokenBudget';
+        recordOverflow(
+          item,
+          bucketLabel,
+          overflowReason,
+          `exceeds ${budgetLabel} (${used[usageKey]} + ${item.tokenEst} > ${budget})`,
+        );
+        return false;
+      }
       seen.add(item.id);
       selected.push(item);
-      used[bucket] += item.tokenEst;
+      used[usageKey] += item.tokenEst;
       return true;
     };
 
-    for (const item of coreItems) tryAdd(item, tokenBudget, 'coreAndTriggered');
-    for (const item of scopedItems) tryAdd(item, scopedTokenBudget, 'scoped');
+    for (const item of checkItems) {
+      tryAdd(item, tokenBudget, 'coreAndTriggered', 'check', 'token_budget');
+    }
+    for (const item of coreItems) {
+      tryAdd(item, tokenBudget, 'coreAndTriggered', 'core', 'token_budget');
+    }
+    for (const item of scopedItems) {
+      tryAdd(item, scopedTokenBudget, 'scoped', 'scoped', 'scoped_token_budget');
+    }
     let trigCount = 0;
     for (const item of triggeredItems) {
-      if (trigCount >= maxTriggered) break;
-      if (tryAdd(item, tokenBudget, 'coreAndTriggered')) trigCount += 1;
+      if (seen.has(item.id)) continue;
+      if (trigCount >= maxTriggered) {
+        recordOverflow(
+          item,
+          'triggered',
+          'max_triggered',
+          `exceeds maxTriggered (${maxTriggered})`,
+        );
+        continue;
+      }
+      if (tryAdd(item, tokenBudget, 'coreAndTriggered', 'triggered', 'token_budget')) {
+        trigCount += 1;
+      }
     }
 
     const confidence =
@@ -338,12 +433,16 @@ export function decide(context = {}, candidates = [], opts = {}) {
 
     return {
       items: selected,
+      overflow,
       confidence,
       stats: {
         evaluated: candidates.length,
         selected: selected.length,
         skippedDedup,
         refreshed: selected.filter((i) => refreshedIds.has(i.id)).length,
+        overflowed: overflow.length,
+        overflow,
+        overflowReasons,
         usedTokens: used.coreAndTriggered + used.scoped,
         usedScopedTokens: used.scoped,
         budgetTokens: tokenBudget,
@@ -354,8 +453,14 @@ export function decide(context = {}, candidates = [], opts = {}) {
     // Fail open: never block a turn on brain errors.
     return {
       items: [],
+      overflow: [],
       confidence: 0,
-      stats: { error: err?.message ?? String(err) },
+      stats: {
+        error: err?.message ?? String(err),
+        overflowed: 0,
+        overflow: [],
+        overflowReasons: {},
+      },
     };
   }
 }

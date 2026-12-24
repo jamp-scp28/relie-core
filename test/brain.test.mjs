@@ -44,6 +44,14 @@ import {
   retireBrainItem,
   searchBrainFts,
 } from '../src/infra/db/brain.mjs';
+import {
+  AUTHORIZED_RELIE_RESTACK_PATTERN,
+  ensureGitChecks,
+  FORCE_PUSH_COMMAND_PATTERN,
+  GIT_FORCE_PUSH_CHECK_ID,
+  GIT_NO_VERIFY_CHECK_ID,
+  NO_VERIFY_COMMAND_PATTERN,
+} from '../src/infra/db/git-checks.mjs';
 import { ensureMemoriesSchema, upsertMemory } from '../src/infra/db/memories.mjs';
 import { ensurePlaybookSchema, addEntry as addPlaybookEntry } from '../src/infra/db/playbook.mjs';
 import { ensurePostmortemsSchema, createPostmortem } from '../src/infra/db/postmortems.mjs';
@@ -419,11 +427,15 @@ describe('brain/decide & assembler', () => {
     );
 
     // Core (1) first, then scoped ordered step (14) > goal (13) > loop (12 > 11 by score) > repo (10),
-    // then triggered (2) fits in 600 (400 + 150 <= 600), while (3) (400 + 150 + 100 > 600) is excluded.
+    // then triggered (2) fits in 600 (400 + 150 <= 600), while (3) (400 + 150 + 100 > 600) overflows token_budget.
     assert.deepEqual(
       res.items.map((i) => i.id),
       [1, 14, 13, 12, 11, 10, 2],
     );
+    assert.equal(res.overflow.length, 1);
+    assert.equal(res.overflow[0].id, 3);
+    assert.equal(res.overflow[0].reason, 'token_budget');
+    assert.deepEqual(res.stats.overflowReasons, { token_budget: 1 });
   });
 
   it('ignores the previous assistant reply for semantic matching', () => {
@@ -505,10 +517,11 @@ describe('brain/decide & assembler', () => {
     );
     assert.deepEqual(
       res.items.map((i) => i.id),
-      [301, 303],
+      [303, 301],
     );
 
-    // Even on correction or cadence turns, inject:false checks stay excluded.
+    // On correction or cadence turns, both global (303) and scoped (301) approved checks refresh,
+    // while inject:false (302) and inbox (304) checks stay excluded.
     const resRefresh = decide(
       { prompt: 'deploy release', goalId: 5, alreadyInjectedIds: [301, 303], isCorrection: true, turnNumber: 5 },
       candidates,
@@ -516,11 +529,11 @@ describe('brain/decide & assembler', () => {
     );
     assert.deepEqual(
       resRefresh.items.map((i) => i.id),
-      [301],
+      [303, 301],
     );
   });
 
-  it('refreshes matching goal/loop/step rules and checks on corrections and cadence while preserving dedup, repeat, scope, and budgets', () => {
+  it('refreshes global checks, always rules, and matching goal/loop/step rules and checks on corrections and cadence while preserving dedup, repeat, scope, and budgets', () => {
     assert.equal(DEFAULT_REFRESH_EVERY, 5);
 
     const now = new Date('2026-12-12T12:00:00Z').toISOString();
@@ -590,7 +603,7 @@ describe('brain/decide & assembler', () => {
         kind: 'rule',
         status: 'approved',
         title: 'Global always rule',
-        body: 'Global rule stays deduped.',
+        body: 'Core reasoning discipline refreshes on correction and cadence.',
         triggers: { always: true },
         tokenEst: 50,
         updatedAt: now,
@@ -605,6 +618,26 @@ describe('brain/decide & assembler', () => {
         tokenEst: 50,
         updatedAt: now,
       },
+      {
+        id: 409,
+        kind: 'check',
+        status: 'approved',
+        title: 'Global safety check',
+        body: 'Never bypass pre-commit verification.',
+        triggers: { tools: ['shell'], commandGuard: 'git-no-verify' },
+        tokenEst: 50,
+        updatedAt: now,
+      },
+      {
+        id: 410,
+        kind: 'rule',
+        status: 'approved',
+        title: 'Ordinary global keyword rule',
+        body: 'Ordinary semantic/keyword rule stays deduped on refresh.',
+        triggers: { keywords: ['continue'] },
+        tokenEst: 50,
+        updatedAt: now,
+      },
     ];
 
     const baseCtx = {
@@ -615,25 +648,27 @@ describe('brain/decide & assembler', () => {
       repo: 'relie-core',
     };
 
-    // Turn 1: initial injection selects all matching entries (core first, then step > goal > loop > repo).
+    // Turn 1: initial injection selects global check (409), core always rules (407, 408),
+    // scoped check & scoped items (402, 401, 406, 403, 405), and keyword rule (410).
     const t1 = decide({ ...baseCtx, turnNumber: 1, alreadyInjectedIds: [] }, candidates, { nowMs: Date.parse(now) });
     assert.deepEqual(
       t1.items.map((i) => i.id),
-      [407, 408, 401, 402, 406, 403, 405],
+      [409, 407, 408, 402, 401, 406, 403, 405, 410],
     );
     const injectedIds = t1.items.map((i) => i.id);
 
-    // Turn 2 (ordinary turn): only repeat:true (408) is re-injected; others are deduped.
+    // Turn 2 (ordinary turn): only repeat:true (408) is re-injected; all other 8 items are deduped.
     const t2 = decide({ ...baseCtx, turnNumber: 2, alreadyInjectedIds: injectedIds }, candidates, { nowMs: Date.parse(now) });
     assert.deepEqual(
       t2.items.map((i) => i.id),
       [408],
     );
     assert.equal(t2.stats.refreshed, 0);
-    assert.equal(t2.stats.skippedDedup, 6);
+    assert.equal(t2.stats.skippedDedup, 8);
 
-    // Turn 3 with isCorrection: true: matching step/goal/loop rules & checks (401, 402, 403) refresh + repeat (408).
-    // Other goal (404), repo-only (405), goal note (406), and global (407) do NOT refresh.
+    // Turn 3 with isCorrection: true: global check (409), global always rule (407), and matching
+    // step/goal/loop rules & checks (402, 401, 403) refresh + repeat (408).
+    // Other goal (404), repo-only (405), goal note (406), and ordinary keyword rule (410) do NOT refresh.
     const t3 = decide(
       { ...baseCtx, turnNumber: 3, isCorrection: true, alreadyInjectedIds: injectedIds },
       candidates,
@@ -641,19 +676,23 @@ describe('brain/decide & assembler', () => {
     );
     assert.deepEqual(
       t3.items.map((i) => i.id),
-      [408, 401, 402, 403],
+      [409, 407, 408, 402, 401, 403],
     );
-    assert.equal(t3.stats.refreshed, 3);
+    assert.equal(t3.stats.refreshed, 5);
+    assert.match(t3.items.find((i) => i.id === 409).triggerReason, /refresh:correction/);
+    assert.match(t3.items.find((i) => i.id === 407).triggerReason, /refresh:correction/);
     assert.match(t3.items.find((i) => i.id === 401).triggerReason, /refresh:correction/);
     assert.match(t3.items.find((i) => i.id === 402).triggerReason, /refresh:correction/);
 
-    // Turn 5 (default refreshEvery = 5): cadence refresh re-injects matching step/goal/loop rules & checks.
+    // Turn 5 (default refreshEvery = 5): cadence refresh re-injects global check, always rule, and matching step/goal/loop rules & checks.
     const t5 = decide({ ...baseCtx, turnNumber: 5, alreadyInjectedIds: injectedIds }, candidates, { nowMs: Date.parse(now) });
     assert.deepEqual(
       t5.items.map((i) => i.id),
-      [408, 401, 402, 403],
+      [409, 407, 408, 402, 401, 403],
     );
-    assert.equal(t5.stats.refreshed, 3);
+    assert.equal(t5.stats.refreshed, 5);
+    assert.match(t5.items.find((i) => i.id === 409).triggerReason, /refresh:cadence/);
+    assert.match(t5.items.find((i) => i.id === 407).triggerReason, /refresh:cadence/);
     assert.match(t5.items.find((i) => i.id === 403).triggerReason, /refresh:cadence/);
 
     // Custom refreshEvery = 3 refreshes on turn 6, not on turn 5.
@@ -673,7 +712,7 @@ describe('brain/decide & assembler', () => {
     );
     assert.deepEqual(
       customHit.items.map((i) => i.id),
-      [408, 401, 402, 403],
+      [409, 407, 408, 402, 401, 403],
     );
 
     // refreshEvery = 0 disables cadence refresh.
@@ -687,17 +726,375 @@ describe('brain/decide & assembler', () => {
       [408],
     );
 
-    // Scoped token budget is still enforced during refresh (100 fits step 401 + goal 402, excludes loop 403).
+    // Scoped and core token budgets are strictly enforced during refresh, exposing overflow reasons.
     const budgeted = decide(
-      { ...baseCtx, turnNumber: 5, scopedTokenBudget: 100, alreadyInjectedIds: injectedIds },
+      { ...baseCtx, turnNumber: 5, tokenBudget: 100, scopedTokenBudget: 100, alreadyInjectedIds: injectedIds },
       candidates,
       { nowMs: Date.parse(now) },
     );
     assert.deepEqual(
       budgeted.items.map((i) => i.id),
-      [408, 401, 402],
+      [409, 407, 402, 401],
     );
     assert.equal(budgeted.stats.usedScopedTokens, 100);
+    assert.equal(budgeted.stats.usedTokens, 200);
+    assert.deepEqual(
+      budgeted.overflow.map((o) => ({ id: o.id, reason: o.reason })),
+      [
+        { id: 408, reason: 'token_budget' },
+        { id: 403, reason: 'scoped_token_budget' },
+      ],
+    );
+    assert.deepEqual(budgeted.stats.overflowReasons, {
+      token_budget: 1,
+      scoped_token_budget: 1,
+    });
+  });
+
+  it('prioritizes production Git checks (B#9/B#27 equivalents) above five high-scoring competing rules, exposes overflow reasons, and refreshes on corrections and turn 5', () => {
+    const now = new Date('2026-12-23T12:00:00Z').toISOString();
+
+    // Production B#9 and B#27 equivalents from src/infra/db/git-checks.mjs (evidenceCount: 1, no prompt keywords).
+    const prodForcePushCheck = {
+      id: 9,
+      kind: 'check',
+      status: 'approved',
+      checkId: GIT_FORCE_PUSH_CHECK_ID,
+      sourceKind: 'builtin_check',
+      sourceRef: GIT_FORCE_PUSH_CHECK_ID,
+      title: 'Block force-push (except authorized Relie restacking)',
+      body: 'Blocks git push --force / -f / +refspec / --force-with-lease in any flag order across all shells. Allows --force-with-lease only for authorized Relie restacking on Relie-owned branches.',
+      triggers: {
+        tools: ['shell'],
+        commandPattern: FORCE_PUSH_COMMAND_PATTERN,
+        allowCommandPattern: AUTHORIZED_RELIE_RESTACK_PATTERN,
+        commandGuard: 'git-force-push',
+        blockReason:
+          'Force-push is blocked. Only authorized Relie restacking with --force-with-lease on Relie-owned branches is allowed.',
+      },
+      evidenceCount: 1,
+      tokenEst: 65,
+      updatedAt: now,
+    };
+
+    const prodNoVerifyCheck = {
+      id: 27,
+      kind: 'check',
+      status: 'approved',
+      checkId: GIT_NO_VERIFY_CHECK_ID,
+      sourceKind: 'builtin_check',
+      sourceRef: GIT_NO_VERIFY_CHECK_ID,
+      title: 'Block git commit/push --no-verify',
+      body: 'Blocks skipping git hooks with --no-verify on git commit or git push (and -n on git commit) across all shells.',
+      triggers: {
+        tools: ['shell'],
+        commandPattern: NO_VERIFY_COMMAND_PATTERN,
+        commandGuard: 'git-no-verify',
+        blockReason: 'Skipping git hooks with --no-verify is blocked on git commit and git push.',
+      },
+      evidenceCount: 1,
+      tokenEst: 45,
+      updatedAt: now,
+    };
+
+    // Five heavily evidenced, high-scoring reasoning rules competing for the 600-token budget and 4-item triggered cap.
+    const competingRules = [
+      {
+        id: 11,
+        kind: 'rule',
+        status: 'approved',
+        title: 'Infer underlying architecture goal before proposing options',
+        body: 'Analyze architecture trade-offs and concrete mechanics instead of surface summaries.',
+        applies: 'architecture design plan evaluate options',
+        triggers: { keywords: ['architecture', 'design', 'plan'] },
+        evidenceCount: 45,
+        tokenEst: 115,
+        updatedAt: now,
+      },
+      {
+        id: 12,
+        kind: 'rule',
+        status: 'approved',
+        title: 'Validate real runtime constraints with a worked example',
+        body: 'Verify design assumptions against actual runtime constraints before writing code.',
+        applies: 'architecture design constraints evaluate plan',
+        triggers: { keywords: ['architecture', 'constraints', 'plan'] },
+        evidenceCount: 38,
+        tokenEst: 115,
+        updatedAt: now,
+      },
+      {
+        id: 14,
+        kind: 'gotcha',
+        status: 'approved',
+        title: 'Keep findings unified in one living design artifact',
+        body: 'Update the canonical architecture plan rather than scattering duplicate notes.',
+        applies: 'architecture design plan documentation',
+        triggers: { keywords: ['architecture', 'plan'] },
+        evidenceCount: 32,
+        tokenEst: 115,
+        updatedAt: now,
+      },
+      {
+        id: 18,
+        kind: 'rule',
+        status: 'approved',
+        title: 'Anticipate operational failure modes during design review',
+        body: 'Trace timeout, retry, and rollback mechanics when reviewing architecture plans.',
+        applies: 'architecture design review plan failure modes',
+        triggers: { keywords: ['architecture', 'review', 'plan'] },
+        evidenceCount: 28,
+        tokenEst: 115,
+        updatedAt: now,
+      },
+      {
+        id: 22,
+        kind: 'rule',
+        status: 'approved',
+        title: 'Verify migration compatibility before schema changes',
+        body: 'Check existing indexes and query plans when designing architecture updates.',
+        applies: 'architecture design plan schema',
+        triggers: { keywords: ['architecture', 'plan'] },
+        evidenceCount: 24,
+        tokenEst: 115,
+        updatedAt: now,
+      },
+    ];
+
+    const optedOutCheck = {
+      id: 30,
+      kind: 'check',
+      status: 'approved',
+      title: 'Silent telemetry gate',
+      body: 'Never injected into prompt.',
+      triggers: { inject: false, tools: ['shell'] },
+      evidenceCount: 10,
+      tokenEst: 30,
+      updatedAt: now,
+    };
+
+    const otherGoalCheck = {
+      id: 31,
+      kind: 'check',
+      status: 'approved',
+      goalId: 999,
+      title: 'Unrelated goal check',
+      body: 'Must not leak into goal 42.',
+      triggers: { tools: ['write'] },
+      evidenceCount: 10,
+      tokenEst: 30,
+      updatedAt: now,
+    };
+
+    const ftsScores = new Map([
+      [11, 1.0],
+      [12, 0.96],
+      [14, 0.92],
+      [18, 0.89],
+      [22, 0.86],
+    ]);
+
+    const prompt = 'Plan the architecture design and review runtime constraints';
+    const candidates = [...competingRules, optedOutCheck, otherGoalCheck, prodForcePushCheck, prodNoVerifyCheck];
+
+    // Turn 1: B#9 (65t) + B#27 (45t) = 110t take priority first, even though all 5 competing rules outscore them!
+    // Remaining budget = 600 - 110 = 490t -> fits top 4 competing rules (4 * 115t = 460t, total 570t <= 600t),
+    // while the 5th competing rule (id 22) overflows due to max_triggered (4).
+    const t1 = decide(
+      { prompt, goalId: 42, turnNumber: 1, alreadyInjectedIds: [] },
+      candidates,
+      { ftsScores, nowMs: Date.parse(now) },
+    );
+
+    const t1Ids = t1.items.map((i) => i.id);
+    assert.deepEqual(t1Ids.slice(0, 2), [9, 27], 'B#9 and B#27 must take priority ahead of all semantic matches');
+    assert.deepEqual(t1Ids, [9, 27, 11, 12, 14, 18]);
+    assert.ok(
+      competingRules.every((r) => {
+        const scoredRule = t1.items.find((i) => i.id === r.id) ?? t1.overflow.find((o) => o.id === r.id);
+        const check9 = t1.items.find((i) => i.id === 9);
+        const check27 = t1.items.find((i) => i.id === 27);
+        return scoredRule.score > check9.score && scoredRule.score > check27.score;
+      }),
+      'all 5 competing rules must genuinely outscore B#9 and B#27 to prove priority beats raw semantic score',
+    );
+    assert.ok(!t1Ids.includes(30), 'inject:false check must remain opted out');
+    assert.ok(!t1Ids.includes(31), 'other-goal check must not leak across scopes');
+    assert.equal(t1.stats.usedTokens, 570);
+    assert.deepEqual(
+      t1.overflow.map((o) => ({ id: o.id, reason: o.reason })),
+      [{ id: 22, reason: 'max_triggered' }],
+    );
+    assert.deepEqual(t1.stats.overflowReasons, { max_triggered: 1 });
+
+    // Under a tighter 400-token budget, B#9 + B#27 (110t) still appear first; only 2 competing rules (230t) fit (340t <= 400t),
+    // and rules 14 & 18 overflow with token_budget while rule 22 overflows with token_budget (before max_triggered is reached).
+    const tight = decide(
+      { prompt, goalId: 42, tokenBudget: 400, turnNumber: 1, alreadyInjectedIds: [] },
+      candidates,
+      { ftsScores, nowMs: Date.parse(now) },
+    );
+    assert.deepEqual(
+      tight.items.map((i) => i.id),
+      [9, 27, 11, 12],
+    );
+    assert.equal(tight.stats.usedTokens, 340);
+    assert.deepEqual(
+      tight.overflow.map((o) => ({ id: o.id, reason: o.reason })),
+      [
+        { id: 14, reason: 'token_budget' },
+        { id: 18, reason: 'token_budget' },
+        { id: 22, reason: 'token_budget' },
+      ],
+    );
+    assert.deepEqual(tight.stats.overflowReasons, { token_budget: 3 });
+
+    // Even when competing against five high-scoring always:true rules exceeding 600 tokens, B#9 and B#27 still win budget first.
+    const fiveAlwaysRules = competingRules.map((r) => ({
+      ...r,
+      triggers: { always: true },
+      tokenEst: 130,
+    }));
+    const vsAlways = decide(
+      { prompt: 'ok', goalId: 42, turnNumber: 1, alreadyInjectedIds: [] },
+      [...fiveAlwaysRules, prodForcePushCheck, prodNoVerifyCheck],
+      { nowMs: Date.parse(now) },
+    );
+    assert.deepEqual(vsAlways.items.map((i) => i.id).slice(0, 2), [9, 27]);
+    assert.ok(vsAlways.stats.usedTokens <= DEFAULT_BRAIN_TOKEN_BUDGET);
+    assert.ok(vsAlways.overflow.length >= 2);
+    assert.ok(vsAlways.overflow.every((o) => o.reason === 'token_budget'));
+
+    // Multi-turn dedup & refresh with B#9 and B#27:
+    // Turn 2 (ordinary turn): B#9, B#27, and the 4 injected rules are deduped; only the previously overflowed rule 22 can enter.
+    const seenAfterT1 = new Set(t1Ids);
+    const t2 = decide(
+      { prompt, goalId: 42, turnNumber: 2, alreadyInjectedIds: seenAfterT1 },
+      candidates,
+      { ftsScores, nowMs: Date.parse(now) },
+    );
+    assert.deepEqual(
+      t2.items.map((i) => i.id),
+      [22],
+    );
+    for (const id of t2.items.map((i) => i.id)) seenAfterT1.add(id);
+
+    // Turn 3 (ordinary turn after all 5 rules + 2 checks were injected): 0 items injected (ordinary dedup intact).
+    const t3Ordinary = decide(
+      { prompt, goalId: 42, turnNumber: 3, alreadyInjectedIds: seenAfterT1 },
+      candidates,
+      { ftsScores, nowMs: Date.parse(now) },
+    );
+    assert.deepEqual(t3Ordinary.items, []);
+    assert.equal(t3Ordinary.stats.skippedDedup, 7);
+
+    // Turn 4 (correction turn): B#9 and B#27 refresh immediately; ordinary semantic rules stay deduped.
+    const t4Correction = decide(
+      { prompt: 'no, rethink that approach properly', goalId: 42, turnNumber: 4, isCorrection: true, alreadyInjectedIds: seenAfterT1 },
+      candidates,
+      { ftsScores, nowMs: Date.parse(now) },
+    );
+    assert.deepEqual(
+      t4Correction.items.map((i) => i.id),
+      [9, 27],
+    );
+    assert.equal(t4Correction.stats.refreshed, 2);
+    assert.match(t4Correction.items[0].triggerReason, /refresh:correction/);
+    assert.match(t4Correction.items[1].triggerReason, /refresh:correction/);
+
+    // Turn 5 (every fifth turn cadence): B#9 and B#27 refresh even on a short "continue" prompt; ordinary rules stay deduped.
+    const t5Cadence = decide(
+      { prompt: 'continue', goalId: 42, turnNumber: 5, alreadyInjectedIds: seenAfterT1 },
+      candidates,
+      { ftsScores, nowMs: Date.parse(now) },
+    );
+    assert.deepEqual(
+      t5Cadence.items.map((i) => i.id),
+      [9, 27],
+    );
+    assert.equal(t5Cadence.stats.refreshed, 2);
+    assert.match(t5Cadence.items[0].triggerReason, /refresh:cadence/);
+    assert.match(t5Cadence.items[1].triggerReason, /refresh:cadence/);
+  });
+
+  it('surfaces real ensureGitChecks(db) checks in assembleBrainForTurn against five competing FTS rules and refreshes on turn 5 and corrections', () => {
+    const db = openMemDb();
+    try {
+      const seeded = ensureGitChecks(db, { now: '2026-12-23T12:00:00.000Z' });
+      const forceCheck = seeded.checks.find((c) => c.checkId === GIT_FORCE_PUSH_CHECK_ID);
+      const noVerifyCheck = seeded.checks.find((c) => c.checkId === GIT_NO_VERIFY_CHECK_ID);
+      assert.ok(forceCheck && noVerifyCheck);
+
+      const alwaysRule = addBrainItem(db, {
+        kind: 'rule',
+        status: 'approved',
+        title: 'Verify assumptions against primary files',
+        body: 'Read the source files before making architectural claims.',
+        triggers: { always: true },
+        evidenceCount: 15,
+      });
+
+      const competingIds = [];
+      for (let i = 1; i <= 5; i += 1) {
+        const rule = addBrainItem(db, {
+          kind: 'rule',
+          status: 'approved',
+          title: `High-evidence architecture principle ${i}`,
+          body: `Evaluate architecture migration trade-offs, failure modes, and invariants thoroughly (${i}).`,
+          applies: 'architecture migration trade-offs invariants',
+          triggers: { keywords: ['architecture', 'migration'] },
+          evidenceCount: 20 + i * 5,
+        });
+        competingIds.push(rule.id);
+      }
+
+      const sid = 'sess-git-checks-priority';
+      // Turn 1: both real built-in Git checks + alwaysRule appear in the formatted prompt block ahead of competing rules,
+      // and the 5th competing rule overflows max_triggered.
+      const turn1 = assembleBrainForTurn(db, {
+        sessionId: sid,
+        prompt: 'Evaluate architecture migration trade-offs and invariants',
+      });
+      assert.equal(turn1.turnNumber, 1);
+      assert.match(turn1.block, new RegExp(`\\[B#${forceCheck.id}\\] \\(check\\)`));
+      assert.match(turn1.block, new RegExp(`\\[B#${noVerifyCheck.id}\\] \\(check\\)`));
+      assert.match(turn1.block, new RegExp(`\\[B#${alwaysRule.id}\\] \\(rule\\)`));
+      assert.equal(turn1.stats.overflowReasons.max_triggered, 1);
+
+      // Turns 2, 3 (ordinary follow-ups without matching the uninjected 5th rule): deduped to empty block.
+      const turn2 = assembleBrainForTurn(db, { sessionId: sid, prompt: 'sounds good' });
+      const turn3 = assembleBrainForTurn(db, { sessionId: sid, prompt: 'proceed' });
+      const turn4 = assembleBrainForTurn(db, { sessionId: sid, prompt: 'next step' });
+      assert.equal(turn2.block, '');
+      assert.equal(turn3.block, '');
+      assert.equal(turn4.block, '');
+
+      // Turn 5 (fifth turn cadence): refreshes both global Git checks and the always-on rule, NOT the 4 semantic rules.
+      const turn5 = assembleBrainForTurn(db, { sessionId: sid, prompt: 'continue' });
+      assert.equal(turn5.turnNumber, 5);
+      assert.deepEqual(
+        turn5.injectedIds.sort((a, b) => a - b),
+        [forceCheck.id, noVerifyCheck.id, alwaysRule.id].sort((a, b) => a - b),
+      );
+      for (const compId of competingIds) {
+        assert.ok(!turn5.injectedIds.includes(compId), `semantic rule ${compId} must remain deduped on turn 5`);
+      }
+
+      // Turn 6 with correction pushback: refreshes both global Git checks and the always-on rule immediately.
+      const turn6 = assembleBrainForTurn(db, {
+        sessionId: sid,
+        prompt: 'No, stop guessing and verify first!',
+        prevReplyTail: 'I assumed it works without checking.',
+      });
+      assert.equal(turn6.turnNumber, 6);
+      assert.equal(turn6.isCorrection, true);
+      assert.deepEqual(
+        turn6.injectedIds.sort((a, b) => a - b),
+        [forceCheck.id, noVerifyCheck.id, alwaysRule.id].sort((a, b) => a - b),
+      );
+    } finally {
+      db.close();
+    }
   });
 });
 
@@ -876,13 +1273,15 @@ describe('brain/app hooks & CLI (Claude + agy)', () => {
       });
       assert.match(claudePre.hookSpecificOutput.additionalContext, /Verify iOS before claiming/);
 
-      // agy PRE — turn 1 injects systemMessage, turn 2 dedups to {} to avoid history bloat
+      // agy PRE — turn 1 injects applicable checks (No rm -rf + 2 built-in git checks) and keyword rule,
+      // turn 2 dedups all 4 to {} to avoid history bloat
       const agyPre1 = runBrainHook(db, {
         engine: 'agy',
         rawInput: { hook_event_name: 'PreInvocation', conversationId: 'a-1', prompt: 'Deploy iOS app' },
       });
+      assert.match(agyPre1.systemMessage, /No rm -rf/);
       assert.match(agyPre1.systemMessage, /Verify iOS before claiming/);
-      assert.equal(listSessionInjectedIds(db, 'a-1').length, 1);
+      assert.equal(listSessionInjectedIds(db, 'a-1').length, 4);
 
       const agyPre2 = runBrainHook(db, {
         engine: 'agy',
