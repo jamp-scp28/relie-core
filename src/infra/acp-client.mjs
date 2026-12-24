@@ -37,12 +37,14 @@ export function createAcpClient({
     pending.clear();
   };
 
-  const writeMessage = (payload) => {
+  const writeMessage = (payload, writeChunk) => {
     if (closed) throw new Error('ACP client is closed');
-    child.stdin?.write?.(`${JSON.stringify(payload)}\n`);
+    const chunk = `${JSON.stringify(payload)}\n`;
+    if (writeChunk) writeChunk(child.stdin, chunk);
+    else child.stdin?.write?.(chunk);
   };
 
-  const request = (method, params = {}) =>
+  const request = (method, params = {}, writeChunk) =>
     new Promise((resolve, reject) => {
       if (closed) {
         reject(new Error(`ACP client closed before ${method}`));
@@ -51,7 +53,7 @@ export function createAcpClient({
       const id = nextId++;
       pending.set(id, { resolve, reject });
       try {
-        writeMessage({ jsonrpc: '2.0', id, method, params });
+        writeMessage({ jsonrpc: '2.0', id, method, params }, writeChunk);
       } catch (err) {
         pending.delete(id);
         reject(err);
@@ -207,11 +209,11 @@ export function createAcpClient({
     setConfigOption({ sessionId, configId, value }) {
       return request('session/set_config_option', { sessionId, configId, value });
     },
-    prompt({ sessionId, prompt: text }) {
+    prompt({ sessionId, prompt: text, writeChunk }) {
       return request('session/prompt', {
         sessionId,
         prompt: [{ type: 'text', text: String(text ?? '') }],
-      });
+      }, writeChunk);
     },
     cancel({ sessionId }) {
       notify('session/cancel', { sessionId });

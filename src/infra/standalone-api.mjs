@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { basename, extname, join } from 'node:path';
 import { buildBrief } from '../app/brief.mjs';
 import {
-  assembleBrainForTurn,
+  prepareBrainDelivery,
   captureCorrectionIfNeeded,
   checkBrainGatesForTool,
   instrumentTurnContext,
@@ -879,7 +879,7 @@ export function createStandaloneApi({
     ];
     const brainResult = skipBrainForOrigin
       ? { block: '', items: [], injectedIds: [], tokenEst: 0, confidence: 0 }
-      : assembleBrainForTurn(db, {
+      : prepareBrainDelivery(db, {
           sessionId: id,
           prompt,
           prevReplyTail,
@@ -906,20 +906,19 @@ export function createStandaloneApi({
       includeNextSteps: true,
     });
 
-    instrumentTurnContext(db, {
-      sessionId: id,
-      goalId: brainGoal?.id ?? null,
-      sources: {
+    const onPromptDelivered = event => {
+      const sources = {
         brief,
         goalContext: includeGoalContext && goal?.context ? goal.context : '',
         goalNotes: goalNotes.map((n) => n?.data ?? n ?? '').join('\n'),
         brain: brainResult.block,
         totalNote: note,
-      },
-      brainInjectedCount: brainResult.injectedIds.length,
-    });
+      };
+      if (skipBrainForOrigin) instrumentTurnContext(db, { sessionId: id, goalId: brainGoal?.id, sources });
+      else brainResult.onPromptDelivered(event, sources);
+    };
 
-    return { dirs, note };
+    return { dirs, note, onPromptDelivered };
   };
 
   const startGoalSession = async (
@@ -991,7 +990,7 @@ export function createStandaloneApi({
     }
     autoStatus(db, goal.id, 'working', { session: id, now });
 
-    const { dirs, note } = prepareTurn(id, {
+    const { dirs, note, onPromptDelivered } = prepareTurn(id, {
       prompt: effectivePrompt,
       project: goal.project ?? null,
       initialDirs: priorDirs,
@@ -1003,7 +1002,7 @@ export function createStandaloneApi({
     }
     const resolvedAuthor =
       author || (resolvedOrigin === 'user' ? 'human' : resolvedOrigin === 'agent' ? 'agent' : 'system');
-    const sendOpts = { dirs, author: resolvedAuthor };
+    const sendOpts = { dirs, author: resolvedAuthor, onPromptDelivered };
     if (resolvedModel) sendOpts.model = resolvedModel;
     if (sessionEffort) sendOpts[resolvedEngine === 'codex' ? 'reasoningEffort' : 'effort'] = sessionEffort;
     if (note) sendOpts.note = note;
@@ -1363,6 +1362,7 @@ export function createStandaloneApi({
       if (resolvedModel) sendOpts.model = resolvedModel;
       if (sessionEffort) sendOpts[resolvedEngine === 'codex' ? 'reasoningEffort' : 'effort'] = sessionEffort;
       if (cleanPermissionMode) sendOpts.permissionMode = cleanPermissionMode;
+      sendOpts.onPromptDelivered = resolved.onPromptDelivered;
       if (resolved.note) sendOpts.note = resolved.note;
       if (chrome === true) sendOpts.chrome = true;
       dispatchTurn(id, prompt, sendOpts);
@@ -1379,14 +1379,15 @@ export function createStandaloneApi({
       if (typeof prompt !== 'string' || prompt.trim() === '') {
         throw new RelieApiError('Prompt must be a non-empty string', 400);
       }
-      const resolved = prepareTurn(id, {
+      const prepareMessage = () => prepareTurn(id, {
         prompt,
         project: existing.project ?? null,
         initialDirs: existing.dirs ?? [],
         goalId: existing.goalId ?? null,
         brainGoalId: brainGoalId != null && brainGoalId !== '' ? Number(brainGoalId) : null,
-        includeGoalContext: !existing.cliId,
+        includeGoalContext: !getSession(db, id)?.cliId,
       });
+      const resolved = prepareMessage();
       const resolvedAuthor = author || (isUnattended ? 'system' : 'human');
       let prevPrompt = '';
       let prevReplyTail = '';
@@ -1409,6 +1410,8 @@ export function createStandaloneApi({
       }
       const opts = { dirs: resolved.dirs, author: resolvedAuthor };
       if (queue != null) opts.queue = queue;
+      opts.refreshQueuedTurn = prepareMessage;
+      opts.onPromptDelivered = resolved.onPromptDelivered;
       if (resolved.note) opts.note = resolved.note;
       dispatchTurn(id, prompt, opts);
       if (resolvedAuthor === 'human') {

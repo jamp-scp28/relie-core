@@ -900,7 +900,7 @@ describe('connectApi', () => {
     const db = createFixture();
     const runner = makeFakeRunner();
     const turnNoteCalls = [];
-
+    try {
     db.prepare('INSERT INTO links (name, path, created_at) VALUES (?1, ?2, ?3)').run(
       'relie-core',
       'C:\\repos\\relie-core',
@@ -960,12 +960,16 @@ describe('connectApi', () => {
     assert.match(brainBlock, /proj-rule: Always add tests/);
     assert.doesNotMatch(brainBlock, /unrelated/);
     assert.equal(runner.sent[0].opts.note, brainBlock);
+    const {id, prompt, opts} = runner.sent[0];
+    const turnId = db.prepare("INSERT INTO turns(session_id,role,text,created_at) VALUES (?, 'user', ?, 'now')").run(id, prompt).lastInsertRowid;
+    opts.onPromptDelivered({sessionId:id, turnId});
 
     const metricRow = db.prepare('SELECT by_source_json FROM brain_turn_metrics ORDER BY id DESC LIMIT 1').get();
     assert.ok(metricRow);
     const bySource = JSON.parse(metricRow.by_source_json);
     assert.equal(Object.hasOwn(bySource, 'memoriesLegacy'), false);
     assert.equal(Object.hasOwn(bySource, 'playbookLegacy'), false);
+    } finally { db.close(); }
   });
 });
 

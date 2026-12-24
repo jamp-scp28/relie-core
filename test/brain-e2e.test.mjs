@@ -62,6 +62,7 @@ function makeTurnCapturingRunner(db) {
     sent,
     send: async (id, prompt, opts = {}) => {
       const turnId = addTurn(db, { session: id, role: 'user', text: prompt });
+      opts.onPromptDelivered?.({ sessionId: id, turnId });
       const renderedPrompt = `${prompt}${opts.note ?? ''}`;
       sent.push({ id, turnId, prompt, note: opts.note ?? '', renderedPrompt, opts });
       return { status: 'idle' };

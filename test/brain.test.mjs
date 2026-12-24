@@ -1369,6 +1369,7 @@ describe('brain/standalone-api end-to-end integration', () => {
         db.prepare(
           "INSERT INTO turns (session_id, role, text, created_at) VALUES (?1, 'user', ?2, '2026-12-12T12:00:00Z')",
         ).run(id, prompt);
+        opts.onPromptDelivered({ sessionId: id, turnId: db.prepare('SELECT last_insert_rowid() AS id').get().id });
         db.prepare(
           "INSERT INTO turns (session_id, role, text, created_at) VALUES (?1, 'assistant', ?2, '2026-12-12T12:00:01Z')",
         ).run(id, 'Done! This works on iOS.');

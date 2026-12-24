@@ -36,6 +36,7 @@ import {
   listSessionInjectedIds,
   recordBrainGateEvent,
   recordBrainInjections,
+  recordBrainDelivery,
   retireBrainItem,
   recordTurnMetrics,
   searchBrainFts,
@@ -123,7 +124,7 @@ export function ensureCollapsedOnce(db) {
   return true;
 }
 
-function getSessionPriorTurnCount(db, sessionId) {
+function getSessionPriorTurnCount(db, sessionId, includeAttempts = true) {
   if (!sessionId) return 0;
   let count = 0;
   try {
@@ -144,6 +145,7 @@ function getSessionPriorTurnCount(db, sessionId) {
   } catch {
     // ignore
   }
+  if (!includeAttempts) return count;
   try {
     const turnsRow = db
       .prepare("SELECT COUNT(*) AS cnt FROM turns WHERE session_id = ?1 AND role = 'user'")
@@ -154,6 +156,31 @@ function getSessionPriorTurnCount(db, sessionId) {
     // turns table may not exist in minimal DBs
   }
   return count;
+}
+
+// A persisted user message can precede a failed transport write. Only count handoffs.
+export function prepareBrainDelivery(db, options) {
+  const { sessionId } = options;
+  const turnNumber = getSessionPriorTurnCount(db, sessionId, false) + 1;
+  const result = assembleBrainForTurn(db, {
+    ...resolveHookSessionScope(db, sessionId), ...options, turnNumber, record: false,
+  });
+  function onPromptDelivered(event, sources = {}) {
+    if (event?.sessionId !== sessionId || !event.turnId) return;
+    const delivery = recordBrainDelivery(db, {
+      sessionId, turnId: event.turnId, items: result.items, turnNumber,
+      omittedChecks: (result.stats?.overflow ?? []).filter(x => x.kind === 'check')
+        .map(({id, reason, detail}) => ({id, reason, detail})),
+    });
+    if (delivery.turnRecorded) {
+      instrumentTurnContext(db, {
+        sessionId, goalId: options.goal?.id ?? options.goalId,
+        sources: { ...sources, brain: result.block },
+        brainInjectedCount: result.injectedIds.length,
+      });
+    }
+  }
+  return { ...result, onPromptDelivered };
 }
 
 function advanceSessionTurnNumber(db, { sessionId = null, turnNumber = null, record = true } = {}) {

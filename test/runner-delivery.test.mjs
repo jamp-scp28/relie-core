@@ -380,7 +380,9 @@ describe('runner opts.onPromptDelivered — CLI (Claude & Agy)', () => {
       const p2 = runner.send('s-queue', 'Turn 2', {
         onPromptDelivered: (d) => events.push(['t2', d]),
       });
+      let refreshed = 0;
       const p3 = runner.send('s-queue', 'Turn 3', {
+        refreshQueuedTurn: () => { refreshed++; return {note: 'refreshed'}; },
         onPromptDelivered: (d) => events.push(['t3', d]),
       });
 
@@ -388,6 +390,7 @@ describe('runner opts.onPromptDelivered — CLI (Claude & Agy)', () => {
       // While queued (preparation), neither t2 nor t3 has been delivered!
       assert.equal(events.length, 1);
 
+      assert.equal(refreshed, 0);
       // Cancel t2 from queue
       runner.removeQueueItem('s-queue', 0);
       assert.deepEqual(await p2, { cancelled: true, status: 'cancelled' });
@@ -399,6 +402,7 @@ describe('runner opts.onPromptDelivered — CLI (Claude & Agy)', () => {
       await flushTicks();
 
       assert.equal(events.length, 2);
+      assert.equal(refreshed, 1);
       assert.equal(events[1][0], 't3');
       const turn3Row = getTurns(db, 's-queue').find((t) => t.role === 'user' && t.text === 'Turn 3');
       assert.ok(turn3Row);

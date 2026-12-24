@@ -1563,23 +1563,14 @@ export function createRunner({
         throw new Error('ACP stdin is not writable');
       }
 
-      const origStdinWrite = acpStdin.write;
-      let promptWritePromise = null;
-      const interceptPromptWrite = function (chunk) {
-        acpStdin.write = origStdinWrite;
-        promptWritePromise = writePromptChunk(acpStdin, chunk);
-        return true;
-      };
-      acpStdin.write = interceptPromptWrite;
-
-      let promptPromise;
-      try {
-        promptPromise = acp.prompt({ sessionId: acpSessionId, prompt: effectivePrompt });
-      } finally {
-        if (acpStdin.write === interceptPromptWrite) {
-          acpStdin.write = origStdinWrite;
-        }
-      }
+      let promptWritePromise;
+      const promptPromise = acp.prompt({
+        sessionId: acpSessionId,
+        prompt: effectivePrompt,
+        writeChunk(stdin, chunk) {
+          promptWritePromise = writePromptChunk(stdin, chunk);
+        },
+      });
       promptPromise.catch(() => {});
 
       if (!promptWritePromise) {
@@ -2307,7 +2298,14 @@ export function createRunner({
     if (!q || q.length === 0) return;
     const next = q.shift();
     if (q.length === 0) queues.delete(id);
-    runTurn(id, next.prompt, next.opts, next.resolve, next.reject);
+    // A preceding write may have succeeded or failed while this message waited.
+    try {
+      const refreshed = next.opts.refreshQueuedTurn?.();
+      runTurn(id, next.prompt, refreshed ? { ...next.opts, ...refreshed } : next.opts, next.resolve, next.reject);
+    } catch (err) {
+      next.reject(err);
+      queueMicrotask(() => drainNext(id));
+    }
   }
 
   function send(id, prompt, opts = {}) {

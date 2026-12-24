@@ -308,6 +308,7 @@ export function ensureBrainSchema(db) {
       session_id TEXT NOT NULL,
       turn_id INTEGER NOT NULL,
       turn_number INTEGER NOT NULL,
+      omitted_checks_json TEXT,
       created_at TEXT NOT NULL,
       PRIMARY KEY (session_id, turn_id)
     );
@@ -350,6 +351,9 @@ export function ensureBrainSchema(db) {
   `);
 
   // Non-destructive upgrades for existing databases: preserve all historical rows.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('brain_turn_deliveries') WHERE name='omitted_checks_json'").get()) {
+    db.exec('ALTER TABLE brain_turn_deliveries ADD COLUMN omitted_checks_json TEXT');
+  }
   const injectionCols = db.prepare("SELECT name FROM pragma_table_info('brain_injections')").all();
   if (!injectionCols.some((c) => c.name === 'turn_number')) {
     db.exec('ALTER TABLE brain_injections ADD COLUMN turn_number INTEGER');
@@ -799,7 +803,7 @@ export function recordBrainInjections(db, { sessionId, turnId = null, items = []
  */
 export function recordBrainDelivery(
   db,
-  { sessionId, turnId = null, items = [], turnNumber = null, now = new Date().toISOString() } = {},
+  { sessionId, turnId = null, items = [], turnNumber = null, omittedChecks = [], now = new Date().toISOString() } = {},
 ) {
   const sid = normalizeOptional(sessionId == null ? null : String(sessionId));
   const cleanTurnId = normalizeDeliveryTurnId(turnId);
@@ -882,9 +886,9 @@ export function recordBrainDelivery(
         effectiveTurnNumber = explicitTurnNumber ?? priorCount + 1;
       }
       db.prepare(
-        `INSERT INTO brain_turn_deliveries (session_id, turn_id, turn_number, created_at)
-         VALUES (?1, ?2, ?3, ?4)`,
-      ).run(sid, cleanTurnId, effectiveTurnNumber, now);
+        `INSERT INTO brain_turn_deliveries (session_id, turn_id, turn_number, created_at, omitted_checks_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)`,
+      ).run(sid, cleanTurnId, effectiveTurnNumber, now, omittedChecks.length ? JSON.stringify(omittedChecks) : null);
     }
 
     const sessionTurnCount = Math.max(priorCount, effectiveTurnNumber);
