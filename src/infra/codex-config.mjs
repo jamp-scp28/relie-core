@@ -123,10 +123,17 @@ export function resolveCodexBin(
     if (fromApps) return fromApps;
   }
 
-  // Codex Desktop keeps a user-space copy of the CLI for its sandbox.
+  // Codex Desktop keeps a user-space copy of the CLI for its sandbox. On Windows that
+  // copy is not refreshed on MSIX updates and Desktop never stages its sibling
+  // `codex-code-mode-host.exe`, so a bare copy fails every command with "executable
+  // not found". Only use it when the helper sits next to it.
   if (codexHome) {
-    const sandboxBin = join(codexHome, '.sandbox-bin', platform === 'win32' ? 'codex.exe' : 'codex');
-    if (existsSync(sandboxBin)) return sandboxBin;
+    const sandboxDir = join(codexHome, '.sandbox-bin');
+    const sandboxBin = join(sandboxDir, platform === 'win32' ? 'codex.exe' : 'codex');
+    const usable = platform === 'win32'
+      ? existsSync(sandboxBin) && existsSync(join(sandboxDir, 'codex-code-mode-host.exe'))
+      : existsSync(sandboxBin);
+    if (usable) return sandboxBin;
   }
 
   return 'codex';

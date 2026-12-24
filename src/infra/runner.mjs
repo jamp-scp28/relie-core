@@ -1930,7 +1930,7 @@ export function createRunner({
         if (!hasAssistantTurn) {
           const notFoundHint =
             err?.code === 'ENOENT' && engine === 'codex'
-              ? 'Codex CLI not found. Install it on PATH, open Codex Desktop once, or set RELIE_CODEX_BIN to codex.exe.'
+              ? 'Codex CLI not found. Install it on PATH, open Codex Desktop once (after an update it rewrites ~/.codex/config.toml with the new package path), or set RELIE_CODEX_BIN to codex.exe.'
               : '';
           const detail = [notFoundHint, stderrBuf.trim()].filter(Boolean).join('\n');
           const msg = detail ? `[error] ${err.message ?? err}\n${detail}` : `[error] ${err.message ?? err}`;

@@ -116,11 +116,21 @@ describe('infra/codex-config discovery, models cache, and MCP translation', () =
         join(newPkg, 'codex.exe'),
       );
 
-      // WindowsApps unreadable (EPERM for non-admins): use the Desktop sandbox copy.
+      // WindowsApps unreadable (EPERM for non-admins): use the Desktop sandbox copy,
+      // but only when its codex-code-mode-host.exe sibling exists (a bare stale copy
+      // fails every command with "executable not found").
       const sandboxHome = join(tmp, 'sandbox-home');
       mkdirSync(join(sandboxHome, '.sandbox-bin'), { recursive: true });
       const sandboxBin = join(sandboxHome, '.sandbox-bin', 'codex.exe');
       writeFileSync(sandboxBin, '');
+      assert.equal(
+        resolveCodexBin(
+          { PATH: '', CODEX_HOME: sandboxHome },
+          { platform: 'win32', homeDir: tmp, windowsAppsDir: join(tmp, 'none') },
+        ),
+        'codex',
+      );
+      writeFileSync(join(sandboxHome, '.sandbox-bin', 'codex-code-mode-host.exe'), '');
       assert.equal(
         resolveCodexBin(
           { PATH: '', CODEX_HOME: sandboxHome },
