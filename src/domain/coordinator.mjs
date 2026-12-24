@@ -1031,6 +1031,7 @@ export function buildCoordinatorPrompt({
       '</loop-decision>',
       'When action is "pause" or "escalate" and human input is needed, also emit a `<loop-questions>` block:',
       '<loop-questions>{"summary":"brief context","questions":[{"id":"q1","text":"Question for the human?","options":["Option A","Option B"],"recommended":"Option A","allowOther":true}]}</loop-questions>',
+      'Optionally add a compact `<relie-review>` v1 block ({"v":1,"thesis":"...","risks":[{"text":"...","severity":"high"}]}) summarizing the decision; keep `<loop-decision>` unchanged and valid on its own.',
     ].join('\n'),
   );
 
