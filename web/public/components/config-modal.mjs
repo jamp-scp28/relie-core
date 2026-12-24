@@ -13,6 +13,7 @@
 import { h } from '../lib/h.mjs';
 import {
   CONFIG_SECTIONS,
+  SETTINGS_REOPEN_SETUP_ACTION,
   formatBrainExportNotice,
   formatBrainImportNotice,
   formatDistillNotice,
@@ -264,6 +265,7 @@ function formatPlanTaskLine(task, idx) {
  * @param {Document} [opts.doc]
  * @param {string | { id: string } | null} [opts.initialSection]
  * @param {(info: { section: string, action: string, id?: string, item?: any, data: Record<string, any[]> }) => any} [opts.onMutate]
+ * @param {(info: { section: string, data: Record<string, any[]> }) => any} [opts.onReopenSetup]
  * @param {() => void} [opts.onClose]
  * @param {Node | null} [opts.container]
  */
@@ -273,6 +275,7 @@ export function openConfigModal({
   doc = globalThis.document,
   initialSection = null,
   onMutate = null,
+  onReopenSetup = null,
   onClose = null,
   container = null,
   retroPollMs = 1000,
@@ -483,6 +486,23 @@ export function openConfigModal({
               ),
             );
           }
+
+          if (sec.canReopenSetup) {
+            actions.push(
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-small',
+                  'data-action': SETTINGS_REOPEN_SETUP_ACTION.id,
+                  title: SETTINGS_REOPEN_SETUP_ACTION.title,
+                  disabled: loading || typeof onReopenSetup !== 'function',
+                  onClick: () => void triggerReopenSetup(),
+                },
+                SETTINGS_REOPEN_SETUP_ACTION.label,
+              ),
+            );
+          }
         } else {
           actions.push(
             h(
@@ -509,6 +529,22 @@ export function openConfigModal({
           h('div', { class: 'config-pane-actions' }, ...actions),
         );
       });
+    }
+
+    async function triggerReopenSetup() {
+      if (typeof onReopenSetup !== 'function' || closed || modal.isClosed()) return;
+      bannerError = '';
+      try {
+        const res = await onReopenSetup({ section: activeSectionId, data });
+        if (res !== false && !closed && !modal.isClosed()) {
+          modal.close();
+        }
+      } catch (err) {
+        if (!closed && !modal.isClosed()) {
+          bannerError = err?.message ?? String(err);
+          renderPaneBody();
+        }
+      }
     }
 
     async function saveSetting(item, nextValue, rowErrorCb = null) {

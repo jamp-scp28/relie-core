@@ -408,7 +408,7 @@ const flush = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
 describe('web/public/index.html Study assets', () => {
   it('links all Study CSS sheets cleanly without duplicates and loads main.mjs', () => {
     const html = readFileSync(join(process.cwd(), 'web/public/index.html'), 'utf8');
-    const sheets = ['./app.css', './layout.css', './study.css', './modal.css', './batch-modal.css', './config-modal.css'];
+    const sheets = ['./app.css', './layout.css', './study.css', './modal.css', './batch-modal.css', './config-modal.css', './onboarding.css'];
     for (const s of sheets) {
       const count = html.split(s).length - 1;
       assert.equal(count, 1, `expected ${s} once in index.html, saw ${count}`);
@@ -428,6 +428,7 @@ describe('web/public/index.html Study assets', () => {
       assert.equal(existsSync(diskPath), true, `missing icon file ${diskPath}`);
     }
     assert.equal(existsSync(join(process.cwd(), 'web/public/icons/logo.svg')), true);
+    assert.equal(existsSync(join(process.cwd(), 'web/public/onboarding.css')), true);
   });
 });
 
@@ -1528,6 +1529,497 @@ describe('web/public/main.mjs createApp command center', () => {
     } finally {
       destroy();
       root.remove();
+    }
+  });
+
+  it('runs first-run setup via /api/setup/{status,workspace,agents,complete}, retries agents, persists defaultAgent, and transitions to Study', async () => {
+    const requests = [];
+    const esConnections = [];
+    let setupCompleted = false;
+    let savedDefaultAgent = null;
+    let agentChecks = 0;
+    const goal = { id: 101, title: 'First Goal', project: 'relie', status: 'working', kind: 'goal' };
+
+    const fetchImpl = async (url, init = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url, body });
+      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+
+      if (url === '/api/setup/status') {
+        return respond({
+          needsSetup: !setupCompleted,
+          ready: setupCompleted,
+          reason: setupCompleted ? 'completed' : 'fresh',
+          suggestedPath: '/tmp/new-study-ws',
+          legacyWorkspace: '/legacy/relie-ws',
+          defaultAgent: savedDefaultAgent,
+        });
+      }
+      if (url === '/api/setup/workspace' && method === 'POST') {
+        return respond({ ok: true, workspace: { path: body.path, name: body.name || 'Study WS' } });
+      }
+      if (url === '/api/setup/agents' && method === 'GET') {
+        agentChecks += 1;
+        if (agentChecks === 1) {
+          return respond({
+            checkedAt: '2026-12-24T10:00:00Z',
+            anyReady: false,
+            readyAgents: [],
+            agents: {
+              claude: { engine: 'claude', label: 'Claude Code', status: 'missing', ready: false, summary: 'Claude Code CLI not found.', action: 'Install Claude Code CLI.' },
+              codex: { engine: 'codex', label: 'Codex', status: 'login-required', ready: false, summary: 'Codex CLI is installed but not authenticated.', action: 'Run `codex login` and retry.' },
+              agy: { engine: 'agy', label: 'Antigravity (agy)', status: 'missing', ready: false, summary: 'Antigravity CLI not found.', action: 'Install agy.' },
+            },
+          });
+        }
+        return respond({
+          checkedAt: '2026-12-24T10:00:05Z',
+          anyReady: true,
+          readyAgents: ['claude', 'codex'],
+          agents: {
+            claude: { engine: 'claude', label: 'Claude Code', status: 'ready', ready: true, summary: 'Ready' },
+            codex: { engine: 'codex', label: 'Codex', status: 'ready', ready: true, summary: 'Ready', command: '/usr/local/bin/codex' },
+            agy: { engine: 'agy', label: 'Antigravity (agy)', status: 'missing', ready: false, summary: 'Missing' },
+          },
+        });
+      }
+      if (url === '/api/setup/complete' && method === 'POST') {
+        setupCompleted = true;
+        savedDefaultAgent = body.defaultAgent ?? null;
+        return respond({ ok: true, completed: true, workspace: body.workspace, defaultAgent: savedDefaultAgent });
+      }
+      if (url === '/api/settings' && method === 'PATCH') {
+        if ('defaultAgent' in (body ?? {})) savedDefaultAgent = body.defaultAgent || null;
+        return respond({ ok: true, settings: { defaultAgent: savedDefaultAgent ?? '' } });
+      }
+      if (url === '/api/settings' && method === 'GET') {
+        return respond({ defaultAgent: savedDefaultAgent ?? '' });
+      }
+      if (url === '/api/snapshot') {
+        return respond({ goals: [goal], sessions: [], approvals: [], pins: [], unseen: [] });
+      }
+      if (url === '/api/goals/101/detail') {
+        return respond({ goal, sessions: [], batches: [], plans: [], gates: [], tasks: [], notes: [] });
+      }
+      return respond({ ok: true });
+    };
+
+    class TrackingES {
+      constructor(url) { esConnections.push(url); }
+      close() {}
+    }
+
+    const win = { ...shim.win, localStorage: createDomShim().win.localStorage };
+    const root = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root);
+    const store = createStore({ fetchImpl, EventSourceImpl: TrackingES });
+    const destroy = createApp({ root, store, doc: shim.doc, win, defaultLayout: 'study' });
+
+    try {
+      await flush(40);
+
+      // 1. Fresh install enters onboarding before Study loads snapshot or connects SSE
+      const obRoot = root.querySelector('.onboarding-root');
+      assert.ok(obRoot, 'onboarding mounted on needsSetup: true');
+      assert.equal(requests.some((r) => r.url === '/api/snapshot'), false, 'Study snapshot deferred during setup');
+      assert.equal(esConnections.length, 0, 'SSE deferred during setup');
+
+      // Global Study shortcuts do not hijack while onboarding is open
+      win.dispatchEvent(new shim.DomEvent('keydown', { key: 'k', ctrlKey: true }));
+      assert.equal(store.getState().omniOpen, false);
+
+      // Legacy workspace is offered as a recent/detected workspace
+      const recentItems = root.querySelectorAll('.onboarding-recent-item');
+      assert.equal(recentItems.length, 1);
+      assert.ok(recentItems[0].textContent.includes('/legacy/relie-ws'));
+
+      // 2. Switch to Create new and submit workspace creation -> POST /api/setup/workspace
+      root.querySelectorAll('.onboarding-mode-btn').find((b) => b.dataset.mode === 'create').click();
+      const wsInputs = root.querySelectorAll('.onboarding-input');
+      assert.equal(wsInputs[0].value, '/tmp/new-study-ws');
+      wsInputs[1].value = 'My Study';
+      wsInputs[1].dispatchEvent(new shim.DomEvent('input'));
+      const createBtn = root.querySelectorAll('button').find((b) => b.textContent === 'Create workspace & continue');
+      createBtn.click();
+      await flush(40);
+
+      const wsPost = requests.find((r) => r.method === 'POST' && r.url === '/api/setup/workspace');
+      assert.deepEqual(wsPost.body, { mode: 'create', path: '/tmp/new-study-ws', name: 'My Study' });
+
+      // 3. Screen 2 shows login-required mapped to Needs sign-in with remediation hint
+      const agentCards1 = root.querySelectorAll('.onboarding-agent');
+      assert.equal(agentCards1.length, 3);
+      assert.match(agentCards1[1].textContent, /Needs sign-in/);
+      assert.match(agentCards1[1].textContent, /Run `codex login` and retry\./);
+      const finishBtn = root.querySelectorAll('button').find((b) => b.textContent === 'Finish & open Study');
+      assert.equal(finishBtn.disabled, true, 'Finish disabled when no agents are ready');
+
+      // 4. Retry checks /api/setup/agents again and discovers Codex & Claude ready
+      const retryBtn = root.querySelectorAll('button').find((b) => b.textContent === 'Re-check agents');
+      retryBtn.click();
+      await flush(40);
+      assert.equal(agentChecks, 2);
+
+      const codexCard = root.querySelectorAll('.onboarding-agent').find((el) => el.dataset.agent === 'codex');
+      assert.ok(codexCard);
+      assert.match(codexCard.textContent, /\/usr\/local\/bin\/codex/);
+      codexCard.click();
+      await flush(15);
+
+      // 5. Complete setup -> /api/setup/complete + /api/settings + transition into Study
+      finishBtn.click();
+      await flush(50);
+
+      const completeReq = requests.find((r) => r.method === 'POST' && r.url === '/api/setup/complete');
+      assert.deepEqual(completeReq.body, { workspace: '/tmp/new-study-ws', defaultAgent: 'codex', skipped: false });
+      const settingsPatch = requests.find((r) => r.method === 'PATCH' && r.url === '/api/settings');
+      assert.deepEqual(settingsPatch.body, { defaultAgent: 'codex' });
+
+      assert.equal(root.querySelector('.onboarding-root'), null, 'onboarding unmounted after completion');
+      assert.deepEqual(esConnections, ['/api/events'], 'SSE connected after transitioning to Study');
+      assert.ok(requests.some((r) => r.url === '/api/snapshot'), 'Study snapshot loaded after completion');
+      assert.equal(store.getState().defaultAgent, 'codex');
+      assert.equal(store.getState().draft.engine, 'codex');
+      assert.equal(store.getState().selectedGoalId, 101);
+      assert.equal(JSON.parse(win.localStorage.getItem('relie-web-prefs')).defaultAgent, 'codex');
+      assert.equal(JSON.parse(win.localStorage.getItem('relie-web-omnibar')).engine, 'codex');
+    } finally {
+      destroy();
+      root.remove();
+    }
+  });
+
+  it('allows continuing without an agent during setup and bypasses onboarding for returning users with persisted defaultAgent', async () => {
+    const requests = [];
+    const fetchSkip = async (url, init = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url, body });
+      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+
+      if (url === '/api/setup/status') {
+        return respond({ needsSetup: true, reason: 'fresh', suggestedPath: '/tmp/skip-ws' });
+      }
+      if (url === '/api/setup/workspace' && method === 'POST') {
+        return respond({ ok: true, workspace: { path: body.path } });
+      }
+      if (url === '/api/setup/agents') {
+        return respond({
+          agents: [
+            { id: 'claude', installed: false },
+            { id: 'codex', installed: false },
+            { id: 'agy', installed: false },
+          ],
+        });
+      }
+      if (url === '/api/setup/complete' && method === 'POST') {
+        return respond({ ok: true, completed: true, defaultAgent: null });
+      }
+      if (url === '/api/snapshot') {
+        return respond({ goals: [], sessions: [], approvals: [], pins: [], unseen: [] });
+      }
+      return respond({});
+    };
+
+    const win1 = { ...shim.win, localStorage: createDomShim().win.localStorage };
+    const root1 = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root1);
+    const store1 = createStore({ fetchImpl: fetchSkip, EventSourceImpl: class { close() {} } });
+    const destroy1 = createApp({ root: root1, store: store1, doc: shim.doc, win: win1, defaultLayout: 'study' });
+
+    try {
+      await flush(40);
+      root1.querySelectorAll('button').find((b) => b.textContent === 'Create workspace & continue').click();
+      await flush(40);
+      root1.querySelectorAll('button').find((b) => b.textContent === 'Continue without an agent').click();
+      await flush(40);
+
+      const completeCalls = requests.filter((r) => r.method === 'POST' && r.url === '/api/setup/complete');
+      assert.equal(completeCalls.length, 1, 'does not double-post /api/setup/complete on skip');
+      assert.deepEqual(completeCalls[0].body, { workspace: '/tmp/skip-ws', defaultAgent: null, skipped: true });
+      assert.equal(root1.querySelector('.onboarding-root'), null);
+      assert.equal(store1.getState().defaultAgent, null);
+      assert.ok(requests.some((r) => r.url === '/api/snapshot'));
+    } finally {
+      destroy1();
+      root1.remove();
+    }
+
+    // Returning user on a fresh browser session bypasses onboarding and inherits persisted defaultAgent
+    const returningReqs = [];
+    const fetchReturning = async (url) => {
+      returningReqs.push(url);
+      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+      if (url === '/api/setup/status') {
+        return respond({ needsSetup: false, ready: true, reason: 'completed', workspace: '/ws/returning' });
+      }
+      if (url === '/api/settings') {
+        return respond({ defaultAgent: 'agy' });
+      }
+      if (url === '/api/snapshot') {
+        return respond({ goals: [{ id: 5, title: 'Existing Goal', status: 'working' }], sessions: [], approvals: [], pins: [], unseen: [] });
+      }
+      if (url === '/api/goals/5/detail') {
+        return respond({ goal: { id: 5, title: 'Existing Goal', status: 'working' }, sessions: [], batches: [], plans: [], gates: [], tasks: [], notes: [] });
+      }
+      return respond({});
+    };
+
+    const win2 = { ...shim.win, localStorage: createDomShim().win.localStorage };
+    const root2 = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root2);
+    const store2 = createStore({ fetchImpl: fetchReturning, EventSourceImpl: class { close() {} } });
+    const destroy2 = createApp({ root: root2, store: store2, doc: shim.doc, win: win2, defaultLayout: 'study' });
+
+    try {
+      await flush(40);
+      assert.equal(root2.querySelector('.onboarding-root'), null, 'returning user bypasses onboarding');
+      assert.equal(returningReqs.includes('/api/setup/agents'), false, 'returning user does not probe agents on boot');
+      assert.equal(store2.getState().selectedGoalId, 5);
+      assert.equal(store2.getState().defaultAgent, 'agy');
+      assert.equal(store2.getState().draft.engine, 'agy');
+    } finally {
+      destroy2();
+      root2.remove();
+    }
+  });
+
+  it('reopens setup from Config Settings, supports Back to Study dismissal, and persists updated default agent', async () => {
+    const requests = [];
+    let savedDefaultAgent = 'claude';
+    const goal = { id: 70, title: 'Reopen Setup Goal', project: 'relie', status: 'working', kind: 'goal' };
+
+    const fetchImpl = async (url, init = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ method, url, body });
+      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+
+      if (url === '/api/setup/status') {
+        return respond({
+          needsSetup: false,
+          ready: true,
+          workspace: '/ws/active',
+          defaultAgent: savedDefaultAgent,
+        });
+      }
+      if (url === '/api/setup/agents') {
+        return respond({
+          defaultAgent: savedDefaultAgent,
+          agents: [
+            { id: 'claude', ready: true },
+            { id: 'codex', ready: true },
+            { id: 'agy', installed: false },
+          ],
+        });
+      }
+      if (url === '/api/setup/complete' && method === 'POST') {
+        savedDefaultAgent = body.defaultAgent ?? null;
+        return respond({ ok: true, completed: true, defaultAgent: savedDefaultAgent });
+      }
+      if (url === '/api/settings' && method === 'GET') {
+        return respond({ defaultAgent: savedDefaultAgent });
+      }
+      if (url === '/api/settings' && method === 'PATCH') {
+        savedDefaultAgent = body.defaultAgent ?? savedDefaultAgent;
+        return respond({ ok: true, settings: { defaultAgent: savedDefaultAgent } });
+      }
+      if (url === '/api/config' && method === 'GET') {
+        return respond({
+          links: [],
+          projects: [],
+          loops: [],
+          jobs: [],
+          settings: [
+            {
+              key: 'defaultAgent',
+              label: 'Default agent',
+              kind: 'enum',
+              value: savedDefaultAgent,
+              options: ['', 'claude', 'codex', 'agy'],
+              hint: 'default coding agent for Study',
+            },
+          ],
+          notes: [],
+          reminders: [],
+          playbook: [],
+          memories: [],
+          brain: [],
+          plans: [],
+        });
+      }
+      if (url === '/api/config/settings/defaultAgent' && method === 'PATCH') {
+        savedDefaultAgent = body.defaultAgent;
+        return respond({ ok: true, item: { key: 'defaultAgent', value: savedDefaultAgent } });
+      }
+      if (url === '/api/snapshot') {
+        return respond({ goals: [goal], sessions: [], approvals: [], pins: [], unseen: [] });
+      }
+      if (url === '/api/goals/70/detail') {
+        return respond({ goal, sessions: [], batches: [], plans: [], gates: [], tasks: [], notes: [] });
+      }
+      return respond({ ok: true });
+    };
+
+    const win = { ...shim.win, localStorage: createDomShim().win.localStorage };
+    const root = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root);
+    const store = createStore({ fetchImpl, EventSourceImpl: class { close() {} } });
+    const destroy = createApp({ root, store, doc: shim.doc, win, defaultLayout: 'study' });
+
+    try {
+      await flush(40);
+      assert.equal(root.querySelector('.onboarding-root'), null);
+      assert.equal(store.getState().defaultAgent, 'claude');
+
+      // 1. Open Config modal via Ctrl+, -> Settings tab -> edit defaultAgent inline -> syncs main.mjs
+      win.dispatchEvent(new shim.DomEvent('keydown', { key: ',', ctrlKey: true }));
+      await flush(40);
+      assert.ok(shim.doc.body.querySelector('.config-modal'));
+      shim.doc.body.querySelectorAll('.config-sidebar-item').find((el) => el.getAttribute('data-section') === 'settings').click();
+      await flush(15);
+
+      const agentSelect = shim.doc.body.querySelectorAll('select').find((el) => el.getAttribute('data-setting-key') === 'defaultAgent');
+      assert.ok(agentSelect, 'defaultAgent select rendered in Config Settings');
+      agentSelect.value = 'codex';
+      agentSelect.dispatchEvent(new shim.DomEvent('change'));
+      await flush(40);
+      assert.equal(store.getState().defaultAgent, 'codex');
+      assert.equal(store.getState().draft.engine, 'codex');
+
+      // 2. Click Reopen setup in Settings -> Config closes and reopened onboarding opens
+      const reopenBtn = shim.doc.body.querySelector('.config-pane-actions [data-action="reopen-setup"]');
+      assert.ok(reopenBtn, 'Reopen setup button rendered in Settings header');
+      reopenBtn.click();
+      await flush(40);
+
+      assert.equal(shim.doc.body.querySelector('.config-modal'), null, 'config modal closes on reopen setup');
+      const obRoot = root.querySelector('.onboarding-root');
+      assert.ok(obRoot, 'onboarding reopened');
+      assert.ok(obRoot.classList.contains('is-reopened'));
+
+      // Dismiss via Back to Study returns to Study without altering state
+      const backBtn = root.querySelector('.onboarding-close');
+      assert.ok(backBtn && !backBtn.hidden, 'Back to Study button visible when reopened');
+      backBtn.click();
+      await flush(20);
+      assert.equal(root.querySelector('.onboarding-root'), null);
+      assert.equal(store.getState().defaultAgent, 'codex');
+
+      // 3. Reopen again, continue to agents, switch default agent back to claude, and finish
+      win.dispatchEvent(new shim.DomEvent('keydown', { key: ',', ctrlKey: true }));
+      await flush(40);
+      shim.doc.body.querySelectorAll('.config-sidebar-item').find((el) => el.getAttribute('data-section') === 'settings').click();
+      await flush(15);
+      shim.doc.body.querySelector('.config-pane-actions [data-action="reopen-setup"]').click();
+      await flush(40);
+
+      root.querySelectorAll('button').find((b) => b.textContent === 'Continue to agents').click();
+      await flush(40);
+      root.querySelectorAll('.onboarding-agent').find((el) => el.dataset.agent === 'claude').click();
+      await flush(15);
+      root.querySelectorAll('button').find((b) => b.textContent === 'Finish & open Study').click();
+      await flush(40);
+
+      assert.equal(root.querySelector('.onboarding-root'), null);
+      assert.equal(store.getState().defaultAgent, 'claude');
+      assert.equal(store.getState().draft.engine, 'claude');
+      assert.equal(store.getState().selectedGoalId, 70);
+    } finally {
+      destroy();
+      root.remove();
+    }
+  });
+
+  it('forwards ?reopen=1 and ?setup=1 query params to /api/setup/status and boots Study when dismissed', async () => {
+    const requests = [];
+    const esConnections = [];
+    const replaceStates = [];
+    const goal = { id: 88, title: 'Query Reopen Goal', project: 'relie', status: 'working', kind: 'goal' };
+
+    const fetchImpl = async (url) => {
+      requests.push(url);
+      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+      if (url === '/api/setup/status?reopen=1' || url === '/api/setup/status?setup=1') {
+        return respond({
+          needsSetup: true,
+          reopened: true,
+          initialized: true,
+          reason: 'reopened',
+          workspace: '/ws/existing',
+          defaultAgent: 'codex',
+        });
+      }
+      if (url === '/api/settings') {
+        return respond({ defaultAgent: 'codex' });
+      }
+      if (url === '/api/snapshot') {
+        return respond({ goals: [goal], sessions: [], approvals: [], pins: [], unseen: [] });
+      }
+      if (url === '/api/goals/88/detail') {
+        return respond({ goal, sessions: [], batches: [], plans: [], gates: [], tasks: [], notes: [] });
+      }
+      return respond({});
+    };
+
+    class TrackingES {
+      constructor(url) { esConnections.push(url); }
+      close() {}
+    }
+
+    const win1 = {
+      ...shim.win,
+      location: { href: 'http://127.0.0.1:4317/?t=secret&reopen=1', origin: 'http://127.0.0.1:4317', search: '?t=secret&reopen=1', hash: '' },
+      history: { replaceState: (_s, _t, next) => replaceStates.push(next) },
+      localStorage: createDomShim().win.localStorage,
+    };
+    const root1 = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root1);
+    const store1 = createStore({ fetchImpl, EventSourceImpl: TrackingES });
+    const destroy1 = createApp({ root: root1, store: store1, doc: shim.doc, win: win1, defaultLayout: 'study' });
+
+    try {
+      await flush(40);
+      assert.ok(requests.includes('/api/setup/status?reopen=1'), 'forwards reopen=1 without leaking token t');
+      const obRoot = root1.querySelector('.onboarding-root');
+      assert.ok(obRoot && obRoot.classList.contains('is-reopened'));
+      const backBtn = root1.querySelector('.onboarding-close');
+      assert.ok(backBtn && !backBtn.hidden, 'Back to Study available when workspace is initialized');
+      assert.equal(esConnections.length, 0, 'SSE waits while reopened onboarding is open');
+
+      backBtn.click();
+      await flush(40);
+      assert.equal(root1.querySelector('.onboarding-root'), null);
+      assert.deepEqual(esConnections, ['/api/events']);
+      assert.equal(store1.getState().defaultAgent, 'codex');
+      assert.equal(store1.getState().selectedGoalId, 88);
+      assert.equal(replaceStates[0], '/');
+    } finally {
+      destroy1();
+      root1.remove();
+    }
+
+    // Also verify ?setup=1 extracted from location.href when location.search is absent
+    requests.length = 0;
+    const win2 = {
+      ...shim.win,
+      location: { href: 'http://127.0.0.1:4317/?setup=1', origin: 'http://127.0.0.1:4317', hash: '' },
+      history: { replaceState: () => {} },
+      localStorage: createDomShim().win.localStorage,
+    };
+    const root2 = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root2);
+    const store2 = createStore({ fetchImpl, EventSourceImpl: class { close() {} } });
+    const destroy2 = createApp({ root: root2, store: store2, doc: shim.doc, win: win2, defaultLayout: 'study' });
+
+    try {
+      await flush(40);
+      assert.ok(requests.includes('/api/setup/status?setup=1'), 'forwards setup=1 from location.href');
+      assert.ok(root2.querySelector('.onboarding-root.is-reopened'));
+    } finally {
+      destroy2();
+      root2.remove();
     }
   });
 });

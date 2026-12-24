@@ -539,6 +539,7 @@ export function formatResult(result, { json = false } = {}) {
         ? data.workerPermissionMode
         : `inherit (${data.effectiveWorkerPermissionMode})`;
       const lines = [
+        `defaultAgent: ${data.defaultAgent || '(none)'}`,
         `permissionMode: ${data.permissionMode}`,
         `agyPermissionMode: ${agyVal}`,
         `codexPermissionMode: ${codexVal}`,

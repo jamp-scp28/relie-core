@@ -7,6 +7,7 @@ import { openConfirmModal, openModal } from './components/modal.mjs';
 import { describeLoopActivity } from './lib/loop-activity.mjs';
 import { openBatchModal, openGateModal } from './components/batch-modal.mjs';
 import { openConfigModal } from './components/config-modal.mjs';
+import { createOnboarding } from './components/onboarding.mjs';
 import { buildRequest, createOmnibar, loadDraft, saveDraft } from './components/omnibar.mjs';
 import { openPauseReviewModal } from './components/pause-review.mjs';
 import { buildCompletionSources } from './lib/completions.mjs';
@@ -36,8 +37,120 @@ const loadPrefs = (win) => {
   }
 };
 
+function normalizeAgentId(value) {
+  if (typeof value !== 'string') return null;
+  const clean = value.trim().toLowerCase();
+  return clean || null;
+}
+
+function normalizeSetupWorkspace(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    const path = raw.trim();
+    return path ? { path, name: '' } : null;
+  }
+  if (typeof raw === 'object') {
+    const path = String(raw.path ?? raw.workspace ?? raw.dir ?? '').trim();
+    if (!path) return null;
+    const name = String(raw.name ?? raw.label ?? '').trim();
+    return { ...raw, path, name };
+  }
+  return null;
+}
+
+function collectRecentWorkspaces(status) {
+  const out = [];
+  const seen = new Set();
+  const push = (item, fallbackName = '') => {
+    const ws = normalizeSetupWorkspace(item);
+    if (!ws || seen.has(ws.path)) return;
+    seen.add(ws.path);
+    out.push({ ...ws, name: ws.name || fallbackName });
+  };
+  if (Array.isArray(status?.recentWorkspaces)) {
+    for (const item of status.recentWorkspaces) push(item);
+  }
+  if (Array.isArray(status?.workspaces)) {
+    for (const item of status.workspaces) push(item);
+  }
+  if (status?.workspace) push(status.workspace, 'Current workspace');
+  if (status?.legacyWorkspace) push(status.legacyWorkspace, 'Legacy workspace');
+  return out;
+}
+
+function adaptAgentEntry(raw, fallbackId = '') {
+  if (!raw || typeof raw !== 'object') return raw;
+  const rawStatus = String(raw.status ?? '').trim().toLowerCase();
+  let status = raw.status;
+  let installed = raw.installed;
+  let authenticated = raw.authenticated ?? raw.authed;
+
+  if (rawStatus === 'login-required') {
+    status = 'needs_auth';
+    if (installed === undefined) installed = true;
+    if (authenticated === undefined) authenticated = false;
+  } else if (rawStatus === 'unknown') {
+    status = 'error';
+  } else if (rawStatus === 'ready') {
+    if (installed === undefined) installed = true;
+    if (authenticated === undefined) authenticated = true;
+  } else if (rawStatus === 'missing') {
+    if (installed === undefined) installed = false;
+    if (authenticated === undefined) authenticated = false;
+  }
+
+  const id = raw.id ?? raw.engine ?? raw.agent ?? fallbackId;
+  const detail = raw.detail ?? raw.message ?? raw.reason ?? raw.summary;
+  const hint = raw.hint ?? raw.remediation ?? raw.action;
+  const path = raw.path ?? raw.bin ?? (raw.command && /[\\/]/.test(String(raw.command)) ? raw.command : undefined);
+
+  return {
+    ...raw,
+    ...(id ? { id } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(installed !== undefined ? { installed } : {}),
+    ...(authenticated !== undefined ? { authenticated } : {}),
+    ...(detail !== undefined ? { detail } : {}),
+    ...(hint !== undefined ? { hint } : {}),
+    ...(path !== undefined ? { path } : {}),
+  };
+}
+
+function adaptSetupAgentsResponse(res) {
+  if (!res) return res;
+  if (Array.isArray(res)) return res.map((item) => adaptAgentEntry(item));
+  if (typeof res !== 'object' || res.ok === false || res.error) return res;
+  if (Array.isArray(res.agents)) {
+    return { ...res, agents: res.agents.map((item) => adaptAgentEntry(item)) };
+  }
+  if (Array.isArray(res.list)) {
+    return { ...res, agents: res.list.map((item) => adaptAgentEntry(item)) };
+  }
+  if (res.agents && typeof res.agents === 'object') {
+    const mapped = {};
+    for (const [k, v] of Object.entries(res.agents)) {
+      mapped[k] = adaptAgentEntry(v, k);
+    }
+    return { ...res, agents: mapped };
+  }
+  return res;
+}
+
 export function createApp({ root, store = createStore(), doc = globalThis.document, win = globalThis.window } = {}) {
   const prefs = loadPrefs(win);
+  const readSavedDraftEngine = () => {
+    try {
+      const raw = JSON.parse(win?.localStorage?.getItem('relie-web-omnibar') ?? 'null');
+      return normalizeAgentId(raw?.engine);
+    } catch {
+      return null;
+    }
+  };
+  const initialDefaultAgent = normalizeAgentId(prefs.defaultAgent);
+  const initialDraft = loadDraft(win?.localStorage);
+  if (initialDefaultAgent && !readSavedDraftEngine()) {
+    initialDraft.engine = initialDefaultAgent;
+  }
   store.setState({
     studyCompact: Boolean(prefs.studyCompact),
     study: { ...STUDY_DEFAULT },
@@ -55,7 +168,8 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     editingNoteId: null,
     showAllNotes: false,
     savingGoalField: false,
-    draft: loadDraft(win?.localStorage),
+    defaultAgent: initialDefaultAgent,
+    draft: initialDraft,
     omniOpen: false,
     omniSending: false,
     omniError: null,
@@ -77,7 +191,15 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     const st = store.getState();
     win?.localStorage?.setItem(
       'relie-web-prefs',
-      JSON.stringify({ leftMode: st.leftMode, filters: { ...st.filters, query: '' }, collapsed: st.collapsed ?? [], theme: st.theme, rightOpen: st.rightOpen, studyCompact: st.studyCompact }),
+      JSON.stringify({
+        leftMode: st.leftMode,
+        filters: { ...st.filters, query: '' },
+        collapsed: st.collapsed ?? [],
+        theme: st.theme,
+        rightOpen: st.rightOpen,
+        studyCompact: st.studyCompact,
+        defaultAgent: st.defaultAgent ?? null,
+      }),
     );
   };
 
@@ -496,12 +618,21 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       call,
       doc,
       initialSection,
-      onMutate: async () => {
+      onReopenSetup: () => {
+        closeActiveModal();
+        void reopenOnboarding();
+      },
+      onMutate: async (info) => {
+        if (info?.section === 'settings' && info?.id === 'defaultAgent') {
+          const nextVal = info.item?.value ?? info.item?.defaultAgent ?? null;
+          applyDefaultAgent(nextVal, { forceDraft: Boolean(normalizeAgentId(nextVal)) });
+        }
         await Promise.all([
           loadSnapshot(),
           loadLoops(),
           loadCompletionSources(),
           loadGoal(),
+          loadSettings(),
         ]);
       },
       onClose: () => {
@@ -1066,10 +1197,10 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     omni: h('div', { class: 'omni-host' }),
     palette: h('div', { class: 'palette-host' }),
     toast: h('div', { class: 'toast-host' }),
+    onboarding: h('div', { class: 'onboarding-host' }),
   };
 
   const rightPane = h('aside', { class: 'side-out', 'aria-label': 'Outputs and activity' }, regions.rightHead, regions.rightOutputs, regions.rightActivity);
-
 
   const omnibar = createOmnibar(regions.omni, {
     onDraft: (patch) => updateDraft(patch),
@@ -1269,7 +1400,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       },
     },
   });
-  root.replaceChildren(study.root, regions.palette, regions.toast);
+  root.replaceChildren(study.root, regions.palette, regions.toast, regions.onboarding);
   study.composer.appendChild(regions.omni);
 
   // ---------- render loop ----------
@@ -1337,7 +1468,246 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   // ---------- keyboard ----------
   // The composer type before Ctrl+J switched it to a quick chat (restored by Ctrl+K).
   let quickChatFrom = null;
+  let onboarding = null;
+  let studyBooted = false;
+  let destroyed = false;
+
+  const applyDefaultAgent = (agent, { forceDraft = false } = {}) => {
+    const next = normalizeAgentId(agent);
+    const prevDefault = store.getState().defaultAgent ?? null;
+    store.setState({ defaultAgent: next });
+    savePrefs();
+    if (!next) return;
+    const curDraft = store.getState().draft;
+    const savedEngine = readSavedDraftEngine();
+    if (forceDraft || !savedEngine || curDraft.engine === (prevDefault || 'claude')) {
+      if (curDraft.engine !== next) {
+        updateDraft({ engine: next, model: null, effort: null });
+      }
+    }
+  };
+
+  const loadSettings = async () => {
+    try {
+      const settings = await store.fetchJson('/api/settings');
+      if (destroyed || !settings || typeof settings !== 'object') return null;
+      if (Object.prototype.hasOwnProperty.call(settings, 'defaultAgent')) {
+        applyDefaultAgent(settings.defaultAgent);
+      }
+      return settings;
+    } catch {
+      return null;
+    }
+  };
+
+  const closeOnboarding = () => {
+    if (onboarding) {
+      onboarding.destroy?.();
+      onboarding = null;
+    }
+    regions.onboarding.replaceChildren?.();
+  };
+
+  const bootStudy = () => {
+    if (destroyed) return;
+    if (!studyBooted) {
+      studyBooted = true;
+      try {
+        const locUrl = new URL(String(win?.location?.href ?? ''), win?.location?.origin || 'http://127.0.0.1');
+        let changedUrl = false;
+        for (const param of ['t', 'reopen', 'setup']) {
+          if (locUrl.searchParams.has(param)) {
+            locUrl.searchParams.delete(param);
+            changedUrl = true;
+          }
+        }
+        if (changedUrl) {
+          win?.history?.replaceState?.(null, '', `${locUrl.pathname}${locUrl.search}${locUrl.hash}`);
+        }
+      } catch {
+        // ignore in minimal test shims
+      }
+      store.connect('/api/events');
+    }
+    void loadCompletionSources();
+    void loadSettings();
+    void loadSnapshot().then(() => {
+      if (destroyed) return;
+      const hash = win?.location?.hash ?? '';
+      const s = /#s=([^&]+)/.exec(hash);
+      const g = /#g=(\d+)/.exec(hash);
+      if (s) openSession(decodeURIComponent(s[1]));
+      else if (g) selectGoal(Number(g[1]));
+      else {
+        const st = store.getState();
+        const first = goalRows(filterGoals(st.goals, st.filters), st.pins, goalTreeOpts(st)).order[0];
+        if (first) selectGoal(first.id);
+      }
+    });
+  };
+
+  const openOnboarding = ({ status = null, reopened = false, canClose } = {}) => {
+    if (destroyed) return null;
+    closeOnboarding();
+    closeActiveModal();
+    store.setState({ paletteOpen: false, omniOpen: false });
+
+    let workspaceChanged = false;
+    const adaptedAgents = status?.agents ? adaptSetupAgentsResponse(status.agents) : null;
+    const initialWorkspace = normalizeSetupWorkspace(status?.workspace);
+    const initialPath =
+      initialWorkspace?.path ||
+      String(status?.workspacePath ?? status?.staleWorkspace ?? status?.suggestedPath ?? status?.defaultPath ?? '').trim();
+    const initialDefault = normalizeAgentId(
+      status?.defaultAgent ??
+      status?.selectedAgent ??
+      status?.onboarding?.defaultAgent ??
+      store.getState().defaultAgent,
+    );
+
+    const submitWorkspace = async (mode, payload) => {
+      const res = await store.fetchJson('/api/setup/workspace', {
+        method: 'POST',
+        body: JSON.stringify({
+          mode,
+          path: payload.path,
+          ...(payload.name ? { name: payload.name } : {}),
+        }),
+      });
+      workspaceChanged = true;
+      if (res && typeof res === 'object' && res.agents) {
+        return { ...res, agents: adaptSetupAgentsResponse(res.agents)?.agents ?? adaptSetupAgentsResponse(res.agents) };
+      }
+      return res;
+    };
+
+    const fetchAgents = async () => {
+      const res = await store.fetchJson('/api/setup/agents');
+      return adaptSetupAgentsResponse(res);
+    };
+
+    const completeSetup = async (summary) => {
+      const wsPath =
+        typeof summary?.workspace === 'string'
+          ? summary.workspace
+          : summary?.workspace?.path ?? null;
+      const skipped = Boolean(summary?.skipped);
+      const nextAgent = skipped ? null : normalizeAgentId(summary?.defaultAgent ?? summary?.agent);
+      const res = await store.fetchJson('/api/setup/complete', {
+        method: 'POST',
+        body: JSON.stringify({
+          workspace: wsPath,
+          defaultAgent: nextAgent,
+          skipped,
+        }),
+      });
+      if (destroyed) return res;
+
+      const resolvedAgent =
+        res && Object.prototype.hasOwnProperty.call(res, 'defaultAgent')
+          ? normalizeAgentId(res.defaultAgent)
+          : nextAgent;
+      await store.fetchJson('/api/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ defaultAgent: resolvedAgent ?? '' }),
+      }).catch(() => null);
+      if (destroyed) return res;
+
+      applyDefaultAgent(resolvedAgent, { forceDraft: Boolean(resolvedAgent) });
+      closeOnboarding();
+
+      if (!studyBooted) {
+        bootStudy();
+      } else {
+        if (workspaceChanged) {
+          store.setState({ selectedGoalId: null, goalDetail: null, selectedSessionId: null, study: { ...STUDY_DEFAULT } });
+          void loadSnapshot().then(() => {
+            if (destroyed) return;
+            const st = store.getState();
+            const first = goalRows(filterGoals(st.goals, st.filters), st.pins, goalTreeOpts(st)).order[0];
+            if (first) selectGoal(first.id);
+          });
+        } else {
+          void loadSnapshot();
+        }
+        void loadLoops();
+        void loadCompletionSources();
+        void loadSettings();
+        toast(resolvedAgent ? `Setup saved · Default agent: ${resolvedAgent}` : 'Setup saved');
+      }
+      return { ...(res && typeof res === 'object' ? res : {}), completed: true };
+    };
+
+    onboarding = createOnboarding({
+      root: regions.onboarding,
+      doc,
+      win,
+      initialState: {
+        step: status?.step === 'agents' && initialWorkspace ? 'agents' : 'workspace',
+        mode: status?.mode === 'open' || status?.mode === 'create'
+          ? status.mode
+          : initialWorkspace
+            ? 'open'
+            : undefined,
+        workspace: initialWorkspace,
+        workspacePath: initialPath,
+        suggestedPath: String(status?.suggestedPath ?? status?.defaultPath ?? '').trim(),
+        workspaceName: initialWorkspace?.name || '',
+        recentWorkspaces: collectRecentWorkspaces(status),
+        agents: adaptedAgents?.agents ?? adaptedAgents,
+        defaultAgent: initialDefault,
+        reopened: Boolean(reopened || status?.reopened),
+        canClose:
+          typeof canClose === 'boolean'
+            ? canClose
+            : Boolean(
+                status?.canClose ??
+                  ((reopened || status?.reopened) && (studyBooted || status?.initialized === true)),
+              ),
+      },
+      createWorkspace: (payload) => submitWorkspace('create', payload),
+      openWorkspace: (payload) => submitWorkspace('open', payload),
+      browseDirectories: (dirPath) =>
+        store.fetchJson(
+          dirPath ? `/api/setup/browse?path=${encodeURIComponent(dirPath)}` : '/api/setup/browse',
+        ),
+      getAgentStatuses: () => fetchAgents(),
+      retryAgents: () => fetchAgents(),
+      skipAgents: async ({ workspace, agents }) =>
+        completeSetup({ workspace, agents, defaultAgent: null, skipped: true }),
+      finish: (summary) => completeSetup(summary),
+      onClose: () => {
+        closeOnboarding();
+        if (!studyBooted && status?.initialized === true) {
+          const statusDefaultAgent = normalizeAgentId(
+            status?.defaultAgent ?? status?.selectedAgent ?? status?.onboarding?.defaultAgent,
+          );
+          if (statusDefaultAgent) {
+            applyDefaultAgent(statusDefaultAgent);
+          }
+          bootStudy();
+          return;
+        }
+        if (workspaceChanged && studyBooted) {
+          store.setState({ selectedGoalId: null, goalDetail: null, selectedSessionId: null, study: { ...STUDY_DEFAULT } });
+          void loadSnapshot();
+          void loadLoops();
+          void loadCompletionSources();
+          void loadSettings();
+        }
+      },
+    });
+    return onboarding;
+  };
+
+  const reopenOnboarding = async () => {
+    const status = await store.fetchJson('/api/setup/status').catch(() => null);
+    if (destroyed) return null;
+    return openOnboarding({ status: status ?? {}, reopened: true, canClose: true });
+  };
+
   const onKeyDown = (e) => {
+    if (onboarding) return;
     if (e.key === 'Enter' && e.target?.closest?.('button, select')) return;
     if (doc?.querySelector?.('.modal-backdrop')) return;
     const st = store.getState();
@@ -1434,16 +1804,6 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   win?.addEventListener?.('keydown', onKeyDown);
 
   // ---------- live data ----------
-  try {
-    const locUrl = new URL(String(win?.location?.href ?? ''), win?.location?.origin || 'http://127.0.0.1');
-    if (locUrl.searchParams.has('t')) {
-      locUrl.searchParams.delete('t');
-      win?.history?.replaceState?.(null, '', `${locUrl.pathname}${locUrl.search}${locUrl.hash}`);
-    }
-  } catch {
-    // ignore in minimal test shims
-  }
-  store.connect('/api/events');
   let lastGoalActive = null;
   const poll = setInterval(() => {
     const st = store.getState();
@@ -1469,22 +1829,48 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   poll.unref?.();
 
   render();
-  void loadCompletionSources();
-  void loadSnapshot().then(() => {
-    const hash = win?.location?.hash ?? '';
-    const s = /#s=([^&]+)/.exec(hash);
-    const g = /#g=(\d+)/.exec(hash);
-    if (s) openSession(decodeURIComponent(s[1]));
-    else if (g) selectGoal(Number(g[1]));
-    else {
-      const st = store.getState();
-      const first = goalRows(filterGoals(st.goals, st.filters), st.pins, goalTreeOpts(st)).order[0];
-      if (first) selectGoal(first.id);
+  void (async () => {
+    let statusUrl = '/api/setup/status';
+    try {
+      const rawSearch = win?.location?.search;
+      const locSearch =
+        typeof rawSearch === 'string' && rawSearch.length > 0
+          ? rawSearch
+          : new URL(String(win?.location?.href ?? ''), win?.location?.origin || 'http://127.0.0.1').search;
+      const locParams = new URLSearchParams(locSearch);
+      const setupParams = new URLSearchParams();
+      for (const key of ['reopen', 'setup']) {
+        const val = locParams.get(key);
+        if (val !== null) setupParams.set(key, val);
+      }
+      const qs = setupParams.toString();
+      if (qs) statusUrl = `${statusUrl}?${qs}`;
+    } catch {
+      // ignore in minimal test shims
     }
-  });
+    const status = await store.fetchJson(statusUrl).catch(() => null);
+    if (destroyed) return;
+    if (status?.needsSetup === true) {
+      openOnboarding({
+        status,
+        reopened: Boolean(status.reopened),
+        canClose: Boolean(status.canClose ?? (status.reopened && status.initialized === true)),
+      });
+      return;
+    }
+    const statusDefaultAgent = normalizeAgentId(
+      status?.defaultAgent ?? status?.selectedAgent ?? status?.onboarding?.defaultAgent,
+    );
+    if (statusDefaultAgent) {
+      applyDefaultAgent(statusDefaultAgent);
+    }
+    bootStudy();
+  })();
 
   return () => {
+    destroyed = true;
     clearInterval(poll);
+    closeOnboarding();
     unsubscribe();
     closeActiveModal();
     study.destroy();

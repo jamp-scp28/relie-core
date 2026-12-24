@@ -6,9 +6,15 @@ Run AI coding sessions from a local web workspace. **Study** puts the main conve
 
 ## Open Study
 
-You need **Node.js 22.13 or newer** and a Relie workspace with an initialized `relie.db`. You can use an existing [Relie Desktop](https://github.com/jamp-scp28/relie) workspace. Desktop can stay closed while the standalone runner handles sessions.
+You need **Node.js 22.13 or newer**. On a fresh machine without a workspace (or when `--setup` / `RELIE_SETUP=1` is passed), `relie-web` starts an authenticated two-screen setup wizard before opening SQLite or starting the worker—letting you create a Desktop-compatible `relie.db` or open an existing workspace, probe `claude` / `codex` / `agy` readiness, and pick a default Study agent. The chosen workspace is saved in `~/.relie-core/onboarding.json` and `defaultAgent` in `<workspace>/settings.json`; you can reopen setup anytime from **Config → Settings → Reopen setup** or `--setup`.
 
-From the repository root, replace the example path with your workspace folder and run
+From the repository root, run:
+
+```sh
+node bin/relie-web.mjs
+```
+
+You can also point directly to an existing workspace (including a [Relie Desktop](https://github.com/jamp-scp28/relie) workspace; Desktop can stay closed while the standalone runner handles sessions):
 
 ```sh
 node bin/relie-web.mjs --workspace "/path/to/workspace"

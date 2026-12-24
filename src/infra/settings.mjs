@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
+import { normalizeEngineId } from '../domain/engines.mjs';
 
 /**
  * Default permission mode when neither the session nor workspace settings specify one.
@@ -48,6 +49,27 @@ export const WORKER_PERMISSION_MODES = Object.freeze([
   'acceptEdits',
   'plan',
 ]);
+
+export const DEFAULT_AGENT_OPTIONS = Object.freeze([
+  '',
+  'claude',
+  'codex',
+  'agy',
+]);
+
+/**
+ * Normalizes the Study default agent setting (`''` for none, or `claude|codex|agy`).
+ */
+export function normalizeDefaultAgent(value) {
+  if (value === null || value === undefined) return '';
+  const raw = String(value).trim();
+  if (!raw || raw.toLowerCase() === 'none' || raw.toLowerCase() === 'default') return '';
+  const normalized = normalizeEngineId(raw);
+  if (DEFAULT_AGENT_OPTIONS.includes(normalized)) return normalized;
+  throw new Error(
+    `Invalid default agent "${raw}". Expected one of: none, ${DEFAULT_AGENT_OPTIONS.filter(Boolean).join(', ')}`,
+  );
+}
 
 /**
  * Returns true if the given permission mode string means bypass / skip-permissions mode.
@@ -397,7 +419,12 @@ export function getConfigurableSettings(workspace) {
       ? raw.workerPermissionMode.trim()
       : '';
   const effectiveWorkerPermissionMode = resolveUnattendedClaudePermissionMode(workspace);
+  const defaultAgent =
+    typeof raw.defaultAgent === 'string' && DEFAULT_AGENT_OPTIONS.includes(normalizeEngineId(raw.defaultAgent))
+      ? normalizeEngineId(raw.defaultAgent)
+      : '';
   return {
+    defaultAgent,
     permissionMode,
     agyPermissionMode,
     codexPermissionMode,
@@ -425,6 +452,17 @@ export function buildSettingsItems(workspace) {
   const s = getConfigurableSettings(workspace);
   const secrets = readProviderSecrets(workspace);
   return [
+    {
+      key: 'defaultAgent',
+      label: 'Default agent',
+      kind: 'enum',
+      value: s.defaultAgent,
+      options: DEFAULT_AGENT_OPTIONS,
+      emptyLabel: 'none',
+      hint: s.defaultAgent
+        ? `default coding agent for Study (${s.defaultAgent})`
+        : 'default coding agent for Study (none selected)',
+    },
     {
       key: 'permissionMode',
       label: 'Permission mode',

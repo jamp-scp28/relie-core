@@ -1,6 +1,6 @@
 # Automation and configuration
 
-Run commands from the repository root using `node bin/relie.mjs`. The examples below use the shorter `relie` command available after `npm link`. Pass `--workspace <path>` or set `RELIE_WORKSPACE` to the folder containing your database.
+Run commands from the repository root using `node bin/relie.mjs`. The examples below use the shorter `relie` command available after `npm link`. `relie` locates `relie.db` via `--db <path>`, `--workspace <path>`, `RELIE_WORKSPACE`, walking up from the current directory, saved onboarding in `~/.relie-core/onboarding.json`, or legacy `<home>/source/relie-workspace`. Pass `--setup` to `node bin/relie-web.mjs` to reopen Study onboarding.
 
 For agent sessions, install and authenticate the corresponding engine. Use `RELIE_CODEX_BIN` or `RELIE_AGY_BIN` if automatic discovery fails. For DeepSeek or a custom endpoint, configure the provider in Study and run `relie acp install` for the optional transport. PR workflows also need an authenticated `gh`.
 
@@ -49,6 +49,8 @@ Run `relie --help` for the full command list.
 | `RELIE_WORKSPACE` | Workspace folder containing `relie.db` |
 | `RELIE_NO_AUTO_INSTALL=1` | Never auto-install `acp/` dependencies |
 | `RELIE_WEB_PORT`, `RELIE_WEB_TOKEN` | Port and auth token for `relie-web` |
+| `RELIE_SETUP` | Force `relie-web` to open onboarding setup (`1`/`true`/`yes`) |
+| `RELIE_ONBOARDING_PATH` | Override `~/.relie-core/onboarding.json` location |
 | `RELIE_AGY_BIN` | Path of the `agy` binary |
 | `RELIE_CODEX_BIN` | Path of the `codex` binary (auto-discovered from `PATH`, `~/.codex/config.toml`, or WindowsApps MSIX if unset) |
 | `RELIE_ACP=1`, `RELIE_CLAUDE_ACP_ENTRY` | Force the ACP transport / point to a custom Claude ACP entry |

@@ -1537,4 +1537,93 @@ describe('config modal: brain portable export and import', () => {
 
     modal.close();
   });
+
+  it('renders Reopen setup action only in Settings, supports defaultAgent setting, and invokes onReopenSetup', async () => {
+    const doc = createMockDocument();
+    const state = {
+      ...sampleConfigData(),
+      settings: [
+        ...sampleConfigData().settings,
+        {
+          key: 'defaultAgent',
+          label: 'Default agent',
+          kind: 'enum',
+          value: 'claude',
+          options: ['', 'claude', 'codex', 'agy'],
+          hint: 'default coding agent',
+        },
+      ],
+    };
+    const calls = [];
+    const reopenEvents = [];
+
+    // 1. Without onReopenSetup: button is present in Settings and disabled
+    const readOnlySetupModal = openConfigModal({
+      doc,
+      initialSection: 'settings',
+      fetchJson: async () => structuredClone(state),
+    });
+    await readOnlySetupModal.ready;
+    const disabledReopenBtn = findOne(
+      readOnlySetupModal.elements.paneHeader,
+      (n) => n.getAttribute('data-action') === 'reopen-setup',
+    );
+    assert.ok(disabledReopenBtn, 'reopen-setup button renders in Settings');
+    assert.equal(disabledReopenBtn.disabled, true);
+    readOnlySetupModal.selectSection('links');
+    assert.equal(
+      findOne(readOnlySetupModal.elements.paneHeader, (n) => n.getAttribute('data-action') === 'reopen-setup'),
+      null,
+      'reopen-setup button does not render outside Settings',
+    );
+    readOnlySetupModal.close();
+
+    // 2. With onReopenSetup: edits defaultAgent and triggers reopen callback + closes modal
+    const modal = openConfigModal({
+      doc,
+      initialSection: 'settings',
+      fetchJson: async () => structuredClone(state),
+      call: async (path, body, method = 'POST') => {
+        calls.push({ method, path, body });
+        if (path === '/api/config/settings/defaultAgent') {
+          const item = state.settings.find((s) => s.key === 'defaultAgent');
+          item.value = body.defaultAgent;
+          return { ok: true, item };
+        }
+        return { ok: true };
+      },
+      onReopenSetup: (info) => {
+        reopenEvents.push(info);
+      },
+    });
+    await modal.ready;
+
+    const agentSelect = findOne(
+      modal.elements.paneBody,
+      (n) => n.tagName === 'SELECT' && n.getAttribute('data-setting-key') === 'defaultAgent',
+    );
+    assert.ok(agentSelect, 'defaultAgent enum select renders');
+    agentSelect.value = 'codex';
+    agentSelect.dispatch('change');
+    await flush();
+    assert.deepEqual(calls[0], {
+      method: 'PATCH',
+      path: '/api/config/settings/defaultAgent',
+      body: { defaultAgent: 'codex' },
+    });
+
+    const reopenBtn = findOne(
+      modal.elements.paneHeader,
+      (n) => n.getAttribute('data-action') === 'reopen-setup',
+    );
+    assert.ok(reopenBtn);
+    assert.equal(reopenBtn.disabled, false);
+    reopenBtn.click();
+    await flush();
+
+    assert.equal(reopenEvents.length, 1);
+    assert.equal(reopenEvents[0].section, 'settings');
+    assert.equal(modal.isClosed(), true, 'config modal closes after reopening setup');
+    assert.equal(doc.body.childNodes.length, 0);
+  });
 });

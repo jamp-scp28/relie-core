@@ -54,7 +54,8 @@ Commands:
 
   settings
     show
-    set [--permission-mode <auto|acceptEdits|bypassPermissions|plan>]
+    set [--default-agent <none|claude|codex|agy>]
+        [--permission-mode <auto|acceptEdits|bypassPermissions|plan>]
         [--agy-permission-mode <inherit|auto|acceptEdits|bypassPermissions|plan>]
         [--codex-permission-mode <inherit|auto|acceptEdits|bypassPermissions|plan>]
         [--worker-permission-mode <inherit|auto|acceptEdits|plan>]
@@ -128,8 +129,8 @@ Subcommands:
 
 Subcommands:
   show
-      Show workspace runner settings (permissionMode, agyPermissionMode, codexPermissionMode, workerPermissionMode, models).
-  set [--permission-mode <mode>] [--agy-permission-mode <mode|inherit>]
+      Show workspace runner settings (defaultAgent, permissionMode, agyPermissionMode, codexPermissionMode, workerPermissionMode, models).
+  set [--default-agent <none|claude|codex|agy>] [--permission-mode <mode>] [--agy-permission-mode <mode|inherit>]
       [--codex-permission-mode <mode|inherit>] [--worker-permission-mode <mode|inherit>]
       [--claude-model <model>] [--agy-model <model>] [--codex-model <model>]
       [--codex-reasoning-effort <default|low|medium|high|xhigh>]
@@ -176,6 +177,7 @@ const VALUE_FLAGS = new Set([
   'priority',
   'text',
   'title',
+  'default-agent',
   'permission-mode',
   'agy-permission-mode',
   'codex-permission-mode',
@@ -582,6 +584,7 @@ function parseCommandArgs(command, subcommand, rest, flags) {
     }
 
     case 'settings:set': {
+      const defaultAgent = flags['default-agent'];
       const permissionMode = flags['permission-mode'];
       const agyPermissionMode = flags['agy-permission-mode'];
       const codexPermissionMode = flags['codex-permission-mode'];
@@ -591,6 +594,7 @@ function parseCommandArgs(command, subcommand, rest, flags) {
       const codexModel = flags['codex-model'];
       const codexReasoningEffort = flags['codex-reasoning-effort'];
       if (
+        defaultAgent === undefined &&
         permissionMode === undefined &&
         agyPermissionMode === undefined &&
         codexPermissionMode === undefined &&
@@ -601,11 +605,12 @@ function parseCommandArgs(command, subcommand, rest, flags) {
         codexReasoningEffort === undefined
       ) {
         throw new Error(
-          'Usage: relie settings set [--permission-mode <mode>] [--agy-permission-mode <mode|inherit>] [--codex-permission-mode <mode|inherit>] [--worker-permission-mode <mode|inherit>] [--claude-model <model>] [--agy-model <model>] [--codex-model <model>] [--codex-reasoning-effort <default|low|medium|high|xhigh>]',
+          'Usage: relie settings set [--default-agent <none|claude|codex|agy>] [--permission-mode <mode>] [--agy-permission-mode <mode|inherit>] [--codex-permission-mode <mode|inherit>] [--worker-permission-mode <mode|inherit>] [--claude-model <model>] [--agy-model <model>] [--codex-model <model>] [--codex-reasoning-effort <default|low|medium|high|xhigh>]',
         );
       }
       return {
         options: {
+          defaultAgent,
           permissionMode,
           agyPermissionMode,
           codexPermissionMode,

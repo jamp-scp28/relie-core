@@ -34,6 +34,7 @@ import {
   getConfigurableSettings,
   isBypassPermissionMode,
   normalizeCodexReasoningEffort,
+  normalizeDefaultAgent,
   normalizePermissionMode,
   readWorkspacePermissionMode,
   resolveUnattendedClaudePermissionMode,
@@ -728,6 +729,7 @@ export function createStandaloneApi({
 
   const initialSettings = getConfigurableSettings(workspace);
   const settings = {
+    defaultAgent: initialSettings.defaultAgent,
     claudeModel: initialSettings.claudeModel,
     agyModel: initialSettings.agyModel,
     codexModel: initialSettings.codexModel,
@@ -1175,6 +1177,15 @@ export function createStandaloneApi({
     patchSettings: async (patch = {}) => {
       if (patch && typeof patch === 'object') {
         const toPersist = {};
+        if (patch.defaultAgent !== undefined) {
+          try {
+            const normalized = normalizeDefaultAgent(patch.defaultAgent);
+            settings.defaultAgent = normalized;
+            toPersist.defaultAgent = normalized;
+          } catch (err) {
+            throw new RelieApiError(err.message, 400);
+          }
+        }
         if (typeof patch.claudeModel === 'string') {
           settings.claudeModel = patch.claudeModel;
           toPersist.claudeModel = patch.claudeModel;

@@ -10,6 +10,7 @@ import { listTasks, addTask, updateTask, deleteTask } from '../../infra/db/tasks
 import {
   getConfigurableSettings,
   normalizeCodexReasoningEffort,
+  normalizeDefaultAgent,
   normalizePermissionMode,
   writeWorkspaceSettings,
 } from '../../infra/settings.mjs';
@@ -622,6 +623,9 @@ function runSettingsCommand(subcommand, parsed, ctx) {
 
     case 'set': {
       const patch = {};
+      if (options.defaultAgent !== undefined) {
+        patch.defaultAgent = normalizeDefaultAgent(options.defaultAgent);
+      }
       if (options.permissionMode !== undefined) {
         patch.permissionMode = normalizePermissionMode(options.permissionMode);
       }
