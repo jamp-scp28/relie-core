@@ -11,6 +11,21 @@ function stripCodeFences(raw) {
   return fenceMatch ? fenceMatch[1].trim() : trimmed;
 }
 
+export const QUESTION_KINDS = ['single_choice', 'multi_choice', 'confirm', 'short_text'];
+
+/** Validate a literal answer or default against normalized options. */
+export function validQuestionValue({ kind, options }, value) {
+  switch (kind) {
+    case 'single_choice': return options.includes(value);
+    case 'multi_choice':
+      return Array.isArray(value) && value.length > 0 && value.length <= options.length &&
+        new Set(value).size === value.length && value.every(item => options.includes(item));
+    case 'confirm': return typeof value === 'boolean';
+    case 'short_text': return typeof value === 'string' && !!value.trim() && value.length <= 500;
+    default: return false;
+  }
+}
+
 function normalizeQuestion(raw, idx) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const text = typeof raw.text === 'string' ? raw.text.trim() : '';
@@ -23,35 +38,33 @@ function normalizeQuestion(raw, idx) {
         ? String(raw.id)
         : `q${idx + 1}`;
 
-  const options = Array.isArray(raw.options)
-    ? raw.options
-        .map((opt) => {
-          if (typeof opt === 'string') return opt.trim();
-          if (opt && typeof opt === 'object') {
-            const label = opt.label ?? opt.text ?? opt.value;
-            return typeof label === 'string' ? label.trim() : '';
-          }
-          return '';
-        })
-        .filter(Boolean)
-    : [];
+  const clean = (v) => (typeof v === 'string' ? v.trim() : '');
+  const options = [];
+  const descriptions = [];
+  const flagged = [];
+  for (const opt of Array.isArray(raw.options) ? raw.options : []) {
+    const label = clean(typeof opt === 'string' ? opt : opt?.label ?? opt?.text ?? opt?.value);
+    if (!label) continue;
+    options.push(label);
+    descriptions.push(clean(opt.description ?? opt.hint));
+    if (opt.recommended === true || opt.suggested === true) flagged.push(label);
+  }
 
   const allowOther = typeof raw.allowOther === 'boolean' ? raw.allowOther : true;
   const out = { id, text, options, allowOther };
-
-  // Optional extras for richer UIs; only present when the agent sent them, so the plain shape is unchanged.
-  const clean = (v) => (typeof v === 'string' ? v.trim() : '');
-  const descriptions = Array.isArray(raw.options)
-    ? raw.options
-        .filter((opt) => (typeof opt === 'string' ? opt.trim() : opt && typeof opt === 'object' && clean(opt.label ?? opt.text ?? opt.value)))
-        .map((opt) => (opt && typeof opt === 'object' ? clean(opt.description ?? opt.hint) : ''))
-    : [];
   if (descriptions.some(Boolean)) out.optionDescriptions = descriptions;
-  const flagged = Array.isArray(raw.options)
-    ? raw.options.find((opt) => opt && typeof opt === 'object' && (opt.recommended === true || opt.suggested === true))
-    : null;
-  const recommended = clean(raw.recommended ?? raw.suggested) || (flagged ? clean(flagged.label ?? flagged.text ?? flagged.value) : '');
-  if (recommended && options.includes(recommended)) out.recommended = recommended;
+  // Keep the legacy shape and only infer a type for validating optional extras.
+  if (QUESTION_KINDS.includes(raw.kind)) out.kind = raw.kind;
+  const kind = out.kind ?? 'single_choice';
+  let suggestion = raw.recommended ?? raw.suggested;
+  if (kind === 'single_choice') suggestion = clean(suggestion) || flagged[0];
+  if (kind === 'multi_choice') suggestion ??= flagged;
+  if (validQuestionValue({ kind, options }, suggestion)) out.recommended = suggestion;
+  if (validQuestionValue({ kind, options }, raw.default)) out.default = raw.default;
+  for (const key of ['impact', 'target_id']) {
+    if (clean(raw[key])) out[key] = clean(raw[key]);
+  }
+  if (typeof raw.requires_consent === 'boolean') out.requires_consent = raw.requires_consent;
   const hint = clean(raw.hint);
   if (hint) out.hint = hint;
 
@@ -62,10 +75,7 @@ function normalizeQuestion(raw, idx) {
  * Parses the last `<loop-questions>...</loop-questions>` JSON block from `text`.
  * Tolerates markdown code fences inside the block; returns `null` when missing or invalid.
  * @param {string | null | undefined} text
- * @returns {{
- *   summary: string,
- *   questions: Array<{ id: string, text: string, options: string[], allowOther: boolean }>
- * } | null}
+ * @returns {{summary: string, questions: NonNullable<ReturnType<typeof normalizeQuestion>>[]} | null}
  */
 export function parseLoopQuestions(text) {
   if (typeof text !== 'string' || !text.trim()) return null;

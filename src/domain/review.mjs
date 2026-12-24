@@ -1,0 +1,234 @@
+import { QUESTION_KINDS, validQuestionValue } from './loop-questions.mjs';
+
+function check(condition, field) {
+  if (!condition) throw new TypeError(`Invalid review ${field}`);
+}
+
+function record(value, field, keys) {
+  check(value && typeof value === 'object' && !Array.isArray(value), field);
+  if (keys) {
+    for (const key of Object.keys(value)) check(keys.includes(key), `${field}.${key}`);
+  }
+}
+
+function text(value, field, max = 240) {
+  check(typeof value === 'string' && value.length <= max && value.trim(), field);
+}
+
+function list(value, field, max, min = 0) {
+  check(Array.isArray(value) && value.length >= min && value.length <= max, field);
+  return value;
+}
+
+function id(value, field, seen) {
+  check(typeof value === 'string' && /^[a-zA-Z0-9][\w.:-]{0,79}$/.test(value) &&
+    !Object.hasOwn(Object.prototype, value), field);
+  if (seen) {
+    check(!seen.has(value), `duplicate ${field}`);
+    seen.add(value);
+  }
+}
+
+function optionalFlag(obj, key) {
+  if (Object.hasOwn(obj, key)) check(typeof obj[key] === 'boolean', key);
+}
+
+const targetFields = ['target_id', 'detail', 'evidence', 'assumption'];
+const blockFields = new Map([
+  ['comparison', ['criteria', 'options', 'recommended']],
+  ['flow', ['nodes', 'edges']],
+  ['diff', ['before', 'after']],
+  ['metrics', ['items']],
+  ['bullets', ['items']],
+]);
+
+function target(obj, targets) {
+  id(obj.target_id, 'target_id', targets);
+  for (const key of ['detail', 'evidence', 'assumption']) {
+    if (Object.hasOwn(obj, key)) text(obj[key], key, 500);
+  }
+}
+
+function validateComparison(block, targets) {
+  const criteria = list(block.criteria, 'criteria', 6, 1);
+  for (const name of criteria) text(name, 'criterion', 80);
+  const ids = new Set();
+  for (const option of list(block.options, 'comparison options', 6, 2)) {
+    record(option, 'option', [...targetFields, 'id', 'label', 'values']);
+    id(option.id, 'option id', ids);
+    text(option.label, 'option label', 100);
+    if ('target_id' in option) target(option, targets);
+    for (const cell of list(option.values, 'values', criteria.length, criteria.length)) {
+      if (typeof cell === 'string') text(cell, 'cell');
+      else {
+        record(cell, 'cell', [...targetFields, 'value']);
+        target(cell, targets);
+        text(cell.value, 'cell value');
+      }
+    }
+  }
+  if ('recommended' in block) check(ids.has(block.recommended), 'comparison recommendation');
+}
+
+function validateBlock(block, targets) {
+  const fields = blockFields.get(block?.kind);
+  check(fields, 'block kind');
+  record(block, 'block', [...targetFields, 'kind', 'title', ...fields]);
+  target(block, targets);
+  if ('title' in block) text(block.title, 'title', 120);
+  switch (block.kind) {
+    case 'comparison':
+      validateComparison(block, targets);
+      break;
+    case 'flow': {
+      const nodes = new Set();
+      for (const node of list(block.nodes, 'nodes', 12, 1)) {
+        record(node, 'node', [...targetFields, 'label']);
+        target(node, targets);
+        nodes.add(node.target_id);
+        text(node.label, 'node label');
+      }
+      for (const edge of list(block.edges === undefined ? [] : block.edges, 'edges', 20)) {
+        record(edge, 'edge', ['from', 'to', 'label']);
+        check(nodes.has(edge.from) && nodes.has(edge.to), 'edge endpoint');
+        if ('label' in edge) text(edge.label, 'edge label');
+      }
+      break;
+    }
+    case 'diff':
+      text(block.before, 'before', 800);
+      text(block.after, 'after', 800);
+      break;
+    case 'metrics':
+      for (const metric of list(block.items, 'metrics', 6, 1)) {
+        record(metric, 'metric', [...targetFields, 'label', 'value']);
+        if ('target_id' in metric) target(metric, targets);
+        text(metric.label, 'metric label', 100);
+        if (!Number.isFinite(metric.value)) text(metric.value, 'metric value', 100);
+      }
+      break;
+    case 'bullets':
+      for (const bullet of list(block.items, 'bullets', 4, 1)) text(bullet, 'bullet');
+      break;
+  }
+}
+
+function validateQuestion(q, targets, ids) {
+  record(q, 'question', ['id', 'target_id', 'kind', 'text', 'impact', 'options',
+    'recommended', 'default', 'allowOther', 'requires_consent']);
+  id(q.id, 'question id', ids);
+  check(targets.has(q.target_id), 'question target_id');
+  check(QUESTION_KINDS.includes(q.kind), 'question kind');
+  text(q.text, 'question text');
+  text(q.impact, 'impact');
+  optionalFlag(q, 'allowOther');
+  optionalFlag(q, 'requires_consent');
+  if (q.kind === 'single_choice' || q.kind === 'multi_choice') {
+    for (const label of list(q.options, 'options', 8, 1)) text(label, 'option', 100);
+    check(new Set(q.options).size === q.options.length, 'duplicate option');
+  } else if ('options' in q) list(q.options, 'options', 0);
+  for (const key of ['default', 'recommended']) {
+    if (key in q) check(validQuestionValue(q, q[key]), key);
+  }
+}
+
+function validateNotes(notes, targets) {
+  for (const note of list(notes, 'notes', 12)) {
+    record(note, 'note', ['target_id', 'text']);
+    check(targets.has(note.target_id), 'note target_id');
+    text(note.text, 'note text', 500);
+  }
+}
+
+function reviewTargets(review) {
+  record(review, 'artifact', ['v', 'id', 'rev', 'provenance', 'thesis', 'blocks', 'risks', 'disclosures', 'questions', 'notes']);
+  check(review.v === 1, 'version');
+  id(review.id, 'id');
+  check(Number.isSafeInteger(review.rev) && review.rev > 0, 'rev');
+  text(review.thesis, 'thesis', 480);
+  check(review.thesis.split(/\r\n?|\n/).length <= 3, 'thesis lines');
+  if ('provenance' in review) text(review.provenance, 'provenance');
+
+  const targets = new Set();
+  for (const block of list(review.blocks, 'blocks', 2, 1)) validateBlock(block, targets);
+  const { risks = [], disclosures = [], questions = [], notes = [] } = review;
+  for (const risk of list(risks, 'risks', 6)) {
+    record(risk, 'risk', [...targetFields, 'severity', 'text', 'requires_consent']);
+    target(risk, targets);
+    check(['low', 'medium', 'high', 'critical'].includes(risk.severity), 'severity');
+    optionalFlag(risk, 'requires_consent');
+    text(risk.text, 'risk text');
+  }
+  for (const section of list(disclosures, 'disclosures', 8)) {
+    record(section, 'disclosure', ['target_id', 'title', 'summary']);
+    target(section, targets);
+    text(section.title, 'disclosure title', 120);
+    text(section.summary, 'summary');
+    check(!/[\r\n]/.test(section.summary), 'summary lines');
+  }
+  const ids = new Set();
+  for (const q of list(questions, 'questions', 3)) validateQuestion(q, targets, ids);
+  validateNotes(notes, targets);
+  check(JSON.stringify(review).length <= 16384, 'size');
+  return targets;
+}
+
+/** Return the checked v1 JSON object or throw TypeError. Never repair IDs. */
+export function validateReview(review) {
+  reviewTargets(review);
+  return review;
+}
+
+/** Parse only the latest review. Leave malformed or streaming text to Markdown. */
+export function parseReview(text) {
+  if (typeof text !== 'string') return null;
+  const start = text.lastIndexOf('<review>');
+  if (start < 0) return null;
+  const end = text.indexOf('</review>', start);
+  if (end < 0 || end - start > 32768) return null;
+  const inner = text.slice(start + '<review>'.length, end).trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(inner);
+  try {
+    return validateReview(JSON.parse(fenced?.[1] ?? inner));
+  } catch {
+    return null;
+  }
+}
+
+/** Validate a minimal submission against the server's current artifact. */
+export function validateReviewDelta(review, delta) {
+  const targets = reviewTargets(review);
+  record(delta, 'delta', ['artifact_id', 'rev', 'answers', 'accept_defaults', 'notes', 'override']);
+  check(delta.artifact_id === review.id && delta.rev === review.rev, 'stale artifact_id or rev');
+  optionalFlag(delta, 'accept_defaults');
+  const { answers = {}, notes = [] } = delta;
+  record(answers, 'answers');
+  const questions = new Map((review.questions ?? []).map(q => [q.id, q]));
+  for (const [key, value] of Object.entries(answers)) {
+    const q = questions.get(key);
+    check(q, 'answer id');
+    if (q.allowOther && q.options?.length && value && typeof value === 'object' && !Array.isArray(value)) {
+      record(value, 'custom answer', ['other']);
+      text(value.other, 'other', 500);
+    } else {
+      check(validQuestionValue(q, value), 'answer');
+    }
+  }
+  if (delta.accept_defaults) {
+    check(questions.size > 0, 'defaults without questions');
+    const consent = (review.risks ?? []).filter(r => r.requires_consent);
+    for (const risk of consent) {
+      check([...questions.values()].some(q => q.target_id === risk.target_id && Object.hasOwn(answers, q.id)),
+        'missing explicit risk consent answer');
+    }
+    for (const q of questions.values()) {
+      if (Object.hasOwn(answers, q.id)) continue;
+      check(!q.requires_consent && !consent.some(r => r.target_id === q.target_id), 'explicit consent required');
+      check('default' in q || 'recommended' in q, 'missing default');
+    }
+  }
+  validateNotes(notes, targets);
+  if ('override' in delta) text(delta.override, 'override', 1000);
+  check(delta.accept_defaults || Object.keys(answers).length || notes.length || delta.override, 'empty delta');
+  return delta;
+}

@@ -107,6 +107,28 @@ describe('domain/loop-questions', () => {
       });
     });
 
+    it('keeps typed fields without imposing review budgets on loops', () => {
+      const questions = [
+        { text: 'Pick', kind: 'single_choice', options: [{ label: 'A', suggested: true, hint: 'Fast' }], impact: ' Speed ', target_id: 'path' },
+        { text: 'Select', kind: 'multi_choice', options: ['A', 'B'], recommended: ['B'], default: ['A'] },
+        { text: 'Proceed?', kind: 'confirm', default: false, requires_consent: true },
+        { text: 'When?', kind: 'short_text', recommended: 'Later' },
+      ];
+      const parsed = parseLoopQuestions('<loop-questions>' + JSON.stringify({ questions }) + '</loop-questions>');
+      assert.deepEqual(parsed.questions, [
+        { id: 'q1', text: 'Pick', kind: 'single_choice', options: ['A'], allowOther: true,
+          recommended: 'A', optionDescriptions: ['Fast'], impact: 'Speed', target_id: 'path' },
+        ...questions.slice(1).map((q, i) => ({ id: 'q' + (i + 2), options: [], allowOther: true, ...q })),
+      ]);
+      assert.equal(formatQuestionAnswers(parsed, { q2: ['A', 'B'], q3: false }), 'Q2 Select: A, B\nQ3 Proceed?: false');
+    });
+
+    it('drops bad typed defaults without losing a loop pause', () => {
+      const questions = [{ text: 'Select', kind: 'multi_choice', options: ['A'], default: ['X'], recommended: 'A' }];
+      const parsed = parseLoopQuestions('<loop-questions>' + JSON.stringify({ questions }) + '</loop-questions>');
+      assert.deepEqual(parsed.questions, [{ id: 'q1', text: 'Select', kind: 'multi_choice', options: ['A'], allowOther: true }]);
+    });
+
     it('returns null for missing, malformed, or invalid blocks', () => {
       const cases = [
         null,
