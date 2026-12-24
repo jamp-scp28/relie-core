@@ -5,6 +5,7 @@ import { join } from 'node:path';
 
 import {
   CONFIG_SECTIONS,
+  SETTINGS_REOPEN_SETUP_ACTION,
   formatBrainExportNotice,
   formatBrainImportNotice,
   formatDistillNotice,
@@ -55,12 +56,14 @@ describe('web/public/lib/config-sections.mjs', () => {
       assert.equal(byId.plans.canEdit, false);
       assert.equal(byId.plans.canDelete, false);
 
-      // Settings are edit-only (and toggleable for enums)
+      // Settings are edit-only (and toggleable for enums) with reopen setup action
       assert.equal(byId.settings.readOnly, false);
       assert.equal(byId.settings.canAdd, false);
       assert.equal(byId.settings.canEdit, true);
       assert.equal(byId.settings.canDelete, false);
       assert.equal(byId.settings.canToggle, true);
+      assert.equal(byId.settings.canReopenSetup, true);
+      assert.equal(SETTINGS_REOPEN_SETUP_ACTION.id, 'reopen-setup');
 
       // Playbook supports retire
       assert.equal(byId.playbook.canRetire, true);

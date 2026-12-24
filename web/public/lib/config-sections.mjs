@@ -87,13 +87,14 @@ export const CONFIG_SECTIONS = Object.freeze([
     id: 'settings',
     label: 'Settings',
     singular: 'Setting',
-    description: 'Workspace defaults for permission modes, models, ACP, and provider keys.',
+    description: 'Workspace defaults for agents, permission modes, models, ACP, setup, and provider keys.',
     emptyText: 'No settings available.',
     canAdd: false,
     canEdit: true,
     canDelete: false,
     readOnly: false,
     canToggle: true,
+    canReopenSetup: true,
     canEvaluate: false,
   }),
   Object.freeze({
@@ -176,6 +177,12 @@ export const CONFIG_SECTIONS = Object.freeze([
   }),
 ]);
 
+export const SETTINGS_REOPEN_SETUP_ACTION = Object.freeze({
+  id: 'reopen-setup',
+  label: 'Reopen setup',
+  title: 'Reopen workspace and agent setup',
+});
+
 const SECTION_BY_ID = new Map(CONFIG_SECTIONS.map((sec) => [sec.id, sec]));
 
 function resolveSectionId(section) {
@@ -220,6 +227,8 @@ function formatSettingDisplay(item) {
     return item.value ? String(item.value) : '(not set)';
   }
   if (item.kind === 'enum' && (item.value === '' || item.value == null)) {
+    if (item.emptyLabel) return String(item.emptyLabel);
+    if (item.key === 'defaultAgent' && !item.effective) return 'none';
     return `inherit (${item.effective || 'auto'})`;
   }
   if (item.value === '' || item.value == null) {
@@ -813,6 +822,11 @@ export function sectionFormFields(section, item = null) {
 
       if (item.kind === 'enum' || Array.isArray(item.options)) {
         const rawOptions = Array.isArray(item.options) ? item.options : [];
+        const emptyFallback = item.emptyLabel
+          ? String(item.emptyLabel)
+          : item.key === 'defaultAgent' && !item.effective
+            ? 'none'
+            : `inherit (${item.effective || 'auto'})`;
         return [
           {
             key: item.key,
@@ -820,10 +834,18 @@ export function sectionFormFields(section, item = null) {
             type: 'select',
             required: false,
             value: item.value != null ? String(item.value) : '',
-            options: rawOptions.map((opt) => ({
-              value: String(opt),
-              label: opt === '' ? `inherit (${item.effective || 'auto'})` : String(opt),
-            })),
+            options: rawOptions.map((opt) => {
+              if (opt && typeof opt === 'object') {
+                const val = opt.value != null ? String(opt.value) : '';
+                const optLabel = opt.label != null ? String(opt.label) : (val === '' ? emptyFallback : val);
+                return { value: val, label: optLabel };
+              }
+              const val = String(opt);
+              return {
+                value: val,
+                label: val === '' ? emptyFallback : val,
+              };
+            }),
             hint,
           },
         ];
@@ -1249,7 +1271,10 @@ export function serializeFormValues(section, values, item = null) {
         const raw = hasKey ? values[settingKey] : values.value;
         const cleaned = raw == null ? '' : String(raw).trim();
         if ((item.kind === 'enum' || Array.isArray(item.options)) && Array.isArray(item.options)) {
-          if (!item.options.includes(cleaned)) {
+          const allowedValues = item.options.map((opt) =>
+            opt && typeof opt === 'object' ? String(opt.value ?? '') : String(opt),
+          );
+          if (!allowedValues.includes(cleaned)) {
             throw new Error(
               `Invalid value "${cleaned}" for setting "${settingKey}"`,
             );
