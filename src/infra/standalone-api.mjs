@@ -18,6 +18,7 @@ import {
   seedLoopLedger,
 } from '../app/loop-ledger.mjs';
 import { isTimestampAtOrBefore, readGoalPause, resolveCurrentStepKey } from '../app/loop-pause.mjs';
+import { createReviewActions } from '../app/review-actions.mjs';
 import { buildTurnNote } from '../app/turn-note.mjs';
 import { resolveGrants } from '../domain/grants.mjs';
 import { isDisallowedByEffects } from '../domain/command-policy.mjs';
@@ -1049,6 +1050,7 @@ export function createStandaloneApi({
     return { id, project: goal.project ?? null, raw: { session, goalId: goal.id } };
   };
 
+  let reviewActions = null;
   const api = {
     isStandalone: true,
     available: () => true,
@@ -1585,6 +1587,18 @@ export function createStandaloneApi({
     },
 
     listApprovals: async () => listPendingApprovals(workspace),
+
+    /** Scoped lazy review evidence and validated review submissions (stale/duplicate rejected). */
+    reviewAction: async (id, body = {}) => {
+      requireSession(db, id);
+      reviewActions ??= createReviewActions({
+        db,
+        sendMessage: (sid, text, opts) => api.sendMessage(sid, text, opts),
+        listApprovals: () => api.listApprovals(),
+        answerApproval: (aid, opts) => api.answerApproval(aid, opts),
+      });
+      return reviewActions.handle(id, body);
+    },
 
     answerApproval: async (id, { allow, always = false, answers = null, message = null } = {}) => {
       const targetId = id == null ? '' : String(id);
