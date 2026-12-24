@@ -128,6 +128,14 @@ const ROUTES = [
         author: body?.author ?? 'human',
       }),
   ],
+  [
+    'POST',
+    /^\/api\/sessions\/([^/]+)\/review$/,
+    ({ api, body }, [id]) => {
+      if (typeof api?.reviewAction !== 'function') throw httpError(501, 'Review actions are unavailable');
+      return api.reviewAction(id, body ?? {});
+    },
+  ],
   ['POST', /^\/api\/sessions\/([^/]+)\/stop$/, ({ api }, [id]) => api.stopSession(id)],
   ['POST', /^\/api\/sessions\/([^/]+)\/agents\/stop$/, ({ api }, [id]) => api.stopBackgroundAgents(id)],
   ['POST', /^\/api\/sessions\/([^/]+)\/close$/, ({ api }, [id]) => api.closeSession(id)],
