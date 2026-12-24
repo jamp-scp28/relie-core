@@ -674,11 +674,11 @@ describe('Goal #151 handoff: turn-note rules, branch naming, ACP load clear, rou
     clearCooldowns();
   });
 
-  it('enforces RELIE_DELEGATE_DEPTH limit of 1 on relie delegate', async () => {
+  it('enforces default RELIE_DELEGATE_DEPTH limit of 2 on relie delegate', async () => {
     const db = createFixture();
     const parsed = parseCliArgs(['delegate', '--role', 'search', 'Find auth routes']);
     await assert.rejects(
-      () => dispatchCommand(db, parsed, { env: { RELIE_DELEGATE_DEPTH: '1' } }),
+      () => dispatchCommand(db, parsed, { env: { RELIE_DELEGATE_DEPTH: '2' } }),
       /Delegation depth limit/,
     );
   });
