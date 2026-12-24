@@ -529,6 +529,18 @@ describe('brain end-to-end (temp SQLite + real Relie hook subprocesses)', () => 
       // =========================================================================
       // REAL SUBPROCESS GATE HOOKS: Bash / PowerShell / agy allows & denials
       // =========================================================================
+      // Probe the Codex adapter with synthetic requests. No shell command is executed.
+      for (const [command, blocked] of [['git status', false], ['git push origin main --force', true]]) {
+        const probe = await runRelieHookSubprocess({
+          workspaceDir, engine: 'codex', sessionId: userSessionId,
+          payload: { hook_event_name: 'PreToolUse', tool_name: 'shell', tool_input: {command} },
+        });
+        if (blocked) {
+          assert.equal(probe.json.decision, 'block');
+          assert.equal(probe.json.hookSpecificOutput.permissionDecision, 'deny');
+          assert.ok(probe.json.reason.includes('[B#' + forcePushCheck.id + ']'));
+        } else assert.deepEqual(probe.json, {});
+      }
       // 1. Bash deny: git push --force origin main
       const bashForceDeny = await runRelieHookSubprocess({
         workspaceDir,
@@ -710,13 +722,15 @@ describe('brain end-to-end (temp SQLite + real Relie hook subprocesses)', () => 
         [loopSessionId, userSessionId].sort(),
       );
 
-      // 5. brain_gate_log audit rows (8 total: 4 denied + 4 allowed across Bash, PowerShell, pwsh, run_command)
+      // 5. brain_gate_log audit rows (10 total: 5 denied + 5 allowed across shell, Bash, PowerShell, pwsh, run_command)
       const allGateEvents = listBrainGateEvents(db, { limit: 50 });
-      assert.equal(allGateEvents.length, 8);
+      assert.equal(allGateEvents.length, 10);
       const blockedEvents = allGateEvents.filter((e) => e.blocked);
       const allowedEvents = allGateEvents.filter((e) => !e.blocked);
-      assert.equal(blockedEvents.length, 4);
-      assert.equal(allowedEvents.length, 4);
+      assert.equal(blockedEvents.length, 5);
+      assert.equal(allowedEvents.length, 5);
+      assert.ok(blockedEvents.some(e => e.toolName === 'shell' && e.itemId === forcePushCheck.id));
+      assert.ok(allowedEvents.some(e => e.toolName === 'shell'));
 
       assert.ok(
         blockedEvents.some(

@@ -7,7 +7,7 @@ import { getBatch } from '../src/infra/db/batches.mjs';
 import { addTurn } from '../src/infra/db/sessions.mjs';
 import { addBrainItem, ensureBrainSchema } from '../src/infra/db/brain.mjs';
 
-for (const mode of ['resolver','review','quota']) {
+for (const mode of ['worker','resolver','review','quota']) {
   test('batch delivery through ' + mode, async () => {
     const db = createFixture();
     try {
@@ -35,10 +35,14 @@ for (const mode of ['resolver','review','quota']) {
       for(let i=0; i<200 && getBatch(db,id).status !== expected; i++) await delay(10);
       await delay(20);
       assert.equal(getBatch(db,id).status,expected);
-      assert.equal(sent.length, {quota:1,resolver:2,review:4}[mode]);
+      assert.equal(sent.length, {worker:1,quota:1,resolver:2,review:4}[mode]);
       if (mode === 'review') {
         assert.match(sent[0].prompt,/Check result/);
+        assert.match(sent[2].prompt,/Fix the issues reported in the batch review/);
         assert.match(sent[2].prompt,/missing evidence/);
+        assert.notEqual(sent[2].sessionId, sent[0].sessionId);
+        assert.match(sent[2].opts.note, /SCOPE_MARKER/);
+        assert.equal(getBatch(db,id).tasks.find(t => t.title === 'Fix review findings').sessionId, sent[2].sessionId);
       }
       if (mode === 'resolver') assert.match(sent[1].prompt,/Audit and resolve/);
       for(const {sessionId,turnId,opts} of sent) {
