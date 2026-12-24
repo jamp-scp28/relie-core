@@ -1,4 +1,4 @@
-import { parseReplySections, replyToReview } from '../../web/public/lib/reply-sections.mjs';
+import { parseReplySections, replyToReview, REVIEW_LIMITS as L } from '../../web/public/lib/reply-sections.mjs';
 import { QUESTION_KINDS, validQuestionValue } from './loop-questions.mjs';
 
 export const REVIEW_EXAMPLE = '<review>' + JSON.stringify({
@@ -18,7 +18,7 @@ function record(value, field, keys) {
   }
 }
 
-function text(value, field, max = 240) {
+function text(value, field, max = L.text) {
   check(typeof value === 'string' && value.length <= max && value.trim(), field);
 }
 
@@ -52,18 +52,18 @@ const blockFields = new Map([
 function target(obj, targets) {
   id(obj.target_id, 'target_id', targets);
   for (const key of ['detail', 'evidence', 'assumption']) {
-    if (Object.hasOwn(obj, key)) text(obj[key], key, 500);
+    if (Object.hasOwn(obj, key)) text(obj[key], key, L.detail);
   }
 }
 
 function validateComparison(block, targets) {
   const criteria = list(block.criteria, 'criteria', 6, 1);
-  for (const name of criteria) text(name, 'criterion', 80);
+  for (const name of criteria) text(name, 'criterion', L.criterion);
   const ids = new Set();
   for (const option of list(block.options, 'comparison options', 6, 2)) {
     record(option, 'option', [...targetFields, 'id', 'label', 'values']);
     id(option.id, 'option id', ids);
-    text(option.label, 'option label', 100);
+    text(option.label, 'option label', L.label);
     if ('target_id' in option) target(option, targets);
     for (const cell of list(option.values, 'values', criteria.length, criteria.length)) {
       if (typeof cell === 'string') text(cell, 'cell');
@@ -82,7 +82,7 @@ function validateBlock(block, targets) {
   check(fields, 'block kind');
   record(block, 'block', [...targetFields, 'kind', 'title', ...fields]);
   target(block, targets);
-  if ('title' in block) text(block.title, 'title', 120);
+  if ('title' in block) text(block.title, 'title', L.title);
   switch (block.kind) {
     case 'comparison':
       validateComparison(block, targets);
@@ -103,15 +103,15 @@ function validateBlock(block, targets) {
       break;
     }
     case 'diff':
-      text(block.before, 'before', 800);
-      text(block.after, 'after', 800);
+      text(block.before, 'before', L.diff);
+      text(block.after, 'after', L.diff);
       break;
     case 'metrics':
       for (const metric of list(block.items, 'metrics', 6, 1)) {
         record(metric, 'metric', [...targetFields, 'label', 'value']);
         if ('target_id' in metric) target(metric, targets);
-        text(metric.label, 'metric label', 100);
-        if (!Number.isFinite(metric.value)) text(metric.value, 'metric value', 100);
+        text(metric.label, 'metric label', L.label);
+        if (!Number.isFinite(metric.value)) text(metric.value, 'metric value', L.label);
       }
       break;
     case 'bullets':
@@ -131,7 +131,7 @@ function validateQuestion(q, targets, ids) {
   optionalFlag(q, 'allowOther');
   optionalFlag(q, 'requires_consent');
   if (q.kind === 'single_choice' || q.kind === 'multi_choice') {
-    for (const label of list(q.options, 'options', 8, 1)) text(label, 'option', 100);
+    for (const label of list(q.options, 'options', 8, 1)) text(label, 'option', L.label);
     check(new Set(q.options).size === q.options.length, 'duplicate option');
   } else if ('options' in q) list(q.options, 'options', 0);
   for (const key of ['default', 'recommended']) {
@@ -152,7 +152,7 @@ function reviewTargets(review) {
   check(review.v === 1, 'version');
   id(review.id, 'id');
   check(Number.isSafeInteger(review.rev) && review.rev > 0, 'rev');
-  text(review.thesis, 'thesis', 480);
+  text(review.thesis, 'thesis', L.thesis);
   check(review.thesis.split(/\r\n?|\n/).length <= 3, 'thesis lines');
   if ('provenance' in review) text(review.provenance, 'provenance');
 
@@ -170,7 +170,7 @@ function reviewTargets(review) {
   for (const section of list(disclosures, 'disclosures', 8)) {
     record(section, 'disclosure', ['target_id', 'title', 'summary']);
     target(section, targets);
-    text(section.title, 'disclosure title', 120);
+    text(section.title, 'disclosure title', L.title);
     text(section.summary, 'summary');
     check(!/[\r\n]/.test(section.summary), 'summary lines');
   }

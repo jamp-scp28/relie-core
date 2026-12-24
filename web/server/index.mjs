@@ -1,3 +1,4 @@
+import { refreshProviderUsage } from '../../src/infra/provider-usage.mjs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readWorkerStatus } from '../../src/app/loop-status.mjs';
@@ -92,6 +93,10 @@ export async function runWeb({
   let last = '';
   let busy = false;
   let timer = null;
+  let usageTimer;
+  const syncUsage = () => {
+    if (activeDb && activeWorkspace) void refreshProviderUsage(activeDb, activeWorkspace).catch(() => {});
+  };
   let server = null;
 
   const snapshot = async () => {
@@ -137,6 +142,9 @@ export async function runWeb({
     activeWorkspace = nextWorkspace ?? null;
     activeApi = nextApi ?? null;
     activeSupervisor = nextSupervisor ?? null;
+    syncUsage();
+    usageTimer ??= setInterval(syncUsage, 5 * 60_000);
+    usageTimer.unref?.();
     last = '';
 
     const routes = createRoutes({ api: activeApi, db: activeDb, workspace: activeWorkspace, supervisor: activeSupervisor });
@@ -276,6 +284,7 @@ export async function runWeb({
         clearInterval(timer);
         timer = null;
       }
+      clearInterval(usageTimer);
       await server.close();
       await stopOwnedRuntime();
     },

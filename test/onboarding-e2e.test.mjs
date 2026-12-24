@@ -14,6 +14,7 @@ import { readOnboarding, saveOnboarding } from '../src/infra/onboarding.mjs';
 import { readWorkspaceSettings } from '../src/infra/settings.mjs';
 import { createApp } from '../web/public/main.mjs';
 import { createStore } from '../web/public/lib/store.mjs';
+import { assertNoNode } from './fixtures/dom-assert.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -723,7 +724,7 @@ describe('onboarding end-to-end (subprocess -> setup API -> Study UI -> persiste
             () => (store2.getState().goals ?? []).some((g) => g.title === 'Onboarded Goal'),
             { message: 'goal created via Study UI persisted across subprocess restart' },
           );
-          assert.equal(root2.querySelector('.onboarding-root'), null, 'returning user skips onboarding UI');
+          await waitFor(() => !root2.querySelector('.onboarding-root'), { message: 'returning user skips onboarding UI' });
         });
       } finally {
         destroy2?.();
@@ -821,7 +822,7 @@ describe('onboarding end-to-end (subprocess -> setup API -> Study UI -> persiste
           root.querySelectorAll('button').find((b) => b.textContent === 'Continue without an agent').click();
 
           await flush(150);
-          assert.equal(root.querySelector('.onboarding-root'), null);
+          await waitFor(() => !root.querySelector('.onboarding-root'), { message: 'onboarding unmounted' });
           assert.equal(readOnboarding({ env, homeDir }).workspace, recoveredWs);
 
           const postSnap = await fetch(`${proc.url}/api/snapshot`, {
@@ -1021,7 +1022,7 @@ describe('onboarding end-to-end (subprocess -> setup API -> Study UI -> persiste
           backBtn.click();
 
           await flush(120);
-          assert.equal(root2.querySelector('.onboarding-root'), null);
+          await waitFor(() => !root2.querySelector('.onboarding-root'), { message: 'onboarding unmounted' });
           assert.equal(store2.getState().defaultAgent, 'claude');
           assert.ok((store2.getState().goals ?? []).some((g) => g.title === 'Rechecked Goal'));
         });
@@ -1091,7 +1092,7 @@ describe('onboarding end-to-end (subprocess -> setup API -> Study UI -> persiste
           destroy1 = createApp({ root: root1, store, doc: shim.doc, win: shim.win, defaultLayout: 'study' });
 
           await flush(100);
-          assert.equal(root1.querySelector('.onboarding-root'), null);
+          await waitFor(() => !root1.querySelector('.onboarding-root'), { message: 'onboarding unmounted' });
 
           // Open Config -> Settings -> change defaultAgent via real /api/config/settings/defaultAgent
           shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: ',', ctrlKey: true }));
@@ -1151,7 +1152,7 @@ describe('onboarding end-to-end (subprocess -> setup API -> Study UI -> persiste
             { message: 'finished with codex' },
           );
 
-          assert.equal(root1.querySelector('.onboarding-root'), null);
+          await waitFor(() => !root1.querySelector('.onboarding-root'), { message: 'onboarding unmounted' });
           assert.equal(store.getState().defaultAgent, 'codex');
           assert.equal(readWorkspaceSettings(legacyWs).defaultAgent, 'codex');
           assert.equal(readOnboarding({ env, homeDir }).defaultAgent, 'codex');

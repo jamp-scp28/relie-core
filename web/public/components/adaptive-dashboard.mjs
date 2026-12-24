@@ -65,11 +65,11 @@ function renderQuotaSection(quota, { onClearCooldown }) {
                 h('tr', { class: [w.belowReserve && 'is-low', w.stale && 'is-stale'] },
                   h('td', null, w.engine),
                   h('td', null, w.accountId || 'default'),
-                  h('td', null, w.pool || 'default'),
+                  h('td', null, w.metadata?.displayName || w.pool || 'default'),
                   h('td', null, w.window || 'default'),
-                  h('td', null, pct(w.remaining)),
-                  h('td', null, h('span', { class: ['ad-badge', `ad-status-${w.status}`] }, w.status || 'unknown')),
-                  h('td', null, w.stale ? 'Stale' : 'Fresh'))))));
+                  h('td', null, w.stale || !Number.isFinite(w.remaining) ? '—' : pct(w.remaining)),
+                  h('td', null, h('span', { class: ['ad-badge', `ad-status-${w.status}`] }, w.stale ? 'unknown' : w.status || 'unknown')),
+                  h('td', null, w.stale ? 'Stale' : w.resetsAt ? 'Resets ' + new Date(w.resetsAt * 1000).toLocaleString() : 'Fresh'))))));
 
   return h('section', { class: 'ad-panel', dataset: { section: 'quota' } },
     h('div', { class: 'ad-panel-head' },
@@ -341,7 +341,7 @@ export function openAdaptiveDashboard({
           class: 'btn btn-small',
           disabled: busy,
           dataset: { action: 'refresh' },
-          onClick: () => void load(),
+          onClick: () => void load(true),
         }, busy ? 'Refreshing…' : 'Refresh')),
     );
     if (overview) {
@@ -381,11 +381,15 @@ export function openAdaptiveDashboard({
     modal.setBody(h('div', { class: 'adaptive-dashboard' }, ...children));
   };
 
-  const load = async () => {
+  const load = async (refresh = false) => {
     busy = true;
     error = null;
     render();
     try {
+      if (refresh) {
+        await request('/api/adaptive/usage/refresh', {}, 'POST');
+        await onMutate?.();
+      }
       overview = await request('/api/adaptive/overview');
     } catch (err) {
       error = err?.message ?? String(err);

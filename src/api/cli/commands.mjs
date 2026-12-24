@@ -16,7 +16,7 @@ import {
   selectRouteForTask,
 } from '../../infra/quota-router.mjs';
 import { listPersistedCooldowns } from '../../infra/db/usage.mjs';
-import { collectLocalUsage } from '../../infra/usage-monitor.mjs';
+import { refreshProviderUsage } from '../../infra/provider-usage.mjs';
 import { allowedEffortsForEngine } from '../../domain/execution-policy.mjs';
 import { chooseRoute, explainDecision, getAdaptivePolicy } from '../../app/adaptive-brain.mjs';
 import { readBudgetSettings, readDelegationSettings } from '../../infra/settings.mjs';
@@ -678,7 +678,7 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
   const sub = positionals[1];
   if (!sub) {
     throw new CliError(
-      'Usage: relie batch list [--goal <id>]|show <id>|start --goal <id> [--concurrency 3] [--auto] [--pr]|auto <id> on|off|finish <id> merge|pr|stack|restack <id>|merge|pr|cancel <id>|resolve <id> [--engine <e>] [--model <id>]|retry <id> [--engine <e>] [--model <id>] [--tasks <id,id>]|review <id> [--profile <name>]|fix <id> [--review <id>] [--engine <e>] [--model <id>]',
+      'Usage: relie batch list [--goal <id>]|show <id>|start --goal <id> [--concurrency 3] [--auto] [--pr]|auto <id> on|off|finish <id> merge|pr|stack|restack <id>|merge|pr [--override] <id>|cancel <id>|resolve <id> [--engine <e>] [--model <id>]|retry <id> [--engine <e>] [--model <id>] [--tasks <id,id>]|review <id> [--profile <name>]|fix <id> [--review <id>] [--engine <e>] [--model <id>]',
     );
   }
 
@@ -828,7 +828,11 @@ async function handleBatch(db, positionals, values, json, ctx = {}) {
       throw new CliError(`Batch ${sub} is not supported by this API`);
     }
     const route = sub === 'resolve' ? routeFlags(values) : {};
-    const res = Object.keys(route).length > 0 ? await api[fnName](id, route) : await api[fnName](id);
+    // --override lands despite a failed or missing acceptance review (recorded on the goal).
+    const landOpts = (sub === 'merge' || sub === 'pr') && values.override ? { override: true } : null;
+    const res = landOpts
+      ? await api[fnName](id, landOpts)
+      : Object.keys(route).length > 0 ? await api[fnName](id, route) : await api[fnName](id);
     const layers = res?.layers ?? res?.batch?.layers;
     const layerNote =
       sub === 'restack' && Array.isArray(layers) && layers.length > 0 ? ` (${layers.length} layer(s))` : '';
@@ -994,10 +998,7 @@ async function handleUsage(db, _positionals, values, json, ctx = {}) {
 
   let refreshed = null;
   if (values.refresh) {
-    refreshed = await collectLocalUsage({
-      db,
-      workspace: ctx.workspace,
-      env: ctx.env ?? process.env,
+    refreshed = await refreshProviderUsage(db, ctx.workspace, ctx.env ?? process.env, {
       cwd: ctx.cwd ?? process.cwd(),
       checkReadiness: Boolean(values['check-readiness']),
       reserveThreshold,

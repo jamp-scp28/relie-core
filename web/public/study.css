@@ -472,6 +472,8 @@
 .sg-status.is-live { color: var(--study-ice); }
 .sg-status.is-live::before { background: currentColor; box-shadow: 0 0 8px currentColor; }
 .sg-status.is-error { color: var(--study-coral); }
+.study-goals .sg-quota { flex: none; text-align: left; padding: 5px 8px; background: transparent; color: var(--study-muted); font: 11px/1.5 var(--font-mono); border: 0; cursor: pointer; }
+.sg-quota:hover { color: var(--study-ice); }
 .sg-tools { display: flex; gap: 0; margin-left: auto; }
 .study-goals .sg-tool[aria-pressed="true"] { color: var(--study-ice); }
 .study-goals .sg-tool:disabled { opacity: .3; cursor: default; }
@@ -686,9 +688,14 @@
 .sc-host .chat-modal-turns { gap: clamp(14px, 2vh, 24px); }
 .sc-host .chat-bubble {
   --turn: var(--study-ice);
-  position: relative; align-self: flex-start; max-width: 94%; min-width: 0; margin: 0;
+  position: relative; align-self: stretch; min-width: 0; margin: 0;
   padding: 0 0 0 15px; border: 0; border-radius: 0; background: transparent;
 }
+/* Saved turns and streaming replies share the same column, regardless of markup. */
+.sc-host .chat-bubble--agent {
+  width: 100%; box-sizing: border-box;
+}
+.chat-usage { font: 12px/1.5 var(--font-mono); color: var(--color-muted); overflow-wrap: anywhere; }
 .sc-host .chat-bubble--user {
   --turn: var(--study-muted); align-self: flex-end; padding: 0 15px 0 0; color: var(--study-soft); max-width: 88%;
 }

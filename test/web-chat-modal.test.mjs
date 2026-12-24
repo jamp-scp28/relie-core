@@ -390,6 +390,7 @@ describe('web/public/components/chat-modal.mjs — openChatModal', () => {
         if (url === '/api/sessions/sess%2F1') {
           pollCount++;
           return {
+            usage: { totalTokens: 800, inputTokens: 600, outputTokens: 200, cachedTokens: 100, contextTokens: 700, contextCapacity: 1000 },
             session: {
               id: 'sess/1',
               title: 'Research Runner',
@@ -430,6 +431,8 @@ describe('web/public/components/chat-modal.mjs — openChatModal', () => {
         assert.ok(textOf(findAll(modal.dialog, (n) => hasClass(n, 'modal-subtitle'))[0]).includes('running'));
 
         // User vs AI bubbles rendered with markdown.mjs (and escaped HTML)
+        const meter = findAll(modal.dialog, (n) => hasClass(n, 'chat-usage'))[0];
+        assert.match(meter.textContent, /800 tokens.*600 in.*200 out.*100 cached.*Context 70%/);
         const userBubbles = findAll(modal.dialog, (n) => hasClass(n, 'chat-bubble--user'));
         const agentBubbles = findAll(modal.dialog, (n) => hasClass(n, 'chat-bubble--agent'));
         assert.equal(userBubbles.length, 1);

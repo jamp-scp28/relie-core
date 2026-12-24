@@ -108,7 +108,7 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
       contentType: 'application/octet-stream',
     });
 
-  const batchAction = (id, action) => call('POST', `/batches/${encodeURIComponent(id)}/${action}`, {});
+  const batchAction = (id, action, body = {}) => call('POST', `/batches/${encodeURIComponent(id)}/${action}`, body ?? {});
   /** `{ engine, model }` request fields, leaving out empty ones. */
   const routeBody = ({ engine = null, model = null } = {}) => ({
     ...(engine ? { engine } : {}),
@@ -276,9 +276,9 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
     startBatch: (req) => call('POST', '/batches', req),
     previewBatchRepo: (req) => call('POST', '/batches/preview-repo', req),
     /** Merges a completed batch into its base branch. */
-    mergeBatch: (id) => batchAction(id, 'merge'),
+    mergeBatch: (id, opts = {}) => batchAction(id, 'merge', opts?.override ? { override: true } : {}),
     /** Pushes a completed batch's integration branch and opens a GitHub pull request into its base branch. */
-    openBatchPr: (id) => batchAction(id, 'pr'),
+    openBatchPr: (id, opts = {}) => batchAction(id, 'pr', opts?.override ? { override: true } : {}),
     /** Sets how a batch lands: `merge` (into base locally) or `pr` (push and open a pull request). */
     setBatchFinish: (id, finish) =>
       call('POST', `/batches/${encodeURIComponent(id)}/finish`, { finish }),

@@ -21,6 +21,7 @@ import { sessionRow } from '../web/public/components/study/sessions.mjs';
 import { openAdaptiveDashboard } from '../web/public/components/adaptive-dashboard.mjs';
 import { createApp } from '../web/public/main.mjs';
 import { createStore } from '../web/public/lib/store.mjs';
+import { assertNoNode } from './fixtures/dom-assert.mjs';
 
 function createTempWorkspace() {
   const dir = mkdtempSync(join(tmpdir(), 'relie-adaptive-web-'));
@@ -442,7 +443,7 @@ describe('adaptive web routes, dashboard UI, and sessionRow', () => {
         project: 'demo',
         time: Date.now() - 5000,
       }, false, K, () => {});
-      assert.equal(plain.querySelector('.sg-adaptive-badge'), null);
+      assertNoNode(plain.querySelector('.sg-adaptive-badge'));
       assert.equal(plain.classList.contains('is-child'), false);
 
       const adaptive = sessionRow({

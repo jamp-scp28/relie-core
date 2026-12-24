@@ -1,3 +1,4 @@
+import { saveUsage, recordProviderLimits } from './provider-usage.mjs';
 import { ChildProcess, spawn as nodeSpawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve as resolvePath } from 'node:path';
@@ -557,6 +558,7 @@ export function createRunner({
     errorText = null,
   }) {
     try {
+      saveUsage(db, id, engine, usage);
       recordAttempt(db, {
         sessionId: id,
         taskId: opts.taskId ?? null,
@@ -1469,6 +1471,9 @@ export function createRunner({
         if (entry.suppressReplay || settled) return;
         const update = params?.update;
         if (!update) return;
+        if (!entry.suppressReplay && obs?.scope !== 'child' && (update.rate_limit_info || update.rate_limits)) {
+          recordProviderLimits(db, engine, update, opts.accountId ?? opts.providerAccount);
+        }
         if (obs?.scope === 'child') {
           // Child-scope updates never go into streamTextBuf or root activity.
           return;
@@ -1571,7 +1576,7 @@ export function createRunner({
           errorText: msg,
           contextTokens: usage?.contextTokens ?? 0,
         });
-        resolve({ cliId: acpSessionId, status: 'error', code, stopped: false, backgroundAgents: 0, usage, receipt: acpReceipt });
+        resolve({ cliId: acpSessionId, status: 'error', code, stopped: false, backgroundAgents: 0, usage, receipt: acpReceipt, errorText: String(msg ?? '').slice(0, 1000) });
         drainNext(id);
         return;
       }
@@ -1958,6 +1963,8 @@ export function createRunner({
     const turnStartedAt = Date.now();
     let lastTurnContextTokens = 0;
     let lastOutputTokens = 0;
+    let cachedTokens = null;
+    let measuredInput = null;
     let lastCostUsd = null;
     const nativeReceipt = {
       boundary: opts._nextTurnApplied ? 'next_turn' : 'session_start',
@@ -2217,6 +2224,9 @@ export function createRunner({
         setCliId(db, id, currentCliId);
       }
 
+      if (event.rate_limit_info || event.rate_limits) {
+        recordProviderLimits(db, engine, event, opts.accountId ?? opts.providerAccount);
+      }
       const eventUsage = event.message?.usage || (event.type === 'result' ? event.usage : null);
       if (eventUsage && typeof eventUsage === 'object') {
         const ctxTokens =
@@ -2224,7 +2234,9 @@ export function createRunner({
           (eventUsage.cache_creation_input_tokens || 0) +
           (eventUsage.cache_read_input_tokens || 0);
         if (ctxTokens > 0) {
-          lastTurnContextTokens = ctxTokens;
+          measuredInput = ctxTokens;
+          if (event.type !== 'result' || !lastTurnContextTokens) lastTurnContextTokens = ctxTokens;
+          if (Number.isFinite(eventUsage.cache_read_input_tokens)) cachedTokens = eventUsage.cache_read_input_tokens;
         }
         if (typeof eventUsage.output_tokens === 'number' && eventUsage.output_tokens > 0) {
           lastOutputTokens = eventUsage.output_tokens;
@@ -2366,8 +2378,11 @@ export function createRunner({
         }
         const usage = event.usage && typeof event.usage === 'object' ? event.usage : null;
         if (usage && typeof usage.input_tokens === 'number' && usage.input_tokens > 0) {
+          measuredInput = usage.input_tokens;
           lastTurnContextTokens = usage.input_tokens;
         }
+        if (Number.isFinite(usage?.output_tokens)) lastOutputTokens = usage.output_tokens;
+        if (Number.isFinite(usage?.cached_input_tokens)) cachedTokens = usage.cached_input_tokens;
       } else if (event.type === 'turn.failed' || event.type === 'error') {
         hadError = true;
         const msg =
@@ -2514,9 +2529,10 @@ export function createRunner({
       const nativeUsage =
         lastTurnContextTokens > 0 || lastOutputTokens > 0 || lastCostUsd !== null
           ? {
-              inputTokens: lastTurnContextTokens,
+              inputTokens: measuredInput ?? lastTurnContextTokens,
+              ...(cachedTokens == null ? {} : { cachedTokens }),
               outputTokens: lastOutputTokens,
-              totalTokens: lastTurnContextTokens + lastOutputTokens,
+              totalTokens: (measuredInput ?? lastTurnContextTokens) + lastOutputTokens,
               contextTokens: lastTurnContextTokens,
               costUsd: lastCostUsd,
             }
@@ -2555,6 +2571,10 @@ export function createRunner({
         backgroundAgents: 0,
         usage: nativeUsage,
         receipt: nativeReceipt,
+        // The real failure reason (e.g. a provider usage limit), even when the agent already replied.
+        ...(failed && !state.stopped
+          ? { errorText: String(resultError || stderrBuf.trim() || `exit code ${code ?? 1}`).slice(0, 1000) }
+          : {}),
       };
       if (!handoffSettled && delivery.hasHandler && !err && !spawnFailed && !state.stopped) {
         handoffPromise.finally(() => {

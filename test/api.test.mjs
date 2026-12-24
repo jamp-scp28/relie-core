@@ -256,6 +256,11 @@ describe('createApi', () => {
     assert.equal(calls[0].url, 'http://127.0.0.1:4321/api/batches/12/merge');
     assert.deepEqual(calls[0].body, {});
 
+    // Landing despite a failed acceptance review must be explicit.
+    await api.mergeBatch(12, { override: true });
+    assert.deepEqual(calls[1].body, { override: true });
+    calls.splice(1, 1);
+
     await api.cancelBatch(12);
     assert.equal(calls[1].method, 'POST');
     assert.equal(calls[1].url, 'http://127.0.0.1:4321/api/batches/12/cancel');

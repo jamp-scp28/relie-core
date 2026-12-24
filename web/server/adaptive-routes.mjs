@@ -14,6 +14,7 @@
  * - GET    /api/adaptive/checkpoints
  * - POST   /api/adaptive/checkpoints/:id/reconcile
  */
+import { refreshProviderUsage } from '../../src/infra/provider-usage.mjs';
 import {
   explainDecision,
   getAdaptivePolicy,
@@ -106,6 +107,7 @@ function readUsagePayload(db, { nowMs = Date.now() } = {}) {
       engine: w.engine,
       accountId: w.accountId || 'default',
       pool: w.pool || 'default',
+      metadata: { displayName: typeof w.metadata?.displayName === 'string' ? w.metadata.displayName : null },
       window: w.win || 'default',
       scope: w.scope || 'subscription',
       remaining: w.remaining,
@@ -116,7 +118,7 @@ function readUsagePayload(db, { nowMs = Date.now() } = {}) {
       models: w.models ?? [],
       source: w.source || 'local',
       updatedAt: w.updatedAt,
-      stale: w.updatedAt ? (nowSec - w.updatedAt) * 1000 > STALE_QUOTA_MS : true,
+      stale: w.resetsAt && w.resetsAt <= nowSec ? true : w.updatedAt ? (nowSec - w.updatedAt) * 1000 > STALE_QUOTA_MS : true,
       belowReserve:
         typeof w.remaining === 'number' && Number.isFinite(w.remaining)
           ? w.remaining <= DEFAULT_RESERVE_THRESHOLD
@@ -286,6 +288,10 @@ export function readAdaptiveSummary(db, supervisor = null) {
         )
       : 0;
   return {
+    remaining: readUsagePayload(db).subscription.reduce((out, w) => {
+      if (!w.stale && Number.isFinite(w.remaining)) out[w.engine] = Math.min(out[w.engine] ?? 1, w.remaining);
+      return out;
+    }, {}),
     enabled: Boolean(policy?.enabled),
     policyVersion: policy?.policyVersion ?? 'v1',
     activeCooldowns: cooldowns.length,
@@ -339,6 +345,11 @@ function validatePolicyPatch(body) {
 }
 
 export const ADAPTIVE_ROUTES = [
+  ['POST', '/api/adaptive/usage/refresh', async ({ db, workspace }) => {
+    requireDb(db);
+    await refreshProviderUsage(db, workspace);
+    return readUsagePayload(db);
+  }],
   [
     'GET',
     '/api/adaptive/overview',

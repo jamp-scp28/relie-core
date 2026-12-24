@@ -709,7 +709,8 @@ export function openChatModal({
     );
     const stopSlot = h('span', { class: 'chat-modal-stop-slot' });
     const replyRow = h('div', { class: 'chat-modal-reply' }, input, stopSlot, sendBtn);
-    const composerEl = h('div', { class: 'chat-modal-composer' }, completionsEl, replyRow);
+    const usageLine = h('div', { class: 'chat-usage', hidden: true });
+    const composerEl = h('div', { class: 'chat-modal-composer' }, completionsEl, replyRow, usageLine);
 
     const bodyNode = h('div', { class: 'chat-modal-root' }, transcriptEl, activityEl, agentsEl, queueEl, approvalsEl, errorEl, pauseBarEl, composerEl);
 
@@ -1268,6 +1269,20 @@ export function openChatModal({
           if (modal.isClosed()) return;
           approvals = Array.isArray(fetched) ? fetched : (fetched?.approvals ?? []);
         }
+        const usage = detail?.usage;
+        const counts = [];
+        if (usage?.totalTokens > 0) {
+          counts.push('Last turn ' + usage.totalTokens.toLocaleString() + ' tokens');
+          if (usage.inputTokens + usage.outputTokens === usage.totalTokens) {
+            counts.push(usage.inputTokens.toLocaleString() + ' in', usage.outputTokens.toLocaleString() + ' out');
+          }
+          if (usage.cachedTokens > 0) counts.push(usage.cachedTokens.toLocaleString() + ' cached');
+        }
+        if (usage?.contextCapacity > 0 && Number.isFinite(usage.contextTokens)) {
+          counts.push('Context ' + Math.round(100 * usage.contextTokens / usage.contextCapacity) + '%');
+        }
+        usageLine.hidden = !counts.length;
+        usageLine.textContent = counts.join(' · ');
         const nextSession = detail?.session ?? (detail?.id ? detail : state.session);
         const nextActivity = detail?.activity ?? null;
         if (nextSession && isRunning(nextSession.status)) {

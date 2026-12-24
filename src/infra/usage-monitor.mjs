@@ -6,7 +6,7 @@
  * readiness, and persists results to SQLite (`usage_windows`, `usage_limits`,
  * `usage_readiness`) without requiring Relie Desktop.
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { normalizeEngineId } from '../domain/engines.mjs';
 import { checkAgentReadiness } from './agent-readiness.mjs';
@@ -85,6 +85,8 @@ export function inferPoolForModel(engine, model, modelToPool = null) {
  */
 export function normalizePoolName(pool, { engine = '', model = '', modelToPool = null } = {}) {
   const raw = typeof pool === 'string' ? pool.trim().toLowerCase() : '';
+  if (engine === 'agy' && raw === 'gemini models') return 'gemini';
+  if (engine === 'agy' && raw === 'claude and gpt models') return 'claude';
   if (raw && raw !== 'default') {
     return POOL_ALIASES[raw] ?? raw;
   }
@@ -224,7 +226,7 @@ export function normalizeWindow(raw, defaults = {}) {
   const status = deriveStatus(raw.status, remaining, reserveThreshold);
   const resetsAt = normalizeEpochSec(raw.resetsAt ?? raw.resets_at ?? raw.resetAt ?? raw.reset_at);
   const updatedAt = normalizeEpochSec(raw.updatedAt ?? raw.updated_at) ??
-    normalizeEpochSec(defaults.nowSec) ??
+    normalizeEpochSec(defaults.updatedAt) ?? normalizeEpochSec(defaults.nowSec) ??
     Math.floor(Date.now() / 1000);
   const source = String(raw.source ?? defaults.source ?? 'local').trim() || 'local';
   const metadata = raw.metadata && typeof raw.metadata === 'object' && !Array.isArray(raw.metadata)
@@ -406,7 +408,7 @@ export async function collectLocalUsage({
     try {
       if (!existsSync(filePath)) continue;
       const raw = readFileSync(filePath, 'utf8');
-      const parsed = normalizeUsagePayload(raw, { source: `file:${filePath}`, nowSec, reserveThreshold });
+      const parsed = normalizeUsagePayload(raw, { source: `file:${filePath}`, nowSec: Math.min(nowSec, Math.floor(statSync(filePath).mtimeMs / 1000)), reserveThreshold });
       windows.push(...parsed);
       sources.push(`file:${filePath}`);
     } catch (err) {

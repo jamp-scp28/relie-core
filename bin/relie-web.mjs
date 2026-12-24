@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { appendFileSync, mkdirSync, realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { hostWorker as defaultHostWorker } from '../src/app/worker-host.mjs';
@@ -26,6 +26,43 @@ Options:
       --setup             Open workspace and agent setup before starting Study
   -h, --help              Show this help message
 `;
+
+/** Workspace whose `.relie-core/crash.log` receives fatal errors (set once the workspace is known). */
+let crashWorkspace = null;
+
+/** Appends one line to `<workspace>/.relie-core/crash.log`; never throws. */
+export function logCrash(kind, detail, workspace = crashWorkspace) {
+  const line = `${new Date().toISOString()} pid=${process.pid} ${kind}${detail ? `: ${detail}` : ''}\n`;
+  process.stderr.write(`relie-web: ${line}`);
+  if (!workspace) return;
+  try {
+    const dir = join(workspace, '.relie-core');
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, 'crash.log'), line);
+  } catch {
+    // Logging must never mask the original failure.
+  }
+}
+
+/** Records fatal errors and terminal/console closes that would otherwise end the process silently. */
+function installCrashHandlers() {
+  const fatal = (kind) => (err) => {
+    logCrash(kind, err?.stack ?? err?.message ?? String(err));
+    process.exit(1);
+  };
+  process.on('uncaughtException', fatal('uncaughtException'));
+  process.on('unhandledRejection', fatal('unhandledRejection'));
+  for (const sig of ['SIGHUP', 'SIGBREAK']) {
+    try {
+      process.on(sig, () => {
+        logCrash(`received ${sig}`);
+        process.exit(1);
+      });
+    } catch {
+      // Signal not supported on this platform.
+    }
+  }
+}
 
 async function startWithFallback({
   runWebImpl,
@@ -205,6 +242,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     runtime.api = api;
     runtime.stopWorker = typeof stopWorker === 'function' ? stopWorker : async () => {};
     runtime.workspace = targetWs;
+    crashWorkspace = targetWs;
     runtime.workerStarted = true;
 
     if (serverPort && serverToken) {
@@ -320,5 +358,6 @@ function isMainEntry() {
 }
 
 if (isMainEntry()) {
+  installCrashHandlers();
   process.exitCode = await main();
 }

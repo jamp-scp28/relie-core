@@ -43,6 +43,31 @@ export const SECTION_SYNTAX = Object.freeze({
 const KIND_SET = new Set(REPLY_SECTION_KINDS);
 const MAX_VISUALS = 2;
 const clean = (v) => (typeof v === 'string' ? v.trim() : '');
+
+/**
+ * Per-field character limits of a v1 review (enforced by src/domain/review.mjs).
+ * Sectioned replies never tell the model these limits, so replyToReview fits every
+ * field to them; one long line must not discard the whole review card.
+ */
+export const REVIEW_LIMITS = Object.freeze({
+  text: 240,
+  thesis: 480,
+  title: 120,
+  criterion: 80,
+  label: 100,
+  diff: 800,
+  detail: 500,
+  shortAnswer: 500,
+});
+
+/** Trim `value` to at most `max` characters, cutting at a word boundary and marking the cut with `…`. */
+export function fitText(value, max) {
+  const s = clean(value);
+  if (s.length <= max) return s;
+  const cut = s.slice(0, max - 1);
+  const space = cut.lastIndexOf(' ');
+  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
+}
 const slug = (v, fallback) => {
   const s = clean(v).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40);
   return /^[a-z0-9]/.test(s) ? s : fallback;
@@ -218,13 +243,13 @@ export function parseDetails(body) {
     const h = /^\s*#{1,6}\s+(.+)$/.exec(raw);
     if (h) {
       const [title, ...rest] = h[1].split('::');
-      cur = { title: clean(title).slice(0, 120), summary: clean(rest.join('::')), body: [] };
+      cur = { title: fitText(title, REVIEW_LIMITS.title), summary: clean(rest.join('::')), body: [] };
       out.push(cur);
     } else if (cur && raw.trim()) cur.body.push(raw.trim());
   }
   return out.filter((d) => d.title).slice(0, 8).map((d) => ({
     title: d.title,
-    summary: (d.summary || d.body[0] || d.title).replace(/[\r\n]+/g, ' ').slice(0, 240),
+    summary: fitText((d.summary || d.body[0] || d.title).replace(/[\r\n]+/g, ' '), REVIEW_LIMITS.text),
     body: d.body.join('\n'),
   }));
 }
@@ -245,11 +270,12 @@ export function parseQuestionsBody(body) {
 export function sectionToBlock(section, index = 0) {
   const kind = section.kind;
   const id = `${kind}_${index + 1}`;
-  const title = clean(section.attrs?.title).slice(0, 120);
+  const L = REVIEW_LIMITS;
+  const title = fitText(section.attrs?.title, L.title);
   const withTitle = (block) => (title ? { ...block, title } : block);
   switch (kind) {
     case 'bullets': {
-      const items = parseBullets(section.body);
+      const items = parseBullets(section.body).map((b) => fitText(b, L.text));
       return items.length ? withTitle({ kind, target_id: id, items }) : null;
     }
     case 'flow': {
@@ -258,8 +284,8 @@ export function sectionToBlock(section, index = 0) {
       const ids = new Map(nodes.map((label, i) => [label, `${id}_n${i + 1}`]));
       return withTitle({
         kind, target_id: id,
-        nodes: nodes.map((label) => ({ target_id: ids.get(label), label })),
-        ...(edges.length ? { edges: edges.map((e) => ({ from: ids.get(e.from), to: ids.get(e.to), ...(e.label ? { label: e.label } : {}) })) } : {}),
+        nodes: nodes.map((label) => ({ target_id: ids.get(label), label: fitText(label, L.text) })),
+        ...(edges.length ? { edges: edges.map((e) => ({ from: ids.get(e.from), to: ids.get(e.to), ...(e.label ? { label: fitText(e.label, L.text) } : {}) })) } : {}),
       });
     }
     case 'comparison': {
@@ -270,23 +296,23 @@ export function sectionToBlock(section, index = 0) {
         let oid = slug(o.label, `opt_${i + 1}`);
         while (used.has(oid)) oid = `${oid}_${i + 1}`;
         used.add(oid);
-        return { id: oid, label: o.label.slice(0, 100), target_id: `${id}_${oid}`, values: o.values, starred: o.starred };
+        return { id: oid, label: fitText(o.label, L.label), target_id: `${id}_${oid}`, values: o.values.map((v) => fitText(v, L.text) || '—'), starred: o.starred, full: o.label };
       });
       const wanted = clean(section.attrs?.recommended).toLowerCase();
-      const pick = opts.find((o) => wanted && (o.label.toLowerCase() === wanted || o.id === slug(wanted, ''))) ?? opts.find((o) => o.starred);
+      const pick = opts.find((o) => wanted && (o.full.toLowerCase() === wanted || o.label.toLowerCase() === wanted || o.id === slug(wanted, ''))) ?? opts.find((o) => o.starred);
       return withTitle({
-        kind, target_id: id, criteria,
-        options: opts.map(({ starred, ...o }) => o),
+        kind, target_id: id, criteria: criteria.map((c) => fitText(c, L.criterion)),
+        options: opts.map(({ starred, full, ...o }) => o),
         ...(pick ? { recommended: pick.id } : {}),
       });
     }
     case 'metrics': {
       const items = parseMetrics(section.body);
-      return items.length ? withTitle({ kind, target_id: id, items: items.map((m, i) => ({ target_id: `${id}_m${i + 1}`, label: m.label.slice(0, 100), value: m.value.slice(0, 100) })) }) : null;
+      return items.length ? withTitle({ kind, target_id: id, items: items.map((m, i) => ({ target_id: `${id}_m${i + 1}`, label: fitText(m.label, L.label), value: fitText(m.value, L.label) })) }) : null;
     }
     case 'diff': {
       const { before, after } = parseDiff(section.body);
-      return before && after ? withTitle({ kind, target_id: id, before: before.slice(0, 800), after: after.slice(0, 800) }) : null;
+      return before && after ? withTitle({ kind, target_id: id, before: fitText(before, L.diff), after: fitText(after, L.diff) }) : null;
     }
     default:
       return null;
@@ -296,7 +322,9 @@ export function sectionToBlock(section, index = 0) {
 const QUESTION_KINDS = new Set(['single_choice', 'multi_choice', 'confirm', 'short_text']);
 
 function normalizeQuestion(q, i, defaultTarget, consentTarget, targets) {
-  const options = Array.isArray(q.options) ? [...new Set(q.options.map((o) => clean(typeof o === 'string' ? o : o?.label)).filter(Boolean))].slice(0, 8) : [];
+  const L = REVIEW_LIMITS;
+  const fitOption = (o) => fitText(typeof o === 'string' ? o : o?.label, L.label);
+  const options = Array.isArray(q.options) ? [...new Set(q.options.map(fitOption).filter(Boolean))].slice(0, 8) : [];
   let kind = clean(q.kind ?? q.type).toLowerCase();
   if (!QUESTION_KINDS.has(kind)) kind = options.length ? 'single_choice' : 'short_text';
   if ((kind === 'single_choice' || kind === 'multi_choice') && !options.length) kind = 'short_text';
@@ -306,16 +334,20 @@ function normalizeQuestion(q, i, defaultTarget, consentTarget, targets) {
     id: slug(q.id, `q${i + 1}`),
     target_id: target,
     kind,
-    text: clean(q.text ?? q.question).slice(0, 400) || `Question ${i + 1}`,
-    impact: clean(q.impact).slice(0, 400) || 'Shapes the next step.',
+    text: fitText(q.text ?? q.question, L.text) || `Question ${i + 1}`,
+    impact: fitText(q.impact, L.text) || 'Shapes the next step.',
   };
   if (kind === 'single_choice' || kind === 'multi_choice') {
     out.options = options;
-    const valid = (v) => (kind === 'multi_choice' ? Array.isArray(v) && v.every((x) => options.includes(x)) : options.includes(v));
-    if (valid(q.recommended)) out.recommended = q.recommended;
+    // Recommendations name options by their full text; map them through the same fit.
+    const rec = kind === 'multi_choice'
+      ? (Array.isArray(q.recommended) ? [...new Set(q.recommended.map(fitOption))] : null)
+      : (typeof q.recommended === 'string' ? fitOption(q.recommended) : null);
+    const valid = (v) => (kind === 'multi_choice' ? Array.isArray(v) && v.length > 0 && v.every((x) => options.includes(x)) : options.includes(v));
+    if (valid(rec)) out.recommended = rec;
     if (q.allowOther === true && kind === 'single_choice') out.allowOther = true;
   } else if (kind === 'short_text' && typeof q.recommended === 'string' && q.recommended.trim()) {
-    out.recommended = q.recommended.trim().slice(0, 400);
+    out.recommended = fitText(q.recommended, L.shortAnswer);
   }
   if (consent && kind !== 'confirm') out.requires_consent = true;
   return out;
@@ -328,7 +360,10 @@ function normalizeQuestion(q, i, defaultTarget, consentTarget, targets) {
 export function replyToReview(parsed) {
   if (!parsed?.closed) return null;
   const tldr = parsed.sections.find((s) => s.kind === 'tldr' && s.closed);
-  const thesis = lines(tldr?.body).slice(0, 3).join('\n').slice(0, 480);
+  const thesisLines = lines(tldr?.body).slice(0, 3);
+  const perLine = Math.floor((REVIEW_LIMITS.thesis - (thesisLines.length - 1)) / Math.max(1, thesisLines.length));
+  const fullThesis = thesisLines.join('\n');
+  const thesis = fullThesis.length <= REVIEW_LIMITS.thesis ? fullThesis : thesisLines.map((l) => fitText(l, perLine)).join('\n');
   if (!thesis) return null;
   const blocks = [];
   let visualIndex = 0;
@@ -338,9 +373,9 @@ export function replyToReview(parsed) {
     if (block) blocks.push(block);
   }
   const risks = parsed.sections.filter((s) => s.kind === 'risks' && s.closed).flatMap((s) => parseRisks(s.body)).slice(0, 6)
-    .map((r, i) => ({ target_id: `risk_${i + 1}`, severity: r.severity, text: r.text.slice(0, 400), ...(r.requires_consent ? { requires_consent: true } : {}) }));
+    .map((r, i) => ({ target_id: `risk_${i + 1}`, severity: r.severity, text: fitText(r.text, REVIEW_LIMITS.text), ...(r.requires_consent ? { requires_consent: true } : {}) }));
   const disclosures = parsed.sections.filter((s) => s.kind === 'details' && s.closed).flatMap((s) => parseDetails(s.body)).slice(0, 8)
-    .map((d, i) => ({ target_id: `detail_${i + 1}`, title: d.title, summary: d.summary }));
+    .map((d, i) => ({ target_id: `detail_${i + 1}`, title: fitText(d.title, REVIEW_LIMITS.title), summary: fitText(d.summary, REVIEW_LIMITS.text) }));
   const targets = new Set(['tldr']);
   const collect = (o) => { if (o?.target_id) targets.add(o.target_id); };
   for (const b of blocks) { collect(b); for (const c of [...(b.nodes ?? []), ...(b.options ?? [])]) collect(c); for (const m of b.items ?? []) if (typeof m === 'object') collect(m); }

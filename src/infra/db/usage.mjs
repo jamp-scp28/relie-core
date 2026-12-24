@@ -221,6 +221,7 @@ export function upsertUsageWindow(db, winInput, { syncLegacy = true } = {}) {
       source = excluded.source,
       metadata_json = excluded.metadata_json,
       updated_at = excluded.updated_at
+    WHERE excluded.updated_at >= usage_windows.updated_at
   `).run(
     engine,
     accountId,
@@ -252,6 +253,7 @@ export function upsertUsageWindow(db, winInput, { syncLegacy = true } = {}) {
           ELSE excluded.models
         END,
         updated_at = excluded.updated_at
+      WHERE excluded.updated_at >= COALESCE(usage_limits.updated_at, 0)
     `).run(
       engine,
       pool,

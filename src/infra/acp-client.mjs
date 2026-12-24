@@ -37,7 +37,7 @@ export function createAcpClient({
     const outputTokens = Number(raw.outputTokens ?? raw.output_tokens ?? raw.completionTokens ?? raw.completion_tokens ?? 0);
     const cacheCreate = Number(raw.cacheCreationInputTokens ?? raw.cache_creation_input_tokens ?? 0);
     const cacheRead = Number(raw.cacheReadInputTokens ?? raw.cache_read_input_tokens ?? 0);
-    const contextTokensRaw = raw.contextTokens ?? raw.context_tokens ?? raw.contextWindowUsed;
+    const contextTokensRaw = raw.contextTokens ?? raw.context_tokens ?? raw.contextWindowUsed ?? raw.used;
     const totalTokensRaw = raw.totalTokens ?? raw.total_tokens;
     const costUsdRaw = raw.costUsd ?? raw.cost_usd ?? raw.totalCostUsd ?? raw.total_cost_usd;
 
@@ -57,13 +57,15 @@ export function createAcpClient({
       contextTokens: 0,
       costUsd: null,
     };
-    const nextInput = hasInput ? inputTokens + (Number.isFinite(cacheCreate) ? cacheCreate : 0) + (Number.isFinite(cacheRead) ? cacheRead : 0) : prev.inputTokens;
+    const nextInput = hasInput || hasCache ? inputTokens + (Number.isFinite(cacheCreate) ? cacheCreate : 0) + (Number.isFinite(cacheRead) ? cacheRead : 0) : prev.inputTokens;
     const nextOutput = hasOutput ? outputTokens : prev.outputTokens;
     const nextCtx = hasCtx ? contextTokensRaw : (hasInput || hasCache ? nextInput : prev.contextTokens);
     const nextTotal = hasTotal ? totalTokensRaw : nextInput + nextOutput;
     const nextCost = hasCost ? costUsdRaw : prev.costUsd;
 
     lastUsage = {
+      ...(Number.isFinite(raw.size) && raw.size > 0 ? { contextCapacity: raw.size } : {}),
+      ...(hasCache ? { cachedTokens: cacheRead } : {}),
       inputTokens: nextInput,
       outputTokens: nextOutput,
       totalTokens: nextTotal,

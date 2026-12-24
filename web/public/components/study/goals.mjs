@@ -170,10 +170,12 @@ export function createGoalRail({ act, actions, doc }) {
   const caption = h('span');
   const find = control('Find', svgIcon('search', 17), openSearch, 'Control+P');
   const add = control('New', svgIcon('plus', 17), () => actions.openOmnibar({ type: isSessions() ? 'chat' : 'goal' }));
+  const quota = h('button', { type: 'button', class: 'sg-quota', title: 'Lowest remaining quota per provider · Open usage details',
+    onClick: () => actions.openAdaptiveDashboard?.() });
   const root = h('nav', { class: 'study-goals', 'aria-label': 'Goals and sessions' },
     h('div', { class: 'study-views sg-switch', role: 'group', 'aria-label': 'Browse' }, modes),
     h('div', { class: 'sg-head' }, h('span', { class: 'sg-title' }, caption, count), find, add, picker),
-    sources, reset, searchRow, list,
+    quota, sources, reset, searchRow, list,
     h('div', { class: 'sg-foot' }, status, toggles));
   let previousId, palette, signature, last;
 
@@ -258,6 +260,9 @@ export function createGoalRail({ act, actions, doc }) {
   }
 
   function drawTools({ st, compact, onMap }) {
+    const readings = Object.entries(st.adaptive?.remaining ?? {});
+    quota.textContent = readings.length ? readings.map(([name, value]) =>
+      name + ' ' + Math.round(value * 100) + '%').join(' · ') + ' left' : 'Quota unavailable';
     const dark = st.theme === 'navy';
     status.className = 'sg-status ' + (st.error ? 'is-error' : st.connected ? 'is-live' : 'is-off');
     status.title = st.error ? String(st.error) : st.connected ? 'Connected to relie-web' : 'Not connected';

@@ -12,6 +12,7 @@ import {
   paletteItems,
 } from '../web/public/main.mjs';
 import { createStore } from '../web/public/lib/store.mjs';
+import { assertNoNode } from './fixtures/dom-assert.mjs';
 
 function createDomShim() {
   class DomEvent {
@@ -752,7 +753,7 @@ describe('web/public/main.mjs createApp command center', () => {
       open('goal-2');
       assert.equal(store.getState().goalLoading, true);
       assert.equal(root.querySelector('.study-workspace').getAttribute('aria-busy'), 'true');
-      assert.equal(root.querySelector('.study-loading'), null);
+      assertNoNode(root.querySelector('.study-loading'));
       assert.deepEqual(played, []);
       await flush();
       assert.equal(store.getState().goalLoading, false);
@@ -975,7 +976,7 @@ describe('web/public/main.mjs createApp command center', () => {
       assert.deepEqual(sent('POST', '/api/goals/30/resume').map((r) => r.body), [
         { instructions: 'Skip docs, focus on tests', markStepDone: false },
       ]);
-      assert.equal(root.querySelector('.loop-panel-reason'), null);
+      assertNoNode(root.querySelector('.loop-panel-reason'));
 
       panelButton('Detach').click();
       await flush(10);
@@ -1196,7 +1197,7 @@ describe('web/public/main.mjs createApp command center', () => {
 
       shim.doc.body.querySelector('.modal-close').click();
       await flush(15);
-      assert.equal(shim.doc.body.querySelector('.config-modal'), null, 'config modal closed');
+      assertNoNode(shim.doc.body.querySelector('.config-modal'), 'config modal closed');
 
       // 2. Ctrl+, hotkey closes omnibar and opens Config modal
       shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'k', ctrlKey: true }));
@@ -1457,7 +1458,7 @@ describe('web/public/main.mjs createApp command center', () => {
       await flush(40);
       const causeReviewBtn = shim.doc.body.querySelector('.chat-modal-pause .chat-modal-pause-review');
       assert.ok(causeReviewBtn, 'review button rendered in cause session chat modal');
-      assert.equal(shim.doc.body.querySelector('.chat-modal-pause .pause-questions'), null);
+      assertNoNode(shim.doc.body.querySelector('.chat-modal-pause .pause-questions'));
       assert.ok(causeReviewBtn.textContent.includes('Answer 1 question'));
       causeReviewBtn.click();
       await flush(40);
@@ -1486,7 +1487,7 @@ describe('web/public/main.mjs createApp command center', () => {
       assert.deepEqual(sent('POST', '/api/goals/80/resume').map((r) => r.body), [
         { instructions: 'Move to step 3', markStepDone: true },
       ]);
-      assert.equal(root.querySelector('.loop-panel-reason'), null);
+      assertNoNode(root.querySelector('.loop-panel-reason'));
     } finally {
       destroy();
       root.remove();
@@ -1676,7 +1677,7 @@ describe('web/public/main.mjs createApp command center', () => {
       const settingsPatch = requests.find((r) => r.method === 'PATCH' && r.url === '/api/settings');
       assert.deepEqual(settingsPatch.body, { defaultAgent: 'codex' });
 
-      assert.equal(root.querySelector('.onboarding-root'), null, 'onboarding unmounted after completion');
+      assertNoNode(root.querySelector('.onboarding-root'), 'onboarding unmounted after completion');
       assert.deepEqual(esConnections, ['/api/events'], 'SSE connected after transitioning to Study');
       assert.ok(requests.some((r) => r.url === '/api/snapshot'), 'Study snapshot loaded after completion');
       assert.equal(store.getState().defaultAgent, 'codex');
@@ -1738,7 +1739,7 @@ describe('web/public/main.mjs createApp command center', () => {
       const completeCalls = requests.filter((r) => r.method === 'POST' && r.url === '/api/setup/complete');
       assert.equal(completeCalls.length, 1, 'does not double-post /api/setup/complete on skip');
       assert.deepEqual(completeCalls[0].body, { workspace: '/tmp/skip-ws', defaultAgent: null, skipped: true });
-      assert.equal(root1.querySelector('.onboarding-root'), null);
+      assertNoNode(root1.querySelector('.onboarding-root'));
       assert.equal(store1.getState().defaultAgent, null);
       assert.ok(requests.some((r) => r.url === '/api/snapshot'));
     } finally {
@@ -1774,7 +1775,7 @@ describe('web/public/main.mjs createApp command center', () => {
 
     try {
       await flush(40);
-      assert.equal(root2.querySelector('.onboarding-root'), null, 'returning user bypasses onboarding');
+      assertNoNode(root2.querySelector('.onboarding-root'), 'returning user bypasses onboarding');
       assert.equal(returningReqs.includes('/api/setup/agents'), false, 'returning user does not probe agents on boot');
       assert.equal(store2.getState().selectedGoalId, 5);
       assert.equal(store2.getState().defaultAgent, 'agy');
@@ -1870,7 +1871,7 @@ describe('web/public/main.mjs createApp command center', () => {
 
     try {
       await flush(40);
-      assert.equal(root.querySelector('.onboarding-root'), null);
+      assertNoNode(root.querySelector('.onboarding-root'));
       assert.equal(store.getState().defaultAgent, 'claude');
 
       // 1. Open Config modal via Ctrl+, -> Settings tab -> edit defaultAgent inline -> syncs main.mjs
@@ -1894,7 +1895,7 @@ describe('web/public/main.mjs createApp command center', () => {
       reopenBtn.click();
       await flush(40);
 
-      assert.equal(shim.doc.body.querySelector('.config-modal'), null, 'config modal closes on reopen setup');
+      assertNoNode(shim.doc.body.querySelector('.config-modal'), 'config modal closes on reopen setup');
       const obRoot = root.querySelector('.onboarding-root');
       assert.ok(obRoot, 'onboarding reopened');
       assert.ok(obRoot.classList.contains('is-reopened'));
@@ -1904,7 +1905,7 @@ describe('web/public/main.mjs createApp command center', () => {
       assert.ok(backBtn && !backBtn.hidden, 'Back to Study button visible when reopened');
       backBtn.click();
       await flush(20);
-      assert.equal(root.querySelector('.onboarding-root'), null);
+      assertNoNode(root.querySelector('.onboarding-root'));
       assert.equal(store.getState().defaultAgent, 'codex');
 
       // 3. Reopen again, continue to agents, switch default agent back to claude, and finish
@@ -1922,7 +1923,7 @@ describe('web/public/main.mjs createApp command center', () => {
       root.querySelectorAll('button').find((b) => b.textContent === 'Finish & open Study').click();
       await flush(40);
 
-      assert.equal(root.querySelector('.onboarding-root'), null);
+      assertNoNode(root.querySelector('.onboarding-root'));
       assert.equal(store.getState().defaultAgent, 'claude');
       assert.equal(store.getState().draft.engine, 'claude');
       assert.equal(store.getState().selectedGoalId, 70);
@@ -1990,7 +1991,7 @@ describe('web/public/main.mjs createApp command center', () => {
 
       backBtn.click();
       await flush(40);
-      assert.equal(root1.querySelector('.onboarding-root'), null);
+      assertNoNode(root1.querySelector('.onboarding-root'));
       assert.deepEqual(esConnections, ['/api/events']);
       assert.equal(store1.getState().defaultAgent, 'codex');
       assert.equal(store1.getState().selectedGoalId, 88);

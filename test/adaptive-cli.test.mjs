@@ -211,7 +211,9 @@ describe('CLI usage, route, delegate, session effort, reassign, and brain contro
       );
       markEngineCooldown('codex', { db, durationMs: 60000, reason: 'rate_limit', nowMs: nowSec * 1000 });
 
-      const res = await invoke(db, ['usage', '--refresh', '--workspace', ws, '--json']);
+      const res = await invoke(db, ['usage', '--refresh', '--workspace', ws, '--json'], {
+        env: { CODEX_HOME: ws, RELIE_AGY_BIN: join(ws, 'uninstalled-agy') },
+      });
       assert.equal(res.code, 0);
       const data = JSON.parse(res.stdout);
       assert.equal(data.ok, true);

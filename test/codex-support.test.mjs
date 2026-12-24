@@ -423,7 +423,7 @@ describe('infra/runner + infra/activity for codex', () => {
                   item: { id: 'i3', type: 'agent_message', text: 'All green!', phase: 'final_answer' },
                 }) + '\n',
               );
-              child.stdout.emit('data', JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1200 } }) + '\n');
+              child.stdout.emit('data', JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1200, output_tokens: 300, cached_input_tokens: 500 } }) + '\n');
               child.emit('close', 0, null);
             });
             return child;
@@ -433,6 +433,9 @@ describe('infra/runner + infra/activity for codex', () => {
         const result = await runner.send('s-codex-1', 'Run tests', { note: '\n\nRelie context' });
         assert.equal(result.status, 'idle');
         assert.equal(result.cliId, 'thr-999');
+        assert.equal(result.usage.totalTokens, 1500);
+        assert.equal(result.usage.outputTokens, 300);
+        assert.equal(result.usage.cachedTokens, 500);
         assert.equal(spawns.length, 1);
         assert.equal(spawns[0].cmd, '/fake/codex');
         assert.ok(spawns[0].args.includes(`model_reasoning_effort="${effort ?? 'medium'}"`));

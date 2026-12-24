@@ -266,3 +266,57 @@ describe('reply sections: chat window', () => {
     });
   });
 });
+
+describe('reply review: long lines are fitted, not rejected', () => {
+  const long = (word, n) => Array.from({ length: n }, (_, i) => `${word}${i}`).join(' ');
+  const reply = [
+    '<reply id="long_lines" rev="1" sections="tldr,bullets,comparison,risks,details,questions">',
+    '<tldr>',
+    long('thesis', 60),
+    long('second', 60),
+    '</tldr>',
+    '<bullets title="Plan">',
+    `- ${long('bullet', 90)}`,
+    '- short bullet',
+    '</bullets>',
+    '<comparison title="Pick" recommended="' + long('option', 30) + '">',
+    `| Option | ${long('criterion', 20)} |`,
+    '|---|---|',
+    `| ${long('option', 30)} | ${long('cell', 80)} |`,
+    '| Other | fine |',
+    '</comparison>',
+    '<risks>',
+    `high: ${long('risk', 80)} (consent)`,
+    '</risks>',
+    '<details>',
+    `## ${long('title', 40)} :: ${long('summary', 80)}`,
+    '- evidence line',
+    '</details>',
+    '<questions>',
+    JSON.stringify([{ id: 'q1', kind: 'single_choice', text: long('question', 80), impact: long('impact', 80), options: [long('choice', 40), 'B'], recommended: long('choice', 40) }]),
+    '</questions>',
+    '</reply>',
+  ].join('\n');
+
+  it('keeps the review valid and marks every cut with an ellipsis', () => {
+    const review = parseReview(reply);
+    assert.ok(review, 'review must survive over-long lines');
+    const bullets = review.blocks.find((b) => b.kind === 'bullets');
+    assert.ok(bullets.items[0].length <= 240 && bullets.items[0].endsWith('…'));
+    assert.equal(bullets.items[1], 'short bullet');
+    const comparison = review.blocks.find((b) => b.kind === 'comparison');
+    assert.ok(comparison.criteria[0].length <= 80);
+    assert.equal(comparison.recommended, comparison.options[0].id);
+    assert.ok(review.risks[0].text.length <= 240 && review.risks[0].requires_consent);
+    assert.ok(review.disclosures[0].title.length <= 120 && review.disclosures[0].summary.length <= 240);
+    const q = review.questions[0];
+    assert.ok(q.text.length <= 240 && q.impact.length <= 240);
+    assert.equal(q.recommended, q.options[0]);
+    assert.ok(review.thesis.length <= 480 && review.thesis.split('\n').length === 2);
+  });
+
+  it('still expands a disclosure whose title was fitted', () => {
+    const review = parseReview(reply);
+    assert.match(replyDetailBody(reply, review.disclosures[0].title), /evidence line/);
+  });
+});

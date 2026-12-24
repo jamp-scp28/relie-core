@@ -151,6 +151,7 @@ export function createStore({
     if (Array.isArray(payload.approvals)) patch.approvals = payload.approvals;
     if (Array.isArray(payload.pins)) patch.pins = payload.pins;
     if (Array.isArray(payload.unseen)) patch.unseen = payload.unseen;
+    if ('adaptive' in payload) patch.adaptive = payload.adaptive ?? null;
     if ('worker' in payload) patch.worker = payload.worker && typeof payload.worker === 'object' ? payload.worker : null;
     if (Object.keys(patch).length > 0) setState(patch);
 

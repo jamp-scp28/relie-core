@@ -961,7 +961,13 @@ export function createBatchRunner({
           }
         } else {
           const turns = getTurns(db, sessionId);
-          const lastErr = turns.filter((t) => t.role === 'assistant').pop()?.text ?? 'Task exited with error';
+          const lastReply = turns.filter((t) => t.role === 'assistant').pop()?.text ?? '';
+          // Prefer the runner's failure reason: the last reply may be the agent's own progress text,
+          // which hides provider errors (usage limits) from the retry-on-another-engine handback.
+          const runnerErr = typeof res?.errorText === 'string' ? res.errorText.trim() : '';
+          const lastErr = runnerErr
+            ? (lastReply && !lastReply.includes(runnerErr) ? `${runnerErr}\n\nLast reply: ${lastReply}` : runnerErr)
+            : lastReply || 'Task exited with error';
           recordTaskAttemptFinish(db, {
             attemptId,
             sessionId,
@@ -1808,7 +1814,27 @@ export function createBatchRunner({
    * aborted (checkout untouched) and a `[Merge into base]` conflict task is recorded for `R`.
    */
   /** Throws unless `batch` is finished, clean and not already landed (shared by merge and PR). */
-  function assertReadyToLand(batch, verb) {
+  /**
+   * Acceptance gate: a batch launched with acceptance criteria lands only after its newest acceptance
+   * review finished with a pass and no task finished after that review (merge-into-base tasks aside).
+   * Returns { ok: true } or { ok: false, reason }.
+   */
+  function acceptanceGate(batch) {
+    if (!batch?.preflight?.acceptance) return { ok: true };
+    const reviews = (batch.reviews ?? []).filter((r) => r.profile === 'acceptance').sort((a, b) => a.id - b.id);
+    const last = reviews.at(-1);
+    if (!last) return { ok: false, reason: 'no acceptance review has run' };
+    if (last.status !== 'completed') return { ok: false, reason: `acceptance review #${last.id} did not finish (${last.status})` };
+    if (last.verdict !== 'pass') return { ok: false, reason: `acceptance review #${last.id} returned ${last.verdict || 'no verdict'}` };
+    const reviewedAt = String(last.updatedAt ?? last.createdAt ?? '');
+    const later = (batch.tasks ?? []).filter((t) => !isMergeTask(t) && String(t.updatedAt ?? '') > reviewedAt && t.status !== 'skipped');
+    if (later.length > 0) {
+      return { ok: false, reason: `${later.length} task(s) changed after acceptance review #${last.id} passed` };
+    }
+    return { ok: true };
+  }
+
+  function assertReadyToLand(batch, verb, { override = false } = {}) {
     const tasks = batch.tasks ?? [];
     if (batch.status === 'merged') {
       throw new RelieApiError(`Batch #${batch.id} is already merged`, 409);
@@ -1829,11 +1855,22 @@ export function createBatchRunner({
         409,
       );
     }
+    const gate = acceptanceGate(batch);
+    if (!gate.ok) {
+      if (!override) {
+        throw new RelieApiError(
+          `Batch #${batch.id} can't land: ${gate.reason}. Fix it (relie batch fix ${batch.id} --engine <e>), ` +
+            `re-run acceptance (relie batch review ${batch.id} --profile acceptance), or land anyway with --override.`,
+          409,
+        );
+      }
+      goalNote(batch, `batch #${batch.id} landed with an acceptance override: ${gate.reason}`);
+    }
   }
 
-  async function mergeBatch(id) {
+  async function mergeBatch(id, { override = false } = {}) {
     const batch = requireBatch(id);
-    assertReadyToLand(batch, 'merging');
+    assertReadyToLand(batch, 'merging', { override });
 
     const repo = batch.repoRoot;
     const base = batch.baseBranch;
@@ -2144,9 +2181,9 @@ export function createBatchRunner({
    * `finish === 'stack'`) to the remote and opens pull request(s) via `pr-provider.mjs` (GitHub or
    * Azure DevOps, reusing already-open PRs). The batch then ends as `pr_open`.
    */
-  async function openPullRequest(id) {
+  async function openPullRequest(id, { override = false } = {}) {
     const batch = requireBatch(id);
-    assertReadyToLand(batch, 'opening a PR');
+    assertReadyToLand(batch, 'opening a PR', { override });
     const repo = batch.repoRoot;
     const base = batch.baseBranch;
     const intBranch = batch.integrationBranch;
@@ -2250,26 +2287,26 @@ export function createBatchRunner({
    * or lands stacked layers (`stack`: opens stacked PRs when a provider is detected, else merges
    * w1..wN into base in order).
    */
-  async function landBatch(id) {
+  async function landBatch(id, { override = false } = {}) {
     const batch = requireBatch(id);
     const finishMode = normalizeFinish(batch.finish);
-    if (finishMode === 'merge') return mergeBatch(batch.id);
+    if (finishMode === 'merge') return mergeBatch(batch.id, { override });
     if (finishMode === 'stack') {
       const { remote, provider } = await resolveRemoteAndProvider(batch.repoRoot);
-      if (!remote || !provider) return mergeBatch(batch.id);
+      if (!remote || !provider) return mergeBatch(batch.id, { override });
     }
     const { repoRoot: repo, baseBranch: base, integrationBranch: intBranch } = batch;
     if (repo && base && intBranch && existsSync(repo)) {
       const ahead = await gitTry(repo, ['rev-list', '--count', `${base}..${intBranch}`]);
       if (ahead && Number(ahead.stdout) === 0) {
-        assertReadyToLand(batch, 'landing');
+        assertReadyToLand(batch, 'landing', { override });
         const now = nowFn();
         db.prepare("UPDATE batches SET status = 'merged', updated_at = ?1 WHERE id = ?2").run(now, batch.id);
         goalNote(batch, `batch #${batch.id} is already in ${base}; recorded as merged`);
         return { ok: true, batch: getBatch(db, batch.id) };
       }
     }
-    return openPullRequest(batch.id);
+    return openPullRequest(batch.id, { override });
   }
 
   /** Switches how a batch lands: `merge`, `pr`, or `stack`. */
@@ -2492,6 +2529,7 @@ export function createBatchRunner({
     mergeBatch,
     openPullRequest,
     landBatch,
+    acceptanceGate: (id) => acceptanceGate(requireBatch(id)),
     setAutonomy,
     setFinish,
     startReview,

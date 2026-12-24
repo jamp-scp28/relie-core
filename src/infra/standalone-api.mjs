@@ -1958,9 +1958,9 @@ export function createStandaloneApi({
 
     previewBatchRepo: (body) => batchRunner.previewBatchRepo(body ?? {}),
 
-    mergeBatch: (id) => batchRunner.mergeBatch(id),
+    mergeBatch: (id, opts = {}) => batchRunner.mergeBatch(id, { override: opts?.override === true }),
 
-    openBatchPr: (id) => batchRunner.openPullRequest(id),
+    openBatchPr: (id, opts = {}) => batchRunner.openPullRequest(id, { override: opts?.override === true }),
 
     setBatchFinish: (id, finish) => batchRunner.setFinish(id, finish),
 

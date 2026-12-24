@@ -378,3 +378,93 @@ describe('batch runner worktree isolation, wave merging, fixWave, and review ver
     }
   });
 });
+
+describe('acceptance gate on every landing path', () => {
+  const PLAN = '| Wave | Task | Owned files | Expected Outcome | Verification |\n|---|---|---|---|---|\n| 1 | Visibility | README.md | visible | read file |';
+
+  function gatedRunner(db, verdicts) {
+    return {
+      async send(session, prompt, { cwd }) {
+        if (prompt.startsWith('Review batch')) {
+          const next = verdicts.shift() ?? 'pass';
+          if (next === 'crash') return { status: 'error', code: 1, errorText: "You've hit your usage limit" };
+          addTurn(db, { session, role: 'assistant', text: next === 'pass' ? '[T1] PASS - README contains visible\nRESULT: APPROVE' : '[T1] FAIL - missing\nRESULT: NEEDS_FIX' });
+          return { status: 'idle' };
+        }
+        writeFileSync(join(cwd, 'README.md'), 'visible\n');
+        return { status: 'idle' };
+      },
+      stop: () => true,
+    };
+  }
+
+  it('refuses to merge, open a PR or land on resume until acceptance passes; --override lands and is explicit', async () => {
+    const { root, repo } = makeRepo();
+    const db = createFixture();
+    try {
+      const verdicts = ['needs_fix', 'crash'];
+      const br = createBatchRunner({ db, runner: gatedRunner(db, verdicts), workspace: repo });
+      const { id } = await br.startBatch({ title: 'Gated', tasks: [{ title: 'Visibility', prompt: 'Update README.md' }], planText: PLAN });
+      await waitFor(() => getBatch(db, id).status === 'completed', 10000);
+      assert.ok(getBatch(db, id).preflight?.acceptance, 'plan carries acceptance criteria');
+
+      await assert.rejects(() => br.mergeBatch(id), /can't land: no acceptance review has run.*--override/);
+      await assert.rejects(() => br.landBatch(id), /no acceptance review has run/);
+      await assert.rejects(() => br.openPullRequest(id), /no acceptance review has run/);
+
+      await br.startReview(id, { profile: 'acceptance', wait: true });
+      await assert.rejects(() => br.mergeBatch(id), /acceptance review #\d+ returned needs_fix/);
+
+      await br.startReview(id, { profile: 'acceptance', wait: true });
+      assert.equal(br.acceptanceGate(id).ok, false);
+      await assert.rejects(() => br.mergeBatch(id), /acceptance review #\d+ (did not finish|returned needs_fix)/);
+
+      const merged = await br.mergeBatch(id, { override: true });
+      assert.equal(merged.batch.status, 'merged');
+      assert.equal(readFileSync(join(repo, 'README.md'), 'utf8').trim(), 'visible');
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('lands normally once the newest acceptance review passes', async () => {
+    const { root, repo } = makeRepo();
+    const db = createFixture();
+    try {
+      const br = createBatchRunner({ db, runner: gatedRunner(db, ['needs_fix', 'pass']), workspace: repo });
+      const { id } = await br.startBatch({ title: 'Gated pass', tasks: [{ title: 'Visibility', prompt: 'Update README.md' }], planText: PLAN });
+      await waitFor(() => getBatch(db, id).status === 'completed', 10000);
+      await br.startReview(id, { profile: 'acceptance', wait: true });
+      await br.startReview(id, { profile: 'acceptance', wait: true });
+      assert.deepEqual(br.acceptanceGate(id), { ok: true });
+      assert.equal((await br.mergeBatch(id)).batch.status, 'merged');
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('records the runner failure reason, not the last progress line, so usage limits are detected', async () => {
+    const { root, repo } = makeRepo();
+    const db = createFixture();
+    try {
+      const runner = {
+        async send(session) {
+          addTurn(db, { session, role: 'assistant', text: "I'll check the architecture first." });
+          return { status: 'error', code: 1, errorText: "codex.exe stopped unexpectedly (exit code 1: You've hit your usage limit)" };
+        },
+        stop: () => true,
+      };
+      const br = createBatchRunner({ db, runner, workspace: repo });
+      const { id } = await br.startBatch({ title: 'Quota', tasks: [{ title: 'Edit', prompt: 'edit' }] });
+      await waitFor(() => getBatch(db, id).status === 'blocked', 10000);
+      const task = getBatch(db, id).tasks[0];
+      assert.match(task.error, /hit your usage limit/);
+      assert.match(task.error, /Last reply: I'll check/);
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,6 +1,7 @@
 import { listGoals } from '../../src/infra/db/goals.mjs';
 import { getSession, getTurns, listSessionIndex, listSessions } from '../../src/infra/db/sessions.mjs';
 import { getSessionOrigins } from '../../src/infra/db/provenance.mjs';
+import { sessionUsage } from '../../src/infra/provider-usage.mjs';
 import { ADAPTIVE_ROUTES } from './adaptive-routes.mjs';
 import { RETRO_ROUTES } from './retro-routes.mjs';
 
@@ -116,7 +117,8 @@ const ROUTES = [
       const queue = typeof api.getQueue === 'function' ? await api.getQueue(id).catch(() => []) : [];
       const backgroundAgents = await readBackgroundAgents(api, id);
       const backgroundCommands = await readBackgroundCommands(api, id);
-      return { session: { ...session, backgroundAgents, backgroundCommands }, turns, activity, queue };
+      const usage = sessionUsage(db, id);
+      return { session: { ...session, backgroundAgents, backgroundCommands }, turns, activity, queue, ...(usage && { usage }) };
     },
   ],
   [
@@ -176,8 +178,9 @@ const ROUTES = [
   ['POST', '/api/batches', ({ api, body }) => api.startBatch(body ?? {})],
   ['POST', '/api/batches/preview-repo', ({ api, body }) => api.previewBatchRepo(body ?? {})],
   ['GET', /^\/api\/batches\/([^/]+)$/, async ({ api }, [id]) => ({ batch: await api.getBatch(id) })],
-  ['POST', /^\/api\/batches\/([^/]+)\/merge$/, ({ api }, [id]) => api.mergeBatch(id)],
-  ['POST', /^\/api\/batches\/([^/]+)\/pr$/, ({ api }, [id]) => api.openBatchPr(id)],
+  // `override: true` lands despite a failed/missing acceptance review (recorded on the goal).
+  ['POST', /^\/api\/batches\/([^/]+)\/merge$/, ({ api, body }, [id]) => api.mergeBatch(id, { override: body?.override === true })],
+  ['POST', /^\/api\/batches\/([^/]+)\/pr$/, ({ api, body }, [id]) => api.openBatchPr(id, { override: body?.override === true })],
   ['POST', /^\/api\/batches\/([^/]+)\/finish$/, ({ api, body }, [id]) => api.setBatchFinish(id, body?.finish)],
   ['POST', /^\/api\/batches\/([^/]+)\/cancel$/, ({ api }, [id]) => api.cancelBatch(id)],
   ['POST', /^\/api\/batches\/([^/]+)\/resolve$/, ({ api, body }, [id]) =>
