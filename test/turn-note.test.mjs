@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {
   buildTurnNote,
   LOOP_QUESTIONS_RULE,
+  CHAT_REVIEW_RULE,
   skillBody,
   skillNote,
   skillRefs,
@@ -238,5 +239,14 @@ describe('buildTurnNote', () => {
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
+  });
+});
+
+describe('chat review rule', () => {
+  it('is opt-in and keeps batch rules intact', () => {
+    assert.doesNotMatch(buildTurnNote({ prompt: 'hi' }), /relie-review/);
+    const note = buildTurnNote({ prompt: 'hi', includeChatReview: true });
+    assert.ok(note.includes(CHAT_REVIEW_RULE));
+    assert.doesNotMatch(note, /<next-steps>\n- \[W1\]/);
   });
 });
