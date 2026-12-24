@@ -47,12 +47,25 @@ export function hostWorker({ db, workspace, runWorkerImpl = runWorker, retryMs =
       await sleep(retryMs, undefined, { signal: ctrl.signal, ref: false }).catch(() => {});
     }
   };
+  const onFatal = (kind) => (err) => {
+    const detail = err?.stack ?? err?.message ?? String(err);
+    log.write(`worker: fatal ${kind}: ${detail}\n`);
+    process.stderr.write(`worker: fatal ${kind}: ${detail}\n`);
+    process.exit(1);
+  };
+  const onUncaught = onFatal('uncaughtException');
+  const onUnhandled = onFatal('unhandledRejection');
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onUnhandled);
+
   const done = Promise.resolve()
     .then(run)
     .catch((err) => log.write(`worker: stopped on error: ${err?.message ?? err}
 `));
 
   return async () => {
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onUnhandled);
     ctrl.abort();
     let timer;
     await Promise.race([
