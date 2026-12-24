@@ -389,6 +389,121 @@ export function readRetroSettings(workspace) {
   };
 }
 
+export const DEFAULT_DELEGATION_POLICY = Object.freeze({
+  maxDepth: 2,
+  maxConcurrentChildren: 3,
+  maxTotalCostUsd: null,
+  allowedRoles: Object.freeze(['search', 'plan', 'execute', 'review']),
+  allowNestedEscalation: true,
+});
+
+export const DEFAULT_BUDGET_POLICY = Object.freeze({
+  maxCostUsd: null,
+  maxTokens: null,
+  maxDurationMs: null,
+  maxRetries: 2,
+  reserveThreshold: 0.05,
+  staleQuotaMs: 30 * 60 * 1000,
+});
+
+export const DEFAULT_ADAPTIVE_SETTINGS = Object.freeze({
+  adaptiveEnabled: true,
+  adaptiveStrictBudget: true,
+});
+
+function nonNegativeIntOrNull(value, fallback = null) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
+function nonNegativeNumberOrNull(value, fallback = null) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+/**
+ * Reads delegation policy settings from `<workspace>/settings.json`.
+ */
+export function readDelegationSettings(workspace) {
+  const settings = readWorkspaceSettings(workspace);
+  const raw = settings.delegation && typeof settings.delegation === 'object' && !Array.isArray(settings.delegation)
+    ? settings.delegation
+    : {};
+  const maxDepthRaw = raw.maxDepth ?? settings.delegateMaxDepth;
+  const maxConcRaw = raw.maxConcurrentChildren ?? settings.delegateMaxConcurrency;
+  const maxCostRaw = raw.maxTotalCostUsd ?? settings.delegateMaxCostUsd;
+  const rolesRaw = raw.allowedRoles ?? settings.delegateAllowedRoles;
+  const escRaw = raw.allowNestedEscalation ?? settings.delegateAllowNestedEscalation;
+
+  const allowedRoles = Array.isArray(rolesRaw)
+    ? [...new Set(rolesRaw.map((r) => String(r ?? '').trim().toLowerCase()).filter(Boolean))]
+    : [...DEFAULT_DELEGATION_POLICY.allowedRoles];
+
+  return {
+    maxDepth: Math.min(10, nonNegativeIntOrNull(maxDepthRaw, DEFAULT_DELEGATION_POLICY.maxDepth)),
+    maxConcurrentChildren: Math.min(
+      20,
+      positiveIntSetting(maxConcRaw, DEFAULT_DELEGATION_POLICY.maxConcurrentChildren),
+    ),
+    maxTotalCostUsd: nonNegativeNumberOrNull(maxCostRaw, DEFAULT_DELEGATION_POLICY.maxTotalCostUsd),
+    allowedRoles: allowedRoles.length > 0 ? allowedRoles : [...DEFAULT_DELEGATION_POLICY.allowedRoles],
+    allowNestedEscalation:
+      typeof escRaw === 'boolean' ? escRaw : DEFAULT_DELEGATION_POLICY.allowNestedEscalation,
+  };
+}
+
+/**
+ * Reads budget and quota-freshness policy settings from `<workspace>/settings.json`.
+ * Preserves the existing 5% reserve and 30-minute freshness defaults.
+ */
+export function readBudgetSettings(workspace) {
+  const settings = readWorkspaceSettings(workspace);
+  const raw = settings.budget && typeof settings.budget === 'object' && !Array.isArray(settings.budget)
+    ? settings.budget
+    : {};
+  const reserveRaw = nonNegativeNumberOrNull(
+    raw.reserveThreshold ?? settings.quotaReserveThreshold,
+    DEFAULT_BUDGET_POLICY.reserveThreshold,
+  );
+  const staleRaw = nonNegativeIntOrNull(
+    raw.staleQuotaMs ?? settings.quotaStaleMs,
+    DEFAULT_BUDGET_POLICY.staleQuotaMs,
+  );
+  return {
+    maxCostUsd: nonNegativeNumberOrNull(raw.maxCostUsd ?? settings.budgetMaxCostUsd, DEFAULT_BUDGET_POLICY.maxCostUsd),
+    maxTokens: nonNegativeIntOrNull(raw.maxTokens ?? settings.budgetMaxTokens, DEFAULT_BUDGET_POLICY.maxTokens),
+    maxDurationMs: nonNegativeIntOrNull(
+      raw.maxDurationMs ?? settings.budgetMaxDurationMs,
+      DEFAULT_BUDGET_POLICY.maxDurationMs,
+    ),
+    maxRetries: nonNegativeIntOrNull(raw.maxRetries ?? settings.budgetMaxRetries, DEFAULT_BUDGET_POLICY.maxRetries),
+    reserveThreshold: Math.min(1, reserveRaw),
+    staleQuotaMs: staleRaw,
+  };
+}
+
+/**
+ * Reads adaptive learning policy toggles from `<workspace>/settings.json`.
+ */
+export function readAdaptiveSettings(workspace) {
+  const settings = readWorkspaceSettings(workspace);
+  const raw = settings.adaptive && typeof settings.adaptive === 'object' && !Array.isArray(settings.adaptive)
+    ? settings.adaptive
+    : {};
+  return {
+    adaptiveEnabled:
+      typeof (raw.enabled ?? settings.adaptiveEnabled) === 'boolean'
+        ? (raw.enabled ?? settings.adaptiveEnabled)
+        : DEFAULT_ADAPTIVE_SETTINGS.adaptiveEnabled,
+    adaptiveStrictBudget:
+      typeof (raw.strictBudget ?? settings.adaptiveStrictBudget) === 'boolean'
+        ? (raw.strictBudget ?? settings.adaptiveStrictBudget)
+        : DEFAULT_ADAPTIVE_SETTINGS.adaptiveStrictBudget,
+  };
+}
+
 /**
  * Returns the configurable runner settings for display in the web configuration and CLI.
  */
@@ -396,6 +511,9 @@ export function getConfigurableSettings(workspace) {
   const raw = readWorkspaceSettings(workspace);
   const stack = readStackSettings(workspace);
   const retro = readRetroSettings(workspace);
+  const delegation = readDelegationSettings(workspace);
+  const budget = readBudgetSettings(workspace);
+  const adaptive = readAdaptiveSettings(workspace);
   const permissionMode =
     typeof raw.permissionMode === 'string' && raw.permissionMode.trim().length > 0
       ? raw.permissionMode.trim()
@@ -442,6 +560,9 @@ export function getConfigurableSettings(workspace) {
     stackedPrs: stack.enabled,
     stackMaxFiles: stack.maxFiles,
     ...retro,
+    ...adaptive,
+    delegation,
+    budget,
   };
 }
 

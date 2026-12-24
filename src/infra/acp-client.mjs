@@ -27,8 +27,50 @@ export function createAcpClient({
   let nextId = 1;
   let closed = false;
   let stdoutBuf = '';
+  let lastUsage = null;
   /** @type {Map<number|string, { resolve: Function, reject: Function }>} */
   const pending = new Map();
+
+  const recordUsage = (raw) => {
+    if (!raw || typeof raw !== 'object') return;
+    const inputTokens = Number(raw.inputTokens ?? raw.input_tokens ?? raw.promptTokens ?? raw.prompt_tokens ?? 0);
+    const outputTokens = Number(raw.outputTokens ?? raw.output_tokens ?? raw.completionTokens ?? raw.completion_tokens ?? 0);
+    const cacheCreate = Number(raw.cacheCreationInputTokens ?? raw.cache_creation_input_tokens ?? 0);
+    const cacheRead = Number(raw.cacheReadInputTokens ?? raw.cache_read_input_tokens ?? 0);
+    const contextTokensRaw = raw.contextTokens ?? raw.context_tokens ?? raw.contextWindowUsed;
+    const totalTokensRaw = raw.totalTokens ?? raw.total_tokens;
+    const costUsdRaw = raw.costUsd ?? raw.cost_usd ?? raw.totalCostUsd ?? raw.total_cost_usd;
+
+    const hasInput = Number.isFinite(inputTokens) && inputTokens > 0;
+    const hasOutput = Number.isFinite(outputTokens) && outputTokens > 0;
+    const hasCache = (Number.isFinite(cacheCreate) && cacheCreate > 0) || (Number.isFinite(cacheRead) && cacheRead > 0);
+    const hasCtx = typeof contextTokensRaw === 'number' && Number.isFinite(contextTokensRaw) && contextTokensRaw >= 0;
+    const hasTotal = typeof totalTokensRaw === 'number' && Number.isFinite(totalTokensRaw) && totalTokensRaw >= 0;
+    const hasCost = typeof costUsdRaw === 'number' && Number.isFinite(costUsdRaw) && costUsdRaw >= 0;
+
+    if (!hasInput && !hasOutput && !hasCache && !hasCtx && !hasTotal && !hasCost) return;
+
+    const prev = lastUsage || {
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      contextTokens: 0,
+      costUsd: null,
+    };
+    const nextInput = hasInput ? inputTokens + (Number.isFinite(cacheCreate) ? cacheCreate : 0) + (Number.isFinite(cacheRead) ? cacheRead : 0) : prev.inputTokens;
+    const nextOutput = hasOutput ? outputTokens : prev.outputTokens;
+    const nextCtx = hasCtx ? contextTokensRaw : (hasInput || hasCache ? nextInput : prev.contextTokens);
+    const nextTotal = hasTotal ? totalTokensRaw : nextInput + nextOutput;
+    const nextCost = hasCost ? costUsdRaw : prev.costUsd;
+
+    lastUsage = {
+      inputTokens: nextInput,
+      outputTokens: nextOutput,
+      totalTokens: nextTotal,
+      contextTokens: nextCtx,
+      costUsd: nextCost,
+    };
+  };
 
   const rejectAllPending = (err) => {
     for (const entry of pending.values()) {
@@ -128,8 +170,13 @@ export function createAcpClient({
       return;
     }
 
-    if (msg.method === 'session/update' && typeof onUpdate === 'function') {
-      onUpdate(msg.params ?? {});
+    if (msg.method === 'session/update') {
+      const params = msg.params ?? {};
+      const update = params.update;
+      if (update?.usage) recordUsage(update.usage);
+      else if (params.usage) recordUsage(params.usage);
+      else if (update?.sessionUpdate === 'usage' || update?.sessionUpdate === 'usage_update') recordUsage(update);
+      if (typeof onUpdate === 'function') onUpdate(params);
     }
   };
 
@@ -213,7 +260,29 @@ export function createAcpClient({
       return request('session/prompt', {
         sessionId,
         prompt: [{ type: 'text', text: String(text ?? '') }],
-      }, writeChunk);
+      }, writeChunk).then((res) => {
+        if (res && typeof res === 'object') {
+          if (res.usage) recordUsage(res.usage);
+          else if (res.costUsd != null || res.totalCostUsd != null || res.cost_usd != null) recordUsage(res);
+        }
+        return res;
+      });
+    },
+    getUsage() {
+      return lastUsage ? { ...lastUsage } : null;
+    },
+    resetUsage({ keepContext = false } = {}) {
+      if (keepContext && lastUsage) {
+        lastUsage = {
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          contextTokens: lastUsage.contextTokens ?? 0,
+          costUsd: null,
+        };
+      } else {
+        lastUsage = null;
+      }
     },
     cancel({ sessionId }) {
       notify('session/cancel', { sessionId });

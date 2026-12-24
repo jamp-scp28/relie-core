@@ -208,6 +208,17 @@ export const BACKGROUND_PROCESS_TIMEOUT_RULE =
   'Cap wait time at 5 minutes max (pass explicit timeouts where supported, e.g. `node --test --test-timeout=300000`, and set background notification timeouts <= 300s). ' +
   'If a command or background process exceeds 5 minutes or stops producing output, cancel/kill it, inspect its logs to diagnose why it hung, and fix the root cause instead of waiting forever.';
 
+export const ADAPTIVE_CLI_RULE =
+  'Adaptive execution CLI (append `--json` for structured effective settings and blocked decisions): ' +
+  '`relie usage [--refresh]`, ' +
+  '`relie delegate --role <search|plan|execute|review> [--effort <level>] [--dedupe-key <key>] "<prompt>"`, ' +
+  '`relie session effort <id> <level>`, ' +
+  '`relie reassign <id> [--engine <e>] [--model <m>] [--effort <l>]`, ' +
+  '`relie route explain [--role <r>]`, ' +
+  '`relie brain explain [<decisionId>]`, ' +
+  '`relie brain learning [status|on|off]`, and ' +
+  '`relie brain budget [show|set]`.';
+
 function clipText(s, max = 220) {
   const collapsed = String(s ?? '').trim().split(/\s+/).filter(Boolean).join(' ');
   const chars = Array.from(collapsed);
@@ -249,6 +260,9 @@ export function buildTurnNote({
   loop = null,
   loopTemplate = null,
   includeNextSteps = false,
+  includeAdaptiveCli = false,
+  effectiveSettings = null,
+  routeReceipt = null,
 } = {}) {
   let note = '';
 
@@ -351,6 +365,36 @@ export function buildTurnNote({
 
   if (brainBlock && String(brainBlock).trim() !== '') {
     note += `\n\n${String(brainBlock).trim()}`;
+  }
+
+  if (routeReceipt && typeof routeReceipt === 'object') {
+    const parts = [];
+    if (routeReceipt.engine) parts.push(`engine=${routeReceipt.engine}`);
+    if (routeReceipt.model) parts.push(`model=${routeReceipt.model}`);
+    if (routeReceipt.effort) parts.push(`effort=${routeReceipt.effort}`);
+    if (routeReceipt.pool) parts.push(`pool=${routeReceipt.pool}`);
+    if (routeReceipt.fallbackUsed) parts.push('fallback=true');
+    if (parts.length > 0) {
+      note += `\n\nEffective route: ${parts.join(', ')}`;
+    }
+  }
+
+  if (effectiveSettings && typeof effectiveSettings === 'object') {
+    const lines = [];
+    if (effectiveSettings.effort) lines.push(`effort: ${effectiveSettings.effort}`);
+    if (effectiveSettings.budget && typeof effectiveSettings.budget === 'object') {
+      lines.push(`budget: ${JSON.stringify(effectiveSettings.budget)}`);
+    }
+    if (effectiveSettings.delegation && typeof effectiveSettings.delegation === 'object') {
+      lines.push(`delegation: maxDepth=${effectiveSettings.delegation.maxDepth}, maxConcurrentChildren=${effectiveSettings.delegation.maxConcurrentChildren}`);
+    }
+    if (lines.length > 0) {
+      note += `\n\nEffective execution settings:\n${lines.map((l) => `- ${l}`).join('\n')}`;
+    }
+  }
+
+  if (includeAdaptiveCli) {
+    note += `\n\n${ADAPTIVE_CLI_RULE}`;
   }
 
   note += skillNote(workspace, prompt);

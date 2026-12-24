@@ -35,15 +35,30 @@ export function sessionList(st, index, { filter, query, noGoal, jobs }) {
 }
 
 export function sessionRow({ session: s, title, label, state, live, link, project, time }, selected, K, onClick) {
-  const source = s.origin === 'job' ? 'Job' : '';
+  const source = s.origin === 'job' ? 'Job' : s.origin === 'delegate' ? 'Delegate' : '';
+  const routeText = [s.engine, s.model].filter(Boolean).join(':');
+  const effortText = s.effort ? String(s.effort) : '';
+  const roleText = s.role && s.role !== 'session' ? String(s.role) : '';
+  const adaptiveBadge = [roleText, routeText, effortText].filter(Boolean).join(' · ');
   const context = [source, link, project].filter(Boolean).join(' · ');
   const age = time ? elapsedLabel(time).replace(/^\d+s$/, 'now') : '';
-  const tooltip = [title, label, context, time && new Date(time).toLocaleString(), s.id].filter(Boolean).join(' · ');
-  return h('div', { class: ['sg-row', 'sg-session', selected && 'is-selected', live && 'is-running'], dataset: { state } },
+  const tooltip = [title, label, adaptiveBadge, context, time && new Date(time).toLocaleString(), s.id].filter(Boolean).join(' · ');
+  const hasParent = Boolean(s.parentId);
+  return h('div', {
+    class: ['sg-row', 'sg-session', selected && 'is-selected', live && 'is-running', hasParent && 'is-child'],
+    dataset: {
+      state,
+      ...(s.engine ? { engine: s.engine } : {}),
+      ...(s.effort ? { effort: s.effort } : {}),
+      ...(hasParent ? { parentId: s.parentId } : {}),
+    },
+  },
     h('button', { type: 'button', class: 'sg-link', dataset: { key: 'session-' + s.id },
-      'aria-current': selected ? 'page' : null, 'aria-label': [title, label, context, age].filter(Boolean).join(', '),
+      'aria-current': selected ? 'page' : null,
+      'aria-label': [title, label, adaptiveBadge, context, age].filter(Boolean).join(', '),
       title: tooltip, onClick },
       h('span', { class: 'sg-marker', 'aria-hidden': 'true', style: { color: K.stateColor(state) } }),
       h('span', { class: 'sg-name' }, title),
+      adaptiveBadge ? h('span', { class: 'sg-adaptive-badge' }, adaptiveBadge) : null,
       h('span', { class: 'sg-meta' }, h('span', null, label), h('span', null, context), h('time', null, age))));
 }

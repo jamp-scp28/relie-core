@@ -109,6 +109,7 @@ export async function runCli(
       stdout,
       stderr,
       cwd,
+      env,
       spawn,
       seenFile,
       api,

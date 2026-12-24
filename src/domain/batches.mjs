@@ -3,6 +3,8 @@
  * Ported from relie/desktop/island-gpui/src/console/session.rs and relie/server/src/domain/agents.rs.
  */
 
+import { isEnginePinned, isModelPinned } from './execution-policy.mjs';
+
 const MAX_HEADLINE_CHARS = 140;
 
 /**
@@ -218,11 +220,22 @@ export function applyRunOptions(tasks, { engine = '', model = '' } = {}) {
   const mod = String(model ?? '').trim();
   return (tasks ?? []).map((t) => {
     const next = { ...t };
-    if (eng) {
-      if (next.engine && next.engine !== eng) delete next.model;
+    const pinEngine = isEnginePinned(next);
+    const pinModel = isModelPinned(next);
+    const hasEngine = typeof next.engine === 'string' && next.engine.trim().length > 0;
+    const hasModel = typeof next.model === 'string' && next.model.trim().length > 0;
+    let engineChanged = false;
+
+    if (eng && !(pinEngine && hasEngine)) {
+      if (hasEngine && next.engine !== eng) {
+        engineChanged = true;
+        if (!pinModel) delete next.model;
+      }
       next.engine = eng;
     }
-    if (mod) next.model = mod;
+    if (mod && !(pinModel && hasModel && !engineChanged)) {
+      next.model = mod;
+    }
     return next;
   });
 }

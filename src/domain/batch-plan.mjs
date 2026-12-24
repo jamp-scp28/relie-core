@@ -4,6 +4,8 @@
  * what a batch is for (and what each task should deliver) next to its tasks.
  */
 
+import { parseBooleanFlag, pickExecutionPolicy } from './execution-policy.mjs';
+
 const EXPECTED_RE = /expected\s+result/i;
 
 function cleanLine(line) {
@@ -93,6 +95,14 @@ const COLUMN_KEYS = [
   ['ownedFiles', /owned|files?/],
   ['expectedOutcome', /outcome|result|deliver/],
   ['verification', /verif|check|test/],
+  ['role', /^role$/],
+  ['difficulty', /^(?:difficulty|complexity)$/],
+  ['effort', /^(?:effort|reasoning\s*effort)$/],
+  ['engine', /^engine$/],
+  ['model', /^model$/],
+  ['allowFallback', /^(?:allow\s*)?fallback$/],
+  ['enginePin', /^engine\s*pin$/],
+  ['modelPin', /^model\s*pin$/],
 ];
 
 /**
@@ -136,6 +146,7 @@ function extractWavePlanJson(text) {
       const task = String(item?.task ?? item?.title ?? '').trim();
       if (!task) return null;
       const layer = normalizeJsonLayer(item?.layer);
+      const policy = pickExecutionPolicy(item);
       return {
         wave: Number.isFinite(waveNum) && waveNum > 0 ? waveNum : null,
         task,
@@ -147,8 +158,8 @@ function extractWavePlanJson(text) {
         ...(layer != null ? { layer } : {}),
         ...(typeof item?.engine === 'string' && item.engine ? { engine: item.engine } : {}),
         ...(typeof item?.model === 'string' && item.model ? { model: item.model } : {}),
-        ...(typeof item?.role === 'string' && item.role ? { role: item.role } : {}),
         ...(typeof item?.repo === 'string' && item.repo.trim() ? { repo: item.repo.trim() } : {}),
+        ...policy,
       };
     })
     .filter(Boolean);
@@ -178,6 +189,25 @@ export function extractWavePlan(text) {
       const task = cell('task').replace(/\*\*/g, '').trim();
       if (!task) continue;
       const layer = cell('layer').replace(/\*\*/g, '').trim();
+      const engine = cell('engine').replace(/[`*]/g, '').trim();
+      const model = cell('model').replace(/[`*]/g, '').trim();
+      const rawRole = cell('role').replace(/[`*]/g, '').trim();
+      const rawDiff = cell('difficulty').replace(/[`*]/g, '').trim();
+      const rawEffort = cell('effort').replace(/[`*]/g, '').trim();
+      const rawFallback = cell('allowFallback').replace(/[`*]/g, '').trim();
+      const rawEnginePin = cell('enginePin').replace(/[`*]/g, '').trim();
+      const rawModelPin = cell('modelPin').replace(/[`*]/g, '').trim();
+      const parsedFallback = parseBooleanFlag(rawFallback);
+      const parsedEnginePin = parseBooleanFlag(rawEnginePin);
+      const parsedModelPin = parseBooleanFlag(rawModelPin);
+      const policy = pickExecutionPolicy({
+        ...(rawRole ? { role: rawRole } : {}),
+        ...(rawDiff ? { difficulty: rawDiff } : {}),
+        ...(rawEffort ? { effort: rawEffort } : {}),
+        ...(parsedFallback !== undefined ? { allowFallback: parsedFallback === null ? rawFallback : parsedFallback } : {}),
+        ...(parsedEnginePin !== undefined ? { enginePin: parsedEnginePin === null ? rawEnginePin : parsedEnginePin } : {}),
+        ...(parsedModelPin !== undefined ? { modelPin: parsedModelPin === null ? rawModelPin : parsedModelPin } : {}),
+      });
       rows.push({
         wave: waveMatch ? Math.max(1, Number(waveMatch[1])) : null,
         task,
@@ -185,6 +215,9 @@ export function extractWavePlan(text) {
         expectedOutcome: cell('expectedOutcome'),
         verification: cell('verification'),
         ...(layer ? { layer } : {}),
+        ...(engine ? { engine } : {}),
+        ...(model ? { model } : {}),
+        ...policy,
       });
     }
   }
@@ -592,11 +625,23 @@ export function applyPlanToTasks(tasks, rows) {
     const row = byTask.get(ti);
     if (!row) return task;
     const owned = Array.isArray(task?.ownedFiles) && task.ownedFiles.length > 0 ? task.ownedFiles : row.ownedFiles;
+    const taskPolicy = pickExecutionPolicy(task);
+    const rowPolicy = pickExecutionPolicy(row);
+    const mergedPolicy = { ...rowPolicy, ...taskPolicy };
+    const rowEngine = typeof row.engine === 'string' ? row.engine.trim() : '';
+    const rowModel = typeof row.model === 'string' ? row.model.trim() : '';
+    const useRowEngine = (!taskPolicy.enginePin && rowPolicy.enginePin && rowEngine) || !String(task?.engine ?? '').trim();
+    const useRowModel = (!taskPolicy.modelPin && rowPolicy.modelPin && rowModel) || !String(task?.model ?? '').trim();
+    const engine = useRowEngine ? (rowEngine || String(task?.engine ?? '').trim()) : String(task?.engine ?? '').trim();
+    const model = useRowModel ? (rowModel || String(task?.model ?? '').trim()) : String(task?.model ?? '').trim();
     return {
       ...task,
       ownedFiles: owned,
       expectedOutcome: String(task?.expectedOutcome ?? '').trim() || row.expectedOutcome,
       verification: String(task?.verification ?? '').trim() || row.verification,
+      ...(engine ? { engine } : {}),
+      ...(model ? { model } : {}),
+      ...mergedPolicy,
     };
   });
 }

@@ -64,3 +64,19 @@ If `findWorkspace` returns `null`, `resolveDbPath` throws `CliError` for [bin/re
 - **Claude Code** (`claude`): invokes `'claude'` with `buildClaudeArgs` (`-p --output-format stream-json --input-format stream-json ...`).
 - **Antigravity** (`agy`): invokes `opts?.env?.RELIE_AGY_BIN || 'agy'` with `buildAgyArgs`.
 - **Codex** (`codex`): invokes [src/infra/codex-config.mjs](src/infra/codex-config.mjs) `resolveCodexBin(opts?.env)` (checking `RELIE_CODEX_BIN`, `CODEX_CLI_PATH`, `PATH`, `$CODEX_HOME/config.toml`, `WindowsApps`, `$CODEX_HOME/.sandbox-bin`, falling back to `'codex'`) with `buildCodexArgs`.
+
+## Adaptive Brain Architecture (`[R1]`)
+
+The Adaptive Brain learns routing preferences (`engine:model:effort`) from historical task outcomes while keeping existing startup, onboarding, and `brain_turn_metrics` consumers backward-compatible.
+
+| Layer | File | Responsibility |
+| :--- | :--- | :--- |
+| Storage | [src/infra/db/brain.mjs](src/infra/db/brain.mjs) | Non-destructively extends `brain_turn_metrics` with attempt outcome fields (`task_id`, `attempt_id`, `role`, `difficulty`, `engine`, `model`, `effort`, `pool`, `provider_account`, `outcome`, `accepted`, `duration_ms`, `retry_count`, `cost_usd`, `input_tokens`, `output_tokens`, `evidence_json`, `route_key`, `decision_id`) and adds `brain_routing_decisions`. Supports idempotent outcome attribution by `attempt_id` (`recordAttemptOutcome`) and deterministic history queries (`listAttemptHistory`). |
+| Domain | [src/domain/brain/adaptive.mjs](src/domain/brain/adaptive.mjs) | Pure, zero-I/O engine for task `classifyTask` (`role`, `difficulty`), Beta-Binomial posterior acceptance scoring (`computeBetaPosterior`), efficiency/latency/retry normalization (`scoreCandidateRoute`), budget constraint filtering, cold-start defaults, manual overrides, opt-out (`enabled: false`), decision explanations (`formatDecisionExplanation`), and chronological no-leakage replay (`replayAdaptiveRouting`). |
+| Application | [src/app/adaptive-brain.mjs](src/app/adaptive-brain.mjs) | Persists configurable policy in `brain_meta` (`adaptive_policy_json`), records attempts (`recordAttempt`), attributes review outcomes (`attributeOutcome`), selects and logs decisions (`chooseRoute`), explains stored decisions (`explainDecision`), and replays decisions over SQLite history (`replayDecisions`). |
+
+### Data Flow & Guarantees
+
+1. **Cold start & opt-out:** When no historical attempts exist for a `(role, difficulty)` cohort (or when `policy.enabled === false`), routing deterministically falls back to `DEFAULT_COLD_START_ROUTING`. Manual overrides bypass learning and are tagged with `overrideApplied: true`.
+2. **Outcome attribution:** Unresolved attempts (`accepted === null`, e.g. `pending`, `cancelled`, `interrupted`, `retry`) are excluded from Beta posterior acceptance counts so only verified accept/reject/fail/timeout evidence shifts routing.
+3. **Explainable replay:** Every persisted decision in `brain_routing_decisions` records candidate breakdowns, weights, budget constraints, and `statsScope` (`role_difficulty`, `role`, `cold_start`, `override`, or `disabled`). `replayAdaptiveRouting` orders history chronologically and filters strictly before each task timestamp/index to prevent future leakage.

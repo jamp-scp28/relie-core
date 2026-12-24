@@ -8,6 +8,7 @@ import { listGoals } from '../../src/infra/db/goals.mjs';
 import { openDb as defaultOpenDb } from '../../src/infra/db/mod.mjs';
 import { listSessions } from '../../src/infra/db/sessions.mjs';
 import { connectApi as defaultConnectApi } from '../../src/infra/standalone-api.mjs';
+import { readAdaptiveSummary } from './adaptive-routes.mjs';
 import { createConfigRoutes } from './config-routes.mjs';
 import { createGoalRoutes, unseenSessionIds, withLoopSteps } from './goal-routes.mjs';
 import { createRoutes } from './routes.mjs';
@@ -30,6 +31,7 @@ export async function runWeb({
   db = null,
   workspace = null,
   api = null,
+  supervisor = null,
   port = 0,
   host = '127.0.0.1',
   token,
@@ -60,6 +62,7 @@ export async function runWeb({
   let activeDb = db ?? null;
   let activeWorkspace = workspace ?? null;
   let activeApi = api ?? null;
+  let activeSupervisor = supervisor ?? null;
   let workerStarted = false;
 
   let ownedDb = null;
@@ -108,6 +111,7 @@ export async function runWeb({
       unseen: unseenSessionIds(sessions, seenFile),
       // Lets the UI show "coordinator is choosing the next step" between loop sessions.
       worker: readWorkerStatus(activeWorkspace),
+      adaptive: readAdaptiveSummary(activeDb, activeSupervisor),
     };
   };
 
@@ -128,13 +132,14 @@ export async function runWeb({
     }
   };
 
-  const activateStudy = ({ db: nextDb, workspace: nextWorkspace, api: nextApi }) => {
+  const activateStudy = ({ db: nextDb, workspace: nextWorkspace, api: nextApi, supervisor: nextSupervisor = activeSupervisor }) => {
     activeDb = nextDb;
     activeWorkspace = nextWorkspace ?? null;
     activeApi = nextApi ?? null;
+    activeSupervisor = nextSupervisor ?? null;
     last = '';
 
-    const routes = createRoutes({ api: activeApi, db: activeDb, workspace: activeWorkspace });
+    const routes = createRoutes({ api: activeApi, db: activeDb, workspace: activeWorkspace, supervisor: activeSupervisor });
     const goalRoutes = createGoalRoutes({ db: activeDb, api: activeApi, pinsFile, seenFile });
     const configRoutes = createConfigRoutes({ db: activeDb, workspace: activeWorkspace });
 

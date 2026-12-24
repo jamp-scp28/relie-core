@@ -19,6 +19,9 @@ Commands:
   ls                                     Show category -> project -> session tree
   sessions [--open|--closed] [-q <text>] List sessions
   session <id> [--full]                  Show session details and turns
+  session effort <id> <level>            Set reasoning effort for subsequent turns
+  session set <id> [--effort <l>] [--engine <e>] [--model <m>] [--next-turn]
+                                         Configure subsequent turn execution settings
   resume <id>                            Resume a Claude session in this terminal
   goal list                              List goals and groups
   goal show <id>                         Show goal details and recent events
@@ -53,7 +56,13 @@ Commands:
   batch fix <id> [--review <id>] [--engine <e>] [--model <id>]
                                          Spawn a fix wave for a batch
   step approve|dismiss <id>              Approve or dismiss a step proposal
-  delegate [--role <search|plan|execute>] [--goal <id>] "<question>"
+  delegate [--role <search|plan|execute|review>] [--goal <id>] [--engine <e>] [--model <m>] [--effort <l>] [--dedupe-key <k>] "<question>"
+  reassign <id> [--engine <e>] [--model <m>] [--effort <l>] [--reason <txt>] [--override] [--no-fallback]
+                                         Reassign a session or batch task to another route/effort
+  usage [--refresh] [--engine <e>] [--account <id>] [--pool <p>] [--scope <subscription|context>] [--check-readiness]
+                                         Inspect provider quota usage, cooldowns, and blocked routes
+  route [explain] [--role <r>] [--difficulty <d>] [--engine <e>] [--model <m>] [--effort <l>] [--pool <p>] [--account <id>]
+                                         Explain effective routing and blocked decisions
   acp install
   job list|add|approve|pause|resume|rm|archive
                                          Manage scheduled background jobs
@@ -63,8 +72,8 @@ Commands:
                                          Inspect loop retrospectives, issues, and auto-applies
   playbook list|add|edit|retire          Manage playbook rules and pitfalls
   postmortem list|add|edit|evaluate|rm   Alias for playbook (writes to Playbook)
-  brain list|add|approve [--revive]|retire|inbox|log|dismiss|distill [--run]|redistill --goal <id>|rescan <session>|collapse|stats|export [file] [--all]|import <file> [--dry-run]
-                                         Manage local learning brain, correction inbox, and portable rules
+  brain list|add|approve [--revive]|retire|inbox|log|dismiss|distill [--run]|redistill --goal <id>|rescan <session>|collapse|stats|adaptive-stats|explain [<id>]|policy [show|set]|learning [status|on|off]|budget [show|set]|export [file] [--all]|import <file> [--dry-run]
+                                         Manage local learning brain, adaptive routing, budgets, and portable rules
   hook --engine <claude|agy|codex>       Unified stdin/stdout hook adapter for Claude Code, Antigravity CLI, and Codex CLI
   worker [--once]                        Run unattended autopilot and scheduled jobs
   brief [--project <p>] [--goal <id>]    Print the agent brief
@@ -158,6 +167,40 @@ const CLI_OPTIONS = {
   run: { type: 'boolean', default: false },
   approve: { type: 'boolean', default: false },
   revive: { type: 'boolean', default: false },
+  effort: { type: 'string' },
+  difficulty: { type: 'string' },
+  account: { type: 'string' },
+  pool: { type: 'string' },
+  task: { type: 'string' },
+  decision: { type: 'string' },
+  'max-depth': { type: 'string' },
+  'max-concurrency': { type: 'string' },
+  'max-cost': { type: 'string' },
+  'max-tokens': { type: 'string' },
+  'max-duration-ms': { type: 'string' },
+  'max-retries': { type: 'string' },
+  reserve: { type: 'string' },
+  'stale-ms': { type: 'string' },
+  enable: { type: 'boolean', default: false },
+  disable: { type: 'boolean', default: false },
+  'strict-budget': { type: 'boolean', default: false },
+  'no-strict-budget': { type: 'boolean', default: false },
+  weights: { type: 'string' },
+  prior: { type: 'string' },
+  'half-life-ms': { type: 'string' },
+  'policy-version': { type: 'string' },
+  'allow-fallback': { type: 'boolean', default: false },
+  'no-fallback': { type: 'boolean', default: false },
+  'pin-engine': { type: 'boolean', default: false },
+  'pin-model': { type: 'boolean', default: false },
+  parent: { type: 'string' },
+  'dedupe-key': { type: 'string' },
+  'permission-mode': { type: 'string' },
+  scope: { type: 'string' },
+  refresh: { type: 'boolean', default: false },
+  'next-turn': { type: 'boolean', default: false },
+  override: { type: 'boolean', default: false },
+  'check-readiness': { type: 'boolean', default: false },
 };
 
 /** Formats help text globally or for a specific config command. */

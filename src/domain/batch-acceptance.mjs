@@ -51,12 +51,63 @@ export function reviewInstructions(snapshot, tasks) {
   ].join('\n\n');
 }
 
+function parseEvidenceLine(lines, id) {
+  const entries = lines.filter(line => line.startsWith(id + ' '));
+  if (entries.length !== 1) {
+    return { status: 'missing', detail: entries.length === 0 ? 'Missing evidence line' : `Duplicate evidence lines (${entries.length})` };
+  }
+  const rest = entries[0].slice(id.length);
+  if (/^ PASS - \S.{9,}$/.test(rest)) {
+    return { status: 'pass', detail: rest.slice(' PASS - '.length).trim() };
+  }
+  if (/^ FAIL\b/.test(rest)) {
+    return { status: 'fail', detail: rest.replace(/^ FAIL\s*-?\s*/, '').trim() };
+  }
+  return { status: 'missing', detail: rest.trim() };
+}
+
+/**
+ * Evaluates structured per-requirement and per-task acceptance evidence from a review summary.
+ * Returns individual statuses so callers can attribute learning outcomes accurately per task.
+ */
+export function evaluateAcceptanceEvidence(snapshot, text) {
+  const raw = String(text ?? '').trim();
+  const lines = raw ? raw.split(/\r?\n/).map(line => line.trim()) : [];
+  const parsedResult = parseReviewResult(raw);
+  const trailingOk = lines.length > 0 && /^RESULT: APPROVE(?:_WITH_NOTES)?$/.test(lines.at(-1));
+  const hasAnyFailLine = lines.some(line => /^\[[RT]\d+\] FAIL\b/.test(line));
+
+  const requirements = {};
+  const failingIds = [];
+  for (const id of snapshot?.requirements ?? []) {
+    const entry = parseEvidenceLine(lines, id);
+    requirements[id] = entry;
+    if (entry.status !== 'pass') failingIds.push(id);
+  }
+
+  const checks = [];
+  for (const check of snapshot?.checks ?? []) {
+    const entry = parseEvidenceLine(lines, check.id);
+    checks.push({
+      id: check.id,
+      title: check.title ?? '',
+      refs: Array.isArray(check.refs) ? check.refs : [],
+      status: entry.status,
+      detail: entry.detail,
+    });
+    if (entry.status !== 'pass') failingIds.push(check.id);
+  }
+
+  const pass = Boolean(parsedResult.pass && trailingOk && !hasAnyFailLine && failingIds.length === 0);
+  return {
+    pass,
+    overallVerdict: pass ? 'pass' : 'needs_fix',
+    requirements,
+    checks,
+    failingIds,
+  };
+}
+
 export function evidencePasses(snapshot, text) {
-  const lines = text.trim().split(/\r?\n/).map(line => line.trim());
-  if (!parseReviewResult(text).pass || !/^RESULT: APPROVE(?:_WITH_NOTES)?$/.test(lines.at(-1))) return false;
-  if (lines.some(line => /^\[[RT]\d+\] FAIL\b/.test(line))) return false;
-  return [...snapshot.requirements, ...snapshot.checks.map(c => c.id)].every(id => {
-    const entries = lines.filter(line => line.startsWith(id + ' '));
-    return entries.length === 1 && /^ PASS - \S.{9,}$/.test(entries[0].slice(id.length));
-  });
+  return evaluateAcceptanceEvidence(snapshot, text).pass;
 }
