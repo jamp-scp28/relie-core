@@ -499,3 +499,13 @@ button:not(:disabled) {
 .md th, .md td { border: 1px solid var(--color-line); padding: 0.25em 0.55em; text-align: left; }
 .md th { background: var(--color-card); font-weight: 600; }
 .md input[type="checkbox"] { margin-right: 0.35em; vertical-align: middle; }
+
+/* Inline review artifacts and typed questions in chat bubbles */
+.chat-review { margin-top: 0.6rem; display: grid; gap: 0.6rem; min-width: 0; }
+.chat-review.is-stale { opacity: 0.7; }
+.chat-review-superseded, .chat-review-pending { margin: 0; color: var(--color-muted); font-size: var(--text-body-sm); }
+.chat-review-questions { display: grid; gap: 0.6rem; }
+.chat-review-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.chat-review-status { color: var(--color-muted); font-size: var(--text-body-sm); }
+.approval-card-question-inputs { display: grid; gap: 0.6rem; margin-top: 0.5rem; }
+

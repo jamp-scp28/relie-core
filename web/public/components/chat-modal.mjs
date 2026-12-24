@@ -13,6 +13,10 @@ import {
   nextToolSteps,
 } from '../lib/live-activity.mjs';
 import { renderApprovalCard } from './approval-card.mjs';
+import { createQuestionState } from '../lib/question-state.mjs';
+import { extractReviewBlocks } from '../lib/review-stream.mjs';
+import { renderQuestionInput } from './question-input.mjs';
+import { renderReviewArtifact } from './review-artifact.mjs';
 import { svgIcon } from './study/shared.mjs';
 import { openModal } from './modal.mjs';
 
@@ -147,10 +151,125 @@ async function copyText(text, doc) {
   }
 }
 
-function buildTurnBubble(turn, doc, isClosed) {
+const draftKey = (artifact) => `${artifact.id}:${artifact.rev}`;
+const hasDefault = (q) => q.default !== undefined || q.recommended !== undefined;
+
+function reviewQuestionInput(q, consentTargets) {
+  return {
+    ...q,
+    requiresConsent: q.requires_consent === true || consentTargets.has(q.target_id),
+    allowOther: q.allowOther === true && q.kind !== 'multi_choice',
+  };
+}
+
+/** Convert a question draft to the minimal review delta value, or undefined when unanswered. */
+function deltaAnswer(q, state) {
+  const value = state.answer;
+  if (value == null) return undefined;
+  if (q.kind === 'confirm') return value === 'Yes';
+  if (q.kind === 'single_choice' && !state.question.options.some((o) => o.value === value)) return { other: value };
+  return value;
+}
+
+/** Inline typed questions for one review revision. Drafts live outside the DOM so polling can rebuild it. */
+function buildReviewQuestions(artifact, draft, ctx, interactive) {
+  const questions = artifact.questions ?? [];
+  if (!questions.length || !interactive) return null;
+  const consentTargets = new Set((artifact.risks ?? []).filter((r) => r.requires_consent).map((r) => r.target_id));
+  const consentRisks = (artifact.risks ?? []).filter((r) => r.requires_consent);
+  const status = h('span', { class: 'chat-review-status', role: 'status' });
+  const defaultsBtn = h('button', { type: 'button', class: 'btn btn-small', onClick: () => submit(true) }, 'Accept defaults & continue');
+  const sendBtn = h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => submit(false) }, 'Send answers');
+  const inputs = questions.map((q, i) => {
+    let state = draft.states.get(q.id);
+    if (!state) {
+      state = createQuestionState(reviewQuestionInput(q, consentTargets), { index: i });
+      draft.states.set(q.id, state);
+    }
+    const input = renderQuestionInput(state, { index: i, onChange: () => update(), disabled: draft.sent });
+    return { q, state, input };
+  });
+
+  function answers() {
+    const out = {};
+    for (const { q, state } of inputs) {
+      const value = deltaAnswer(q, state);
+      if (value !== undefined) out[q.id] = value;
+    }
+    return out;
+  }
+  const notes = () => (draft.notes ?? []).filter((n) => n.text?.trim());
+  function update() {
+    const given = answers();
+    const consentOk = consentRisks.every((r) => questions.some((q) => q.target_id === r.target_id && q.id in given));
+    const defaultsOk = consentOk && questions.every((q) => q.id in given || (q.requires_consent !== true && !consentTargets.has(q.target_id) && hasDefault(q)));
+    defaultsBtn.disabled = draft.sent || draft.busy || !defaultsOk;
+    sendBtn.disabled = draft.sent || draft.busy || !(Object.keys(given).length || notes().length);
+    if (draft.sent) status.textContent = 'Sent';
+  }
+  async function submit(acceptDefaults) {
+    if (draft.sent || draft.busy) return;
+    const delta = { artifact_id: artifact.id, rev: artifact.rev };
+    const given = answers();
+    if (Object.keys(given).length) delta.answers = given;
+    if (notes().length) delta.notes = notes().map(({ target_id, text }) => ({ target_id, text: text.trim() }));
+    if (acceptDefaults) delta.accept_defaults = true;
+    draft.busy = true;
+    status.textContent = 'Sending…';
+    update();
+    try {
+      await ctx.submit(delta);
+      draft.sent = true;
+      for (const { input } of inputs) input.setDisabled(true);
+    } catch (err) {
+      status.textContent = err?.message ? `Not sent: ${err.message}` : 'Not sent';
+    } finally {
+      draft.busy = false;
+      update();
+    }
+  }
+  draft.refresh = update;
+  update();
+  return h('div', { class: 'chat-review-questions' },
+    inputs.map(({ input }) => input.node),
+    h('div', { class: 'chat-review-actions' }, defaultsBtn, sendBtn, status));
+}
+
+function buildReviewNode(artifact, ctx) {
+  const key = draftKey(artifact);
+  let draft = ctx.drafts.get(key);
+  if (!draft) {
+    draft = { states: new Map(), notes: [], sent: false, busy: false };
+    ctx.drafts.set(key, draft);
+  }
+  const interactive = ctx.latest.get(artifact.id) === artifact.rev;
+  const view = interactive ? artifact : { ...artifact, questions: (artifact.questions ?? []).filter((q) => q.requires_consent) };
+  return h('div', { class: ['chat-review', interactive ? '' : 'is-stale'] },
+    renderReviewArtifact(view, {
+      notes: draft.notes,
+      onNotesChange: (notes) => { draft.notes = notes; draft.refresh?.(); },
+      loadDetail: (target) => ctx.loadDetail(target),
+    }),
+    interactive ? null : h('p', { class: 'chat-review-superseded' }, 'Superseded by a newer revision.'),
+    buildReviewQuestions(artifact, draft, ctx, interactive));
+}
+
+/** Highest revision per artifact id across the transcript, so older revisions are read-only. */
+function latestReviewRevs(turns) {
+  const latest = new Map();
+  for (const t of turns) {
+    if (t?.role === 'user') continue;
+    for (const b of extractReviewBlocks(t?.text).blocks) latest.set(b.id, Math.max(latest.get(b.id) ?? 0, b.rev));
+  }
+  return latest;
+}
+
+function buildTurnBubble(turn, doc, isClosed, review = null) {
   const isUser = turn?.role === 'user';
   const timeText = formatTurnTime(turn);
   const rawText = String(turn?.text ?? '');
+  const extracted = !isUser && review ? extractReviewBlocks(rawText) : null;
+  const hasReview = Boolean(extracted && (extracted.blocks.length || extracted.pending));
   let copiedTimer = null;
 
   const copyBtn = rawText
@@ -194,7 +313,9 @@ function buildTurnBubble(turn, doc, isClosed) {
           copyBtn,
         )
       : null,
-    h('div', { class: 'chat-bubble-body md', html: renderMarkdown(rawText) }),
+    h('div', { class: 'chat-bubble-body md', html: renderMarkdown(hasReview ? extracted.text : rawText) }),
+    hasReview ? extracted.blocks.map((artifact) => buildReviewNode(artifact, review)) : null,
+    hasReview && extracted.pending ? h('p', { class: 'chat-review-pending', role: 'status' }, 'Preparing review…') : null,
   );
 }
 
@@ -251,6 +372,9 @@ function normalizePauseContext(raw, sessionId) {
  * @param {(sessionId: string) => any} [opts.onStop]
  * @param {(sessionId: string) => any} [opts.onStopAgents]
  * @param {(approval: any, allow: boolean, always?: boolean) => any} [opts.onAnswer]
+ * @param {(approval: any, answers: Record<string, string>) => any} [opts.onAnswerQuestion] AskUserQuestion answers (never a permission grant).
+ * @param {(delta: object, ctx: { sessionId: string }) => any} [opts.onSubmitReview] Minimal review delta delivery.
+ * @param {(target: { artifact_id: string, rev: number, target_id: string }) => Promise<any>} [opts.loadReviewDetail]
  * @param {() => void} [opts.onClose]
  * @param {number} [opts.pollMs=1500]
  * @param {{host: Element, memory: object, onSwap?: Function}} [opts.panel] Mount in the Study workspace.
@@ -267,6 +391,9 @@ export function openChatModal({
   onStop = null,
   onStopAgents = null,
   onAnswer = null,
+  onAnswerQuestion = null,
+  onSubmitReview = null,
+  loadReviewDetail = null,
   onClose = null,
   pollMs = 1500,
   container = null,
@@ -287,6 +414,26 @@ export function openChatModal({
       sending: false,
       error: null,
       activityExpanded: false,
+    };
+    const reviewCtx = {
+      drafts: new Map(),
+      latest: new Map(),
+      loadDetail: (target) => typeof loadReviewDetail === 'function'
+        ? loadReviewDetail({ ...target, sessionId })
+        : Promise.reject(new Error('Evidence is not available for this session')),
+      submit: async (delta) => {
+        if (modal.isClosed()) return;
+        const prompt = JSON.stringify(delta);
+        if (typeof onSubmitReview === 'function') await onSubmitReview(delta, { sessionId });
+        else if (typeof onSend === 'function') await onSend(prompt, { sessionId });
+        else {
+          await fetchJson(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+            method: 'POST',
+            body: JSON.stringify({ prompt }),
+          });
+        }
+        void refresh({ force: true });
+      },
     };
     let currentPauseSource = pauseContext;
     let lastPauseSig = '';
@@ -780,9 +927,14 @@ export function openChatModal({
     };
 
     const reconcileTurns = (turns) => {
-      const nextSigs = turns.map(
-        (t, idx) => `${t?.id ?? idx}|${t?.role ?? ''}|${t?.text ?? ''}|${formatTurnTime(t)}`,
-      );
+      reviewCtx.latest = latestReviewRevs(turns);
+      const nextSigs = turns.map((t, idx) => {
+        const text = String(t?.text ?? '');
+        const revs = t?.role !== 'user' && text.includes('<review>')
+          ? extractReviewBlocks(text).blocks.map((b) => `${b.id}:${b.rev}:${reviewCtx.latest.get(b.id) === b.rev}`).join(',')
+          : '';
+        return `${t?.id ?? idx}|${t?.role ?? ''}|${text}|${formatTurnTime(t)}|${revs}`;
+      });
       let changed = nextSigs.length !== renderedTurnSigs.length;
       if (!changed) {
         for (let i = 0; i < nextSigs.length; i += 1) {
@@ -797,7 +949,7 @@ export function openChatModal({
       const prefixMatches = nextSigs.length >= renderedTurnSigs.length && renderedTurnSigs.every((s, i) => s === nextSigs[i]);
       if (prefixMatches) {
         for (let i = renderedTurnSigs.length; i < turns.length; i += 1) {
-          const node = buildTurnBubble(turns[i], doc, modal.isClosed);
+          const node = buildTurnBubble(turns[i], doc, modal.isClosed, reviewCtx);
           renderedTurnNodes.push(node);
           turnsListEl.appendChild(node);
         }
@@ -809,7 +961,7 @@ export function openChatModal({
         const minLen = Math.min(renderedTurnNodes.length, turns.length);
         for (let i = 0; i < minLen; i += 1) {
           if (renderedTurnSigs[i] !== nextSigs[i]) {
-            const node = buildTurnBubble(turns[i], doc, modal.isClosed);
+            const node = buildTurnBubble(turns[i], doc, modal.isClosed, reviewCtx);
             turnsListEl.replaceChild(node, renderedTurnNodes[i]);
             renderedTurnNodes[i] = node;
           }
@@ -819,7 +971,7 @@ export function openChatModal({
           turnsListEl.removeChild(removed);
         }
         for (let i = minLen; i < turns.length; i += 1) {
-          const node = buildTurnBubble(turns[i], doc, modal.isClosed);
+          const node = buildTurnBubble(turns[i], doc, modal.isClosed, reviewCtx);
           renderedTurnNodes.push(node);
           turnsListEl.appendChild(node);
         }
@@ -830,7 +982,7 @@ export function openChatModal({
       renderedTurnNodes = turns.map((t, i) =>
         renderedTurnSigs[i] === nextSigs[i] && renderedTurnNodes[i]
           ? renderedTurnNodes[i]
-          : buildTurnBubble(t, doc, modal.isClosed),
+          : buildTurnBubble(t, doc, modal.isClosed, reviewCtx),
       );
       renderedTurnSigs = nextSigs;
       turnsListEl.replaceChildren(...renderedTurnNodes);
@@ -969,6 +1121,7 @@ export function openChatModal({
                 ...pending.map((a) =>
                   renderApprovalCard(h, a, {
                     className: 'chat-modal-approval',
+                    onQuestionAnswer: (ap, answers) => answerQuestion(ap, answers),
                     onAnswer: (ap, allow, always) => {
                       if (!panel) return void answer(ap, allow, always);
                       const card = [...approvalsEl.querySelectorAll('[data-approval-id]')]
@@ -1192,6 +1345,25 @@ export function openChatModal({
           await fetchJson(`/api/approvals/${encodeURIComponent(approval.id)}`, {
             method: 'POST',
             body: JSON.stringify({ allow: Boolean(allow), ...(always ? { always: true } : {}) }),
+          });
+        }
+        await refresh({ force: true });
+      } catch (err) {
+        state = { ...state, error: err?.message ?? String(err) };
+        renderView();
+      }
+    };
+
+    // AskUserQuestion replies carry answers only. Permissions go through `answer` above.
+    const answerQuestion = async (approval, answers) => {
+      if (modal.isClosed()) return;
+      try {
+        if (typeof onAnswerQuestion === 'function') {
+          await onAnswerQuestion(approval, answers);
+        } else {
+          await fetchJson(`/api/approvals/${encodeURIComponent(approval.id)}`, {
+            method: 'POST',
+            body: JSON.stringify({ allow: true, answers }),
           });
         }
         await refresh({ force: true });

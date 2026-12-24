@@ -442,6 +442,11 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
         await call(`/api/approvals/${encodeURIComponent(approval.id)}`, { allow, always });
         await Promise.all([loadSnapshot(), loadGoal()]);
       },
+      // Answers to AskUserQuestion cards never grant tool permissions.
+      onAnswerQuestion: async (approval, answers) => {
+        await call(`/api/approvals/${encodeURIComponent(approval.id)}`, { allow: true, answers });
+        await Promise.all([loadSnapshot(), loadGoal()]);
+      },
       onClose: () => {
         unsubPause?.();
         unsubPause = null;
