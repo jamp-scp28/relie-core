@@ -180,15 +180,17 @@ describe('web/public/components/pause-review.mjs — renderPauseQuestions', () =
     assert.match(text(byClass(el, 'pause-resume-after')[0]), /Resume loop when this reply finishes/);
 
     // Select regular radio on question 1, type "Other" on question 2
-    const q1Radios = byClass(groups[0], 'pause-question-radio');
-    assert.equal(q1Radios.length, 3); // SQLite, Postgres, Other
-    q1Radios[0].dispatchEvent('change');
+    const q1Choices = byClass(groups[0], 'pause-card');
+    assert.equal(q1Choices.length, 3); // SQLite, Postgres, custom card
+    q1Choices[0].dispatchEvent('click');
+    assert.equal(q1Choices[0].getAttribute('aria-checked'), 'true');
 
+    const q2Other = byClass(groups[1], 'pause-seg-opt').find((b) => text(b) === 'Other');
+    q2Other.dispatchEvent('click');
     const q2OtherInput = byClass(groups[1], 'pause-question-other-input')[0];
-    const q2OtherRadio = byClass(groups[1], 'pause-question-other-radio')[0];
     q2OtherInput.value = 'Only in dry-run mode';
     q2OtherInput.dispatchEvent('input', { target: q2OtherInput });
-    assert.equal(q2OtherRadio.checked, true);
+    assert.equal(q2Other.getAttribute('aria-checked'), 'true');
 
     // Discuss box
     const discuss = byClass(el, 'pause-discuss-input')[0];
@@ -223,13 +225,14 @@ describe('web/public/components/pause-review.mjs — renderPauseQuestions', () =
     const resumeCheckbox = byClass(el, 'pause-resume-after-checkbox')[0];
     assert.equal(resumeCheckbox.checked, false);
 
+    const segs = byClass(el, 'pause-seg-opt');
+    segs.find((b) => text(b) === 'Other').dispatchEvent('click');
     const otherInput = byClass(el, 'pause-question-other-input')[0];
     otherInput.value = 'Custom';
     otherInput.dispatchEvent('input', { target: otherInput });
 
     // Now switch back to "Safe"
-    const radios = byClass(el, 'pause-question-radio');
-    radios[1].dispatchEvent('change');
+    segs.find((b) => text(b) === 'Safe').dispatchEvent('click');
 
     // Toggle resume checkbox on and submit via Ctrl+Enter
     resumeCheckbox.checked = true;
@@ -431,6 +434,32 @@ describe('web/public/components/pause-review.mjs — openPauseReviewModal', () =
     }
   });
 
+  it('keeps confirmation explicit across modal refreshes and isolates drafts by session', () => {
+    const pause = {
+      sessionId: 's1',
+      questions: [
+        { id: 'mode', text: 'Mode?', options: ['Fast', 'Full'], recommended: 'Fast' },
+        { id: 'publish', type: 'confirm', text: 'Publish?', default: 'Yes', impact: 'Public' },
+      ],
+    };
+    const modal = openPauseReviewModal({ pause, onAnswer: async () => ({}), doc: createMockDocument() });
+    try {
+      assert.deepEqual(modal.getAnswers(), { mode: 'Fast' });
+      assert.equal(modal.elements.primary.disabled, true);
+      button(modal.dialog, 'Full').dispatchEvent('click');
+      button(modal.dialog, 'No').dispatchEvent('click');
+      assert.deepEqual(modal.getAnswers(), { mode: 'Full', publish: 'No' });
+      assert.equal(modal.elements.primary.disabled, false);
+      modal.setPause({ ...pause, questions: [pause.questions[0], { ...pause.questions[1], impact: 'New terms' }] });
+      assert.deepEqual(modal.getAnswers(), { mode: 'Full' });
+      assert.equal(modal.elements.primary.disabled, true);
+      modal.setPause({ ...pause, sessionId: 's2' });
+      assert.deepEqual(modal.getAnswers(), { mode: 'Fast' });
+    } finally {
+      modal.close();
+    }
+  });
+
   it('disables Resume loop until an answer or note exists when nothing is preselected', () => {
     const doc = createMockDocument();
     const modal = openPauseReviewModal({
@@ -483,6 +512,11 @@ describe('pause-review.css and index.html integration', () => {
     assert.equal(html.split('./pause-review.css').length - 1, 1);
 
     const css = readFileSync(join(process.cwd(), 'web/public/pause-review.css'), 'utf8');
+    for (const name of ['question-input.css', 'review-artifact.css']) {
+      assert.ok(!html.includes(name));
+      assert.equal(css.split('@import "./' + name + '";').length - 1, 1);
+      assert.ok(readFileSync(join(process.cwd(), 'web/public', name), 'utf8').trim());
+    }
     for (const selector of [
       '.pause-review-root',
       '.pause-review-reason',
@@ -530,5 +564,39 @@ describe('inline sheet (Study workspace)', () => {
     assert.equal(modal.dialog.getAttribute('aria-modal'), 'true');
     assert.equal(doc.listeners.keydown.length, 1);
     modal.close();
+  });
+});
+
+describe('pause review — rich questions and shared artifact', () => {
+  it('renders inline rich multi + confirm questions and the review artifact with lazy evidence in the modal', async () => {
+    const prev = globalThis.document;
+    const doc = createMockDocument();
+    globalThis.document = doc;
+    try {
+      const sent = [];
+      const questions = [
+        { id: 'scope', type: 'multi', question: 'Scopes?', options: ['a', 'b'] },
+        { id: 'ok', type: 'confirm', question: 'Proceed?' },
+      ];
+      const el = renderPauseQuestions(h, { questions }, { onAnswer: (p) => sent.push(p) });
+      byClass(el, 'pause-card').find((b) => text(b) === 'a').dispatchEvent('click');
+      byClass(el, 'pause-card').find((b) => text(b) === 'b').dispatchEvent('click');
+      button(el, 'Send').dispatchEvent('click');
+      assert.deepEqual(sent[0].answers, { scope: ['a', 'b'] }); // confirm needs explicit consent
+
+      const review = {
+        id: 'r1', rev: 1, thesis: 'Ship it', provenance: 'test', blocks: [], risks: [],
+        disclosures: [{ target_id: 't1', title: 'Evidence', summary: 's' }],
+      };
+      const modal = openPauseReviewModal({
+        pause: { sessionId: 's1', review, questions }, doc, container: doc.body, onAnswer: async () => ({}),
+        loadDetail: async () => 'detail',
+      });
+      assert.equal(modal.elements.artifact.hidden, false);
+      assert.match(text(modal.elements.artifact), /Ship it/);
+      modal.close();
+    } finally {
+      globalThis.document = prev;
+    }
   });
 });

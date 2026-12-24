@@ -3,6 +3,7 @@
  * coordinator prompt construction, and fail-safe `<loop-decision>` parsing.
  */
 
+import { REVIEW_EXAMPLE } from './review.mjs';
 import { normalizeTemplateSteps } from './loop-ledger.mjs';
 
 const CONSECUTIVE_FAILURE_EXPR_RE =
@@ -1031,6 +1032,8 @@ export function buildCoordinatorPrompt({
       '</loop-decision>',
       'When action is "pause" or "escalate" and human input is needed, also emit a `<loop-questions>` block:',
       '<loop-questions>{"summary":"brief context","questions":[{"id":"q1","text":"Question for the human?","options":["Option A","Option B"],"recommended":"Option A","allowOther":true}]}</loop-questions>',
+      'Optionally append a compact v1 review after the decision. Keep the decision valid on its own. Example:',
+      REVIEW_EXAMPLE,
     ].join('\n'),
   );
 

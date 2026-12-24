@@ -216,6 +216,8 @@ export function createApi({ workspace, access = null, fetchImpl = globalThis.fet
         ...(queue != null ? { queue } : {}),
         ...(author ? { author } : {}),
       }),
+    /** Expands scoped review evidence or submits a validated review delta (`{action:'expand'|'submit',...}`). */
+    reviewAction: (id, body = {}) => call('POST', `/sessions/${encodeURIComponent(id)}/review`, body ?? {}),
     stopSession: (id) => call('POST', `/sessions/${encodeURIComponent(id)}/stop`, {}),
     /** Cancels a session's tracked background subagents and clears the stale "N agents running" count. */
     stopBackgroundAgents: (id) => call('POST', `/sessions/${encodeURIComponent(id)}/agents/stop`, {}),

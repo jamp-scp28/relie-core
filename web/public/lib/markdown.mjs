@@ -4,6 +4,8 @@
  * blocks unsafe URL schemes (e.g. javascript:, data:, vbscript:).
  */
 
+import { extractReviewBlocks } from './review-stream.mjs';
+
 const HTML_ESCAPE_RE = /[&<>"']/g;
 const HTML_ENTITIES = {
   '&': '&amp;',
@@ -229,7 +231,7 @@ export function stripHiddenTags(markdown) {
  * @returns {string}
  */
 export function renderMarkdown(markdown, { hideProtocolTags = true } = {}) {
-  const source = hideProtocolTags ? stripHiddenTags(markdown) : String(markdown ?? '').replace(/\r\n?/g, '\n');
+  const source = hideProtocolTags ? stripHiddenTags(extractReviewBlocks(markdown).text) : String(markdown ?? '').replace(/\r\n?/g, '\n');
   const lines = source.split('\n');
   const blocks = [];
   let i = 0;

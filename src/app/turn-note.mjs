@@ -1,3 +1,4 @@
+import { REVIEW_EXAMPLE } from '../domain/review.mjs';
 import { fileURLToPath } from 'node:url';
 /**
  * Per-turn system context appended to headless agent prompts.
@@ -203,6 +204,12 @@ export const LOOP_QUESTIONS_RULE =
   '{"summary":"Brief context for the human","questions":[{"id":"q1","text":"Question for the human?","options":["Option A","Option B"],"recommended":"Option A","allowOther":true}]}\n' +
   '</loop-questions>';
 
+export const CHAT_REVIEW_RULE =
+  'Optional interactive review (use only when it helps; plain Markdown is always fine): lead with a direct thesis and keep it compact. ' +
+  'When useful, append one v1 JSON block after the prose, with a stable id and increasing rev. Example:\n' +
+  REVIEW_EXAMPLE + '\n' + LOOP_QUESTIONS_RULE + '\n' +
+  'Never replace or reformat `<next-steps>`, `<wave-plan>` or other protocol blocks.';
+
 export const BACKGROUND_PROCESS_TIMEOUT_RULE =
   'System rule (max 5-minute timeout): Never wait indefinitely on any command, test run, build, or background process. ' +
   'Cap wait time at 5 minutes max (pass explicit timeouts where supported, e.g. `node --test --test-timeout=300000`, and set background notification timeouts <= 300s). ' +
@@ -261,6 +268,7 @@ export function buildTurnNote({
   loopTemplate = null,
   includeNextSteps = false,
   includeAdaptiveCli = false,
+  includeChatReview = false,
   effectiveSettings = null,
   routeReceipt = null,
 } = {}) {
@@ -361,6 +369,10 @@ export function buildTurnNote({
       note += `\n\nLoop context:\n${loopLines.join('\n')}`;
     }
     note += `\n\n${LOOP_QUESTIONS_RULE}`;
+  }
+
+  if (includeChatReview && !loop) {
+    note += `\n\n${CHAT_REVIEW_RULE}`;
   }
 
   if (brainBlock && String(brainBlock).trim() !== '') {

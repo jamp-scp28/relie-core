@@ -443,4 +443,21 @@ describe('web/server/routes', () => {
       db.close();
     }
   });
+
+  it('routes POST /api/sessions/:id/review to api.reviewAction and 501s without it', async () => {
+    const db = createFixture();
+    try {
+      const calls = [];
+      const api = { reviewAction: async (id, body) => { calls.push({ id, body }); return { ok: true }; } };
+      const res = makeMockRes();
+      await createRoutes({ api, db })({ method: 'POST' }, res, new URL('http://localhost/api/sessions/s%201/review'), { action: 'expand', rev: 1 });
+      assert.equal(res.status, 200);
+      assert.deepEqual(calls, [{ id: 's 1', body: { action: 'expand', rev: 1 } }]);
+      const res2 = makeMockRes();
+      await createRoutes({ api: {}, db })({ method: 'POST' }, res2, new URL('http://localhost/api/sessions/s1/review'), {});
+      assert.equal(res2.status, 501);
+    } finally {
+      db.close();
+    }
+  });
 });

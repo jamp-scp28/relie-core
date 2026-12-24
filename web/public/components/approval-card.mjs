@@ -6,7 +6,29 @@
  * keep it (open ids are remembered for the page's lifetime).
  */
 
+import { createQuestionState } from '../lib/question-state.mjs';
+import { renderQuestionInput } from './question-input.mjs';
+
 const expandedIds = new Set();
+// Question drafts survive polling re-renders: approval id -> one state per question.
+const questionDrafts = new Map();
+
+function questionStates(approval) {
+  const id = String(approval?.id ?? '');
+  const raw = Array.isArray(approval?.questions) ? approval.questions
+    : Array.isArray(approval?.input?.questions) ? approval.input.questions : [];
+  let states = questionDrafts.get(id);
+  if (!states) {
+    states = raw.map((q, i) => createQuestionState({
+      ...(typeof q === 'object' ? q : { question: q }),
+      key: String(i),
+      type: q?.multiSelect ? 'multi' : 'single',
+      allowOther: q?.allowOther !== false,
+    }, { index: i }));
+    questionDrafts.set(id, states);
+  }
+  return states;
+}
 
 /** Lines shown before the code block is clamped; longer text gets a "Show all" toggle. */
 export const CLAMP_LINES = 4;
@@ -82,19 +104,42 @@ function ageLabel(createdAt, now = Date.now()) {
  * @param {object} approval `{id, sessionId, tool, input, summary, questions?, createdAt}`
  * @param {{
  *   onAnswer?: (approval: object, allow: boolean, always: boolean) => void,
+ *   onQuestionAnswer?: (approval: object, answers: Record<string, string>) => void, // AskUserQuestion answers only; never grants permissions
  *   onOpen?: (approval: object) => void,   // opens the session chat (needed to answer questions)
  *   sessionLabel?: string,
  *   className?: string,
  *   now?: number,
  * }} [opts]
  */
-export function renderApprovalCard(h, approval, { onAnswer, onOpen, sessionLabel = '', className = '', now } = {}) {
+export function renderApprovalCard(h, approval, { onAnswer, onOpen, onQuestionAnswer, sessionLabel = '', className = '', now } = {}) {
   const info = describeApproval(approval);
   const id = String(approval?.id ?? '');
   const open = expandedIds.has(id);
   const age = ageLabel(approval?.createdAt, now);
 
   let card = null;
+  const interactiveQuestions = info.kind === 'question' && typeof onQuestionAnswer === 'function' && info.questions.length > 0;
+  let questionNodes = null;
+  let submitBtn = null;
+  if (interactiveQuestions) {
+    const states = questionStates(approval);
+    const update = () => { if (submitBtn) submitBtn.disabled = !states.every((st) => st.answer != null); };
+    questionNodes = h('div', { class: 'approval-card-question-inputs' },
+      states.map((st, i) => renderQuestionInput(st, { index: i, onChange: update, hFn: h }).node));
+    submitBtn = h('button', {
+      type: 'button', class: 'btn btn-small btn-primary',
+      onClick: () => {
+        const answers = {};
+        for (const st of states) {
+          const a = st.answer;
+          answers[st.question.question] = Array.isArray(a) ? a.join(', ') : a;
+        }
+        questionDrafts.delete(id);
+        onQuestionAnswer(approval, answers);
+      },
+    }, 'Send answers');
+    update();
+  }
   const toggle = info.clamped
     ? h(
         'button',
@@ -134,7 +179,8 @@ export function renderApprovalCard(h, approval, { onAnswer, onOpen, sessionLabel
     info.description ? h('div', { class: 'approval-card-desc' }, info.description) : null,
     info.detail ? h('pre', { class: 'approval-card-code', title: info.clamped ? '' : info.detail }, info.detail) : null,
     toggle,
-    info.questions.length
+    questionNodes,
+    info.questions.length && !questionNodes
       ? h(
           'ul',
           { class: 'approval-card-questions' },
@@ -151,9 +197,9 @@ export function renderApprovalCard(h, approval, { onAnswer, onOpen, sessionLabel
     h(
       'div',
       { class: 'approval-card-actions' },
-      info.kind === 'question' && onOpen
+      submitBtn ?? (info.kind === 'question' && onOpen
         ? h('button', { type: 'button', class: 'btn btn-small btn-primary', onClick: () => onOpen(approval) }, 'Answer in chat')
-        : h('button', { type: 'button', class: 'btn btn-small btn-ok', onClick: () => onAnswer?.(approval, true, false) }, 'Allow'),
+        : h('button', { type: 'button', class: 'btn btn-small btn-ok', onClick: () => onAnswer?.(approval, true, false) }, 'Allow')),
       info.kind === 'question' ? null : h('button', { type: 'button', class: 'btn btn-small', onClick: () => onAnswer?.(approval, true, true) }, 'Allow for session'),
       h('button', { type: 'button', class: 'btn btn-small btn-danger', onClick: () => onAnswer?.(approval, false, false) }, 'Deny'),
     ),

@@ -65,6 +65,68 @@ If `findWorkspace` returns `null`, `resolveDbPath` throws `CliError` for [bin/re
 - **Antigravity** (`agy`): invokes `opts?.env?.RELIE_AGY_BIN || 'agy'` with `buildAgyArgs`.
 - **Codex** (`codex`): invokes [src/infra/codex-config.mjs](src/infra/codex-config.mjs) `resolveCodexBin(opts?.env)` (checking `RELIE_CODEX_BIN`, `CODEX_CLI_PATH`, `PATH`, `$CODEX_HOME/config.toml`, `WindowsApps`, `$CODEX_HOME/.sandbox-bin`, falling back to `'codex'`) with `buildCodexArgs`.
 
+## Loop questions and review v1
+
+The loop worker detects `<loop-questions>` with [parseLoopQuestions](src/domain/loop-questions.mjs).
+[readGoalPause](src/app/loop-pause.mjs) reads the latest assistant turn, and
+`answerGoalPause` uses `formatQuestionAnswers` for the plain-text reply. Legacy questions
+retain string options, generated IDs when missing and the existing Other behavior.
+Typed questions may also supply `kind`, `impact`, `target_id`, `requires_consent` and
+`default`. Invalid suggestions and defaults are dropped without losing the pause.
+
+### Review boundary
+
+[parseReview](src/domain/review.mjs) reads the latest `<review>…</review>` JSON block,
+optionally fenced inside the tags. Missing, malformed, incomplete or unsupported
+reviews return `null` so callers can preserve the original Markdown. The pure
+`validateReview(review)` and `validateReviewDelta(review, delta)` functions return
+their checked input or throw `TypeError`. They perform no I/O.
+
+```json
+{
+  "v": 1, "id": "retry_review", "rev": 2, "provenance": "worker.mjs:40",
+  "thesis": "Add idempotency keys before enabling retries.",
+  "blocks": [{"kind":"diff","target_id":"write","before":"save()","after":"save(key)"}],
+  "risks": [{"target_id":"duplicate","severity":"high","text":"A write could run twice."}],
+  "disclosures": [{"target_id":"trace","title":"Trace","summary":"Inspect the duplicate request."}],
+  "questions": [{"id":"mode","target_id":"write","kind":"single_choice","text":"Which strategy?",
+    "options":["keys","disable"],"recommended":"keys","impact":"Changes how writes recover."}]
+}
+```
+
+- Keep the artifact ID stable and increment the positive revision on edits. Use
+  unique explicit `target_id` values across blocks, addressable children, risks and
+  disclosures. Questions and notes reference these IDs. Positions never identify targets.
+- The serialized artifact fits in 16,384 UTF-16 code units. The thesis uses at most
+  three lines and 480 units. Include one or two blocks. A `comparison` has criteria
+  and options with `id`, `label` and aligned `values` (strings or addressable
+  `{target_id,value}` cells). A `flow` has labeled nodes with target IDs and optional
+  `{from,to}` edges referencing those IDs. A `diff` has before/after strings.
+  `metrics` takes up to six label/value items and `bullets` up to four string items.
+- Render high, critical and consent risks in the visible response. Disclosures carry
+  only an ID, title and one-line summary. The caller requests evidence on expansion,
+  scoped to the session, turn, artifact revision and target. Inspection can attach
+  `{target_id,text}` notes to the same targets.
+- Up to three questions have unique IDs and explain their impact. Values for
+  `single_choice`, `multi_choice`, `confirm` and `short_text` are an option string,
+  a nonempty array of distinct options, a boolean and up to 500 units of text,
+  respectively. Choices with `allowOther: true` also accept `{"other":"…"}` as a reply.
+
+### Submission
+
+Validate against the current server-side review before forwarding a minimal delta.
+
+```json
+{"artifact_id":"retry_review","rev":2,"answers":{"mode":"disable"},
+ "notes":[{"target_id":"duplicate","text":"Check billing too."}],"override":"Keep compatibility."}
+```
+
+With `accept_defaults: true`, omitted answers use `default` then `recommended`.
+Consent questions and consent risks require explicit answers. A negative answer
+remains negative. Review replies never grant tool permissions. The caller owns
+session and turn checks, replay protection, caching and delivery. The domain
+validator checks IDs and revision but keeps no submission history.
+
 ## Adaptive Brain Architecture (`[R1]`)
 
 The Adaptive Brain learns routing preferences (`engine:model:effort`) from historical task outcomes while keeping existing startup, onboarding, and `brain_turn_metrics` consumers backward-compatible.

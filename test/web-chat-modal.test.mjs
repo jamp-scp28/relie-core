@@ -1115,3 +1115,91 @@ describe('web/public/modal.css & index.html', () => {
     assert.ok(css.includes('.chat-modal-pause:empty'));
   });
 });
+
+describe('chat-modal inline review artifacts', () => {
+  const review = (rev, extra = {}) => '<review>' + JSON.stringify({
+    v: 1, id: 'rollout', rev, thesis: 'Start with a pilot.',
+    blocks: [{ kind: 'bullets', target_id: 'plan', items: ['Watch errors.'] }],
+    risks: [{ target_id: 'coverage', severity: 'high', text: 'Rare errors.' }],
+    questions: [{ id: 'mode', target_id: 'plan', kind: 'single_choice', text: 'Which mode?',
+      options: ['pilot', 'full'], recommended: 'pilot', impact: 'Changes rollout.' }],
+    ...extra,
+  }) + '</review>';
+
+  it('renders reviews, keeps drafts across refresh, submits a minimal delta and falls back to Markdown', async () => {
+    const doc = createMockDocument();
+    const prev = globalThis.document;
+    globalThis.document = doc;
+    const turns = [{ id: 1, role: 'assistant', text: 'Intro **bold**\n' + review(1) }];
+    const sent = [];
+    const modal = openChatModal({
+      doc, sessionId: 's1', pollMs: 0, completionSources: {},
+      fetchJson: async () => ({ session: { id: 's1', status: 'idle' }, turns, approvals: [] }),
+      onSend: async (text) => { sent.push(text); },
+    });
+    try {
+      await modal.ready;
+      const buttons = () => findAll(modal.elements.transcript, (n) => n.tagName === 'BUTTON');
+      const named = (label) => buttons().find((b) => textOf(b) === label);
+      assert.equal(findAll(modal.elements.transcript, (n) => hasClass(n, 'review-artifact')).length, 1);
+      assert.ok(named('Accept defaults & continue'));
+      assert.equal(named('Send answers').disabled, true);
+      findAll(modal.elements.transcript, (n) => n.tagName === 'BUTTON' && n.getAttribute?.('data-value') === 'full')[0].click();
+      assert.equal(named('Send answers').disabled, false);
+
+      // A streaming rebuild of the same bubble keeps the explicit choice.
+      turns[0] = { ...turns[0], text: turns[0].text + '\nMore text.' };
+      await modal.refresh();
+      const full = findAll(modal.elements.transcript, (n) => n.getAttribute?.('data-value') === 'full')[0];
+      assert.equal(full.getAttribute('aria-checked'), 'true');
+
+      named('Send answers').click();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(sent.map((s) => JSON.parse(s)), [{ artifact_id: 'rollout', rev: 1, answers: { mode: 'full' } }]);
+      assert.equal(named('Send answers').disabled, true);
+
+      // A newer revision supersedes the old one: only one interactive question set remains.
+      turns.push({ id: 2, role: 'assistant', text: review(2) });
+      await modal.refresh();
+      assert.equal(findAll(modal.elements.transcript, (n) => hasClass(n, 'is-stale')).length, 1);
+      assert.equal(buttons().filter((b) => textOf(b) === 'Send answers').length, 1);
+
+      // Malformed review blocks keep ordinary Markdown.
+      turns.push({ id: 3, role: 'assistant', text: 'Plain <review>{oops}</review>' });
+      await modal.refresh();
+      assert.equal(findAll(modal.elements.transcript, (n) => hasClass(n, 'review-artifact')).length, 2);
+    } finally {
+      modal.close();
+      if (prev === undefined) delete globalThis.document;
+      else globalThis.document = prev;
+    }
+  });
+
+  it('forwards AskUserQuestion answers separately from permission decisions', async () => {
+    const doc = createMockDocument();
+    const prev = globalThis.document;
+    globalThis.document = doc;
+    const calls = [];
+    const approval = { id: 'q1', sessionId: 's1', tool: 'AskUserQuestion',
+      input: { questions: [{ question: 'Which DB?', options: [{ label: 'SQLite' }, { label: 'Postgres' }] }] } };
+    const modal = openChatModal({
+      doc, sessionId: 's1', pollMs: 0, completionSources: {},
+      fetchJson: async () => ({ session: { id: 's1', status: 'running' }, turns: [], approvals: [approval] }),
+      onAnswer: async (...args) => { calls.push(['permission', args]); },
+      onAnswerQuestion: async (ap, answers) => { calls.push(['answers', ap.id, answers]); },
+    });
+    try {
+      await modal.ready;
+      const send = () => findAll(modal.elements.approvals, (n) => n.tagName === 'BUTTON' && textOf(n) === 'Send answers')[0];
+      assert.equal(send().disabled, true);
+      findAll(modal.elements.approvals, (n) => n.getAttribute?.('data-value') === 'Postgres')[0].click();
+      send().click();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(calls, [['answers', 'q1', { 'Which DB?': 'Postgres' }]]);
+    } finally {
+      modal.close();
+      if (prev === undefined) delete globalThis.document;
+      else globalThis.document = prev;
+    }
+  });
+});
