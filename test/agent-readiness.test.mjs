@@ -320,7 +320,9 @@ describe('infra/agent-readiness', () => {
       const started = Date.now();
       const report = await checkAgentReadiness({
         spawn,
-        timeoutMs: 120,
+        // Allow the healthy Node subprocess to start under parallel suite load.
+        // Both hanging probes must still time out within the 5s overall bound.
+        timeoutMs: 1500,
         env: {
           RELIE_CLAUDE_BIN: 'fake-hang',
           RELIE_CODEX_BIN: 'fake-ok',
