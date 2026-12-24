@@ -96,3 +96,22 @@ Tests changed: `review-flow` (asserts the fixed behavior instead of the gaps, in
 Also fixed: the batch-plan prompt (`turn-note.mjs` `batchMapRule`) no longer tells agents to run `codemap.ps1` in PowerShell (EDR first). `edr-guard` allows only `src/domain/brain/gates.mjs`, which classifies agent tool names for brain checks and spawns nothing.
 
 Not covered here: no live Chromium re-run of the Study app. The `main.mjs` wiring is checked by syntax check and import, plus the component/route tests above.
+
+## Sectioned streaming replies (`reviewCards: always`, 2026-12-24)
+
+With `reviewCards: always`, chat agents no longer write prose plus a trailing `<review>` JSON block. They narrate briefly between tool calls (the live activity log, unchanged). Their final message is one `<reply sections="...">` block that declares its section plan first, then writes each section as its own tag.
+
+- **Format and parser:** `web/public/lib/reply-sections.mjs` is pure ESM, shared by the browser, `src/domain/review.mjs` (`parseReview` → `parseReplyReview`), `review-actions` and the CLI. Kinds: `tldr` (required), at most 2 of `bullets` / `flow` / `comparison` / `metrics` / `diff`, plus `risks`, `details`, `questions`. Bodies use line syntax so they stream: `- item`, `A -label-> B`, markdown tables, `label: value`, `high: text (consent)`, `## Title :: summary`. Questions are JSON.
+- **Live view:** `web/public/components/reply-progress.mjs`. Planned sections show as queued slots immediately. The active one streams with a cursor, or shows "Preparing <section>…" while its body isn't readable yet (questions JSON). Finished sections render with the same visuals as review cards. Unplanned sections never appear.
+- **Finished reply:** converted to a v1 review (`replyToReview`), so questions, notes, "Accept defaults", lazy evidence (`<details>` body via `replyDetailBody`), stale/duplicate protection and `<review-reply>` framing reuse the existing pipeline.
+- **Fallbacks:**
+  - Non-streaming engines (codex) show "Preparing response…" until the turn lands.
+  - A reply cut off mid-stream shows the sections that arrived and a "cut off" note.
+  - A reply with no TL;DR renders as readable plain text.
+  - The CLI prints labeled sections.
+- **Unchanged:**
+  - `auto` keeps the optional `<review>` rule.
+  - The loop coordinator keeps `<review>` for Pause Review.
+  - Required `<next-steps>` / `<wave-plan>` blocks go after `</reply>`.
+
+Tests: `test/reply-sections.test.mjs` covers parsers, progressive states, conversion and validation, evidence, submissions, CLI, the prompt, and the chat window (live slots, preparing, finished card, cut-off, non-streaming placeholder). Not verified: live model compliance with the format per engine, and a real-browser visual pass.

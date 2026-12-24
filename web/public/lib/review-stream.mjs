@@ -5,6 +5,8 @@
  * malformed or still-streaming blocks fall back safely to plain text / a pending flag.
  */
 
+import { parseReplySections, replyToPlainText, replyToReview } from './reply-sections.mjs';
+
 export const REVIEW_TAG = 'review';
 const OPEN = `<${REVIEW_TAG}>`;
 const CLOSE = `</${REVIEW_TAG}>`;
@@ -32,7 +34,7 @@ function parseBlock(body) {
     if (!data || typeof data !== 'object' || Array.isArray(data) || data.v !== 1) return null;
     if (typeof data.id !== 'string' || !data.id || !Number.isSafeInteger(data.rev) || data.rev < 1 ||
         typeof data.thesis !== 'string' || !data.thesis.trim() ||
-        !Array.isArray(data.blocks) || !data.blocks.length || data.blocks.length > 2 ||
+        !Array.isArray(data.blocks) || data.blocks.length > 2 ||
         !data.blocks.every(renderable)) return null;
     for (const key of ['notes', 'risks', 'disclosures', 'questions']) {
       if (key in data && (!Array.isArray(data[key]) || data[key].some(item => !item || typeof item !== 'object'))) return null;
@@ -65,10 +67,30 @@ export function summarizeReviewReply(input) {
   return parts.join(' · ');
 }
 
-/** Extract only outside Markdown code. A review may itself contain fenced JSON. */
+/**
+ * Extract only outside Markdown code. A review may itself contain fenced JSON.
+ * Sectioned `<reply>` turns (reviewCards: always) convert to the same block shape when closed;
+ * while streaming, `reply` carries the progressive parse and `pending` is true.
+ */
 export function extractReviewBlocks(input) {
-  const source = String(input ?? '');
-  const out = { text: source, blocks: [], pending: false, malformed: 0 };
+  const raw = String(input ?? '');
+  const reply = raw.includes('<reply') ? parseReplySections(raw) : null;
+  if (reply) {
+    const out = { text: [reply.before, reply.after].filter(Boolean).join('\n\n'), blocks: [], pending: !reply.closed, malformed: 0, reply };
+    if (reply.closed) {
+      const review = replyToReview(reply);
+      const block = review ? parseBlock(JSON.stringify(review)) : null;
+      if (block) out.blocks.push(block);
+      else {
+        // Unusable reply (e.g. no TL;DR): keep every word readable as plain text.
+        out.malformed++;
+        out.text = replyToPlainText(raw);
+      }
+    }
+    return out;
+  }
+  const source = raw;
+  const out = { text: source, blocks: [], pending: false, malformed: 0, reply: null };
   if (!source.includes(OPEN)) return out;
 
   const token = /^( {0,3}```[^\n]*)|`+[^`\n]*`+|<review>/gm;

@@ -30,7 +30,7 @@ describe('extractReviewBlocks', () => {
   });
   it('preserves plain text', () => {
     const r = extractReviewBlocks('Hello **world**');
-    assert.deepEqual(r, { text: 'Hello **world**', blocks: [], pending: false, malformed: 0 });
+    assert.deepEqual(r, { text: 'Hello **world**', blocks: [], pending: false, malformed: 0, reply: null });
   });
   it('extracts a complete v1 block', () => {
     const r = extractReviewBlocks(`Intro\n${good}\nOutro`);

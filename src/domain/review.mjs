@@ -1,3 +1,4 @@
+import { parseReplySections, replyToReview } from '../../web/public/lib/reply-sections.mjs';
 import { QUESTION_KINDS, validQuestionValue } from './loop-questions.mjs';
 
 export const REVIEW_EXAMPLE = '<review>' + JSON.stringify({
@@ -156,7 +157,8 @@ function reviewTargets(review) {
   if ('provenance' in review) text(review.provenance, 'provenance');
 
   const targets = new Set();
-  for (const block of list(review.blocks, 'blocks', 2, 1)) validateBlock(block, targets);
+  // Sectioned replies may carry only a TL;DR (no visual), so zero blocks is valid.
+  for (const block of list(review.blocks, 'blocks', 2, 0)) validateBlock(block, targets);
   const { risks = [], disclosures = [], questions = [], notes = [] } = review;
   for (const risk of list(risks, 'risks', 6)) {
     record(risk, 'risk', [...targetFields, 'severity', 'text', 'requires_consent']);
@@ -185,11 +187,45 @@ export function validateReview(review) {
   return review;
 }
 
-/** Parse only the latest review. Leave malformed or streaming text to Markdown. */
+/**
+ * Sectioned streaming reply example for `reviewCards: always` (see web/public/lib/reply-sections.mjs,
+ * shared with the browser so server validation and UI rendering use one parser).
+ */
+export const REPLY_EXAMPLE = [
+  '<reply id="retry_policy" rev="1" sections="tldr,flow,risks,questions">',
+  '<tldr>',
+  'Use idempotency keys so retries never double-write.',
+  '</tldr>',
+  '<flow title="Write path">',
+  'Client -> API -> Key store -> DB',
+  'Key store -duplicate-> Cached response',
+  '</flow>',
+  '<risks>',
+  'high: Keys can expire before slow retries finish.',
+  'medium: Schema change needs a migration on prod. (consent)',
+  '</risks>',
+  '<questions>',
+  '[{"id":"ttl","kind":"single_choice","text":"Key lifetime?","impact":"Longer is safer but uses more storage.","options":["24h","48h"],"recommended":"24h"},{"id":"migrate","kind":"confirm","text":"Run the prod migration?","impact":"Required before deploy."}]',
+  '</questions>',
+  '</reply>',
+].join('\n');
+
+/** Convert the latest closed `<reply>` into a validated v1 review, or null. */
+export function parseReplyReview(text) {
+  if (typeof text !== 'string' || !text.includes('<reply')) return null;
+  try {
+    const review = replyToReview(parseReplySections(text));
+    return review ? validateReview(review) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Parse only the latest review (or closed sectioned `<reply>`). Leave malformed or streaming text to Markdown. */
 export function parseReview(text) {
   if (typeof text !== 'string') return null;
   const start = text.lastIndexOf('<review>');
-  if (start < 0) return null;
+  if (start < 0) return parseReplyReview(text);
   const end = text.indexOf('</review>', start);
   if (end < 0 || end - start > 32768) return null;
   const inner = text.slice(start + '<review>'.length, end).trim();

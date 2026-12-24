@@ -1,4 +1,5 @@
-import { REVIEW_EXAMPLE } from '../domain/review.mjs';
+import { REPLY_EXAMPLE, REVIEW_EXAMPLE } from '../domain/review.mjs';
+import { REPLY_SECTION_KINDS, SECTION_SYNTAX } from '../../web/public/lib/reply-sections.mjs';
 import { fileURLToPath } from 'node:url';
 /**
  * Per-turn system context appended to headless agent prompts.
@@ -211,14 +212,20 @@ export const CHAT_REVIEW_RULE =
   REVIEW_EXAMPLE + '\n' + LOOP_QUESTIONS_RULE + '\n' +
   'Never replace or reformat `<next-steps>`, `<wave-plan>` or other protocol blocks.';
 
-/** `reviewCards: always` — every reply ends with exactly one valid v1 review card. */
+/**
+ * `reviewCards: always` — the final answer is a sectioned template that streams section by section,
+ * replacing long prose. Progress narration between tool calls stays as the live activity log.
+ */
 export const CHAT_REVIEW_ALWAYS_RULE =
-  'Interactive review (required for this workspace): end EVERY reply with exactly one v1 JSON block after the prose, with a stable id and increasing rev. ' +
-  'Lead the prose with a direct thesis and keep it compact. For short answers use a minimal card: the thesis plus one bullets block. ' +
-  'Add risks, disclosures and questions only when they apply. ' +
-  'Disclosures expand into the matching paragraphs of your prose, so keep their supporting evidence there and reuse the disclosure title words. Example:\n' +
-  REVIEW_EXAMPLE + '\n' + LOOP_QUESTIONS_RULE + '\n' +
-  'Never replace or reformat `<next-steps>`, `<wave-plan>` or other protocol blocks.';
+  'Response format (required for this workspace): while you work, narrate briefly between tool calls as usual (one short line on what you are doing and why). ' +
+  'Your FINAL message must be only one sectioned <reply> block, with no prose before or after it. ' +
+  'Open it with the section plan, e.g. <reply id="short_stable_id" rev="1" sections="tldr,flow,risks">, then write each planned section as its own tag in that order and close every tag. ' +
+  'Plan only the sections that help this answer and skip the rest. <tldr> is required and comes first. Use at most 2 of bullets, flow, comparison, metrics, diff (an optional title="..." attribute names them). ' +
+  'Section syntax: ' + REPLY_SECTION_KINDS.map((k) => `<${k}> ${SECTION_SYNTAX[k]}`).join('; ') + '. ' +
+  'Keep every section short and scannable; put supporting evidence in <details> instead of paragraphs. Use <questions> when you need a decision from the user. ' +
+  'Reuse the same id with rev+1 when you revise an earlier reply. Example:\n' +
+  REPLY_EXAMPLE + '\n' +
+  'Required protocol blocks such as `<next-steps>` or `<wave-plan>` go after </reply>, unchanged.';
 
 /** Resolve the effective chat review mode from the setting and the legacy boolean. */
 export function resolveChatReviewMode(reviewCards, includeChatReview = false) {

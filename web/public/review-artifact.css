@@ -96,3 +96,27 @@
   .review-flow li + li::before { content: '↓'; }
   .review-artifact summary span { display: block; margin-inline-start: 1rem; }
 }
+
+/* Sectioned streaming replies (reviewCards: always): planned slots fill in as the agent writes. */
+.reply-progress { display: grid; gap: .5rem; min-width: 0; }
+.reply-slot { display: grid; gap: .35rem; padding: .5rem .65rem; border: 1px solid var(--color-line); border-radius: var(--radius-sm); min-width: 0; }
+.reply-slot-head { display: flex; align-items: center; gap: .5rem; font-size: .8rem; }
+.reply-slot-label { font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+.reply-slot-status { margin-inline-start: auto; color: var(--color-faint); font-size: .75rem; }
+.reply-slot-dot { width: .5rem; height: .5rem; border-radius: 50%; background: var(--color-line); flex-shrink: 0; }
+.reply-slot.is-done .reply-slot-dot { background: var(--color-emerald); }
+.reply-slot.is-writing .reply-slot-dot,
+.reply-slot.is-preparing .reply-slot-dot { background: var(--color-azure); animation: reply-pulse 1.1s ease-in-out infinite; }
+.reply-slot.is-writing { border-color: var(--color-azure-line); }
+.reply-slot.is-writing .reply-slot-body::after { content: '▍'; color: var(--color-azure); animation: reply-pulse 1s steps(2) infinite; }
+.reply-slot.is-preparing { border-color: var(--color-azure-line); background: linear-gradient(90deg, transparent, var(--color-azure-soft), transparent) 0 0 / 200% 100%; animation: reply-shimmer 1.6s linear infinite; }
+.reply-slot.is-queued { opacity: .55; border-style: dashed; padding-block: .35rem; }
+.reply-tldr p { margin: 0; font-size: 1rem; font-weight: 500; }
+.reply-details { margin: 0; padding-inline-start: 1rem; }
+.reply-preparing { margin: 0; color: var(--color-faint); font-size: var(--text-body-sm, .85rem); animation: reply-pulse 1.4s ease-in-out infinite; }
+.reply-cutoff { margin: 0; color: var(--color-faint); font-size: .8rem; font-style: italic; }
+@keyframes reply-pulse { 50% { opacity: .35; } }
+@keyframes reply-shimmer { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .reply-slot-dot, .reply-slot.is-preparing, .reply-preparing, .reply-slot.is-writing .reply-slot-body::after { animation: none; }
+}

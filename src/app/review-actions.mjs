@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { getTurns } from '../infra/db/sessions.mjs';
 import { parseReview, validateReviewDelta } from '../domain/review.mjs';
+import { replyDetailBody } from '../../web/public/lib/reply-sections.mjs';
 
 /** Error carrying an HTTP status (compatible with web/server/routes.mjs error mapping). */
 export class ReviewActionError extends Error {
@@ -66,6 +67,9 @@ function keywords(text) {
  * Falls back to the target's own summary text. Returns '' when nothing relevant exists.
  */
 export function detailFromTurn({ turnText = '', target = {} } = {}) {
+  // Sectioned replies carry the evidence for each <details> entry directly.
+  const fromReply = target.title ? replyDetailBody(turnText, target.title) : '';
+  if (fromReply) return fromReply;
   const prose = String(turnText)
     .replace(/<review(?:\s[^>]*)?>[\s\S]*?<\/review\s*>/gi, '')
     .replace(/<(loop-decision|loop-questions|next-steps|wave-plan|batch-plan|loop-outcome)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi, '');

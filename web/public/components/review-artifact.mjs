@@ -80,6 +80,11 @@ function bullets(items) {
   return h('ul', null, items.slice(0, 4).map(item => h('li', null, item)));
 }
 
+/** Render one visual block without inspection targets (used while a sectioned reply streams). */
+export function renderReviewBlock(block) {
+  return visual(block, (_target, content) => content) ?? null;
+}
+
 /**
  * Render a normalized review. loadDetail receives { artifact_id, rev, target_id }.
  * Supply notes and onNotesChange to preserve the draft across chat refreshes.

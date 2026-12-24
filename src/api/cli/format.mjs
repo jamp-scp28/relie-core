@@ -1,5 +1,6 @@
 /** Human-readable text formatters for CLI commands. */
 
+import { replyToPlainText } from '../../../web/public/lib/reply-sections.mjs';
 import { summarizeBatch } from '../../domain/batches.mjs';
 import { visiblePrs } from '../../domain/goal-prs.mjs';
 
@@ -52,13 +53,15 @@ export function formatSession(session, turns, { full = false } = {}) {
   if (turns.length > 0) {
     lines.push('turns:');
     for (const t of turns) {
+      // Sectioned replies (reviewCards: always) print as labeled sections, not raw tags.
+      const text = t.role !== 'user' && String(t.text ?? '').includes('<reply') ? replyToPlainText(t.text) : t.text;
       if (full) {
         const idPart = t.id != null ? `#${t.id} ` : '';
         const authorPart = t.author ? ` (${t.author})` : '';
         lines.push(`  ${idPart}[${t.role}]${authorPart}:`);
-        lines.push(String(t.text ?? ''));
+        lines.push(String(text ?? ''));
       } else {
-        lines.push(`  [${t.role}] ${clip(t.text, 120)}`);
+        lines.push(`  [${t.role}] ${clip(text, 120)}`);
       }
     }
   }

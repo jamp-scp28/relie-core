@@ -17,6 +17,11 @@ import { createQuestionState } from '../lib/question-state.mjs';
 import { extractReviewBlocks, summarizeReviewReply } from '../lib/review-stream.mjs';
 import { renderQuestionInput } from './question-input.mjs';
 import { renderReviewArtifact } from './review-artifact.mjs';
+import { renderPreparingResponse, renderReplyProgress } from './reply-progress.mjs';
+import { parseReplySections } from '../lib/reply-sections.mjs';
+
+// Engines that only deliver text at the end of a turn; show "Preparing response…" meanwhile.
+const NON_STREAMING_ENGINES = new Set(['codex']);
 import { svgIcon } from './study/shared.mjs';
 import { openModal } from './modal.mjs';
 
@@ -316,10 +321,13 @@ function buildTurnBubble(turn, doc, isClosed, review = null) {
           copyBtn,
         )
       : null,
-    h('div', { class: 'chat-bubble-body md', html: renderMarkdown(hasReview ? extracted.text : rawText) }),
+    hasReview && extracted.reply && !extracted.text
+      ? null
+      : h('div', { class: 'chat-bubble-body md', html: renderMarkdown(hasReview ? extracted.text : rawText) }),
     isUser && replySummary ? h('p', { class: 'chat-review-reply' }, replySummary) : null,
     hasReview ? extracted.blocks.map((artifact) => buildReviewNode(artifact, review)) : null,
-    hasReview && extracted.pending ? h('p', { class: 'chat-review-pending', role: 'status' }, 'Preparing review…') : null,
+    hasReview && extracted.pending && extracted.reply ? renderReplyProgress(extracted.reply, { final: true }) : null,
+    hasReview && extracted.pending && !extracted.reply ? h('p', { class: 'chat-review-pending', role: 'status' }, 'Preparing review…') : null,
   );
 }
 
@@ -934,7 +942,7 @@ export function openChatModal({
       reviewCtx.latest = latestReviewRevs(turns);
       const nextSigs = turns.map((t, idx) => {
         const text = String(t?.text ?? '');
-        const revs = t?.role !== 'user' && text.includes('<review>')
+        const revs = t?.role !== 'user' && (text.includes('<review>') || text.includes('<reply'))
           ? extractReviewBlocks(text).blocks.map((b) => `${b.id}:${b.rev}:${reviewCtx.latest.get(b.id) === b.rev}`).join(',')
           : '';
         return `${t?.id ?? idx}|${t?.role ?? ''}|${text}|${formatTurnTime(t)}|${revs}`;
@@ -1019,8 +1027,12 @@ export function openChatModal({
         const hadStream = liveTurnsEl.childNodes.length > 0;
         const previousCount = renderedTurnNodes.length;
         const liveModel = currentLiveModel();
+        // Non-streaming engines get a "Preparing response…" slot until the finished turn lands.
+        const preparingResponse = Boolean(
+          session && isRunning(session.status) && NON_STREAMING_ENGINES.has(String(session.engine ?? '')) && !liveModel?.partialText,
+        );
         const hasStreamingContent = Boolean(
-          liveModel && (liveModel.notes.length > 0 || liveModel.partialText),
+          preparingResponse || (liveModel && (liveModel.notes.length > 0 || liveModel.partialText)),
         );
 
         let transcriptChanged = false;
@@ -1055,16 +1067,16 @@ export function openChatModal({
           if (reconcileTurns(turns)) {
             transcriptChanged = true;
           }
-          const liveSig = liveModel
-            ? JSON.stringify({ notes: liveModel.notes, partialText: liveModel.partialText })
+          const liveSig = liveModel || preparingResponse
+            ? JSON.stringify({ notes: liveModel?.notes ?? [], partialText: liveModel?.partialText ?? '', preparingResponse })
             : '';
           if (liveSig !== lastLiveSig && !hasActiveSelectionIn(doc, liveTurnsEl)) {
             lastLiveSig = liveSig;
             transcriptChanged = true;
             const liveBubbles = [];
-            if (liveModel) {
-              liveModel.notes.forEach((note, idx) => {
-                const isDim = Boolean(liveModel.partialText) || idx < liveModel.notes.length - 1;
+            if (liveModel || preparingResponse) {
+              (liveModel?.notes ?? []).forEach((note, idx) => {
+                const isDim = Boolean(liveModel.partialText) || preparingResponse || idx < liveModel.notes.length - 1;
                 liveBubbles.push(
                   h(
                     'div',
@@ -1073,7 +1085,22 @@ export function openChatModal({
                   ),
                 );
               });
-              if (liveModel.partialText) {
+              const liveReply = liveModel?.partialText ? parseReplySections(liveModel.partialText) : null;
+              if (liveReply) {
+                // Sectioned reply: planned slots, the section being written, finished sections in place.
+                liveBubbles.push(
+                  h(
+                    'div',
+                    { class: ['chat-bubble', 'chat-bubble--agent', 'chat-bubble--streaming', 'chat-bubble--reply'] },
+                    liveReply.before ? h('div', { class: 'chat-bubble-body md is-dim', html: renderMarkdown(liveReply.before) }) : null,
+                    renderReplyProgress(liveReply),
+                  ),
+                );
+              } else if (preparingResponse) {
+                liveBubbles.push(
+                  h('div', { class: ['chat-bubble', 'chat-bubble--agent', 'chat-bubble--streaming', 'chat-bubble--reply'] }, renderPreparingResponse()),
+                );
+              } else if (liveModel.partialText) {
                 // An unclosed <review> mid-stream is hidden by Markdown; say it is coming, like final turns do.
                 const reviewPending = extractReviewBlocks(liveModel.partialText).pending;
                 liveBubbles.push(
