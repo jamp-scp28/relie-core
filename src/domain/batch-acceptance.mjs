@@ -1,6 +1,23 @@
 import { parseReviewResult } from './batches.mjs';
 
-const ids = text => [...new Set(String(text).match(/\[R\d+\]/g) ?? [])];
+// Expand Markdown shorthand before coverage checks. Review evidence still needs one line per ID.
+function ids(text) {
+  const result = new Set();
+  for (const [tag, first, last] of String(text).matchAll(/\[R(\d+)(?:[ \t]*[-–—][ \t]*R?(\d+))?\]/g)) {
+    if (last === undefined) {
+      result.add(tag);
+      continue;
+    }
+    const start = Number(first);
+    const end = Number(last);
+    // Bound expansion of agent-generated ranges and avoid unsafe integer increments.
+    if (!Number.isSafeInteger(end) || start > end || end - start >= 1000) {
+      throw new Error('Incomplete batch plan. Invalid requirement range ' + tag);
+    }
+    for (let i = start; i <= end; i++) result.add('[R' + i + ']');
+  }
+  return [...result];
+}
 
 // Freeze the source at launch. Subsequent conversation turns cannot change the review target.
 export function acceptanceSnapshot(plan, tasks) {
