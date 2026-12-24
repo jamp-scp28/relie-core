@@ -269,19 +269,34 @@ export function createSetupRoutes(options = {}) {
 
   const buildStatusPayload = ({ reopen = false } = {}) => {
     const activeWorkspace = typeof getWorkspace === 'function' ? getWorkspace() : null;
-    const overrideWorkspace = completedInSession
-      ? (activeWorkspace ?? undefined)
-      : (cliWorkspace ?? (activeWorkspace && !cliDb ? activeWorkspace : undefined));
-    const status = getSetupStatusImpl({
+    const baseWorkspace = completedInSession ? undefined : cliWorkspace;
+    const baseDb = completedInSession ? undefined : cliDb;
+    const baseSetup = completedInSession ? false : Boolean(setup);
+    let status = getSetupStatusImpl({
       env: effectiveEnv(),
       cwd,
       homeDir,
       file: onboardingFile,
-      workspace: overrideWorkspace,
-      db: completedInSession ? undefined : cliDb,
-      setup: completedInSession ? false : Boolean(setup),
+      workspace: baseWorkspace,
+      db: baseDb,
+      setup: baseSetup,
       reopen: Boolean(reopen),
     });
+
+    // When runWeb({ db, workspace }) is called directly without onboarding.json or --workspace,
+    // treat the already-initialized activeWorkspace as an explicit workspace rather than fresh setup.
+    if (status.needsSetup && !reopen && !baseSetup && isInitialized() && activeWorkspace && !baseWorkspace && !baseDb) {
+      status = getSetupStatusImpl({
+        env: effectiveEnv(),
+        cwd,
+        homeDir,
+        file: onboardingFile,
+        workspace: activeWorkspace,
+        db: undefined,
+        setup: false,
+        reopen: false,
+      });
+    }
 
     const home = resolveHomeDir({ env, homeDir });
     const suggestedPath =

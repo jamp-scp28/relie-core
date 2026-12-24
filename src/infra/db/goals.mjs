@@ -21,15 +21,30 @@ export const MAX_GOAL_CONTEXT_CHARS = 8000;
  * `user_version`. (Named for the first column it added; it now covers both.)
  */
 export function ensureGoalRulesColumn(db) {
-  if (!db || ensuredRulesDbs.has(db)) return;
+  if (!db || ensuredRulesDbs.has(db)) return { hasRules: true, hasContext: true };
   const cols = db.prepare('PRAGMA table_info(goals)').all();
-  if (!cols.some((c) => c.name === 'rules')) {
-    db.exec("ALTER TABLE goals ADD COLUMN rules TEXT NOT NULL DEFAULT ''");
+  let hasRules = cols.some((c) => c.name === 'rules');
+  let hasContext = cols.some((c) => c.name === 'context');
+  if (!hasRules) {
+    try {
+      db.exec("ALTER TABLE goals ADD COLUMN rules TEXT NOT NULL DEFAULT ''");
+      hasRules = true;
+    } catch (err) {
+      if (!/readonly/i.test(String(err?.message ?? ''))) throw err;
+    }
   }
-  if (!cols.some((c) => c.name === 'context')) {
-    db.exec("ALTER TABLE goals ADD COLUMN context TEXT NOT NULL DEFAULT ''");
+  if (!hasContext) {
+    try {
+      db.exec("ALTER TABLE goals ADD COLUMN context TEXT NOT NULL DEFAULT ''");
+      hasContext = true;
+    } catch (err) {
+      if (!/readonly/i.test(String(err?.message ?? ''))) throw err;
+    }
   }
-  ensuredRulesDbs.add(db);
+  if (hasRules && hasContext) {
+    ensuredRulesDbs.add(db);
+  }
+  return { hasRules, hasContext };
 }
 
 /** Filters goal_events to user-added context notes (excluding internal autopilot log notes). */
@@ -86,10 +101,12 @@ export function addGoal(
 
 /** Fetches a single goal by id, or `null` if not found. */
 export function getGoal(db, id) {
-  ensureGoalRulesColumn(db);
+  const { hasRules, hasContext } = ensureGoalRulesColumn(db);
+  const rulesExpr = hasRules ? 'rules' : "'' AS rules";
+  const contextExpr = hasContext ? 'context' : "'' AS context";
   const row = db
     .prepare(
-      `SELECT id, project, kind, title, done_when, non_goals, rules, context, status, max_open, max_depth,
+      `SELECT id, project, kind, title, done_when, non_goals, ${rulesExpr}, ${contextExpr}, status, max_open, max_depth,
               reopen_count, created_at, closed_at, autopilot
        FROM goals WHERE id = ?`,
     )
@@ -102,10 +119,12 @@ export function getGoal(db, id) {
  * for snapshots unless the caller explicitly requests the full history.
  */
 export function listGoals(db, { all = false } = {}) {
-  ensureGoalRulesColumn(db);
+  const { hasRules, hasContext } = ensureGoalRulesColumn(db);
+  const rulesExpr = hasRules ? 'g.rules' : "'' AS rules";
+  const contextExpr = hasContext ? 'g.context' : "'' AS context";
   const rows = db
     .prepare(
-      `SELECT g.id, g.project, g.title, g.done_when, g.non_goals, g.rules, g.context, g.status, g.max_open, g.max_depth,
+      `SELECT g.id, g.project, g.title, g.done_when, g.non_goals, ${rulesExpr}, ${contextExpr}, g.status, g.max_open, g.max_depth,
               g.created_at, g.closed_at,
               (SELECT COUNT(*) FROM sessions s WHERE s.goal_id = g.id) AS sessions,
               (SELECT COALESCE(MAX(s.depth), 0) FROM sessions s WHERE s.goal_id = g.id) AS depth,

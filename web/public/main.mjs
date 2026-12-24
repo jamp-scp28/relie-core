@@ -1807,8 +1807,14 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       studyBooted = true;
       try {
         const locUrl = new URL(String(win?.location?.href ?? ''), win?.location?.origin || 'http://127.0.0.1');
-        if (locUrl.searchParams.has('t')) {
-          locUrl.searchParams.delete('t');
+        let changedUrl = false;
+        for (const param of ['t', 'reopen', 'setup']) {
+          if (locUrl.searchParams.has(param)) {
+            locUrl.searchParams.delete(param);
+            changedUrl = true;
+          }
+        }
+        if (changedUrl) {
           win?.history?.replaceState?.(null, '', `${locUrl.pathname}${locUrl.search}${locUrl.hash}`);
         }
       } catch {
@@ -1961,6 +1967,16 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       finish: (summary) => completeSetup(summary),
       onClose: () => {
         closeOnboarding();
+        if (!studyBooted && status?.initialized === true) {
+          const statusDefaultAgent = normalizeAgentId(
+            status?.defaultAgent ?? status?.selectedAgent ?? status?.onboarding?.defaultAgent,
+          );
+          if (statusDefaultAgent) {
+            applyDefaultAgent(statusDefaultAgent);
+          }
+          bootStudy();
+          return;
+        }
         if (workspaceChanged && studyBooted) {
           store.setState({ selectedGoalId: null, goalDetail: null, selectedSessionId: null, study: { ...STUDY_DEFAULT } });
           void loadSnapshot();
@@ -2180,7 +2196,25 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
 
   render();
   void (async () => {
-    const status = await store.fetchJson('/api/setup/status').catch(() => null);
+    let statusUrl = '/api/setup/status';
+    try {
+      const rawSearch = win?.location?.search;
+      const locSearch =
+        typeof rawSearch === 'string' && rawSearch.length > 0
+          ? rawSearch
+          : new URL(String(win?.location?.href ?? ''), win?.location?.origin || 'http://127.0.0.1').search;
+      const locParams = new URLSearchParams(locSearch);
+      const setupParams = new URLSearchParams();
+      for (const key of ['reopen', 'setup']) {
+        const val = locParams.get(key);
+        if (val !== null) setupParams.set(key, val);
+      }
+      const qs = setupParams.toString();
+      if (qs) statusUrl = `${statusUrl}?${qs}`;
+    } catch {
+      // ignore in minimal test shims
+    }
+    const status = await store.fetchJson(statusUrl).catch(() => null);
     if (destroyed) return;
     if (status?.needsSetup === true) {
       openOnboarding({

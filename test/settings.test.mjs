@@ -8,6 +8,7 @@ import {
   buildSettingsItems,
   getConfigurableSettings,
   isBypassPermissionMode,
+  normalizeDefaultAgent,
   normalizePermissionMode,
   readMaxParallelGoals,
   readWorkspacePermissionMode,
@@ -55,8 +56,17 @@ describe('workspace settings', () => {
       assert.equal(readWorkspacePermissionMode(ws, 'claude'), 'auto');
       assert.equal(readWorkspacePermissionMode(ws, 'agy'), 'bypassPermissions');
 
+      assert.equal(normalizeDefaultAgent(undefined), '');
+      assert.equal(normalizeDefaultAgent('none'), '');
+      assert.equal(normalizeDefaultAgent('codex'), 'codex');
+      assert.equal(normalizeDefaultAgent('chatgpt'), 'codex');
+      assert.throws(() => normalizeDefaultAgent('bogus'));
+
       const items = buildSettingsItems(ws);
-      assert.equal(items.length, 14);
+      assert.equal(items.length, 15);
+      const defaultAgentItem = items.find((i) => i.key === 'defaultAgent');
+      assert.equal(defaultAgentItem.value, '');
+      assert.deepEqual(defaultAgentItem.options, ['', 'claude', 'codex', 'agy']);
       const agyItem = items.find((i) => i.key === 'agyPermissionMode');
       assert.equal(agyItem.value, 'bypassPermissions');
       assert.match(agyItem.hint, /--dangerously-skip-permissions/);
@@ -127,6 +137,14 @@ describe('workspace settings', () => {
       const res5 = runCli(['settings', 'set', '--worker-permission-mode', 'inherit'], { db, cwd: ws });
       assert.match(res5.output, /workerPermissionMode: inherit \(auto\)/);
       assert.equal(readWorkspaceSettings(ws).workerPermissionMode, '');
+
+      const res6 = runCli(['settings', 'set', '--default-agent', 'codex'], { db, cwd: ws });
+      assert.match(res6.output, /defaultAgent: codex/);
+      assert.equal(readWorkspaceSettings(ws).defaultAgent, 'codex');
+
+      const res7 = runCli(['settings', 'set', '--default-agent', 'none'], { db, cwd: ws });
+      assert.match(res7.output, /defaultAgent: \(none\)/);
+      assert.equal(readWorkspaceSettings(ws).defaultAgent, '');
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }

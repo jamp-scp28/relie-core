@@ -6,7 +6,7 @@ This document describes the actual startup paths, workspace discovery, database 
 
 | Binary | Entrypoint | Primary Flow |
 | :--- | :--- | :--- |
-| `relie-web` | [bin/relie-web.mjs](bin/relie-web.mjs) `main` | Resolves DB/workspace, web config, DB handle, Desktop/standalone API, optional worker host, HTTP/SSE server, and prints the login URL. |
+| `relie-web` | [bin/relie-web.mjs](bin/relie-web.mjs) `main` | Evaluates `getSetupStatus`, resolves web access config, starts the authenticated HTTP/SSE server via `runWeb` → `startSetupServer` before opening SQLite when setup is required, and activates `openDb`, `connectApi`, `hostWorker`, and Study routes once a valid workspace is active (immediately or on `/api/setup/complete`). |
 | `relie` | [bin/relie.mjs](bin/relie.mjs) → [src/api/cli/index.mjs](src/api/cli/index.mjs) `runCli` | Parses global/config flags (`detectConfigCommand` / `parseCliArgs`), resolves DB/workspace, opens SQLite, dispatches command. |
 | `relie-ui` *(deprecated)* | [bin/relie-ui.mjs](bin/relie-ui.mjs) `main` | Validates `--tab` (`goals`, `sessions`, `config`, `files`), resolves DB/workspace, opens SQLite, optionally installs `ui/` Ink deps (`ensureUiDependencies`), starts `hostWorker`, and launches `runInkCockpit` ([ui/index.mjs](ui/index.mjs)) or zero-dep `runCockpit` ([src/app/cockpit.mjs](src/app/cockpit.mjs)). |
 
@@ -25,7 +25,7 @@ This document describes the actual startup paths, workspace discovery, database 
    4. Legacy Desktop location `<home>/source/relie-workspace` if it exists on disk
    5. Otherwise returns `null`
 
-If `findWorkspace` returns `null`, `resolveDbPath` throws `CliError` before `bin/relie-web.mjs`, `bin/relie.mjs`, or `bin/relie-ui.mjs` can open SQLite or start HTTP.
+If `findWorkspace` returns `null`, `resolveDbPath` throws `CliError` for [bin/relie.mjs](bin/relie.mjs) (except `relie settings`, which falls back to `cwd`) and [bin/relie-ui.mjs](bin/relie-ui.mjs). By contrast, [bin/relie-web.mjs](bin/relie-web.mjs) does **not** call `resolveDbPath` or throw when no workspace exists; it delegates to `getSetupStatus` and starts the authenticated pre-database setup server so users can create or choose a workspace in Study.
 
 ### Onboarding Persistence & Setup Status
 
@@ -38,24 +38,23 @@ If `findWorkspace` returns `null`, `resolveDbPath` throws `CliError` before `bin
 
 ## `relie-web` Startup Sequence
 
-1. **CLI & Workspace (`bin/relie-web.mjs`)**:
-   - Parses `-w/--workspace`, `--db`, `-p/--port`, `-t/--token`, `--new-token`, `-h/--help`.
-   - Calls `resolveDbPath(...)` and derives `workspace` (`values.workspace` resolved against `cwd`, or `dirname(dbPath)`).
+1. **CLI & Setup Status (`bin/relie-web.mjs`, `src/infra/onboarding.mjs`)**:
+   - Parses `-w/--workspace`, `--db`, `-p/--port`, `-t/--token`, `--new-token`, `--setup`, `-h/--help`.
+   - Calls `getSetupStatus({ env, cwd, homeDir, file, workspace, db, setup })` without calling `resolveDbPath`.
 2. **Access Config (`web/server/access.mjs`)**:
-   - `resolveWebConfig` reads `<workspace>/.relie-core/web.json` (`readWebAccess`) and applies overrides (`--port` / `RELIE_WEB_PORT`, `--token` / `RELIE_WEB_TOKEN`, `--new-token`, or `DEFAULT_WEB_PORT = 4317`).
-3. **Database Open (`src/infra/db/mod.mjs`)**:
-   - `openDb(dbPath, { readonly: false })` opens `node:sqlite` `DatabaseSync`, sets `PRAGMA busy_timeout = 5000` and `PRAGMA foreign_keys = ON`, and checks `PRAGMA user_version <= SUPPORTED_SCHEMA` (`1`, throwing `SchemaTooNewError` otherwise).
-   - **Important:** `openDb` does **not** create tables on an empty file; Relie Desktop owns schema migrations, and [test/fixtures/schema.mjs](test/fixtures/schema.mjs) exports the reference `SCHEMA_SQL`, `SCHEMA_VERSION`, and `createFixture()`.
-4. **API & Worker Wiring**:
-   - [src/infra/standalone-api.mjs](src/infra/standalone-api.mjs) `connectApi({ db, workspace })` checks `<workspace>/secrets/api.json` via `createApi({ workspace }).reachable()` ([src/infra/api.mjs](src/infra/api.mjs)). If Desktop is reachable, it wraps the HTTP client with `withStandaloneFallback`; otherwise it creates `createStandaloneApi`.
-   - [src/app/worker-host.mjs](src/app/worker-host.mjs) `hostWorker({ db, workspace })` checks `<workspace>/settings.json` (`readWorkspaceSettings(workspace).autoWorker === true`) and, if enabled, runs `runWorker` in-process logging to `<workspace>/.relie-core/worker.log`.
-5. **HTTP & SSE Server (`web/server/index.mjs`, `web/server/http.mjs`)**:
-   - `startWithFallback` calls `runWeb`, retrying on port `0` if `EADDRINUSE` occurs on an implicit port.
-   - `runWeb` mounts `createRoutes` ([web/server/routes.mjs](web/server/routes.mjs)), `createGoalRoutes` ([web/server/goal-routes.mjs](web/server/goal-routes.mjs)), `createConfigRoutes` ([web/server/config-routes.mjs](web/server/config-routes.mjs)), `/api/snapshot`, and `/api/tree/:id`, then starts `startWebServer` on `127.0.0.1` with static serving from `web/public`, host/origin checks, token/cookie auth (`relie_token`), and a `1500ms` snapshot broadcaster over `/api/events`.
-   - Persists resolved `{ port, token }` to `<workspace>/.relie-core/web.json` (`writeWebAccess`) when non-overridden.
-6. **Study Frontend (`web/public/index.html`, `web/public/main.mjs`)**:
-   - `index.html` loads vendored React/ReactDOM/ReactFlow UMD scripts and `./main.mjs`.
-   - `main.mjs` calls `createApp({ root: document.getElementById('app'), defaultLayout: 'study' })`, connects SSE `/api/events`, fetches `/api/snapshot`, and mounts `createStudyCockpit` ([web/public/components/study/cockpit.mjs](web/public/components/study/cockpit.mjs)).
+   - `resolveWebConfig` reads `<workspace>/.relie-core/web.json` (`readWebAccess`) when `setupStatus.workspaceValid` is true and applies overrides (`--port` / `RELIE_WEB_PORT`, `--token` / `RELIE_WEB_TOKEN`, `--new-token`, or `DEFAULT_WEB_PORT = 4317`).
+3. **Conditional Pre-DB vs. Active Runtime (`bin/relie-web.mjs`, `web/server/index.mjs`, `web/server/setup.mjs`)**:
+   - **When `setupStatus.needsSetup` is `false`:** `bin/relie-web.mjs` opens SQLite via `openDb` ([src/infra/db/mod.mjs](src/infra/db/mod.mjs) — `PRAGMA busy_timeout = 5000`, `PRAGMA foreign_keys = ON`, `PRAGMA user_version <= SUPPORTED_SCHEMA`), connects Desktop/standalone API via `connectApi` ([src/infra/standalone-api.mjs](src/infra/standalone-api.mjs)), and starts `hostWorker` ([src/app/worker-host.mjs](src/app/worker-host.mjs)) if `autoWorker === true`.
+   - **When `setupStatus.needsSetup` is `true`:** `runtime.db` remains `null` and neither `connectApi` nor `hostWorker` runs until setup completes.
+   - `startWithFallback` calls `runWeb` ([web/server/index.mjs](web/server/index.mjs)), which always boots via `startSetupServer` ([web/server/setup.mjs](web/server/setup.mjs)) → `startWebServer` ([web/server/http.mjs](web/server/http.mjs)) on `127.0.0.1` with static serving from `web/public`, host/origin checks, token/cookie auth (`relie_token`), and authenticated `/api/setup/{status,workspace,agents,complete}`.
+   - While no DB runtime is attached, non-setup `/api/*` endpoints (including `/api/snapshot`) return HTTP `503` (`needsSetup: true`).
+4. **Setup Completion, Bootstrap & Study Activation (`src/infra/db/bootstrap.mjs`, `src/infra/agent-readiness.mjs`)**:
+   - `POST /api/setup/workspace` validates the path (`validateWorkspacePath`) and calls `initializeWorkspace` (`openDb` + `SCHEMA_SQL` from [src/infra/db/schema.mjs](src/infra/db/schema.mjs) transactionally without overwriting existing data; [test/fixtures/schema.mjs](test/fixtures/schema.mjs) re-exports the same schema).
+   - `GET`/`POST /api/setup/agents` runs `checkAgentReadiness` (`claude`, `codex`, `agy`) with bounded non-shell probes and redacted output.
+   - `POST /api/setup/complete` runs `initializeWorkspace`, saves `~/.relie-core/onboarding.json` (`saveOnboarding`), and invokes `onComplete` to open `relie.db`, connect `api`, start `hostWorker`, persist `<workspace>/.relie-core/web.json` (`writeWebAccess`), attach Study routes (`createRoutes`, `createGoalRoutes`, `createConfigRoutes`, `/api/snapshot`, `/api/tree/:id`), and start the `1500ms` SSE broadcaster on `/api/events`.
+5. **Study Frontend (`web/public/index.html`, `web/public/main.mjs`, `web/public/components/onboarding.mjs`)**:
+   - `index.html` loads `study.css`, `onboarding.css`, vendored React/ReactDOM/ReactFlow UMD scripts, and `./main.mjs`.
+   - `main.mjs` `createApp` queries `/api/setup/status` (forwarding `?reopen` / `?setup` query params). When `needsSetup` is true, it mounts `createOnboarding` before connecting `/api/events` or fetching `/api/snapshot`; once setup completes (or if reopened setup is dismissed when a runtime is already initialized), it applies `defaultAgent` and boots Study (`createStudyCockpit`, [web/public/components/study/cockpit.mjs](web/public/components/study/cockpit.mjs)).
 
 ## Agent Binary & Transport Resolution
 

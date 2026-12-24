@@ -1,22 +1,36 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 import { main as relieWebMain } from '../bin/relie-web.mjs';
 import { findWorkspace } from '../src/domain/paths.mjs';
-import { addGoal } from '../src/infra/db/goals.mjs';
 import { initializeWorkspace } from '../src/infra/db/bootstrap.mjs';
-import { openDb } from '../src/infra/db/mod.mjs';
-import { readOnboarding } from '../src/infra/onboarding.mjs';
+import { readOnboarding, saveOnboarding } from '../src/infra/onboarding.mjs';
 import { readWorkspaceSettings } from '../src/infra/settings.mjs';
 import { createApp } from '../web/public/main.mjs';
 import { createStore } from '../web/public/lib/store.mjs';
 
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
 const flush = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(fn, { timeoutMs = 3000, stepMs = 15, message = 'Timed out waiting for condition' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await fn();
+    if (val) return val;
+    await flush(stepMs);
+  }
+  const finalVal = await fn();
+  if (finalVal) return finalVal;
+  throw new Error(message);
+}
 
 function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'relie-onboarding-e2e-'));
@@ -460,66 +474,128 @@ class NoopES {
   close() {}
 }
 
-describe('onboarding end-to-end (relie-web -> setup API -> Study UI -> persistence)', () => {
-  it('runs first-run setup through real HTTP and SQLite, persists onboarding + defaultAgent, and bypasses setup on restart', async () => {
+async function spawnRelieWeb(args, { cwd, env }) {
+  const child = spawn(
+    process.execPath,
+    [join(REPO_ROOT, 'bin', 'relie-web.mjs'), ...args],
+    {
+      cwd,
+      env: {
+        ...process.env,
+        RELIE_WORKSPACE: '',
+        RELIE_ONBOARDING_PATH: '',
+        RELIE_WEB_PORT: '',
+        RELIE_WEB_TOKEN: '',
+        RELIE_SETUP: '',
+        ...env,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+
+  let stdout = '';
+  let stderr = '';
+  const loginUrl = await new Promise((resolvePromise, rejectPromise) => {
+    const timer = setTimeout(() => {
+      rejectPromise(new Error(`Timed out waiting for relie-web banner.\nstdout: ${stdout}\nstderr: ${stderr}`));
+    }, 15_000);
+    timer.unref?.();
+
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+      const m = /Open:\s*(http:\/\/127\.0\.0\.1:\d+\/\?t=[^\s\r\n]+)/.exec(stdout);
+      if (m) {
+        clearTimeout(timer);
+        resolvePromise(m[1]);
+      }
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      rejectPromise(new Error(`relie-web exited early (${code}).\nstdout: ${stdout}\nstderr: ${stderr}`));
+    });
+  });
+
+  const parsed = new URL(loginUrl);
+  const close = async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGTERM');
+      await new Promise((done) => {
+        const t = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          done();
+        }, 3000);
+        t.unref?.();
+        child.once('exit', () => {
+          clearTimeout(t);
+          done();
+        });
+      });
+    }
+  };
+
+  return {
+    child,
+    url: parsed.origin,
+    token: parsed.searchParams.get('t'),
+    loginUrl,
+    stdout: () => stdout,
+    stderr: () => stderr,
+    close,
+  };
+}
+
+describe('onboarding end-to-end (subprocess -> setup API -> Study UI -> persistence)', () => {
+  it('runs fresh subprocess setup, skips agents, creates a goal via Study UI, persists across subprocess restart, and runs non-interactive CLI', async () => {
     await withTempDir(async (dir) => {
       const homeDir = join(dir, 'home');
       const emptyCwd = join(dir, 'empty-cwd');
       const workspaceDir = join(dir, 'workspaces', 'fresh-study');
+      const missingBinDir = join(dir, 'no-agents');
       mkdirSync(homeDir, { recursive: true });
       mkdirSync(emptyCwd, { recursive: true });
+      mkdirSync(missingBinDir, { recursive: true });
 
-      const env = { USERPROFILE: homeDir, HOME: homeDir };
-      let workerStarts = 0;
-      const agentSpawn = createFakeSpawn({
-        claude: { enoent: true },
-        codex: { exitCode: 0, stdout: 'Logged in using ChatGPT\n' },
-        agy: { exitCode: 1, stderr: 'Not logged in. Please sign in.' },
-      });
+      const env = {
+        USERPROFILE: homeDir,
+        HOME: homeDir,
+        RELIE_CLAUDE_BIN: join(missingBinDir, 'missing-claude'),
+        RELIE_CODEX_BIN: join(missingBinDir, 'missing-codex'),
+        RELIE_AGY_BIN: join(missingBinDir, 'missing-agy'),
+      };
 
-      // 1. Fresh launch via bin/relie-web.mjs enters authenticated setup before DB/worker
-      let readyCtx1 = null;
-      const ac1 = new AbortController();
-      const stdout1 = createSilentStream();
-      const stderr1 = createSilentStream();
-      const runPromise1 = relieWebMain(['--port', '0'], {
-        env,
-        cwd: emptyCwd,
-        homeDir,
-        stdout: stdout1,
-        stderr: stderr1,
-        signal: ac1.signal,
-        agentSpawn,
-        hostWorker: () => {
-          workerStarts += 1;
-          return async () => {};
-        },
-        onReady: async (ctx) => {
-          readyCtx1 = ctx;
-        },
-      });
-
-      while (!readyCtx1) await flush(10);
-
+      // 1. Fresh launch via real bin/relie-web.mjs subprocess
+      const proc1 = await spawnRelieWeb(['--port', '0'], { cwd: emptyCwd, env });
       let destroy1 = null;
       let root1 = null;
       try {
         await withDom(async (shim) => {
-          assert.equal(readyCtx1.setupRequired, true);
-          assert.equal(readyCtx1.getRuntime().db, null, 'DB is not opened during fresh setup');
-          assert.equal(workerStarts, 0, 'worker does not start before setup completion');
-
-          const unauth = await fetch(`${readyCtx1.web.url}/api/setup/status`);
+          const unauth = await fetch(`${proc1.url}/api/setup/status`);
           assert.equal(unauth.status, 401);
           await unauth.arrayBuffer();
 
-          const preSnapshot = await fetch(`${readyCtx1.web.url}/api/snapshot`, {
-            headers: { 'x-relie-token': readyCtx1.web.token },
+          const preStatus = await fetch(`${proc1.url}/api/setup/status`, {
+            headers: { 'x-relie-token': proc1.token },
+          });
+          assert.equal(preStatus.status, 200);
+          const preStatusJson = await preStatus.json();
+          assert.equal(preStatusJson.needsSetup, true);
+          assert.equal(preStatusJson.reason, 'fresh');
+          assert.equal(preStatusJson.initialized, false);
+          assert.equal(preStatusJson.workerStarted, false);
+
+          const preSnapshot = await fetch(`${proc1.url}/api/snapshot`, {
+            headers: { 'x-relie-token': proc1.token },
           });
           assert.equal(preSnapshot.status, 503);
           await preSnapshot.arrayBuffer();
 
-          // Mount real createApp against live HTTP server
           root1 = shim.doc.createElement('div');
           shim.doc.body.appendChild(root1);
           const esUrls = [];
@@ -530,16 +606,15 @@ describe('onboarding end-to-end (relie-web -> setup API -> Study UI -> persisten
             }
           }
           const store1 = createStore({
-            fetchImpl: makeLiveFetch(readyCtx1.web.url, readyCtx1.web.token),
+            fetchImpl: makeLiveFetch(proc1.url, proc1.token),
             EventSourceImpl: TrackingES,
           });
           destroy1 = createApp({ root: root1, store: store1, doc: shim.doc, win: shim.win, defaultLayout: 'study' });
 
-          await flush(80);
-          assert.ok(root1.querySelector('.onboarding-root'), 'fresh install renders onboarding UI');
+          await waitFor(() => root1.querySelector('.onboarding-root'), { message: 'onboarding UI mounted' });
           assert.equal(esUrls.length, 0, 'SSE does not connect before setup completes');
 
-          // Screen 1: switch to create mode and create fresh workspace via POST /api/setup/workspace
+          // Screen 1: create workspace via POST /api/setup/workspace
           root1.querySelectorAll('.onboarding-mode-btn').find((b) => b.dataset.mode === 'create').click();
           const wsInputs = root1.querySelectorAll('.onboarding-input');
           wsInputs[0].value = workspaceDir;
@@ -548,47 +623,338 @@ describe('onboarding end-to-end (relie-web -> setup API -> Study UI -> persisten
           wsInputs[1].dispatchEvent(new shim.DomEvent('input'));
           root1.querySelectorAll('button').find((b) => b.textContent === 'Create workspace & continue').click();
 
-          await flush(120);
+          await waitFor(
+            () => {
+              const cards = root1.querySelectorAll('.onboarding-agent');
+              return cards.length === 3 && cards.every((el) => /Not installed/.test(el.textContent));
+            },
+            { message: 'Screen 2 agent cards probed and reported Not installed' },
+          );
           assert.equal(existsSync(join(workspaceDir, 'relie.db')), true, 'POST /api/setup/workspace initialized relie.db');
 
-          // Seed a goal in the newly created workspace DB to verify Study renders it after completion
-          const seedDb = openDb(join(workspaceDir, 'relie.db'));
-          try {
-            addGoal(seedDb, { title: 'Onboarded Goal', project: 'study', status: 'working' });
-          } finally {
-            seedDb.close();
-          }
-
-          // Screen 2: verify agent probes ran, pick codex, and finish onboarding
+          // Screen 2: missing agents reported -> skip agent setup ("Continue without an agent")
           const agentCards = root1.querySelectorAll('.onboarding-agent');
           assert.equal(agentCards.length, 3);
-          const codexCard = agentCards.find((el) => el.dataset.agent === 'codex');
-          assert.ok(codexCard && /Ready/.test(codexCard.textContent), 'codex probe reported Ready');
-          const agyCard = agentCards.find((el) => el.dataset.agent === 'agy');
-          assert.ok(agyCard && /Needs sign-in/.test(agyCard.textContent), 'agy probe reported Needs sign-in');
 
-          codexCard.click();
-          await flush(20);
-          root1.querySelectorAll('button').find((b) => b.textContent === 'Finish & open Study').click();
+          const skipBtn = root1.querySelectorAll('button').find((b) => b.textContent === 'Continue without an agent');
+          assert.ok(skipBtn, 'Continue without an agent button is available');
+          skipBtn.click();
 
-          await flush(150);
-          assert.equal(root1.querySelector('.onboarding-root'), null, 'onboarding closes after completion');
-          assert.equal(workerStarts, 1, 'worker starts once setup completes');
-          assert.ok(readyCtx1.getRuntime().db, 'runtime DB opened after setup completion');
+          await waitFor(() => !root1.querySelector('.onboarding-root') && esUrls.length === 1, {
+            message: 'onboarding closed and SSE connected',
+          });
           assert.deepEqual(esUrls, ['/api/events'], 'SSE connects after Study boots');
-          assert.equal(store1.getState().defaultAgent, 'codex');
-          assert.equal(store1.getState().draft.engine, 'codex');
-          assert.ok(
-            (store1.getState().goals ?? []).some((g) => g.title === 'Onboarded Goal'),
-            'Study loaded goal from initialized workspace DB',
-          );
+          assert.equal(store1.getState().defaultAgent, null);
 
           const savedOnboarding = readOnboarding({ env, homeDir });
           assert.equal(savedOnboarding.version, 1);
           assert.equal(savedOnboarding.workspace, workspaceDir);
-          assert.equal(savedOnboarding.defaultAgent, 'codex');
-          assert.equal(readWorkspaceSettings(workspaceDir).defaultAgent, 'codex');
+          assert.equal(savedOnboarding.skipped, true);
+          assert.equal(savedOnboarding.defaultAgent, null);
           assert.equal(findWorkspace({ env, cwd: emptyCwd, homeDir }), workspaceDir);
+
+          // Open Study omnibar via Ctrl+K and create a goal through HTTP POST /api/sessions -> standaloneApi -> SQLite
+          shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'k', ctrlKey: true }));
+          const createGoalBtn = await waitFor(() => root1.querySelector('.omni-foot-row .btn-primary'), {
+            message: 'Study omnibar opened with Create goal button',
+          });
+          const titleInput = root1.querySelector('.omni-title');
+          const msgInput = root1.querySelector('.omni-message');
+          assert.ok(titleInput && msgInput, 'Study omnibar inputs are mounted');
+          titleInput.value = 'Onboarded Goal';
+          titleInput.dispatchEvent(new shim.DomEvent('input'));
+          msgInput.value = 'Verify goal created through Study UI persists across restart';
+          msgInput.dispatchEvent(new shim.DomEvent('input'));
+          createGoalBtn.click();
+
+          await waitFor(
+            () => (store1.getState().goals ?? []).some((g) => g.title === 'Onboarded Goal'),
+            { message: 'Study UI created goal through HTTP and refreshed snapshot' },
+          );
+          await waitFor(
+            async () => {
+              const res = await fetch(`${proc1.url}/api/snapshot`, {
+                headers: { 'x-relie-token': proc1.token },
+              });
+              const snap = await res.json();
+              return (snap.sessions ?? []).every((s) => s.status !== 'running');
+            },
+            { message: 'background session settled before closing subprocess 1' },
+          );
+        });
+      } finally {
+        destroy1?.();
+        root1?.remove();
+        await proc1.close();
+      }
+
+      // 2. Restart real subprocess without CLI flags -> bypasses onboarding and loads goal from SQLite
+      const proc2 = await spawnRelieWeb(['--port', '0'], { cwd: emptyCwd, env });
+      let destroy2 = null;
+      let root2 = null;
+      try {
+        await withDom(async (shim2) => {
+          const statusRes = await fetch(`${proc2.url}/api/setup/status`, {
+            headers: { 'x-relie-token': proc2.token },
+          });
+          const statusJson = await statusRes.json();
+          assert.equal(statusJson.needsSetup, false, 'restart bypasses onboarding');
+          assert.equal(statusJson.source, 'onboarding');
+          assert.equal(statusJson.initialized, true);
+
+          root2 = shim2.doc.createElement('div');
+          shim2.doc.body.appendChild(root2);
+          const store2 = createStore({
+            fetchImpl: makeLiveFetch(proc2.url, proc2.token),
+            EventSourceImpl: NoopES,
+          });
+          destroy2 = createApp({ root: root2, store: store2, doc: shim2.doc, win: shim2.win, defaultLayout: 'study' });
+
+          await waitFor(
+            () => (store2.getState().goals ?? []).some((g) => g.title === 'Onboarded Goal'),
+            { message: 'goal created via Study UI persisted across subprocess restart' },
+          );
+          assert.equal(root2.querySelector('.onboarding-root'), null, 'returning user skips onboarding UI');
+        });
+      } finally {
+        destroy2?.();
+        root2?.remove();
+        await proc2.close();
+      }
+
+      // 3. Automation CLI continues working without interactive prompts using saved onboarding workspace
+      const cliOut = execFileSync(
+        process.execPath,
+        [join(REPO_ROOT, 'bin', 'relie.mjs'), 'goal', 'list', '--json'],
+        {
+          cwd: emptyCwd,
+          env: {
+            ...process.env,
+            RELIE_WORKSPACE: '',
+            RELIE_ONBOARDING_PATH: '',
+            ...env,
+          },
+          encoding: 'utf8',
+        },
+      );
+      const cliGoals = JSON.parse(cliOut);
+      assert.ok(
+        Array.isArray(cliGoals) && cliGoals.some((g) => g.title === 'Onboarded Goal'),
+        'non-interactive CLI reads goal from onboarded workspace',
+      );
+    });
+  });
+
+  it('recovers from a missing saved workspace (stale_workspace) in a real subprocess', async () => {
+    await withTempDir(async (dir) => {
+      const homeDir = join(dir, 'home');
+      const emptyCwd = join(dir, 'empty-cwd');
+      const deletedWs = join(dir, 'workspaces', 'moved-or-deleted');
+      const recoveredWs = join(dir, 'workspaces', 'recovered-study');
+      const missingBinDir = join(dir, 'no-agents');
+      mkdirSync(homeDir, { recursive: true });
+      mkdirSync(emptyCwd, { recursive: true });
+      mkdirSync(missingBinDir, { recursive: true });
+
+      const env = {
+        USERPROFILE: homeDir,
+        HOME: homeDir,
+        RELIE_CLAUDE_BIN: join(missingBinDir, 'missing-claude'),
+        RELIE_CODEX_BIN: join(missingBinDir, 'missing-codex'),
+        RELIE_AGY_BIN: join(missingBinDir, 'missing-agy'),
+      };
+
+      saveOnboarding(
+        { workspace: deletedWs, defaultAgent: 'codex', skipped: false },
+        { env, homeDir, cwd: emptyCwd },
+      );
+
+      const proc = await spawnRelieWeb(['--port', '0'], { cwd: emptyCwd, env });
+      let destroy = null;
+      let root = null;
+      try {
+        await withDom(async (shim) => {
+          const statusRes = await fetch(`${proc.url}/api/setup/status`, {
+            headers: { 'x-relie-token': proc.token },
+          });
+          const statusJson = await statusRes.json();
+          assert.equal(statusJson.needsSetup, true);
+          assert.equal(statusJson.reason, 'stale_workspace');
+          assert.equal(statusJson.stale, true);
+          assert.equal(statusJson.staleWorkspace, deletedWs);
+
+          const preSnap = await fetch(`${proc.url}/api/snapshot`, {
+            headers: { 'x-relie-token': proc.token },
+          });
+          assert.equal(preSnap.status, 503);
+          await preSnap.arrayBuffer();
+
+          root = shim.doc.createElement('div');
+          shim.doc.body.appendChild(root);
+          const store = createStore({
+            fetchImpl: makeLiveFetch(proc.url, proc.token),
+            EventSourceImpl: NoopES,
+          });
+          destroy = createApp({ root, store, doc: shim.doc, win: shim.win, defaultLayout: 'study' });
+
+          await flush(100);
+          assert.ok(root.querySelector('.onboarding-root'), 'stale_workspace opens onboarding recovery');
+          const wsInputs = root.querySelectorAll('.onboarding-input');
+          assert.equal(wsInputs[0].value, deletedWs);
+
+          root.querySelectorAll('.onboarding-mode-btn').find((b) => b.dataset.mode === 'create').click();
+          wsInputs[0].value = recoveredWs;
+          wsInputs[0].dispatchEvent(new shim.DomEvent('input'));
+          root.querySelectorAll('button').find((b) => b.textContent === 'Create workspace & continue').click();
+
+          await flush(140);
+          assert.equal(existsSync(join(recoveredWs, 'relie.db')), true);
+          root.querySelectorAll('button').find((b) => b.textContent === 'Continue without an agent').click();
+
+          await flush(150);
+          assert.equal(root.querySelector('.onboarding-root'), null);
+          assert.equal(readOnboarding({ env, homeDir }).workspace, recoveredWs);
+
+          const postSnap = await fetch(`${proc.url}/api/snapshot`, {
+            headers: { 'x-relie-token': proc.token },
+          });
+          assert.equal(postSnap.status, 200);
+          await postSnap.arrayBuffer();
+        });
+      } finally {
+        destroy?.();
+        root?.remove();
+        await proc.close();
+      }
+    });
+  });
+
+  it('updates live status on Re-check agents, auto-selects a single ready agent, and persists defaultAgent across restart', async () => {
+    await withTempDir(async (dir) => {
+      const homeDir = join(dir, 'home');
+      const emptyCwd = join(dir, 'empty-cwd');
+      const workspaceDir = join(dir, 'workspaces', 'recheck-study');
+      mkdirSync(homeDir, { recursive: true });
+      mkdirSync(emptyCwd, { recursive: true });
+
+      const env = { USERPROFILE: homeDir, HOME: homeDir };
+      let claudeAuthenticated = false;
+      let workerStarts = 0;
+      const agentSpawn = createFakeSpawn({
+        claude: () =>
+          claudeAuthenticated
+            ? { exitCode: 0, stdout: '{"loggedIn":true}' }
+            : { exitCode: 1, stderr: 'Not logged in. Run claude auth login.' },
+        codex: { enoent: true },
+        agy: { enoent: true },
+      });
+
+      let readyCtx1 = null;
+      const ac1 = new AbortController();
+      const runPromise1 = relieWebMain(['--port', '0'], {
+        env,
+        cwd: emptyCwd,
+        homeDir,
+        stdout: createSilentStream(),
+        stderr: createSilentStream(),
+        signal: ac1.signal,
+        agentSpawn,
+        hostWorker: () => {
+          workerStarts += 1;
+          return async () => {};
+        },
+        onReady: async (ctx) => {
+          readyCtx1 = ctx;
+        },
+      });
+      while (!readyCtx1) await flush(10);
+
+      let destroy1 = null;
+      let root1 = null;
+      try {
+        await withDom(async (shim) => {
+          root1 = shim.doc.createElement('div');
+          shim.doc.body.appendChild(root1);
+          const store1 = createStore({
+            fetchImpl: makeLiveFetch(readyCtx1.web.url, readyCtx1.web.token),
+            EventSourceImpl: NoopES,
+          });
+          destroy1 = createApp({ root: root1, store: store1, doc: shim.doc, win: shim.win, defaultLayout: 'study' });
+
+          await waitFor(() => root1.querySelector('.onboarding-root'), { message: 'onboarding mounted' });
+          root1.querySelectorAll('.onboarding-mode-btn').find((b) => b.dataset.mode === 'create').click();
+          const wsInputs = root1.querySelectorAll('.onboarding-input');
+          wsInputs[0].value = workspaceDir;
+          wsInputs[0].dispatchEvent(new shim.DomEvent('input'));
+          root1.querySelectorAll('button').find((b) => b.textContent === 'Create workspace & continue').click();
+
+          await waitFor(
+            () => {
+              const claudeCard = root1.querySelectorAll('.onboarding-agent').find((el) => el.dataset.agent === 'claude');
+              return claudeCard && /Needs sign-in/.test(claudeCard.textContent);
+            },
+            { message: 'claude probe reported Needs sign-in' },
+          );
+          const finishBtn = root1.querySelectorAll('button').find((b) => b.textContent === 'Finish & open Study');
+          assert.equal(finishBtn.disabled, true, 'Finish disabled before any agent is ready');
+
+          // Simulate user authenticating Claude Code and clicking "Re-check agents"
+          claudeAuthenticated = true;
+          root1.querySelectorAll('button').find((b) => b.textContent === 'Re-check agents').click();
+          await waitFor(
+            () => {
+              const card = root1.querySelectorAll('.onboarding-agent').find((el) => el.dataset.agent === 'claude');
+              return card && /Ready/.test(card.textContent);
+            },
+            { message: 'Re-check updated claude to Ready' },
+          );
+          assert.equal(finishBtn.disabled, false, 'single ready agent auto-selected and enabled Finish');
+
+          finishBtn.click();
+          await waitFor(
+            () => !root1.querySelector('.onboarding-root') && store1.getState().defaultAgent === 'claude',
+            { message: 'onboarding finished and Study booted with claude defaultAgent' },
+          );
+
+          assert.equal(workerStarts, 1);
+          assert.equal(store1.getState().draft.engine, 'claude');
+          assert.equal(readOnboarding({ env, homeDir }).defaultAgent, 'claude');
+          assert.equal(readWorkspaceSettings(workspaceDir).defaultAgent, 'claude');
+
+          // Open Study omnibar via Ctrl+K and create goal
+          shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: 'k', ctrlKey: true }));
+          const createBtn = await waitFor(() => root1.querySelector('.omni-foot-row .btn-primary'), {
+            message: 'omnibar opened',
+          });
+          const titleInput = root1.querySelector('.omni-title');
+          const msgInput = root1.querySelector('.omni-message');
+          titleInput.value = 'Rechecked Goal';
+          titleInput.dispatchEvent(new shim.DomEvent('input'));
+          msgInput.value = 'Created after Re-check agents';
+          msgInput.dispatchEvent(new shim.DomEvent('input'));
+          createBtn.click();
+          await waitFor(
+            () => (store1.getState().goals ?? []).some((g) => g.title === 'Rechecked Goal'),
+            { message: 'Rechecked Goal created via Study omnibar' },
+          );
+          for (const s of store1.getState().sessions ?? []) {
+            if (s.status === 'running') {
+              await fetch(`${readyCtx1.web.url}/api/sessions/${encodeURIComponent(s.id)}/stop`, {
+                method: 'POST',
+                headers: { 'x-relie-token': readyCtx1.web.token },
+              });
+            }
+          }
+          await waitFor(
+            async () => {
+              const res = await fetch(`${readyCtx1.web.url}/api/snapshot`, {
+                headers: { 'x-relie-token': readyCtx1.web.token },
+              });
+              const snap = await res.json();
+              return (snap.sessions ?? []).every((s) => s.status !== 'running');
+            },
+            { message: 'background session settled before closing runtime DB' },
+          );
         });
       } finally {
         destroy1?.();
@@ -597,7 +963,7 @@ describe('onboarding end-to-end (relie-web -> setup API -> Study UI -> persisten
         await runPromise1;
       }
 
-      // 2. Restart relie-web with the same isolated homeDir and no CLI workspace flag -> bypasses onboarding
+      // Restart with same homeDir: verify ?reopen=1 browser query param reopens setup and Back to Study boots Study
       let readyCtx2 = null;
       const ac2 = new AbortController();
       const runPromise2 = relieWebMain(['--port', '0'], {
@@ -608,25 +974,23 @@ describe('onboarding end-to-end (relie-web -> setup API -> Study UI -> persisten
         stderr: createSilentStream(),
         signal: ac2.signal,
         agentSpawn,
-        hostWorker: () => {
-          workerStarts += 1;
-          return async () => {};
-        },
+        hostWorker: () => async () => {},
         onReady: async (ctx) => {
           readyCtx2 = ctx;
         },
       });
-
       while (!readyCtx2) await flush(10);
 
       let destroy2 = null;
       let root2 = null;
       try {
         await withDom(async (shim2) => {
-          assert.equal(readyCtx2.setupRequired, false, 'restart uses saved onboarding.json workspace');
-          assert.equal(readyCtx2.setupStatus.source, 'onboarding');
-          assert.equal(workerStarts, 2, 'worker starts immediately on restart');
-
+          shim2.win.location = {
+            href: `${readyCtx2.web.url}/?t=${readyCtx2.web.token}&reopen=1`,
+            origin: readyCtx2.web.url,
+            search: `?t=${readyCtx2.web.token}&reopen=1`,
+            hash: '',
+          };
           root2 = shim2.doc.createElement('div');
           shim2.doc.body.appendChild(root2);
           const store2 = createStore({
@@ -635,11 +999,16 @@ describe('onboarding end-to-end (relie-web -> setup API -> Study UI -> persisten
           });
           destroy2 = createApp({ root: root2, store: store2, doc: shim2.doc, win: shim2.win, defaultLayout: 'study' });
 
-          await flush(100);
-          assert.equal(root2.querySelector('.onboarding-root'), null, 'returning user skips onboarding UI');
-          assert.equal(store2.getState().defaultAgent, 'codex', 'defaultAgent restored from workspace settings');
-          assert.equal(store2.getState().draft.engine, 'codex');
-          assert.ok((store2.getState().goals ?? []).some((g) => g.title === 'Onboarded Goal'));
+          await flush(120);
+          assert.ok(root2.querySelector('.onboarding-root.is-reopened'), 'URL ?reopen=1 reopens setup in browser');
+          const backBtn = root2.querySelector('.onboarding-close');
+          assert.ok(backBtn && !backBtn.hidden);
+          backBtn.click();
+
+          await flush(120);
+          assert.equal(root2.querySelector('.onboarding-root'), null);
+          assert.equal(store2.getState().defaultAgent, 'claude');
+          assert.ok((store2.getState().goals ?? []).some((g) => g.title === 'Rechecked Goal'));
         });
       } finally {
         destroy2?.();
@@ -719,28 +1088,47 @@ describe('onboarding end-to-end (relie-web -> setup API -> Study UI -> persisten
 
           // Reopen setup -> dismiss with Back to Study -> reopen -> switch defaultAgent to codex -> finish
           shim.doc.body.querySelector('.config-pane-actions [data-action="reopen-setup"]').click();
-          await flush(80);
-          assert.ok(root1.querySelector('.onboarding-root.is-reopened'));
+          await waitFor(() => root1.querySelector('.onboarding-root.is-reopened'), {
+            message: 'onboarding reopened from Config Settings',
+          });
           const backBtn = root1.querySelector('.onboarding-close');
           assert.ok(backBtn && !backBtn.hidden, 'Back to Study is available when reopened from Study');
           backBtn.click();
-          await flush(20);
-          assert.equal(root1.querySelector('.onboarding-root'), null);
+          await waitFor(() => !root1.querySelector('.onboarding-root'), {
+            message: 'onboarding closed on Back to Study',
+          });
 
           // Reopen again and finish with codex
           shim.win.dispatchEvent(new shim.DomEvent('keydown', { key: ',', ctrlKey: true }));
-          await flush(80);
-          shim.doc.body.querySelectorAll('.config-sidebar-item').find((el) => el.dataset.section === 'settings').click();
-          await flush(20);
-          shim.doc.body.querySelector('.config-pane-actions [data-action="reopen-setup"]').click();
-          await flush(80);
+          const settingsTab2 = await waitFor(
+            () => shim.doc.body.querySelectorAll('.config-sidebar-item').find((el) => el.dataset.section === 'settings'),
+            { message: 'Config modal reopened' },
+          );
+          settingsTab2.click();
+          const reopenBtn2 = await waitFor(
+            () => shim.doc.body.querySelector('.config-pane-actions [data-action="reopen-setup"]'),
+            { message: 'Reopen setup button rendered' },
+          );
+          reopenBtn2.click();
+          await waitFor(() => root1.querySelector('.onboarding-root.is-reopened'), {
+            message: 'onboarding reopened second time',
+          });
 
           root1.querySelectorAll('button').find((b) => b.textContent === 'Continue to agents').click();
-          await flush(80);
-          root1.querySelectorAll('.onboarding-agent').find((el) => el.dataset.agent === 'codex').click();
+          const codexAgent = await waitFor(
+            () => {
+              const card = root1.querySelectorAll('.onboarding-agent').find((el) => el.dataset.agent === 'codex');
+              return card && /Ready/.test(card.textContent) ? card : null;
+            },
+            { message: 'codex agent card probed as Ready' },
+          );
+          codexAgent.click();
           await flush(20);
           root1.querySelectorAll('button').find((b) => b.textContent === 'Finish & open Study').click();
-          await flush(120);
+          await waitFor(
+            () => !root1.querySelector('.onboarding-root') && store.getState().defaultAgent === 'codex',
+            { message: 'finished with codex' },
+          );
 
           assert.equal(root1.querySelector('.onboarding-root'), null);
           assert.equal(store.getState().defaultAgent, 'codex');

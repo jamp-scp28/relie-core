@@ -2350,4 +2350,95 @@ describe('web/public/main.mjs createApp command center', () => {
       root.remove();
     }
   });
+
+  it('forwards ?reopen=1 and ?setup=1 query params to /api/setup/status and boots Study when dismissed', async () => {
+    const requests = [];
+    const esConnections = [];
+    const replaceStates = [];
+    const goal = { id: 88, title: 'Query Reopen Goal', project: 'relie', status: 'working', kind: 'goal' };
+
+    const fetchImpl = async (url) => {
+      requests.push(url);
+      const respond = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+      if (url === '/api/setup/status?reopen=1' || url === '/api/setup/status?setup=1') {
+        return respond({
+          needsSetup: true,
+          reopened: true,
+          initialized: true,
+          reason: 'reopened',
+          workspace: '/ws/existing',
+          defaultAgent: 'codex',
+        });
+      }
+      if (url === '/api/settings') {
+        return respond({ defaultAgent: 'codex' });
+      }
+      if (url === '/api/snapshot') {
+        return respond({ goals: [goal], sessions: [], approvals: [], pins: [], unseen: [] });
+      }
+      if (url === '/api/goals/88/detail') {
+        return respond({ goal, sessions: [], batches: [], plans: [], gates: [], tasks: [], notes: [] });
+      }
+      return respond({});
+    };
+
+    class TrackingES {
+      constructor(url) { esConnections.push(url); }
+      close() {}
+    }
+
+    const win1 = {
+      ...shim.win,
+      location: { href: 'http://127.0.0.1:4317/?t=secret&reopen=1', origin: 'http://127.0.0.1:4317', search: '?t=secret&reopen=1', hash: '' },
+      history: { replaceState: (_s, _t, next) => replaceStates.push(next) },
+      localStorage: createDomShim().win.localStorage,
+    };
+    const root1 = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root1);
+    const store1 = createStore({ fetchImpl, EventSourceImpl: TrackingES });
+    const destroy1 = createApp({ root: root1, store: store1, doc: shim.doc, win: win1, defaultLayout: 'study' });
+
+    try {
+      await flush(40);
+      assert.ok(requests.includes('/api/setup/status?reopen=1'), 'forwards reopen=1 without leaking token t');
+      const obRoot = root1.querySelector('.onboarding-root');
+      assert.ok(obRoot && obRoot.classList.contains('is-reopened'));
+      const backBtn = root1.querySelector('.onboarding-close');
+      assert.ok(backBtn && !backBtn.hidden, 'Back to Study available when workspace is initialized');
+      assert.equal(esConnections.length, 0, 'SSE waits while reopened onboarding is open');
+
+      backBtn.click();
+      await flush(40);
+      assert.equal(root1.querySelector('.onboarding-root'), null);
+      assert.deepEqual(esConnections, ['/api/events']);
+      assert.equal(store1.getState().defaultAgent, 'codex');
+      assert.equal(store1.getState().selectedGoalId, 88);
+      assert.equal(replaceStates[0], '/');
+    } finally {
+      destroy1();
+      root1.remove();
+    }
+
+    // Also verify ?setup=1 extracted from location.href when location.search is absent
+    requests.length = 0;
+    const win2 = {
+      ...shim.win,
+      location: { href: 'http://127.0.0.1:4317/?setup=1', origin: 'http://127.0.0.1:4317', hash: '' },
+      history: { replaceState: () => {} },
+      localStorage: createDomShim().win.localStorage,
+    };
+    const root2 = shim.doc.createElement('div');
+    shim.doc.body.appendChild(root2);
+    const store2 = createStore({ fetchImpl, EventSourceImpl: class { close() {} } });
+    const destroy2 = createApp({ root: root2, store: store2, doc: shim.doc, win: win2, defaultLayout: 'study' });
+
+    try {
+      await flush(40);
+      assert.ok(requests.includes('/api/setup/status?setup=1'), 'forwards setup=1 from location.href');
+      assert.ok(root2.querySelector('.onboarding-root.is-reopened'));
+    } finally {
+      destroy2();
+      root2.remove();
+    }
+  });
 });
