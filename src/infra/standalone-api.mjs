@@ -39,6 +39,7 @@ import {
   normalizeDefaultAgent,
   normalizePermissionMode,
   readWorkspacePermissionMode,
+  readDeskApprovedApps,
   readReviewCardMode,
   resolveUnattendedClaudePermissionMode,
   writeWorkspaceSettings,
@@ -930,6 +931,7 @@ export function createStandaloneApi({
           repos: allBrainRepos,
         });
 
+    const isDeskSession = sessionOrigin === 'desk';
     const note = buildTurnNoteImpl({
       workspace,
       prompt,
@@ -944,9 +946,17 @@ export function createStandaloneApi({
       loopTemplate: includeGoalContext && goal ? loopTemplate : null,
       includeNextSteps: true,
       // Human chats follow the `reviewCards` setting (always|auto|off, read per turn so toggles apply
-      // immediately); batch/job/retro workers never get review cards.
+      // immediately); desk, batch/job/retro workers never get review cards.
       includeChatReview: sessionOrigin == null || sessionOrigin === 'user',
       reviewCards: sessionOrigin == null || sessionOrigin === 'user' ? readReviewCardMode(workspace) : 'off',
+      ...(isDeskSession
+        ? {
+            desk: {
+              mode: 'look',
+              approvedApps: readDeskApprovedApps(workspace).map((a) => a.app),
+            },
+          }
+        : {}),
     });
 
     const onPromptDelivered = event => {

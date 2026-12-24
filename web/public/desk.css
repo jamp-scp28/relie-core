@@ -134,6 +134,15 @@
   font-size: 0.78rem;
 }
 
+.desk-pipe-warning {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fcd34d;
+  font-size: 0.78rem;
+}
+
 .desk-controls {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
