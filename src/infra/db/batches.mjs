@@ -4,6 +4,12 @@
  * and relie/server/src/infra/db/reviews.rs (list_batch_reviews).
  */
 
+import {
+  hasNonDefaultExecutionPolicy,
+  pickExecutionPolicy,
+  validateExecutionPolicy,
+} from '../../domain/execution-policy.mjs';
+
 const BATCH_COLS = `id, goal_id, source_session_id, title, project, repo_root,
   base_branch, integration_branch, integration_worktree, status,
   max_concurrency, expected_result, preflight_json, risk_tier, created_at, updated_at`;
@@ -130,6 +136,38 @@ export function ensureBatchBudgetColumn(db) {
   return ok;
 }
 
+const taskPolicyColumns = new WeakMap();
+
+/**
+ * Ensures execution-policy columns exist on `batch_tasks` (older/shared databases lack them)
+ * without touching `user_version`. A read-only connection that can't add them reads every task
+ * with default policy values (`null` role/difficulty/effort/limits/budget, unpinned, fallback allowed).
+ */
+export function ensureTaskExecutionPolicyColumns(db) {
+  if (!db) return false;
+  if (taskPolicyColumns.has(db)) return taskPolicyColumns.get(db);
+  let ok = false;
+  try {
+    const cols = db.prepare('PRAGMA table_info(batch_tasks)').all();
+    if (cols.length > 0) {
+      const names = new Set(cols.map((c) => c.name));
+      if (!names.has('role')) db.exec('ALTER TABLE batch_tasks ADD COLUMN role TEXT DEFAULT NULL');
+      if (!names.has('difficulty')) db.exec('ALTER TABLE batch_tasks ADD COLUMN difficulty TEXT DEFAULT NULL');
+      if (!names.has('effort')) db.exec('ALTER TABLE batch_tasks ADD COLUMN effort TEXT DEFAULT NULL');
+      if (!names.has('engine_pin')) db.exec('ALTER TABLE batch_tasks ADD COLUMN engine_pin INTEGER NOT NULL DEFAULT 0');
+      if (!names.has('model_pin')) db.exec('ALTER TABLE batch_tasks ADD COLUMN model_pin INTEGER NOT NULL DEFAULT 0');
+      if (!names.has('allow_fallback')) db.exec('ALTER TABLE batch_tasks ADD COLUMN allow_fallback INTEGER NOT NULL DEFAULT 1');
+      if (!names.has('limits_json')) db.exec('ALTER TABLE batch_tasks ADD COLUMN limits_json TEXT DEFAULT NULL');
+      if (!names.has('budget_json')) db.exec('ALTER TABLE batch_tasks ADD COLUMN budget_json TEXT DEFAULT NULL');
+      ok = true;
+    }
+  } catch {
+    ok = false;
+  }
+  taskPolicyColumns.set(db, ok);
+  return ok;
+}
+
 function batchCols(db) {
   const autonomy = ensureBatchAutonomyColumn(db) ? 'autonomy' : "'manual' AS autonomy";
   const finish = ensureBatchFinishColumns(db) ? 'finish_mode, pr_url' : "'merge' AS finish_mode, '' AS pr_url";
@@ -201,6 +239,14 @@ function taskToJson(row) {
     extraContext: row.extra_context,
     engine: row.engine ?? null,
     model: row.model ?? null,
+    role: row.role ?? null,
+    difficulty: row.difficulty ?? null,
+    effort: row.effort ?? null,
+    enginePin: Boolean(row.engine_pin),
+    modelPin: Boolean(row.model_pin),
+    allowFallback: row.allow_fallback == null ? true : Boolean(row.allow_fallback),
+    limits: parseJsonOrNull(row.limits_json),
+    budget: parseJsonOrNull(row.budget_json),
     status: row.status,
     sessionId: row.session_id ?? null,
     worktreePath: row.worktree_path,
@@ -405,6 +451,18 @@ export function insertBatchTask(
     prompt,
     engine = null,
     model = null,
+    role = undefined,
+    difficulty = undefined,
+    complexity = undefined,
+    effort = undefined,
+    reasoningEffort = undefined,
+    enginePin = undefined,
+    modelPin = undefined,
+    pins = undefined,
+    allowFallback = undefined,
+    fallback = undefined,
+    limits = undefined,
+    budget = undefined,
     worktreePath = '',
     branchName = '',
     ownedFiles = [],
@@ -413,6 +471,68 @@ export function insertBatchTask(
     now = new Date().toISOString(),
   },
 ) {
+  const rawTaskPolicy = {
+    title,
+    engine,
+    model,
+    role,
+    difficulty,
+    complexity,
+    effort,
+    reasoningEffort,
+    enginePin,
+    modelPin,
+    pins,
+    allowFallback,
+    fallback,
+    limits,
+    budget,
+  };
+  const policyCheck = validateExecutionPolicy(rawTaskPolicy);
+  if (!policyCheck.ok) {
+    throw new Error(`Invalid execution policy: ${policyCheck.errors.join('; ')}`);
+  }
+  const policy = pickExecutionPolicy(rawTaskPolicy);
+  const hasPolicyCols = ensureTaskExecutionPolicyColumns(db);
+  if (!hasPolicyCols && hasNonDefaultExecutionPolicy(policy)) {
+    throw new Error('This database cannot store task execution policy (batch_tasks policy columns are missing)');
+  }
+
+  if (hasPolicyCols) {
+    db.prepare(
+      `INSERT INTO batch_tasks (
+         batch_id, ord, wave, title, prompt, extra_context, engine, model,
+         status, worktree_path, branch_name, owned_files, expected_outcome,
+         role, difficulty, effort, engine_pin, model_pin, allow_fallback,
+         limits_json, budget_json, created_at, updated_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?13, ?6, ?7, 'queued', ?8, ?9, ?11, ?12,
+                 ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?10, ?10)`,
+    ).run(
+      batchId,
+      ord,
+      wave,
+      title,
+      prompt,
+      engine,
+      model,
+      worktreePath,
+      branchName,
+      now,
+      JSON.stringify(ownedFiles),
+      expectedOutcome,
+      extraContext,
+      policy.role ?? null,
+      policy.difficulty ?? null,
+      policy.effort ?? null,
+      policy.enginePin === true ? 1 : 0,
+      policy.modelPin === true ? 1 : 0,
+      policy.allowFallback === false ? 0 : 1,
+      policy.limits ? JSON.stringify(policy.limits) : null,
+      policy.budget ? JSON.stringify(policy.budget) : null,
+    );
+    return;
+  }
+
   db.prepare(
     `INSERT INTO batch_tasks (
        batch_id, ord, wave, title, prompt, extra_context, engine, model,
