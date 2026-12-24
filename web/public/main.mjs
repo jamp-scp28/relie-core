@@ -1557,6 +1557,24 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
       });
     }
     if (changed('palette', st.paletteOpen, st.paletteQuery, st.paletteIndex)) renderPalette(st);
+    const deskState = deskPanel.getState();
+    const deskSessionId = deskState.sessionId;
+    if (deskSessionId) {
+      const deskSession = (st.sessions ?? []).find(
+        (s) => s && String(s.id ?? s.sessionId ?? '') === deskSessionId,
+      ) ?? null;
+      const deskApprovals = (st.approvals ?? []).filter(
+        (a) => a && String(a.sessionId ?? a.session_id ?? '') === deskSessionId,
+      );
+      const nextDeskStatus = deskSession?.status ?? null;
+      const nextDeskLabel = deskSession?.title ?? deskSession?.label ?? null;
+      if (changed('deskPanel', deskSessionId, nextDeskStatus, nextDeskLabel, deskApprovals)) {
+        const patch = { approvals: deskApprovals };
+        if (nextDeskStatus) patch.status = nextDeskStatus;
+        if (nextDeskLabel) patch.sessionLabel = nextDeskLabel;
+        deskPanel.update(patch);
+      }
+    }
     if (changed('toast', st.toast)) mount(regions.toast, st.toast ? h('div', { class: 'toast' }, st.toast) : h('div', null));
   };
   const unsubscribe = store.subscribe(render);

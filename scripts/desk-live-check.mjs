@@ -8,13 +8,14 @@
  * when an app requires approval.
  *
  * Usage:
- *   node scripts/desk-live-check.mjs [--dry-run] [--app <name>] [--prompt <text>] [--model <id>] [--timeout-ms <ms>] [--out <file>]
+ *   node scripts/desk-live-check.mjs [--dry-run] [--app <name>] [--prompt <text>] [--model <id>] [--permission-mode <mode>] [--timeout-ms <ms>] [--out <file>]
  */
 import { spawn as nodeSpawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { deskNote } from '../src/domain/desk.mjs';
 import { createSession, getTurns } from '../src/infra/db/sessions.mjs';
 import { SCHEMA_SQL } from '../src/infra/db/schema.mjs';
 import { probeDesk } from '../src/infra/desk-probe.mjs';
@@ -33,6 +34,7 @@ function parseArgs(argv) {
     app: null,
     prompt: null,
     model: null,
+    permissionMode: 'plan',
     timeoutMs: DEFAULT_TIMEOUT_MS,
     out: null,
   };
@@ -48,6 +50,9 @@ function parseArgs(argv) {
       i += 1;
     } else if (arg === '--model' && argv[i + 1]) {
       opts.model = argv[i + 1];
+      i += 1;
+    } else if (arg === '--permission-mode' && argv[i + 1]) {
+      opts.permissionMode = argv[i + 1];
       i += 1;
     } else if (arg === '--timeout-ms' && argv[i + 1]) {
       const parsed = Number(argv[i + 1]);
@@ -66,6 +71,13 @@ function parseArgs(argv) {
 function truncate(text, max = MAX_TEXT_CHARS) {
   const s = String(text ?? '');
   return s.length > max ? `${s.slice(0, max)}...` : s;
+}
+
+function buildDeskLivePrompt({ prompt = null, app = null, approvedApps = [] } = {}) {
+  const userPrompt = typeof prompt === 'string' && prompt.trim()
+    ? prompt.trim()
+    : buildLookOnlyPrompt(app);
+  return `${deskNote({ mode: 'look', approvedApps })}\n\n${userPrompt}`;
 }
 
 function buildLookOnlyPrompt(appName) {
@@ -157,7 +169,8 @@ async function main() {
   }
 
   const record = {
-    prompt: opts.prompt || buildLookOnlyPrompt(opts.app),
+    prompt: buildDeskLivePrompt({ prompt: opts.prompt, app: opts.app }),
+    permissionMode: opts.permissionMode,
     timeoutMs: opts.timeoutMs,
     spawnCommand: null,
     spawnArgs: [],
@@ -209,7 +222,7 @@ async function main() {
     timer.unref?.();
 
     const result = await runner.send(sessionId, record.prompt, {
-      permissionMode: 'auto',
+      permissionMode: opts.permissionMode,
       model: opts.model,
     });
     record.runnerResult = {

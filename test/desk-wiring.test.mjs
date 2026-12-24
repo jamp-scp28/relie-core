@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { buildTurnNote } from '../src/app/turn-note.mjs';
 import { DESK_LOOK_ONLY_METHODS } from '../src/domain/desk.mjs';
-import { SESSION_ORIGINS } from '../src/infra/db/provenance.mjs';
+import { SESSION_ORIGINS, ensureProvenanceSchema, recordSessionOrigin, getSessionOrigins } from '../src/infra/db/provenance.mjs';
+import { openConfigModal } from '../web/public/components/config-modal.mjs';
 import { writeDeskApprovedApps } from '../src/infra/settings.mjs';
 import { createStandaloneApi } from '../src/infra/standalone-api.mjs';
 import { createRoutes } from '../web/server/routes.mjs';
@@ -210,6 +211,41 @@ describe('turn-note buildTurnNote({ desk })', () => {
 describe('standalone-api desk session wiring', () => {
   it('includes desk in SESSION_ORIGINS', () => {
     assert.ok(SESSION_ORIGINS.includes('desk'));
+  });
+
+  it('migrates pre-existing session_origins table missing desk origin without losing rows', () => {
+    const db = createFixture();
+    try {
+      const legacyOrigins = "'user','agent','batch_task','batch_review','resolver','loop_step','coordinator','retro','job','followup','unknown'";
+      db.exec(`
+        CREATE TABLE session_origins (
+          session_id TEXT PRIMARY KEY,
+          origin TEXT NOT NULL CHECK (origin IN (${legacyOrigins})),
+          parent_session_id TEXT,
+          batch_id INTEGER,
+          step_key TEXT,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO session_origins (session_id, origin, parent_session_id, batch_id, step_key, created_at)
+        VALUES ('old-1', 'user', NULL, NULL, NULL, '2026-01-01T00:00:00.000Z');
+      `);
+      const beforeVersion = db.prepare('PRAGMA user_version').get().user_version;
+
+      ensureProvenanceSchema(db);
+      const afterVersion = db.prepare('PRAGMA user_version').get().user_version;
+      assert.equal(afterVersion, beforeVersion);
+
+      recordSessionOrigin(db, { sessionId: 'desk-1', origin: 'desk' });
+      const origins = getSessionOrigins(db, ['old-1', 'desk-1']);
+      assert.equal(origins.get('old-1')?.origin, 'user');
+      assert.equal(origins.get('desk-1')?.origin, 'desk');
+
+      // Idempotent second call keeps rows intact.
+      ensureProvenanceSchema(db);
+      assert.equal(getSessionOrigins(db, ['old-1', 'desk-1']).get('desk-1')?.origin, 'desk');
+    } finally {
+      db.close();
+    }
   });
 
   it('passes desk rules with approved apps and reviewCards: off for origin=desk', async () => {
@@ -491,6 +527,181 @@ describe('main.mjs mounts desk-panel', () => {
       assert.equal(byValue.get('claude')?.disabled, true);
     } finally {
       dispose();
+      dom.restore();
+    }
+  });
+
+  it('syncs updated session status and pending approvals from store into desk-panel', async () => {
+    const dom = makeFakeDom();
+    const root = dom.doc.createElement('div');
+    const store = {
+      state: {
+        sessions: [],
+        goals: [],
+        approvals: [],
+        pins: [],
+        unseen: [],
+        selectedGoalId: null,
+        selectedSessionId: null,
+        goalDetail: null,
+        filters: { project: 'all', status: 'active', grouped: true, query: '' },
+        collapsed: [],
+        draft: { type: 'goal', engine: 'codex', title: '', message: '' },
+      },
+      listeners: new Set(),
+      getState() {
+        return this.state;
+      },
+      setState(patch) {
+        const next = typeof patch === 'function' ? patch(this.state) : patch;
+        this.state = { ...this.state, ...next };
+        for (const fn of this.listeners) fn(this.state);
+      },
+      subscribe(fn) {
+        this.listeners.add(fn);
+        return () => this.listeners.delete(fn);
+      },
+      connect() {},
+      disconnect() {},
+      async fetchJson(url, init = {}) {
+        if (url === '/api/setup/status') return { needsSetup: false, initialized: true };
+        if (url === '/api/desk/status') return { pipeMissing: false, hint: null, engines: {} };
+        if (url === '/api/models') return { codex: [{ id: 'gpt-5', label: 'GPT-5' }] };
+        if (url === '/api/sessions' && init.method === 'POST') {
+          return { session: { id: 'desk-sess-1', title: 'Desk Check', status: 'running' } };
+        }
+        if (url === '/api/snapshot') {
+          return {
+            sessions: [{ id: 'desk-sess-1', title: 'Desk Check', status: 'running' }],
+            goals: [],
+            approvals: [],
+            pins: [],
+            unseen: [],
+          };
+        }
+        return {};
+      },
+    };
+
+    const { createApp } = await import('../web/public/main.mjs');
+    let dispose = () => {};
+    try {
+      dispose = createApp({
+        root,
+        store,
+        doc: dom.doc,
+        win: {
+          location: { href: 'http://127.0.0.1:4317/', search: '', hash: '', origin: 'http://127.0.0.1:4317' },
+          localStorage: { getItem: () => null, setItem: () => {} },
+          history: { replaceState: () => {} },
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      const panelEl = root.querySelector('.desk-panel');
+      const textarea = panelEl.querySelector('.desk-composer-input');
+      textarea.value = 'Check Notepad';
+      const form = panelEl.querySelector('.desk-composer');
+      for (const fn of form.listeners.submit ?? []) {
+        await fn({ preventDefault() {} });
+      }
+      await new Promise((r) => setTimeout(r, 30));
+
+      store.setState({
+        sessions: [{ id: 'desk-sess-1', title: 'Desk Check', status: 'waiting' }],
+        approvals: [
+          { id: 'ap-desk-1', sessionId: 'desk-sess-1', tool: 'mcp__sky__get_window_state', input: { app: 'Notepad' } },
+          { id: 'ap-other-1', sessionId: 'other-sess', tool: 'Bash', input: { command: 'ls' } },
+        ],
+      });
+
+      const approvalsBox = panelEl.querySelector('.desk-approvals');
+      assert.ok(approvalsBox, 'expected pending approvals section in desk-panel');
+      assert.equal(approvalsBox.dataset.count, '1');
+      assert.match(dom.textOf(panelEl.querySelector('.desk-status')), /Waiting for approval \(1\)/);
+
+      store.setState({
+        sessions: [{ id: 'desk-sess-1', title: 'Desk Check', status: 'stopped' }],
+        approvals: [],
+      });
+      assert.equal(panelEl.querySelector('.desk-approvals'), null);
+      assert.equal(panelEl.dataset.status, 'stopped');
+    } finally {
+      dispose();
+      dom.restore();
+    }
+  });
+});
+
+describe('Settings Desk apps UI', () => {
+  it('renders approved desk apps from GET /api/desk/apps and removes via PATCH /api/desk/apps', async () => {
+    const dom = makeFakeDom();
+    let storedApps = [
+      { app: 'Notepad.exe', displayName: 'Notepad', addedAt: '2026-12-24T12:00:00.000Z' },
+      { app: 'calc.exe', displayName: 'Calculator', addedAt: '2026-12-24T12:05:00.000Z' },
+    ];
+    const patchCalls = [];
+
+    const modal = openConfigModal({
+      doc: dom.doc,
+      container: dom.doc.body,
+      initialSection: 'settings',
+      fetchJson: async (path, opts = {}) => {
+        if (path === '/api/config') {
+          return {
+            links: [],
+            projects: [],
+            loops: [],
+            jobs: [],
+            settings: [{ key: 'defaultAgent', label: 'Default agent', kind: 'enum', value: 'codex', options: [{ value: 'codex', label: 'Codex' }] }],
+            notes: [],
+            reminders: [],
+            playbook: [],
+            memories: [],
+            brain: [],
+            plans: [],
+          };
+        }
+        if (path === '/api/desk/apps' && (!opts.method || opts.method === 'GET')) {
+          return { apps: storedApps };
+        }
+        if (path === '/api/desk/apps' && opts.method === 'PATCH') {
+          const body = JSON.parse(opts.body);
+          patchCalls.push(body);
+          storedApps = body.apps;
+          return { apps: storedApps };
+        }
+        return {};
+      },
+    });
+
+    try {
+      await modal.ready;
+      await new Promise((r) => setTimeout(r, 20));
+
+      const section = modal.elements.paneBody.querySelector('.config-desk-apps-section');
+      assert.ok(section, 'expected Desk apps section in Settings');
+      assert.match(dom.textOf(section), /Notepad/);
+      assert.match(dom.textOf(section), /Calculator/);
+
+      const buttons = section.querySelectorAll('button');
+      const removeNotepad = buttons.find((b) => b.dataset.deskApp === 'Notepad.exe');
+      assert.ok(removeNotepad, 'expected Remove button for Notepad.exe');
+
+      for (const fn of removeNotepad.listeners.click ?? []) {
+        await fn({});
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.equal(patchCalls.length, 1);
+      assert.deepEqual(patchCalls[0].apps.map((a) => a.app), ['calc.exe']);
+      const updated = modal.elements.paneBody.querySelector('.config-desk-apps-section');
+      assert.doesNotMatch(dom.textOf(updated), /Notepad/);
+      assert.match(dom.textOf(updated), /Calculator/);
+    } finally {
+      modal.close();
       dom.restore();
     }
   });

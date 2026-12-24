@@ -13,11 +13,14 @@
 import { h } from '../lib/h.mjs';
 import {
   CONFIG_SECTIONS,
+  SETTINGS_DESK_APPS_SECTION,
   SETTINGS_REOPEN_SETUP_ACTION,
+  buildDeskAppsList,
   formatBrainExportNotice,
   formatBrainImportNotice,
   formatDistillNotice,
   itemKeyFor,
+  removeDeskApp,
   sectionFormFields,
   sectionRowSummary,
   serializeFormValues,
@@ -327,6 +330,9 @@ export function openConfigModal({
     let brainImporting = false;
     let brainImportPayload = null;
     let brainImportPreview = null;
+    let deskApps = [];
+    let deskAppsLoading = false;
+    let deskAppsBusyKey = '';
 
     const sleepPoll = (ms) => {
       if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
@@ -1607,6 +1613,114 @@ export function openConfigModal({
       activeChildModal = confirmModal;
     }
 
+    async function loadDeskApps({ silent = true } = {}) {
+      if (closed || modal.isClosed()) return deskApps;
+      deskAppsLoading = true;
+      if (!silent) renderPaneBody();
+      try {
+        const res = await requester.get('/api/desk/apps');
+        if (closed || modal.isClosed()) return deskApps;
+        if (Array.isArray(res?.apps)) {
+          deskApps = res.apps;
+        }
+      } catch {
+        // Older servers or test mocks without /api/desk/apps keep existing list silently.
+      } finally {
+        deskAppsLoading = false;
+        if (!closed && !modal.isClosed() && activeSectionId === 'settings') {
+          renderPaneBody();
+        }
+      }
+      return deskApps;
+    }
+
+    async function handleRemoveDeskApp(appId) {
+      if (!appId || deskAppsBusyKey || closed || modal.isClosed()) return;
+      deskAppsBusyKey = String(appId);
+      bannerError = '';
+      bannerNotice = '';
+      renderPaneBody();
+      try {
+        const next = removeDeskApp(deskApps, appId);
+        const res = await requester.patch('/api/desk/apps', { apps: next });
+        if (closed || modal.isClosed()) return;
+        deskApps = Array.isArray(res?.apps) ? res.apps : next;
+        bannerNotice = `Removed ${appId} from Desk apps`;
+        await notifyMutate({
+          section: 'settings',
+          action: 'update',
+          id: SETTINGS_DESK_APPS_SECTION.settingKey,
+          item: { key: SETTINGS_DESK_APPS_SECTION.settingKey, value: deskApps },
+        });
+      } catch (err) {
+        if (closed || modal.isClosed()) return;
+        bannerError = err?.message ?? String(err);
+      } finally {
+        deskAppsBusyKey = '';
+        if (!closed && !modal.isClosed()) {
+          renderPaneBody();
+        }
+      }
+    }
+
+    function renderDeskAppsSubsection() {
+      const entries = buildDeskAppsList(deskApps);
+      const listNode =
+        entries.length === 0
+          ? h('div', { class: 'config-empty' }, deskAppsLoading ? 'Loading desk apps…' : SETTINGS_DESK_APPS_SECTION.emptyText)
+          : h(
+              'ul',
+              { class: 'config-list config-desk-apps-list' },
+              ...entries.map((entry) => {
+                const isBusy = deskAppsBusyKey === entry.app;
+                return h(
+                  'li',
+                  { class: 'config-item config-desk-app-row', 'data-desk-app': entry.app },
+                  h(
+                    'div',
+                    { class: 'config-item-main' },
+                    h(
+                      'div',
+                      { class: 'config-item-title-row' },
+                      h('span', { class: 'config-item-title' }, entry.title),
+                      ...entry.badges.map((b) =>
+                        h('span', { class: ['config-badge', badgeToneClass(b)] }, b),
+                      ),
+                    ),
+                    h('div', { class: 'config-item-subtitle' }, `${entry.subtitle} · ${entry.meta}`),
+                  ),
+                  h(
+                    'div',
+                    { class: 'config-item-actions' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        class: 'btn btn-small',
+                        'data-action': 'remove-desk-app',
+                        'data-desk-app': entry.app,
+                        disabled: Boolean(deskAppsBusyKey),
+                        onClick: () => void handleRemoveDeskApp(entry.app),
+                      },
+                      isBusy ? 'Removing…' : SETTINGS_DESK_APPS_SECTION.removeLabel,
+                    ),
+                  ),
+                );
+              }),
+            );
+
+      return h(
+        'div',
+        { class: 'config-desk-apps-section', 'data-section': SETTINGS_DESK_APPS_SECTION.id },
+        h(
+          'div',
+          { class: 'config-desk-apps-head' },
+          h('h5', { class: 'config-desk-apps-title' }, SETTINGS_DESK_APPS_SECTION.label),
+        ),
+        listNode,
+      );
+    }
+
     function renderSettingsList(items) {
       const rows = items.map((item) => {
         const key = itemKeyFor('settings', item);
@@ -1751,7 +1865,7 @@ export function openConfigModal({
         );
       });
 
-      return h('div', { class: 'config-settings-list' }, ...rows);
+      return h('div', { class: 'config-settings-list' }, ...rows, renderDeskAppsSubsection());
     }
 
     function renderItemRow(sec, item) {
@@ -3109,6 +3223,9 @@ export function openConfigModal({
       if (resolved === 'brain') {
         void loadBrainOverview({ silent: true });
       }
+      if (resolved === 'settings') {
+        void loadDeskApps({ silent: true });
+      }
     }
 
     function startAdd() {
@@ -3171,6 +3288,9 @@ export function openConfigModal({
         }
         if (activeSectionId === 'brain') {
           void loadBrainOverview({ silent: true });
+        }
+        if (activeSectionId === 'settings') {
+          void loadDeskApps({ silent: true });
         }
         return data;
       } catch (err) {
