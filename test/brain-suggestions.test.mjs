@@ -429,11 +429,11 @@ describe('brain/suggestions computeFollowRate', () => {
     });
   });
 
-  it('honors manual relabels (snake_case and camelCase) over rule outcomes', () => {
+  it('honors manual relabels (snake_case, camelCase, and DB relabel) over rule outcomes', () => {
     const result = computeFollowRate([
       { outcome: 'redirect', manual_outcome: 'changed_mind' },
       { outcome: 'unclear', manualOutcome: 'answered_in_chat' },
-      { outcome: 'accepted' },
+      { outcome: 'other_choice', relabel: 'accepted' },
       { outcome: 'other_choice' },
     ]);
 

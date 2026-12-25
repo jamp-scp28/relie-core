@@ -124,6 +124,7 @@ describe('reply sections: conversion to the review pipeline', () => {
     assert.equal(review.thesis, 'Use idempotency keys so retries never double-write.');
     assert.equal(review.blocks[0].kind, 'flow');
     assert.equal(review.blocks[0].title, 'Write path');
+    assert.equal(review.blocks[0].edges[0].target_id, 'flow_1_e1');
     assert.equal(review.risks[1].requires_consent, true);
     // Confirm questions attach to the consent risk so consent is satisfied by answering them.
     assert.equal(review.questions.find((q) => q.id === 'migrate').target_id, review.risks[1].target_id);

@@ -292,7 +292,16 @@ export function sectionToBlock(section, index = 0) {
       return withTitle({
         kind, target_id: id,
         nodes: nodes.map((label) => ({ target_id: ids.get(label), label: fitText(label, L.text) })),
-        ...(edges.length ? { edges: edges.map((e) => ({ from: ids.get(e.from), to: ids.get(e.to), ...(e.label ? { label: fitText(e.label, L.text) } : {}) })) } : {}),
+        ...(edges.length
+          ? {
+            edges: edges.map((e, i) => ({
+              target_id: `${id}_e${i + 1}`,
+              from: ids.get(e.from),
+              to: ids.get(e.to),
+              ...(e.label ? { label: fitText(e.label, L.text) } : {}),
+            })),
+          }
+          : {}),
       });
     }
     case 'sequence': {
@@ -406,7 +415,7 @@ export function replyToReview(parsed) {
   const collect = (o) => { if (o?.target_id) targets.add(o.target_id); };
   for (const b of blocks) {
     collect(b);
-    for (const c of [...(b.nodes ?? []), ...(b.participants ?? []), ...(b.messages ?? []), ...(b.options ?? [])]) collect(c);
+    for (const c of [...(b.nodes ?? []), ...(b.edges ?? []), ...(b.participants ?? []), ...(b.messages ?? []), ...(b.options ?? [])]) collect(c);
     for (const m of b.items ?? []) if (typeof m === 'object') collect(m);
   }
   risks.forEach(collect);

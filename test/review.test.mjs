@@ -57,6 +57,11 @@ test('validates compact diff, metrics, bullets and zero questions', () => {
       ],
     },
     { kind: 'sequence', participants: [{ target_id: 'solo', label: 'Worker' }] },
+    {
+      kind: 'flow',
+      nodes: [{ target_id: 'a', label: 'A' }, { target_id: 'b', label: 'B' }],
+      edges: [{ target_id: 'edge_1', from: 'a', to: 'b', label: 'next' }],
+    },
   ]) {
     const minimal = { v: 1, id: 'test', rev: 1, thesis: 'Result', blocks: [{ ...block, target_id: 'result' }] };
     assert.deepEqual(validateReview(minimal), minimal);

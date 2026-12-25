@@ -97,7 +97,8 @@ function validateBlock(block, targets) {
         text(node.label, 'node label');
       }
       for (const edge of list(block.edges === undefined ? [] : block.edges, 'edges', 20)) {
-        record(edge, 'edge', ['from', 'to', 'label']);
+        record(edge, 'edge', [...targetFields, 'from', 'to', 'label']);
+        if ('target_id' in edge) target(edge, targets);
         check(nodes.has(edge.from) && nodes.has(edge.to), 'edge endpoint');
         if ('label' in edge) text(edge.label, 'edge label');
       }

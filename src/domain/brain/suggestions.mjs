@@ -643,7 +643,9 @@ function resolveRowOutcome(row) {
       ? row.manual_outcome.trim()
       : typeof row.manualOutcome === 'string' && row.manualOutcome.trim()
         ? row.manualOutcome.trim()
-        : null;
+        : typeof row.relabel === 'string' && row.relabel.trim()
+          ? row.relabel.trim()
+          : null;
   if (manual && VALID_OUTCOMES.has(manual)) return manual;
   const raw = typeof row.outcome === 'string' ? row.outcome.trim() : '';
   return VALID_OUTCOMES.has(raw) ? raw : null;
