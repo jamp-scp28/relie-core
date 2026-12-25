@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createFixture } from './fixtures/schema.mjs';
-import { codexWindows, providerWindows, recordProviderLimits, saveUsage, sessionUsage } from '../src/infra/provider-usage.mjs';
+import { codexAppServerWindows, codexUsage, codexWindows, providerWindows, recordProviderLimits, saveUsage, sessionUsage } from '../src/infra/provider-usage.mjs';
 import { upsertUsageWindows } from '../src/infra/db/usage.mjs';
 import { ADAPTIVE_ROUTES, readAdaptiveSummary } from '../web/server/adaptive-routes.mjs';
 
@@ -22,6 +22,30 @@ test('Codex log tails retain observation time and ignore expired and unrelated d
     const rows = await codexWindows(home,now);
     assert.deepEqual(rows.map(w=>w.remaining),[0.53,1]);
     assert.deepEqual(await codexWindows(home,now+1801000),[]);
+  } finally { rmSync(home,{recursive:true,force:true}); }
+});
+
+test('Claude unifiedWindows quota is read from stream-json and ACP usage_update meta', () => {
+  const info = { status:'allowed', rateLimitType:'five_hour', resetsAt:100,
+    unifiedWindows:{ five_hour:{utilization:0.33,resetsAt:100}, seven_day:{utilization:0.26,resetsAt:200} } };
+  const pick = rows => rows.map(r => [r.pool, r.win, Math.round(r.remaining * 100) / 100]);
+  const expected = [['all','5h',0.67],['all','weekly',0.74]];
+  assert.deepEqual(pick(providerWindows('claude',{type:'rate_limit_event',rate_limit_info:info})), expected);
+  assert.deepEqual(pick(providerWindows('claude',{sessionUpdate:'usage_update',_meta:{'_claude/rateLimit':info}})), expected);
+  // Legacy top-level utilization still works.
+  assert.deepEqual(pick(providerWindows('claude',{rate_limit_info:{rateLimitType:'seven_day_opus',utilization:40}})), [['opus','weekly',0.6]]);
+});
+
+test('Codex falls back to the app-server rate limit read when rollouts are idle', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'usage-'));
+  try {
+    const result = { rateLimits:{ limitId:'codex', primary:{usedPercent:66,windowDurationMins:300,resetsAt:1},
+      secondary:{usedPercent:67,windowDurationMins:10080,resetsAt:2} } };
+    const probe = async () => providerWindows('codex', result);
+    const rows = await codexUsage({}, { home, bin:'codex.exe', probe });
+    assert.deepEqual(rows.map(r => [r.win, r.remaining]), [['5h',0.34],['weekly',0.33]]);
+    // Shims that need cmd.exe are never spawned on Windows.
+    assert.deepEqual(await codexAppServerWindows('codex.cmd', {}, { platform:'win32', spawn:() => { throw new Error('spawned'); } }), []);
   } finally { rmSync(home,{recursive:true,force:true}); }
 });
 

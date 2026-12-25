@@ -1471,7 +1471,8 @@ export function createRunner({
         if (entry.suppressReplay || settled) return;
         const update = params?.update;
         if (!update) return;
-        if (!entry.suppressReplay && obs?.scope !== 'child' && (update.rate_limit_info || update.rate_limits)) {
+        if (!entry.suppressReplay && obs?.scope !== 'child' &&
+            (update.rate_limit_info || update.rate_limits || update._meta?.['_claude/rateLimit'])) {
           recordProviderLimits(db, engine, update, opts.accountId ?? opts.providerAccount);
         }
         if (obs?.scope === 'child') {
