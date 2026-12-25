@@ -156,6 +156,14 @@ describe('readWorkerStatus', () => {
         phase: 'coordinator',
         phaseSessionId: null,
         phaseSince: '2026-12-09T01:59:58Z',
+        active: [
+          {
+            goalId: 7,
+            phase: 'coordinator',
+            phaseSessionId: null,
+            phaseSince: '2026-12-09T01:59:58Z',
+          },
+        ],
         nextTickAt: null,
       });
 

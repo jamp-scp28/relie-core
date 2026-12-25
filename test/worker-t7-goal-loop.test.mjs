@@ -165,9 +165,8 @@ describe('worker T7 goal-loop integration', () => {
         engine: 'claude',
         project: 'relie',
         goalId,
-        origin: 'loop_step',
-        status: 'running',
       });
+      setStatus(db, 'step-running-1', 'running');
 
       const signalText = `<goal-signal>${JSON.stringify({
         facts: { ci: 'green' },
@@ -352,7 +351,7 @@ describe('worker T7 goal-loop integration', () => {
       addTurn(db, {
         session: 'step-verify-1',
         role: 'assistant',
-        text: '<round-outcome>{"passed":false,"head":"fix"}</round-outcome>',
+        text: '<loop-outcome>{"passed":false,"head":"fix"}</loop-outcome>',
       });
       updateGoalLoopState(db, goalId, {
         currentStep: 1,
