@@ -776,4 +776,4 @@ export const textOf = (node) => {
 };
 export const findButton = (root, label) => byTag(root, 'BUTTON').find((b) => textOf(b) === label);
 export const findTargetButton = (root, targetId) =>
-  byTag(root, 'BUTTON').find((b) => b.dataset?.targetId === targetId);
+  findAll(root, (n) => (n.tagName === 'BUTTON' || n.getAttribute?.('role') === 'button') && n.dataset?.targetId === targetId)[0];
