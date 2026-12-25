@@ -510,6 +510,59 @@ button:not(:disabled) {
 .chat-review-status { color: var(--color-muted); font-size: var(--text-body-sm); }
 .approval-card-question-inputs { display: grid; gap: 0.6rem; margin-top: 0.5rem; }
 
+
+/* Chat diagram focus view */
+.diagram-caption { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.diagram-caption > :first-child { min-width:0; overflow-wrap:anywhere; }
+button.diagram-expand, .diagram-viewer button {
+  display:inline-flex; align-items:center; justify-content:center; gap:6px; flex:none;
+  min-height:34px; min-width:34px; padding:0 9px; border:1px solid transparent;
+  color:var(--color-muted); background:transparent; border-radius:var(--radius-sm);
+  font:600 13px/1 var(--font-sans); cursor:pointer; transition:background .15s, color .15s;
+}
+button.diagram-expand { margin-inline-start:auto; min-height:29px; font-size:12px; color:var(--color-azure-text); background:var(--color-azure-soft); }
+button.diagram-expand:hover, .diagram-viewer button:enabled:hover {
+  background:var(--color-azure-soft); border-color:var(--color-azure-line); color:var(--color-azure-text);
+}
+.diagram-viewer button:disabled { opacity:.35; cursor:default; }
+.diagram-viewer :focus-visible, .diagram-expand:focus-visible { outline:2px solid var(--color-azure); outline-offset:-2px; }
+body:has(.diagram-viewer[open]) { overflow:hidden; }
+dialog.diagram-viewer {
+  position:fixed; inset:0; margin:auto; box-sizing:border-box; padding:0;
+  width:94vw; height:90vh; height:90dvh; max-width:none; max-height:none;
+  overflow:hidden; border:1px solid var(--color-line); border-radius:var(--radius-xl);
+  color:var(--color-ink); background:var(--color-paper); font:14px/1.4 var(--font-sans);
+  box-shadow:0 24px 90px #02091855;
+}
+.diagram-viewer[open] { display:grid; grid-template-rows:auto minmax(0,1fr) auto; grid-template-columns:minmax(0,1fr); }
+.diagram-viewer::backdrop { background:rgba(4,11,25,.56); backdrop-filter:blur(7px); }
+.diagram-viewer > header, .diagram-viewer > footer { display:flex; align-items:center; gap:12px; padding:10px 16px; }
+.diagram-viewer > header { border-bottom:1px solid var(--color-line); }
+.diagram-viewer > header > svg { flex:none; color:var(--color-azure-text); }
+.diagram-viewer strong { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:15px; }
+.diagram-viewer header button { margin-left:auto; }
+.diagram-viewer footer { justify-content:space-between; border-top:1px solid var(--color-line); color:var(--color-muted); font-size:12px; }
+.diagram-controls { display:flex; align-items:center; gap:3px; padding:3px; background:var(--color-sheet); border-radius:var(--radius-md); }
+.diagram-controls output { text-align:center; min-width:54px; font:500 12px var(--font-mono); color:var(--color-ink); }
+.diagram-controls button:last-child { background:var(--color-azure-soft); color:var(--color-azure-text); min-width:48px; }
+.diagram-stage {
+  display:flex; overflow:auto; overscroll-behavior:contain; user-select:none; touch-action:none;
+  background:radial-gradient(circle, color-mix(in srgb,var(--color-line) 53%,transparent) .8px, transparent 1px) center / 20px 20px;
+}
+.diagram-stage .diagram-svg { flex:none; margin:auto; max-width:none; max-height:none; }
+.diagram-stage.can-pan { cursor:grab; }
+.diagram-stage.can-pan:active { cursor:grabbing; }
+@media (max-width:600px), (pointer:coarse) {
+  .diagram-viewer footer span { display:none; }
+  .diagram-viewer footer { justify-content:center; padding:8px; }
+  .diagram-viewer button { min-height:40px; min-width:40px; }
+  dialog.diagram-viewer { width:96vw; height:96dvh; }
+}
+@media (prefers-reduced-motion:no-preference) {
+  .diagram-viewer[open] { animation:diagram-in .18s ease-out; }
+  @keyframes diagram-in { from { opacity:0; transform:translateY(5px) scale(.99); } }
+}
+
 /* Review comment hint, hover affordance, and SVG diagrams */
 .review-hint {
   margin: 0;

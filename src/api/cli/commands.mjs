@@ -1,3 +1,6 @@
+import { cleanupWriter, reviewTarget } from '../../infra/delegate-review.mjs';
+import { queueWriter } from '../../infra/delegate-writers.mjs';
+import { awaitChild, requestTurn } from '../../app/delegate-results.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
@@ -19,7 +22,7 @@ import { listPersistedCooldowns } from '../../infra/db/usage.mjs';
 import { refreshProviderUsage } from '../../infra/provider-usage.mjs';
 import { allowedEffortsForEngine } from '../../domain/execution-policy.mjs';
 import { chooseRoute, explainDecision, getAdaptivePolicy } from '../../app/adaptive-brain.mjs';
-import { readBudgetSettings, readDelegationSettings } from '../../infra/settings.mjs';
+import { readBudgetSettings, readDelegationSettings, readWorkspacePermissionMode } from '../../infra/settings.mjs';
 import { DEFAULT_ENGINES as ENGINES } from '../../domain/engines.mjs';
 import { normalizeEngineId } from '../../domain/engines.mjs';
 import { GOAL_STATUSES, isValidStatus } from '../../domain/goals.mjs';
@@ -1131,6 +1134,12 @@ function handleRoute(db, _positionals, values, json, ctx = {}) {
     staleMs: budgetSettings.staleQuotaMs,
   });
 
+  const windows = readQuotaSnapshot(db, Math.floor(Date.now() / 1000), {
+    staleMs: budgetSettings.staleQuotaMs,
+  })[quotaRoute.engine]?.accounts?.[quotaRoute.accountId || 'default']?.pools;
+  const readings = (quotaRoute.pool ? [windows?.[quotaRoute.pool]] : Object.values(windows ?? {}))
+    .flatMap(pool => pool?.windows ?? []);
+  quotaRoute.quotaEvidence = readings.length && readings.every(w => w.remaining != null) ? 'measured' : 'unknown';
   const decision = chooseRoute(db, {
     task: {
       role,
@@ -1370,7 +1379,27 @@ async function handleDelegate(db, positionals, values, json, ctx) {
     maxConcurrentChildren: maxConcurrency,
   };
 
-  const depth = Number(ctx.env?.RELIE_DELEGATE_DEPTH ?? process.env.RELIE_DELEGATE_DEPTH ?? 0);
+  const caller = (ctx.env ?? process.env).RELIE_SESSION_ID;
+  const parentId = (caller || values.parent || '').trim() || null;
+  const parent = parentId ? getSession(db, parentId) : null;
+  if (values['cleanup-writer']) {
+    if (!caller || parent?.status !== 'running') throw new CliError('Cleanup requires a running coordinator');
+    const result = await cleanupWriter(db,caller,values['cleanup-writer']);
+    return (json ? JSON.stringify(result) : 'Removed ' + result.removed) + '\n';
+  }
+  const returning = Boolean(values['return-result']);
+  const request = returning && parent ? requestTurn(db, parentId) : null;
+  if (returning && (!request || caller !== parentId || parent.status !== 'running')) {
+    throw new CliError('--return-result requires an active Relie parent turn');
+  }
+  let ancestor = parent;
+  const seen = new Set();
+  while (ancestor?.parentId) {
+    if (seen.has(ancestor.id)) throw new CliError('Cyclic session ancestry');
+    seen.add(ancestor.id);
+    ancestor = getSession(db, ancestor.parentId);
+  }
+  const depth = Math.max(seen.size, Number((ctx.env ?? process.env).RELIE_DELEGATE_DEPTH) || 0);
   if (depth >= maxDepth) {
     return blockedResult(
       json,
@@ -1401,7 +1430,7 @@ async function handleDelegate(db, positionals, values, json, ctx) {
     );
   }
 
-  const parentId = (values.parent || ctx.env?.RELIE_SESSION_ID || process.env.RELIE_SESSION_ID || '').trim() || null;
+
   if (parentId) {
     const activeChildren = db
       .prepare("SELECT COUNT(*) AS cnt FROM sessions WHERE parent_id = ?1 AND status IN ('running', 'queued', 'pending')")
@@ -1503,12 +1532,32 @@ async function handleDelegate(db, positionals, values, json, ctx) {
     );
   }
 
-  const goalId = values.goal != null ? parsePositiveInt(values.goal, 'goal id') : null;
-  const permissionMode = values['permission-mode'] ? String(values['permission-mode']).trim() : 'plan';
+  const goalId = values.goal != null ? parsePositiveInt(values.goal, 'goal id') : parent?.goalId ?? null;
+  const writing = returning && role === 'execute';
+  if ((values.own || values.repo) && !writing) throw new CliError('Worktree assignments require --role execute --return-result');
+  if (returning && ((!writing && !['review','search','plan'].includes(role)) || goalId !== parent.goalId || values['permission-mode'])) {
+    throw new CliError('Returned assignments inherit goal and permissions');
+  }
+  const permissionMode = writing ? 'default' : values['permission-mode'] ? String(values['permission-mode']).trim() : 'plan';
   const prompt = dedupeKey ? `[dedupe:${dedupeKey}] ${question}` : question;
   const api = await resolveApi(db, ctx);
-  const created = await api.createSession({
-    prompt,
+  if (writing && [parent.permissionMode || readWorkspacePermissionMode(ctx.workspace,parent.engine),
+    readWorkspacePermissionMode(ctx.workspace,route.engine)].some(mode => ['plan','readonly','read-only'].includes(mode))) {
+    throw new CliError('Cannot delegate edits in read-only mode');
+  }
+  if (writing && !api.isStandalone) throw new CliError('Use standalone Relie Web for isolated writers');
+  if (values['review-of'] && (!returning || role !== 'review' || !api.isStandalone))
+    throw new CliError('--review-of needs --role review --return-result in standalone Relie Web');
+  const review = values['review-of'] ? await reviewTarget(db,parentId,values['review-of']) : null;
+  const created = writing ? await queueWriter(db, {
+    parent, request, repo: values.repo, own: values.own, prompt, engine: route.engine,
+    model: route.model, effort: effortCheck.effort ?? null, limit: maxConcurrency,
+  }) : await api.createSession({
+    prompt: review ? prompt + '\nReview the integrated diff ' + review.base + '..' + review.head +
+      ' in the current directory. Report findings with file references and checks. Do not edit or merge. End with RESULT: APPROVE or RESULT: NEEDS_FIX.' : prompt,
+    ...(parent ? { project: parent.project, dirs: review ? [review.integration] : parent.dirs } : {}),
+    ...(review ? { review } : {}),
+    ...(returning && api.isStandalone ? { returnRequest: request } : {}),
     engine: route.engine,
     ...(route.model ? { model: route.model } : {}),
     ...(effortCheck.effort ? { effort: effortCheck.effort } : {}),
@@ -1518,10 +1567,15 @@ async function handleDelegate(db, positionals, values, json, ctx) {
     author: 'agent',
     permissionMode,
   });
+  if (returning) {
+    if (!created?.id) throw new CliError('Missing child session ID');
+    awaitChild(db, parentId, request, created.id);
+  }
   const receipt = {
     ok: true,
     blocked: false,
     ...created,
+    ...(returning ? { returnTo: parentId, request } : {}),
     requested: {
       role,
       engine: requestedEngine || null,
@@ -1547,7 +1601,11 @@ async function handleDelegate(db, positionals, values, json, ctx) {
   const out = json
     ? JSON.stringify(receipt, null, 2) + '\n'
     : `Delegated (${role} -> ${route.engine}${route.model ? `/${route.model}` : ''}${effortCheck.effort ? `, effort=${effortCheck.effort}` : ''}): session ${created?.id ?? '(created)'}\n`;
-  return finishLocalWork(api, ctx, json, out);
+  if (writing) return out;
+  const receiptText = await finishLocalWork(api, ctx, json, out);
+  // Only the CLI-owned runner is disposable. Its idle ACP pool keeps Node alive.
+  if (!ctx.api && api.isStandalone) api.shutdown?.();
+  return receiptText;
 }
 
 const HANDLERS = {

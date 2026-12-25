@@ -150,13 +150,14 @@ async function commitResolverWork(worktreePath, batchId) {
   await gitRun(worktreePath, ['commit', '--no-edit', '-m', `relie(batch #${batchId}): resolve batch conflicts and failures`]);
 }
 
-async function gitRun(cwd, args) {
+export async function gitRun(cwd, args, { raw = false } = {}) {
   const { stdout, stderr } = await execFileAsync('git', args, {
     cwd,
-    windowsHide: false,
+    windowsHide: true,
+    timeout: 60000,
     maxBuffer: 10 * 1024 * 1024,
   });
-  return { stdout: stdout.trim(), stderr: stderr.trim() };
+  return { stdout: raw ? stdout : stdout.trim(), stderr: stderr.trim() };
 }
 
 /** Like `gitRun` but returns null instead of throwing. */
@@ -187,7 +188,7 @@ async function conflictedFiles(cwd) {
  * Runs `git merge <args>` in `cwd`. On conflict the merge is aborted (so the checkout is left exactly
  * as it was) and a `MergeConflictError` listing the conflicted files is thrown. Other failures rethrow.
  */
-async function mergeOrAbort(cwd, args) {
+export async function mergeOrAbort(cwd, args) {
   try {
     await gitRun(cwd, ['merge', ...args]);
   } catch (err) {

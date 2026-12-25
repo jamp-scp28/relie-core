@@ -242,6 +242,16 @@ test('sequence renders SVG with interactive participant and message comment targ
   assert.equal(messages[1].dataset.noted, 'true');
 });
 
+test('diagram captions expose one named expand control per flow and sequence', () => {
+  const blocks = ['flow', 'sequence'].map(kind =>
+    sectionToBlock({ kind, attrs: { title: kind + ' preview' }, body: 'Client -request-> Server' }));
+  const root = renderReviewArtifact({ ...artifact, blocks });
+  const controls = all(root, 'button').filter(el => hasClass(el, 'diagram-expand'));
+  assert.deepEqual(controls.map(b => b['aria-label']), ['Expand flow preview', 'Expand sequence preview']);
+  assert.ok(controls.every(b => b['aria-haspopup'] === 'dialog' && typeof b.events.click === 'function'));
+  assert.equal(all(root, 'dialog').length, 0);
+});
+
 test('renderReviewBlock streams flow and sequence SVGs without interactive comment affordances', () => {
   assert.equal(renderReviewBlock(null), null);
   for (const [kind, body] of [

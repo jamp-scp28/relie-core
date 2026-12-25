@@ -1165,10 +1165,11 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     activeModal = modal;
   };
 
-  const openPlanForReview = (plan, goalId = store.getState().selectedGoalId) => {
+  const openPlanForReview = (plan) => {
     if (!plan) return null;
-    const target = goalId != null && plan.goalId == null && plan.goal_id == null ? { ...plan, goalId } : plan;
-    return openBatchModalFor({ plan: target });
+    const sessionId = plan.sessionId ?? plan.session_id;
+    if (sessionId) return openSession(sessionId);
+    return toast('This saved plan has no linked coordinator session.');
   };
 
   // ---------- persistent inputs (typing survives re-renders) ----------

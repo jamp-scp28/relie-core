@@ -246,13 +246,65 @@ export function goalMap(goal, detail, { approvals = [], now = Date.now() } = {})
   } else {
     branches = sessions.filter((s) => String(s.id) !== String(mainId)).map(sessionBranch).sort(byRecency);
   }
+  // Return requests partition delivery. The UI keeps all work under its coordinator.
+  const assignments = new Map();
+  for (const child of sessions.filter(s => s.delegated && s.parentId && !taskSessions.has(s.id))) {
+    let root = child;
+    const path = new Set();
+    while (root.delegated && !path.has(root.id) && sById.has(String(root.parentId))) {
+      path.add(root.id);
+      const next = sById.get(String(root.parentId));
+      if (!next.delegated) break;
+      root = next;
+    }
+    const parent = sById.get(String(root.parentId));
+    if (!parent || path.has(parent.id)) continue;
+    const id = 'agents-' + parent.id;
+    if (!assignments.has(id)) assignments.set(id, { parent, children: [] });
+    const row = sessionBranch(child);
+    if (child.writer) {
+      row.branchName = child.writer.branch;
+      if (child.writer.state === 'blocked') {
+        row.state = 'blocked';
+        row.desc = row.error = child.writer.detail;
+      } else if (child.writer.state === 'integrated') row.desc = 'Integrated into ' + child.writer.target;
+      else if (row.state === 'done' && child.returnState === 'waiting') {
+        row.state = 'queued';
+        row.desc = 'Awaiting integration';
+      }
+    }
+    if (child.delegateReview) {
+      const { head, verdict } = child.delegateReview;
+      row.kind = 'Review';
+      row.name = 'Review ' + head.slice(0,8) + ' · ' + row.name;
+      row.desc = 'Review ' + head.slice(0,8) + ' · ' + verdict.replaceAll('_',' ');
+      if (!['approve','pending'].includes(verdict)) row.state = 'blocked';
+    }
+    row.agentGroup = id;
+    row.parentId = child.parentId;
+    if (child !== root) row.name = '↳ ' + row.name;
+    assignments.get(id).children.push(row);
+  }
+  const coordinators = new Set();
+  for (const [batchId, { parent, children }] of assignments) {
+    coordinators.add(parent.id);
+    const coordinator = { ...sessionBranch(parent), kind: 'Coordinator' };
+    children.sort((a,b) => String(sById.get(String(a.sessionId))?.createdAt).localeCompare(String(sById.get(String(b.sessionId))?.createdAt)));
+    const done = children.filter(c => c.state === 'done').length;
+    const waves = children.map((row,i) => ({ wave: i + 1, rows: [row], state: row.state }));
+    groups.push({ key: 'b:' + batchId, batchId, agents: true, kind: 'Agents', parent, members: [coordinator, ...children],
+      name: sessionDisplayTitle(parent, { goal }), children, waves, done, state: groupState([coordinator, ...children]),
+      activityAt: Math.max(coordinator.activityAt, ...children.map(c => c.activityAt)), desc: done + ' of ' + children.length + ' done' });
+    const ids = new Set(children.map(c => c.sessionId));
+    branches = branches.filter(b => !ids.has(b.sessionId)).concat(children);
+  }
   const inBranches = new Set(branches.map((b) => String(b.sessionId)));
   const others = sessions.filter((s) => String(s.id) !== String(mainId) && !inBranches.has(String(s.id))).map(sessionBranch);
   const mainBranch = main ? sessionBranch(main) : null;
   const done = branches.filter((b) => b.state === 'done').length;
   // Keep dependencies in wave order inside a batch. The overview mixes sessions and batches.
   groups.sort(byRecency);
-  const targets = recentBranches([...(batch ? groups : branches), ...others]);
+  const targets = recentBranches([...groups, ...[...branches, ...others].filter(b => b.batchId == null && !b.agentGroup && !coordinators.has(b.sessionId))]);
   const latest = [mainBranch, ...targets].filter((b) => b?.activityAt).sort(byRecency)[0] ?? null;
   if (latest) {
     latest.latest = true;
@@ -275,6 +327,11 @@ export function batchWaves(map) {
 
 /** "Batch 30 / 3 of 5 done", "Plan / 3 tasks", "4 sessions" … the line under the core. */
 export function mapSummary(map) {
+  if (map.groups.some(g => g.agents)) {
+    const agents = map.groups.filter(g => g.agents).flatMap(g => g.children);
+    return agents.length + (agents.length === 1 ? ' agent' : ' agents') + '   /   ' +
+      agents.filter(a => a.state === 'running').length + ' running';
+  }
   if (map.source === 'batch') {
     if (map.groups.length > 1) return map.groups.length + ' batches   /   ' + map.done + ' of ' + map.total + ' done';
     const w = batchWaves(map);
@@ -350,12 +407,12 @@ export function decisions(goal, detail, { approvals = [], sessions = [], resumin
     const n = (plan.tasks ?? []).length;
     out.push({
       kind: 'plan', key: `plan:${plan.id}`, sessionId: plan.sessionId ?? null, branchKey: null,
-      eyebrow: 'BATCH PLAN   /   AWAITING LAUNCH',
-      title: `Launch “${plan.title || 'batch plan'}”?`,
+      eyebrow: 'SAVED PLAN   /   COORDINATOR',
+      title: `Review “${plan.title || 'saved plan'}” in chat`,
       context: `${n} task${n === 1 ? '' : 's'} ready: ${(plan.tasks ?? []).slice(0, 3).map((t) => t.title).join(', ')}${n > 3 ? '…' : ''}`,
-      choices: [{ id: 'review', title: 'Review and launch', desc: 'Pick engines and models per task, then start the batch.' }],
-      onResume: 'The batch starts in waves; the main session coordinates it.',
-      primary: { review: 'Review plan' },
+      choices: [{ id: 'review', title: 'Open coordinator', desc: 'Review the proposal and choose what to delegate in the original conversation.' }],
+      onResume: 'Opening a saved plan starts no work.',
+      primary: { review: 'Open coordinator' },
       payload: plan,
     });
   }

@@ -30,7 +30,7 @@ function latestMark(K, x, y) {
 export function mapView(K, vm) {
   const { P } = K;
   const items = visibleBranches(vm.map.targets);
-  const single = items.length === 1 && items[0].kind === 'Batch';
+  const single = items.length === 1 && (items[0].agents || items[0].kind === 'Batch');
   const CX = single ? 534 : 800;
   const CY = 358;
   const nl = items.length === 1 ? 0 : Math.ceil(items.length / 2);
@@ -65,12 +65,12 @@ export function mapView(K, vm) {
       const maxW = left ? tx - 40 : 1585 - tx;
       if (b.latest) viz += latestMark(K, X - side * 108, Y + (CY - Y) * 0.15);
       const suffix = b.latest ? ' · Latest activity ' + b.age : '';
-      if (b.kind === 'Batch') {
+      if (b.agents || b.kind === 'Batch') {
         const x = left ? 40 : tx;
         const target = 'group:' + b.batchId;
         const y = Y - (single ? 34 : 9);
         const size = single ? 34 : 24;
-        const eyebrow = 'BATCH ' + b.batchId + '   /   ' + b.desc.toUpperCase();
+        const eyebrow = (b.agents ? 'SESSION' : 'BATCH ' + b.batchId) + '   /   ' + b.desc.toUpperCase();
         viz += K.mono(x, y - size - 6, K.fit(eyebrow, maxW, single ? 19 : 15, 400, 0.6, true), single ? 19 : 15, col);
         viz += K.t(x, y, K.fit(b.name, maxW - 30, size, 700, -0.6), size, P.ink, 700, 'start', -0.6);
         const w = single ? 78 : 46;
@@ -78,24 +78,24 @@ export function mapView(K, vm) {
         const overflow = b.waves.length > limit;
         const shown = b.waves.slice(0, overflow ? limit - 1 : limit);
         const lineY = y + (single ? 57 : 34);
-        if (b.waves.length) viz += K.mono(x, lineY + 5, 'WAVES', single ? 19 : 15, P.muted);
-        if (single && b.parent && b.parent.id !== vm.map.main?.id) {
+        if (b.waves.length) viz += K.mono(x, lineY + 5, b.agents ? 'AGENTS' : 'WAVES', single ? 19 : 15, P.muted);
+        if (single && !b.agents && b.parent && b.parent.id !== vm.map.main?.id) {
           viz += K.t(x, lineY + 62, K.fit('From ' + sessionDisplayTitle(b.parent, { goal: vm.goal }), maxW, 20), 20, P.sub);
         }
         const x0 = left ? 34 : X - 45;
-        nodes += K.button(target, 'Open batch ' + b.batchId + ' · ' + b.name + suffix, x0, y - size - 28,
+        nodes += K.button(target, (b.agents ? 'Open agents' : 'Open batch ' + b.batchId) + ' · ' + b.name + suffix, x0, y - size - 28,
           left ? X + 40 - x0 : 1580 - x0, size + 41, viz, K.circ(X, Y, att ? 47 : 28, 'none', col));
         shown.forEach((wave, index) => {
           const cx = x + 80 + index * w;
           const c = K.stateColor(wave.state);
-          const label = 'Batch ' + b.batchId + ', wave ' + wave.wave + ', ' + STATE_LABEL[wave.state] + ', ' + wave.rows.length + ' tasks';
+          const label = b.agents ? 'Agent ' + wave.wave + ' ' + wave.rows[0].name : 'Batch ' + b.batchId + ', wave ' + wave.wave + ', ' + STATE_LABEL[wave.state] + ', ' + wave.rows.length + ' tasks';
           nodes += K.button(target + ':' + wave.wave, label, cx, lineY - 18, w, 40,
             K.line(cx + 3, lineY + 16, cx + w - 3, lineY + 16, c, wave.state === 'running' ? 4 : 2) +
             K.mono(cx + w / 2, lineY + 5, pad(wave.wave), single ? 23 : 18, c, 'middle'));
         });
         if (overflow) {
           const cx = x + 80 + shown.length * w;
-          nodes += K.button(target, 'See all waves', cx, lineY - 18, w, 40,
+          nodes += K.button(target, b.agents ? 'See all agents' : 'See all waves', cx, lineY - 18, w, 40,
             K.mono(cx + w / 2, lineY + 5, '+' + (b.waves.length - shown.length), 16, P.muted, 'middle'));
         }
         return;
@@ -153,28 +153,29 @@ export const LIST_PAGE = 5;
 export function batchView(K, vm) {
   const { P } = K;
   const { group, wave } = vm;
-  const map = group ? { ...vm.map, batch: group.batch, done: group.done, total: group.children.length }
+  const map = group ? { ...vm.map, batch: group.batch, plan: null, done: group.done, total: group.children.length }
     : vm.map.groups.length > 1 ? { ...vm.map, batch: null } : vm.map;
   const g = vm.goal;
   let s = back(K, 1518, 193);
   const phase = vm.phase >= 0 ? vm.track.stages[vm.phase] : null;
-  s += K.core(205, 375, 0.6) + K.t(205, 503, map.batch ? `Batch ${map.batch.id}` : map.plan ? 'Batch plan' : 'Main session', 26, P.ink, 700, 'middle', -0.6);
-  s += K.t(205, 531, map.batch ? `${map.done} of ${map.total} done` : map.plan ? `${map.total} tasks` : `${map.sessionCount} session${map.sessionCount === 1 ? '' : 's'}`, 18, P.muted, 400, 'middle');
+  s += K.core(205, 375, 0.6) + K.t(205, 503, group?.agents ? 'Agents' : map.batch ? `Batch ${map.batch.id}` : map.plan ? 'Batch plan' : 'Main session', 26, P.ink, 700, 'middle', -0.6);
+  s += K.t(205, 531, group?.agents ? group.desc : map.batch ? `${map.done} of ${map.total} done` : map.plan ? `${map.total} tasks` : `${map.sessionCount} session${map.sessionCount === 1 ? '' : 's'}`, 18, P.muted, 400, 'middle');
   s += K.mono(432, 209, `GOAL #${g.id}   /   ${String(g.project || 'No project').toUpperCase()}`, 14, P.ice);
-  const heading = phase ? `Stage ${pad(vm.phase + 1)}   /   ${phase.title}` : map.batch ? map.batch.title || `Batch ${map.batch.id}` : map.plan ? map.plan.title || 'Batch plan' : 'All sessions';
+  const heading = group?.agents ? group.name : phase ? `Stage ${pad(vm.phase + 1)}   /   ${phase.title}` : map.batch ? map.batch.title || `Batch ${map.batch.id}` : map.plan ? map.plan.title || 'Batch plan' : 'All sessions';
   s += K.t(430, 251, K.fit(heading, 760, 37, 700, -1.4), 37, P.ink, 700, 'start', -1.4);
   let note = 'The main session is coordinating this work.';
   if (group) {
-    const progress = wave ? 'Wave ' + pad(wave.wave) + '   /   ' + STATE_LABEL[wave.state]
+    const progress = group.agents ? (wave ? 'Agent ' + pad(wave.wave) : group.desc) : wave ? 'Wave ' + pad(wave.wave) + '   /   ' + STATE_LABEL[wave.state]
       : group.waves.length + (group.waves.length === 1 ? ' wave' : ' waves');
     const parent = group.parent;
-    note = parent ? progress + '   /   From ' + sessionDisplayTitle(parent, { goal: vm.goal }) : progress;
+    note = parent && !group.agents ? progress + '   /   From ' + sessionDisplayTitle(parent, { goal: vm.goal }) : progress;
   } else if (isWaiting(vm.state)) note = 'A decision is waiting for you.';
   else if (vm.state === 'done') note = 'Everything here is complete.';
   else if (vm.state === 'paused') note = 'This goal is paused.';
   else if (vm.state === 'queued') note = 'Nothing is running right now.';
   s += K.t(432, 284, K.fit(note, 738, 19), 19, P.muted);
-  if (wave) s += K.button('group:' + group.batchId, 'All waves', 1050, 163, 184, 46, K.t(1142, 194, 'All waves', 19, P.ice, 400, 'middle'));
+  const allLabel = group?.agents ? 'All agents' : 'All waves';
+  if (wave) s += K.button('group:' + group.batchId, allLabel, 1050, 163, 184, 46, K.t(1142, 194, allLabel, 19, P.ice, 400, 'middle'));
   if (phase) s += K.button('main', 'Show every branch', 1220, 252, 270, 43, K.t(1460, 280, 'Show all', 18, P.ice, 400, 'end') + K.arrow(1481, 275, P.ice));
   else if (map.batch) s += K.button(`batch:${map.batch.id}`, 'Open the batch panel', 1220, 252, 270, 43, K.t(1460, 280, 'Open batch panel', 18, P.ice, 400, 'end') + K.arrow(1481, 275, P.ice));
   else if (map.plan) s += K.button('review', 'Review the plan', 1220, 252, 270, 43, K.t(1460, 280, 'Review plan', 18, P.amber, 400, 'end') + K.arrow(1481, 275, P.amber));
@@ -188,8 +189,10 @@ export function batchView(K, vm) {
     const q = st === 'queued';
     s += K.p(`M282 370C357 370 335 ${y} 439 ${y}`, q ? P.dim : c, 1.2, q ? 0.8 : 0.6, q ? 'stroke-dasharray="3 5"' : '');
     let tag = b.kind === 'Plan task' ? 'PLAN' : b.kind === 'Main' ? 'MAIN' : 'SIDE';
+    if (b.kind === 'Coordinator') tag = 'COORDINATOR';
+    if (b.agentGroup) tag = b.kind === 'Review' ? 'REVIEW' : b.branchName ? 'WRITER' : 'AGENT';
     if (b.wave) tag = !group && map.groups.length > 1 ? 'B' + b.batchId + ' / W' + pad(b.wave) : 'WAVE ' + pad(b.wave);
-    s += K.button(`node:${b.key}`, `View ${b.name}`, 422, y - 27, 1068, 52, K.symbol(448, y, st, 0.55) + K.mono(491, y + 5, tag, 14, P.muted) + K.t(646, y + 7, K.fit(b.name, 370, 22, 400, -0.4), 22, P.ink, 400, 'start', -0.4) + K.t(1040, y + 6, b.kind, 17, P.muted) + K.t(1206, y + 6, K.fit(isWaiting(st) ? b.desc : STATE_LABEL[st], 220, 18), 18, c) + K.arrow(1459, y, c), K.line(492, y + 23, 1470, y + 23, c, 1, 0.7));
+    s += K.button(`node:${b.key}`, `View ${b.name}`, 422, y - 27, 1068, 52, K.symbol(448, y, st, 0.55) + K.mono(491, y + 5, tag, 14, P.muted) + K.t(646, y + 7, K.fit(b.name, 370, 22, 400, -0.4), 22, P.ink, 400, 'start', -0.4) + K.t(1040, y + 6, b.agentGroup ? K.fit(b.model || 'Agent', 150, 17) : b.kind, 17, P.muted) + K.t(1206, y + 6, K.fit(isWaiting(st) ? b.desc : STATE_LABEL[st], 220, 18), 18, c) + K.arrow(1459, y, c), K.line(492, y + 23, 1470, y + 23, c, 1, 0.7));
   });
   if (rows.length > LIST_PAGE) {
     const end = Math.min(rows.length, off + LIST_PAGE);

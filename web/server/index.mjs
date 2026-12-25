@@ -1,3 +1,5 @@
+import { ensureWriters, launchWriters } from '../../src/infra/delegate-writers.mjs';
+import { ensureReturns, deliverReturns } from '../../src/app/delegate-results.mjs';
 import { refreshProviderUsage } from '../../src/infra/provider-usage.mjs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -124,6 +126,8 @@ export async function runWeb({
     if (busy || !activeDb || !server) return;
     busy = true;
     try {
+      await launchWriters(activeDb, activeApi);
+      await deliverReturns(activeDb, activeApi);
       const snap = await snapshot();
       const json = JSON.stringify(snap);
       if (json !== last) {
@@ -139,6 +143,8 @@ export async function runWeb({
 
   const activateStudy = ({ db: nextDb, workspace: nextWorkspace, api: nextApi, supervisor: nextSupervisor = activeSupervisor }) => {
     activeDb = nextDb;
+    ensureReturns(activeDb);
+    ensureWriters(activeDb);
     activeWorkspace = nextWorkspace ?? null;
     activeApi = nextApi ?? null;
     activeSupervisor = nextSupervisor ?? null;

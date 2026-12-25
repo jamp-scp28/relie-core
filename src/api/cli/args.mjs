@@ -56,7 +56,8 @@ Commands:
   batch fix <id> [--review <id>] [--engine <e>] [--model <id>]
                                          Spawn a fix wave for a batch
   step approve|dismiss <id>              Approve or dismiss a step proposal
-  delegate [--role <search|plan|execute|review>] [--goal <id>] [--engine <e>] [--model <m>] [--effort <l>] [--dedupe-key <k>] "<question>"
+  delegate --cleanup-writer <child>       Remove a clean, reviewed writer checkout
+  delegate [--return-result] [--review-of <child>] [--repo <checkout> --own <path> ...] [--role <search|plan|execute|review>] [--goal <id>] [--engine <e>] [--model <m>] [--effort <l>] [--dedupe-key <k>] "<question>"
   reassign <id> [--engine <e>] [--model <m>] [--effort <l>] [--reason <txt>] [--override] [--no-fallback]
                                          Reassign a session or batch task to another route/effort
   usage [--refresh] [--engine <e>] [--account <id>] [--pool <p>] [--scope <subscription|context>] [--check-readiness]
@@ -194,6 +195,10 @@ const CLI_OPTIONS = {
   'pin-engine': { type: 'boolean', default: false },
   'pin-model': { type: 'boolean', default: false },
   parent: { type: 'string' },
+  'cleanup-writer': { type: 'string' },
+  'review-of': { type: 'string' },
+  own: { type: 'string', multiple: true },
+  'return-result': { type: 'boolean' },
   'dedupe-key': { type: 'string' },
   'permission-mode': { type: 'string' },
   scope: { type: 'string' },

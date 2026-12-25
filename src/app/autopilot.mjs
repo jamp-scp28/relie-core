@@ -2,6 +2,7 @@
  * Goal Autopilot planner: decides what to do with each `autopilot:on` open goal.
  * Ported from `plan_goal` in relie/server/src/app/autopilot.rs.
  */
+import { awaitingDelegates } from './delegate-results.mjs';
 import { isWaveStep } from '../domain/batches.mjs';
 import { listBatchPlans } from './batch-draft.mjs';
 import { matchedHardStops } from '../domain/coordinator.mjs';
@@ -42,7 +43,7 @@ function hasBatchRunning(db, goalId) {
  * launch while the loop carries on; autopilot never launches them (read-only and review-first loops). A bare "batch" would also
  * match `/batch-plan` in the coordinator's step text and pause the planning step itself.
  */
-function templateStopsBatches(template) {
+export function templateStopsBatches(template) {
   const stops = Array.isArray(template?.hardStops) ? template.hardStops : [];
   return stops.some((s) => /^\s*launch-batch\s*$/i.test(typeof s === 'string' ? s : String(s?.id ?? s?.label ?? '')));
 }
@@ -87,7 +88,7 @@ export function planGoal(db, goalId, status, { live = () => false, waiting = () 
     };
   }
 
-  if (sessions.some((s) => s.status === 'running' || live(s.id))) {
+  if (sessions.some((s) => s.status === 'running' || live(s.id) || awaitingDelegates(db,s.id))) {
     return { goalId, type: 'idle', proposalId: null, reason: null };
   }
 
@@ -113,7 +114,7 @@ export function planGoal(db, goalId, status, { live = () => false, waiting = () 
       };
     }
     const coordSession = getSession(db, loop.coordinatorSessionId);
-    if (live(loop.coordinatorSessionId) || coordSession?.status === 'running') {
+    if (live(loop.coordinatorSessionId) || coordSession?.status === 'running' || awaitingDelegates(db,loop.coordinatorSessionId)) {
       return { goalId, type: 'idle', proposalId: null, reason: null };
     }
   }

@@ -13,6 +13,7 @@ import {
   SECTION_LABELS,
   sectionToBlock,
 } from '../lib/reply-sections.mjs';
+import { diagramExpand } from './diagram-viewer.mjs';
 import { renderReviewBlock, reviewText } from './review-artifact.mjs';
 
 const STATUS_TEXT = { done: 'Done', writing: 'Writing…', preparing: 'Preparing…', queued: 'Queued', missing: 'Not sent' };
@@ -74,6 +75,7 @@ export function renderReplyProgress(parsed, { final = false } = {}) {
       h('header', { class: 'reply-slot-head' },
         h('span', { class: 'reply-slot-dot', 'aria-hidden': 'true' }),
         h('span', { class: 'reply-slot-label' }, label),
+        status === 'done' && body && (kind === 'flow' || kind === 'sequence') ? diagramExpand(sectionToBlock(section)) : null,
         status === 'done' ? null : h('span', { class: 'reply-slot-status' }, status === 'preparing' ? `Preparing ${label.toLowerCase()}…` : STATUS_TEXT[status])),
       body ? h('div', { class: 'reply-slot-body' }, body) : null);
   }).filter(Boolean);

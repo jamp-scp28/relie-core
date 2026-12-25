@@ -59,7 +59,7 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
     return art('-16 -16 32 32', K.symbol(0, 0, b.state, isWaiting(b.state) ? 0.35 : 0.63));
   }
   function label(b) {
-    const prefix = b.wave ? 'Wave ' + pad(b.wave) : b.kind === 'Main' ? 'Main' : '';
+    const prefix = b.wave ? 'Wave ' + pad(b.wave) : b.kind === 'Main' || b.kind === 'Coordinator' ? b.kind : '';
     return div('sc-label', h('strong', null, b.name),
       h('small', null, prefix && prefix + '  /  ',
         h('span', { style: { color: K.stateColor(b.state) } }, STATE_LABEL[b.state]),
@@ -78,13 +78,14 @@ export function createChatPanel({ doc, actions, act, drawer, resolveDecision }) 
         if (open) folded.add(key);
         else folded.delete(key);
         drawNav();
-      }, mark(batch), div('sc-label', h('strong', null, batch.name), small('Batch ' + batch.batchId + ' / ' + batch.desc)), open ? '−' : '+');
+      }, mark(batch), div('sc-label', h('strong', null, batch.name), small((batch.agents ? 'Agents' : 'Batch ' + batch.batchId) + ' / ' + batch.desc)), open ? '−' : '+');
       toggle.setAttribute('aria-expanded', String(open));
       return div('sc-group', toggle, open ? div('sc-children',
-        batch.waves.map((w) => w.rows.map(row)),
-        button('sc-row sc-controls', 'Open batch ' + batch.batchId, () => act('batch:' + batch.batchId), 'Batch controls ↗')) : null);
+        batch.agents ? batch.members.map(row) : batch.waves.map((w) => w.rows.map(row)),
+        batch.agents ? null : button('sc-row sc-controls', 'Open batch ' + batch.batchId, () => act('batch:' + batch.batchId), 'Batch controls ↗')) : null);
     };
-    return div('sc-items', vm.all.filter((b) => b.batchId == null).map(row), vm.map.groups.map(group));
+    const coordinators = new Set(vm.map.groups.filter(g => g.agents).map(g => g.parent.id));
+    return div('sc-items', vm.all.filter(b => b.batchId == null && !b.agentGroup && !coordinators.has(b.sessionId)).map(row), vm.map.groups.map(group));
   }
   function graph() {
     if (vm.map.groups.length) return sessions();

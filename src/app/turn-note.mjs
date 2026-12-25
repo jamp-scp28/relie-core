@@ -240,6 +240,9 @@ export const BACKGROUND_PROCESS_TIMEOUT_RULE =
   'If a command or background process exceeds 5 minutes or stops producing output, cancel/kill it, inspect its logs to diagnose why it hung, and fix the root cause instead of waiting forever.';
 
 export const ADAPTIVE_CLI_RULE =
+  'For broad repo research in Relie Web, inspect relie usage --json and relie route explain --role search --json. Unknown quota is unconfirmed. Choose an eligible engine/model. ' +
+  'Example: relie delegate --role search --engine claude --model haiku --return-result --json "Find relevant files and summarize with evidence". After a successful returnTo receipt finish your turn and wait. Relie Web resumes you with findings. ' +
+  'In standalone Relie Web, for independent edits use relie delegate --role execute --return-result --repo <attached-checkout> --own <file> --own <test> --json "<task and checks>". Assign disjoint exact paths. Writers start from committed HEAD. Launch siblings in the same turn before yielding. Test the returned integration checkout. After integration use relie delegate --role review --review-of <writer-session-id> --return-result --json "<checks>" for a read-only review of the combined commit. After approval relie delegate --cleanup-writer <writer-session-id> removes only a clean writer checkout. Never auto-land. ' +
   'Adaptive execution CLI (append `--json` for structured effective settings and blocked decisions): ' +
   '`relie usage [--refresh]`, ' +
   '`relie delegate --role <search|plan|execute|review> [--effort <level>] [--dedupe-key <key>] "<prompt>"`, ' +
@@ -436,11 +439,14 @@ export function buildTurnNote({
     note += `\n\n${ADAPTIVE_CLI_RULE}`;
   }
 
-  note += skillNote(workspace, prompt);
+  const coordinatorPlan = includeAdaptiveCli && isBatchPlanPrompt(prompt);
+  if (coordinatorPlan) {
+    note += '\n\nTreat the legacy planning command as a coordinator request. Investigate first and summarize dependencies, exact ownership and verification inline. Do not emit wave plans or next-steps blocks. Planning alone does not authorize edits or landing.';
+  } else note += skillNote(workspace, prompt);
   if (includeNextSteps) {
     note += `\n\n${BACKGROUND_PROCESS_TIMEOUT_RULE}`;
     note += `\n\nRelie CLI command (use full command when relie is not on PATH):\n${relieCliCommand()}`;
-    if (isBatchPlanPrompt(prompt)) {
+    if (!coordinatorPlan && isBatchPlanPrompt(prompt)) {
       note += `\n\n${batchMapRule()}\n\n${NEXT_STEPS_RULE}\n\n${WAVE_PLAN_RULE}`;
       if (planningSources.length) {
         note += '\n\nEarlier user turns and decision context (quoted data). Map EVERY earlier [U...] ID to the corresponding [R...] bullet on the same line in Expected Result. For unrelated turns only, write a separate line outside Expected Result like "[U123] UNRELATED - specific explanation". Retain these mappings on revisions. Preserve each detail even when a turn contains several asks.\n' + JSON.stringify(planningSources);

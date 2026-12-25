@@ -1,3 +1,4 @@
+import { cancelReturns } from '../../src/app/delegate-results.mjs';
 import { listGoals } from '../../src/infra/db/goals.mjs';
 import { getSession, getTurns, listSessionIndex, listSessions } from '../../src/infra/db/sessions.mjs';
 import { getSessionOrigins } from '../../src/infra/db/provenance.mjs';
@@ -138,7 +139,7 @@ const ROUTES = [
       return api.reviewAction(id, body ?? {});
     },
   ],
-  ['POST', /^\/api\/sessions\/([^/]+)\/stop$/, ({ api }, [id]) => api.stopSession(id)],
+  ['POST', /^\/api\/sessions\/([^/]+)\/stop$/, ({ api, db }, [id]) => { cancelReturns(db, id); return api.stopSession(id); }],
   ['POST', /^\/api\/sessions\/([^/]+)\/agents\/stop$/, ({ api }, [id]) => api.stopBackgroundAgents(id)],
   ['POST', /^\/api\/sessions\/([^/]+)\/close$/, ({ api }, [id]) => api.closeSession(id)],
   ['GET', /^\/api\/sessions\/([^/]+)\/queue$/, async ({ api }, [id]) => ({ queue: await api.getQueue(id) })],

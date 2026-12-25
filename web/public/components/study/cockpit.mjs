@@ -190,7 +190,7 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     const phase = view === 'batch' && u.phase >= 0 && u.phase < track.stages.length ? u.phase : -1;
     const group = view === 'batch' && phase < 0 ? map.groups.find((b) => b.key === u.node) : null;
     const wave = group?.waves.find((w) => w.wave === u.wave);
-    let listRows = wave?.rows ?? group?.children ?? recentBranches(all);
+    let listRows = wave?.rows ?? group?.members ?? group?.children ?? recentBranches(all);
     if (phase >= 0) {
       const stage = track.stages[phase];
       const ss = new Set((stage.refs?.sessions ?? []).map(String));
@@ -594,11 +594,11 @@ export function createStudyCockpit({ doc, win, store, actions }) {
     }
     const label = g ? [g.project, 'Goal #' + g.id, vm.view === 'map' && g.autopilot && 'Autopilot'].filter(Boolean).join('  /  ') : 'Relie';
     const latest = vm.view === 'map' && vm.map.latest;
-    const origin = latest && (latest.kind === 'Batch' ? 'Batch #' + latest.batchId :
+    const origin = latest && (latest.agents ? 'Agents' : latest.kind === 'Batch' ? 'Batch #' + latest.batchId :
       latest === vm.map.mainBranch ? 'Main session' : 'Session');
     const jump = latest && h('button', { type: 'button', class: 'study-latest',
       title: [origin, latest.name, new Date(latest.activityAt).toLocaleString()].join(' · '),
-      onClick: () => act(latest.kind === 'Batch' ? 'group:' + latest.batchId : 'node:' + latest.key) },
+      onClick: () => act(latest.agents || latest.kind === 'Batch' ? 'group:' + latest.batchId : 'node:' + latest.key) },
       h('small', null, 'Latest activity  /  ' + latest.age),
       h('strong', null, origin + ' · ' + latest.name));
     headings.replaceChildren(...[jump,

@@ -124,6 +124,9 @@ import {
   getAdaptiveStats,
   setAdaptivePolicy,
 } from '../app/adaptive-brain.mjs';
+import { ensureReviews, reviewFor, reviewTarget } from './delegate-review.mjs';
+import { writerFor } from './delegate-writers.mjs';
+import { awaitChild, requestTurn, awaitingDelegates } from '../app/delegate-results.mjs';
 import { createAgentSupervisor } from '../app/agent-supervisor.mjs';
 import {
   checkpointTask as checkpointTaskApp,
@@ -690,6 +693,17 @@ export function createStandaloneApi({
     // Only the user's own message opens their browser: not the context note, nor unattended turns.
     // The exception is an approved job, for which the worker passes `chrome` explicitly.
     if (!isUnattended && /claude-in-chrome/i.test(prompt)) turnOpts.chrome = true;
+    const review = reviewFor(db,id);
+    if (review) {
+      Object.assign(turnOpts,{ cwd:review.integration, dirs:[], permissionMode:'plan' });
+      delete turnOpts.refreshQueuedTurn;
+    }
+    const writer = writerFor(db,id);
+    if (writer) {
+      if (!existsSync(writer.checkout)) throw new RelieApiError('Writer checkout unavailable',409);
+      Object.assign(turnOpts,{ cwd:writer.checkout, dirs:[], permissionMode:'default' });
+      delete turnOpts.refreshQueuedTurn;
+    }
     const p = activeRunner.send(id, prompt, turnOpts);
     if (p && typeof p.catch === 'function') {
       p.catch(() => {});
@@ -948,6 +962,7 @@ export function createStandaloneApi({
       loop: includeGoalContext && goal ? loop : null,
       loopTemplate: includeGoalContext && goal ? loopTemplate : null,
       includeNextSteps: true,
+      includeAdaptiveCli: ['user','coordinator','loop_step'].includes(sessionOrigin),
       // Human chats follow the `reviewCards` setting (always|auto|off, read per turn so toggles apply
       // immediately); batch/job/retro workers never get review cards.
       includeChatReview: sessionOrigin == null || sessionOrigin === 'user',
@@ -1355,6 +1370,8 @@ export function createStandaloneApi({
       chrome = false,
       goalId = null,
       brainGoalId = null,
+      returnRequest = null,
+      review = null,
       parentId = null,
       permissionMode = null,
       origin = null,
@@ -1367,7 +1384,16 @@ export function createStandaloneApi({
       if (isUnattended) assertUnattendedEngine(resolvedEngine, unattendedEngines);
       const sessionEffort = validateEffort(resolvedEngine, effort);
       const now = new Date().toISOString();
-      const goalTitle = parseGoalPrompt(prompt);
+      if (returnRequest != null && (origin !== 'agent' || !parentId || permissionMode !== 'plan' ||
+          requestTurn(db, parentId) !== returnRequest)) {
+        throw new RelieApiError('Delegation no longer matches the parent turn', 409);
+      }
+      if (review && returnRequest != null) {
+        const actual = await reviewTarget(db,parentId,review.writer);
+        if (review.head !== actual.head || review.integration !== actual.integration || requestTurn(db,parentId) !== returnRequest)
+          throw new RelieApiError('Review target changed before dispatch',409);
+      }
+      const goalTitle = origin === 'agent' ? null : parseGoalPrompt(prompt);
       let resolvedGoalId = null;
       if (goalTitle) {
         resolvedGoalId = addGoal(db, { project, title: goalTitle, now });
@@ -1437,6 +1463,12 @@ export function createStandaloneApi({
       sendOpts.onPromptDelivered = resolved.onPromptDelivered;
       if (resolved.note) sendOpts.note = resolved.note;
       if (chrome === true) sendOpts.chrome = true;
+      if (review && returnRequest != null) {
+        ensureReviews(db);
+        db.prepare('INSERT INTO delegate_reviews(child,writer,integration,head) VALUES (?,?,?,?)')
+          .run(id,review.writer,review.integration,review.head);
+      }
+      if (returnRequest != null) awaitChild(db, parentId, returnRequest, id);
       dispatchTurn(id, prompt, sendOpts);
 
       const session = getSession(db, id);
@@ -1512,6 +1544,12 @@ export function createStandaloneApi({
         }
       }
       const opts = { dirs: resolved.dirs, author: resolvedAuthor };
+      if (resolvedAuthor === 'agent' && db.prepare("SELECT 1 FROM sqlite_master WHERE name='delegate_writers'").get()) {
+        const targets = db.prepare(`SELECT DISTINCT w.integration FROM delegate_writers w
+          JOIN delegate_returns d ON d.child=w.child
+          WHERE d.parent=? AND d.state='sending' AND w.state='integrated'`).all(id);
+        opts.dirs = [...new Set([...opts.dirs, ...targets.map(row => row.integration)])];
+      }
       if (queue != null) opts.queue = queue;
       opts.refreshQueuedTurn = prepareMessage;
       opts.onPromptDelivered = resolved.onPromptDelivered;
@@ -2113,7 +2151,7 @@ export function createStandaloneApi({
       const isAnyRunning = () => {
         const liveIds = new Set(activeRunner.sessionIds?.() ?? []);
         if (targets.some((id) => liveIds.has(id))) return true;
-        return targets.some((id) => statusStmt.get(id)?.status === 'running');
+        return targets.some((id) => statusStmt.get(id)?.status === 'running' || awaitingDelegates(db,id));
       };
 
       return new Promise((resolve) => {

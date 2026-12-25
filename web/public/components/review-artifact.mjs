@@ -1,5 +1,6 @@
 import { h } from '../lib/h.mjs';
 import { openReviewInspector } from './review-inspector.mjs';
+import { diagramExpand } from './diagram-viewer.mjs';
 import { renderDiagramSvg } from '../lib/diagram-svg.mjs';
 
 import { renderInline, renderMarkdown } from '../lib/markdown.mjs';
@@ -165,7 +166,10 @@ export function renderReviewArtifact(artifact, { loadDetail, notes = artifact.no
     h('p', { class: 'review-hint' }, 'Click any item to comment'),
     artifact.blocks.slice(0, 2).map(block => {
       const label = block.title ?? block.kind;
-      return h('figure', null, h('figcaption', null, inspect({ ...block, label }, label)), visual(block, inspect, openInspector, drafts));
+      const expand = diagramExpand(block);
+      return h('figure', null,
+        h('figcaption', expand ? { class: 'diagram-caption' } : null, inspect({ ...block, label }, label), expand),
+        visual(block, inspect, openInspector, drafts));
     }),
     (artifact.risks ?? []).map(risk => h('aside', { class: 'review-risk' },
       h('strong', risk.severity), inspect(risk, risk.text), risk.requires_consent && h('b', 'Consent required'))),

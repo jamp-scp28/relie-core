@@ -29,7 +29,7 @@ import { getSession, getTurns, listGoalSessions, setStatus as setSessionStatus }
 import { readMaxParallelGoals, readRetroSettings, readReviewCardMode, readWorkspaceSettings } from '../infra/settings.mjs';
 import { runPluginTool } from '../infra/plugin-tools.mjs';
 import { createStandaloneApi } from '../infra/standalone-api.mjs';
-import { planGoals } from './autopilot.mjs';
+import { planGoals, templateStopsBatches } from './autopilot.mjs';
 import { listBatchPlans, openBatchDraft } from './batch-draft.mjs';
 import { applyJobSignal, reconcileGoalJobs } from './goal-jobs.mjs';
 import { cycleStatus, onStepTransition } from './loop-cycles.mjs';
@@ -734,6 +734,18 @@ async function launchLoopBatch({ db, api, goalId, planSessionId, stdout }) {
   return res;
 }
 
+export function coordinatorStepPrompt(prompt,template) {
+  const command = /^\s*\/batch-plan(?:\s+(?:--)?auto)?(?=\s|$)/i;
+  if (!command.test(prompt)) return prompt;
+  const execute = /^\s*\/batch-plan\s+(?:--)?auto\b/i.test(prompt) && !templateStopsBatches(template);
+  return [
+    'Investigate and coordinate this step in the current session. Preserve requirements and loop reporting. Do not emit wave plans.',
+    execute ? 'Use isolated delegated writers for independent edits and review the integration before reporting completion. Never auto-land.'
+      : 'Planning only. Return an inline proposal for approval. Do not launch writers, edit or land changes.',
+    prompt.replace(command,'').trim(),
+  ].join('\n');
+}
+
 async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', reviewCards = 'auto', whenIdleOpts, runner = null, stdout, signal, now = () => Date.now(), onError = () => {}, onPhase = () => {} }) {
   const goal = getGoal(db, goalId);
   const { loop, template } = loadLoopForGoal(db, goalId);
@@ -1091,7 +1103,7 @@ async function runCoordinatorTurn({ db, api, goalId, engine = 'claude', reviewCa
     };
     try {
       const started = await api.startForGoal(goal.id, {
-        prompt: decision.nextPrompt,
+        prompt: coordinatorStepPrompt(decision.nextPrompt,template),
         engine,
         ...(Array.isArray(stepEffects) ? { stepEffects } : {}),
         origin: 'loop_step',

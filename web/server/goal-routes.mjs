@@ -124,12 +124,28 @@ export function loadGoalDetail(db, goalId) {
     ) || 'marked blocked (no reason recorded)';
   }
   const plans = safe(() => listBatchPlans(db, { goalId }), []);
+  const sessions = safe(() => listGoalSessions(db, goalId, { includeClosed: true }), []);
+  const agents = new Map(safe(() => db.prepare(`SELECT s.id FROM sessions s
+    JOIN session_origins o ON o.session_id=s.id WHERE s.goal_id=? AND o.origin='agent'`)
+    .all(goalId), []).map(a => [a.id,a]));
+  for (const row of safe(() => db.prepare(`SELECT s.id,d.request,d.state FROM sessions s
+    JOIN delegate_returns d ON d.child=s.id WHERE s.goal_id=?`).all(goalId), [])) agents.set(row.id,row);
+  const writers = new Map(safe(() => db.prepare(`SELECT w.child,w.state,w.branch,w.target,w.detail
+    FROM delegate_writers w JOIN sessions s ON s.id=w.child WHERE s.goal_id=?`).all(goalId), []).map(w=>[w.child,w]));
+  const reviews = new Map(safe(() => db.prepare(`SELECT r.child,r.writer,r.head,r.verdict
+    FROM delegate_reviews r JOIN sessions s ON s.id=r.child WHERE s.goal_id=?`).all(goalId), []).map(r=>[r.child,r]));
+  for (const s of sessions) {
+    if (reviews.has(s.id)) s.delegateReview = reviews.get(s.id);
+    if (writers.has(s.id)) s.writer = writers.get(s.id);
+    const agent = agents.get(s.id);
+    if (agent) Object.assign(s, { delegated: true, request: agent.request, returnState: agent.state });
+  }
   return {
     goal,
     notes: notes.notes,
     totalNotes: notes.total,
     gates: safe(() => listGoalGates(db, goalId), []),
-    sessions: safe(() => listGoalSessions(db, goalId, { includeClosed: true }), []),
+    sessions,
     tasks: safe(() => listTasks(db, { includeArchived: false, includeDone: true }).filter((t) => t.goal === goalId), []),
     batches: safe(() => listBatches(db, goalId), []),
     plans,
