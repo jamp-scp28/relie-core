@@ -44,6 +44,7 @@ const targetFields = ['target_id', 'detail', 'evidence', 'assumption'];
 const blockFields = new Map([
   ['comparison', ['criteria', 'options', 'recommended']],
   ['flow', ['nodes', 'edges']],
+  ['sequence', ['participants', 'messages']],
   ['diff', ['before', 'after']],
   ['metrics', ['items']],
   ['bullets', ['items']],
@@ -99,6 +100,22 @@ function validateBlock(block, targets) {
         record(edge, 'edge', ['from', 'to', 'label']);
         check(nodes.has(edge.from) && nodes.has(edge.to), 'edge endpoint');
         if ('label' in edge) text(edge.label, 'edge label');
+      }
+      break;
+    }
+    case 'sequence': {
+      const participants = new Set();
+      for (const participant of list(block.participants, 'participants', 12, 1)) {
+        record(participant, 'participant', [...targetFields, 'label']);
+        target(participant, targets);
+        participants.add(participant.target_id);
+        text(participant.label, 'participant label');
+      }
+      for (const message of list(block.messages === undefined ? [] : block.messages, 'messages', 20)) {
+        record(message, 'message', [...targetFields, 'from', 'to', 'label']);
+        if ('target_id' in message) target(message, targets);
+        check(participants.has(message.from) && participants.has(message.to), 'message endpoint');
+        if ('label' in message) text(message.label, 'message label');
       }
       break;
     }
