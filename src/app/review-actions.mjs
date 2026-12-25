@@ -27,7 +27,13 @@ function targetIndex(review) {
   const add = (item) => { if (item && typeof item.target_id === 'string') map.set(item.target_id, item); };
   for (const block of review.blocks ?? []) {
     add(block);
-    for (const child of [...(block.nodes ?? []), ...(block.items ?? [])]) add(child);
+    for (const child of [
+      ...(block.nodes ?? []),
+      ...(block.edges ?? []),
+      ...(block.participants ?? []),
+      ...(block.messages ?? []),
+      ...(block.items ?? []),
+    ]) add(child);
     for (const option of block.options ?? []) {
       add(option);
       for (const cell of option.values ?? []) add(cell);

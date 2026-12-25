@@ -53,6 +53,33 @@ describe('review actions', () => {
     } finally { db.close(); }
   });
 
+  it('expands flow edges, sequence participants, and sequence messages by target_id', async () => {
+    const seqReview = review(1, {
+      blocks: [
+        {
+          kind: 'flow',
+          target_id: 'f1',
+          nodes: [{ target_id: 'n1', label: 'A' }, { target_id: 'n2', label: 'B' }],
+          edges: [{ target_id: 'e1', from: 'n1', to: 'n2', label: 'call' }],
+        },
+        {
+          kind: 'sequence',
+          target_id: 's1b',
+          participants: [{ target_id: 'p1', label: 'Client' }, { target_id: 'p2', label: 'Server' }],
+          messages: [{ target_id: 'm1', from: 'p1', to: 'p2', label: 'ping' }],
+        },
+      ],
+      questions: [{ id: 'mode', target_id: 'f1', kind: 'single_choice', text: 'Mode?', impact: 'x', options: ['a', 'b'], recommended: 'a' }],
+    });
+    const { db, id, actions } = setup();
+    try {
+      addTurn(db, { session: id, role: 'assistant', text: wrap(seqReview) });
+      assert.equal((await actions.expand(id, { artifact_id: 'r1', rev: 1, target_id: 'e1' })).text, 'detail for e1');
+      assert.equal((await actions.expand(id, { artifact_id: 'r1', rev: 1, target_id: 'p1' })).text, 'detail for p1');
+      assert.equal((await actions.expand(id, { artifact_id: 'r1', rev: 1, target_id: 'm1' })).text, 'detail for m1');
+    } finally { db.close(); }
+  });
+
   it('shares one generation between concurrent expands', async () => {
     const { db, id, gen, actions } = setup();
     try {
