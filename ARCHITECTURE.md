@@ -142,3 +142,21 @@ The Adaptive Brain learns routing preferences (`engine:model:effort`) from histo
 1. **Cold start & opt-out:** When no historical attempts exist for a `(role, difficulty)` cohort (or when `policy.enabled === false`), routing deterministically falls back to `DEFAULT_COLD_START_ROUTING`. Manual overrides bypass learning and are tagged with `overrideApplied: true`.
 2. **Outcome attribution:** Unresolved attempts (`accepted === null`, e.g. `pending`, `cancelled`, `interrupted`, `retry`) are excluded from Beta posterior acceptance counts so only verified accept/reject/fail/timeout evidence shifts routing.
 3. **Explainable replay:** Every persisted decision in `brain_routing_decisions` records candidate breakdowns, weights, budget constraints, and `statsScope` (`role_difficulty`, `role`, `cold_start`, `override`, or `disabled`). `replayAdaptiveRouting` orders history chronologically and filters strictly before each task timestamp/index to prevent future leakage.
+
+## Suggestion outcomes
+
+The pure classifier in [src/domain/brain/suggestions.mjs](src/domain/brain/suggestions.mjs) evaluates how users respond to review question cards that carry a `recommended` answer, with zero I/O and zero external dependencies (reusing `tokenizeText`, `extractUserIntent`, and `detectCorrectionSignal` from [src/domain/brain/nlp.mjs](src/domain/brain/nlp.mjs)).
+
+| Function | Purpose |
+| :--- | :--- |
+| `classifyCardSubmission(review, delta)` | Returns one outcome per recommended question covered by the card submission delta: `accepted` (`accept_defaults` or an explicit answer matching `recommended`, with order-independent comparison for `multi_choice` and exact boolean matching for `confirm`) or `other_choice` (any differing or `{ other }` answer). Unanswered questions without `accept_defaults` and questions without `recommended` are omitted. |
+| `classifySuggestionResponse({ message, review })` | Classifies a free-chat message that bypasses an unanswered review card into `{ outcome, option, followedRecommended, reasons }`, where `outcome` is `answered_in_chat`, `redirect`, `changed_mind` (neutral), or `unclear` (neutral). Strips `[image: ...]` markers and non-prose payloads via `extractUserIntent` before matching. |
+| `computeFollowRate(rows)` | Computes `{ rate, followed, shown, neutral, eligible, counts }` using `(accepted + answered_in_chat) / (shown - neutral)` where `neutral = changed_mind + unclear` and `rate` is `null` when `eligible === 0`. Manual relabels (`manual_outcome` / `manualOutcome`) override the rule-assigned `outcome`. |
+
+### Outcome semantics & classification order
+
+1. **`changed_mind` (neutral):** Explicit topic abandonment (`never mind`, `forget it`, `park this`, `no need`) or status-quo cues (`keep improving what we already have`, `stick with what we have`) take precedence over stray option mentions or rejection openers like `nah`. Soft deferrals (`fine for now`, `maybe later`) also yield `changed_mind` unless paired with an explicit alternative proposal or option selection.
+2. **`answered_in_chat` (eligible, followed):** Matches affirmative acceptance of the recommended option, confirm replies, explicit option indices/ordinals, exact/bounded option labels, and distinctive un-negated lemma overlap (skipping open-ended alternative questions and negated tokens).
+3. **`redirect` (eligible, not followed):** Captures alternative proposals (`what about`, `instead of`, `before committing`), new directions, `detectCorrectionSignal` steering pushback, or substantive unmatched questions/negated bypasses.
+4. **`unclear` (neutral):** Fail-safe for empty/payload-only inputs, missing review questions, clarification questions, non-committal replies, and low-signal messages.
+
