@@ -230,4 +230,34 @@ describe('domain/retro-digest', () => {
     });
     assert.deepEqual(countInterventions(digest.humanInterventions), counts);
   });
+
+  it('always classifies suggestion_redirect events as steering even when data mentions gate or friction terms', () => {
+    const digest = buildGoalDigest({
+      goal: { id: 13, title: 'Redirect taxonomy', status: 'working' },
+      events: [
+        {
+          id: 'suggestion_redirect:1',
+          kind: 'suggestion_redirect',
+          sessionId: 's1',
+          data: 'suggestion redirect (plan_approval r2) — option: merge wait re-approval',
+        },
+        {
+          id: 'suggestion_redirect:2',
+          kind: 'suggestion_redirect',
+          sessionId: 's2',
+          data: 'suggestion redirect (next_step r1) — reasons: alternative_proposal',
+        },
+      ],
+    });
+
+    assert.equal(digest.interventions.steering.length, 2);
+    assert.equal(digest.interventions.gate.length, 0);
+    assert.equal(digest.interventions.friction.length, 0);
+    assert.deepEqual(countInterventions(digest), {
+      gate: 0,
+      steering: 2,
+      friction: 0,
+      total: 2,
+    });
+  });
 });

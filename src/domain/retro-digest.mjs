@@ -17,7 +17,15 @@ const HUMAN_ORIGINS = new Set(['human', 'manual', 'user', 'interactive']);
 const HIGH_VALUE_ORIGINS = new Set(['coordinator', 'review', 'retro', 'batch', 'autopilot']);
 const LAUNCH_EVENT_KINDS = new Set(['session', 'launch', 'launched', 'started', 'autopilot', 'step_start', 'batch_start']);
 // Goal events written by the human. Plain notes are NOT here: most are batch/autopilot bookkeeping.
-const HUMAN_EVENT_KINDS = new Set(['human', 'intervention', 'approval', 'approved', 'override', 'reopen']);
+const HUMAN_EVENT_KINDS = new Set([
+  'human',
+  'intervention',
+  'approval',
+  'approved',
+  'override',
+  'reopen',
+  'suggestion_redirect',
+]);
 const RESUME_EVENT_KINDS = new Set(['resume', 'resumed', 'handoff', 'handover']);
 const PAUSE_EVENT_KINDS = new Set([
   'pause',
@@ -109,6 +117,7 @@ function hasNewInstructions(rawText) {
 export function classifyIntervention(item) {
   if (!item || typeof item !== 'object') return 'steering';
   const kind = lowerToken(item.kind);
+  if (kind === 'suggestion_redirect') return 'steering';
   const pauseKind = lowerToken(item.pauseKind ?? item.pause_kind ?? item.stop);
   const text = cleanString(item.text ?? item.data ?? item.reason ?? '');
 

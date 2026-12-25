@@ -64,6 +64,53 @@ describe('brain/distill prompt: extract thinking, not topics', () => {
     assert.ok(prompt.indexOf('Case #5') < prompt.indexOf('Case #6'), 'cases in a session are in order');
     assert.match(prompt, /domain-free/);
     assert.match(prompt, /"scope":"global\|goal\|project"/);
+    assert.doesNotMatch(prompt, /For suggestion_redirect cases/);
+  });
+
+  it('renders suggestion_redirect cases with options, recommended choice, and what the user did instead asking for domain-free rules', () => {
+    const cases = [
+      {
+        id: 21,
+        sessionId: 's-redir',
+        goalId: 173,
+        category: 'suggestion_redirect',
+        signalSource: 'suggestion_redirect',
+        reasons: ['alternative_proposal'],
+        question: 'Which way should we go?',
+        options: ['Prototype helper now', 'Benchmark existing tool', 'Both'],
+        recommended: 'Prototype helper now',
+        promptNExcerpt: 'compare latency against Skydive',
+        correctionText: 'What about reusing the existing tool with a cheaper API instead?',
+      },
+      {
+        id: 22,
+        sessionId: 's-redir',
+        goalId: 173,
+        signalSource: 'suggestion_redirect',
+        reasons: ['new_direction'],
+        replyNExcerpt: JSON.stringify({
+          question: 'Next step?',
+          options: ['Decompile binary', 'Design wrapper'],
+          recommended: 'Design wrapper',
+        }),
+        correctionText: 'Let us measure runtime latency before designing anything.',
+      },
+    ];
+    const prompt = buildDistillPrompt(cases, [], { goalTitles: { 173: 'Suggestion outcomes' } });
+    assert.match(prompt, /For suggestion_redirect cases/);
+    assert.match(prompt, /domain-free rules/);
+    assert.match(prompt, /### Case #21 \[suggestion_redirect, signals: alternative_proposal\]/);
+    assert.match(prompt, /Question offered: "Which way should we go\?"/);
+    assert.match(prompt, /Options offered: "Prototype helper now" \| "Benchmark existing tool" \| "Both"/);
+    assert.match(prompt, /Recommended option: "Prototype helper now"/);
+    assert.match(prompt, /What the user did instead: "What about reusing the existing tool with a cheaper API instead\?"/);
+
+    assert.match(prompt, /### Case #22 \[suggestion_redirect, signals: new_direction\]/);
+    assert.match(prompt, /Question offered: "Next step\?"/);
+    assert.match(prompt, /Options offered: "Decompile binary" \| "Design wrapper"/);
+    assert.match(prompt, /Recommended option: "Design wrapper"/);
+    assert.match(prompt, /What the user did instead: "Let us measure runtime latency before designing anything\."/);
+    assert.doesNotMatch(prompt, /Agent reply \(tail\): "\{"question"/);
   });
 
   it('parses scope, goalId, supersedes and rootCause', () => {

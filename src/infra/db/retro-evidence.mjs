@@ -12,6 +12,7 @@ import { getGoal } from './goals.mjs';
 import { listLoopProgress } from './loop-progress.mjs';
 import { getSessionOrigins, getTurnAuthors } from './provenance.mjs';
 import { SESSION_COLS, getTurns, mapSession } from './sessions.mjs';
+import { listSuggestionOutcomes } from './suggestions.mjs';
 
 function tableExists(db, name) {
   const row = db
@@ -425,6 +426,33 @@ function loadGoalSessionsWithProvenance(db, goalId, coordinatorSessionId = null)
   });
 }
 
+function formatSuggestionRedirectEvent(row) {
+  const parts = [`suggestion redirect (${row.artifactId} r${row.rev})`];
+  if (row.option) parts.push(`option: ${row.option}`);
+  if (Array.isArray(row.reasons) && row.reasons.length > 0) {
+    parts.push(`reasons: ${row.reasons.join(', ')}`);
+  }
+  return parts.join(' — ');
+}
+
+function loadSuggestionRedirectEvents(db, goalId, until = null) {
+  const untilMs = parseTimeMs(until);
+  return listSuggestionOutcomes(db, { goalId, outcome: 'redirect' })
+    .filter((row) => {
+      if (untilMs === null) return true;
+      const rowMs = parseTimeMs(row.createdAt);
+      return rowMs === null || rowMs <= untilMs;
+    })
+    .reverse()
+    .map((row) => ({
+      id: `suggestion_redirect:${row.id}`,
+      at: row.createdAt,
+      kind: 'suggestion_redirect',
+      sessionId: row.sessionId ?? null,
+      data: formatSuggestionRedirectEvent(row),
+    }));
+}
+
 /**
  * Load all execution evidence for a goal to feed `buildGoalDigest`.
  *
@@ -434,12 +462,18 @@ function loadGoalSessionsWithProvenance(db, goalId, coordinatorSessionId = null)
  *   includeRelated?: boolean,
  *   coordinatorSessionId?: string | null,
  *   until?: string | null,
+ *   countSuggestionRedirects?: boolean,
  * }} [options]
  */
 export function loadGoalEvidence(
   db,
   goalId,
-  { includeRelated = true, coordinatorSessionId = null, until = null } = {},
+  {
+    includeRelated = true,
+    coordinatorSessionId = null,
+    until = null,
+    countSuggestionRedirects = true,
+  } = {},
 ) {
   if (!db) throw new Error('loadGoalEvidence requires a database handle');
   const goal = getGoal(db, goalId);
@@ -453,7 +487,11 @@ export function loadGoalEvidence(
     resolvedCoordId = cleanOptional(row?.coordinator_session_id);
   }
 
-  const events = loadGoalEvents(db, goal.id);
+  const baseEvents = loadGoalEvents(db, goal.id);
+  const redirectEvents = countSuggestionRedirects
+    ? loadSuggestionRedirectEvents(db, goal.id, until)
+    : [];
+  const events = redirectEvents.length > 0 ? [...baseEvents, ...redirectEvents] : baseEvents;
   const progress = tableExists(db, 'loop_progress') ? listLoopProgress(db, goal.id) : [];
   const batches = tableExists(db, 'batches') ? listBatches(db, goal.id) : [];
   const tasks = loadGoalStandaloneTasks(db, goal.id);

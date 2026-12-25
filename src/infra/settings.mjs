@@ -367,6 +367,7 @@ export const DEFAULT_RETRO_SETTINGS = Object.freeze({
   retroAutoOnClose: true,
   retroSteeringThreshold: 5,
   retroAutoApply: true,
+  countSuggestionRedirects: true,
 });
 
 function positiveIntSetting(value, fallback) {
@@ -389,6 +390,12 @@ export function readMaxParallelGoals(workspace) {
  */
 export function readRetroSettings(workspace) {
   const settings = readWorkspaceSettings(workspace);
+  const rawRetro =
+    settings.retro && typeof settings.retro === 'object' && !Array.isArray(settings.retro)
+      ? settings.retro
+      : {};
+  const countRedirects =
+    rawRetro.countSuggestionRedirects ?? settings.countSuggestionRedirects;
   return {
     retroGoals: positiveIntSetting(settings.retroGoals, DEFAULT_RETRO_SETTINGS.retroGoals),
     retroMaxSessions: positiveIntSetting(settings.retroMaxSessions, DEFAULT_RETRO_SETTINGS.retroMaxSessions),
@@ -409,6 +416,10 @@ export function readRetroSettings(workspace) {
       typeof settings.retroAutoApply === 'boolean'
         ? settings.retroAutoApply
         : DEFAULT_RETRO_SETTINGS.retroAutoApply,
+    countSuggestionRedirects:
+      typeof countRedirects === 'boolean'
+        ? countRedirects
+        : DEFAULT_RETRO_SETTINGS.countSuggestionRedirects,
   };
 }
 

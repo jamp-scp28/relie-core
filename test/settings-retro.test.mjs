@@ -11,7 +11,7 @@ import {
 } from '../src/infra/settings.mjs';
 
 describe('retro settings', () => {
-  it('defaults readRetroSettings to retroGoals=3, retroMaxSessions=25, retroMaxChars=12000, retroIncludeRelated=true, retroAutoOnClose=true, retroSteeringThreshold=5, retroAutoApply=true', () => {
+  it('defaults readRetroSettings to retroGoals=3, retroMaxSessions=25, retroMaxChars=12000, retroIncludeRelated=true, retroAutoOnClose=true, retroSteeringThreshold=5, retroAutoApply=true, countSuggestionRedirects=true', () => {
     const ws = mkdtempSync(join(tmpdir(), 'relie-retro-settings-'));
     try {
       const expectedDefaults = {
@@ -22,6 +22,7 @@ describe('retro settings', () => {
         retroAutoOnClose: true,
         retroSteeringThreshold: 5,
         retroAutoApply: true,
+        countSuggestionRedirects: true,
       };
       assert.deepEqual(DEFAULT_RETRO_SETTINGS, expectedDefaults);
       assert.deepEqual(readRetroSettings(null), expectedDefaults);
@@ -36,10 +37,11 @@ describe('retro settings', () => {
         retroAutoOnClose: 'yes',
         retroSteeringThreshold: 0,
         retroAutoApply: 1,
+        countSuggestionRedirects: 'no',
       });
       assert.deepEqual(readRetroSettings(ws), expectedDefaults);
 
-      // Valid overrides are respected
+      // Valid overrides are respected (flat)
       writeFileSync(
         join(ws, 'settings.json'),
         JSON.stringify({
@@ -50,6 +52,7 @@ describe('retro settings', () => {
           retroAutoOnClose: false,
           retroSteeringThreshold: 9,
           retroAutoApply: false,
+          countSuggestionRedirects: false,
         }),
       );
       assert.deepEqual(readRetroSettings(ws), {
@@ -60,17 +63,41 @@ describe('retro settings', () => {
         retroAutoOnClose: false,
         retroSteeringThreshold: 9,
         retroAutoApply: false,
+        countSuggestionRedirects: false,
       });
+
+      // Nested retro.countSuggestionRedirects is supported too
+      writeFileSync(
+        join(ws, 'settings.json'),
+        JSON.stringify({ retro: { countSuggestionRedirects: false } }),
+      );
+      assert.equal(readRetroSettings(ws).countSuggestionRedirects, false);
 
       // Exposed via getConfigurableSettings
       const configurable = getConfigurableSettings(ws);
-      assert.equal(configurable.retroGoals, 7);
-      assert.equal(configurable.retroMaxSessions, 12);
-      assert.equal(configurable.retroMaxChars, 8000);
-      assert.equal(configurable.retroIncludeRelated, false);
-      assert.equal(configurable.retroAutoOnClose, false);
-      assert.equal(configurable.retroSteeringThreshold, 9);
-      assert.equal(configurable.retroAutoApply, false);
+      assert.equal(configurable.countSuggestionRedirects, false);
+      writeFileSync(
+        join(ws, 'settings.json'),
+        JSON.stringify({
+          retroGoals: 7,
+          retroMaxSessions: 12,
+          retroMaxChars: 8000,
+          retroIncludeRelated: false,
+          retroAutoOnClose: false,
+          retroSteeringThreshold: 9,
+          retroAutoApply: false,
+          retro: { countSuggestionRedirects: false },
+        }),
+      );
+      const configurableOverrides = getConfigurableSettings(ws);
+      assert.equal(configurableOverrides.retroGoals, 7);
+      assert.equal(configurableOverrides.retroMaxSessions, 12);
+      assert.equal(configurableOverrides.retroMaxChars, 8000);
+      assert.equal(configurableOverrides.retroIncludeRelated, false);
+      assert.equal(configurableOverrides.retroAutoOnClose, false);
+      assert.equal(configurableOverrides.retroSteeringThreshold, 9);
+      assert.equal(configurableOverrides.retroAutoApply, false);
+      assert.equal(configurableOverrides.countSuggestionRedirects, false);
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
