@@ -4,7 +4,9 @@ import { mkdtempSync, mkdirSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, basename } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { chooseBatchRepo, detectGitRepo } from '../src/infra/batch-runner.mjs';
+import { chooseBatchRepo, createBatchRunner, detectGitRepo, linkedRepoDirs } from '../src/infra/batch-runner.mjs';
+import { createFixture } from './fixtures/schema.mjs';
+import { createSession } from '../src/infra/db/sessions.mjs';
 
 function initRepo(dir) {
   mkdirSync(dir, { recursive: true });
@@ -73,5 +75,39 @@ describe('chooseBatchRepo', () => {
     assert.equal(res.ambiguous, true);
     const single = chooseBatchRepo([candidates[1]], { hintText: '' });
     assert.equal(single.ambiguous, false);
+  });
+});
+
+describe('linked repos', () => {
+  it('matches a workspace link by name or folder, ignoring case and separators', () => {
+    const links = [
+      { name: 'relie', path: 'C:/repos/relie' },
+      { name: 'core', path: String.raw`C:\repos\relie-core\ `.trim() },
+      { name: 'Relie Core', path: 'D:/other/rc' },
+    ];
+    assert.deepEqual(linkedRepoDirs(links, 'relie-core'), [String.raw`C:\repos\relie-core\ `.trim(), 'D:/other/rc']);
+    assert.deepEqual(linkedRepoDirs(links, ''), []);
+    assert.deepEqual(linkedRepoDirs(links, 'missing'), []);
+  });
+
+  it('previews the plan repo from a workspace link when the session has no folders', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'repo-link-')));
+    const repo = join(root, 'relie-core');
+    initRepo(repo);
+    const db = createFixture();
+    try {
+      createSession(db, { id: 'planner', title: 'Planner', engine: 'claude' });
+      db.prepare('INSERT INTO links (name, path, created_at) VALUES (?1, ?2, ?3)').run('relie-core', repo, new Date().toISOString());
+      const br = createBatchRunner({ db, runner: {}, workspace: join(root, 'not-a-repo') });
+      const preview = await br.previewBatchRepo({ sourceSessionId: 'planner', repo: 'relie-core' });
+      assert.equal(preview.error, undefined);
+      assert.equal(preview.name, 'relie-core');
+      assert.equal(basename(preview.repoRoot), 'relie-core');
+      const missing = await br.previewBatchRepo({ sourceSessionId: 'planner', repo: 'unknown-repo' });
+      assert.match(String(missing.error ?? ''), /unknown-repo/);
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

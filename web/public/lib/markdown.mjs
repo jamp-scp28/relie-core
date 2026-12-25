@@ -108,7 +108,7 @@ export function renderInline(text) {
 
   // Links: [label](url) — linear balanced-parenthesis scan (avoids ReDoS on streaming/unclosed URLs)
   out = replaceMarkdownLinks(out, (label, url) => {
-    const rawUrl = url
+    const rawUrl = url.replace(/^([A-Za-z]:\/)/, 'file:///$1')
       .replace(/&amp;/g, '&')
       .replace(/&#39;/g, "'")
       .replace(/&quot;/g, '"')

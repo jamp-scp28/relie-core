@@ -902,3 +902,51 @@
   font-family: var(--font-mono);
   color: var(--color-ink);
 }
+
+/* Review and assignment sheet */
+.batch-modal-root { container-type:inline-size; min-width:0; }
+.batch-modal-root > * { min-width:0; }
+.batch-modal-root :is(.batch-confirm-slot,.batch-error-slot,.batch-status-note):empty {display:none}
+.batch-modal-root .batch-overview, .batch-modal-root .batch-plan-controls {padding:18px;gap:14px}
+.batch-modal-root .batch-manifest-label {font-size:14px;letter-spacing:.01em;text-transform:none;color:var(--color-ink)}
+.batch-scope,.batch-verdict {width:100%;min-width:0}
+.batch-prose,.batch-source {overflow-wrap:anywhere; font-size:14px;line-height:1.55;min-width:0}
+.batch-prose :is(p,ol,ul,pre) {margin:.35em 0}
+.batch-prose :first-child {margin-top:0}
+.batch-prose :last-child {margin-bottom:0}
+.batch-prose code {background:var(--batch-slate-bg);padding:.1em .32em;border-radius:4px;font-size:.91em}
+.batch-prose pre,.batch-prose table {display:block;overflow:auto;max-width:100%}
+.batch-prose td,.batch-prose th {padding:6px;border-bottom:1px solid var(--color-line);text-align:left}
+.batch-source {white-space:pre-wrap}
+.batch-result {display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;padding:13px 0;border-bottom:1px solid var(--color-line)}
+.batch-result-id {align-self:start;color:var(--batch-blue);background:var(--batch-blue-bg);padding:3px 7px;font:600 12px/17px monospace;border-radius:5px}
+.batch-inspect summary {cursor:pointer;color:var(--batch-blue);font-size:13px;font-weight:600;padding:7px 0}
+.batch-inspect[open] > :not(summary) {padding:8px 12px;border-left:2px solid var(--batch-blue-border);margin:4px 0}
+.batch-notice,.batch-cautions,.batch-confirm,.batch-verdict {padding:14px 16px;border-radius:8px;border-left:3px solid var(--batch-amber);background:var(--batch-amber-bg);display:grid;gap:8px;overflow-wrap:anywhere}
+.batch-notice,.batch-verdict.is-failed {border-color:var(--batch-red);background:var(--batch-red-bg)}
+.batch-notice > strong {color:var(--batch-red)}
+.batch-notice .batch-prose,.batch-verdict .batch-prose {white-space:pre-line}
+.batch-confirm,.batch-verdict.is-pass {border-color:var(--batch-emerald);background:var(--batch-emerald-bg)}
+.batch-confirm p {margin:0;font-size:14px}
+.batch-confirm button {justify-self:end}
+.batch-assignments > div,.batch-recovery {display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:7px 0;font-size:13px;border-top:1px solid var(--color-line)}
+.batch-recovery {width:100%;justify-content:flex-start}
+.batch-modal-root .batch-controls-grid {grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.batch-modal-root .batch-select {min-height:36px;font-size:13px;max-width:100%}
+.batch-modal-root .batch-task-title {font-weight:600}
+.batch-modal-root .batch-task-badges {max-width:100%;flex-wrap:wrap}
+.batch-modal-root .batch-route-picker {max-width:100%;min-width:0}
+.batch-modal-root .batch-route-picker select {min-width:0;flex:1}
+@container (max-width: 570px) {
+  .batch-modal-root .batch-controls-grid {grid-template-columns:minmax(0,1fr)}
+  .batch-modal-root .batch-overview,.batch-modal-root .batch-plan-controls {padding:12px}
+  .batch-modal-root .batch-task-head {flex-direction:column;align-items:stretch}
+  .batch-modal-root .batch-task-title {flex:auto}
+  .batch-modal-root .batch-task-row {flex-direction:column}
+  .batch-modal-root .batch-task-label {flex:auto}
+}
+.batch-routing-note {display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:9px 2px;font-size:13px;color:var(--color-muted)}
+.batch-routing-note span {flex:1 1 220px}
+.batch-recovery button,.batch-routing-note button {white-space:normal}
+.batch-modal-root .batch-control-field select {font-size:14px;min-height:40px}
+.batch-verdict .batch-prose {max-height:38vh;overflow:auto}

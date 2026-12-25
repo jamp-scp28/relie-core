@@ -472,8 +472,11 @@
 .sg-status.is-live { color: var(--study-ice); }
 .sg-status.is-live::before { background: currentColor; box-shadow: 0 0 8px currentColor; }
 .sg-status.is-error { color: var(--study-coral); }
-.study-goals .sg-quota { flex: none; text-align: left; padding: 5px 8px; background: transparent; color: var(--study-muted); font: 11px/1.5 var(--font-mono); border: 0; cursor: pointer; }
-.sg-quota:hover { color: var(--study-ice); }
+.sg-foot {container-type:inline-size}
+.study-goals .sg-tools button[data-key="adaptive-dashboard"] {display:flex;align-items:center;justify-content:center;gap:5px;width:auto;min-width:30px;border-radius:6px;font-size:13px;margin-right:5px}
+@container (max-width: 225px) {
+  .sg-tools [data-key="adaptive-dashboard"] span {display:none}
+}
 .sg-tools { display: flex; gap: 0; margin-left: auto; }
 .study-goals .sg-tool[aria-pressed="true"] { color: var(--study-ice); }
 .study-goals .sg-tool:disabled { opacity: .3; cursor: default; }
@@ -1550,3 +1553,74 @@
 }
 /* The capsule hangs from the active summit: keep that peak still on hover so it never pokes into it. */
 .study-loopstage:has(.study-loopstop) .peak-active { transform: none !important; }
+
+/* Study sheets use the same type scale and separators as the goal reader. */
+.study-sheet :is(.batch-modal-root,.adaptive-dashboard,.review-artifact) {
+  font: 400 15px/1.55 "DM Sans",var(--font-sans);
+  color:var(--study-soft);
+}
+.study-sheet .modal-dialog:has(.batch-modal-root,.adaptive-dashboard) {width:min(950px,100%)}
+.study-sheet .batch-modal-root {gap:24px}
+.study-sheet .batch-modal-root :is(.batch-manifest,.batch-plan-controls,.batch-summary-card,.batch-wave,.batch-stack,.batch-repo-row,.batch-wave-head,.batch-stat,.batch-relaunch-controls) {
+  background:none; border:0; border-radius:0; padding:0; box-shadow:none;
+}
+.study-sheet .batch-modal-root :is(.batch-wave,.batch-plan-controls,.batch-summary-card) {border-top:1px solid var(--study-rule);padding-top:20px}
+.study-sheet .batch-modal-root :is(.batch-manifest-label,.batch-wave-title),
+.study-sheet .adaptive-dashboard .ad-panel-head h3 {
+  color:var(--study-ink);font:700 18px/1.35 "DM Sans",var(--font-sans);letter-spacing:-.025em;text-transform:none;
+}
+.study-sheet .batch-modal-root :is(.batch-badge,.batch-result-id,.batch-file-chip,.batch-repo-name,.batch-stat-value,.batch-stat-label,.batch-repo-branch),
+.study-sheet .adaptive-dashboard .ad-badge {
+  background:none; border:none; border-radius:0; padding:0; color:var(--study-muted);font:400 12px/1.5 "DM Mono",var(--font-mono);
+}
+.study-sheet .batch-modal-root :is(.batch-badge,.batch-result-id) {white-space:normal;overflow-wrap:anywhere}
+.study-sheet .batch-modal-root :is(.batch-badge--failed,.batch-badge--approval,.batch-badge--running)::before,
+.study-sheet :is(.batch-notice,.batch-verdict,.batch-legacy,.batch-cautions)>strong::before,
+.study-sheet .ad-table .is-low td:nth-child(5)::before {
+  content:""; display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--study-amber);margin-right:7px;vertical-align:middle;
+}
+.study-sheet .batch-modal-root .batch-badge--running::before {background:var(--study-ice)}
+.study-sheet .batch-modal-root :is(.batch-notice,.batch-verdict,.batch-confirm,.batch-cautions) {
+  background:none; border:0; border-radius:0; padding:10px 0; gap:12px;
+}
+.study-sheet .batch-modal-root :is(.batch-notice,.batch-verdict,.batch-confirm) {border-block:1px solid var(--study-rule);padding:16px 0}
+.study-sheet .batch-modal-root .batch-verdict.is-pass>strong::before {display:none}
+.study-sheet .batch-verdict summary {font-size:14px;cursor:pointer;color:var(--study-sub)}
+.study-sheet .batch-modal-root :is(.batch-notice,.batch-confirm,.batch-verdict)>strong {color:var(--study-ink);font-size:16px}
+.study-sheet .batch-modal-root .batch-result {gap:20px;padding:16px 0;border-color:var(--study-line)}
+.study-sheet .batch-result-id {margin-top:3px;min-width:28px}
+.study-sheet .batch-modal-root .batch-inspect summary {font:500 14px/1.5 "DM Sans",var(--font-sans);color:var(--study-sub);padding:10px 0}
+.study-sheet .batch-inspect[open]>:not(summary) {border-color:var(--study-rule);padding-inline:18px}
+.study-sheet .batch-modal-root :is(.batch-prose,.batch-source,.batch-task-title,.batch-recovery,.batch-legacy) {font-size:15px;line-height:1.6;color:var(--study-soft)}
+.study-sheet .batch-modal-root :is(.batch-legacy,.batch-routing-note,.batch-controls-hint,.batch-task-label,.batch-control-label) {font-size:13px;color:var(--study-muted);text-transform:none;letter-spacing:normal}
+.study-sheet .batch-modal-root .batch-task {padding:18px 0;gap:12px;border-color:var(--study-line);border-bottom-style:solid}
+.study-sheet .batch-modal-root .batch-stats {display:flex;gap:12px 24px;flex-wrap:wrap}
+.study-sheet .batch-modal-root .batch-stat {flex-direction:row;align-items:baseline;gap:8px;min-width:0}
+.study-sheet .batch-modal-root .batch-stat-value {color:var(--study-soft);overflow-wrap:anywhere}
+.study-sheet .batch-progress {height:2px}
+.study-sheet .batch-progress-fill {background:var(--study-muted)}
+.study-sheet .batch-progress[aria-valuenow="100"] {display:none}
+.study-sheet .batch-modal-root :is(.batch-select,.batch-toggle-group,.batch-route-picker,.batch-toggle-btn) {background-color:transparent;box-shadow:none;color:var(--study-soft);border-color:var(--study-rule)}
+.study-sheet .batch-modal-root .batch-toggle-btn.is-active {background:var(--study-hover);color:var(--study-ink)}
+.study-sheet .batch-modal-root select option {background:var(--study-panel);color:var(--study-ink)}
+.study-sheet .modal-dialog:has(.batch-modal-root) .modal-actions {background:var(--study-bg);border-top:1px solid var(--study-line);flex-wrap:wrap}
+.study-sheet .modal-dialog:has(.batch-modal-root) .modal-actions button:disabled {display:none}
+.study-sheet .modal-dialog:has(.batch-plan-controls) .modal-actions button:last-child:disabled {display:inline-flex}
+.study-sheet .batch-modal-root .batch-approval-btn {background:var(--study-ice);color:var(--study-bg);box-shadow:none}
+.study-sheet .adaptive-dashboard {gap:18px}
+.study-sheet .adaptive-dashboard .ad-panel {background:none;border:0;border-radius:0;padding:0 0 22px;overflow:auto}
+.study-sheet .adaptive-dashboard .ad-panel-head {flex-wrap:wrap}
+.study-sheet .adaptive-dashboard .ad-subsection {margin-top:24px;overflow-x:auto}
+.study-sheet .adaptive-dashboard .ad-subtitle {font:700 15px/1.5 "DM Sans",var(--font-sans);color:var(--study-ink);opacity:1;margin:0 0 10px}
+.study-sheet .adaptive-dashboard :is(.ad-meta,.ad-empty,.ad-field,.ad-input,.ad-select) {font-size:14px;line-height:1.5;color:var(--study-sub);opacity:1}
+.study-sheet .adaptive-dashboard :is(.ad-input,.ad-select) {background:var(--study-panel);border-color:var(--study-rule)}
+.study-sheet .adaptive-dashboard .ad-table :is(th,td) {font:400 14px/1.5 "DM Sans",var(--font-sans);padding:12px 10px 12px 0;color:var(--study-soft);border-color:var(--study-line)}
+.study-sheet .adaptive-dashboard .ad-table th {font-size:13px;color:var(--study-muted)}
+.study-sheet .adaptive-dashboard .ad-table td:nth-child(5) {font-weight:700;color:var(--study-ink)}
+.study-sheet .ad-advanced {border-top:1px solid var(--study-rule)}
+.study-sheet .ad-advanced summary {cursor:pointer;font-size:16px;font-weight:700;padding:18px 0}
+.study-root .review-artifact > header p {font:400 16px/1.55 "DM Sans",var(--font-sans)}
+.study-root .review-artifact > header p+p {margin-top:6px}
+.study-root .review-artifact :is(li,.review-evidence p)+:is(li,p) {margin-top:8px}
+.study-root :is(.review-artifact,.reply-progress) a {color:var(--study-ice);text-underline-offset:3px}
+.study-root .review-evidence pre {max-width:100%;overflow:auto}

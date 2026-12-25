@@ -2,6 +2,7 @@
  * Batch & Gate modals modeled after Aether's batch manifest / approval gate UI
  * (`code.html` lines 857-1014 and 1381-1415).
  */
+import { rich, notice, approval, reviewScope } from './batch-review.mjs';
 import { h } from '../lib/h.mjs';
 import { openModal } from './modal.mjs';
 
@@ -1147,7 +1148,7 @@ function renderTaskCard(
     h(
       'div',
       { class: 'batch-task-head' },
-      h('span', { class: 'batch-task-title' }, `${idPrefix}${title}`),
+      rich(idPrefix + title, 'batch-task-title', true),
       h(
         'div',
         { class: 'batch-task-badges' },
@@ -1189,7 +1190,7 @@ function renderTaskCard(
                 'div',
                 { class: 'batch-task-row' },
                 h('span', { class: 'batch-task-label' }, 'Outcome'),
-                h('span', { class: 'batch-task-value' }, outcome),
+                rich(outcome, 'batch-task-value'),
               )
             : null,
           verification
@@ -1197,7 +1198,7 @@ function renderTaskCard(
                 'div',
                 { class: 'batch-task-row' },
                 h('span', { class: 'batch-task-label' }, 'Verify'),
-                h('span', { class: 'batch-task-value' }, verification),
+                rich(verification, 'batch-task-value'),
               )
             : null,
           files.length > 0
@@ -1214,7 +1215,7 @@ function renderTaskCard(
             : null,
         )
       : null,
-    error ? h('div', { class: 'batch-task-error' }, error) : null,
+    error ? notice('Task failed', error) : null,
   );
 }
 
@@ -1291,6 +1292,8 @@ export function openBatchModal({
       relaunch: { engine: '', model: '' },
     };
 
+    const expanded = new Set(initialIsPlan ? ['risks'] : []);
+    const confirmation = h('div', { class: 'batch-confirm-slot' });
     const metaEl = h('div', { class: 'batch-modal-meta' });
     const manifestSlot = h('div', { class: 'batch-manifest-slot' });
     const controlsSlot = h('div', { class: 'batch-controls-slot' });
@@ -1298,8 +1301,8 @@ export function openBatchModal({
     const stackSlot = h('div', { class: 'batch-stack-slot' });
     const statusEl = h('div', { class: 'batch-status-note' });
     const wavesEl = h('div', { class: 'batch-waves' });
-    const errorEl = h('div', { class: 'modal-error' });
-    const bodyNode = h('div', { class: 'batch-modal-root' }, metaEl, manifestSlot, controlsSlot, summarySlot, stackSlot, statusEl, wavesEl, errorEl);
+    const errorEl = h('div', { class: 'batch-error-slot' });
+    const bodyNode = h('div', { class: 'batch-modal-root' }, errorEl, statusEl, metaEl, manifestSlot, controlsSlot, confirmation, summarySlot, stackSlot, wavesEl);
 
     const initialBadge = batchBadgeInfo(state.target, { isPlan: state.isPlan, approved: state.approved });
     const modal = openModalImpl({
@@ -1314,14 +1317,18 @@ export function openBatchModal({
     });
 
     const updateOverrides = (patch) => {
+      const active = doc.activeElement;
+      const name = active?.tagName === 'SELECT' ? active.name : null;
       state = {
         ...state,
+        confirming: false,
         overrides: {
           ...state.overrides,
           ...patch,
         },
       };
       renderView();
+      if (name) Array.from(bodyNode.querySelectorAll('select')).find(el=>el.name===name)?.focus({preventScroll:true});
     };
 
     const setBatchEngine = (nextEngine) => {
@@ -1399,7 +1406,7 @@ export function openBatchModal({
         const tasks = Array.isArray(t?.tasks) ? t.tasks : [];
         const catalog = editablePlan ? normalizeModelsCatalog(state.models, t) : null;
 
-        modal.setCategory?.(badge.category);
+        modal.setCategory?.(!isPlan && t.preflight?.acceptance ? 'Batch #' + t.id : badge.category);
         modal.setTitle?.(t?.title || (isPlan ? 'Batch Plan' : `Batch #${t?.id ?? ''}`));
         modal.setSubtitle?.(formatBatchSubtitle(t, isPlan, editablePlan ? state.overrides : null));
 
@@ -1422,8 +1429,22 @@ export function openBatchModal({
           busy: state.busy,
           onSelect: (root) => updateOverrides({ repoRoot: cleanStr(root) }),
         });
-        const repoBlocks = Boolean(repoInfo?.blocking);
-        const manifestItems = buildBatchManifest(t);
+        const scope = isPlan ? state.repoPreview?.review : t.preflight?.acceptance;
+        const repoBlocks = Boolean(repoInfo?.blocking || state.repoLoading || state.repoFailed || scope?.error);
+        const review = !isPlan && t.reviews?.filter(x => x.profile === 'acceptance').sort((a,b)=>a.id-b.id).at(-1);
+        const blocked = Boolean(!isPlan && scope && (review?.verdict !== 'pass' || review?.status !== 'completed'));
+        if (review) metaEl.appendChild(h('section', {class:['batch-verdict',review.verdict === 'needs_fix' ? 'is-failed' : review.verdict === 'pass' ? 'is-pass' : '']},
+          h('strong', null, 'Acceptance #' + review.id + ' · ' + (review.verdict || review.status).replaceAll('_',' ')),
+          review.summary ? h('details', {open: expanded.has('verdict'), onToggle:e=>e.target.open ? expanded.add('verdict') : expanded.delete('verdict')}, h('summary',null,'Review findings'), rich(review.summary)) : null));
+        if (blocked && t.status === 'completed') {
+          metaEl.appendChild(h('div', {class:'batch-recovery'},
+            h('strong', null, 'Passing acceptance required to land'),
+            review?.verdict === 'needs_fix' ? h('button', {class:'btn', disabled:state.busy, onClick:()=>void runAction('fix',{reviewId:review.id})}, 'Fix findings') : null,
+            h('button', {class:'btn', disabled:state.busy || review?.status === 'running', onClick:()=>void runAction('reviews',{profile:'acceptance'})}, 'Run acceptance')));
+        }
+        const legacy = !isPlan && scope && !scope.requirements?.length;
+        const recovered = legacy && scope.plan?.match(/<bullets[^>]*title="[^"]*Expected Result[^"]*"[^>]*>([\s\S]*?)<\/bullets>/i)?.[1];
+        const manifestItems = buildBatchManifest(legacy ? { expectedResult: recovered || '' } : t);
         const showApprovalRow = (isPlan || Boolean(t?.requiresApproval)) && !state.approved;
         const summary = summarizeBatch(t, { overrides: editablePlan ? state.overrides : null });
         if (manifestItems.length > 0 || showApprovalRow || summary.total > 0) {
@@ -1465,13 +1486,12 @@ export function openBatchModal({
                 ),
               ),
               repoRow,
-              manifestItems.length > 0
-                ? h(
-                    'ul',
-                    { class: 'batch-manifest-list' },
-                    ...manifestItems.map((item) => h('li', null, item)),
-                  )
-                : h('p', { class: 'batch-overview-empty' }, 'No batch-level expected result recorded — see each task’s outcome below.'),
+              editablePlan && state.repoFailed ? h('section', {class:'batch-notice',role:'alert'},
+                h('strong', null, 'Could not verify the launch target.'),
+                h('button', {type:'button',class:'btn',onClick:()=>{state.repoLoading=true;renderView();void loadRepoPreview();}}, 'Retry preview')) : null,
+              legacy ? h('p', {class:'batch-legacy'}, recovered ? 'From the original plan. This batch tracked no numbered requirements.' : 'No numbered requirements were tracked. Inspect the original plan below.') : null,
+              reviewScope(scope, manifestItems, expanded),
+              !manifestItems.length ? h('p', { class: 'batch-overview-empty' }, 'No expected results recorded. Check the task outcomes before continuing.') : null,
               summary.total > 0
                 ? h(
                     'div',
@@ -1496,31 +1516,6 @@ export function openBatchModal({
                     }),
                   )
                 : null,
-              showApprovalRow
-                ? h(
-                    'div',
-                    { class: 'batch-approval-row' },
-                    h(
-                      'span',
-                      { class: 'batch-approval-note' },
-                      'Human approval required to launch attached sessions',
-                      repoInfo?.name
-                        ? h('span', { class: 'batch-approval-repo' }, ` → branches ${repoInfo.name}${repoInfo.branch ? ` @ ${repoInfo.branch}` : ''}`)
-                        : null,
-                    ),
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        class: 'batch-approval-btn',
-                        disabled: state.busy || repoBlocks,
-                        onClick: () => void launch(),
-                      },
-                      h('span', { class: 'batch-approval-icon', 'aria-hidden': 'true' }, '✓'),
-                      'Approve & Launch Sessions',
-                    ),
-                  )
-                : null,
             ),
           );
         } else {
@@ -1540,6 +1535,12 @@ export function openBatchModal({
               onAutonomyChange: setAutonomy,
               onFinishChange: setFinish,
             }),
+            h('div', {class:'batch-routing-note'},
+              h('span',null, state.modelsFailed ? 'Model catalog unavailable. Only saved choices and defaults are shown.' :
+                'Defaults apply across waves. Individual task selections take priority.'),
+              state.modelsFailed ? h('button',{type:'button',class:'btn btn-small',onClick:()=>void loadModels()},'Retry models') : null,
+              Object.keys(state.overrides.taskOverrides).length ? h('button',{type:'button',class:'btn btn-small',disabled:state.busy,
+                onClick:()=>updateOverrides({taskOverrides:{}})},'Clear task overrides') : null),
           );
         } else if (!isPlan && (canPerformBatchAction(t, 'retry') || canPerformBatchAction(t, 'resolve'))) {
           if (!state.models && !state.modelsLoading && typeof fetchJson === 'function') {
@@ -1599,7 +1600,7 @@ export function openBatchModal({
           }
         }
         const latestReview = Array.isArray(t?.reviews) && t.reviews.length > 0 ? t.reviews[t.reviews.length - 1] : null;
-        if (latestReview) {
+        if (latestReview && latestReview !== review) {
           const verdict = latestReview.verdict ?? latestReview.status ?? 'pending';
           summaryRows.push(
             h(
@@ -1607,7 +1608,7 @@ export function openBatchModal({
               { class: 'batch-summary-line' },
               h('strong', null, `Review (${latestReview.profile ?? 'review'}):`),
               h('span', { class: 'batch-badge batch-badge--pending' }, String(verdict)),
-              latestReview.summary ? h('span', null, String(latestReview.summary)) : null,
+              latestReview.summary ? rich(latestReview.summary) : null,
             ),
           );
         }
@@ -1677,7 +1678,10 @@ export function openBatchModal({
         }
 
         statusEl.replaceChildren(...(state.statusMessage ? [doc.createTextNode(state.statusMessage)] : []));
-        errorEl.replaceChildren(...(state.error ? [doc.createTextNode(state.error)] : []));
+        errorEl.replaceChildren(...(state.error ? [notice(isPlan ? 'Launch blocked' : 'Action failed', state.error)] : []));
+        if (state.error) errorEl.scrollIntoView?.({block:'nearest'});
+        const confirming = editablePlan && state.confirming && !repoBlocks;
+        confirmation.replaceChildren(...(confirming ? [approval(buildLaunchPayload(t, state.overrides), repoInfo, () => void launch(), state.busy)] : []));
 
         const origIndexByTask = new Map(tasks.map((task, i) => [task, i]));
         const waves = groupTasksByWave(tasks);
@@ -1702,7 +1706,7 @@ export function openBatchModal({
                   'div',
                   { class: 'batch-wave-tasks' },
                   ...waveTasks.map((task, idx) =>
-                    renderTaskCard(task, idx, {
+                    renderTaskCard({ ...task, verification: task.verification || scope?.checks?.[origIndexByTask.get(task)]?.verification }, idx, {
                       origIdx: origIndexByTask.get(task) ?? idx,
                       isPlan,
                       editable: editablePlan,
@@ -1727,20 +1731,27 @@ export function openBatchModal({
           modal.setActions?.([
             closeBtn,
             {
-              label: state.busy ? 'Launching…' : 'Launch Plan',
+              label: state.busy ? 'Launching…' : confirming ? 'Edit plan settings' : 'Review launch',
               variant: 'primary',
               disabled: state.busy || repoBlocks || tasks.filter((x) => !isTaskSkipped(x)).length === 0,
-              onClick: () => void launch(),
+              onClick: () => {
+                state = { ...state, confirming: !confirming };
+                renderView();
+                const next = confirming ? controlsSlot : confirmation;
+                next.scrollIntoView?.({block:'center'});
+                next.firstElementChild?.focus?.({preventScroll:true});
+              },
             },
           ]);
         } else {
-          const canMerge = canPerformBatchAction(t, 'merge');
-          const canPr = canPerformBatchAction(t, 'pr');
+          const canMerge = !blocked && canPerformBatchAction(t, 'merge');
+          const canPr = !blocked && canPerformBatchAction(t, 'pr');
           const canResolve = canPerformBatchAction(t, 'resolve');
           const canCancel = canPerformBatchAction(t, 'cancel');
           const canRestack = canPerformBatchAction(t, 'restack');
           modal.setActions?.([
             closeBtn,
+            ...(scope ? [{ label:'Refresh', disabled:state.busy, onClick:()=>void refresh().catch(err=>{state.error=err.message;renderView();}) }] : []),
             {
               label: 'Resolve',
               disabled: state.busy || !canResolve,
@@ -1784,6 +1795,7 @@ export function openBatchModal({
         if (modal.isClosed()) return state.models;
         state = {
           ...state,
+          modelsFailed: false,
           models: res && typeof res === 'object' ? res : {},
           modelsLoading: false,
         };
@@ -1791,6 +1803,7 @@ export function openBatchModal({
         if (modal.isClosed()) return state.models;
         state = {
           ...state,
+          modelsFailed: true,
           modelsLoading: false,
         };
       }
@@ -1829,8 +1842,12 @@ export function openBatchModal({
     };
 
     const launch = async () => {
+      if (state.repoLoading || state.repoFailed || !state.confirming || state.approved || state.repoPreview?.review?.error) return null;
       if (state.busy || modal.isClosed()) return null;
       const payload = buildLaunchPayload(state.target, state.overrides);
+      const review = state.repoPreview?.review;
+      if (review?.planTurnId != null) payload.planTurnId = review.planTurnId;
+      if (!payload.repoRoot && state.repoPreview?.repoRoot) payload.repoRoot = state.repoPreview.repoRoot;
       state = { ...state, busy: true, error: null };
       renderView();
       try {
@@ -1884,6 +1901,8 @@ export function openBatchModal({
       if (state.busy || modal.isClosed() || state.target?.id == null) return null;
       const id = encodeURIComponent(state.target.id);
       const endpointByAction = {
+        reviews: '/api/batches/' + id + '/reviews',
+        fix: '/api/batches/' + id + '/fix',
         merge: `/api/batches/${id}/merge`,
         pr: `/api/batches/${id}/pr`,
         cancel: `/api/batches/${id}/cancel`,
@@ -1923,7 +1942,7 @@ export function openBatchModal({
         } else if (action === 'restack') {
           msg = 'Stack updated';
         } else {
-          msg = `Batch ${action} completed`;
+          msg = action === 'reviews' ? 'Acceptance review requested' : action === 'fix' ? 'Corrections queued' : `Batch ${action} completed`;
         }
         const on = body?.engine ? ` on ${body.engine}` : '';
         if (action === 'retry') {

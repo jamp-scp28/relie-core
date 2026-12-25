@@ -433,21 +433,22 @@ describe('openBatchModal', () => {
     for (const t of plan.tasks) assert.doesNotMatch(overviewText, new RegExp(String(t.title).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
     assert.match(overviewText, /2 planned/);
     assert.match(text, /Build batch modal component/);
-    assert.match(text, /Human approval required to launch attached sessions/);
-    assert.match(text, /Approve & Launch Sessions/);
     assert.match(text, /Approve Batch/);
     assert.match(text, /Wave 1/);
     assert.match(text, /Wave 2/);
-    assert.match(text, /Batch & gate modals render cleanly/);
+    assert.match(text, /Batch &amp; gate modals render cleanly/);
     assert.match(text, /node --test test\/web-batch-modal\.test\.mjs/);
 
     await modal.ready;
-    assert.match(collectText(modal.dialog), /branches relie-core @ main/);
+    assert.match(collectText(modal.dialog), /relie-core.*main/);
     assert.match(collectText(modal.dialog), /from plan/);
 
+    assert.equal(findAll(modal.dialog, n => hasClass(n, 'batch-approval-btn')).length, 0);
+    findButton(modal.actionsEl, 'Review launch').listeners.click[0]();
+    assert.equal(calls.length, 0);
     const approveBtn = findAll(modal.dialog, (n) => hasClass(n, 'batch-approval-btn'))[0];
     assert.ok(approveBtn, 'Approve & Launch Sessions button should exist');
-    assert.ok(findButton(modal.actionsEl, 'Launch Plan'), 'Launch Plan action should exist');
+    assert.ok(findButton(modal.actionsEl, 'Edit plan settings'));
 
     approveBtn.listeners.click[0]();
     await flush();
@@ -457,7 +458,7 @@ describe('openBatchModal', () => {
     assert.equal(calls[0].path, '/api/batches');
     assert.equal(calls[0].body.goalId, 12);
     assert.deepEqual(calls[0].body.proposalIdsToConsume, [51, 52]);
-    assert.equal(calls[0].body.repoRoot, undefined, 'a plan-resolved repo is not pinned unless the user picks one');
+    assert.equal(calls[0].body.repoRoot, 'C:/repos/relie-core', 'launch must use the previewed repository');
     assert.equal(calls[0].body.tasks.length, 2);
     assert.deepEqual(actionsLog, [{ name: 'launch', id: 44 }]);
 
@@ -638,6 +639,7 @@ describe('openBatchModal', () => {
       doc,
       fetchJson: async (path) => {
         fetched.push(path);
+        if (path === '/api/batches/preview-repo') return { candidates: [], name: 'relie-core' };
         if (path === '/api/models') {
           return {
             claude: [
@@ -744,7 +746,8 @@ describe('openBatchModal', () => {
     assert.match(collectText(modal.header), /PR finish/);
 
     // Submit plan and verify POST /api/batches payload carries all overrides.
-    findButton(modal.actionsEl, 'Launch Plan').listeners.click[0]();
+    findButton(modal.actionsEl, 'Review launch').listeners.click[0]();
+    findAll(modal.dialog, n => hasClass(n, 'batch-approval-btn'))[0].listeners.click[0]();
     await flush();
 
     assert.equal(posts.length, 1);
@@ -818,7 +821,8 @@ describe('openBatchModal', () => {
     assert.equal(findToggle('finish', 'pr').getAttribute('aria-pressed'), 'false');
     assert.match(collectText(modal.header), /Stacked PRs/);
 
-    findButton(modal.actionsEl, 'Launch Plan').listeners.click[0]();
+    findButton(modal.actionsEl, 'Review launch').listeners.click[0]();
+    findAll(modal.dialog, n => hasClass(n, 'batch-approval-btn'))[0].listeners.click[0]();
     await flush();
     assert.equal(posts[0].path, '/api/batches');
     assert.equal(posts[0].body.finish, 'stack');
@@ -1068,8 +1072,8 @@ describe('batch modal target repository', () => {
       },
     });
     await modal.ready;
-    assert.equal(findButton(modal.actionsEl, 'Launch Plan').disabled, true);
-    assert.equal(findAll(modal.dialog, (n) => hasClass(n, 'batch-approval-btn'))[0].disabled, true);
+    assert.equal(findButton(modal.actionsEl, 'Review launch').disabled, true);
+    assert.equal(findAll(modal.dialog, (n) => hasClass(n, 'batch-approval-btn')).length, 0);
     assert.match(collectText(modal.dialog), /Guessed among 2 repos/);
 
     const sel = findAll(modal.dialog, (n) => hasClass(n, 'batch-repo-select'))[0];
@@ -1077,16 +1081,17 @@ describe('batch modal target repository', () => {
     sel.value = 'C:/repos/relie-core';
     sel.listeners.change[0]({ target: sel });
 
-    assert.equal(findButton(modal.actionsEl, 'Launch Plan').disabled, false);
-    assert.match(collectText(modal.dialog), /branches relie-core @ main/);
-    findButton(modal.actionsEl, 'Launch Plan').listeners.click[0]();
+    assert.equal(findButton(modal.actionsEl, 'Review launch').disabled, false);
+    assert.match(collectText(modal.dialog), /relie-core.*main/);
+    findButton(modal.actionsEl, 'Review launch').listeners.click[0]();
+    findAll(modal.dialog, n => hasClass(n, 'batch-approval-btn'))[0].listeners.click[0]();
     await flush();
     assert.equal(posts[0].path, '/api/batches');
     assert.equal(posts[0].body.repoRoot, 'C:/repos/relie-core');
     modal.close();
   });
 
-  it('still allows launch when the preview endpoint is unavailable', async () => {
+  it('blocks launch and offers retry when the preview endpoint is unavailable', async () => {
     const doc = createMockDocument();
     const modal = openBatchModal({
       plan: plan(),
@@ -1098,8 +1103,8 @@ describe('batch modal target repository', () => {
       call: async () => ({ id: 6 }),
     });
     await modal.ready;
-    assert.equal(findButton(modal.actionsEl, 'Launch Plan').disabled, false);
-    assert.match(collectText(modal.dialog), /detected at launch/);
+    assert.equal(findButton(modal.actionsEl, 'Review launch').disabled, true);
+    assert.match(collectText(modal.dialog), /Retry preview/);
     modal.close();
   });
 
@@ -1142,4 +1147,35 @@ describe('batch modal target repository', () => {
     assert.deepEqual(calls.at(-1), { path: '/api/batches/87/resolve', body: { engine: 'claude' } });
     modal.close();
   });
+});
+
+it('keeps invalid drafts inspectable and prevents approval', async () => {
+  const doc = createMockDocument();
+  const modal = openBatchModal({
+    doc, plan: {title:'Test', expectedResult:'- [R1] **Inspect** apps', tasks:[{title:'Display'}]},
+    call: async () => ({candidates:[], review:{error:'Unmapped [U7]', request:'[U7] All engines', plan:'<risks>Missing transport</risks>'}}),
+  });
+  await modal.ready;
+  const text = collectText(modal.dialog);
+  assert.match(text, /Unmapped \[U7\]/);
+  assert.match(text, /All engines/);
+  assert.match(text, /Missing transport/);
+  assert.match(text, /<strong>Inspect<\/strong>/);
+  assert.equal(findButton(modal.actionsEl, 'Review launch').disabled,true);
+  modal.close();
+});
+
+it('shows failed evidence and runs a fresh acceptance review in place', async () => {
+  const doc = createMockDocument();
+  const sent = [];
+  const batch = { id:33,status:'completed',preflight:{acceptance:{requirements:['[R1]']}},
+    reviews:[{id:7,profile:'acceptance',verdict:'needs_fix',status:'completed',summary:'[R1] FAIL - missing live evidence'}],
+    tasks:[{title:'Inspect',status:'done'}] };
+  const modal = openBatchModal({doc,batch,call:async (path,body)=>{sent.push([path,body]);return {batch};}});
+  assert.match(collectText(modal.dialog), /missing live evidence/);
+  assert.equal(findButton(modal.actionsEl,'Merge').disabled,true);
+  findButton(modal.dialog,'Run acceptance').listeners.click[0]();
+  await flush();
+  assert.deepEqual(sent, [['/api/batches/33/reviews',{profile:'acceptance'}]]);
+  modal.close();
 });

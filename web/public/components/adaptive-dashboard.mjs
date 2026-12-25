@@ -73,7 +73,7 @@ function renderQuotaSection(quota, { onClearCooldown }) {
 
   return h('section', { class: 'ad-panel', dataset: { section: 'quota' } },
     h('div', { class: 'ad-panel-head' },
-      h('h3', null, 'Resource Intelligence'),
+      h('h3', null, 'Provider usage'),
       h('span', { class: 'ad-meta' }, `Reserve: ${reservePct}% · Freshness: ${staleMin}m`)),
     renderWindowTable('Subscription Quotas', sub, 'ad-scope-subscription'),
     renderWindowTable('Context Windows', ctx, 'ad-scope-context'),
@@ -302,8 +302,8 @@ export function openAdaptiveDashboard({
 
   const modal = openModalImpl({
     category: 'ADAPTIVE BRAIN',
-    title: 'Adaptive Routing & Resource Dashboard',
-    subtitle: 'Quotas, learned route posteriors, agent hierarchy, and recovery checkpoints',
+    title: 'Usage and limits',
+    subtitle: 'Remaining capacity by provider and account',
     doc,
     onClose: () => {
       closed = true;
@@ -324,6 +324,7 @@ export function openAdaptiveDashboard({
     throw new Error('HTTP client unavailable');
   };
 
+  let advanced = false;
   const render = () => {
     if (closed) return;
     if (!overview && !error) {
@@ -355,6 +356,8 @@ export function openAdaptiveDashboard({
             }, 'POST');
           },
         }),
+        h('details', {class:'ad-advanced', open:advanced, onToggle: e=>{advanced=e.target.open;}},
+          h('summary', null, 'Routing, agents and recovery'),
         renderPolicySection(overview.policy, overview.routes, overview.totalAttempts, {
           busy,
           onSavePolicy: async (patch) => {
@@ -375,7 +378,7 @@ export function openAdaptiveDashboard({
             }, 'POST');
           },
         }),
-        renderCheckpointsSection(overview.checkpoints),
+        renderCheckpointsSection(overview.checkpoints)),
       );
     }
     modal.setBody(h('div', { class: 'adaptive-dashboard' }, ...children));

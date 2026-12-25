@@ -905,7 +905,7 @@ describe('app/worker loop batches', () => {
       addTurn(db, {
         session: 's-plan',
         role: 'assistant',
-        text: '| Wave | Task | Owned Files | Expected Outcome | Verification |\n|---|---|---|---|---|\n| 1 | Build a.mjs | `a.mjs` | a | node --test |',
+        text: '## Expected Result\n- [R1] Build a.mjs\n| Wave | Task | Owned Files | Expected Outcome | Verification |\n|---|---|---|---|---|\n| 1 | Build a.mjs | `a.mjs` | [R1] Build a | node --test |',
       });
       seedSteps(db, { sessionId: 's-plan', steps: ['[W1] Build a.mjs'] });
 
@@ -916,7 +916,7 @@ describe('app/worker loop batches', () => {
         once: true,
         runner: makeFakeRunner({ delayMs: 5, onSend({id, prompt}) {
           if (prompt.startsWith('Review batch')) addTurn(db, {session:id, role:'assistant',
-            text:'[T1] PASS - observed expected a.mjs output\nRESULT: APPROVE'});
+            text:'[R1] PASS - observed expected a.mjs output\n[T1] PASS - observed expected a.mjs output\nRESULT: APPROVE'});
         }}),
         whenIdleOpts: { pollMs: 5, settleMs: 15 },
         stdout: { write: (s) => logs.push(s) },

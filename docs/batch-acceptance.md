@@ -13,10 +13,23 @@ Batch 95 launched eight tasks. Parsing returned five of eight rows. The prompt v
 
 ## Implemented behavior
 
-- Use one wave row per next step. Each row needs an expected outcome and verification. Put requirement IDs such as [R1] in the Expected Result bullets, task outcomes and next steps. Older tables without IDs use task evidence only.
+- Use one wave row per next step. Each row needs an expected outcome and verification. Put requirement IDs such as [R1] in the Expected Result bullets, task outcomes and next steps. Plans without numbered requirements must be revised before launch. Use exactly one `## Expected Result` or `<bullets title="Expected Result">` section. The runner rejects duplicate sections, draft objectives that differ from the source plan, and explicit target goals that differ from the launch goal.
 - The runner reads the source plan again at launch and stores the request, plan, outcomes and checks in preflight_json. The task extra_context contains its outcome, verification, goal and source request. A partial selection with a different row count must be replanned before launch.
 - Planned automatic batches get a fresh review session in the integration checkout. The reviewer receives the original request, full plan and worker summaries. The branch must be clean and unchanged during review. Each requirement ID and task ID needs its own PASS line with an observation, followed by a passing RESULT. This validates the format. The reviewer remains responsible for the truth of the observations and semantic completeness.
-- Explicit NEEDS_FIX allows one automatic corrective wave, then another review. Missing evidence, failed review or repeated rejection stops automatic landing. Review details are stored with the batch. Manual landing and standalone tasks without source plans retain their previous behavior.
+- Explicit NEEDS_FIX allows one automatic corrective wave, then another review. Missing evidence, failed review or repeated rejection stops automatic landing. Review details are stored with the batch. Manual and automatic landing both require a passing acceptance review for a planned batch. A changed integration commit needs fresh review. Legacy reviews without a recorded commit need to run again. The old override flag cannot bypass this gate. Standalone tasks without plans keep their previous behavior.
+
+## Following a request across turns
+
+The planner receives prior user turns in this session with stable IDs and the structured questions preceding answers. Workers and reviewers can receive that text across engines. Start a new session for unrelated or sensitive work.
+
+For example, suppose [U11] requests three working engines and [U13] rejects launching a native helper. Preserve both decisions in the same plan.
+
+- [R1] [U11] Each of the three engines completes the same live interaction.
+- [R2] [U13] Relie starts no native helper.
+
+If the proposed architecture cannot satisfy both, ask for a decision before emitting tasks. A disabled engine fails R1. For an unrelated turn, include a separate line such as `[U14] UNRELATED - earlier request concerned a separate billing page`. Every earlier turn needs a mapping or an explanation. The reviewer must supply evidence for each source ID, citing its mapped requirement IDs or justifying UNRELATED, plus separate requirement and task evidence. These checks enforce traceability. The reviewer still has to judge whether the evidence is accurate.
+
+Replaying batch 100 recovers seven original turns and R1 through R7. The launch fails without mappings. The parser ignores the later heading about fixing Expected Result parsing.
 
 ## Validation
 

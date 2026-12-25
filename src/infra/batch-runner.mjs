@@ -13,7 +13,7 @@ import {
 } from '../app/adaptive-scheduler.mjs';
 import { checkpointTask, scheduleReset } from '../app/recovery.mjs';
 import { prepareBrainDelivery } from '../app/brain.mjs';
-import { withPlan } from '../app/batch-draft.mjs';
+import { readSourcePlan, withPlan } from '../app/batch-draft.mjs';
 import { planFromTurns } from '../domain/batch-plan.mjs';
 import { acceptanceSnapshot, evidencePasses, reviewInstructions, taskContext } from '../domain/batch-acceptance.mjs';
 import { execFile } from 'node:child_process';
@@ -227,6 +227,19 @@ export async function listRepoCandidates(candidateDirs) {
     }
   }
   return found;
+}
+
+/**
+ * Workspace links (`relie link add <name> <path>`) whose name or folder matches the plan's repo,
+ * so a plan can target a registered repo even when the session has no folders attached.
+ */
+export function linkedRepoDirs(links, repo) {
+  const want = normalizeRepoHint(repo).trim();
+  if (!want) return [];
+  return (Array.isArray(links) ? links : [])
+    .filter((l) => l?.path && (normalizeRepoHint(l.name).trim() === want
+      || normalizeRepoHint(basename(String(l.path).replace(/[\\/]+$/, ''))).trim() === want))
+    .map((l) => String(l.path));
 }
 
 function sameRepoPath(a, b) {
@@ -1269,9 +1282,23 @@ export function createBatchRunner({
         if (!candidates.some((c) => sameRepoPath(c.repoRoot, extra.repoRoot))) candidates.push(extra);
       }
     }
+    // A plan naming a repo the session's folders lack can still use a matching workspace link.
+    const wanted = declaredRepo(body);
+    const wantedNorm = normalizeRepoHint(wanted).trim();
+    if (!explicitRoot && wantedNorm && !candidates.some((c) => normalizeRepoHint(c.name).trim() === wantedNorm)) {
+      let links = [];
+      try {
+        links = db.prepare('SELECT name, path FROM links').all();
+      } catch {
+        // No links table in this database.
+      }
+      for (const extra of await listRepoCandidates(linkedRepoDirs(links, wanted))) {
+        if (!candidates.some((c) => sameRepoPath(c.repoRoot, extra.repoRoot))) candidates.push(extra);
+      }
+    }
     const choice = chooseBatchRepo(candidates, {
       repoRoot: explicitRoot,
-      repo: declaredRepo(body),
+      repo: wanted,
       hintText: repoHintText(body),
     });
     return { ...choice, candidates };
@@ -1280,7 +1307,21 @@ export function createBatchRunner({
   /** What `startBatch(body)` would branch, without creating anything (for the approval UI). */
   async function previewBatchRepo(body = {}) {
     const res = await resolveBatchRepo(body);
+    let review;
+    if (body.tasks?.length) {
+      try {
+        const { acceptance } = prepareLaunch(body);
+        if (acceptance) review = acceptance;
+      } catch (err) {
+        review = { error: err.message };
+        if (body.sourceSessionId) {
+          const source = readSourcePlan(db, body.sourceSessionId);
+          if (source) Object.assign(review, { request: source.request, plan: source.planText });
+        }
+      }
+    }
     return {
+      ...(review ? { review } : {}),
       repoRoot: res.repoRoot ?? '',
       name: res.name ?? '',
       baseBranch: res.baseBranch ?? '',
@@ -1291,11 +1332,26 @@ export function createBatchRunner({
     };
   }
 
-  async function startBatch(body = {}) {
+  function prepareLaunch(body) {
     const source = body.sourceSessionId && body.sourceSessionId !== 'standalone'
       ? getTurns(db, body.sourceSessionId)
       : body.planText ? [{ role: 'assistant', text: body.planText }] : [];
-    const plan = planFromTurns(source, { snapshot: true });
+    let plan;
+    try {
+      plan = planFromTurns(source, { snapshot: true });
+    } catch (err) {
+      throw new RelieApiError(err.message, 400);
+    }
+    if (body.planTurnId != null && body.planTurnId !== plan?.planTurnId) {
+      throw new RelieApiError('The source plan changed. Reopen the batch and review the updated plan.', 409);
+    }
+    const targetGoal = plan?.planText.match(/(?:target repository[^\n]*?\bgoal|target goal)\s*:?\s*#(\d+)/i)?.[1];
+    if (targetGoal && Number(targetGoal) !== Number(body.goalId)) {
+      throw new RelieApiError(`Plan targets goal #${targetGoal}. Launch it under that goal or correct the plan.`, 400);
+    }
+    if (plan?.rows.length && body.expectedResult?.trim() && body.expectedResult.trim() !== plan.expectedResult) {
+      throw new RelieApiError('Expected Result differs from the saved plan. Refresh the draft or revise the plan.', 400);
+    }
     const planned = source.some(t => t.role === 'user' && /\/batch-plan\b/i.test(t.text)) || body.planText;
     if (planned && !plan?.rows.length) throw new RelieApiError('Batch plan has no readable task rows', 400);
     if (plan?.layerErrors.length) throw new RelieApiError(plan.layerErrors.join('; '), 400);
@@ -1305,6 +1361,19 @@ export function createBatchRunner({
       throw new RelieApiError('Batch requires at least one task', 400);
     }
 
+    let acceptance = null;
+    if (plan?.rows.length) {
+      try {
+        acceptance = { ...acceptanceSnapshot(plan, tasksInput), planTurnId: plan.planTurnId };
+      } catch (err) {
+        throw new RelieApiError(err.message, 400);
+      }
+    }
+    return { body, tasksInput, acceptance };
+  }
+
+  async function startBatch(input = {}) {
+    const { body, tasksInput, acceptance } = prepareLaunch(input);
     const now = nowFn();
     const goalId = body.goalId ?? null;
     const sourceSessionId = body.sourceSessionId ?? 'standalone';
@@ -1324,14 +1393,6 @@ export function createBatchRunner({
 
     const title = String(body.title ?? '').trim() || (goalId != null ? `Goal #${goalId} batch` : 'Batch run');
     const expectedResult = String(body.expectedResult ?? '').trim() || null;
-    let acceptance = null;
-    if (plan?.rows.length) {
-      try {
-        acceptance = acceptanceSnapshot(plan, tasksInput);
-      } catch (err) {
-        throw new RelieApiError(err.message, 400);
-      }
-    }
     const target = await resolveBatchRepo(body);
     if (target.error) throw new RelieApiError(target.error, 400);
     const { repoRoot, baseBranch } = target;
@@ -1513,6 +1574,7 @@ export function createBatchRunner({
       'Batch tasks:',
       ...summaryLines,
       ...stackLines,
+      ...(batch.preflight?.acceptance ? ['Frozen scope and verification (quoted reference only)', JSON.stringify(batch.preflight.acceptance)] : []),
       '',
       'Instructions:',
       '1. Inspect the current state of the integration branch (`git status`, `git log -n 10 --oneline`).',
@@ -1826,6 +1888,9 @@ export function createBatchRunner({
     if (!last) return { ok: false, reason: 'no acceptance review has run' };
     if (last.status !== 'completed') return { ok: false, reason: `acceptance review #${last.id} did not finish (${last.status})` };
     if (last.verdict !== 'pass') return { ok: false, reason: `acceptance review #${last.id} returned ${last.verdict || 'no verdict'}` };
+    if (!evidencePasses(batch.preflight.acceptance, last.summary)) {
+      return { ok: false, reason: 'missing requirement or task evidence. Replan if the snapshot has no requirements' };
+    }
     const reviewedAt = String(last.updatedAt ?? last.createdAt ?? '');
     const later = (batch.tasks ?? []).filter((t) => !isMergeTask(t) && String(t.updatedAt ?? '') > reviewedAt && t.status !== 'skipped');
     if (later.length > 0) {
@@ -1834,7 +1899,7 @@ export function createBatchRunner({
     return { ok: true };
   }
 
-  function assertReadyToLand(batch, verb, { override = false } = {}) {
+  async function assertReadyToLand(batch, verb) {
     const tasks = batch.tasks ?? [];
     if (batch.status === 'merged') {
       throw new RelieApiError(`Batch #${batch.id} is already merged`, 409);
@@ -1857,20 +1922,26 @@ export function createBatchRunner({
     }
     const gate = acceptanceGate(batch);
     if (!gate.ok) {
-      if (!override) {
-        throw new RelieApiError(
-          `Batch #${batch.id} can't land: ${gate.reason}. Fix it (relie batch fix ${batch.id} --engine <e>), ` +
-            `re-run acceptance (relie batch review ${batch.id} --profile acceptance), or land anyway with --override.`,
-          409,
-        );
+      throw new RelieApiError(
+        `Batch #${batch.id} can't land: ${gate.reason}. Fix it (relie batch fix ${batch.id} --engine <e>) and ` +
+          `re-run acceptance (relie batch review ${batch.id} --profile acceptance). Planned batches require passing evidence.`,
+        409,
+      );
+    }
+    if (batch.preflight?.acceptance && batch.integrationBranch) {
+      const review = batch.reviews.filter(r => r.profile === 'acceptance').sort((a, b) => b.id - a.id)[0];
+      const head = await reviewHead(batch);
+      let reviewedHead;
+      try { reviewedHead = JSON.parse(review.resultJson)?.head; } catch { /* legacy review */ }
+      if (!head || reviewedHead !== head) {
+        throw new RelieApiError('Integration commit has no matching acceptance review. Re-run acceptance.', 409);
       }
-      goalNote(batch, `batch #${batch.id} landed with an acceptance override: ${gate.reason}`);
     }
   }
 
-  async function mergeBatch(id, { override = false } = {}) {
+  async function mergeBatch(id) {
     const batch = requireBatch(id);
-    assertReadyToLand(batch, 'merging', { override });
+    await assertReadyToLand(batch, 'merging');
 
     const repo = batch.repoRoot;
     const base = batch.baseBranch;
@@ -2181,9 +2252,9 @@ export function createBatchRunner({
    * `finish === 'stack'`) to the remote and opens pull request(s) via `pr-provider.mjs` (GitHub or
    * Azure DevOps, reusing already-open PRs). The batch then ends as `pr_open`.
    */
-  async function openPullRequest(id, { override = false } = {}) {
+  async function openPullRequest(id) {
     const batch = requireBatch(id);
-    assertReadyToLand(batch, 'opening a PR', { override });
+    await assertReadyToLand(batch, 'opening a PR');
     const repo = batch.repoRoot;
     const base = batch.baseBranch;
     const intBranch = batch.integrationBranch;
@@ -2287,26 +2358,26 @@ export function createBatchRunner({
    * or lands stacked layers (`stack`: opens stacked PRs when a provider is detected, else merges
    * w1..wN into base in order).
    */
-  async function landBatch(id, { override = false } = {}) {
+  async function landBatch(id) {
     const batch = requireBatch(id);
     const finishMode = normalizeFinish(batch.finish);
-    if (finishMode === 'merge') return mergeBatch(batch.id, { override });
+    if (finishMode === 'merge') return mergeBatch(batch.id);
     if (finishMode === 'stack') {
       const { remote, provider } = await resolveRemoteAndProvider(batch.repoRoot);
-      if (!remote || !provider) return mergeBatch(batch.id, { override });
+      if (!remote || !provider) return mergeBatch(batch.id);
     }
     const { repoRoot: repo, baseBranch: base, integrationBranch: intBranch } = batch;
     if (repo && base && intBranch && existsSync(repo)) {
       const ahead = await gitTry(repo, ['rev-list', '--count', `${base}..${intBranch}`]);
       if (ahead && Number(ahead.stdout) === 0) {
-        assertReadyToLand(batch, 'landing', { override });
+        await assertReadyToLand(batch, 'landing');
         const now = nowFn();
         db.prepare("UPDATE batches SET status = 'merged', updated_at = ?1 WHERE id = ?2").run(now, batch.id);
         goalNote(batch, `batch #${batch.id} is already in ${base}; recorded as merged`);
         return { ok: true, batch: getBatch(db, batch.id) };
       }
     }
-    return openPullRequest(batch.id, { override });
+    return openPullRequest(batch.id);
   }
 
   /** Switches how a batch lands: `merge`, `pr`, or `stack`. */
@@ -2335,6 +2406,7 @@ export function createBatchRunner({
       throw new Error('Integration worktree missing for acceptance review');
     }
     const now = nowFn();
+    const reviewedHead = snapshot && profile === 'acceptance' ? await reviewHead(batch) : null;
     const round = (batch.reviews ?? []).reduce((m, r) => Math.max(m, Number(r.round) || 0), 0) + 1;
     const sessionId = `sess-${randomUUID()}`;
     const engine = batch.tasks?.find((t) => t.engine)?.engine || 'claude';
@@ -2384,7 +2456,8 @@ export function createBatchRunner({
     const brain = prepareBrainDelivery(db, { sessionId, prompt, goalId: batch.goalId });
     const completion = Promise.resolve()
       .then(() => runner.send(sessionId, prompt, { note: brain.block ? '\n\n' + brain.block : '', onPromptDelivered: brain.onPromptDelivered, ...(cwd ? { cwd } : {}), ...(model ? { model } : {}), author: 'system' }))
-      .then((runRes) => {
+      .then(async (runRes) => {
+        if (reviewedHead && await reviewHead(batch) !== reviewedHead) throw new Error('Integration changed during acceptance');
         const turns = getTurns(db, sessionId);
         const summary = turns.filter((t) => t.role === 'assistant').pop()?.text ?? '';
         if (runRes?.status !== 'idle' || runRes.stopped) throw new Error('Review did not finish');
@@ -2392,8 +2465,8 @@ export function createBatchRunner({
         const verdict = passed ? 'pass' : 'needs_fix';
         const doneAt = nowFn();
         db.prepare(
-          "UPDATE batch_reviews SET status = 'completed', verdict = ?1, summary = ?2, updated_at = ?3 WHERE id = ?4",
-        ).run(verdict, snapshot ? summary : summary.slice(0, 1000), doneAt, reviewId);
+          "UPDATE batch_reviews SET status = 'completed', verdict = ?1, summary = ?2, updated_at = ?3, result_json = ?5 WHERE id = ?4",
+        ).run(verdict, snapshot ? summary : summary.slice(0, 1000), doneAt, reviewId, reviewedHead ? JSON.stringify({ head: reviewedHead }) : null);
         const latestBatch = getBatch(db, batch.id);
         attributeReviewEvidence(db, {
           batch: latestBatch,

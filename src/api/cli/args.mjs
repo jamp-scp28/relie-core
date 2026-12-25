@@ -47,7 +47,7 @@ Commands:
   batch auto <id> on|off                 Switch a batch between auto (resolves and lands itself) and manual
   batch finish <id> merge|pr|stack       Choose how a batch lands: merge into base, push + open one PR, or open stacked PRs per wave
   batch restack <id>                     Rebase and update stacked wave branches / PRs
-  batch merge|pr|cancel <id> [--override] Merge, open a PR for, or cancel a batch (--override lands despite a failed acceptance review)
+  batch merge|pr|cancel <id> Merge, open a PR for, or cancel a batch (planned batches require passing acceptance)
   batch resolve <id> [--engine <e>] [--model <id>]
                                          Launch a resolver for failed/conflicted tasks (optionally on another engine)
   batch retry <id> [--engine <e>] [--model <id>] [--tasks <id,id>]

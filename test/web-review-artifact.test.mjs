@@ -145,3 +145,15 @@ test('semantic change, metric and compact bullet blocks', () => {
   const bullets = { kind: 'bullets', target_id: 'facts', items: ['a', 'b', 'c', 'd', 'e'] };
   assert.equal(all(renderReviewArtifact({ ...artifact, blocks: [bullets] }), 'li').length, 4);
 });
+
+test('sectioned replies format emphasis, safe links and code without enabling raw HTML', () => {
+  const root = renderReviewArtifact({
+    id:'demo',rev:1,thesis:'**Verified** [preview](C:/work/test.png)',
+    blocks:[{kind:'bullets',items:['**Results** with `code`','<script>bad</script> [unsafe](javascript:alert(1))']}],
+  });
+  const html = all(root,'span').map(n => n.innerHTML).join('');
+  assert.match(html, /<strong>Verified<\/strong>/);
+  assert.match(html, /href="file:\/\/\/C:\/work\/test.png"/);
+  assert.match(html, /<strong>Results<\/strong> with <code>code<\/code>/);
+  assert.doesNotMatch(html, /<script>|javascript:/);
+});
