@@ -13,6 +13,7 @@
  * - POST   /api/adaptive/agents/:id/reassign
  * - GET    /api/adaptive/checkpoints
  * - POST   /api/adaptive/checkpoints/:id/reconcile
+ * - POST   /api/adaptive/suggestions/:id/relabel
  */
 import { refreshProviderUsage } from '../../src/infra/provider-usage.mjs';
 import {
@@ -31,6 +32,12 @@ import {
   listDueCheckpoints,
 } from '../../src/infra/db/checkpoints.mjs';
 import { listSessions } from '../../src/infra/db/sessions.mjs';
+import {
+  listSuggestionOutcomes,
+  relabelSuggestionOutcome,
+  suggestionStats,
+  SUGGESTION_OUTCOMES,
+} from '../../src/infra/db/suggestions.mjs';
 import {
   getReadinessMap,
   listPersistedCooldowns,
@@ -248,6 +255,15 @@ function readCheckpointsPayload(db, { limit = 50, nowMs = Date.now() } = {}) {
   return { checkpoints, dueCount: due.length };
 }
 
+const VALID_SUGGESTION_RELABELS = new Set(SUGGESTION_OUTCOMES);
+
+function readSuggestionsPayload(db, { limit = 20 } = {}) {
+  return {
+    stats: safe(() => suggestionStats(db), null),
+    outcomes: safe(() => listSuggestionOutcomes(db, { limit }), []),
+  };
+}
+
 function sanitizeLimitsSettings(workspace) {
   const adaptive = safe(() => readAdaptiveSettings(workspace), null);
   const budget = safe(() => readBudgetSettings(workspace), null);
@@ -297,6 +313,7 @@ export function readAdaptiveSummary(db, supervisor = null) {
     activeCooldowns: cooldowns.length,
     waitingCheckpoints: Number(waitingCheckpoints) || 0,
     activeAgents,
+    suggestionStats: safe(() => suggestionStats(db), null),
   };
 }
 
@@ -370,6 +387,7 @@ export const ADAPTIVE_ROUTES = [
         quota: readUsagePayload(db),
         agents: readAgentsPayload(db, supervisor),
         checkpoints: readCheckpointsPayload(db),
+        suggestions: readSuggestionsPayload(db, { limit: 20 }),
         limits: sanitizeLimitsSettings(workspace),
       };
     },
@@ -562,6 +580,49 @@ export const ADAPTIVE_ROUTES = [
         evidence: payload.evidence ?? null,
       });
       return { ok: true, ...result };
+    },
+  ],
+  [
+    'POST',
+    /^\/api\/adaptive\/suggestions\/([^/]+)\/relabel$/,
+    ({ db, body }, [id]) => {
+      requireDb(db);
+      const outcomeId = parsePositiveInt(id, 'suggestion outcome');
+      const payload = normalizeBody(body);
+      if (!Object.prototype.hasOwnProperty.call(payload, 'relabel')) {
+        throw httpError(400, 'relabel is required');
+      }
+      let nextRelabel = null;
+      if (payload.relabel !== null) {
+        if (typeof payload.relabel !== 'string') {
+          throw httpError(
+            400,
+            `Invalid relabel: expected null or one of ${SUGGESTION_OUTCOMES.join(', ')}`,
+          );
+        }
+        const trimmed = payload.relabel.trim().toLowerCase();
+        if (trimmed) {
+          if (!VALID_SUGGESTION_RELABELS.has(trimmed)) {
+            throw httpError(
+              400,
+              `Invalid relabel "${payload.relabel}": expected one of ${SUGGESTION_OUTCOMES.join(', ')}`,
+            );
+          }
+          nextRelabel = trimmed;
+        }
+      }
+      if (!tableExists(db, 'brain_suggestion_outcomes')) {
+        throw httpError(404, `Suggestion outcome ${outcomeId} not found`);
+      }
+      const updated = relabelSuggestionOutcome(db, outcomeId, nextRelabel);
+      if (!updated) {
+        throw httpError(404, `Suggestion outcome ${outcomeId} not found`);
+      }
+      return {
+        ok: true,
+        outcome: updated,
+        stats: suggestionStats(db),
+      };
     },
   ],
 ];

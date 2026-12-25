@@ -5,6 +5,7 @@
  * Displays:
  *  - Resource consumption (subscription vs context quotas separately, pools, accounts, cooldowns, readiness)
  *  - Adaptive learning policy & budget controls (enable/disable, strictBudget, maxCostUsd, maxTokens, route posteriors)
+ *  - Suggestion outcome follow rate and one-click manual relabels
  *  - Routing decision explanations
  *  - Agent hierarchy tree with next-turn effort, manual reassignment, and cascading cancel
  *  - Recovery checkpoints & uncertain-action indicators
@@ -184,6 +185,90 @@ function renderPolicySection(policy, routes, totalAttempts, { onSavePolicy, busy
                   h('td', null, fmtUsd(r.avgCostUsd))))))));
 }
 
+const RELABEL_CHOICES = Object.freeze([
+  { value: 'accepted', label: 'Accepted' },
+  { value: 'redirect', label: 'Redirect' },
+  { value: 'changed_mind', label: 'Changed mind' },
+]);
+
+function renderSuggestionsSection(suggestions, { onRelabel, busy } = {}) {
+  const stats = suggestions?.stats ?? null;
+  const outcomes = Array.isArray(suggestions?.outcomes) ? suggestions.outcomes.slice(0, 20) : [];
+  const followRateText = stats ? pct(stats.followRate) : '—';
+  const followed = stats?.followed ?? 0;
+  const eligible = stats?.eligible ?? 0;
+  const neutral = stats?.neutral ?? 0;
+  const shown = stats?.shown ?? outcomes.length;
+  const metaParts = [`Follow rate: ${followRateText}`];
+  if (stats) {
+    metaParts.push(`${followed}/${eligible} eligible`);
+    if (neutral > 0) metaParts.push(`${neutral} neutral`);
+    metaParts.push(`${shown} shown`);
+  }
+
+  return h('section', { class: 'ad-panel', dataset: { section: 'suggestions' } },
+    h('div', { class: 'ad-panel-head' },
+      h('h3', null, 'Suggestions'),
+      h('span', { class: 'ad-meta', dataset: { role: 'suggestion-follow-rate' } }, metaParts.join(' · '))),
+    stats
+      ? h('div', { class: 'ad-suggestion-stats' },
+          h('div', { class: 'ad-suggestion-rate' },
+            h('span', { class: 'ad-meta' }, 'Follow rate'),
+            h('strong', null, followRateText)),
+          h('span', { class: 'ad-badge ad-status-accepted' }, `accepted: ${stats.accepted ?? 0}`),
+          h('span', { class: 'ad-badge ad-status-answered_in_chat' }, `chat: ${stats.answeredInChat ?? 0}`),
+          h('span', { class: 'ad-badge ad-status-other_choice' }, `other: ${stats.otherChoice ?? 0}`),
+          h('span', { class: 'ad-badge ad-status-redirect' }, `redirect: ${stats.redirect ?? 0}`),
+          h('span', { class: 'ad-badge ad-status-changed_mind' }, `changed_mind: ${stats.changedMind ?? 0}`),
+          h('span', { class: 'ad-badge ad-status-unclear' }, `unclear: ${stats.unclear ?? 0}`),
+          stats.relabeled > 0
+            ? h('span', { class: 'ad-meta' }, `${stats.relabeled} relabeled`)
+            : null)
+      : null,
+    outcomes.length === 0
+      ? h('p', { class: 'ad-empty' }, 'No suggestion outcomes recorded yet.')
+      : h('table', { class: 'ad-table ad-suggestions-table' },
+          h('thead', null,
+            h('tr', null,
+              h('th', null, 'Session / Goal'),
+              h('th', null, 'Review'),
+              h('th', null, 'Outcome'),
+              h('th', null, 'Relabel'),
+              h('th', null, 'Time'))),
+          h('tbody', null,
+            ...outcomes.map((row) => {
+              const effective = row.effectiveOutcome || row.relabel || row.outcome || 'unclear';
+              const isRelabeled = row.relabel !== null && row.relabel !== undefined && row.relabel !== '';
+              return h('tr', { dataset: { outcomeId: String(row.id) } },
+                h('td', null, row.goalId != null ? `${row.sessionId} · #${row.goalId}` : String(row.sessionId || '—')),
+                h('td', { title: row.option || undefined }, `${row.artifactId || '—'} r${row.rev ?? '—'}`),
+                h('td', null,
+                  h('span', { class: ['ad-badge', `ad-status-${effective}`], dataset: { role: 'effective-outcome' } }, effective),
+                  isRelabeled && row.outcome && row.outcome !== effective
+                    ? h('span', { class: 'ad-meta ad-relabel-origin' }, ` (was ${row.outcome})`)
+                    : null),
+                h('td', null,
+                  h('div', { class: 'ad-relabel-actions' },
+                    ...RELABEL_CHOICES.map((choice) => {
+                      const active = row.relabel === choice.value;
+                      return h('button', {
+                        type: 'button',
+                        class: ['btn', 'btn-small', 'ad-relabel-btn', active && 'is-active'],
+                        disabled: busy || active,
+                        'aria-pressed': active ? 'true' : 'false',
+                        'aria-label': `Relabel outcome ${row.id} as ${choice.value}`,
+                        dataset: {
+                          action: 'relabel-suggestion',
+                          outcomeId: String(row.id),
+                          relabel: choice.value,
+                        },
+                        onClick: () => onRelabel?.(row, choice.value),
+                      }, choice.label);
+                    }))),
+                h('td', null, fmtTime(row.createdAt)));
+            }))));
+}
+
 function renderDecisionsSection(decisions) {
   const list = Array.isArray(decisions) ? decisions : [];
   return h('section', { class: 'ad-panel', dataset: { section: 'decisions' } },
@@ -303,7 +388,7 @@ export function openAdaptiveDashboard({
   const modal = openModalImpl({
     category: 'ADAPTIVE BRAIN',
     title: 'Adaptive Routing & Resource Dashboard',
-    subtitle: 'Quotas, learned route posteriors, agent hierarchy, and recovery checkpoints',
+    subtitle: 'Quotas, learned route posteriors, suggestions, agent hierarchy, and recovery checkpoints',
     doc,
     onClose: () => {
       closed = true;
@@ -359,6 +444,14 @@ export function openAdaptiveDashboard({
           busy,
           onSavePolicy: async (patch) => {
             await mutate('/api/adaptive/policy', patch, 'PATCH');
+          },
+        }),
+        renderSuggestionsSection(overview.suggestions, {
+          busy,
+          onRelabel: async (row, relabel) => {
+            await mutate(`/api/adaptive/suggestions/${encodeURIComponent(row.id)}/relabel`, {
+              relabel,
+            }, 'POST');
           },
         }),
         renderDecisionsSection(overview.decisions),

@@ -187,3 +187,64 @@
   flex-wrap: wrap;
   gap: 6px;
 }
+
+.ad-suggestion-stats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.ad-suggestion-rate {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
+  background: var(--surface-1, rgba(15, 23, 42, 0.55));
+}
+
+.ad-suggestion-rate strong {
+  font-size: 0.95rem;
+}
+
+.ad-status-accepted,
+.ad-status-answered_in_chat {
+  border-color: rgba(34, 197, 94, 0.45);
+  color: #86efac;
+}
+
+.ad-status-other_choice {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fcd34d;
+}
+
+.ad-status-redirect {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+.ad-status-changed_mind,
+.ad-status-unclear {
+  border-color: rgba(148, 163, 184, 0.35);
+  color: inherit;
+  opacity: 0.85;
+}
+
+.ad-relabel-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ad-relabel-btn.is-active {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(56, 189, 248, 0.18);
+  opacity: 1;
+}
+
+.ad-relabel-origin {
+  font-size: 0.72rem;
+}
