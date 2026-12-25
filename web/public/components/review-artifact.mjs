@@ -1,4 +1,5 @@
 import { h } from '../lib/h.mjs';
+import { renderDiagramSvg } from '../lib/diagram-svg.mjs';
 import { openReviewInspector } from './review-inspector.mjs';
 
 function renderDetail(result) {
@@ -51,20 +52,35 @@ function comparison(block, inspect) {
       }))));
 }
 
-function visual(block, inspect) {
+function syncDiagramTargets(node, drafts) {
+  if (!node || typeof node !== 'object') return;
+  const targetId = node.dataset?.targetId ?? node.getAttribute?.('data-target-id');
+  const commentable = node.getAttribute?.('data-commentable') === 'true' || node['data-commentable'] === 'true';
+  if (targetId && commentable) {
+    const noted = String(drafts.has(targetId));
+    if (node.dataset) node.dataset.noted = noted;
+    node.setAttribute?.('data-noted', noted);
+    node.setAttribute?.('aria-expanded', 'false');
+  }
+  const kids = node.childNodes?.length ? node.childNodes : node.children ?? [];
+  for (const child of kids) syncDiagramTargets(child, drafts);
+}
+
+function diagram(block, onInspect, drafts) {
+  const svg = renderDiagramSvg(block, onInspect ? { inspect: onInspect } : undefined);
+  if (!onInspect) return svg;
+  if (drafts) syncDiagramTargets(svg, drafts);
+  return h('div', { class: 'diagram-wrap' },
+    svg,
+    h('span', { class: 'diagram-comment-badge', 'aria-hidden': 'true' }, 'Comment'));
+}
+
+function visual(block, inspect, onInspect, drafts) {
   switch (block.kind) {
     case 'comparison': return comparison(block, inspect);
-    case 'flow': {
-      if (block.edges?.length) {
-        const labels = new Map(block.nodes.map(node => [node.target_id, node.label]));
-        return h('ul', { class: 'review-graph' }, block.nodes.map(node =>
-          h('li', null, inspect(node, node.label),
-            block.edges.filter(edge => edge.from === node.target_id).map(edge =>
-              h('span', null, ' → ', edge.label && edge.label + ': ', labels.get(edge.to))))));
-      }
-      return h('ol', { class: 'review-flow' }, block.nodes.map(node =>
-        h('li', null, inspect(node, node.label))));
-    }
+    case 'flow':
+    case 'sequence':
+      return diagram(block, onInspect, drafts);
     case 'diff':
       return h('div', { class: 'review-diff' },
         h('del', null, '− ', block.before), h('ins', null, '+ ', block.after));
@@ -82,7 +98,8 @@ function bullets(items) {
 
 /** Render one visual block without inspection targets (used while a sectioned reply streams). */
 export function renderReviewBlock(block) {
-  return visual(block, (_target, content) => content) ?? null;
+  if (!block) return null;
+  return visual(block, (_target, content) => content, null, null) ?? null;
 }
 
 /**
@@ -94,26 +111,32 @@ export function renderReviewArtifact(artifact, { loadDetail, notes = artifact.no
   const drafts = new Map(notes.map(note => [note.target_id, note.text]));
   const host = h('div');
   let active;
+  function openInspector(target, trigger) {
+    const { target_id, label = target.text ?? target.path } = target;
+    if (!target_id) return;
+    active?.setAttribute('aria-expanded', 'false');
+    active = trigger;
+    openReviewInspector({
+      container: host, trigger, target: { ...target, label }, note: drafts.get(target_id),
+      onNote(note) {
+        const hasNote = Boolean(note.text.trim());
+        if (hasNote) drafts.set(target_id, note.text);
+        else drafts.delete(target_id);
+        const noted = String(hasNote);
+        if (trigger?.dataset) trigger.dataset.noted = noted;
+        trigger?.setAttribute?.('data-noted', noted);
+        onNote?.(note);
+        onNotesChange?.(Array.from(drafts, ([id, text]) => ({ target_id: id, text })));
+      },
+    });
+  }
   function inspect(target, content) {
     const { target_id, label = target.text ?? target.path } = target;
     if (!target_id) return content;
     const button = h('button', {
       type: 'button', class: 'review-target', dataset: { targetId: target_id },
-      'aria-label': 'Inspect ' + label, 'aria-expanded': 'false',
-      onClick() {
-        active?.setAttribute('aria-expanded', 'false');
-        active = button;
-        openReviewInspector({
-          container: host, trigger: button, target: { ...target, label }, note: drafts.get(target_id),
-          onNote(note) {
-            if (note.text.trim()) drafts.set(target_id, note.text);
-            else drafts.delete(target_id);
-            button.dataset.noted = String(drafts.has(target_id));
-            onNote?.(note);
-            onNotesChange?.(Array.from(drafts, ([target_id, text]) => ({ target_id, text })));
-          },
-        });
-      },
+      title: 'Comment', 'aria-label': 'Inspect ' + label, 'aria-expanded': 'false',
+      onClick: () => openInspector({ ...target, label }, button),
     }, content);
     button.dataset.noted = String(drafts.has(target_id));
     return button;
@@ -122,9 +145,10 @@ export function renderReviewArtifact(artifact, { loadDetail, notes = artifact.no
   return h('article', { class: 'review-artifact', dataset: { artifactId: artifact.id, rev: artifact.rev } },
     h('header', null, h('small', null, artifact.provenance ?? artifact.id, ' · r', artifact.rev),
       h('p', null, artifact.thesis)),
+    h('p', { class: 'review-hint' }, 'Click any item to comment'),
     artifact.blocks.slice(0, 2).map(block => {
       const label = block.title ?? block.kind;
-      return h('figure', null, h('figcaption', null, inspect({ ...block, label }, label)), visual(block, inspect));
+      return h('figure', null, h('figcaption', null, inspect({ ...block, label }, label)), visual(block, inspect, openInspector, drafts));
     }),
     (artifact.risks ?? []).map(risk => h('aside', { class: 'review-risk' },
       h('strong', risk.severity), inspect(risk, risk.text), risk.requires_consent && h('b', 'Consent required'))),
