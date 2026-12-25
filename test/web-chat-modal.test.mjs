@@ -1063,6 +1063,45 @@ describe('web/public/components/chat-modal.mjs — openChatModal', () => {
       }
     });
   });
+
+  it('shows awaited subagents, keeps the composer usable and Stop waiting drops the results', async () => {
+    await withMockDocument(async (doc) => {
+      const requests = [];
+      const expiresAt = Date.now() + 100000;
+      let delegates = [
+        { id: 'c1', title: 'Review port fix', state: 'done', earlier: false, expiresAt },
+        { id: 'c2', title: 'Search docs', state: 'working', earlier: false, expiresAt },
+      ];
+      const fetchJson = async (url, init = {}) => {
+        requests.push({ url, method: init.method ?? 'GET' });
+        if (url === '/api/sessions/s-del') {
+          return { session: { id: 's-del', title: 'Coordinator', status: 'idle', delegates }, turns: [], activity: {}, approvals: [] };
+        }
+        return {};
+      };
+      let modal;
+      try {
+        modal = openChatModal({ sessionId: 's-del', fetchJson, doc });
+        await modal.ready;
+        const text = textOf(modal.elements.delegates);
+        assert.match(text, /Waiting on 2 subagents · 1\/2 done · 1:4\d left/);
+        assert.match(text, /You can keep typing/);
+        assert.deepEqual(
+          findAll(modal.elements.delegates, (n) => hasClass(n, 'chat-modal-agent-chip')).map(textOf),
+          ['✓ Review port fix', '… Search docs'],
+        );
+        assert.equal(modal.elements.input.disabled, false);
+
+        delegates = [];
+        modal.elements.delegatesStopBtn.click();
+        await new Promise((r) => setTimeout(r, 15));
+        assert.ok(requests.some((r) => r.url === '/api/sessions/s-del/delegates/cancel' && r.method === 'POST'));
+        assert.equal(modal.elements.delegates.childNodes.length, 0);
+      } finally {
+        modal?.close();
+      }
+    });
+  });
 });
 
 describe('web/public/components/chat-modal.mjs — background commands', () => {

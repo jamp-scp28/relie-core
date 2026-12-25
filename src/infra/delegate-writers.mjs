@@ -75,10 +75,11 @@ export async function launchWriters(db,api) {
     try {
       if (db.prepare("SELECT status FROM sessions WHERE id=?").get(w.parent)?.status === 'closed') throw new Error('Parent closed');
       if (!api?.isStandalone) throw new Error('Writer needs a standalone Relie Web runner');
-      if (w.waiting !== 'waiting' || requestTurn(db,w.parent) !== w.request || Date.now() >= w.expires) throw new Error('Request expired or cancelled');
+      // A newer user message does not cancel the assignment; only cancel, stop waiting or expiry do.
+      if (w.waiting !== 'waiting' || Date.now() >= w.expires) throw new Error('Request expired or cancelled');
       await git(w.repo,'worktree','add','-b',w.branch,w.checkout,w.base);
-      if (!db.prepare("SELECT 1 FROM delegate_returns WHERE child=? AND state='waiting'").get(w.child)
-          || requestTurn(db,w.parent) !== w.request) throw new Error('Request superseded');
+      if (!db.prepare("SELECT 1 FROM delegate_returns WHERE child=? AND state='waiting'").get(w.child))
+        throw new Error('Request cancelled');
       const prompt = w.prompt + '\nWork only in the current isolated checkout. Edit only ' + w.owned +
         '. Run relevant checks and report evidence. Leave Git operations to Relie. End with RESULT: READY only if checks passed and work is complete.';
       await api.sendMessage(w.child,prompt,{ author:'agent',queue:false });

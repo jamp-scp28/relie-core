@@ -79,6 +79,9 @@ test('two isolated writers integrate sequentially and leave dirty base untouched
   assert.equal(sent[2].id,'p');
   assert.ok(sent[2].opts.dirs.includes(a.integration));
   assert.equal(awaitingDelegates(db,'p'),false);
+  // If the results wait in the queue behind a user turn, the refresh at run time keeps the checkout.
+  assert.match(sent[2].prompt,/^Inspect the integration checkout.*\nResults for request \d+\.\n/s);
+  assert.ok(sent[2].opts.refreshQueuedTurn().dirs.includes(a.integration));
   for(const [worker,file] of [[a,'file.txt'],[b,'second file.txt']]) {
     assert.equal(writerFor(db,worker.id).state,'integrated',sent[2].prompt);
     assert.equal(readFileSync(join(a.integration,file),'utf8'),'updated\n');
@@ -216,4 +219,13 @@ test('cancellation before dispatch prevents launch',async t=>{
   cancelReturns(db,'p');
   await launchWriters(db,api);
   assert.equal(sent.length,0);
+});
+
+test('a user message before dispatch does not cancel the writer',async t=>{
+  const {db,api,assign,sent}=await setup(t);
+  const writer=await assign('file.txt');
+  addTurn(db,{session:'p',role:'user',text:'Something else meanwhile'});
+  await launchWriters(db,api);
+  assert.deepEqual(sent.map(s=>s.id),[writer.id]);
+  assert.equal(writerFor(db,writer.id).state,'working');
 });

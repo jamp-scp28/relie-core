@@ -1557,15 +1557,18 @@ export function createStandaloneApi({
           // ignore
         }
       }
-      const opts = { dirs: resolved.dirs, author: resolvedAuthor };
+      // Integration checkouts are looked up once, at send time: by the time a queued message runs
+      // its returns are already 'delivered', so the queued refresh must keep these dirs.
+      let targets = [];
       if (resolvedAuthor === 'agent' && db.prepare("SELECT 1 FROM sqlite_master WHERE name='delegate_writers'").get()) {
-        const targets = db.prepare(`SELECT DISTINCT w.integration FROM delegate_writers w
+        targets = db.prepare(`SELECT DISTINCT w.integration FROM delegate_writers w
           JOIN delegate_returns d ON d.child=w.child
-          WHERE d.parent=? AND d.state='sending' AND w.state='integrated'`).all(id);
-        opts.dirs = [...new Set([...opts.dirs, ...targets.map(row => row.integration)])];
+          WHERE d.parent=? AND d.state='sending' AND w.state='integrated'`).all(id).map(row => row.integration);
       }
+      const withTargets = (r) => ({ ...r, dirs: [...new Set([...(r.dirs ?? []), ...targets])] });
+      const opts = { dirs: withTargets(resolved).dirs, author: resolvedAuthor };
       if (queue != null) opts.queue = queue;
-      opts.refreshQueuedTurn = prepareMessage;
+      opts.refreshQueuedTurn = () => withTargets(prepareMessage());
       opts.onPromptDelivered = resolved.onPromptDelivered;
       if (resolved.note) opts.note = resolved.note;
       dispatchTurn(id, prompt, opts);

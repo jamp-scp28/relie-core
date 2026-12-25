@@ -523,6 +523,22 @@ export function openChatModal({
     );
     const agentsBarEl = h('div', { class: 'chat-modal-agents-bar' }, agentsSpinnerEl, agentsLabelEl, agentsListEl, agentsStopBtn);
     const agentsEl = h('div', { class: 'chat-modal-agents' });
+    // Subagents this session asked to hear back from. Typing stays allowed: results arrive after your turn.
+    const delegatesLabelEl = h('span', { class: 'chat-modal-agents-label' });
+    const delegatesListEl = h('div', { class: 'chat-modal-agents-list' });
+    const delegatesHintEl = h('span', { class: 'chat-modal-delegates-hint' });
+    const delegatesStopBtn = h(
+      'button',
+      { type: 'button', class: 'btn chat-modal-agents-stop', title: 'Drop the pending results. Running subagents keep going; writers that have not started are cancelled.', onClick: () => void stopWaiting() },
+      'Stop waiting',
+    );
+    const delegatesBarEl = h(
+      'div',
+      { class: 'chat-modal-agents-bar chat-modal-delegates-bar' },
+      delegatesLabelEl, delegatesListEl, delegatesHintEl, delegatesStopBtn,
+    );
+    const delegatesEl = h('div', { class: 'chat-modal-agents chat-modal-delegates' });
+    let lastDelegatesSig = '';
 
     const queueEl = h('div', { class: 'chat-modal-queue' });
     const approvalsEl = h('div', { class: 'chat-modal-approvals' });
@@ -712,7 +728,7 @@ export function openChatModal({
     const usageLine = h('div', { class: 'chat-usage', hidden: true });
     const composerEl = h('div', { class: 'chat-modal-composer' }, completionsEl, replyRow, usageLine);
 
-    const bodyNode = h('div', { class: 'chat-modal-root' }, transcriptEl, activityEl, agentsEl, queueEl, approvalsEl, errorEl, pauseBarEl, composerEl);
+    const bodyNode = h('div', { class: 'chat-modal-root' }, transcriptEl, activityEl, agentsEl, delegatesEl, queueEl, approvalsEl, errorEl, pauseBarEl, composerEl);
 
     // Focus mode and the drawer rewrap the same thread without a data refresh.
     // Follow the last line only if the reader was already there before the resize.
@@ -819,6 +835,36 @@ export function openChatModal({
       if (agentsEl.childNodes?.[0] !== agentsBarEl) {
         mount(agentsEl, agentsBarEl);
       }
+    };
+
+    const renderDelegates = () => {
+      const list = Array.isArray(state.session?.delegates) ? state.session.delegates : [];
+      if (!list.length) {
+        if (delegatesEl.childNodes?.length) delegatesEl.replaceChildren?.();
+        lastDelegatesSig = '';
+        return;
+      }
+      const done = list.filter((d) => d.state && d.state !== 'working').length;
+      const left = Math.max(0, Math.max(...list.map((d) => Number(d.expiresAt) || 0)) - Date.now());
+      const secs = Math.ceil(left / 1000);
+      const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+      const label = `Waiting on ${list.length === 1 ? '1 subagent' : `${list.length} subagents`}` +
+        (done ? ` · ${done}/${list.length} done` : '') + ` · ${clock} left`;
+      const chips = list.map((d) => {
+        const mark = d.state === 'done' ? '✓' : d.state === 'failed' || d.state === 'cancelled' ? '✗' : '…';
+        return `${mark} ${String(d.title || d.id).trim()}`;
+      });
+      const hint = isRunning(state.session?.status)
+        ? 'Results arrive after the current turn.'
+        : 'You can keep typing. Results arrive after your turn.';
+      const sig = JSON.stringify([label, chips, hint]);
+      if (sig !== lastDelegatesSig) {
+        lastDelegatesSig = sig;
+        delegatesLabelEl.replaceChildren?.(doc.createTextNode(label));
+        delegatesListEl.replaceChildren?.(...chips.map((c) => h('span', { class: 'chat-modal-agent-chip' }, c)));
+        delegatesHintEl.replaceChildren?.(doc.createTextNode(hint));
+      }
+      if (delegatesEl.childNodes?.[0] !== delegatesBarEl) mount(delegatesEl, delegatesBarEl);
     };
 
     const renderActivity = (precomputedModel = null) => {
@@ -1119,6 +1165,7 @@ export function openChatModal({
         }
 
         renderActivity(liveModel);
+        renderDelegates();
 
         const queueSig = Array.isArray(queue) && queue.length > 0 ? JSON.stringify(queue) : '';
         if (queueSig !== lastQueueSig) {
@@ -1385,6 +1432,17 @@ export function openChatModal({
       }
     };
 
+    const stopWaiting = async () => {
+      if (modal.isClosed()) return;
+      try {
+        await fetchJson(`/api/sessions/${encodeURIComponent(sessionId)}/delegates/cancel`, { method: 'POST', body: '{}' });
+        await refresh({ force: true });
+      } catch (err) {
+        state = { ...state, error: err?.message ?? String(err) };
+        renderView();
+      }
+    };
+
     const answer = async (approval, allow, always = false) => {
       if (modal.isClosed()) return;
       try {
@@ -1507,12 +1565,15 @@ export function openChatModal({
       send,
       stop,
       stopAgents,
+      stopWaiting,
       answer,
       setPauseContext,
       elements: {
         transcript: transcriptEl,
         activity: activityEl,
         agents: agentsEl,
+        delegates: delegatesEl,
+        delegatesStopBtn,
         activityLogs: activityLogsEl,
         activityToggleBtn,
         queue: queueEl,

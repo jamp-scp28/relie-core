@@ -4,13 +4,13 @@ import { createStandaloneApi } from '../src/infra/standalone-api.mjs';
 import { createFixture } from './fixtures/schema.mjs';
 import { createSession, addTurn } from '../src/infra/db/sessions.mjs';
 import { addGoal } from '../src/infra/db/goals.mjs';
-import { awaitChild, cancelReturns, deliverReturns, requestTurn } from '../src/app/delegate-results.mjs';
+import { awaitChild, cancelReturns, deliverReturns, pendingDelegates, requestTurn, stopWaiting } from '../src/app/delegate-results.mjs';
 import { dispatchCommand } from '../src/api/cli/commands.mjs';
 import { parseCliArgs } from '../src/api/cli/args.mjs';
 import { runWeb } from '../web/server/index.mjs';
 import { loadGoalDetail } from '../web/server/goal-routes.mjs';
 import { makeKit, readPalette } from '../web/public/components/study/svg.mjs';
-import { recordSessionOrigin } from '../src/infra/db/provenance.mjs';
+import { ensureProvenanceSchema, recordSessionOrigin, recordTurnAuthor } from '../src/infra/db/provenance.mjs';
 import { batchView, mapView } from '../web/public/components/study/views.mjs';
 import { goalMap } from '../web/public/lib/study-model.mjs';
 
@@ -153,14 +153,69 @@ test('siblings return together, failed and timed out work is identified',async t
   assert.match(messages[0][1],/failed.*timeout/s);
 });
 
-for (const reason of ['cancel','new request']) test(reason + ' prevents stale resume',async t => {
+for (const [name, drop] of [['cancel', db => cancelReturns(db,'p')], ['stop waiting', db => stopWaiting(db,'p')],
+  ['closed parent', db => db.exec("UPDATE sessions SET status='closed' WHERE id='p'")]]) test(name + ' prevents resume',async t => {
   const {db,api,request,child,messages} = setup(t);
   child('a');
   awaitChild(db,'p',request,'a',0);
-  if (reason === 'cancel') cancelReturns(db,'p');
-  else addTurn(db,{session:'p',role:'user',text:'Different request'});
+  drop(db);
   await deliverReturns(db,api,300000);
   assert.equal(messages.length,0);
+});
+
+test('a message sent while waiting keeps the results and delivers them after that turn',async t => {
+  const {db,api,request,child,messages} = setup(t);
+  for (const id of ['a','b']) { child(id); awaitChild(db,'p',request,id); }
+  db.exec("UPDATE sessions SET status='running' WHERE id='b'");
+  addTurn(db,{session:'a',role:'assistant',text:'review ok'});
+  // The strip shows both children while the parent is parked.
+  assert.deepEqual(pendingDelegates(db,'p').map(d => [d.id,d.state,d.earlier]),[['a','done',false],['b','working',false]]);
+  addTurn(db,{session:'p',role:'user',text:'Also check the docs'});
+  db.exec("UPDATE sessions SET status='running' WHERE id='p'");
+  assert.equal(pendingDelegates(db,'p')[0].earlier,true);
+  addTurn(db,{session:'b',role:'assistant',text:'search done'});
+  db.exec("UPDATE sessions SET status='idle' WHERE id='b'");
+  await deliverReturns(db,api);
+  assert.equal(messages.length,0,'never interrupts the running turn');
+  db.exec("UPDATE sessions SET status='idle' WHERE id='p'");
+  await deliverReturns(db,api);
+  assert.equal(messages.length,1,'siblings still arrive together');
+  assert.match(messages[0][1],/^Continue the original request/);
+  assert.match(messages[0][1],/earlier request/);
+  assert.match(messages[0][1],/review ok.*search done/s);
+  assert.deepEqual(pendingDelegates(db,'p'),[]);
+});
+
+test('Relie-authored turns never make results look earlier, and the message names its request',async t => {
+  const {db,api,request,child,messages} = setup(t);
+  child('a'); awaitChild(db,'p',request,'a');
+  ensureProvenanceSchema(db);
+  addTurn(db,{session:'p',role:'user',text:'Review required nudge'});
+  recordTurnAuthor(db,{turnId:requestTurn(db,'p'),author:'agent'});
+  assert.equal(pendingDelegates(db,'p')[0].earlier,false);
+  addTurn(db,{session:'a',role:'assistant',text:'done'});
+  await deliverReturns(db,api);
+  assert.equal(messages.length,1);
+  assert.doesNotMatch(messages[0][1],/earlier request/);
+  assert.match(messages[0][1],new RegExp(`\\nResults for request ${request}\\.\\n`));
+});
+
+test('a child still waiting on its own subagents is not shown as done',t => {
+  const {db,request,child} = setup(t);
+  child('a'); awaitChild(db,'p',request,'a');
+  addTurn(db,{session:'a',role:'assistant',text:'partial'});
+  createSession(db,{id:'g',title:'g',engine:'claude',parentId:'a',now:new Date().toISOString()});
+  awaitChild(db,'a',requestTurn(db,'a'),'g');
+  assert.equal(pendingDelegates(db,'p')[0].state,'working');
+});
+
+test('results for the current request are not labelled as earlier',async t => {
+  const {db,api,request,child,messages} = setup(t);
+  child('a'); awaitChild(db,'p',request,'a');
+  addTurn(db,{session:'a',role:'assistant',text:'done'});
+  await deliverReturns(db,api);
+  assert.equal(messages.length,1);
+  assert.doesNotMatch(messages[0][1],/earlier request/);
 });
 
 test('agent groups include descendants across requests without hiding unrelated sessions', () => {

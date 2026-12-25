@@ -68,9 +68,13 @@ export function pendingTurnReview(db, sessionId) {
     if (db.prepare('SELECT 1 FROM turn_reviews WHERE session_id=? AND request=?').get(sessionId, turn.id)) return null;
     const text = String(turn.text ?? '');
     if (text.includes(REVIEW_REQUIRED_MARK)) return null;
-    // Only results answering the turn right before this one, and only if that turn delegated a review.
-    if (text.includes(RESULTS_PREFIX) && db.prepare(`SELECT 1 FROM turn_reviews WHERE session_id=?1 AND request=(
-        SELECT max(id) FROM turns WHERE session_id=?1 AND role='user' AND id<?2)`).get(sessionId, turn.id)) return null;
+    // Only results answering a request that delegated a review. Results can arrive after a newer
+    // message, so use the request they name, not the previous turn (legacy messages name none).
+    const answered = /\nResults for request (\d+)\.\n/.exec(text)?.[1];
+    if (text.includes(RESULTS_PREFIX) && (answered
+      ? db.prepare('SELECT 1 FROM turn_reviews WHERE session_id=? AND request=?').get(sessionId, Number(answered))
+      : db.prepare(`SELECT 1 FROM turn_reviews WHERE session_id=?1 AND request=(
+        SELECT max(id) FROM turns WHERE session_id=?1 AND role='user' AND id<?2)`).get(sessionId, turn.id))) return null;
     return files;
   } catch {
     return null;

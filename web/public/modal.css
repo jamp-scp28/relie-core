@@ -519,6 +519,12 @@
   white-space: nowrap;
 }
 
+.chat-modal-delegates-hint {
+  flex: 1 1 auto;
+  font-size: 11px;
+  color: var(--color-muted);
+}
+
 .chat-modal-agents-stop {
   margin-left: auto;
   padding: 1px 10px;

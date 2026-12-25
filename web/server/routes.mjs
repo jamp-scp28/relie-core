@@ -1,4 +1,4 @@
-import { cancelReturns } from '../../src/app/delegate-results.mjs';
+import { cancelReturns, pendingDelegates, stopWaiting } from '../../src/app/delegate-results.mjs';
 import { listGoals } from '../../src/infra/db/goals.mjs';
 import { getSession, getTurns, listSessionIndex, listSessions } from '../../src/infra/db/sessions.mjs';
 import { getSessionOrigins } from '../../src/infra/db/provenance.mjs';
@@ -119,7 +119,8 @@ const ROUTES = [
       const backgroundAgents = await readBackgroundAgents(api, id);
       const backgroundCommands = await readBackgroundCommands(api, id);
       const usage = sessionUsage(db, id);
-      return { session: { ...session, backgroundAgents, backgroundCommands }, turns, activity, queue, ...(usage && { usage }) };
+      const delegates = pendingDelegates(db, id);
+      return { session: { ...session, backgroundAgents, backgroundCommands, delegates }, turns, activity, queue, ...(usage && { usage }) };
     },
   ],
   [
@@ -140,6 +141,7 @@ const ROUTES = [
     },
   ],
   ['POST', /^\/api\/sessions\/([^/]+)\/stop$/, ({ api, db }, [id]) => { cancelReturns(db, id); return api.stopSession(id); }],
+  ['POST', /^\/api\/sessions\/([^/]+)\/delegates\/cancel$/, ({ db }, [id]) => ({ cancelled: stopWaiting(db, id) })],
   ['POST', /^\/api\/sessions\/([^/]+)\/agents\/stop$/, ({ api }, [id]) => api.stopBackgroundAgents(id)],
   ['POST', /^\/api\/sessions\/([^/]+)\/close$/, ({ api }, [id]) => api.closeSession(id)],
   ['GET', /^\/api\/sessions\/([^/]+)\/queue$/, async ({ api }, [id]) => ({ queue: await api.getQueue(id) })],
