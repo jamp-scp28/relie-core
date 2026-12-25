@@ -260,6 +260,15 @@ export function retroWindow(
     baselineReviewedUntil = readLatestAppliedReviewedUntil(db, { project: cleanProject });
   }
 
+  const hasSuggestionOutcomes = Boolean(
+    db
+      .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'brain_suggestion_outcomes'")
+      .get()?.ok,
+  );
+  const suggestionUpdatedExpr = hasSuggestionOutcomes
+    ? ",\n                  COALESCE((SELECT MAX(o.created_at) FROM brain_suggestion_outcomes o WHERE o.goal_id = g.id AND COALESCE(o.relabel, o.outcome) = 'redirect'), '')"
+    : '';
+
   let candidateRows = [];
   if (goalId !== null && goalId !== undefined && String(goalId).trim() !== '') {
     const numGoalId = Number(goalId);
@@ -275,7 +284,7 @@ export function retroWindow(
                   COALESCE(g.created_at, ''),
                   COALESCE((SELECT gl.updated_at FROM goal_loops gl WHERE gl.goal_id = g.id), ''),
                   COALESCE((SELECT MAX(e.at) FROM goal_events e WHERE e.goal_id = g.id), ''),
-                  COALESCE((SELECT MAX(s.updated_at) FROM sessions s WHERE s.goal_id = g.id), '')
+                  COALESCE((SELECT MAX(s.updated_at) FROM sessions s WHERE s.goal_id = g.id), '')${suggestionUpdatedExpr}
                 ) AS updated_at
          FROM goals g
          WHERE g.id = ?1`,
@@ -296,7 +305,7 @@ export function retroWindow(
                   COALESCE(g.created_at, ''),
                   COALESCE(gl.updated_at, ''),
                   COALESCE((SELECT MAX(e.at) FROM goal_events e WHERE e.goal_id = g.id), ''),
-                  COALESCE((SELECT MAX(s.updated_at) FROM sessions s WHERE s.goal_id = g.id), '')
+                  COALESCE((SELECT MAX(s.updated_at) FROM sessions s WHERE s.goal_id = g.id), '')${suggestionUpdatedExpr}
                 ) AS updated_at
          FROM goals g
          JOIN goal_loops gl ON gl.goal_id = g.id
@@ -320,7 +329,7 @@ export function retroWindow(
                   COALESCE(g.created_at, ''),
                   COALESCE((SELECT gl.updated_at FROM goal_loops gl WHERE gl.goal_id = g.id), ''),
                   COALESCE((SELECT MAX(e.at) FROM goal_events e WHERE e.goal_id = g.id), ''),
-                  COALESCE((SELECT MAX(s.updated_at) FROM sessions s WHERE s.goal_id = g.id), '')
+                  COALESCE((SELECT MAX(s.updated_at) FROM sessions s WHERE s.goal_id = g.id), '')${suggestionUpdatedExpr}
                 ) AS updated_at
          FROM goals g
          WHERE ${clauses.join(' AND ')}
@@ -506,6 +515,7 @@ export async function startRetro({
   maxSessions: maxSessionsOpt,
   maxChars: maxCharsOpt,
   includeRelated: includeRelatedOpt,
+  countSuggestionRedirects: countSuggestionRedirectsOpt,
   cliCommand = DEFAULT_RETRO_CLI,
   skillPath,
   workspace,
@@ -529,6 +539,10 @@ export async function startRetro({
     typeof includeRelatedOpt === 'boolean'
       ? includeRelatedOpt
       : retroSettings.retroIncludeRelated;
+  const countSuggestionRedirects =
+    typeof countSuggestionRedirectsOpt === 'boolean'
+      ? countSuggestionRedirectsOpt
+      : retroSettings.countSuggestionRedirects;
 
   const parsedTarget = parseTarget(db, target);
   let template = null;
@@ -594,6 +608,7 @@ export async function startRetro({
       includeRelated,
       coordinatorSessionId: g.coordinatorSessionId ?? null,
       until: now,
+      countSuggestionRedirects,
     });
     if (!evidence) continue;
     const digest = buildGoalDigest(evidence, { maxSessions, maxChars });

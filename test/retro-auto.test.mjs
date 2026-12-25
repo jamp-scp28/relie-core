@@ -1,13 +1,16 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { createFixture } from './fixtures/schema.mjs';
 import { DEFAULT_HARD_STOPS } from '../src/domain/coordinator.mjs';
 import { runRetroAutomation } from '../src/app/retro-auto.mjs';
-import { collectRetro } from '../src/app/retro.mjs';
+import { collectRetro, retroWindow, startRetro } from '../src/app/retro.mjs';
 import { addEvent, addGoal, closeGoal, goalEvents } from '../src/infra/db/goals.mjs';
 import { attachGoalLoop, createLoopTemplate, ensureLoopsSchema, getLoopTemplate } from '../src/infra/db/loops.mjs';
-import { listRetros, getRetro } from '../src/infra/db/retros.mjs';
+import { listRetros, getRetro, updateRetro } from '../src/infra/db/retros.mjs';
 import { listRetroAutoApplies } from '../src/infra/db/retro-auto-applies.mjs';
 import { loadGoalEvidence } from '../src/infra/db/retro-evidence.mjs';
 import { addTurn, createSession } from '../src/infra/db/sessions.mjs';
@@ -280,6 +283,106 @@ describe('app/retro-auto runRetroAutomation', () => {
       assert.equal(getLoopTemplate(db, tpl.id).steps[0].prompt, 'Original plan');
       assert.equal(listRetroAutoApplies(db, { retroId: retro.id })[0].status, 'reverted');
     } finally {
+      db.close();
+    }
+  });
+
+  it('retroWindow advances updatedAt for newer suggestion redirects and ignores neutral outcomes', async () => {
+    const db = createFixture();
+    try {
+      const { tpl, api, newGoal } = setup(db);
+      const g1 = newGoal('2026-12-01T00:00:00Z');
+      closeGoal(db, g1, 'done', '2026-12-02T00:00:00Z');
+
+      // Initial retro completes at 2026-12-02T01:00:00Z; goal is now already reviewed.
+      await runRetroAutomation(db, api, SETTINGS, '2026-12-02T01:00:00Z');
+      const firstRetro = listRetros(db, { loopId: tpl.id })[0];
+      updateRetro(db, firstRetro.id, { status: 'applied' }, '2026-12-02T01:05:00Z');
+      const since = firstRetro.createdAt;
+      assert.equal(retroWindow(db, { loopId: tpl.id, reviewedUntil: since }).goalIds.length, 0);
+
+      // Neutral outcomes do not advance updatedAt.
+      recordSuggestionOutcome(db, {
+        sessionId: 's1',
+        goalId: g1,
+        artifactId: 'n1',
+        rev: 1,
+        outcome: 'changed_mind',
+        now: '2026-12-02T02:00:00Z',
+      });
+      assert.equal(retroWindow(db, { loopId: tpl.id, reviewedUntil: since }).goalIds.length, 0);
+
+      // A newer redirect advances updatedAt and triggers steering retro with threshold=1.
+      recordSuggestionOutcome(db, {
+        sessionId: 's1',
+        goalId: g1,
+        artifactId: 'r1',
+        rev: 1,
+        outcome: 'redirect',
+        option: 'custom',
+        now: '2026-12-02T03:00:00Z',
+      });
+      const win = retroWindow(db, { loopId: tpl.id, reviewedUntil: since });
+      assert.deepEqual(win.goalIds, [g1]);
+      assert.equal(win.goals[0].updatedAt, '2026-12-02T03:00:00Z');
+
+      const res = await runRetroAutomation(
+        db,
+        api,
+        { ...SETTINGS, retroAutoOnClose: false, retroSteeringThreshold: 1 },
+        '2026-12-02T04:00:00Z',
+      );
+      assert.equal(res.started.length, 1);
+      assert.equal(res.started[0].reason, 'steering');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('startRetro passes countSuggestionRedirects from workspace settings to loadGoalEvidence', async () => {
+    const db = createFixture();
+    const ws = mkdtempSync(join(tmpdir(), 'relie-retro-ws-'));
+    try {
+      const { tpl, newGoal } = setup(db);
+      const g1 = newGoal('2026-12-04T00:00:00Z');
+      recordSuggestionOutcome(db, {
+        sessionId: 's1',
+        goalId: g1,
+        artifactId: 'r-set',
+        rev: 1,
+        outcome: 'redirect',
+        option: 'custom',
+        reasons: ['alternative_proposal'],
+        now: '2026-12-04T01:00:00Z',
+      });
+
+      const prompts = [];
+      let seq = 0;
+      const api = {
+        createSession: async ({ prompt }) => {
+          seq += 1;
+          prompts.push(prompt);
+          const id = `retro-ws-${seq}`;
+          createSession(db, { id, title: 'Retro', engine: 'claude', project: 'p' });
+          return { id, project: 'p' };
+        },
+      };
+
+      writeFileSync(
+        join(ws, 'settings.json'),
+        JSON.stringify({ retro: { countSuggestionRedirects: false } }),
+      );
+      await startRetro({ db, api, target: { loopId: tpl.id }, workspace: ws, now: '2026-12-04T02:00:00Z' });
+      assert.doesNotMatch(prompts[0], /suggestion_redirect|suggestion redirect \(r-set/i);
+
+      writeFileSync(
+        join(ws, 'settings.json'),
+        JSON.stringify({ retro: { countSuggestionRedirects: true } }),
+      );
+      await startRetro({ db, api, target: { loopId: tpl.id }, workspace: ws, now: '2026-12-04T02:00:00Z' });
+      assert.match(prompts[1], /suggestion redirect \(r-set/i);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
       db.close();
     }
   });

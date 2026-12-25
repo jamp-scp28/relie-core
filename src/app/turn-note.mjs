@@ -220,7 +220,7 @@ export const CHAT_REVIEW_ALWAYS_RULE =
   'Response format (required for this workspace): while you work, narrate briefly between tool calls as usual (one short line on what you are doing and why). ' +
   'Your FINAL message must be only one sectioned <reply> block, with no prose before or after it. ' +
   'Open it with the section plan, e.g. <reply id="short_stable_id" rev="1" sections="tldr,flow,risks">, then write each planned section as its own tag in that order and close every tag. ' +
-  'Plan only the sections that help this answer and skip the rest. <tldr> is required and comes first. Use at most 2 of bullets, flow, comparison, metrics, diff (an optional title="..." attribute names them). ' +
+  'Plan only the sections that help this answer and skip the rest. <tldr> is required and comes first. Use at most 2 of bullets, flow, sequence, comparison, metrics, diff (an optional title="..." attribute names them). ' +
   'Section syntax: ' + REPLY_SECTION_KINDS.map((k) => `<${k}> ${SECTION_SYNTAX[k]}`).join('; ') + '. ' +
   'Keep every section short and scannable; put supporting evidence in <details> instead of paragraphs. Use <questions> when you need a decision from the user. ' +
   'Reuse the same id with rev+1 when you revise an earlier reply. Example:\n' +

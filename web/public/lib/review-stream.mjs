@@ -20,6 +20,7 @@ function renderable(block) {
       return Array.isArray(block.criteria) && rows(block.options) &&
         block.options.every(option => Array.isArray(option.values) && option.values.every(cell => cell != null));
     case 'flow': return rows(block.nodes) && rows(block.edges ?? []);
+    case 'sequence': return rows(block.participants) && rows(block.messages ?? []);
     case 'diff': return typeof block.before === 'string' && typeof block.after === 'string';
     case 'metrics': return rows(block.items);
     case 'bullets': return Array.isArray(block.items) && block.items.every(item => typeof item === 'string');

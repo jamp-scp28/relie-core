@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { assembleBrainForTurn, captureCorrectionIfNeeded } from '../src/app/brain.mjs';
 import { createReviewActions } from '../src/app/review-actions.mjs';
+import { buildDistillPrompt } from '../src/domain/brain/hooks.mjs';
 import {
   addBrainItem,
   ensureBrainSchema,
@@ -325,6 +326,61 @@ describe('standalone-api human message suggestion capture', () => {
       assert.equal(cases[0].goalId, goalId);
       assert.equal(cases[0].turnNId, reviewTurnId);
       assert.equal(cases[0].correctionText, msg);
+
+      const parsedExcerpt = JSON.parse(cases[0].replyNExcerpt);
+      assert.equal(parsedExcerpt.question, 'Which way should we go?');
+      assert.equal(parsedExcerpt.options.length, 3);
+      assert.equal(
+        parsedExcerpt.recommended,
+        'Own Rust helper + CLI session kept running now, realtime API module later',
+      );
+      const distillPrompt = buildDistillPrompt([cases[0]]);
+      assert.match(distillPrompt, /Question offered: "Which way should we go\?"/);
+      assert.match(distillPrompt, /Options offered: "Own Rust helper \+ CLI session kept running now, realtime API module later"/);
+      assert.match(distillPrompt, /Recommended option: "Own Rust helper \+ CLI session kept running now, realtime API module later"/);
+      assert.doesNotMatch(distillPrompt, /\(none recorded\)/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('keeps structured redirect excerpts valid JSON within 800 chars even for very long option labels', () => {
+    const db = createFixture();
+    try {
+      ensureBrainSchema(db);
+      const longOpt = (tag) => `${tag} ${'x'.repeat(300)}`;
+      const longReview = makeReview(1, {
+        id: 'long_opts',
+        questions: [
+          {
+            id: 'choice',
+            target_id: 'plan',
+            kind: 'single_choice',
+            text: `Pick the best architecture ${'q'.repeat(200)}`,
+            impact: 'Sets the architecture.',
+            options: [longOpt('A'), longOpt('B'), longOpt('C')],
+            recommended: longOpt('A'),
+          },
+        ],
+      });
+      const captured = captureCorrectionIfNeeded(db, {
+        sessionId: 's-long',
+        prompt: 'what about doing something else instead?',
+        prevReplyTail: 'trailing prose',
+        suggestion: {
+          outcome: 'redirect',
+          reasons: ['alternative_proposal'],
+          review: longReview,
+        },
+      });
+      assert.equal(captured.logged, true);
+      assert.ok(captured.brainCase.replyNExcerpt.length <= 800);
+      const parsed = JSON.parse(captured.brainCase.replyNExcerpt);
+      assert.ok(parsed.question);
+      assert.ok(parsed.recommended);
+      assert.ok(Array.isArray(parsed.options) && parsed.options.length > 0);
+      const distillPrompt = buildDistillPrompt([captured.brainCase]);
+      assert.doesNotMatch(distillPrompt, /\(none recorded\)/);
     } finally {
       db.close();
     }
@@ -558,6 +614,36 @@ describe('assembleBrainForTurn suggestion calibration line', () => {
         record: false,
       });
       assert.doesNotMatch(afterRelabel.block, /Suggestion calibration:/);
+
+      // Calibration scans past 100 newer neutral rows to still find eligible outcomes.
+      const goalManyNeutrals = addGoal(db, { project: 'core', title: 'Many neutrals' });
+      for (let i = 1; i <= 5; i += 1) {
+        recordSuggestionOutcome(db, {
+          sessionId: `smn-r-${i}`,
+          goalId: goalManyNeutrals,
+          artifactId: 'art',
+          rev: i,
+          outcome: 'redirect',
+          now: `2026-12-01T00:0${i}:00Z`,
+        });
+      }
+      for (let i = 1; i <= 110; i += 1) {
+        recordSuggestionOutcome(db, {
+          sessionId: `smn-n-${i}`,
+          goalId: goalManyNeutrals,
+          artifactId: 'art',
+          rev: i,
+          outcome: i % 2 === 0 ? 'changed_mind' : 'unclear',
+          now: `2026-12-02T00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}Z`,
+        });
+      }
+      const past100 = assembleBrainForTurn(db, {
+        sessionId: 's-cal-neutrals',
+        prompt: 'continue',
+        goal: { id: goalManyNeutrals, project: 'core' },
+        record: false,
+      });
+      assert.match(past100.block, /Suggestion calibration: 0\/5 \(0%\)/);
     } finally {
       db.close();
     }

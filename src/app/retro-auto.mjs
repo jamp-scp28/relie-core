@@ -239,6 +239,7 @@ export async function runRetroAutomation(db, api, settings = {}, now = new Date(
         maxSessions: cfg.retroMaxSessions,
         maxChars: cfg.retroMaxChars,
         includeRelated: cfg.retroIncludeRelated,
+        countSuggestionRedirects,
         now: at,
       });
       result.started.push({ retroId: retro.id, loopId, reason: trigger.reason });

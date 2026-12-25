@@ -70,6 +70,26 @@ describe('extractReviewBlocks', () => {
     assert.equal(summarizeReviewReply('<review-reply>not json</review-reply>'), 'Review reply');
   });
 
+  it('extracts a <reply> containing a <sequence> section without marking it malformed', () => {
+    const src = [
+      '<reply id="seq_test" rev="1" sections="tldr,sequence">',
+      '<tldr>Hi</tldr>',
+      '<sequence>',
+      'User -click-> App',
+      'App -render-> View',
+      '</sequence>',
+      '</reply>',
+    ].join('\n');
+    const r = extractReviewBlocks(src);
+    assert.equal(r.malformed, 0);
+    assert.equal(r.pending, false);
+    assert.equal(r.blocks.length, 1);
+    const seq = r.blocks[0].blocks[0];
+    assert.equal(seq.kind, 'sequence');
+    assert.equal(seq.participants.length, 3);
+    assert.equal(seq.messages.length, 2);
+  });
+
   it('renderMarkdown hides review blocks and batch tags', () => {
     const html = renderMarkdown(`Hi\n${good}\n<next-steps>\n- [W1] x\n</next-steps>`);
     assert.match(html, /Hi/);

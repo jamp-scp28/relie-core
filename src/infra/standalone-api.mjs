@@ -1539,7 +1539,7 @@ export function createStandaloneApi({
                 message: prompt,
                 review: unansweredReview.review,
               });
-              suggestion = classified;
+              suggestion = { ...classified, review: unansweredReview.review };
               const serializedOption =
                 classified.option === null || classified.option === undefined
                   ? null
