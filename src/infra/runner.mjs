@@ -16,6 +16,7 @@ import {
 import { readMcpServers, resolveMcpConfigPath } from './mcp-config.mjs';
 import { cleanChildEnv, RELIE_BIN } from '../app/windows.mjs';
 import { recordAttempt } from '../app/adaptive-brain.mjs';
+import { recordTurnChanges } from '../app/turn-review.mjs';
 import { checkpointTask } from '../app/recovery.mjs';
 import { normalizeEngineId } from '../domain/engines.mjs';
 import { setPersistedCooldown } from './db/usage.mjs';
@@ -545,6 +546,17 @@ export function createRunner({
 
   const RATE_LIMIT_RE = /\b(rate[_\s-]?limit|429|quota[_\s-]?exceeded|too many requests|exhausted|usage limit)\b/i;
 
+  // The activity sidecar is the only record of a turn's edits; keep them before it goes away.
+  function snapshotTurnChanges(id) {
+    if (!workspace) return;
+    recordTurnChanges(db, id, readActivity(workspace, id)?.filesChanged);
+  }
+
+  function endTurnActivity(id) {
+    snapshotTurnChanges(id);
+    clearActivity(workspace, id);
+  }
+
   function safeRecordTurnMetric({
     id,
     opts = {},
@@ -767,7 +779,7 @@ export function createRunner({
     if (!workspace) return;
     const agents = entry.tracker.agents();
     if (agents.length === 0 || entry.closed) {
-      clearActivity(workspace, id);
+      endTurnActivity(id);
       return;
     }
     const prev = readActivity(workspace, id);
@@ -800,7 +812,7 @@ export function createRunner({
       entry.bgState = null;
     }
     if (clearSidecar && !active.has(id)) {
-      clearActivity(workspace, id);
+      endTurnActivity(id);
     }
     acpPool.delete(id);
     entry.closed = true;
@@ -1405,7 +1417,7 @@ export function createRunner({
           onUpdate: (params) => handleAcpUpdate(id, entry, params),
         });
       } catch (err) {
-        clearActivity(workspace, id);
+        endTurnActivity(id);
         appendTurn(id, 'assistant', `[error] Failed to start ${cmd}: ${err?.message ?? err}`, 'system');
         setStatus(db, id, 'error');
         reject(err);
@@ -1447,7 +1459,7 @@ export function createRunner({
             }
           }
           if (!active.has(id)) {
-            clearActivity(workspace, id);
+            endTurnActivity(id);
           }
         }
       });
@@ -1519,7 +1531,7 @@ export function createRunner({
         syncIdleAcpSidecar(id, entry);
         syncAcpTimers(id, entry);
       } else {
-        clearActivity(workspace, id);
+        endTurnActivity(id);
         evictAcpEntry(id, entry);
       }
 
@@ -1583,6 +1595,7 @@ export function createRunner({
       }
 
       recordAcpAssistantTurn(id, turnRef.streamTextBuf);
+      snapshotTurnChanges(id);
       if (current && current.status !== 'closed') setStatus(db, id, 'idle');
       const usage = acp.getUsage?.() ?? null;
       if (usage?.contextTokens > 0) {
@@ -1943,7 +1956,7 @@ export function createRunner({
         throw new Error('spawn returned no child process');
       }
     } catch (err) {
-      clearActivity(workspace, id);
+      endTurnActivity(id);
       appendTurn(id, 'assistant', `[error] Failed to start ${cmd}: ${err?.message ?? err}`, 'system');
       setStatus(db, id, 'error');
       reject(err);
@@ -2447,7 +2460,7 @@ export function createRunner({
       endStdin();
       flushStdout();
       active.delete(id);
-      clearActivity(workspace, id);
+      endTurnActivity(id);
 
       if (err) {
         if (!hasAssistantTurn) {
@@ -2646,7 +2659,7 @@ export function createRunner({
   function stop(id) {
     const state = active.get(id);
     clearQueue(id, 'stopped');
-    clearActivity(workspace, id);
+    endTurnActivity(id);
     if (!state) {
       const entry = acpPool.get(id);
       const hadBg = Boolean(entry && !entry.closed && (entry.bgState || entry.tracker.count() > 0));

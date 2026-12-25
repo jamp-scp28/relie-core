@@ -90,6 +90,7 @@ function formatBehindGoals(active) {
 function phaseText(phase) {
   if (phase === 'step') return 'Running: starting the next loop step';
   if (phase === 'batch') return 'Running: launching the batch';
+  if (phase === 'review') return 'Running: requiring a review of the last edits';
   return 'Running: coordinator is choosing the next step';
 }
 
@@ -176,6 +177,7 @@ export function loopStatus({ db, workspace, goal, now = Date.now(), isAlive = pi
         ? { state: 'running', text: 'Waiting on a running session or batch' }
         : stopped('no loop attached and no approved next step (L attaches a loop)');
     }
+    if (plan.type === 'review') return { state: 'queued', text: `Review required: ${plan.reason}` };
     if (state?.capped?.some((id) => sameGoalId(id, goal.id))) return stopped('step limit reached for this worker; pause and resume');
     const lastError = state?.errors?.[goal.id];
     const behind = formatBehindGoals(active);

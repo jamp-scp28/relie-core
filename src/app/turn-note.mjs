@@ -240,7 +240,11 @@ export const BACKGROUND_PROCESS_TIMEOUT_RULE =
   'If a command or background process exceeds 5 minutes or stops producing output, cancel/kill it, inspect its logs to diagnose why it hung, and fix the root cause instead of waiting forever.';
 
 export const ADAPTIVE_CLI_RULE =
-  'For broad repo research in Relie Web, inspect relie usage --json and relie route explain --role search --json. Unknown quota is unconfirmed. Choose an eligible engine/model. ' +
+  'The user has authorized delegation in this workspace and expects it. `relie delegate` is a Relie CLI routed by measured quota, separate from your built-in subagent tool; this authorization covers it. ' +
+  'Before delegating, check relie usage --json and relie route explain --role <role> --json. Unknown quota is unconfirmed; choose an eligible engine/model with measured quota. ' +
+  'Delegate when any applies: research that sweeps more than about 5 files or directories; reading output likely over about 10 KB (logs, vendored or dist code, transcripts); two or more independent subtasks; independent edits to disjoint files. ' +
+  'Keep a serial debugging chain inline when each finding decides the next step. ' +
+  'Required: after a turn changes files, run relie delegate --role review --return-result --json "<what changed, files, checks>" before your final reply. In autopilot goals, an edit turn without a review is resumed with a required-review request. ' +
   'Example: relie delegate --role search --engine claude --model haiku --return-result --json "Find relevant files and summarize with evidence". After a successful returnTo receipt finish your turn and wait. Relie Web resumes you with findings. ' +
   'In standalone Relie Web, for independent edits use relie delegate --role execute --return-result --repo <attached-checkout> --own <file> --own <test> --json "<task and checks>". Assign disjoint exact paths. Writers start from committed HEAD. Launch siblings in the same turn before yielding. Test the returned integration checkout. After integration use relie delegate --role review --review-of <writer-session-id> --return-result --json "<checks>" for a read-only review of the combined commit. After approval relie delegate --cleanup-writer <writer-session-id> removes only a clean writer checkout. Never auto-land. ' +
   'Adaptive execution CLI (append `--json` for structured effective settings and blocked decisions): ' +

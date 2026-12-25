@@ -30,6 +30,7 @@ import { readMaxParallelGoals, readRetroSettings, readReviewCardMode, readWorksp
 import { runPluginTool } from '../infra/plugin-tools.mjs';
 import { createStandaloneApi } from '../infra/standalone-api.mjs';
 import { planGoals, templateStopsBatches } from './autopilot.mjs';
+import { REVIEW_REQUIRED_PROMPT } from './turn-review.mjs';
 import { listBatchPlans, openBatchDraft } from './batch-draft.mjs';
 import { applyJobSignal, reconcileGoalJobs } from './goal-jobs.mjs';
 import { cycleStatus, onStepTransition } from './loop-cycles.mjs';
@@ -1427,7 +1428,7 @@ export async function runWorker({
     stepsByGoal.set(plan.goalId, count + 1);
     delete errors[plan.goalId];
     const initialPhase =
-      plan.type === 'batch' ? 'batch' : plan.proposalId != null ? 'step' : 'coordinator';
+      plan.type === 'batch' ? 'batch' : plan.type === 'review' ? 'review' : plan.proposalId != null ? 'step' : 'coordinator';
     setGoalPhase(plan.goalId, initialPhase, null);
     try {
       if (plan.type === 'batch') {
@@ -1448,6 +1449,20 @@ export async function runWorker({
             });
           }
         }
+        return;
+      }
+      if (plan.type === 'review') {
+        // One nudge per unreviewed edit turn; the session delegates the review itself.
+        writeLog(stdout, `worker: goal #${plan.goalId} requires review of session ${plan.sessionId}`);
+        setGoalPhase(plan.goalId, 'review', plan.sessionId);
+        try {
+          await api.sendMessage(plan.sessionId, REVIEW_REQUIRED_PROMPT, { author: 'agent' });
+        } catch (err) {
+          errors[plan.goalId] = err?.message ?? String(err);
+          writeLog(stdout, `worker: review request for ${plan.sessionId} failed: ${errors[plan.goalId]}`);
+          return;
+        }
+        await waitFor(api, [plan.sessionId], { whenIdleOpts, signal, runner });
         return;
       }
       if (plan.proposalId != null) {
@@ -1519,7 +1534,7 @@ export async function runWorker({
       if (plan.type === 'pause' && Array.isArray(plan.stops)) {
         notePlannerStops(plan.goalId, plan.stops);
       }
-      if (plan.type !== 'run' && plan.type !== 'batch') continue;
+      if (plan.type !== 'run' && plan.type !== 'batch' && plan.type !== 'review') continue;
       noteResume(plan.goalId);
       const count = stepsByGoal.get(plan.goalId) ?? 0;
       if (count >= maxStepsPerGoal) {

@@ -114,7 +114,7 @@ export async function codexWindows(home, now = Date.now()) {
 }
 
 // Live, nonbillable quota read: `codex app-server` answers account/rateLimits/read without a model turn.
-// Native binaries only (shell:false); a .cmd/.bat shim would need cmd.exe, which EDR flags.
+// Native binaries only (shell:false); .cmd/.bat shims need a shell host, which EDR flags.
 export function codexAppServerWindows(bin, env = process.env, { timeoutMs = 10000, spawn = nodeSpawn, platform = process.platform } = {}) {
   if (!bin || (platform === 'win32' && !/\.exe$/i.test(bin))) return Promise.resolve([]);
   return new Promise((resolve, reject) => {
@@ -128,7 +128,7 @@ export function codexAppServerWindows(bin, env = process.env, { timeoutMs = 1000
     };
     const timer = setTimeout(() => finish(new Error('codex app-server rate limit read timed out')), timeoutMs);
     try {
-      child = spawn(bin, ['app-server'], { env: cleanChildEnv(env), stdio: ['pipe','pipe','ignore'], shell: false, windowsHide: true });
+      child = spawn(bin, ['app-server'], { env: cleanChildEnv(env), stdio: ['pipe','pipe','ignore'], shell: false, windowsHide: false });
     } catch (err) { return finish(err); }
     child.on('error', err => finish(err));
     child.on('exit', () => finish(new Error('codex app-server exited before reporting rate limits')));

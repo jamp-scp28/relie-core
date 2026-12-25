@@ -1,6 +1,8 @@
 import { cleanupWriter, reviewTarget } from '../../infra/delegate-review.mjs';
 import { queueWriter } from '../../infra/delegate-writers.mjs';
 import { awaitChild, requestTurn } from '../../app/delegate-results.mjs';
+import { markReviewDelegated } from '../../app/turn-review.mjs';
+import { readWebAccess } from '../../../web/server/access.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
@@ -640,6 +642,35 @@ async function handleResume(db, positionals, _values, _json, ctx = {}) {
  * The API for mutating commands: Relie Desktop's HTTP API when it is actually listening, otherwise
  * the built-in standalone engine. relie-core never requires Relie Desktop.
  */
+/**
+ * Creates a session on the running Relie Web host (`.relie-core/web.json`), or returns null when it
+ * is not running, so the caller falls back to Desktop or this process. Errors the host returns
+ * (e.g. an invalid engine) are thrown, not silently retried elsewhere.
+ */
+export async function createOnWebHost(workspace, body, { fetchImpl = globalThis.fetch, timeoutMs = 5000 } = {}) {
+  const { port, token } = readWebAccess(workspace);
+  if (!port || !token || typeof fetchImpl !== 'function') return null;
+  let res;
+  try {
+    res = await fetchImpl(`http://127.0.0.1:${port}/api/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-relie-token': token },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    // A timeout may land after the host accepted the request; falling back would start a duplicate.
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      throw new CliError('Relie Web did not answer in time; check `relie sessions` for the child before retrying');
+    }
+    return null;
+  }
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new CliError(`Relie Web refused the delegate: ${data?.error ?? res.status}`);
+  if (!data?.id) throw new CliError('Relie Web returned no child session ID');
+  return data;
+}
+
 async function resolveApi(db, ctx = {}) {
   return ctx.api ?? connectApi({ db, workspace: ctx.workspace });
 }
@@ -1549,15 +1580,12 @@ async function handleDelegate(db, positionals, values, json, ctx) {
   if (values['review-of'] && (!returning || role !== 'review' || !api.isStandalone))
     throw new CliError('--review-of needs --role review --return-result in standalone Relie Web');
   const review = values['review-of'] ? await reviewTarget(db,parentId,values['review-of']) : null;
-  const created = writing ? await queueWriter(db, {
-    parent, request, repo: values.repo, own: values.own, prompt, engine: route.engine,
-    model: route.model, effort: effortCheck.effort ?? null, limit: maxConcurrency,
-  }) : await api.createSession({
+  const sessionBody = (withReturn) => ({
     prompt: review ? prompt + '\nReview the integrated diff ' + review.base + '..' + review.head +
       ' in the current directory. Report findings with file references and checks. Do not edit or merge. End with RESULT: APPROVE or RESULT: NEEDS_FIX.' : prompt,
     ...(parent ? { project: parent.project, dirs: review ? [review.integration] : parent.dirs } : {}),
     ...(review ? { review } : {}),
-    ...(returning && api.isStandalone ? { returnRequest: request } : {}),
+    ...(returning && withReturn ? { returnRequest: request } : {}),
     engine: route.engine,
     ...(route.model ? { model: route.model } : {}),
     ...(effortCheck.effort ? { effort: effortCheck.effort } : {}),
@@ -1567,10 +1595,19 @@ async function handleDelegate(db, positionals, values, json, ctx) {
     author: 'agent',
     permissionMode,
   });
+  // A returned assignment belongs to the long-lived Relie Web host: it runs the child and resumes the
+  // parent. Running it in this CLI would block the parent turn and die with the CLI process.
+  const hosted = returning && !writing && !ctx.api ? await createOnWebHost(ctx.workspace, sessionBody(true)) : null;
+  const created = writing ? await queueWriter(db, {
+    parent, request, repo: values.repo, own: values.own, prompt, engine: route.engine,
+    model: route.model, effort: effortCheck.effort ?? null, limit: maxConcurrency,
+  }) : hosted ?? await api.createSession(sessionBody(api.isStandalone));
   if (returning) {
     if (!created?.id) throw new CliError('Missing child session ID');
     awaitChild(db, parentId, request, created.id);
   }
+  // A review delegated from a turn satisfies the autopilot review requirement for that turn.
+  if (role === 'review' && parentId && created?.id) markReviewDelegated(db, parentId);
   const receipt = {
     ok: true,
     blocked: false,
@@ -1602,7 +1639,7 @@ async function handleDelegate(db, positionals, values, json, ctx) {
     ? JSON.stringify(receipt, null, 2) + '\n'
     : `Delegated (${role} -> ${route.engine}${route.model ? `/${route.model}` : ''}${effortCheck.effort ? `, effort=${effortCheck.effort}` : ''}): session ${created?.id ?? '(created)'}\n`;
   if (writing) return out;
-  const receiptText = await finishLocalWork(api, ctx, json, out);
+  const receiptText = hosted ? out : await finishLocalWork(api, ctx, json, out);
   // Only the CLI-owned runner is disposable. Its idle ACP pool keeps Node alive.
   if (!ctx.api && api.isStandalone) api.shutdown?.();
   return receiptText;

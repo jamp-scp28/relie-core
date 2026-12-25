@@ -153,7 +153,7 @@ async function commitResolverWork(worktreePath, batchId) {
 export async function gitRun(cwd, args, { raw = false } = {}) {
   const { stdout, stderr } = await execFileAsync('git', args, {
     cwd,
-    windowsHide: true,
+    windowsHide: false,
     timeout: 60000,
     maxBuffer: 10 * 1024 * 1024,
   });

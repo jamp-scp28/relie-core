@@ -3,6 +3,7 @@
  * Ported from `plan_goal` in relie/server/src/app/autopilot.rs.
  */
 import { awaitingDelegates } from './delegate-results.mjs';
+import { pendingTurnReview } from './turn-review.mjs';
 import { isWaveStep } from '../domain/batches.mjs';
 import { listBatchPlans } from './batch-draft.mjs';
 import { matchedHardStops } from '../domain/coordinator.mjs';
@@ -48,6 +49,27 @@ export function templateStopsBatches(template) {
   return stops.some((s) => /^\s*launch-batch\s*$/i.test(typeof s === 'string' ? s : String(s?.id ?? s?.label ?? '')));
 }
 
+/** Claude runs unattended; agy and codex only when the workspace opted in. */
+function engineAllowed(engine, { allowAgy = false, allowCodex = false } = {}) {
+  const e = String(engine ?? '').toLowerCase();
+  return e === 'claude' || (allowAgy && e === 'agy') || (allowCodex && (e === 'codex' || e === 'chatgpt'));
+}
+
+/** The goal's most recently updated idle top-level session that is not a batch worker or reviewer. */
+function latestReviewCandidate(db, goalId) {
+  try {
+    const hasTable = (name) => Boolean(db.prepare('SELECT 1 FROM sqlite_master WHERE name=?').get(name));
+    const batchFilter = [
+      hasTable('batch_tasks') ? 'AND id NOT IN (SELECT session_id FROM batch_tasks WHERE session_id IS NOT NULL)' : '',
+      hasTable('batch_reviews') ? 'AND id NOT IN (SELECT session_id FROM batch_reviews WHERE session_id IS NOT NULL)' : '',
+    ].join(' ');
+    return db.prepare(`SELECT id, engine FROM sessions WHERE goal_id = ?1 AND parent_id IS NULL AND status = 'idle' ${batchFilter}
+      ORDER BY updated_at DESC, created_at DESC, rowid DESC LIMIT 1`).get(goalId) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** The goal's newest batch when it is waiting on a person (completed or blocked, not yet merged). */
 function batchAwaitingYou(db, goalId) {
   try {
@@ -66,7 +88,7 @@ function batchAwaitingYou(db, goalId) {
  * @param {number} goalId
  * @param {string} status
  * @param {{ live?: (sid: string) => boolean, waiting?: (sid: string) => boolean }} [opts]
- * @returns {{ goalId: number, type: 'run' | 'pause' | 'idle' | 'batch', proposalId: number | null, reason: string | null, planSessionId?: string }}
+ * @returns {{ goalId: number, type: 'run' | 'pause' | 'idle' | 'batch' | 'review', proposalId: number | null, reason: string | null, planSessionId?: string }}
  *   `batch` (loop goals only): launch the batch plan written by `planSessionId`.
  */
 export function planGoal(db, goalId, status, { live = () => false, waiting = () => false, allowAgy = false, allowCodex = false } = {}) {
@@ -191,6 +213,29 @@ export function planGoal(db, goalId, status, { live = () => false, waiting = () 
     };
   }
 
+  // Edits get an independent review before done claims and next steps build on them. A waiting
+  // gate wins: resuming the session there could edit past a human decision. Batch sessions have
+  // their own review rounds, and the nudge obeys the same unattended-engine rules as steps.
+  const reviewSession = latestReviewCandidate(db, goalId);
+  const reviewFiles = reviewSession ? pendingTurnReview(db, reviewSession.id) : null;
+  if (reviewFiles) {
+    if (!engineAllowed(reviewSession.engine, { allowAgy, allowCodex })) {
+      return {
+        goalId,
+        type: 'pause',
+        proposalId: null,
+        reason: `session ${reviewSession.id} needs a review; engine ${reviewSession.engine} requires manual approval`,
+      };
+    }
+    return {
+      goalId,
+      type: 'review',
+      proposalId: null,
+      reason: `session ${reviewSession.id} changed ${reviewFiles.length} file(s) without a review`,
+      sessionId: reviewSession.id,
+    };
+  }
+
   if (proposals.some((p) => p.kind === 'done' || hasDoneText(p.text))) {
     return {
       goalId,
@@ -241,12 +286,7 @@ export function planGoal(db, goalId, status, { live = () => false, waiting = () 
     return { goalId, type: 'idle', proposalId: null, reason: null };
   }
 
-  const stepEngine = String(nextStep.engine ?? '').toLowerCase();
-  const allowedStep =
-    stepEngine === 'claude' ||
-    (allowAgy && stepEngine === 'agy') ||
-    (allowCodex && (stepEngine === 'codex' || stepEngine === 'chatgpt'));
-  if (!allowedStep) {
+  if (!engineAllowed(nextStep.engine, { allowAgy, allowCodex })) {
     return {
       goalId,
       type: 'pause',
