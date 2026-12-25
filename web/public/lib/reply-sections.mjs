@@ -17,21 +17,22 @@
  */
 
 export const REPLY_SECTION_KINDS = Object.freeze([
-  'tldr', 'bullets', 'flow', 'comparison', 'metrics', 'diff', 'risks', 'details', 'questions',
+  'tldr', 'bullets', 'flow', 'sequence', 'comparison', 'metrics', 'diff', 'risks', 'details', 'questions',
 ]);
-export const VISUAL_SECTION_KINDS = Object.freeze(['bullets', 'flow', 'comparison', 'metrics', 'diff']);
+export const VISUAL_SECTION_KINDS = Object.freeze(['bullets', 'flow', 'sequence', 'comparison', 'metrics', 'diff']);
 /** Sections whose partial body is readable as it streams; the rest show a "Preparing…" skeleton. */
 export const TEXT_SECTION_KINDS = Object.freeze(['tldr', 'bullets', 'risks', 'details', 'metrics']);
 
 export const SECTION_LABELS = Object.freeze({
-  tldr: 'TL;DR', bullets: 'Key points', flow: 'Diagram', comparison: 'Comparison', metrics: 'Numbers',
+  tldr: 'TL;DR', bullets: 'Key points', flow: 'Diagram', sequence: 'Sequence', comparison: 'Comparison', metrics: 'Numbers',
   diff: 'Change', risks: 'Risks', details: 'Details', questions: 'Questions',
 });
 
 export const SECTION_SYNTAX = Object.freeze({
   tldr: '1-3 short lines: the answer itself',
   bullets: 'up to 4 lines starting with "- "',
-  flow: 'one chain per line, "A -> B -> C" (use "A -label-> B" for edge labels), or one step per line',
+  flow: 'one chain per line, "A -> B -> C" (use "A -label-> B" for edge labels), or one step per line; labels of 6 words or fewer, put explanations/prose in <details>',
+  sequence: 'one message per line, "A -msg-> B" (same arrow syntax as flow); labels of 6 words or fewer, put explanations/prose in <details>',
   comparison: 'markdown table: header "| Option | Criterion | ... |", one row per option (2-6), mark the pick with recommended="<option>"',
   metrics: 'up to 6 lines "label: value"',
   diff: 'lines starting "- " (before) and "+ " (after)',
@@ -189,6 +190,12 @@ export function parseFlow(body) {
   return { nodes: nodes.slice(0, 12), edges: edges.filter((e) => nodes.indexOf(e.from) < 12 && nodes.indexOf(e.to) < 12).slice(0, 20) };
 }
 
+/** Sequence section → { participants: string[], messages: [{from,to,label?}] } using the same arrow syntax as flow. */
+export function parseSequence(body) {
+  const { nodes, edges } = parseFlow(body);
+  return { participants: nodes, messages: edges };
+}
+
 /** Comparison section (markdown table) → { criteria, options:[{label, values}] }. */
 export function parseComparison(body) {
   const rows = lines(body).filter((l) => l.includes('|') && !/^\|?\s*:?-{3,}/.test(l))
@@ -288,6 +295,25 @@ export function sectionToBlock(section, index = 0) {
         ...(edges.length ? { edges: edges.map((e) => ({ from: ids.get(e.from), to: ids.get(e.to), ...(e.label ? { label: fitText(e.label, L.text) } : {}) })) } : {}),
       });
     }
+    case 'sequence': {
+      const { participants, messages } = parseSequence(section.body);
+      if (!participants.length) return null;
+      const ids = new Map(participants.map((label, i) => [label, `${id}_p${i + 1}`]));
+      return withTitle({
+        kind, target_id: id,
+        participants: participants.map((label) => ({ target_id: ids.get(label), label: fitText(label, L.text) })),
+        ...(messages.length
+          ? {
+            messages: messages.map((m, i) => ({
+              target_id: `${id}_m${i + 1}`,
+              from: ids.get(m.from),
+              to: ids.get(m.to),
+              ...(m.label ? { label: fitText(m.label, L.text) } : {}),
+            })),
+          }
+          : {}),
+      });
+    }
     case 'comparison': {
       const { criteria, options } = parseComparison(section.body);
       if (!criteria.length || options.length < 2) return null;
@@ -378,7 +404,11 @@ export function replyToReview(parsed) {
     .map((d, i) => ({ target_id: `detail_${i + 1}`, title: fitText(d.title, REVIEW_LIMITS.title), summary: fitText(d.summary, REVIEW_LIMITS.text) }));
   const targets = new Set(['tldr']);
   const collect = (o) => { if (o?.target_id) targets.add(o.target_id); };
-  for (const b of blocks) { collect(b); for (const c of [...(b.nodes ?? []), ...(b.options ?? [])]) collect(c); for (const m of b.items ?? []) if (typeof m === 'object') collect(m); }
+  for (const b of blocks) {
+    collect(b);
+    for (const c of [...(b.nodes ?? []), ...(b.participants ?? []), ...(b.messages ?? []), ...(b.options ?? [])]) collect(c);
+    for (const m of b.items ?? []) if (typeof m === 'object') collect(m);
+  }
   risks.forEach(collect);
   disclosures.forEach(collect);
   const defaultTarget = blocks[0]?.target_id ?? risks[0]?.target_id ?? disclosures[0]?.target_id ?? null;

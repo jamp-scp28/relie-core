@@ -10,9 +10,15 @@ import {
   parseQuestionsBody,
   parseReplySections,
   parseRisks,
+  parseSequence,
+  REPLY_SECTION_KINDS,
   replyDetailBody,
   replyToPlainText,
   replyToReview,
+  SECTION_LABELS,
+  SECTION_SYNTAX,
+  sectionToBlock,
+  VISUAL_SECTION_KINDS,
 } from '../web/public/lib/reply-sections.mjs';
 import { extractReviewBlocks } from '../web/public/lib/review-stream.mjs';
 import { renderMarkdown } from '../web/public/lib/markdown.mjs';
@@ -55,6 +61,23 @@ describe('reply sections: line syntax parsers', () => {
       { from: 'DB', to: 'Cache' },
     ]);
     assert.deepEqual(parseFlow('Scan\nPlan\nShip').edges, []);
+
+    const seq = parseSequence('Client -request-> Key-store -retry-> DB\nDB → Client\nClient -ping-> Client\nClient -request-> Key-store');
+    assert.deepEqual(seq.participants, ['Client', 'Key-store', 'DB']);
+    assert.deepEqual(seq.messages, [
+      { from: 'Client', to: 'Key-store', label: 'request' },
+      { from: 'Key-store', to: 'DB', label: 'retry' },
+      { from: 'DB', to: 'Client' },
+      { from: 'Client', to: 'Client', label: 'ping' },
+      { from: 'Client', to: 'Key-store', label: 'request' },
+    ]);
+    assert.deepEqual(parseSequence('Alice\nBob'), { participants: ['Alice', 'Bob'], messages: [] });
+    assert.deepEqual(parseSequence(''), { participants: [], messages: [] });
+
+    const many = Array.from({ length: 14 }, (_, i) => `P${i} -m${i}-> P${i + 1}`).join('\n');
+    const capped = parseSequence(many);
+    assert.equal(capped.participants.length, 12);
+    assert.ok(capped.messages.every((m) => capped.participants.includes(m.from) && capped.participants.includes(m.to)));
 
     const cmp = parseComparison('| Option | Speed |\n|---|---|\n| A* | fast |\n| B | slow |');
     assert.deepEqual(cmp.criteria, ['Speed']);
@@ -113,6 +136,54 @@ describe('reply sections: conversion to the review pipeline', () => {
     assert.equal(replyToReview(parseReplySections('<reply sections="bullets"><bullets>- a</bullets></reply>')), null);
   });
 
+  it('converts sequence sections into validated blocks with participant and message targets', () => {
+    assert.ok(REPLY_SECTION_KINDS.includes('sequence'));
+    assert.ok(VISUAL_SECTION_KINDS.includes('sequence'));
+    assert.equal(SECTION_LABELS.sequence, 'Sequence');
+
+    assert.equal(sectionToBlock({ kind: 'sequence', attrs: {}, body: '   ' }, 0), null);
+    assert.deepEqual(sectionToBlock({ kind: 'sequence', attrs: {}, body: 'Client\nServer' }, 0), {
+      kind: 'sequence',
+      target_id: 'sequence_1',
+      participants: [
+        { target_id: 'sequence_1_p1', label: 'Client' },
+        { target_id: 'sequence_1_p2', label: 'Server' },
+      ],
+    });
+
+    const reply = [
+      '<reply id="auth_seq" rev="1" sections="tldr,sequence,questions">',
+      '<tldr>Token exchange runs once per login.</tldr>',
+      '<sequence title="Login flow">',
+      'Client -POST /login-> API',
+      'API -verify-> Auth-DB',
+      'Auth-DB -> API',
+      '</sequence>',
+      '<questions>[{"id":"cache","target_id":"sequence_1_m2","kind":"confirm","text":"Cache auth lookup?","impact":"Cuts DB reads."}]</questions>',
+      '</reply>',
+    ].join('\n');
+    const parsed = parseReplySections(reply);
+    assert.deepEqual(parsed.plan, ['tldr', 'sequence', 'questions']);
+    const review = parseReview(reply);
+    assert.ok(review);
+    assert.deepEqual(review.blocks[0], {
+      kind: 'sequence',
+      target_id: 'sequence_1',
+      title: 'Login flow',
+      participants: [
+        { target_id: 'sequence_1_p1', label: 'Client' },
+        { target_id: 'sequence_1_p2', label: 'API' },
+        { target_id: 'sequence_1_p3', label: 'Auth-DB' },
+      ],
+      messages: [
+        { target_id: 'sequence_1_m1', from: 'sequence_1_p1', to: 'sequence_1_p2', label: 'POST /login' },
+        { target_id: 'sequence_1_m2', from: 'sequence_1_p2', to: 'sequence_1_p3', label: 'verify' },
+        { target_id: 'sequence_1_m3', from: 'sequence_1_p3', to: 'sequence_1_p2' },
+      ],
+    });
+    assert.equal(review.questions[0].target_id, 'sequence_1_m2');
+  });
+
   it('keeps unusable replies readable and hides reply tags from Markdown', () => {
     const noTldr = extractReviewBlocks('<reply sections="bullets"><bullets>- keep me</bullets></reply>');
     assert.equal(noTldr.blocks.length, 0);
@@ -156,6 +227,12 @@ describe('reply sections: always-mode prompt', () => {
     assert.match(CHAT_REVIEW_ALWAYS_RULE, /FINAL message must be only one sectioned <reply> block/);
     assert.match(CHAT_REVIEW_ALWAYS_RULE, /narrate briefly between tool calls/);
     assert.match(CHAT_REVIEW_ALWAYS_RULE, /<flow> one chain per line/);
+    assert.match(SECTION_SYNTAX.flow, /6 words or fewer/);
+    assert.match(SECTION_SYNTAX.flow, /<details>/);
+    assert.match(SECTION_SYNTAX.sequence, /A -msg-> B/);
+    assert.match(SECTION_SYNTAX.sequence, /6 words or fewer/);
+    assert.match(SECTION_SYNTAX.sequence, /<details>/);
+    assert.match(CHAT_REVIEW_ALWAYS_RULE, /<sequence> /);
     assert.ok(CHAT_REVIEW_ALWAYS_RULE.includes(REPLY_EXAMPLE));
     assert.doesNotMatch(CHAT_REVIEW_ALWAYS_RULE, /<review>/);
     assert.ok(buildTurnNote({ prompt: 'hi', reviewCards: 'auto' }).includes(CHAT_REVIEW_RULE));
