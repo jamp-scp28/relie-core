@@ -164,18 +164,17 @@ export function createGoalRail({ act, actions, doc }) {
   const compactBtn = control('Compact loop line', svgIcon('loop', 17), () => actions.toggleCompact());
   const adaptiveBtn = control('Adaptive Brain dashboard', svgIcon('pulse', 17), () => actions.openAdaptiveDashboard?.());
   adaptiveBtn.dataset.key = 'adaptive-dashboard';
+  adaptiveBtn.appendChild(h('span', null, 'Usage'));
   const themeBtn = control('Dark theme', svgIcon('moon', 17), () => actions.toggleTheme());
   const toggles = h('div', { class: 'sg-tools' }, adaptiveBtn, compactBtn, themeBtn,
     control('Workspace configuration (Ctrl+,)', icon('sliders', { size: 17 }), () => actions.openConfigModalFor(), 'Control+,'));
   const caption = h('span');
   const find = control('Find', svgIcon('search', 17), openSearch, 'Control+P');
   const add = control('New', svgIcon('plus', 17), () => actions.openOmnibar({ type: isSessions() ? 'chat' : 'goal' }));
-  const quota = h('button', { type: 'button', class: 'sg-quota', title: 'Lowest remaining quota per provider · Open usage details',
-    onClick: () => actions.openAdaptiveDashboard?.() });
   const root = h('nav', { class: 'study-goals', 'aria-label': 'Goals and sessions' },
     h('div', { class: 'study-views sg-switch', role: 'group', 'aria-label': 'Browse' }, modes),
     h('div', { class: 'sg-head' }, h('span', { class: 'sg-title' }, caption, count), find, add, picker),
-    quota, sources, reset, searchRow, list,
+    sources, reset, searchRow, list,
     h('div', { class: 'sg-foot' }, status, toggles));
   let previousId, palette, signature, last;
 
@@ -261,8 +260,9 @@ export function createGoalRail({ act, actions, doc }) {
 
   function drawTools({ st, compact, onMap }) {
     const readings = Object.entries(st.adaptive?.remaining ?? {});
-    quota.textContent = readings.length ? readings.map(([name, value]) =>
-      name + ' ' + Math.round(value * 100) + '%').join(' · ') + ' left' : 'Quota unavailable';
+    adaptiveBtn.title = 'Usage and limits · ' + (readings.length ? readings.map(([name, value]) =>
+      name + ' ' + Math.round(value * 100) + '%').join(' · ') + ' left' : 'Quota unavailable');
+    adaptiveBtn.setAttribute('aria-label', adaptiveBtn.title);
     const dark = st.theme === 'navy';
     status.className = 'sg-status ' + (st.error ? 'is-error' : st.connected ? 'is-live' : 'is-off');
     status.title = st.error ? String(st.error) : st.connected ? 'Connected to relie-web' : 'Not connected';

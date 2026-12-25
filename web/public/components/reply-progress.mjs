@@ -13,7 +13,7 @@ import {
   SECTION_LABELS,
   sectionToBlock,
 } from '../lib/reply-sections.mjs';
-import { renderReviewBlock } from './review-artifact.mjs';
+import { renderReviewBlock, reviewText } from './review-artifact.mjs';
 
 const STATUS_TEXT = { done: 'Done', writing: 'Writing…', preparing: 'Preparing…', queued: 'Queued', missing: 'Not sent' };
 
@@ -26,19 +26,19 @@ function sectionBody(section) {
   switch (section.kind) {
     case 'tldr': {
       const lines = textLines(section.body).slice(0, 3);
-      return lines.length ? h('div', { class: 'reply-tldr' }, lines.map((l) => h('p', null, l))) : null;
+      return lines.length ? h('div', { class: 'reply-tldr' }, lines.map((l) => h('p', null, reviewText(l)))) : null;
     }
     case 'risks': {
       const risks = parseRisks(section.body);
       return risks.length
         ? h('div', null, risks.map((r) => h('aside', { class: 'review-risk' },
-          h('strong', r.severity), h('span', null, r.text), r.requires_consent ? h('b', 'Consent required') : null)))
+          h('strong', r.severity), h('span', null, reviewText(r.text)), r.requires_consent ? h('b', 'Consent required') : null)))
         : null;
     }
     case 'details': {
       const details = parseDetails(section.body);
       return details.length
-        ? h('ul', { class: 'reply-details' }, details.map((d) => h('li', null, h('strong', d.title), ' ', h('span', null, d.summary))))
+        ? h('ul', { class: 'reply-details' }, details.map((d) => h('li', null, h('strong', null, reviewText(d.title)), ' ', h('span', null, reviewText(d.summary)))))
         : null;
     }
     case 'questions':

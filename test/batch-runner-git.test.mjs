@@ -37,7 +37,7 @@ it('reviews the integration checkout and rechecks a corrective wave before auto 
         if (prompt.startsWith('Review batch')) {
           observed.push(readFileSync(file, 'utf8').trim());
           const text = observed.at(-1) === 'visible'
-            ? '[T1] PASS - README contains visible\nRESULT: APPROVE'
+            ? '[R1] PASS - README contains visible\n[T1] PASS - README contains visible\nRESULT: APPROVE'
             : '[T1] FAIL - eligibility alone\nRESULT: NEEDS_FIX';
           addTurn(db, {session, role:'assistant', text});
         } else {
@@ -49,7 +49,7 @@ it('reviews the integration checkout and rechecks a corrective wave before auto 
     const br = createBatchRunner({db, runner, workspace:repo});
     const {id} = await br.startBatch({
       title:'Acceptance', autonomy:'auto', tasks:[{title:'Visibility', prompt:'Update README.md'}],
-      planText: '| Wave | Task | Owned files | Expected Outcome | Verification |\n|---|---|---|---|---|\n| 1 | Visibility | README.md | visible | read file |',
+      planText: '## Expected Result\n- [R1] Visible\n| Wave | Task | Owned files | Expected Outcome | Verification |\n|---|---|---|---|---|\n| 1 | Visibility | README.md | [R1] visible | read file |',
     });
     await waitFor(() => getBatch(db,id).status === 'merged', 20000, () => JSON.stringify(getBatch(db,id).reviews));
     assert.deepEqual(observed, ['eligible', 'visible']);
@@ -380,7 +380,7 @@ describe('batch runner worktree isolation, wave merging, fixWave, and review ver
 });
 
 describe('acceptance gate on every landing path', () => {
-  const PLAN = '| Wave | Task | Owned files | Expected Outcome | Verification |\n|---|---|---|---|---|\n| 1 | Visibility | README.md | visible | read file |';
+  const PLAN = '## Expected Result\n- [R1] Visible\n| Wave | Task | Owned files | Expected Outcome | Verification |\n|---|---|---|---|---|\n| 1 | Visibility | README.md | [R1] visible | read file |';
 
   function gatedRunner(db, verdicts) {
     return {
@@ -388,7 +388,7 @@ describe('acceptance gate on every landing path', () => {
         if (prompt.startsWith('Review batch')) {
           const next = verdicts.shift() ?? 'pass';
           if (next === 'crash') return { status: 'error', code: 1, errorText: "You've hit your usage limit" };
-          addTurn(db, { session, role: 'assistant', text: next === 'pass' ? '[T1] PASS - README contains visible\nRESULT: APPROVE' : '[T1] FAIL - missing\nRESULT: NEEDS_FIX' });
+          addTurn(db, { session, role: 'assistant', text: next === 'pass' ? '[R1] PASS - README contains visible\n[T1] PASS - README contains visible\nRESULT: APPROVE' : '[T1] FAIL - missing\nRESULT: NEEDS_FIX' });
           return { status: 'idle' };
         }
         writeFileSync(join(cwd, 'README.md'), 'visible\n');
@@ -398,7 +398,7 @@ describe('acceptance gate on every landing path', () => {
     };
   }
 
-  it('refuses to merge, open a PR or land on resume until acceptance passes; --override lands and is explicit', async () => {
+  it('refuses to merge, open a PR or land on resume until acceptance passes even with --override', async () => {
     const { root, repo } = makeRepo();
     const db = createFixture();
     try {
@@ -408,7 +408,7 @@ describe('acceptance gate on every landing path', () => {
       await waitFor(() => getBatch(db, id).status === 'completed', 10000);
       assert.ok(getBatch(db, id).preflight?.acceptance, 'plan carries acceptance criteria');
 
-      await assert.rejects(() => br.mergeBatch(id), /can't land: no acceptance review has run.*--override/);
+      await assert.rejects(() => br.mergeBatch(id), /can't land: no acceptance review has run/);
       await assert.rejects(() => br.landBatch(id), /no acceptance review has run/);
       await assert.rejects(() => br.openPullRequest(id), /no acceptance review has run/);
 
@@ -419,9 +419,9 @@ describe('acceptance gate on every landing path', () => {
       assert.equal(br.acceptanceGate(id).ok, false);
       await assert.rejects(() => br.mergeBatch(id), /acceptance review #\d+ (did not finish|returned needs_fix)/);
 
-      const merged = await br.mergeBatch(id, { override: true });
-      assert.equal(merged.batch.status, 'merged');
-      assert.equal(readFileSync(join(repo, 'README.md'), 'utf8').trim(), 'visible');
+      await assert.rejects(br.mergeBatch(id, { override: true }), /can't land/);
+      await assert.rejects(br.openPullRequest(id, { override: true }), /can't land/);
+      assert.equal(readFileSync(join(repo, 'README.md'), 'utf8').trim(), 'base');
     } finally {
       db.close();
       rmSync(root, { recursive: true, force: true });
@@ -432,12 +432,15 @@ describe('acceptance gate on every landing path', () => {
     const { root, repo } = makeRepo();
     const db = createFixture();
     try {
-      const br = createBatchRunner({ db, runner: gatedRunner(db, ['needs_fix', 'pass']), workspace: repo });
+      const br = createBatchRunner({ db, runner: gatedRunner(db, ['needs_fix', 'pass', 'pass']), workspace: repo });
       const { id } = await br.startBatch({ title: 'Gated pass', tasks: [{ title: 'Visibility', prompt: 'Update README.md' }], planText: PLAN });
       await waitFor(() => getBatch(db, id).status === 'completed', 10000);
       await br.startReview(id, { profile: 'acceptance', wait: true });
       await br.startReview(id, { profile: 'acceptance', wait: true });
       assert.deepEqual(br.acceptanceGate(id), { ok: true });
+      git(getBatch(db, id).integrationWorktree, 'commit', '--allow-empty', '-m', 'unreviewed change');
+      await assert.rejects(br.mergeBatch(id, { override: true }), /no matching acceptance/);
+      await br.startReview(id, { profile: 'acceptance', wait: true });
       assert.equal((await br.mergeBatch(id)).batch.status, 'merged');
     } finally {
       db.close();

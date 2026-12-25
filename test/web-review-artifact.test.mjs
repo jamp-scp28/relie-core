@@ -257,3 +257,15 @@ test('renderReviewBlock streams flow and sequence SVGs without interactive comme
     assert.equal(all(el, 'span').filter(s => hasClass(s, 'diagram-comment-badge')).length, 0);
   }
 });
+
+test('sectioned replies format emphasis, safe links and code without enabling raw HTML', () => {
+  const root = renderReviewArtifact({
+    id:'demo',rev:1,thesis:'**Verified** [preview](C:/work/test.png)',
+    blocks:[{kind:'bullets',items:['**Results** with `code`','<script>bad</script> [unsafe](javascript:alert(1))']}],
+  });
+  const html = all(root,'span').map(n => n.innerHTML).join('');
+  assert.match(html, /<strong>Verified<\/strong>/);
+  assert.match(html, /href="file:\/\/\/C:\/work\/test.png"/);
+  assert.match(html, /<strong>Results<\/strong> with <code>code<\/code>/);
+  assert.doesNotMatch(html, /<script>|javascript:/);
+});

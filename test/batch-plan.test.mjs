@@ -102,6 +102,20 @@ describe('extractExpectedResult', () => {
     assert.equal(extractExpectedResult('**Expected Result:** it just works\n\n**Target:** x'), 'it just works');
     assert.equal(extractExpectedResult('no plan here'), '');
   });
+
+  it('reads the <details> "## Expected Result :: summary" form of a sectioned reply (goal #173 regression)', () => {
+    const reply = [
+      '<details>',
+      '## Expected Result :: what exists when all waves finish',
+      '[R1] Card outcomes are logged. ([U6870])',
+      '[R2] Free chat is classified; "nah ... fine for now" → changed mind.',
+      '## Earlier turns :: not part of this batch',
+      '[U6863] UNRELATED: research only.',
+      '</details>',
+    ].join('\n');
+    assert.equal(extractExpectedResult(reply), '[R1] Card outcomes are logged. ([U6870])\n[R2] Free chat is classified; "nah ... fine for now" → changed mind.');
+    assert.equal(extractExpectedResult('## Why the Expected Result changed :: notes\n- x'), '');
+  });
 });
 
 describe('extractWavePlan', () => {
@@ -328,4 +342,46 @@ describe('planFromTurns with layers and budget', () => {
     assert.deepEqual(plan.layerErrors, []);
     assert.deepEqual(plan.budget, { files: 10, lines: 400, generated: [] });
   });
+});
+
+describe('sectioned-reply batch plans', () => {
+  const reply = [
+    '<reply id="p" rev="1" sections="tldr,bullets,comparison">',
+    '<tldr>',
+    'Target repository: relie-core.',
+    '</tldr>',
+    '<bullets title="What you are approving (Expected Result)">',
+    '- [R1] Desk rules exist.',
+    '- [R2] Settings list apps.',
+    '</bullets>',
+    '<comparison title="Wave-by-wave plan">',
+    '| Task | Wave | Owned files | Expected outcome | Verification |',
+    '|---|---|---|---|---|',
+    '| T1 Desk rules | W1 | src/domain/desk.mjs | [R1] rules text | node --test test/desk-domain.test.mjs |',
+    '| T2 Desk apps | W1 | src/infra/settings.mjs | [R2] app list | node --test test/desk-settings.test.mjs |',
+    '</comparison>',
+    '</reply>',
+  ].join('\n');
+
+  it('reads Expected Result from a section title and stops at the closing tag', () => {
+    assert.equal(extractExpectedResult(reply), '- [R1] Desk rules exist.\n- [R2] Settings list apps.');
+  });
+
+  it('pairs [Rn]-tagged next steps with their table rows', () => {
+    const tasks = applyPlanToTasks([
+      { wave: 1, title: 'Create src/domain/desk.mjs', prompt: '[W1] Create `src/domain/desk.mjs` rules [R1]' },
+      { wave: 1, title: 'Desk apps setting', prompt: '[W1] Add desk apps to `src/infra/settings.mjs` [R2]' },
+    ], extractWavePlan(reply));
+    assert.deepEqual(tasks.map((t) => [t.expectedOutcome, t.verification]), [
+      ['[R1] rules text', 'node --test test/desk-domain.test.mjs'],
+      ['[R2] app list', 'node --test test/desk-settings.test.mjs'],
+    ]);
+  });
+});
+
+it('selects the actual requirements over examples and parser commentary', () => {
+  const label = '<bullets title="Expected Result">\n- [R1] real result\n</bullets>';
+  const notes = '## Parser fix :: Expected Result in sectioned replies\n- Test changes';
+  assert.equal(extractExpectedResult(['~~~','## Expected Result','example','~~~',notes,label,notes].join('\n')), '- [R1] real result');
+  assert.equal(extractExpectedResult(notes), '');
 });

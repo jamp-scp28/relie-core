@@ -178,7 +178,7 @@ const ROUTES = [
   ['POST', '/api/batches', ({ api, body }) => api.startBatch(body ?? {})],
   ['POST', '/api/batches/preview-repo', ({ api, body }) => api.previewBatchRepo(body ?? {})],
   ['GET', /^\/api\/batches\/([^/]+)$/, async ({ api }, [id]) => ({ batch: await api.getBatch(id) })],
-  // `override: true` lands despite a failed/missing acceptance review (recorded on the goal).
+  // The batch runner enforces planned acceptance even for legacy override requests.
   ['POST', /^\/api\/batches\/([^/]+)\/merge$/, ({ api, body }, [id]) => api.mergeBatch(id, { override: body?.override === true })],
   ['POST', /^\/api\/batches\/([^/]+)\/pr$/, ({ api, body }, [id]) => api.openBatchPr(id, { override: body?.override === true })],
   ['POST', /^\/api\/batches\/([^/]+)\/finish$/, ({ api, body }, [id]) => api.setBatchFinish(id, body?.finish)],

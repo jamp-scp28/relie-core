@@ -19,7 +19,8 @@ import {
 } from '../app/loop-ledger.mjs';
 import { isTimestampAtOrBefore, readGoalPause, resolveCurrentStepKey } from '../app/loop-pause.mjs';
 import { createReviewActions, detailFromTurn } from '../app/review-actions.mjs';
-import { buildTurnNote } from '../app/turn-note.mjs';
+import { planningHistory } from '../domain/batch-plan.mjs';
+import { buildTurnNote, isBatchPlanPrompt } from '../app/turn-note.mjs';
 import { resolveGrants } from '../domain/grants.mjs';
 import { isDisallowedByEffects } from '../domain/command-policy.mjs';
 import { normalizeStopKeys } from '../domain/coordinator.mjs';
@@ -934,6 +935,7 @@ export function createStandaloneApi({
         });
 
     const note = buildTurnNoteImpl({
+      planningSources: isBatchPlanPrompt(prompt) ? planningHistory(getTurns(db, id)) : [],
       workspace,
       prompt,
       project,

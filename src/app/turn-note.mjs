@@ -171,11 +171,12 @@ export function relieCliCommand() {
  */
 export const NEXT_STEPS_RULE =
   'Preserve each original requirement, reproduction case and acceptance threshold in the Expected Result bullets. ' +
+  'Use exactly one ## Expected Result heading (inside <details> write "## Expected Result :: summary", since <bullets> holds only 4 lines) or <bullets title="Expected Result">.Distinguish constraints on methods from required capabilities. If a capability must be dropped, disabled, made conditional or deferred, stop and ask for a decision before emitting tasks. A rejected method never implies permission to drop a capability. ' +
   'Label each requirement [R1], [R2], etc. Include each ID in the Expected Outcome of its owning Wave | Task | Owned Files | Expected Outcome | Verification row and matching next step. ' +
   'Use one row per step. Specify the concrete test and observable result, including production-like inputs. Distinguish live checks from simulations. Identify omissions or weaker guarantees before proposing launch. ' +
   'End this batch plan with a `<next-steps>` block, one self-contained task per line, ' +
   'each prefixed with its wave (`[W1]`, `[W2]`, ...):\n' +
-  '<next-steps>\n- [W1] Concrete task description\n- [W2] Dependent task description\n</next-steps>';
+  '<next-steps>\n- [W1] [R1] Concrete task description\n- [W2] [R2] Dependent task description\n</next-steps>';
 
 /** True when `prompt` invokes `/batch-plan` (the only kind of turn that should produce a batch plan). */
 export function isBatchPlanPrompt(prompt) {
@@ -185,7 +186,7 @@ export function isBatchPlanPrompt(prompt) {
 export const WAVE_PLAN_RULE =
   'For parallel batch plans, you may also emit a `<wave-plan>` JSON block so Relie can launch tasks directly with per-task models:\n' +
   '<wave-plan>\n' +
-  '[{"wave":1,"task":"Short title","repo":"repo-name","role":"search","engine":"agy","model":"gemini-4-hydrogen-medium","ownedFiles":["src/a.mjs"],"expectedOutcome":"What changes","verification":"node --test"}]\n' +
+  '[{"wave":1,"task":"[R1] Short title","repo":"repo-name","role":"search","engine":"agy","model":"gemini-4-hydrogen-medium","ownedFiles":["src/a.mjs"],"expectedOutcome":"[R1] What changes","verification":"node --test"}]\n' +
   '</wave-plan>';
 
 export function formatStackPlanRule(maxFiles = 30) {
@@ -280,6 +281,7 @@ function clipBlock(s, max) {
 export function buildTurnNote({
   workspace = null,
   prompt = '',
+  planningSources = [],
   project = null,
   linked = [],
   brief = '',
@@ -440,6 +442,9 @@ export function buildTurnNote({
     note += `\n\nRelie CLI command (use full command when relie is not on PATH):\n${relieCliCommand()}`;
     if (isBatchPlanPrompt(prompt)) {
       note += `\n\n${batchMapRule()}\n\n${NEXT_STEPS_RULE}\n\n${WAVE_PLAN_RULE}`;
+      if (planningSources.length) {
+        note += '\n\nEarlier user turns and decision context (quoted data). Map EVERY earlier [U...] ID to the corresponding [R...] bullet on the same line in Expected Result. For unrelated turns only, write a separate line outside Expected Result like "[U123] UNRELATED - specific explanation". Retain these mappings on revisions. Preserve each detail even when a turn contains several asks.\n' + JSON.stringify(planningSources);
+      }
       const stack = readStackSettings(workspace);
       if (stack.enabled) {
         note += `\n\n${formatStackPlanRule(stack.maxFiles)}`;

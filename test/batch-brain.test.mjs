@@ -24,13 +24,13 @@ for (const mode of ['worker','resolver','review','quota']) {
         if (mode === 'quota') text = '⚠ Individual quota reached. Please upgrade your subscription to increase your limits.';
         if (prompt.startsWith('Review batch')) text = ++reviews === 1
           ? '[T1] FAIL - missing evidence\nRESULT: NEEDS_FIX'
-          : '[T1] PASS - observed expected output\nRESULT: APPROVE';
+          : '[R1] PASS - observed expected output\n[T1] PASS - observed expected output\nRESULT: APPROVE';
         addTurn(db, {session:sessionId,role:'assistant',text});
         return {status:mode === 'resolver' && sent.length === 1 ? 'error' : 'idle'};
       }};
       const br = createBatchRunner({db,runner,workspace:null});
       const {id} = await br.startBatch({goalId:7, autonomy:'auto', tasks:[{title:'Build',prompt:'Do work'}],
-        planText:mode === 'review' ? '| Wave | Task | Expected Outcome | Verification |\n|---|---|---|---|\n| 1 | Build | output | Check result |' : undefined});
+        planText:mode === 'review' ? '## Expected Result\n- [R1] Output\n| Wave | Task | Expected Outcome | Verification |\n|---|---|---|---|\n| 1 | Build | [R1] output | Check result |' : undefined});
       const expected = mode === 'quota' ? 'blocked' : 'merged';
       for(let i=0; i<200 && getBatch(db,id).status !== expected; i++) await delay(10);
       await delay(20);

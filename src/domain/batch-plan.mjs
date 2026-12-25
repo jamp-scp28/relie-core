@@ -6,7 +6,17 @@
 
 import { parseBooleanFlag, pickExecutionPolicy } from './execution-policy.mjs';
 
-const EXPECTED_RE = /expected\s+result/i;
+const RESULT_LABEL = /^(?:what you are approving\s*\(\s*expected\s+result\s*\)|expected\s+result)\s*:?\s*$/i;
+
+function resultHeading(line) {
+  const tag = line.match(/^\s*<bullets\b[^>]*\btitle\s*=\s*["']([^'"]+)["'][^>]*>\s*$/i);
+  if (tag) return RESULT_LABEL.test(tag[1].trim()) ? '' : null;
+  const heading = line.match(/^\s*#{1,6}\s+(.+)$/);
+  const bold = (heading?.[1] ?? line).match(/^\s*\*\*(.+?)\*\*\s*:?\s*(.*)$/);
+  if (bold && RESULT_LABEL.test(bold[1])) return bold[2];
+  // Sectioned replies only allow `## Title :: one-line summary` headings inside <details>.
+  return heading && RESULT_LABEL.test(heading[1].replace(/\s+::\s.*$/, '').trim()) ? '' : null;
+}
 
 function cleanLine(line) {
   return String(line ?? '').replace(/\s+$/, '');
@@ -19,6 +29,8 @@ function isSectionBreak(line) {
   if (/^(-{3,}|\*{3,}|_{3,})$/.test(t)) return true;
   if (t.startsWith('|')) return true;
   if (/^\*\*[^*]+:?\*\*:?\s*$/.test(t)) return true;
+  // A lone tag line, such as the `</bullets>` that closes a sectioned-reply section.
+  if (/^<\/?[a-z][\w-]*(?:\s[^>]*)?>$/i.test(t)) return true;
   return false;
 }
 
@@ -30,12 +42,25 @@ function isSectionBreak(line) {
  */
 export function extractExpectedResult(text) {
   const lines = String(text ?? '').split(/\r?\n/);
-  const at = lines.findIndex((l) => EXPECTED_RE.test(l) && (/^\s*#{1,6}\s/.test(l) || /\*\*/.test(l)));
+  let at = -1;
+  let inline = '';
+  let fence = '';
+  for (const [i, line] of lines.entries()) {
+    const marker = line.trim().match(/^(\x60{3}|~~~)/)?.[1];
+    if (marker) {
+      if (!fence) fence = marker;
+      else if (marker === fence) fence = '';
+      continue;
+    }
+    if (fence) continue;
+    const label = resultHeading(line);
+    if (label === null) continue;
+    if (at !== -1) throw new Error('Ambiguous batch plan. Use exactly one Expected Result section.');
+    at = i;
+    inline = label;
+  }
   if (at === -1) return '';
-
   const out = [];
-  // Text after the label on the same line ("**Expected Result:** it works") counts too.
-  const inline = lines[at].replace(/^\s*#{1,6}\s*/, '').replace(/^.*expected\s+result[^:*]*\)?\s*:?\s*(\*\*)?\s*:?/i, '').trim();
   if (inline) out.push(inline);
 
   for (let i = at + 1; i < lines.length; i += 1) {
@@ -541,7 +566,7 @@ export function planFromTurns(turns, { snapshot = false } = {}) {
       const layers = extractLayers(t.text, rows);
       const { errors: layerErrors } = validateLayers(layers, rows);
       return {
-        ...(snapshot ? { planText: t.text, request: sourceRequest(list.slice(0, i)) } : {}),
+        ...(snapshot ? { planTurnId: t.id, planText: t.text, ...sourceRequest(list.slice(0, i)) } : {}),
         expectedResult,
         rows,
         targetRepo: extractTargetRepo(t.text, rows),
@@ -555,10 +580,28 @@ export function planFromTurns(turns, { snapshot = false } = {}) {
   return null;
 }
 
+// A short answer ("no, first, second") needs the questions it answered.
+export function planningHistory(turns) {
+  const history = [];
+  let questions;
+  for (const t of turns) {
+    if (t.role === 'assistant') {
+      questions = t.text?.match(/<questions>([\s\S]*?)<\/questions>/i)?.[1]?.trim();
+    } else if (t.role === 'user' && t.text?.trim()) {
+      history.push({ id: '[U' + (t.id ?? history.length + 1) + ']', ...(questions ? { questions } : {}), text: t.text });
+      questions = undefined;
+    }
+  }
+  return history;
+}
+
 function sourceRequest(turns) {
-  const asks = turns.filter(t => t.role === 'user').map(t => t.text);
-  const start = asks.findLastIndex(text => /\/batch-plan\b/i.test(text));
-  return asks.slice(start).join('\n');
+  const history = planningHistory(turns);
+  const start = history.findLastIndex(t => /\/batch-plan\b/i.test(t.text));
+  return {
+    request: history.map(t => (t.questions ? 'Prior questions (reference only) ' + t.questions + '\n' : '') + t.id + ' ' + t.text).join('\n'),
+    sources: start > 0 ? history.slice(0, start).map(t => t.id) : [],
+  };
 }
 
 function words(s) {

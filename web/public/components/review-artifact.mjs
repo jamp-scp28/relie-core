@@ -1,12 +1,29 @@
 import { h } from '../lib/h.mjs';
-import { renderDiagramSvg } from '../lib/diagram-svg.mjs';
 import { openReviewInspector } from './review-inspector.mjs';
+import { renderDiagramSvg } from '../lib/diagram-svg.mjs';
+
+import { renderInline, renderMarkdown } from '../lib/markdown.mjs';
+
+export function reviewText(value, insideButton = false) {
+  const text = String(value ?? '');
+  // Inspection targets are buttons. Keep their label formatting without nesting links.
+  const rendered = renderInline(text);
+  const html = insideButton ? rendered.replace(/<\/?a(?: [^>]*)?>/g, '') : rendered;
+  return html === text ? text : h('span', {class:'review-inline', html});
+}
+
+function detailBody(text) {
+  // Leave plain evidence as a text node, even when it contains literal HTML.
+  return /(?:^|\n)\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s|\|)|\*[^*\n]+\*|__[^_\n]+__|\x60|\]\(|https?:\/\//.test(text)
+    ? h('div', {class:'review-evidence', html:renderMarkdown(text)})
+    : h('p', null, text);
+}
 
 function renderDetail(result) {
   const value = result?.detail ?? result;
-  if (typeof value === 'string') return h('p', value);
+  if (typeof value === 'string') return detailBody(value);
   return h('div', null, [value?.text, value?.evidence, value?.assumption, value?.assumptions].flat()
-    .filter(Boolean).map(item => h('p', null, item.text ?? item.label ?? String(item))));
+    .filter(Boolean).map(item => detailBody(item.text ?? item.label ?? String(item))));
 }
 
 function disclosure(section, load) {
@@ -29,7 +46,7 @@ function disclosure(section, load) {
   const details = h('details', {
     dataset: { targetId: target_id },
     onToggle: () => { if (details.open) return expand(); },
-  }, h('summary', null, h('strong', title), h('span', summary)), body);
+  }, h('summary', null, h('strong', null, reviewText(title)), h('span', null, reviewText(summary))), body);
   return details;
 }
 
@@ -45,7 +62,7 @@ function comparison(block, inspect) {
           h('th', { scope: 'row' }, inspect(option, option.label), best && h('small', 'Recommended')),
           option.values.map((cell, i) => {
             // Plain strings have no server-side note target. Never invent an ID from position.
-            if (typeof cell === 'string') return h('td', cell);
+            if (typeof cell === 'string') return h('td', null, reviewText(cell));
             const label = [option.label, criteria[i], cell.value].join(' · ');
             return h('td', null, inspect({ ...cell, label }, cell.value));
           }));
@@ -93,13 +110,13 @@ function visual(block, inspect, onInspect, drafts) {
 }
 
 function bullets(items) {
-  return h('ul', null, items.slice(0, 4).map(item => h('li', null, item)));
+  return h('ul', null, items.slice(0, 4).map(item => h('li', null, reviewText(item))));
 }
 
 /** Render one visual block without inspection targets (used while a sectioned reply streams). */
 export function renderReviewBlock(block) {
   if (!block) return null;
-  return visual(block, (_target, content) => content, null, null) ?? null;
+  return visual(block, (_target, content) => reviewText(content), null, null) ?? null;
 }
 
 /**
@@ -132,19 +149,19 @@ export function renderReviewArtifact(artifact, { loadDetail, notes = artifact.no
   }
   function inspect(target, content) {
     const { target_id, label = target.text ?? target.path } = target;
-    if (!target_id) return content;
+    if (!target_id) return reviewText(content);
     const button = h('button', {
       type: 'button', class: 'review-target', dataset: { targetId: target_id },
       title: 'Comment', 'aria-label': 'Inspect ' + label, 'aria-expanded': 'false',
       onClick: () => openInspector({ ...target, label }, button),
-    }, content);
+    }, reviewText(content, true));
     button.dataset.noted = String(drafts.has(target_id));
     return button;
   }
 
   return h('article', { class: 'review-artifact', dataset: { artifactId: artifact.id, rev: artifact.rev } },
-    h('header', null, h('small', null, artifact.provenance ?? artifact.id, ' · r', artifact.rev),
-      h('p', null, artifact.thesis)),
+    h('header', null, artifact.provenance ? h('small', null, artifact.provenance, ' · r', artifact.rev) : null,
+      String(artifact.thesis).split('\n').map(line => h('p', null, reviewText(line)))),
     h('p', { class: 'review-hint' }, 'Click any item to comment'),
     artifact.blocks.slice(0, 2).map(block => {
       const label = block.title ?? block.kind;
