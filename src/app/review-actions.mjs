@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
-import { getTurns } from '../infra/db/sessions.mjs';
+import { getSession, getTurns } from '../infra/db/sessions.mjs';
+import { recordSuggestionOutcome } from '../infra/db/suggestions.mjs';
+import { classifyCardSubmission } from '../domain/brain/suggestions.mjs';
 import { parseReview, validateReviewDelta } from '../domain/review.mjs';
 import { replyDetailBody } from '../../web/public/lib/reply-sections.mjs';
 
@@ -97,6 +99,67 @@ function formatDeltaMessage(delta) {
   return `<review-reply>${JSON.stringify(delta)}</review-reply>`;
 }
 
+function serializeOption(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function summarizeCardOutcomes(outcomes) {
+  if (!Array.isArray(outcomes) || outcomes.length === 0) return null;
+  if (outcomes.length === 1) {
+    const first = outcomes[0];
+    return {
+      outcome: first.outcome,
+      option: serializeOption(first.option),
+      followedRecommended: first.followedRecommended,
+      reasons: first.reasons ?? [],
+    };
+  }
+  const allAccepted = outcomes.every((o) => o.outcome === 'accepted');
+  const outcome = allAccepted ? 'accepted' : 'other_choice';
+  const optionMap = Object.fromEntries(outcomes.map((o) => [o.questionId, o.option]));
+  const reasons = Array.from(
+    new Set(outcomes.flatMap((o) => (Array.isArray(o.reasons) ? o.reasons : []))),
+  );
+  return {
+    outcome,
+    option: serializeOption(optionMap),
+    followedRecommended: allAccepted,
+    reasons,
+  };
+}
+
+function recordCardOutcome(db, sessionId, cur, delta) {
+  try {
+    const summary = summarizeCardOutcomes(classifyCardSubmission(cur.review, delta));
+    if (!summary) return null;
+    let goalId = null;
+    try {
+      goalId = getSession(db, sessionId)?.goalId ?? null;
+    } catch {
+      goalId = null;
+    }
+    return recordSuggestionOutcome(db, {
+      sessionId,
+      goalId,
+      turnId: cur.turnId,
+      artifactId: cur.review.id,
+      rev: cur.review.rev,
+      outcome: summary.outcome,
+      option: summary.option,
+      followedRecommended: summary.followedRecommended,
+      reasons: summary.reasons,
+    });
+  } catch {
+    return null;
+  }
+}
+
 function deltaHash(delta) {
   return createHash('sha256').update(JSON.stringify(delta)).digest('hex');
 }
@@ -191,6 +254,7 @@ export function createReviewActions({
         result = await sendMessage(sessionId, formatDeltaMessage(delta), { author: 'human' });
       }
       submitted.add(key);
+      recordCardOutcome(db, sessionId, cur, delta);
       return { ok: true, artifact_id: delta.artifact_id, rev: delta.rev, hash: deltaHash(delta).slice(0, 16), result };
     } finally {
       inflight.delete(key);
