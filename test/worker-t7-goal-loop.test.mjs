@@ -21,6 +21,7 @@ import {
 import { recordLoopRound } from '../src/infra/db/loop-rounds.mjs';
 import { ensurePostmortemsSchema } from '../src/infra/db/postmortems.mjs';
 import { addTurn, createSession, getSession, setStatus } from '../src/infra/db/sessions.mjs';
+import { ensureProvenanceSchema, recordSessionOrigin } from '../src/infra/db/provenance.mjs';
 
 function makeTempWorkspace(prefix = 'relie-worker-t7-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -159,14 +160,14 @@ describe('worker T7 goal-loop integration', () => {
       });
 
       // Seed an active running step session for this goal -> signal must NOT be applied yet.
-      createSession(db, {
-        id: 'step-running-1',
-        title: 'Running step',
-        engine: 'claude',
-        project: 'relie',
-        goalId,
-      });
-      setStatus(db, 'step-running-1', 'running');
+      // Origins live in session_origins. Coordinator and job sessions stay running throughout and
+      // must never hold a signal back; only the loop_step session does.
+      ensureProvenanceSchema(db);
+      for (const [id, origin] of [['step-running-1', 'loop_step'], ['coord-running', 'coordinator'], ['job-running', 'job']]) {
+        createSession(db, { id, title: id, engine: 'claude', project: 'relie', goalId });
+        recordSessionOrigin(db, { sessionId: id, origin });
+        setStatus(db, id, 'running');
+      }
 
       const signalText = `<goal-signal>${JSON.stringify({
         facts: { ci: 'green' },
@@ -184,7 +185,7 @@ describe('worker T7 goal-loop integration', () => {
           return { status: 'idle', code: 0 };
         },
       });
-      runner.sessionIds = () => (stepRunning ? ['step-running-1'] : []);
+      runner.sessionIds = () => [...(stepRunning ? ['step-running-1'] : []), 'coord-running', 'job-running'];
 
       await runWorker({
         db,
