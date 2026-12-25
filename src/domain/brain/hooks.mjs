@@ -145,6 +145,58 @@ function oneLine(text, max) {
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
+function isSuggestionRedirectCase(c) {
+  const category = String(c?.category ?? '').trim().toLowerCase();
+  const source = String(c?.signalSource ?? c?.signal_source ?? '').trim().toLowerCase();
+  return category === 'suggestion_redirect' || source === 'suggestion_redirect';
+}
+
+function tryParseJsonObject(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatRedirectOptions(raw) {
+  if (Array.isArray(raw)) {
+    const items = raw.map((opt) => oneLine(opt, 160)).filter(Boolean);
+    return items.length > 0 ? items.map((opt) => `"${opt}"`).join(' | ') : '';
+  }
+  if (typeof raw === 'string') return oneLine(raw, DISTILL_REPLY_CHARS);
+  return '';
+}
+
+function extractSuggestionRedirectDetails(c) {
+  const replyRaw = c.replyNExcerpt ?? c.reply_n_excerpt ?? '';
+  const replyObj = tryParseJsonObject(replyRaw);
+  const meta =
+    c.suggestion && typeof c.suggestion === 'object'
+      ? c.suggestion
+      : c.meta && typeof c.meta === 'object'
+        ? c.meta
+        : null;
+
+  const question = c.question ?? c.questionText ?? meta?.question ?? replyObj?.question ?? replyObj?.text ?? '';
+  const options = c.options ?? meta?.options ?? replyObj?.options ?? null;
+  const recommended = c.recommended ?? meta?.recommended ?? replyObj?.recommended ?? '';
+  const instead = c.correctionText ?? c.correction_text ?? '';
+
+  return {
+    question: question ? oneLine(question, DISTILL_PROMPT_CHARS) : '',
+    optionsText: formatRedirectOptions(options),
+    recommended: recommended ? oneLine(recommended, 240) : '',
+    instead: oneLine(instead, DISTILL_CORRECTION_CHARS),
+    hasStructuredReply: Boolean(replyObj && ('options' in replyObj || 'recommended' in replyObj)),
+    replyRaw,
+  };
+}
+
 export const DISTILL_INSTRUCTIONS = [
   'You are distilling HOW this user wants an AI agent to think and work, from moments where they pushed back on it.',
   'The aim is NOT to record what the conversation was about. Find the reasoning failure behind each pushback and turn it',
@@ -217,6 +269,16 @@ export function buildDistillPrompt(cases = [], existingItems = [], { goalTitles 
     groups.get(key).push(c);
   }
 
+  const hasRedirectCases = cases.some(isSuggestionRedirectCase);
+  if (hasRedirectCases) {
+    lines.push(
+      '',
+      'For suggestion_redirect cases, the user bypassed the offered options and recommended choice and steered another way.',
+      'Extract domain-free rules about what kind of option or recommendation the agent should have offered or avoided',
+      '(do not copy subject-specific option labels into global rules; keep topic-specific choices scoped to the goal).',
+    );
+  }
+
   lines.push('', 'Correction cases, grouped by session:');
   for (const [key, group] of groups) {
     group.sort((a, b) => Number(a.id) - Number(b.id));
@@ -233,10 +295,24 @@ export function buildDistillPrompt(cases = [], existingItems = [], { goalTitles 
       const asked = c.promptNExcerpt ?? c.prompt_n_excerpt;
       const reply = c.replyNExcerpt ?? c.reply_n_excerpt;
       const correction = c.correctionText ?? c.correction_text ?? '';
-      lines.push(`### Case #${c.id} [${c.category || 'steering'}, signals: ${(c.reasons ?? []).join(', ') || 'n/a'}]`);
-      if (asked) lines.push(`User had asked: "${oneLine(asked, DISTILL_PROMPT_CHARS)}"`);
-      if (reply) lines.push(`Agent reply (tail): "${oneLine(reply, DISTILL_REPLY_CHARS)}"`);
-      lines.push(`User pushback (full): "${oneLine(correction, DISTILL_CORRECTION_CHARS)}"`);
+      const redirect = isSuggestionRedirectCase(c);
+      const caseLabel = c.category || (redirect ? 'suggestion_redirect' : 'steering');
+      lines.push(`### Case #${c.id} [${caseLabel}, signals: ${(c.reasons ?? []).join(', ') || 'n/a'}]`);
+      if (redirect) {
+        const rd = extractSuggestionRedirectDetails(c);
+        if (asked) lines.push(`User had asked: "${oneLine(asked, DISTILL_PROMPT_CHARS)}"`);
+        if (rd.question) lines.push(`Question offered: "${rd.question}"`);
+        lines.push(`Options offered: ${rd.optionsText || '(none recorded)'}`);
+        lines.push(`Recommended option: ${rd.recommended ? `"${rd.recommended}"` : '(none recorded)'}`);
+        if (!rd.hasStructuredReply && rd.replyRaw) {
+          lines.push(`Agent reply (tail): "${oneLine(rd.replyRaw, DISTILL_REPLY_CHARS)}"`);
+        }
+        lines.push(`What the user did instead: "${rd.instead}"`);
+      } else {
+        if (asked) lines.push(`User had asked: "${oneLine(asked, DISTILL_PROMPT_CHARS)}"`);
+        if (reply) lines.push(`Agent reply (tail): "${oneLine(reply, DISTILL_REPLY_CHARS)}"`);
+        lines.push(`User pushback (full): "${oneLine(correction, DISTILL_CORRECTION_CHARS)}"`);
+      }
     }
   }
   return lines.join('\n');

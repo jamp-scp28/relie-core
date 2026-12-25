@@ -59,8 +59,12 @@ function closedGoalsForLoop(db, loopId) {
     .filter((g) => isClosed(g.status) && g.closedAt);
 }
 
-function goalCounts(db, goalId, now) {
-  const evidence = loadGoalEvidence(db, goalId, { includeRelated: false, until: now });
+function goalCounts(db, goalId, now, { countSuggestionRedirects = true } = {}) {
+  const evidence = loadGoalEvidence(db, goalId, {
+    includeRelated: false,
+    until: now,
+    countSuggestionRedirects,
+  });
   return evidence ? countInterventions(evidence) : countInterventions(null);
 }
 
@@ -93,6 +97,12 @@ function noteGoalFor(db, loopId, retro) {
  */
 export async function runRetroAutomation(db, api, settings = {}, now = new Date().toISOString()) {
   const cfg = { ...DEFAULT_RETRO_SETTINGS, ...(settings ?? {}) };
+  const countSuggestionRedirects =
+    typeof settings?.countSuggestionRedirects === 'boolean'
+      ? settings.countSuggestionRedirects
+      : typeof settings?.retro?.countSuggestionRedirects === 'boolean'
+        ? settings.retro.countSuggestionRedirects
+        : DEFAULT_RETRO_SETTINGS.countSuggestionRedirects;
   const at = toIso(now);
   const result = { started: [], repaired: [], applied: [], pending: [], evaluated: [], errors: [] };
   const attempt = async (label, fn) => {
@@ -141,7 +151,7 @@ export async function runRetroAutomation(db, api, settings = {}, now = new Date(
               : [];
           const totals = { gate: 0, steering: 0, friction: 0, total: 0 };
           for (const goalId of windowGoals) {
-            const c = goalCounts(db, goalId, at);
+            const c = goalCounts(db, goalId, at, { countSuggestionRedirects });
             for (const k of Object.keys(totals)) totals[k] += c[k];
           }
           // Evaluation compares one closed goal, so the baseline is the per-goal average.
@@ -180,7 +190,12 @@ export async function runRetroAutomation(db, api, settings = {}, now = new Date(
             .prepare(`SELECT 1 FROM goal_events WHERE goal_id = ?1 AND kind = ?2 AND data LIKE ?3 LIMIT 1`)
             .get(next.id, EVAL_EVENT_KIND, `${marker}:%`);
           if (!seen) {
-            const verdict = evaluateAutoApply(db, loopId, goalCounts(db, next.id, at), { now: at });
+            const verdict = evaluateAutoApply(
+              db,
+              loopId,
+              goalCounts(db, next.id, at, { countSuggestionRedirects }),
+              { now: at },
+            );
             addEvent(db, { goal: next.id, kind: EVAL_EVENT_KIND, data: `${marker}: ${verdict.reason}`, now: at });
             if (verdict.reverted) {
               addNote(
@@ -210,7 +225,7 @@ export async function runRetroAutomation(db, api, settings = {}, now = new Date(
         let steering = 0;
         for (const g of window.goals) {
           if (since && !isAfter(g.updatedAt, since)) continue;
-          steering += goalCounts(db, g.id, at).steering;
+          steering += goalCounts(db, g.id, at, { countSuggestionRedirects }).steering;
         }
         if (steering >= Number(cfg.retroSteeringThreshold)) trigger = { reason: 'steering' };
       }
@@ -224,6 +239,7 @@ export async function runRetroAutomation(db, api, settings = {}, now = new Date(
         maxSessions: cfg.retroMaxSessions,
         maxChars: cfg.retroMaxChars,
         includeRelated: cfg.retroIncludeRelated,
+        countSuggestionRedirects,
         now: at,
       });
       result.started.push({ retroId: retro.id, loopId, reason: trigger.reason });

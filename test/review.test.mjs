@@ -48,9 +48,56 @@ test('validates compact diff, metrics, bullets and zero questions', () => {
     { kind: 'diff', before: 'retry()', after: 'retry(key)' },
     { kind: 'metrics', items: [{ label: 'Lost writes', value: 0 }] },
     { kind: 'bullets', items: ['One', 'Two', 'Three', 'Four'] },
+    {
+      kind: 'sequence',
+      participants: [{ target_id: 'client', label: 'Client' }, { target_id: 'api', label: 'API' }],
+      messages: [
+        { target_id: 'msg_1', from: 'client', to: 'api', label: 'POST /retry' },
+        { from: 'api', to: 'client' },
+      ],
+    },
+    { kind: 'sequence', participants: [{ target_id: 'solo', label: 'Worker' }] },
+    {
+      kind: 'flow',
+      nodes: [{ target_id: 'a', label: 'A' }, { target_id: 'b', label: 'B' }],
+      edges: [{ target_id: 'edge_1', from: 'a', to: 'b', label: 'next' }],
+    },
   ]) {
     const minimal = { v: 1, id: 'test', rev: 1, thesis: 'Result', blocks: [{ ...block, target_id: 'result' }] };
     assert.deepEqual(validateReview(minimal), minimal);
+  }
+});
+
+test('validates sequence target references and rejects invalid sequence blocks', () => {
+  const sequence = {
+    kind: 'sequence',
+    target_id: 'seq',
+    participants: [{ target_id: 'p1', label: 'Client' }, { target_id: 'p2', label: 'API' }],
+    messages: [{ target_id: 'm1', from: 'p1', to: 'p2', label: 'Send' }],
+  };
+  const valid = {
+    v: 1, id: 'seq_test', rev: 1, thesis: 'Sequence check.',
+    blocks: [sequence],
+    notes: [{ target_id: 'p1', text: 'Sender' }, { target_id: 'm1', text: 'Retryable' }],
+    questions: [{ ...confirm, target_id: 'm1' }],
+  };
+  assert.deepEqual(validateReview(valid), valid);
+
+  const make = (patch) => ({ v: 1, id: 'seq_test', rev: 1, thesis: 'Bad', blocks: [{ ...sequence, ...patch }] });
+  for (const patch of [
+    { participants: [] },
+    { participants: Array.from({ length: 13 }, (_, i) => ({ target_id: `p${i}`, label: `P${i}` })) },
+    { participants: [{ target_id: 'p1', label: 'A' }, { target_id: 'p1', label: 'B' }] },
+    { participants: [{ target_id: 'p1', label: ' ' }] },
+    { participants: [{ target_id: 'p1', label: 'A', extra: true }] },
+    { messages: [{ target_id: 'm1', from: 'p1', to: 'missing' }] },
+    { messages: [{ target_id: 'p1', from: 'p1', to: 'p2' }] },
+    { messages: [{ target_id: 'm1', from: 'p1', to: 'p2', label: '   ' }] },
+    { messages: [{ target_id: 'm1', from: 'p1', to: 'p2', extra: true }] },
+    { messages: Array.from({ length: 21 }, (_, i) => ({ target_id: `m${i}`, from: 'p1', to: 'p2' })) },
+    { extra: 'nope' },
+  ]) {
+    assert.throws(() => validateReview(make(patch)), TypeError);
   }
 });
 

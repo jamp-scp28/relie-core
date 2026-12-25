@@ -24,7 +24,8 @@ import {
   parseDistillResponse,
 } from '../domain/brain/hooks.mjs';
 import { resolveCodexBin } from '../infra/codex-config.mjs';
-import { detectCorrectionSignal, extractUserIntent, tokenizeText } from '../domain/brain/nlp.mjs';
+import { detectCorrectionSignal, estimateTokens, extractUserIntent, tokenizeText } from '../domain/brain/nlp.mjs';
+import { computeFollowRate } from '../domain/brain/suggestions.mjs';
 import {
   addBrainCase,
   addBrainItem,
@@ -44,6 +45,7 @@ import {
   updateBrainItem,
 } from '../infra/db/brain.mjs';
 import { ensureGitChecks } from '../infra/db/git-checks.mjs';
+import { listSuggestionOutcomes } from '../infra/db/suggestions.mjs';
 import { listGoalFacts } from '../infra/db/goal-facts.mjs';
 import { getGoal } from '../infra/db/goals.mjs';
 import { getGoalLoop, getLoopTemplate } from '../infra/db/loops.mjs';
@@ -211,6 +213,111 @@ function advanceSessionTurnNumber(db, { sessionId = null, turnNumber = null, rec
   return nextTurn;
 }
 
+const SUGGESTION_CALIBRATION_MIN_ELIGIBLE = 5;
+const SUGGESTION_CALIBRATION_WINDOW = 20;
+const SUGGESTION_CALIBRATION_SCAN_LIMIT = 500;
+const SUGGESTION_CALIBRATION_THRESHOLD = 0.5;
+const MAX_REPLY_EXCERPT_CHARS = 800;
+
+function formatSuggestionRecommended(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'boolean') return value ? 'yes' : 'no';
+  if (Array.isArray(value)) return value.map((item) => String(item ?? '').trim()).filter(Boolean).join(', ');
+  return String(value).trim();
+}
+
+function buildSuggestionRedirectExcerpt(suggestion, fallback = '') {
+  if (!suggestion || typeof suggestion !== 'object') return fallback;
+  const questions = Array.isArray(suggestion.review?.questions) ? suggestion.review.questions : [];
+  const primary =
+    questions.find(
+      (q) =>
+        q &&
+        typeof q === 'object' &&
+        Object.hasOwn(q, 'recommended') &&
+        q.recommended !== undefined &&
+        q.recommended !== null,
+    ) ??
+    questions[0] ??
+    null;
+
+  const question = String(suggestion.question ?? suggestion.questionText ?? primary?.text ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const rawOptions = suggestion.options ?? primary?.options ?? null;
+  const optionsList = Array.isArray(rawOptions)
+    ? rawOptions.map((opt) => String(opt ?? '').replace(/\s+/g, ' ').trim()).filter(Boolean)
+    : typeof rawOptions === 'string' && rawOptions.trim()
+      ? [rawOptions.replace(/\s+/g, ' ').trim()]
+      : null;
+  const rawRecommended =
+    Object.hasOwn(suggestion, 'recommended') && suggestion.recommended !== undefined && suggestion.recommended !== null
+      ? suggestion.recommended
+      : primary && Object.hasOwn(primary, 'recommended')
+        ? primary.recommended
+        : null;
+  const recommended = formatSuggestionRecommended(rawRecommended).replace(/\s+/g, ' ').trim();
+
+  if ((!optionsList || optionsList.length === 0) && !recommended) {
+    return fallback;
+  }
+
+  const cap = (s, max) => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
+  for (const [qMax, oMax, rMax] of [[200, 140, 160], [120, 90, 120], [80, 60, 80], [60, 40, 60]]) {
+    const payload = {};
+    if (question) payload.question = cap(question, qMax);
+    if (optionsList && optionsList.length > 0) payload.options = optionsList.map((o) => cap(o, oMax));
+    if (recommended) payload.recommended = cap(recommended, rMax);
+    const serialized = JSON.stringify(payload);
+    if (serialized.length <= MAX_REPLY_EXCERPT_CHARS) return serialized;
+  }
+
+  const minimal = {};
+  if (question) minimal.question = cap(question, 80);
+  if (recommended) minimal.recommended = cap(recommended, 120);
+  if (optionsList && optionsList.length > 0) {
+    minimal.options = [];
+    for (const opt of optionsList) {
+      const next = [...minimal.options, cap(opt, 40)];
+      if (JSON.stringify({ ...minimal, options: next }).length <= MAX_REPLY_EXCERPT_CHARS) {
+        minimal.options = next;
+      } else {
+        break;
+      }
+    }
+    if (minimal.options.length === 0) delete minimal.options;
+  }
+  const serialized = JSON.stringify(minimal);
+  return serialized.length <= MAX_REPLY_EXCERPT_CHARS ? serialized : fallback;
+}
+
+function buildSuggestionCalibrationLine(db, { goalId = null, sessionId = null } = {}) {
+  try {
+    const filter = goalId != null ? { goalId } : sessionId ? { sessionId } : {};
+    const rows = listSuggestionOutcomes(db, { ...filter, limit: SUGGESTION_CALIBRATION_SCAN_LIMIT });
+    const eligibleRows = [];
+    for (const row of rows) {
+      const effective = row.relabel ?? row.outcome;
+      if (effective === 'changed_mind' || effective === 'unclear') continue;
+      eligibleRows.push(row);
+      if (eligibleRows.length >= SUGGESTION_CALIBRATION_WINDOW) break;
+    }
+    const stats = computeFollowRate(eligibleRows);
+    if (
+      stats.eligible < SUGGESTION_CALIBRATION_MIN_ELIGIBLE ||
+      stats.rate === null ||
+      stats.rate >= SUGGESTION_CALIBRATION_THRESHOLD
+    ) {
+      return '';
+    }
+    const pct = Math.round(stats.rate * 100);
+    return `Suggestion calibration: ${stats.followed}/${stats.eligible} (${pct}%) recent recommendations followed; re-check assumptions and explain trade-offs before recommending a default.`;
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Selects, deduplicates (once per session), formats, and records brain items for a turn.
  */
@@ -242,13 +349,19 @@ export function assembleBrainForTurn(
         ? isCorrection
         : detectCorrectionSignal({ prompt: intentPrompt, prevReplyTail }).isCorrection;
 
+    const calibrationLine = buildSuggestionCalibrationLine(db, {
+      goalId: goal?.id ?? null,
+      sessionId,
+    });
+
     const candidates = listBrainItems(db, { status: 'approved', limit: 500 });
     if (candidates.length === 0) {
+      const block = calibrationLine ? `## Playbook & Brain context\n- ${calibrationLine}` : '';
       return {
-        block: '',
+        block,
         items: [],
         injectedIds: [],
-        tokenEst: 0,
+        tokenEst: block ? estimateTokens(block) : 0,
         confidence: 0,
         turnNumber: resolvedTurnNumber,
         isCorrection: resolvedIsCorrection,
@@ -281,7 +394,13 @@ export function assembleBrainForTurn(
       { ftsScores },
     );
 
-    const { block, injectedIds, tokenEst } = assembleBrainBlock(decision.items);
+    const assembled = assembleBrainBlock(decision.items);
+    const block = calibrationLine
+      ? assembled.block
+        ? `${assembled.block}\n- ${calibrationLine}`
+        : `## Playbook & Brain context\n- ${calibrationLine}`
+      : assembled.block;
+    const tokenEst = calibrationLine ? estimateTokens(block) : assembled.tokenEst;
     if (record && sessionId && decision.items.length > 0) {
       recordBrainInjections(db, { sessionId, items: decision.items });
     }
@@ -289,7 +408,7 @@ export function assembleBrainForTurn(
     return {
       block,
       items: decision.items,
-      injectedIds,
+      injectedIds: assembled.injectedIds,
       tokenEst,
       confidence: decision.confidence,
       stats: decision.stats,
@@ -347,11 +466,49 @@ export function captureCorrectionIfNeeded(
     project = null,
     turnNId = null,
     turnN1Id = null,
+    suggestion = null,
   } = {},
 ) {
   try {
     const intentPrompt = extractUserIntent(prompt);
     const signal = detectCorrectionSignal({ prompt: intentPrompt, prevReplyTail });
+    if (suggestion && typeof suggestion === 'object') {
+      const outcome = String(suggestion.outcome ?? '').trim().toLowerCase();
+      if (outcome === 'changed_mind' || outcome === 'answered_in_chat' || outcome === 'answered') {
+        return { logged: false, signal, brainCase: null };
+      }
+      if (outcome === 'redirect') {
+        ensureBrainSchema(db);
+        const reasons = Array.from(
+          new Set([
+            ...(Array.isArray(suggestion.reasons) ? suggestion.reasons : []),
+            ...(Array.isArray(signal?.reasons) ? signal.reasons : []),
+          ]),
+        );
+        const score = Math.max(Number(signal?.score ?? 0), 0.7);
+        const brainCase = addBrainCase(db, {
+          sessionId,
+          goalId,
+          loopId,
+          stepKey,
+          project,
+          turnNId,
+          turnN1Id,
+          signalSource: 'suggestion_redirect',
+          signalScore: score,
+          category: 'suggestion_redirect',
+          reasons,
+          promptNExcerpt: prevPrompt,
+          replyNExcerpt: buildSuggestionRedirectExcerpt(suggestion, prevReplyTail),
+          correctionText: intentPrompt || prompt,
+        });
+        return {
+          logged: true,
+          signal: { ...signal, isCorrection: true, category: 'suggestion_redirect', score, reasons },
+          brainCase,
+        };
+      }
+    }
     if (!signal.isCorrection) {
       return { logged: false, signal, brainCase: null };
     }

@@ -24,8 +24,10 @@ import { buildTurnNote, isBatchPlanPrompt } from '../app/turn-note.mjs';
 import { resolveGrants } from '../domain/grants.mjs';
 import { isDisallowedByEffects } from '../domain/command-policy.mjs';
 import { normalizeStopKeys } from '../domain/coordinator.mjs';
+import { classifySuggestionResponse } from '../domain/brain/suggestions.mjs';
 import { isClosed, isOpen } from '../domain/goals.mjs';
 import { formatQuestionAnswers } from '../domain/loop-questions.mjs';
+import { parseReview } from '../domain/review.mjs';
 import { clearActivity, clearActivityBackgroundAgents, readActivity, writeActivity } from './activity.mjs';
 import { touchWorkerWake } from './worker-wake.mjs';
 import { buildModelsMap, normalizeEngineId } from '../domain/engines.mjs';
@@ -105,6 +107,7 @@ import {
   updateTask as updateTaskDb,
 } from './db/tasks.mjs';
 import { getSessionOrigins, recordSessionOrigin } from './db/provenance.mjs';
+import { listSuggestionOutcomes, recordSuggestionOutcome } from './db/suggestions.mjs';
 import {
   createSession as createSessionDb,
   getSession,
@@ -1458,10 +1461,12 @@ export function createStandaloneApi({
       });
       const resolved = prepareMessage();
       const resolvedAuthor = author || (isUnattended ? 'system' : 'human');
+      const isReviewReply = /^\s*<review-reply(?:\s[^>]*)?>[\s\S]*<\/review-reply\s*>\s*$/i.test(prompt);
       let prevPrompt = '';
       let prevReplyTail = '';
       let prevTurnId = null;
       let prevMaxTurnId = null;
+      let unansweredReview = null;
       if (resolvedAuthor === 'human') {
         try {
           const turns = getTurns(db, id);
@@ -1472,6 +1477,35 @@ export function createStandaloneApi({
             prevTurnId = lastAssistant?.id ?? lastUser?.id ?? null;
             prevPrompt = String(lastUser?.text ?? lastUser?.prompt ?? '').slice(0, 600);
             prevReplyTail = String(lastAssistant?.text ?? lastAssistant?.reply ?? '').slice(-800);
+            if (!isReviewReply) {
+              for (let i = turns.length - 1; i >= 0; i -= 1) {
+                const t = turns[i];
+                if (t?.role === 'user') break;
+                if (t?.role !== 'assistant') continue;
+                const review = parseReview(String(t.text ?? t.reply ?? ''));
+                const hasRec =
+                  Array.isArray(review?.questions) &&
+                  review.questions.some(
+                    (q) =>
+                      q &&
+                      typeof q === 'object' &&
+                      Object.hasOwn(q, 'recommended') &&
+                      q.recommended !== undefined &&
+                      q.recommended !== null,
+                  );
+                if (!review || !hasRec) continue;
+                const existingOutcome = listSuggestionOutcomes(db, {
+                  sessionId: id,
+                  artifactId: review.id,
+                  rev: review.rev,
+                  limit: 1,
+                });
+                if (existingOutcome.length === 0) {
+                  unansweredReview = { review, turnId: t.id ?? null };
+                }
+                break;
+              }
+            }
           }
         } catch {
           // ignore
@@ -1483,7 +1517,7 @@ export function createStandaloneApi({
       opts.onPromptDelivered = resolved.onPromptDelivered;
       if (resolved.note) opts.note = resolved.note;
       dispatchTurn(id, prompt, opts);
-      if (resolvedAuthor === 'human') {
+      if (resolvedAuthor === 'human' && !isReviewReply) {
         let turnN1Id = null;
         try {
           const postTurns = getTurns(db, id);
@@ -1500,6 +1534,35 @@ export function createStandaloneApi({
           // ignore
         }
         queueMicrotask(() => {
+          let suggestion = null;
+          if (unansweredReview) {
+            try {
+              const classified = classifySuggestionResponse({
+                message: prompt,
+                review: unansweredReview.review,
+              });
+              suggestion = { ...classified, review: unansweredReview.review };
+              const serializedOption =
+                classified.option === null || classified.option === undefined
+                  ? null
+                  : typeof classified.option === 'string'
+                    ? classified.option
+                    : JSON.stringify(classified.option);
+              recordSuggestionOutcome(db, {
+                sessionId: id,
+                goalId: existing.goalId ?? null,
+                turnId: unansweredReview.turnId,
+                artifactId: unansweredReview.review.id,
+                rev: unansweredReview.review.rev,
+                outcome: classified.outcome,
+                option: serializedOption,
+                followedRecommended: classified.followedRecommended,
+                reasons: classified.reasons,
+              });
+            } catch {
+              // fail-open
+            }
+          }
           captureCorrectionIfNeeded(db, {
             sessionId: id,
             prompt,
@@ -1509,6 +1572,7 @@ export function createStandaloneApi({
             project: existing.project ?? null,
             turnNId: prevTurnId,
             turnN1Id,
+            suggestion,
           });
         });
       }
