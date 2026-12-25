@@ -148,7 +148,8 @@ for (const stale of [false,true]) test('review binds to integrated head and clea
     {env:{RELIE_SESSION_ID:'p'},api:{...api,whenIdle:null}}));
   const review=await call(['--role','review','--engine','codex','--review-of',a.id,'--return-result','Check edits']);
   assert.equal(sent.at(-1).opts.cwd,a.integration);
-  assert.equal(sent.at(-1).opts.permissionMode,'plan');
+  assert.equal(sent.at(-1).opts.permissionMode,'auto'); // inherits the coordinator's workspace mode, no prompts
+  assert.ok(sent.filter(s => s.opts.cwd === a.checkout).every(s => s.opts.permissionMode === 'auto'));
   if (stale) await git(a.integration,'commit','--allow-empty','-m','changed');
   addTurn(db,{session:review.id,role:'assistant',text:'Checked the diff\nRESULT: APPROVE'});
   db.prepare("UPDATE sessions SET status='idle' WHERE id=?").run(review.id);

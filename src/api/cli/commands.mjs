@@ -1,5 +1,6 @@
 import { cleanupWriter, reviewTarget } from '../../infra/delegate-review.mjs';
 import { queueWriter } from '../../infra/delegate-writers.mjs';
+import { inheritedPermissionMode, isReadOnlyPermissionMode } from '../../domain/delegation-permissions.mjs';
 import { awaitChild, requestTurn } from '../../app/delegate-results.mjs';
 import { markReviewDelegated } from '../../app/turn-review.mjs';
 import { readWebAccess } from '../../../web/server/access.mjs';
@@ -670,6 +671,9 @@ export async function createOnWebHost(workspace, body, { fetchImpl = globalThis.
   if (!data?.id) throw new CliError('Relie Web returned no child session ID');
   return data;
 }
+
+// Read-only roles run in the coordinator's mode, so the boundary is stated rather than sandboxed.
+const READ_ONLY_NOTE = '\n\nRead-only assignment: inspect and run checks, but do not create, edit, move or delete files, and do not commit.';
 
 async function resolveApi(db, ctx = {}) {
   return ctx.api ?? connectApi({ db, workspace: ctx.workspace });
@@ -1569,11 +1573,14 @@ async function handleDelegate(db, positionals, values, json, ctx) {
   if (returning && ((!writing && !['review','search','plan'].includes(role)) || goalId !== parent.goalId || values['permission-mode'])) {
     throw new CliError('Returned assignments inherit goal and permissions');
   }
-  const permissionMode = writing ? 'default' : values['permission-mode'] ? String(values['permission-mode']).trim() : 'plan';
+  // Children inherit the coordinator's mode instead of a stricter fixed one that prompts on every read.
+  // An explicit --permission-mode (detached delegates only) can never lift a read-only coordinator.
+  const inherited = inheritedPermissionMode(parent, { parentDefault: parent ? readWorkspacePermissionMode(ctx.workspace, parent.engine) : null });
+  const permissionMode = inherited !== 'plan' && values['permission-mode'] ? String(values['permission-mode']).trim() : inherited;
   const prompt = dedupeKey ? `[dedupe:${dedupeKey}] ${question}` : question;
   const api = await resolveApi(db, ctx);
   if (writing && [parent.permissionMode || readWorkspacePermissionMode(ctx.workspace,parent.engine),
-    readWorkspacePermissionMode(ctx.workspace,route.engine)].some(mode => ['plan','readonly','read-only'].includes(mode))) {
+    readWorkspacePermissionMode(ctx.workspace,route.engine)].some(isReadOnlyPermissionMode)) {
     throw new CliError('Cannot delegate edits in read-only mode');
   }
   if (writing && !api.isStandalone) throw new CliError('Use standalone Relie Web for isolated writers');
@@ -1582,7 +1589,8 @@ async function handleDelegate(db, positionals, values, json, ctx) {
   const review = values['review-of'] ? await reviewTarget(db,parentId,values['review-of']) : null;
   const sessionBody = (withReturn) => ({
     prompt: review ? prompt + '\nReview the integrated diff ' + review.base + '..' + review.head +
-      ' in the current directory. Report findings with file references and checks. Do not edit or merge. End with RESULT: APPROVE or RESULT: NEEDS_FIX.' : prompt,
+      ' in the current directory. Report findings with file references and checks. Do not edit or merge. End with RESULT: APPROVE or RESULT: NEEDS_FIX.'
+      : role === 'execute' ? prompt : prompt + READ_ONLY_NOTE,
     ...(parent ? { project: parent.project, dirs: review ? [review.integration] : parent.dirs } : {}),
     ...(review ? { review } : {}),
     ...(returning && withReturn ? { returnRequest: request } : {}),

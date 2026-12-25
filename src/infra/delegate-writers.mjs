@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { inheritedPermissionMode, isReadOnlyPermissionMode } from '../domain/delegation-permissions.mjs';
 import { dirname, join, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { gitRun, listRepoCandidates, mergeOrAbort } from './batch-runner.mjs';
@@ -22,7 +23,7 @@ export async function queueWriter(db, { parent, request, repo, own, prompt, engi
       || p.split('/').some(part => !part || ['.','..','.git'].includes(part.toLowerCase())))) {
     throw new Error('Specify --repo and repeat --own for exact repository-relative paths using /');
   }
-  if (['plan','read-only','readonly'].includes(parent.permissionMode)) throw new Error('Read-only parent cannot launch a writer');
+  if (isReadOnlyPermissionMode(parent.permissionMode)) throw new Error('Read-only parent cannot launch a writer');
   const matches = (await listRepoCandidates(parent.dirs)).filter(r => r.name === repo || resolve(r.repoRoot) === resolve(repo));
   if (matches.length !== 1) throw new Error('Select one attached Git checkout by name or full path');
   const root = matches[0].repoRoot;
@@ -47,7 +48,7 @@ export async function queueWriter(db, { parent, request, repo, own, prompt, engi
     const integration = siblings[0]?.integration ?? join(folder,'integration-' + token);
     const target = siblings[0]?.target ?? 'relie/integration-' + token;
     createSession(db,{ id:child, parentId:parent.id, project:parent.project, goalId:parent.goalId,
-      title:prompt.slice(0,120), engine, effort, permissionMode:'default' });
+      title:prompt.slice(0,120), engine, effort, permissionMode:inheritedPermissionMode(parent) });
     db.prepare("UPDATE sessions SET status='queued', dirs=?, model=? WHERE id=?").run(JSON.stringify([checkout]),model || null,child);
     recordSessionOrigin(db,{sessionId:child,origin:'agent',parentSessionId:parent.id});
     awaitChild(db,parent.id,request,child);

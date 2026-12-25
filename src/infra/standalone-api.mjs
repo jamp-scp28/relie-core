@@ -1,3 +1,4 @@
+import { inheritedPermissionMode } from '../domain/delegation-permissions.mjs';
 import { startAutoWorker } from './autoworker.mjs';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -670,6 +671,17 @@ export function createStandaloneApi({
         : {}),
     });
 
+  // The mode a delegated child of `parentId` must have: inherited, never wider (see delegation-permissions).
+  const parentInheritedMode = (parentId) => {
+    const parent = getSession(db, parentId);
+    return inheritedPermissionMode(parent, { parentDefault: parent ? readWorkspacePermissionMode(workspace, parent.engine) : null });
+  };
+  // Writer and reviewer turns run in the child's stored (inherited) mode, resolved like any session.
+  const childTurnMode = (id) => {
+    const child = getSession(db, id);
+    return child?.permissionMode || readWorkspacePermissionMode(workspace, child?.engine) || DEFAULT_PERMISSION_MODE;
+  };
+
   const dispatchTurn = (id, prompt, opts = {}) => {
     // Opted-in agy/codex turns keep their workspace permission mode; claude uses workerPermissionMode (or inherits permissionMode, clamping bypass).
     const sessionEngine = normalizeEngineId(getSession(db, id)?.engine);
@@ -695,13 +707,13 @@ export function createStandaloneApi({
     if (!isUnattended && /claude-in-chrome/i.test(prompt)) turnOpts.chrome = true;
     const review = reviewFor(db,id);
     if (review) {
-      Object.assign(turnOpts,{ cwd:review.integration, dirs:[], permissionMode:'plan' });
+      Object.assign(turnOpts,{ cwd:review.integration, dirs:[], permissionMode:childTurnMode(id) });
       delete turnOpts.refreshQueuedTurn;
     }
     const writer = writerFor(db,id);
     if (writer) {
       if (!existsSync(writer.checkout)) throw new RelieApiError('Writer checkout unavailable',409);
-      Object.assign(turnOpts,{ cwd:writer.checkout, dirs:[], permissionMode:'default' });
+      Object.assign(turnOpts,{ cwd:writer.checkout, dirs:[], permissionMode:childTurnMode(id) });
       delete turnOpts.refreshQueuedTurn;
     }
     const p = activeRunner.send(id, prompt, turnOpts);
@@ -1384,7 +1396,9 @@ export function createStandaloneApi({
       if (isUnattended) assertUnattendedEngine(resolvedEngine, unattendedEngines);
       const sessionEffort = validateEffort(resolvedEngine, effort);
       const now = new Date().toISOString();
-      if (returnRequest != null && (origin !== 'agent' || !parentId || permissionMode !== 'plan' ||
+      // A returned child runs in exactly the mode it inherits from its parent, never a wider one.
+      if (returnRequest != null && (origin !== 'agent' || !parentId ||
+          (permissionMode ?? null) !== parentInheritedMode(parentId) ||
           requestTurn(db, parentId) !== returnRequest)) {
         throw new RelieApiError('Delegation no longer matches the parent turn', 409);
       }

@@ -283,7 +283,7 @@ describe('provenance launches and turn authors', () => {
     }
   });
 
-  it('delegate CLI command sends parentId from RELIE_SESSION_ID, origin=agent, goalId, and permissionMode=plan', async () => {
+  it('delegate CLI command sends parentId from RELIE_SESSION_ID, origin=agent, goalId, and the inherited permission mode', async () => {
     const db = createFixture();
     try {
       const captured = [];
@@ -308,7 +308,7 @@ describe('provenance launches and turn authors', () => {
       assert.equal(captured[0].parentId, 'sess-parent-99');
       assert.equal(captured[0].origin, 'agent');
       assert.equal(captured[0].author, 'agent');
-      assert.equal(captured[0].permissionMode, 'plan');
+      assert.equal(captured[0].permissionMode, null); // inherited: no coordinator mode on record
     } finally {
       db.close();
     }

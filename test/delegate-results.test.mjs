@@ -36,7 +36,9 @@ test('Haiku search inherits goal and returns only after coordinator yields', asy
   api.createSession = async opts => {
     assert.equal(opts.parentId,'p');
     assert.equal(opts.goalId,goalId);
-    assert.equal(opts.permissionMode,'plan');
+    // No explicit coordinator mode: the child gets the same workspace default, not a stricter plan.
+    assert.equal(opts.permissionMode,null);
+    assert.match(opts.prompt,/Read-only assignment/);
     assert.equal(opts.project,'relie');
     assert.equal(opts.model,'haiku');
     child('a');
@@ -76,9 +78,11 @@ test('standalone registers before dispatch and resumes through the parent API',a
   }});
   t.after(() => api.shutdown());
   const child = await api.createSession({prompt:'Find forty two', engine:'claude', model:'haiku',
-    returnRequest:request, parentId:'p', origin:'agent', permissionMode:'plan', goalId});
+    returnRequest:request, parentId:'p', origin:'agent', goalId});
   assert.equal(sent[0].id,child.id);
-  assert.equal(sent[0].opts.permissionMode,'plan');
+  // A child may never run wider than the mode it inherits from its parent.
+  await assert.rejects(api.createSession({prompt:'x', engine:'claude', returnRequest:request, parentId:'p',
+    origin:'agent', permissionMode:'bypassPermissions', goalId}), /no longer matches/);
   await deliverReturns(db,api);
   assert.equal(sent[1].id,'p');
   assert.equal(sent[1].opts.author,'agent');
@@ -170,4 +174,21 @@ test('agent groups include descendants across requests without hiding unrelated 
   assert.equal(map.groups[0].children.find(c=>c.sessionId==='b').parentId,'a');
   assert.deepEqual(map.targets.map(t=>t.key).sort(),['b:agents-p','s:other']);
   assert.equal(map.branches.length,4);
+});
+
+test('delegated children inherit the coordinator permission mode and never widen it', async () => {
+  const { inheritedPermissionMode } = await import('../src/domain/delegation-permissions.mjs');
+  assert.equal(inheritedPermissionMode({ permissionMode: null }), null);
+  assert.equal(inheritedPermissionMode({ permissionMode: 'bypassPermissions' }), 'bypassPermissions');
+  assert.equal(inheritedPermissionMode({ permissionMode: 'acceptEdits' }), 'acceptEdits');
+  assert.equal(inheritedPermissionMode({ permissionMode: 'Read-Only' }), 'plan');
+  assert.equal(inheritedPermissionMode({ permissionMode: 'plan' }), 'plan');
+});
+
+test('a coordinator read-only through its workspace default still yields plan for any child engine', async () => {
+  const { inheritedPermissionMode, isReadOnlyPermissionMode } = await import('../src/domain/delegation-permissions.mjs');
+  assert.equal(inheritedPermissionMode({ permissionMode: null }, { parentDefault: 'plan' }), 'plan');
+  assert.equal(inheritedPermissionMode({ permissionMode: null }, { parentDefault: 'auto' }), null);
+  assert.equal(inheritedPermissionMode({ permissionMode: 'acceptEdits' }, { parentDefault: 'plan' }), 'acceptEdits');
+  assert.equal(isReadOnlyPermissionMode('Read-Only'), true);
 });
