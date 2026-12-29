@@ -159,3 +159,39 @@ test('review findings fixes: gate wins, engine opt-in, exemption scoped to the r
     await assert.rejects(createOnWebHost(ws, {}, { fetchImpl: timeout }), /did not answer in time/);
   } finally { rmSync(ws, { recursive: true, force: true }); }
 });
+
+import { homedir } from 'node:os';
+import { isClaudeAutoMemoryPath } from '../src/app/turn-review.mjs';
+
+test('isClaudeAutoMemoryPath matches only the user Claude projects memory markdown', () => {
+  const win = { home: 'C:\\Users\\jorge', platform: 'win32' };
+  const posix = { home: '/home/jorge', platform: 'linux' };
+  const memo = 'C:/Users/jorge/.claude/projects/C--Users-jorge-source-relie-workspace/memory/';
+  assert.equal(isClaudeAutoMemoryPath(`${memo}gaming-taste.md`, win), true);
+  assert.equal(isClaudeAutoMemoryPath(`${memo}MEMORY.md`.replaceAll('/', '\\'), win), true);
+  assert.equal(isClaudeAutoMemoryPath('c:/users/JORGE/.claude/projects/p/memory/MEMORY.md', win), true);
+  assert.equal(isClaudeAutoMemoryPath('/home/jorge/.claude/projects/-home-jorge-w/memory/a.md', posix), true);
+  for (const bad of [
+    `${memo}../../../x.md`, `${memo}gaming.txt`, 'C:/Users/jorge/.claude/projects/p/notes/a.md',
+    'C:/Users/other/.claude/projects/p/memory/a.md', 'C:/Users/jorge/.claude/projects/memory/a.md',
+    'C:/work/docs/memory/a.md', '.claude/projects/p/memory/a.md', 'C:/Users/jorge/proj/.claude/projects/p/memory/a.md',
+    'C:/Users/jorge/.claude/projects/p/memory/../../../../Desktop/a.md',
+  ]) assert.equal(isClaudeAutoMemoryPath(bad, win), false, bad);
+  assert.equal(isClaudeAutoMemoryPath('/home/jorge/.claude/projects/p/memory/../x.md', posix), false);
+  assert.equal(isClaudeAutoMemoryPath('/home/other/.claude/projects/p/memory/a.md', posix), false);
+  assert.equal(isClaudeAutoMemoryPath('/home/jorge/docs/memory/a.md', posix), false);
+});
+
+test('auto-memory-only turns need no review but are recorded; mixed and project files still do', () => {
+  const { db } = seed();
+  try {
+    const mem = `${homedir()}/.claude/projects/C--x-ws/memory/gaming-taste.md`;
+    userTurn(db, 'remember');
+    recordTurnChanges(db, 's1', [mem, `${homedir()}/.claude/projects/C--x-ws/memory/MEMORY.md`]);
+    assert.equal(db.prepare('SELECT files FROM turn_changes').get().files.includes('gaming-taste.md'), true);
+    assert.equal(pendingTurnReview(db, 's1'), null);
+    userTurn(db, 'edit');
+    recordTurnChanges(db, 's1', [mem, 'docs/memory/notes.md']);
+    assert.deepEqual(pendingTurnReview(db, 's1'), ['docs/memory/notes.md']);
+  } finally { db.close?.(); }
+});
