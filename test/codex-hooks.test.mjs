@@ -25,20 +25,20 @@ describe('codex hooks', () => {
     assert.ok(cmd.includes(`"${resolve('bin/relie.mjs')}" hook --engine codex --workspace "${resolve('C:/ws')}"`));
   });
 
-  it('emits per-invocation -c hook config plus trust bypass, without touching global config', () => {
-    const { args, covered, limitation } = buildCodexHookArgs({ enabled: true, workspace: 'C:/ws' });
-    assert.equal(covered, true);
-    assert.equal(limitation, null);
+  it('emits per-invocation -c hook config without trust bypass, without touching global config', () => {
+    const { args, registered, limitation } = buildCodexHookArgs({ enabled: true, workspace: 'C:/ws' });
+    assert.equal(registered, true);
+    assert.match(limitation, /trust/);
     assert.equal(args[0], '-c');
     assert.match(args[1], /^hooks\.PreToolUse=\[\{matcher="\*",hooks=\[\{type="command",command="/);
     assert.match(args[1], /hook --engine codex/);
-    assert.equal(args[2], '--dangerously-bypass-hook-trust');
+    assert.deepEqual(args, ['-c', args[1]]);
   });
 
   it('exposes an explicit coverage limitation when disabled', () => {
     const r = buildCodexHookArgs({ enabled: false });
     assert.deepEqual(r.args, []);
-    assert.equal(r.covered, false);
+    assert.equal(r.registered, false);
     assert.equal(r.limitation, CODEX_HOOK_COVERAGE_LIMITATION);
   });
 
