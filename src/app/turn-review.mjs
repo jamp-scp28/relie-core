@@ -4,8 +4,11 @@
  * The runner records which files a turn changed (keyed by the user turn that started it) and
  * `relie delegate --role review` records that the turn asked for a review. The autopilot planner
  * then resumes a top-level goal session once when its latest turn edited files without a review.
- * No imports: the runner loads this module, so it must not pull in batch or delegate code.
+ * Only node builtins are imported: the runner loads this module, so it must not pull in batch or delegate code.
  */
+
+import { homedir } from 'node:os';
+import path from 'node:path';
 
 export const REVIEW_REQUIRED_MARK = '[relie:review-required]';
 const RESULTS_PREFIX = 'Continue the original request using these delegated results';
@@ -53,9 +56,34 @@ export function markReviewDelegated(db, sessionId) {
 }
 
 /**
+ * True only for markdown under the current user's Claude-managed auto-memory:
+ * <home>/.claude/projects/<encoded-project>/memory/**.md (absolute paths only; `..` cannot escape).
+ */
+export function isClaudeAutoMemoryPath(file, { home = homedir(), platform = process.platform } = {}) {
+  if (typeof file !== 'string' || typeof home !== 'string' || !file || !home) return false;
+  const win = platform === 'win32';
+  const norm = (v) => {
+    const u = win ? v.replaceAll('\\', '/') : v;
+    const n = path.posix.normalize(u).replace(/\/+$/, '');
+    return win ? n.toLowerCase() : n;
+  };
+  const abs = (v) => (win ? /^[A-Za-z]:\//.test(v) || /^\/\/[^/]/.test(v) : v.startsWith('/'));
+  const f = win ? file.replaceAll('\\', '/') : file;
+  const h = win ? home.replaceAll('\\', '/') : home;
+  if (!abs(f) || !abs(h)) return false;
+  const root = `${norm(h)}/.claude/projects/`;
+  const nf = norm(f);
+  if (!nf.startsWith(root)) return false;
+  const parts = nf.slice(root.length).split('/');
+  return parts.length >= 3 && parts[0] !== '' && parts[1] === 'memory'
+    && parts.every((x) => x && x !== '.' && x !== '..') && parts.at(-1).endsWith('.md');
+}
+
+/**
  * Files the latest turn changed when it still needs a review, else null.
  * Exempt: the turn delegated a review, it already answered a required-review nudge (one nudge per
- * change, never a loop), or it applied findings returned by an earlier review.
+ * change, never a loop), or it applied findings returned by an earlier review. Claude auto-memory
+ * files outside the project are ignored (still recorded); real project files always count.
  */
 export function pendingTurnReview(db, sessionId) {
   try {
@@ -63,7 +91,7 @@ export function pendingTurnReview(db, sessionId) {
     const turn = latestUserTurn(db, sessionId);
     if (!turn) return null;
     const row = db.prepare('SELECT files FROM turn_changes WHERE session_id=? AND request=?').get(sessionId, turn.id);
-    const files = row ? JSON.parse(row.files) : [];
+    const files = (row ? JSON.parse(row.files) : []).filter((f) => !isClaudeAutoMemoryPath(f));
     if (!files.length) return null;
     if (db.prepare('SELECT 1 FROM turn_reviews WHERE session_id=? AND request=?').get(sessionId, turn.id)) return null;
     const text = String(turn.text ?? '');
