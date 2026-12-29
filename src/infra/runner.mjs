@@ -13,6 +13,7 @@ import {
   formatTomlStringArray,
   resolveCodexBin,
 } from './codex-config.mjs';
+import { buildCodexHookArgs } from './codex-hooks.mjs';
 import { readMcpServers, resolveMcpConfigPath } from './mcp-config.mjs';
 import { cleanChildEnv, RELIE_BIN } from '../app/windows.mjs';
 import { recordAttempt } from '../app/adaptive-brain.mjs';
@@ -287,6 +288,8 @@ export function buildCodexArgs({
   mcpConfig = null,
   cwd = null,
   reasoningEffort = null,
+  relieHook = false,
+  workspace = null,
 } = {}) {
   const isResume = typeof cliId === 'string' && cliId.length > 0;
   const args = isResume
@@ -339,6 +342,9 @@ export function buildCodexArgs({
   if (typeof mcpConfig === 'string' && mcpConfig.length > 0) {
     args.push(...buildCodexMcpConfigArgs(mcpConfig));
   }
+
+  // Trusted Relie invocations only: attach the per-invocation PreToolUse hook (fresh and resume).
+  args.push(...buildCodexHookArgs({ enabled: relieHook === true, workspace }).args);
 
   if (isResume) {
     args.push(cliId, '-');
@@ -1922,6 +1928,7 @@ export function createRunner({
       workspace,
       sessionId: id,
       env,
+      relieHook: true,
       reasoningEffort,
       effort,
       chrome: opts.chrome === true,
