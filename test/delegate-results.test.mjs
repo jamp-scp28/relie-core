@@ -77,12 +77,14 @@ test('standalone registers before dispatch and resumes through the parent API',a
     }
   }});
   t.after(() => api.shutdown());
+  db.exec("UPDATE sessions SET status='running' WHERE id='p'");
   const child = await api.createSession({prompt:'Find forty two', engine:'claude', model:'haiku',
     returnRequest:request, parentId:'p', origin:'agent', goalId});
   assert.equal(sent[0].id,child.id);
   // A child may never run wider than the mode it inherits from its parent.
   await assert.rejects(api.createSession({prompt:'x', engine:'claude', returnRequest:request, parentId:'p',
     origin:'agent', permissionMode:'bypassPermissions', goalId}), /no longer matches/);
+  db.exec("UPDATE sessions SET status='idle' WHERE id='p'");
   await deliverReturns(db,api);
   assert.equal(sent[1].id,'p');
   assert.equal(sent[1].opts.author,'agent');
