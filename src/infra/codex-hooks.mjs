@@ -35,7 +35,7 @@ export function buildCodexHookArgs({ enabled = true, workspace = null, nodePath,
   }
   const command = buildCodexPreToolUseCommand({ workspace, nodePath, relieBin });
   const value =
-    `hooks.PreToolUse=[{matcher="*",hooks=[{type="command",command=${formatTomlString(command)}}]}]`;
+    `hooks.PreToolUse=[{matcher="*",hooks=[{type="command",command=${formatTomlString(command)},timeout=30}]}]`;
   return {
     args: ['-c', value],
     registered: true,

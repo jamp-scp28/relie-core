@@ -49,6 +49,10 @@ describe('adaptive delegate routing', () => {
       assert.equal(cold.ok, true);
       const coldKey = `${cold.effective.engine}/${cold.effective.model}`;
 
+      const max = await run('--effort', 'max');
+      assert.equal(max.effective.engine, 'claude');
+      assert.equal(max.effective.effort, 'max');
+
       // Make a different eligible candidate clearly the best learned route.
       const target = coldKey === 'claude/haiku'
         ? { engine: 'claude', model: 'sonnet', effort: 'medium', pool: null }

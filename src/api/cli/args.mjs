@@ -75,6 +75,7 @@ Commands:
   postmortem list|add|edit|evaluate|rm   Alias for playbook (writes to Playbook)
   brain list|add|approve [--revive]|retire|inbox|log|dismiss|distill [--run]|redistill --goal <id>|rescan <session>|collapse|stats|adaptive-stats|explain [<id>]|policy [show|set]|learning [status|on|off]|budget [show|set]|export [file] [--all]|import <file> [--dry-run]
                                          Manage local learning brain, adaptive routing, budgets, and portable rules
+  hook review --engine codex             Open Codex to review Relie's hook in /hooks (--json previews only)
   hook --engine <claude|agy|codex>       Unified stdin/stdout hook adapter for Claude Code, Antigravity CLI, and Codex CLI
   worker [--once]                        Run unattended autopilot and scheduled jobs
   brief [--project <p>] [--goal <id>]    Print the agent brief

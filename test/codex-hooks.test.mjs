@@ -35,6 +35,14 @@ describe('codex hooks', () => {
     assert.deepEqual(args, ['-c', args[1]]);
   });
 
+  it('previews the exact bounded Codex launch hook for manual review', async () => {
+    const { handleHook } = await import('../src/api/cli/brain-commands.mjs');
+    const workspace = resolve('review fixture');
+    const preview = JSON.parse(await handleHook(null, ['hook', 'review'], { engine: 'codex' }, true, { workspace }));
+    assert.deepEqual(preview.args, buildCodexHookArgs({ workspace }).args);
+    assert.match(preview.args[1], /timeout=30/);
+  });
+
   it('exposes an explicit coverage limitation when disabled', () => {
     const r = buildCodexHookArgs({ enabled: false });
     assert.deepEqual(r.args, []);

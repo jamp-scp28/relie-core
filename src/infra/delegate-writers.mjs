@@ -18,7 +18,7 @@ export function ensureWriters(db) {
 
 const git = async (cwd, ...args) => (await gitRun(cwd,args)).stdout;
 
-export async function queueWriter(db, { parent, request, repo, own, prompt, engine, model, effort, routingRole, limit }) {
+export async function queueWriter(db, { parent, request, repo, own, prompt, engine, model, effort, limit }) {
   if (!repo || !own?.length || own.some(p => !p || p !== p.trim() || /[\\:*?\[\]\x00-\x1f]/.test(p)
       || p.split('/').some(part => !part || ['.','..','.git'].includes(part.toLowerCase())))) {
     throw new Error('Specify --repo and repeat --own for exact repository-relative paths using /');
@@ -48,7 +48,7 @@ export async function queueWriter(db, { parent, request, repo, own, prompt, engi
     const integration = siblings[0]?.integration ?? join(folder,'integration-' + token);
     const target = siblings[0]?.target ?? 'relie/integration-' + token;
     createSession(db,{ id:child, parentId:parent.id, project:parent.project, goalId:parent.goalId,
-      title:prompt.slice(0,120), engine, effort, routingRole, permissionMode:inheritedPermissionMode(parent) });
+      title:prompt.slice(0,120), engine, effort, permissionMode:inheritedPermissionMode(parent) });
     db.prepare("UPDATE sessions SET status='queued', dirs=?, model=? WHERE id=?").run(JSON.stringify([checkout]),model || null,child);
     recordSessionOrigin(db,{sessionId:child,origin:'agent',parentSessionId:parent.id});
     awaitChild(db,parent.id,request,child);

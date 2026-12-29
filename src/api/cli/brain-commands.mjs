@@ -3,6 +3,9 @@
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { buildCodexHookArgs } from '../../infra/codex-hooks.mjs';
+import { resolveCodexBin } from '../../infra/codex-config.mjs';
 import {
   captureCorrectionIfNeeded,
   redistill,
@@ -698,6 +701,17 @@ export async function handleBrain(db, positionals, values, json, ctx = {}) {
  */
 export async function handleHook(db, _positionals, values, _json, ctx = {}) {
   const engine = normalizeHookEngine(values.engine || 'claude');
+  if (_positionals[1] === 'review') {
+    if (engine !== 'codex' || !ctx.workspace) throw new CliError('Use hook review --engine codex from a Relie workspace');
+    const { args, limitation } = buildCodexHookArgs({ workspace: ctx.workspace });
+    const bin = resolveCodexBin(ctx.env ?? process.env);
+    if (_json) return JSON.stringify({ bin, args, limitation }) + '\n';
+    if (!process.stdin.isTTY || !process.stdout.isTTY) throw new CliError('Hook review requires an interactive terminal');
+    process.stderr.write(limitation + '\n');
+    const result = spawnSync(bin, args, { cwd: ctx.workspace, stdio: 'inherit', timeout: 300000 });
+    if (result.error || result.status !== 0) throw new CliError(result.error?.message || 'Codex hook review exited unsuccessfully');
+    return '';
+  }
   const rawText = await readStdinText(ctx);
   let parsed = {};
   if (rawText.trim()) {

@@ -1543,6 +1543,7 @@ async function handleDelegate(db, positionals, values, json, ctx) {
     const snapshot = readQuotaSnapshot(db, Math.floor(Date.now() / 1000), { staleMs: budgetSettings.staleQuotaMs });
     const eligible = [];
     for (const cand of DEFAULT_CANDIDATE_ROUTES) {
+      if (!validateEffortForEngine(requestedEffort, cand.engine).ok) continue;
       const q = selectPolicyRoute({
         db,
         task: { role, engine: cand.engine, model: cand.model, ...(cand.pool ? { pool: cand.pool } : {}), allowFallback: false, enginePin: true },
@@ -1648,7 +1649,7 @@ async function handleDelegate(db, positionals, values, json, ctx) {
   const hosted = returning && !writing && !ctx.api ? await createOnWebHost(ctx.workspace, sessionBody(true)) : null;
   const created = writing ? await queueWriter(db, {
     parent, request, repo: values.repo, own: values.own, prompt, engine: route.engine,
-    model: route.model, effort: effortCheck.effort ?? null, routingRole: role, limit: maxConcurrency,
+    model: route.model, effort: effortCheck.effort ?? null, limit: maxConcurrency,
   }) : hosted ?? await api.createSession(sessionBody(api.isStandalone));
   if (returning) {
     if (!created?.id) throw new CliError('Missing child session ID');
