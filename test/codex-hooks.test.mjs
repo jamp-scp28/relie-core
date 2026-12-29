@@ -12,7 +12,7 @@ import { normalizeHookInput } from '../src/domain/brain/hooks.mjs';
 const CODEX_PRETOOLUSE_FIXTURE = {
   session_id: '01a2c3a8-33d3-7d63-9879-10cccb6225f9',
   turn_id: '01a2c3a8-365b-7272-ada8-6f6477e76048',
-  cwd: 'C:\work\repo',
+  cwd: 'C:/work/repo',
   hook_event_name: 'PreToolUse',
   tool_name: 'Bash',
   tool_input: { command: 'git push --force origin main' },

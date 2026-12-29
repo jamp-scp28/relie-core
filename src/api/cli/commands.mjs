@@ -173,6 +173,13 @@ function validateEffortForEngine(effort, engine) {
   return { ok: true, effort: clean, allowed };
 }
 
+function quotaEvidence(snapshot, route) {
+  const pools = snapshot[route.engine]?.accounts?.[route.accountId || 'default']?.pools;
+  const readings = (route.pool ? [pools?.[route.pool]] : Object.values(pools ?? {}))
+    .flatMap(pool => pool?.windows ?? []).filter(w => !w.stale && !w.resetPassed);
+  return readings.length && readings.every(w => w.remaining != null) ? 'measured' : 'unknown';
+}
+
 function selectPolicyRoute({ db, task, minRemainingThreshold, staleMs }) {
   const allowFallback = task.allowFallback !== false;
   const enginePin = Boolean(task.enginePin);
@@ -1170,12 +1177,9 @@ function handleRoute(db, _positionals, values, json, ctx = {}) {
     staleMs: budgetSettings.staleQuotaMs,
   });
 
-  const windows = readQuotaSnapshot(db, Math.floor(Date.now() / 1000), {
+  quotaRoute.quotaEvidence = quotaEvidence(readQuotaSnapshot(db, Math.floor(Date.now() / 1000), {
     staleMs: budgetSettings.staleQuotaMs,
-  })[quotaRoute.engine]?.accounts?.[quotaRoute.accountId || 'default']?.pools;
-  const readings = (quotaRoute.pool ? [windows?.[quotaRoute.pool]] : Object.values(windows ?? {}))
-    .flatMap(pool => pool?.windows ?? []);
-  quotaRoute.quotaEvidence = readings.length && readings.every(w => w.remaining != null) ? 'measured' : 'unknown';
+  }), quotaRoute);
   const decision = chooseRoute(db, {
     task: {
       role,
@@ -1534,8 +1538,9 @@ async function handleDelegate(db, positionals, values, json, ctx) {
   // Adaptive selection only among quota-eligible routes, and only when nothing is pinned.
   // Blocked decisions, explicit pins and a disabled policy keep the quota route untouched.
   let adaptiveEffort = null;
-  const unpinned = !requestedEngine && !requestedModel && !enginePin && !modelPin && !values.pool && !values.account;
+  const unpinned = allowFallback && !requestedEngine && !requestedModel && !enginePin && !modelPin && !values.pool && !values.account;
   if (!route.waiting && route.engine && unpinned && getAdaptivePolicy(db).enabled) {
+    const snapshot = readQuotaSnapshot(db, Math.floor(Date.now() / 1000), { staleMs: budgetSettings.staleQuotaMs });
     const eligible = [];
     for (const cand of DEFAULT_CANDIDATE_ROUTES) {
       const q = selectPolicyRoute({
@@ -1544,7 +1549,10 @@ async function handleDelegate(db, positionals, values, json, ctx) {
         minRemainingThreshold: budgetSettings.reserveThreshold,
         staleMs: budgetSettings.staleQuotaMs,
       });
-      if (!q.waiting && q.engine === cand.engine) eligible.push({ cand, quota: q });
+      if (!q.waiting && q.engine === cand.engine && q.model === cand.model &&
+          quotaEvidence(snapshot, q) === 'measured') {
+        eligible.push({ cand: requestedEffort ? { ...cand, effort: requestedEffort } : cand, quota: q });
+      }
     }
     if (eligible.length) {
       // Standalone launch persists the actual decision itself, so this lookup must not.

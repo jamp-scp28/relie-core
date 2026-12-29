@@ -9,7 +9,7 @@ import { createFixture } from './fixtures/schema.mjs';
 
 function stubRunner(sent) {
   return {
-    send: (id, prompt, opts) => { sent.push({ id, prompt, opts }); return Promise.resolve({}); },
+    send: (id, prompt, opts) => { sent.push({ id, prompt, opts: opts.routeAtLaunch({ engine: 'claude' }, opts) }); return Promise.resolve({}); },
     stop: () => false,
     sessionIds: () => [],
     shutdown: () => {},

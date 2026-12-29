@@ -42,6 +42,22 @@ export async function finishReview(db,parent,result,text) {
     } catch { verdict = 'stale'; }
   }
   db.prepare('UPDATE delegate_reviews SET verdict=? WHERE child=?').run(verdict,result.child);
+  if (verdict === 'approve' || verdict === 'needs_fix') {
+    // A combined rejection cannot identify the responsible writer. A stale
+    // or ambiguous turn must never overwrite previously resolved evidence.
+    const writers = db.prepare("SELECT child FROM delegate_writers WHERE integration=? AND state='integrated'").all(review.integration);
+    if ((verdict === 'approve' || writers.length === 1) &&
+        db.prepare("SELECT 1 FROM sqlite_master WHERE name='brain_turn_metrics'").get()) {
+      const resolve = db.prepare(`UPDATE brain_turn_metrics SET accepted=?, outcome=?, evidence_json=?
+        WHERE session_id=? AND attempt_id IS NOT NULL AND decision_id IS NOT NULL
+          AND accepted IS NULL AND outcome='pending' AND role='execute'
+          AND (SELECT count(*) FROM brain_turn_metrics WHERE session_id=? AND attempt_id IS NOT NULL)=1`);
+      for (const { child } of writers) {
+        resolve.run(verdict === 'approve' ? 1 : 0, verdict === 'approve' ? 'accepted' : 'rejected',
+          JSON.stringify({ review: result.child, head: review.head, verdict }), child, child);
+      }
+    }
+  }
   Object.assign(result,{ verdict, reviewedHead:review.head, writer:review.writer });
   if (verdict !== 'approve') result.outcome = 'blocked';
 }

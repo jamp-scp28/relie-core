@@ -450,6 +450,14 @@ describe('provider custom instruction delivery via isolated fake transports', ()
             getSession(db, created.id)?.status === 'idle',
         );
 
+        const rows = db.prepare(`SELECT m.attempt_id, m.decision_id, m.accepted, d.engine
+          FROM brain_turn_metrics m JOIN brain_routing_decisions d
+          ON d.decision_id=m.decision_id AND d.session_id=m.session_id
+          WHERE m.session_id=?`).all(created.id);
+        assert.equal(rows.length, 2);
+        assert.equal(new Set(rows.map(r => r.attempt_id)).size, 2);
+        assert.equal(new Set(rows.map(r => r.decision_id)).size, 2);
+        assert.ok(rows.every(r => r.engine === engine && r.attempt_id && r.accepted === null));
         const resumedCall = transport.invocations[1];
         const resumedPayload = extractNativePayload(engine, resumedCall);
 

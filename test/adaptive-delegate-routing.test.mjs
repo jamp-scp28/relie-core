@@ -8,6 +8,7 @@ import { dispatchCommand } from '../src/api/cli/commands.mjs';
 import { recordAttempt, setAdaptivePolicy } from '../src/app/adaptive-brain.mjs';
 import { createSession } from '../src/infra/db/sessions.mjs';
 import { clearCooldowns } from '../src/infra/quota-router.mjs';
+import { upsertUsageWindow } from '../src/infra/db/usage.mjs';
 import { createFixture } from './fixtures/schema.mjs';
 
 function setup() {
@@ -40,6 +41,10 @@ describe('adaptive delegate routing', () => {
     const { db, ws, calls, run } = setup();
     clearCooldowns({ db });
     try {
+      const updatedAt = Math.floor(Date.now() / 1000);
+      const usage = { win: '5h', scope: 'subscription', remaining: 0.8, status: 'ok', updatedAt };
+      upsertUsageWindow(db, { ...usage, engine: 'agy', pool: 'gemini' });
+      upsertUsageWindow(db, { ...usage, engine: 'claude', pool: 'default' });
       const cold = await run();
       assert.equal(cold.ok, true);
       const coldKey = `${cold.effective.engine}/${cold.effective.model}`;
@@ -61,6 +66,13 @@ describe('adaptive delegate routing', () => {
       // Explicit pin is never overridden.
       const pinned = await run('--engine', 'claude', '--model', 'opus', '--pin-engine', '--pin-model');
       assert.equal(pinned.effective.model, 'opus');
+
+      // Older upserts are ignored. Age the stored snapshot to simulate elapsed time.
+      db.prepare("UPDATE usage_windows SET updated_at=? WHERE engine='claude'").run(updatedAt - 86400);
+      db.prepare("UPDATE usage_limits SET updated_at=? WHERE engine='claude'").run(updatedAt - 86400);
+      assert.equal((await run()).effective.engine, 'agy');
+      upsertUsageWindow(db, { ...usage, engine: 'claude', pool: 'default', remaining: 0, status: 'exhausted' });
+      assert.equal((await run()).effective.engine, 'agy');
 
       // Disabled policy keeps the quota route.
       setAdaptivePolicy(db, { enabled: false });

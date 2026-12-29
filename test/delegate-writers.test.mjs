@@ -1,5 +1,6 @@
 import { buildTurnNote } from '../src/app/turn-note.mjs';
 import { coordinatorStepPrompt } from '../src/app/worker.mjs';
+import { recordAttempt } from '../src/app/adaptive-brain.mjs';
 import { reviewFor } from '../src/infra/delegate-review.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -149,6 +150,8 @@ for (const stale of [false,true]) test('review binds to integrated head and clea
   await deliver();
   const call = async args => JSON.parse(await dispatchCommand(db,parseCliArgs(['delegate','--json',...args]),
     {env:{RELIE_SESSION_ID:'p'},api:{...api,whenIdle:null}}));
+  recordAttempt(db, { sessionId:a.id, attemptId:'writer-attempt', decisionId:'writer-decision',
+    role:'execute', engine:'codex', model:'test', outcome:'pending', accepted:null });
   const review=await call(['--role','review','--engine','codex','--review-of',a.id,'--return-result','Check edits']);
   assert.equal(sent.at(-1).opts.cwd,a.integration);
   assert.equal(sent.at(-1).opts.permissionMode,'auto'); // inherits the coordinator's workspace mode, no prompts
@@ -158,6 +161,9 @@ for (const stale of [false,true]) test('review binds to integrated head and clea
   db.prepare("UPDATE sessions SET status='idle' WHERE id=?").run(review.id);
   await deliver();
   assert.equal(reviewFor(db,review.id).verdict,stale?'stale':'approve');
+  const metric = db.prepare("SELECT * FROM brain_turn_metrics WHERE attempt_id='writer-attempt'").get();
+  assert.equal(metric.accepted, stale ? null : 1);
+  assert.equal(metric.outcome, stale ? 'pending' : 'accepted');
   const cleanup=()=>call(['--cleanup-writer',a.id]);
   if (stale) {
     await assert.rejects(cleanup,/needs approval/);

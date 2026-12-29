@@ -17,10 +17,10 @@ export function withSessionRouting(db, { sessionId, session = null, prompt = '',
     const enabled = getAdaptivePolicy(db).enabled;
     const engine = session?.engine || null;
     const model = rest.model || session?.model || null; // never fabricate a model
-    const effort = rest.effort || rest.reasoningEffort || null;
-    let decisionId = null;
+    const effort = rest.reasoningEffort || rest.effort || session?.effort || null;
+    let decision;
     if (enabled && engine) {
-      const decision = chooseRoute(db, {
+      decision = chooseRoute(db, {
         task: {
           sessionId,
           goalId: session?.goalId ?? null,
@@ -32,12 +32,12 @@ export function withSessionRouting(db, { sessionId, session = null, prompt = '',
         override: { engine, ...(model ? { model } : {}), ...(effort ? { effort } : {}) },
         persist: true,
       });
-      decisionId = decision.decisionId ?? null;
     }
     return {
       ...rest,
-      ...(role ? { role } : {}),
-      decisionId,
+      role: role || decision?.role,
+      difficulty: rest.difficulty || decision?.difficulty,
+      decisionId: decision?.decisionId ?? null,
       attemptId: `att_${randomUUID()}`,
     };
   } catch {

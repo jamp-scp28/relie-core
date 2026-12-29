@@ -717,8 +717,11 @@ export function createStandaloneApi({
       Object.assign(turnOpts,{ cwd:writer.checkout, dirs:[], permissionMode:childTurnMode(id) });
       delete turnOpts.refreshQueuedTurn;
     }
-    const routed = withSessionRouting(db, { sessionId: id, session: getSession(db, id), prompt, opts: turnOpts });
-    const p = activeRunner.send(id, prompt, routed);
+    if (writer) turnOpts.routingRole = 'execute';
+    if (review) turnOpts.routingRole = 'review';
+    turnOpts.routeAtLaunch = (session, options) =>
+      withSessionRouting(db, { sessionId: id, session, prompt, opts: options });
+    const p = activeRunner.send(id, prompt, turnOpts);
     if (p && typeof p.catch === 'function') {
       p.catch(() => {});
     }

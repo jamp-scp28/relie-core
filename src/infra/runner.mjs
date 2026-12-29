@@ -589,7 +589,7 @@ export function createRunner({
         pool: opts.pool ?? null,
         providerAccount: opts.providerAccount ?? opts.accountId ?? 'default',
         outcome,
-        accepted: null,
+        accepted: outcome === 'failed' && opts.decisionId && !opts.batchId ? false : null,
         durationMs: Math.max(0, Math.round(durationMs)),
         retryCount: Number.isFinite(Number(opts.retryCount)) ? Number(opts.retryCount) : 0,
         costUsd: usage?.costUsd ?? null,
@@ -1892,6 +1892,10 @@ export function createRunner({
       engine !== 'codex' &&
       (engine === 'deepseek' || opts.transport === 'acp' || env?.RELIE_ACP === '1' || readWorkspaceAcpMode(workspace) === 'on');
     const effort = opts.effort ?? session.effort;
+    if (opts.routeAtLaunch) {
+      const { routeAtLaunch, ...options } = opts;
+      opts = routeAtLaunch({ ...session, engine, model, effort }, options);
+    }
     if (useAcp) {
       runAcpTurn({
         id,
