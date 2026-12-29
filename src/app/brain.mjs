@@ -12,7 +12,7 @@
 import { resolveLoopStepKey } from '../domain/coordinator.mjs';
 import { assembleBrainBlock, measureTurnContextSources } from '../domain/brain/assembler.mjs';
 import { decide, DEFAULT_BRAIN_TOKEN_BUDGET } from '../domain/brain/decide.mjs';
-import { evaluateBrainGates } from '../domain/brain/gates.mjs';
+import { evaluateBrainGates, isProtectedShellRequest } from '../domain/brain/gates.mjs';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
@@ -578,6 +578,13 @@ export function checkBrainGatesForTool(
     }
     return result;
   } catch {
+    if (isProtectedShellRequest(toolName, input, command)) {
+      return {
+        blocked: true,
+        reason: '[B#9/B#27] Gate evaluation failed on a protected git push/commit request; denied.',
+        entryId: null,
+      };
+    }
     return { blocked: false, reason: null, entryId: null };
   }
 }

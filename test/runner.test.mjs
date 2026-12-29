@@ -1141,3 +1141,21 @@ describe('createRunner', () => {
     }
   });
 });
+
+describe('buildCodexArgs relie PreToolUse hook', () => {
+  it('attaches the hook on fresh and resumed launches only for trusted Relie invocations', async () => {
+    const { buildCodexArgs } = await import('../src/infra/runner.mjs');
+    for (const cliId of [null, 'thread-1']) {
+      const on = buildCodexArgs({ cliId, relieHook: true, workspace: 'C:/ws' });
+      assert.ok(!on.includes('--dangerously-bypass-hook-trust'));
+      const i = on.findIndex(arg => arg.startsWith('hooks.PreToolUse='));
+      assert.equal(on[i - 1], '-c');
+      assert.match(on[i], /^hooks\.PreToolUse=.*hook --engine codex/);
+      assert.equal(on.at(-1), '-');
+      if (cliId) assert.equal(on.at(-2), cliId);
+      assert.ok(i < on.length - 1 - (cliId ? 1 : 0));
+      const off = buildCodexArgs({ cliId });
+      assert.ok(!off.some(arg => arg.startsWith('hooks.PreToolUse=')));
+    }
+  });
+});
