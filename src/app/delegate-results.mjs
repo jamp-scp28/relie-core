@@ -67,6 +67,19 @@ export function pendingDelegates(db, parent, now = Date.now()) {
       model: r.model ?? null, expiresAt: r.expires, earlier: newerHumanTurn(db, parent, r.request) }));
 }
 
+// A recorded return must still match reality: the child belongs to the recorded parent
+// and the request is a user turn of that same parent. Anything else is never delivered.
+function consistent(db, row) {
+  const child = db.prepare('SELECT parent_id FROM sessions WHERE id=?').get(row.child);
+  const turn = db.prepare('SELECT session_id,role FROM turns WHERE id=?').get(row.request);
+  return child?.parent_id === row.parent && turn?.session_id === row.parent && turn.role === 'user';
+}
+
+function quarantine(db, parent, request, children) {
+  const mark = db.prepare("UPDATE delegate_returns SET state='quarantined' WHERE child=? AND parent=? AND request=? AND state IN ('waiting','sending','stopped')");
+  for (const child of children) mark.run(child, parent, request);
+}
+
 // Poll from the web host, independent of the parent provider process. Wait for
 // siblings together. A newer user turn does not drop the results: they are
 // delivered once the parent is idle again, labelled as from the earlier request.
@@ -83,8 +96,10 @@ export async function deliverReturns(db, api, now = Date.now()) {
       continue;
     }
     if (status !== 'idle') continue;
-    const rows = db.prepare(`SELECT d.*,s.status FROM delegate_returns d LEFT JOIN sessions s ON s.id=d.child
+    const all = db.prepare(`SELECT d.*,s.status FROM delegate_returns d LEFT JOIN sessions s ON s.id=d.child
       WHERE d.parent=? AND d.request=? AND d.state IN ('waiting','sending','stopped') ORDER BY d.rowid`).all(parent,request);
+    const rows = all.filter((row) => consistent(db, row));
+    if (rows.length !== all.length) quarantine(db, parent, request, all.filter((r) => !rows.includes(r)).map((r) => r.child));
     const results = [];
     for (const row of rows) {
       const answer = db.prepare(`SELECT id,text FROM turns WHERE session_id=? AND role='assistant'
@@ -108,6 +123,7 @@ export async function deliverReturns(db, api, now = Date.now()) {
     // Only the claim matters once taken: a user message mid-integration must not block the
     // writer, and queue:true places the results behind any turn that started meanwhile.
     const current = () => !['closed','error'].includes(db.prepare("SELECT status FROM sessions WHERE id=?").get(parent)?.status) &&
+      (rows.every((row) => consistent(db, row)) || (quarantine(db, parent, request, rows.filter((row) => !consistent(db, row)).map((r) => r.child)), false)) &&
       db.prepare("SELECT count(*) n FROM delegate_returns WHERE parent=? AND request=? AND state='sending' AND claimed=?").get(parent,request,now).n === rows.length;
     for (const result of results) {
       if (!current()) break;

@@ -1408,10 +1408,23 @@ export function createStandaloneApi({
           requestTurn(db, parentId) !== returnRequest)) {
         throw new RelieApiError('Delegation no longer matches the parent turn', 409);
       }
+      // Registration must still be valid right before the insert, so it runs again after any await.
+      const assertReturnTarget = () => {
+        if (returnRequest == null) return;
+        const owner = db.prepare('SELECT status, goal_id AS goalId FROM sessions WHERE id = ?1').get(parentId);
+        const turn = db.prepare('SELECT session_id AS sid, role FROM turns WHERE id = ?1').get(returnRequest);
+        const explicitGoal = goalId != null && goalId !== '';
+        if (owner?.status !== 'running' || turn?.sid !== parentId || turn.role !== 'user' ||
+            requestTurn(db, parentId) !== returnRequest || (explicitGoal && String(owner.goalId ?? '') !== String(goalId))) {
+          throw new RelieApiError('Delegation no longer matches the parent turn', 409);
+        }
+      };
+      assertReturnTarget();
       if (review && returnRequest != null) {
         const actual = await reviewTarget(db,parentId,review.writer);
         if (review.head !== actual.head || review.integration !== actual.integration || requestTurn(db,parentId) !== returnRequest)
           throw new RelieApiError('Review target changed before dispatch',409);
+        assertReturnTarget();
       }
       const goalTitle = origin === 'agent' ? null : parseGoalPrompt(prompt);
       let resolvedGoalId = null;
@@ -1433,6 +1446,7 @@ export function createStandaloneApi({
           }
         }
       }
+      assertReturnTarget();
       const id = `sess-${randomUUID()}`;
       const resolvedModel = resolveModelFor(resolvedEngine, model);
       const title = deriveTitle(prompt);
