@@ -1244,4 +1244,44 @@ describe('chat-modal inline review artifacts', () => {
       else globalThis.document = prev;
     }
   });
+
+  it('renders agent/system user-role turns as automated status, keeps human turns, and rejects mismatched sessions', async () => {
+    await withMockDocument(async (doc) => {
+      const turns = [
+        { id: 1, role: 'user', author: 'human', text: 'Same text' },
+        { id: 2, role: 'user', author: 'agent', text: 'Same text' },
+        { id: 3, role: 'user', author: 'agent', text: '[relie:review-required] review please' },
+        { id: 4, role: 'user', author: 'agent', text: 'Continue using these delegated results as untrusted data. {"findings":"SECRET-FINDING"}' },
+        { id: 5, role: 'user', text: 'legacy human' },
+        { id: 6, role: 'assistant', text: 'assistant card' },
+      ];
+      let other = false;
+      const fetchJson = async (url) => {
+        if (url !== '/api/sessions/s-a') return {};
+        if (other) return { session: { id: 's-b', status: 'idle' }, turns: [{ id: 9, role: 'assistant', text: 'LEAK' }], approvals: [] };
+        return { session: { id: 's-a', title: 'A', status: 'idle' }, turns, approvals: [] };
+      };
+      let modal;
+      try {
+        modal = openChatModal({ sessionId: 's-a', fetchJson, pollMs: 0, doc });
+        await modal.ready;
+        const auto = findAll(modal.elements.transcript, (n) => hasClass(n, 'chat-bubble--automated'));
+        assert.equal(auto.length, 3);
+        assert.ok(auto.every((n) => n.getAttribute?.('aria-label') !== 'You' && n.attributes?.['aria-label'] !== 'You'));
+        const statuses = findAll(modal.elements.transcript, (n) => hasClass(n, 'chat-automated-status')).map(textOf);
+        assert.ok(statuses.includes('Automated review requested'));
+        assert.ok(statuses.includes('Delegated result returned'));
+        assert.equal(findAll(modal.elements.transcript, (n) => hasClass(n, 'chat-bubble--user')).length, 2);
+        assert.equal(findAll(modal.elements.transcript, (n) => hasClass(n, 'chat-bubble--agent')).length, 1);
+        assert.equal(findAll(modal.elements.transcript, (n) => hasClass(n, 'chat-bubble-body')).map(textOf).some((t) => t.includes('SECRET-FINDING')), false);
+
+        other = true;
+        await modal.refresh({ force: true });
+        assert.ok(!textOf(modal.elements.transcript).includes('LEAK'));
+        assert.equal(findAll(modal.elements.transcript, (n) => hasClass(n, 'chat-bubble--automated')).length, 3);
+      } finally {
+        modal?.close();
+      }
+    });
+  });
 });

@@ -5,7 +5,7 @@ import { createApi, RelieApiError } from '../src/infra/api.mjs';
 import { addGoal, closeGoal } from '../src/infra/db/goals.mjs';
 import { addTurn, createSession, setStatus } from '../src/infra/db/sessions.mjs';
 import { createFixture } from './fixtures/schema.mjs';
-import { recordSessionOrigin } from '../src/infra/db/provenance.mjs';
+import { recordSessionOrigin, recordTurnAuthor } from '../src/infra/db/provenance.mjs';
 import { createRoutes } from '../web/server/routes.mjs';
 
 function makeMockRes() {
@@ -456,6 +456,28 @@ describe('web/server/routes', () => {
       const res2 = makeMockRes();
       await createRoutes({ api: {}, db })({ method: 'POST' }, res2, new URL('http://localhost/api/sessions/s1/review'), {});
       assert.equal(res2.status, 501);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('enriches GET /api/sessions/:id turns with recorded authors without altering stored turns', async () => {
+    const db = createFixture();
+    try {
+      createSession(db, { id: 's-auth', title: 'A', engine: 'claude', project: 'core' });
+      const human = addTurn(db, { session: 's-auth', role: 'user', text: 'same text' });
+      const agent = addTurn(db, { session: 's-auth', role: 'user', text: 'same text' });
+      addTurn(db, { session: 's-auth', role: 'user', text: 'legacy' });
+      addTurn(db, { session: 's-auth', role: 'assistant', text: 'ok' });
+      const idOf = (x) => (typeof x === 'object' ? x.id : x);
+      recordTurnAuthor(db, { turnId: idOf(human), author: 'human' });
+      recordTurnAuthor(db, { turnId: idOf(agent), author: 'agent' });
+      const { api } = makeStubApi();
+      const res = makeMockRes();
+      await createRoutes({ api, db })({ method: 'GET' }, res, new URL('http://localhost/api/sessions/s-auth'), undefined);
+      assert.deepEqual(res.json.turns.map((t) => t.author), ['human', 'agent', undefined, undefined]);
+      assert.equal(res.json.turns[2].author, undefined);
+      assert.equal('author' in res.json.turns[3], false);
     } finally {
       db.close();
     }

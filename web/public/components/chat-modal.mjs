@@ -271,7 +271,37 @@ function latestReviewRevs(turns) {
   return latest;
 }
 
+const AUTOMATED_AUTHORS = new Set(['agent', 'system']);
+
+/** Compact neutral status for an automated (non-human) user-role turn; raw findings stay behind a toggle. */
+function summarizeAutomatedTurn(text) {
+  if (text.includes('[relie:review-required]')) return 'Automated review requested';
+  if (/delegated results/i.test(text)) return 'Delegated result returned';
+  return 'Automated message';
+}
+
+function buildAutomatedBubble(turn, doc, rawText, timeText) {
+  const source = turn.author === 'system' ? 'System' : 'Agent';
+  const summary = summarizeAutomatedTurn(rawText);
+  return h(
+    'div',
+    { role: 'group', 'aria-label': `${source} automated message`, class: ['chat-bubble', 'chat-bubble--automated'], 'data-author': turn.author },
+    h('div', { class: 'chat-bubble-meta' },
+      h('span', { class: 'chat-bubble-source' }, `${source} (automated)`),
+      h('span', { class: 'chat-bubble-time' }, timeText || '')),
+    h('p', { class: 'chat-automated-status', role: 'status' }, summary),
+    rawText
+      ? h('details', { class: 'chat-automated-details' },
+          h('summary', {}, 'Show details'),
+          h('pre', { class: 'chat-automated-text' }, rawText))
+      : null,
+  );
+}
+
 function buildTurnBubble(turn, doc, isClosed, review = null) {
+  if (turn?.role === 'user' && AUTOMATED_AUTHORS.has(turn.author)) {
+    return buildAutomatedBubble(turn, doc, String(turn.text ?? ''), formatTurnTime(turn));
+  }
   const isUser = turn?.role === 'user';
   const timeText = formatTurnTime(turn);
   const rawText = String(turn?.text ?? '');
@@ -992,7 +1022,7 @@ export function openChatModal({
         const revs = t?.role !== 'user' && (text.includes('<review>') || text.includes('<reply'))
           ? extractReviewBlocks(text).blocks.map((b) => `${b.id}:${b.rev}:${reviewCtx.latest.get(b.id) === b.rev}`).join(',')
           : '';
-        return `${t?.id ?? idx}|${t?.role ?? ''}|${text}|${formatTurnTime(t)}|${revs}`;
+        return `${t?.id ?? idx}|${t?.role ?? ''}|${t?.author ?? ''}|${text}|${formatTurnTime(t)}|${revs}`;
       });
       let changed = nextSigs.length !== renderedTurnSigs.length;
       if (!changed) {
@@ -1310,6 +1340,10 @@ export function openChatModal({
       try {
         const detail = await fetchJson(`/api/sessions/${encodeURIComponent(sessionId)}`);
         if (modal.isClosed()) return;
+        const detailId = detail?.session?.id ?? detail?.id;
+        if (detailId != null && String(detailId) !== String(sessionId)) {
+          throw new Error(`Ignored response for session ${detailId}; expected ${sessionId}`);
+        }
         let approvals = detail?.approvals;
         if (approvals === undefined) {
           const fetched = await fetchJson('/api/approvals').catch(() => null);

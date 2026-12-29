@@ -1,5 +1,6 @@
 import { cancelReturns, pendingDelegates, stopWaiting } from '../../src/app/delegate-results.mjs';
 import { listGoals } from '../../src/infra/db/goals.mjs';
+import { getTurnAuthors } from '../../src/infra/db/provenance.mjs';
 import { getSession, getTurns, listSessionIndex, listSessions } from '../../src/infra/db/sessions.mjs';
 import { getSessionOrigins } from '../../src/infra/db/provenance.mjs';
 import { sessionUsage } from '../../src/infra/provider-usage.mjs';
@@ -113,7 +114,9 @@ const ROUTES = [
     async ({ api, db }, [id]) => {
       const session = getSession(db, id);
       if (!session) throw httpError(404, `Session ${id} not found`);
-      const turns = getTurns(db, id);
+      const rawTurns = getTurns(db, id);
+      const authors = getTurnAuthors(db, rawTurns.map((t) => t.id));
+      const turns = rawTurns.map((t) => (authors.has(Number(t.id)) ? { ...t, author: authors.get(Number(t.id)) } : t));
       const activity = await api.getActivity(id);
       const queue = typeof api.getQueue === 'function' ? await api.getQueue(id).catch(() => []) : [];
       const backgroundAgents = await readBackgroundAgents(api, id);
