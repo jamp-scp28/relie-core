@@ -51,6 +51,46 @@ describe('brain/gates: shell tool canonicalization', () => {
   });
 });
 
+describe('brain/gates: exec_command / shell_command (cmd|command) enforcement', () => {
+  const protectedCmds = ['git push --force origin main', 'git commit --no-verify -m x'];
+  for (const toolName of ['exec_command', 'shell_command']) {
+    for (const key of ['cmd', 'command']) {
+      it(`blocks protected ${toolName} with ${key}; allows safe`, () => {
+        const db = openMemDb();
+        try {
+          ensureGitChecks(db);
+          assert.equal(canonicalToolFamily(toolName), 'shell');
+          for (const c of protectedCmds) {
+            const r = checkBrainGatesForTool(db, { toolName, input: { [key]: c } });
+            assert.equal(r.blocked, true, c);
+          }
+          const ok = checkBrainGatesForTool(db, { toolName, input: { [key]: 'git status' } });
+          assert.equal(ok.blocked, false);
+        } finally {
+          db.close();
+        }
+      });
+    }
+  }
+
+  it('denies protected shell requests when evaluation throws, allows safe ones', () => {
+    const throwing = { get length() { throw new Error('boom'); } };
+    const bad = evaluateBrainGates({
+      entries: new Proxy([], { get() { throw new Error('boom'); } }),
+      toolName: 'exec_command',
+      input: { cmd: 'git push --force origin x' },
+    });
+    assert.equal(bad.blocked, true);
+    const safe = evaluateBrainGates({
+      entries: new Proxy([], { get() { throw new Error('boom'); } }),
+      toolName: 'exec_command',
+      input: { cmd: 'git status' },
+    });
+    assert.equal(safe.blocked, false);
+    void throwing;
+  });
+});
+
 describe('brain/git-checks: ensureGitChecks(db)', () => {
   it('seeds force-push and no-verify checks idempotently on a fresh database', () => {
     const db = openMemDb();

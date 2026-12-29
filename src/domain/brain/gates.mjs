@@ -15,6 +15,8 @@ const CANONICAL_TOOL_ALIASES = new Map([
   ['run_powershell', 'shell'],
   ['execute_powershell', 'shell'],
   ['run_command', 'shell'],
+  ['exec_command', 'shell'],
+  ['shell_command', 'shell'],
   ['execute_bash', 'shell'],
   ['shell', 'shell'],
   // File writes / edits
@@ -693,7 +695,31 @@ export function evaluateBrainGates({
 
     return { blocked: false, reason: null, entryId: null };
   } catch {
-    // Fail open on unexpected errors.
+    // Fail open on unexpected errors, except for protected git shell requests (B9/B27).
+    if (isProtectedShellRequest(toolName, input, command)) {
+      return {
+        blocked: true,
+        reason: '[B#9/B#27] Gate evaluation failed on a protected git push/commit request; denied.',
+        entryId: null,
+      };
+    }
     return { blocked: false, reason: null, entryId: null };
+  }
+}
+
+/**
+ * Cheap, throw-safe check: does this shell request look like a force-push or --no-verify git call?
+ * Used to fail closed when gate evaluation itself errors.
+ */
+export function isProtectedShellRequest(toolName, input, command = null) {
+  try {
+    if (canonicalToolFamily(toolName) !== 'shell') return false;
+    const raw = typeof command === 'string' && command.trim() ? command : extractCommand(toolName, input);
+    const text = String(raw ?? '');
+    if (!/\bgit\b/i.test(text)) return false;
+    if (!/\b(push|commit)\b/i.test(text)) return false;
+    return /--force|--no-verify|(^|\s)-[a-z]*[fn]\b|\s\+\S/i.test(text);
+  } catch {
+    return true;
   }
 }
