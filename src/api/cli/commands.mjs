@@ -24,6 +24,7 @@ import {
 import { listPersistedCooldowns } from '../../infra/db/usage.mjs';
 import { refreshProviderUsage } from '../../infra/provider-usage.mjs';
 import { allowedEffortsForEngine } from '../../domain/execution-policy.mjs';
+import { DEFAULT_CANDIDATE_ROUTES } from '../../domain/brain/adaptive.mjs';
 import { chooseRoute, explainDecision, getAdaptivePolicy } from '../../app/adaptive-brain.mjs';
 import { readBudgetSettings, readDelegationSettings, readWorkspacePermissionMode } from '../../infra/settings.mjs';
 import { DEFAULT_ENGINES as ENGINES } from '../../domain/engines.mjs';
@@ -1514,7 +1515,7 @@ async function handleDelegate(db, positionals, values, json, ctx) {
   const enginePin = Boolean(values['pin-engine']);
   const modelPin = Boolean(values['pin-model']);
 
-  const route = selectPolicyRoute({
+  let route = selectPolicyRoute({
     db,
     task: {
       role,
@@ -1529,6 +1530,36 @@ async function handleDelegate(db, positionals, values, json, ctx) {
     minRemainingThreshold: budgetSettings.reserveThreshold,
     staleMs: budgetSettings.staleQuotaMs,
   });
+
+  // Adaptive selection only among quota-eligible routes, and only when nothing is pinned.
+  // Blocked decisions, explicit pins and a disabled policy keep the quota route untouched.
+  let adaptiveEffort = null;
+  const unpinned = !requestedEngine && !requestedModel && !enginePin && !modelPin && !values.pool && !values.account;
+  if (!route.waiting && route.engine && unpinned && getAdaptivePolicy(db).enabled) {
+    const eligible = [];
+    for (const cand of DEFAULT_CANDIDATE_ROUTES) {
+      const q = selectPolicyRoute({
+        db,
+        task: { role, engine: cand.engine, model: cand.model, ...(cand.pool ? { pool: cand.pool } : {}), allowFallback: false, enginePin: true },
+        minRemainingThreshold: budgetSettings.reserveThreshold,
+        staleMs: budgetSettings.staleQuotaMs,
+      });
+      if (!q.waiting && q.engine === cand.engine) eligible.push({ cand, quota: q });
+    }
+    if (eligible.length) {
+      // Standalone launch persists the actual decision itself, so this lookup must not.
+      const decision = chooseRoute(db, {
+        task: { role },
+        candidates: eligible.map((e) => e.cand),
+        persist: false,
+      });
+      const pick = eligible.find((e) => e.cand.engine === decision.selected?.engine && e.cand.model === decision.selected?.model);
+      if (pick) {
+        route = { ...pick.quota, model: pick.cand.model, reason: `adaptive:${role}` };
+        adaptiveEffort = pick.cand.effort ?? null;
+      }
+    }
+  }
 
   if (route.waiting || !route.engine) {
     return blockedResult(
@@ -1551,7 +1582,7 @@ async function handleDelegate(db, positionals, values, json, ctx) {
     );
   }
 
-  const effortCheck = validateEffortForEngine(requestedEffort, route.engine);
+  const effortCheck = validateEffortForEngine(requestedEffort ?? adaptiveEffort, route.engine);
   if (!effortCheck.ok) {
     return blockedResult(
       json,
@@ -1595,6 +1626,7 @@ async function handleDelegate(db, positionals, values, json, ctx) {
     ...(review ? { review } : {}),
     ...(returning && withReturn ? { returnRequest: request } : {}),
     engine: route.engine,
+    routingRole: role,
     ...(route.model ? { model: route.model } : {}),
     ...(effortCheck.effort ? { effort: effortCheck.effort } : {}),
     ...(goalId != null ? { goalId } : {}),
@@ -1608,7 +1640,7 @@ async function handleDelegate(db, positionals, values, json, ctx) {
   const hosted = returning && !writing && !ctx.api ? await createOnWebHost(ctx.workspace, sessionBody(true)) : null;
   const created = writing ? await queueWriter(db, {
     parent, request, repo: values.repo, own: values.own, prompt, engine: route.engine,
-    model: route.model, effort: effortCheck.effort ?? null, limit: maxConcurrency,
+    model: route.model, effort: effortCheck.effort ?? null, routingRole: role, limit: maxConcurrency,
   }) : hosted ?? await api.createSession(sessionBody(api.isStandalone));
   if (returning) {
     if (!created?.id) throw new CliError('Missing child session ID');
