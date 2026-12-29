@@ -2389,9 +2389,15 @@ export function createRunner({
             }
           }
         } else if (item.type === 'error') {
-          hadError = true;
           const msg = typeof item.message === 'string' ? item.message.trim() : '';
-          if (msg) resultError = msg;
+          if (typeof item.severity === 'string' && item.severity.trim().toLowerCase() === 'warning') {
+            // Explicit Codex warnings (e.g. "Model metadata not found") are nonfatal:
+            // keep them on the receipt without touching hadError/resultError.
+            if (msg) nativeReceipt.warnings.push(`codex warning: ${msg}`);
+          } else {
+            hadError = true;
+            if (msg) resultError = msg;
+          }
         }
       } else if (event.type === 'turn.completed') {
         if (!hasAssistantTurn && codexLastCommentary.trim() !== '') {

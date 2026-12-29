@@ -492,6 +492,83 @@ describe('provider custom instruction delivery via isolated fake transports', ()
     });
   }
 
+  for (const scenario of [
+    { name: 'explicit warning item is nonfatal', item: { severity: 'warning' }, fatal: false },
+    { name: 'error item without severity is fatal', item: {}, fatal: true },
+    { name: 'error item with error severity is fatal', item: { severity: 'error' }, fatal: true },
+  ]) {
+    it(`codex ${scenario.name} on fresh and resumed turns`, async () => {
+      const db = createFixture();
+      const ws = mkdtempSync(join(tmpdir(), 'relie-delivery-codex-warn-'));
+      let runner = null;
+      try {
+        const { goalId } = seedGoalAndBrain(db);
+        const transport = createFakeNativeTransport({
+          autoReply: false,
+          onSpawn: (record) => {
+            const idx = record.index + 1;
+            const isResume = record.args[0] === 'exec' && record.args[1] === 'resume';
+            const threadId = isResume ? record.args[record.args.length - 2] : `codex-thr-${idx}`;
+            const { child } = record;
+            setTimeout(() => {
+              const write = (o) => child.stdout.write(`${JSON.stringify(o)}\n`);
+              write({ type: 'thread.started', thread_id: threadId });
+              write({
+                type: 'item.completed',
+                item: { id: `w-${idx}`, type: 'error', message: 'Model metadata not found', ...scenario.item },
+              });
+              write({
+                type: 'item.completed',
+                item: { id: `msg-${idx}`, type: 'agent_message', text: `Codex reply #${idx}`, phase: 'final_answer' },
+              });
+              write({ type: 'turn.completed' });
+              child.stdout.end();
+              child.stderr.end();
+              child.emit('close', 0, null);
+            }, 15);
+          },
+        });
+        const env = { RELIE_CODEX_BIN: '/fake/codex' };
+        runner = createRunner({ db, workspace: ws, spawn: transport.spawn, env });
+        const api = createStandaloneApi({ db, workspace: ws, runner, env });
+
+        const created = await api.createSession({
+          prompt: 'Warning fresh turn',
+          engine: 'codex',
+          project: 'relie-core',
+          goalId,
+        });
+        const expectedStatus = scenario.fatal ? 'error' : 'idle';
+        await waitFor(() => getSession(db, created.id)?.status === expectedStatus);
+        assert.equal(getSession(db, created.id).status, expectedStatus);
+        const resumable = getSession(db, created.id).cliId;
+        assert.ok(resumable);
+
+        await api.sendMessage(created.id, 'Warning resumed turn');
+        await waitFor(
+          () => transport.invocations.length === 2 && getSession(db, created.id)?.status === expectedStatus,
+        );
+        assert.equal(transport.invocations[1].args[1], 'resume');
+
+        const rows = db.prepare(`SELECT m.decision_id, m.accepted, m.outcome
+          FROM brain_turn_metrics m JOIN brain_routing_decisions d
+          ON d.decision_id=m.decision_id AND d.session_id=m.session_id
+          WHERE m.session_id=?`).all(created.id);
+        assert.equal(rows.length, 2);
+        assert.equal(new Set(rows.map((r) => r.decision_id)).size, 2);
+        if (scenario.fatal) {
+          assert.ok(rows.every((r) => r.outcome === 'failed'));
+        } else {
+          assert.ok(rows.every((r) => r.outcome === 'pending' && r.accepted === null));
+        }
+      } finally {
+        runner?.shutdown();
+        db.close();
+        rmSync(ws, { recursive: true, force: true });
+      }
+    });
+  }
+
   for (const engine of ['claude', 'agy']) {
     it(`delivers Relie custom instructions via ACP JSON-RPC (fresh, warm resume, and cold session/load) for ${engine}`, async () => {
       const db = createFixture();
