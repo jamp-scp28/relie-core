@@ -4,7 +4,7 @@ import { createStandaloneApi } from '../src/infra/standalone-api.mjs';
 import { createFixture } from './fixtures/schema.mjs';
 import { createSession, addTurn } from '../src/infra/db/sessions.mjs';
 import { addGoal } from '../src/infra/db/goals.mjs';
-import { awaitChild, deliverReturns, requestTurn } from '../src/app/delegate-results.mjs';
+import { awaitChild, deliverReturns, pendingDelegates, requestTurn } from '../src/app/delegate-results.mjs';
 
 function setup(t) {
   const db = createFixture();
@@ -60,6 +60,7 @@ test('mismatched child parent or request turn is quarantined without wedging val
   // Request turn of a different session: separate group for the same parent.
   awaitChild(db, 'p1', parents.p2, 'wrongturn2');
   child('wrongturn2', 'p1');
+  assert.deepEqual(pendingDelegates(db, 'p1').map(d => d.id), ['good', 'wrongturn']);
   db.exec("UPDATE sessions SET status='idle'");
   await deliverReturns(db, api);
   assert.equal(messages.length, 1);
@@ -70,6 +71,22 @@ test('mismatched child parent or request turn is quarantined without wedging val
   assert.equal(state('good'), 'delivered');
   assert.equal(state('wrongparent'), 'quarantined');
   assert.equal(state('wrongturn2'), 'quarantined');
+});
+
+test('a sibling registered during dispatch still receives its own delivery', async t => {
+  const { db, parents, child, api, messages } = setup(t);
+  child('first', 'p1');
+  child('late', 'p1');
+  awaitChild(db, 'p1', parents.p1, 'first');
+  await deliverReturns(db, { sendMessage: async (...args) => {
+    messages.push(args);
+    awaitChild(db, 'p1', parents.p1, 'late');
+  } });
+  await deliverReturns(db, api);
+  assert.equal(messages.length, 2);
+  assert.match(messages[0][1], /answer-first/);
+  assert.match(messages[1][1], /answer-late/);
+  assert.doesNotMatch(messages[1][1], /answer-first/);
 });
 
 test('stale registration is rejected at creation', async t => {

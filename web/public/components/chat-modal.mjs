@@ -794,8 +794,8 @@ export function openChatModal({
       input.value = memory.draft ?? '';
       input.placeholder = 'Message this session…';
       input.addEventListener('input', () => { memory.draft = input.value; });
-      // On a switch, leave the disposed, inert thread and its title together
-      // until the new transcript (or error) can be measured and shown.
+      // During a switch the host contains only a loading status until the new
+      // transcript (or error) and heading can be swapped together.
       if (!host.firstChild) mount(host, bodyNode);
       return {
         isClosed: () => closed,
@@ -805,7 +805,14 @@ export function openChatModal({
           memory.draft = input.value;
           if (!initialLoad) memory.scroll = isAtScrollBottom(transcriptEl) ? null : transcriptEl.scrollTop;
           dispose();
-          if (!retain) bodyNode.remove();
+          if (retain && bodyNode.parentNode === host) {
+            const loading = doc.createElement('div');
+            loading.setAttribute('role', 'status');
+            loading.textContent = 'Loading conversation…';
+            host.replaceChildren(loading);
+          } else {
+            bodyNode.remove();
+          }
         },
       };
     }

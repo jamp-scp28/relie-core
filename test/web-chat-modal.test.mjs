@@ -1245,6 +1245,40 @@ describe('chat-modal inline review artifacts', () => {
     }
   });
 
+  it('clears the previous transcript immediately and ignores its late poll while switching', async () => {
+    await withMockDocument(async (doc) => {
+      const host = doc.createElement('div');
+      if (!('firstChild' in host)) Object.defineProperty(host, 'firstChild', { get: () => host.childNodes[0] });
+      const detail = (id, text) => ({ session: { id, status: 'idle' }, approvals: [],
+        turns: [{ id: 1, role: 'assistant', text }] });
+      let a, b, resolvePoll, resolveB;
+      try {
+        const panel = { host, memory: {} };
+        a = openChatModal({ sessionId: 'a', panel, doc, pollMs: 0, completionSources: {},
+          fetchJson: () => resolvePoll === undefined ? detail('a', 'old transcript') :
+            new Promise(resolve => { resolvePoll = resolve; }) });
+        await a.ready;
+        assert.match(textOf(host), /old transcript/);
+        resolvePoll = null;
+        const late = a.refresh({ force: true });
+        a.close({ retain: true });
+        assert.doesNotMatch(textOf(host), /old transcript/);
+        b = openChatModal({ sessionId: 'b', panel: { host, memory: {} }, doc, pollMs: 0, completionSources: {},
+          fetchJson: () => new Promise(resolve => { resolveB = resolve; }) });
+        assert.doesNotMatch(textOf(host), /old transcript/);
+        resolvePoll(detail('a', 'late reply'));
+        await late;
+        assert.doesNotMatch(textOf(host), /late reply/);
+        resolveB(detail('b', 'new transcript'));
+        await b.ready;
+        assert.match(textOf(host), /new transcript/);
+      } finally {
+        a?.close();
+        b?.close();
+      }
+    });
+  });
+
   it('renders agent/system user-role turns as automated status, keeps human turns, and rejects mismatched sessions', async () => {
     await withMockDocument(async (doc) => {
       const turns = [
