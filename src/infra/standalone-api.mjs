@@ -1,3 +1,4 @@
+import { withSessionRouting } from '../app/session-routing.mjs';
 import { inheritedPermissionMode } from '../domain/delegation-permissions.mjs';
 import { startAutoWorker } from './autoworker.mjs';
 import { randomUUID } from 'node:crypto';
@@ -716,7 +717,8 @@ export function createStandaloneApi({
       Object.assign(turnOpts,{ cwd:writer.checkout, dirs:[], permissionMode:childTurnMode(id) });
       delete turnOpts.refreshQueuedTurn;
     }
-    const p = activeRunner.send(id, prompt, turnOpts);
+    const routed = withSessionRouting(db, { sessionId: id, session: getSession(db, id), prompt, opts: turnOpts });
+    const p = activeRunner.send(id, prompt, routed);
     if (p && typeof p.catch === 'function') {
       p.catch(() => {});
     }
@@ -1388,6 +1390,7 @@ export function createStandaloneApi({
       permissionMode = null,
       origin = null,
       author = null,
+      routingRole = null,
     } = {}) => {
       if (typeof prompt !== 'string' || prompt.trim() === '') {
         throw new RelieApiError('Prompt must be a non-empty string', 400);
@@ -1475,6 +1478,7 @@ export function createStandaloneApi({
       if (sessionEffort) sendOpts[resolvedEngine === 'codex' ? 'reasoningEffort' : 'effort'] = sessionEffort;
       if (cleanPermissionMode) sendOpts.permissionMode = cleanPermissionMode;
       sendOpts.onPromptDelivered = resolved.onPromptDelivered;
+      if (routingRole) sendOpts.routingRole = routingRole;
       if (resolved.note) sendOpts.note = resolved.note;
       if (chrome === true) sendOpts.chrome = true;
       if (review && returnRequest != null) {
