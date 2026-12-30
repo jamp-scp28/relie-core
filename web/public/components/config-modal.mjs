@@ -18,12 +18,14 @@ import {
   formatBrainImportNotice,
   formatDistillNotice,
   itemKeyFor,
+  matchesVoiceSettingsQuery,
   sectionFormFields,
   sectionRowSummary,
   serializeFormValues,
 } from '../lib/config-sections.mjs';
 import { openConfirmModal, openModal } from './modal.mjs';
 import { openRetroModal } from './retro-modal.mjs';
+import { createVoiceSettingsSection } from './voice-settings.mjs';
 
 const SECTION_BY_ID = new Map(CONFIG_SECTIONS.map((sec) => [sec.id, sec]));
 
@@ -372,6 +374,7 @@ export function openConfigModal({
       doc,
       onClose: () => {
         closed = true;
+        voiceSettings.destroy();
         for (const timerId of pollTimers) {
           clearTimeout(timerId);
         }
@@ -382,6 +385,17 @@ export function openConfigModal({
         activeChildModal = null;
         onClose?.();
       },
+    });
+
+    const voiceSettings = createVoiceSettingsSection({
+      doc,
+      requester,
+      onRender: () => {
+        if (!closed && !modal.isClosed() && activeSectionId === 'settings' && mode === 'list') {
+          renderPaneBody();
+        }
+      },
+      onMutate: (info) => notifyMutate(info),
     });
 
     function currentSection() {
@@ -2993,14 +3007,27 @@ export function openConfigModal({
           );
         }
 
-        if (filtered.length === 0) {
+        if (sec.id === 'settings') {
+          const showVoice = !query || matchesVoiceSettingsQuery(query);
+          if (filtered.length > 0) {
+            children.push(renderSettingsList(filtered));
+          }
+          if (showVoice) {
+            children.push(voiceSettings.render());
+          }
+          if (filtered.length === 0 && !showVoice) {
+            const emptyMsg =
+              allItems.length > 0 && query
+                ? `No ${sec.label.toLowerCase()} match "${query}".`
+                : sec.emptyText;
+            children.push(h('div', { class: 'config-empty' }, emptyMsg));
+          }
+        } else if (filtered.length === 0) {
           const emptyMsg =
             allItems.length > 0 && query
               ? `No ${sec.label.toLowerCase()} match "${query}".`
               : sec.emptyText;
           children.push(h('div', { class: 'config-empty' }, emptyMsg));
-        } else if (sec.id === 'settings') {
-          children.push(renderSettingsList(filtered));
         } else {
           children.push(h('ul', { class: 'config-list' }, ...filtered.map((item) => renderItemRow(sec, item))));
         }
@@ -3109,6 +3136,9 @@ export function openConfigModal({
       if (resolved === 'brain') {
         void loadBrainOverview({ silent: true });
       }
+      if (resolved === 'settings') {
+        void voiceSettings.load({ silent: true });
+      }
     }
 
     function startAdd() {
@@ -3171,6 +3201,9 @@ export function openConfigModal({
         }
         if (activeSectionId === 'brain') {
           void loadBrainOverview({ silent: true });
+        }
+        if (activeSectionId === 'settings' && !silent) {
+          void voiceSettings.load({ silent: true });
         }
         return data;
       } catch (err) {

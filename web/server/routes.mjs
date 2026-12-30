@@ -6,12 +6,14 @@ import { getSessionOrigins } from '../../src/infra/db/provenance.mjs';
 import { sessionUsage } from '../../src/infra/provider-usage.mjs';
 import { ADAPTIVE_ROUTES } from './adaptive-routes.mjs';
 import { RETRO_ROUTES } from './retro-routes.mjs';
+import { VOICE_ROUTES } from './voice.mjs';
 
 function sendJson(res, status, data) {
   const payload = JSON.stringify(data === undefined ? null : data);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(payload),
+    'cache-control': 'no-store',
   });
   res.end(payload);
 }
@@ -222,6 +224,7 @@ const ROUTES = [
 
   ...ADAPTIVE_ROUTES,
   ...RETRO_ROUTES,
+  ...VOICE_ROUTES,
 ];
 
 function matchRoute(method, pathname) {
@@ -241,7 +244,7 @@ function matchRoute(method, pathname) {
  * Creates an async HTTP request handler for `/api/*` routes.
  * Mirrors every `/api` path and verb in `src/infra/api.mjs` plus read endpoints for sessions and goals.
  */
-export function createRoutes({ api, db, workspace, supervisor = null } = {}) {
+export function createRoutes({ api, db, workspace, supervisor = null, voice = null } = {}) {
   return async (req, res, url, body) => {
     const parsedUrl = typeof url === 'string' ? new URL(url, 'http://localhost') : url;
     const pathname = parsedUrl?.pathname ?? '';
@@ -256,7 +259,7 @@ export function createRoutes({ api, db, workspace, supervisor = null } = {}) {
         sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
         return true;
       }
-      const result = await matched.handler({ api, db, workspace, supervisor, req, res, url: parsedUrl, body }, matched.params);
+      const result = await matched.handler({ api, db, workspace, supervisor, voice, req, res, url: parsedUrl, body }, matched.params);
       sendJson(res, 200, result);
       return true;
     } catch (err) {

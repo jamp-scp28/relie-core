@@ -1,0 +1,585 @@
+/**
+ * Workspace-local voice settings, encrypted API key storage, WAV/input validation,
+ * and HTTP route handlers for:
+ * - GET  /api/voice/settings
+ * - POST /api/voice/settings
+ * - POST /api/voice/transcribe
+ * - POST /api/voice/speak
+ */
+import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { hostname, userInfo } from 'node:os';
+import { dirname, join } from 'node:path';
+import {
+  DEFAULT_PROVIDER_TIMEOUT_MS,
+  redactSecrets,
+  speakWithDeepSeek,
+  speakWithGroq,
+  transcribeWithDeepSeek,
+  transcribeWithGroq,
+} from './voice-providers.mjs';
+
+export const STT_PROVIDERS = Object.freeze(['groq', 'deepseek']);
+export const TTS_PROVIDERS = Object.freeze(['windows', 'groq', 'deepseek']);
+export const DEFAULT_VOICE_SETTINGS = Object.freeze({
+  stt: 'groq',
+  tts: 'windows',
+  voice: '',
+  sessionId: '',
+});
+
+export const WAV_SAMPLE_RATE = 16_000;
+export const WAV_CHANNELS = 1;
+export const WAV_BITS_PER_SAMPLE = 16;
+export const WAV_MAX_DURATION_SECONDS = 60;
+export const WAV_MAX_DATA_BYTES = WAV_SAMPLE_RATE * WAV_CHANNELS * (WAV_BITS_PER_SAMPLE / 8) * WAV_MAX_DURATION_SECONDS; // 1,920,000 bytes
+export const WAV_MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB max decoded WAV file
+
+const MAX_STRING_FIELD_LEN = 128;
+const MAX_API_KEY_LEN = 512;
+const CONTROL_CHAR_RE = /[\r\n\0]/;
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function httpError(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
+function requireWorkspace(workspace) {
+  if (typeof workspace !== 'string' || !workspace.trim()) {
+    throw httpError(503, 'Workspace is not configured');
+  }
+  return workspace.trim();
+}
+
+function voiceDir(workspace) {
+  return join(workspace, '.relie-core');
+}
+
+export function voiceSettingsPath(workspace) {
+  return join(voiceDir(workspace), 'voice.json');
+}
+
+export function voiceSecretsPath(workspace) {
+  return join(voiceDir(workspace), 'voice-secrets.enc.json');
+}
+
+function voiceMasterKeyPath(workspace) {
+  return join(voiceDir(workspace), '.voice-master.key');
+}
+
+function writeFileAtomic(filePath, content, mode = 0o600) {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+  try {
+    writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
+    try {
+      chmodSync(tmpPath, mode);
+    } catch {
+      // Best-effort on platforms where chmod is a no-op (e.g. Windows).
+    }
+    renameSync(tmpPath, filePath);
+    try {
+      chmodSync(filePath, mode);
+    } catch {
+      // Best-effort on Windows.
+    }
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup errors.
+    }
+    throw err;
+  }
+}
+
+function deriveSecretKey(masterKeyHex) {
+  let user = 'relie';
+  try {
+    user = userInfo().username || 'relie';
+  } catch {
+    // Ignore restricted userInfo environments.
+  }
+  const salt = `relie-core:voice:${hostname()}:${user}`;
+  return scryptSync(Buffer.from(masterKeyHex, 'hex'), salt, 32);
+}
+
+
+function storeError() {
+  return httpError(503, 'Voice credentials are unavailable. Check the encrypted store and master key.');
+}
+
+function loadMasterKey(workspace, create = false) {
+  const keyPath = voiceMasterKeyPath(workspace);
+  try {
+    const existing = readFileSync(keyPath, 'utf8').trim();
+    if (!/^[0-9a-f]{64}$/i.test(existing)) throw storeError();
+    return existing;
+  } catch (err) {
+    if (!create || err.code !== 'ENOENT') throw storeError();
+  }
+  const generated = randomBytes(32).toString('hex');
+  mkdirSync(dirname(keyPath), { recursive: true, mode: 0o700 });
+  writeFileSync(keyPath, generated + '\n', { flag: 'wx', mode: 0o600 });
+  return generated;
+}
+
+function decodeSecretField(value, length) {
+  if (typeof value !== 'string' || !value) throw storeError();
+  const bytes = Buffer.from(value, 'base64');
+  if (bytes.toString('base64') !== value || (length && bytes.length !== length)) throw storeError();
+  return bytes;
+}
+
+function loadVoiceStore(workspace) {
+  let raw;
+  try {
+    raw = readFileSync(voiceSecretsPath(workspace), 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return { secrets: {} };
+    throw storeError();
+  }
+  try {
+    const payload = JSON.parse(raw);
+    if (payload?.v !== 1 || payload.alg !== 'aes-256-gcm') throw storeError();
+    const key = deriveSecretKey(loadMasterKey(workspace));
+    const decipher = createDecipheriv('aes-256-gcm', key, decodeSecretField(payload.iv, 12));
+    decipher.setAuthTag(decodeSecretField(payload.tag, 16));
+    const plain = Buffer.concat([
+      decipher.update(decodeSecretField(payload.data)),
+      decipher.final(),
+    ]).toString('utf8');
+    const parsed = JSON.parse(plain);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw storeError();
+    for (const [field, value] of Object.entries(parsed)) {
+      if (!['groqKey', 'deepseekKey'].includes(field) ||
+          !validateSafeString(value, field, MAX_API_KEY_LEN) || value !== value.trim()) throw storeError();
+    }
+    return { secrets: parsed, key };
+  } catch {
+    throw storeError();
+  }
+}
+
+export function readVoiceSecrets(workspace) {
+  return loadVoiceStore(requireWorkspace(workspace)).secrets;
+}
+
+/**
+ * Encrypts and persists voice API keys to `<workspace>/.relie-core/voice-secrets.enc.json` (AES-256-GCM, 0600).
+ * Omitting a key leaves it unchanged; setting it to `''` clears it.
+ */
+export function writeVoiceSecrets(workspace, patch = {}) {
+  const ws = requireWorkspace(workspace);
+  const { secrets: existing, key: existingKey } = loadVoiceStore(ws);
+  const next = { ...existing };
+
+  for (const field of ['groqKey', 'deepseekKey']) {
+    if (!Object.prototype.hasOwnProperty.call(patch, field) || patch[field] === undefined) {
+      continue;
+    }
+    const val = patch[field];
+    if (val === '') {
+      delete next[field];
+    } else {
+      next[field] = validateSafeString(val, field, MAX_API_KEY_LEN);
+      if (!next[field]) throw httpError(400, 'Invalid voice credential');
+    }
+  }
+
+  const encPath = voiceSecretsPath(ws);
+  if (Object.keys(next).length === 0) {
+    if (existsSync(encPath)) {
+      rmSync(encPath, { force: true });
+    }
+    return next;
+  }
+
+  const key = existingKey ?? deriveSecretKey(loadMasterKey(ws, true));
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify(next), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const envelope = {
+    v: 1,
+    alg: 'aes-256-gcm',
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    data: encrypted.toString('base64'),
+  };
+  writeFileAtomic(encPath, `${JSON.stringify(envelope, null, 2)}\n`, 0o600);
+  return next;
+}
+
+function readStoredVoicePrefs(workspace) {
+  if (!workspace) return { ...DEFAULT_VOICE_SETTINGS };
+  try {
+    const raw = JSON.parse(readFileSync(voiceSettingsPath(workspace), 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ...DEFAULT_VOICE_SETTINGS };
+    }
+    return {
+      stt: STT_PROVIDERS.includes(raw.stt) ? raw.stt : DEFAULT_VOICE_SETTINGS.stt,
+      tts: TTS_PROVIDERS.includes(raw.tts) ? raw.tts : DEFAULT_VOICE_SETTINGS.tts,
+      voice: typeof raw.voice === 'string' ? raw.voice.trim() : DEFAULT_VOICE_SETTINGS.voice,
+      sessionId: typeof raw.sessionId === 'string' ? raw.sessionId.trim() : DEFAULT_VOICE_SETTINGS.sessionId,
+    };
+  } catch {
+    return { ...DEFAULT_VOICE_SETTINGS };
+  }
+}
+
+function writeStoredVoicePrefs(workspace, prefs) {
+  const ws = requireWorkspace(workspace);
+  const payload = {
+    stt: prefs.stt,
+    tts: prefs.tts,
+    voice: prefs.voice,
+    sessionId: prefs.sessionId,
+  };
+  writeFileAtomic(voiceSettingsPath(ws), `${JSON.stringify(payload, null, 2)}\n`, 0o600);
+  return payload;
+}
+
+function buildSafeVoiceSettings(prefs, secrets) {
+  return {
+    stt: prefs.stt,
+    tts: prefs.tts,
+    voice: prefs.voice,
+    groqConfigured: Boolean(secrets.groqKey),
+    deepseekConfigured: Boolean(secrets.deepseekKey),
+    sessionId: prefs.sessionId,
+  };
+}
+
+/**
+ * Returns the public safe voice settings JSON for a workspace.
+ */
+export function getVoiceSettings(workspace) {
+  const ws = requireWorkspace(workspace);
+  const prefs = readStoredVoicePrefs(ws);
+  const secrets = readVoiceSecrets(ws);
+  return buildSafeVoiceSettings(prefs, secrets);
+}
+
+function validateSafeString(value, fieldName, maxLen) {
+  if (typeof value !== 'string') {
+    throw httpError(400, `${fieldName} must be a string`);
+  }
+  if (CONTROL_CHAR_RE.test(value)) {
+    throw httpError(400, `${fieldName} contains invalid control characters`);
+  }
+  const trimmed = value.trim();
+  if (trimmed.length > maxLen) {
+    throw httpError(400, `${fieldName} exceeds maximum length of ${maxLen} characters`);
+  }
+  return trimmed;
+}
+
+/**
+ * Validates and persists a partial voice settings update (including optional `groqKey`/`deepseekKey`).
+ * Returns the public safe voice settings JSON.
+ */
+export function updateVoiceSettings(workspace, body) {
+  const ws = requireWorkspace(workspace);
+  if (body === undefined || body === null) {
+    throw httpError(400, 'Request body must be a JSON object');
+  }
+  if (typeof body !== 'object' || Array.isArray(body)) {
+    throw httpError(400, 'Request body must be a JSON object');
+  }
+
+  const currentPrefs = readStoredVoicePrefs(ws);
+  const nextPrefs = { ...currentPrefs };
+  let prefsChanged = false;
+
+  if (body.stt !== undefined) {
+    if (typeof body.stt !== 'string') {
+      throw httpError(400, `Invalid stt provider; expected one of: ${STT_PROVIDERS.join(', ')}`);
+    }
+    const stt = body.stt.trim().toLowerCase();
+    if (!STT_PROVIDERS.includes(stt)) {
+      throw httpError(400, `Invalid stt provider; expected one of: ${STT_PROVIDERS.join(', ')}`);
+    }
+    nextPrefs.stt = stt;
+    prefsChanged = true;
+  }
+
+  if (body.tts !== undefined) {
+    if (typeof body.tts !== 'string') {
+      throw httpError(400, `Invalid tts provider; expected one of: ${TTS_PROVIDERS.join(', ')}`);
+    }
+    const tts = body.tts.trim().toLowerCase();
+    if (!TTS_PROVIDERS.includes(tts)) {
+      throw httpError(400, `Invalid tts provider; expected one of: ${TTS_PROVIDERS.join(', ')}`);
+    }
+    if (tts !== currentPrefs.tts && body.voice === undefined) nextPrefs.voice = '';
+    nextPrefs.tts = tts;
+    prefsChanged = true;
+  }
+
+  if (body.voice !== undefined) {
+    nextPrefs.voice = validateSafeString(body.voice, 'voice', MAX_STRING_FIELD_LEN);
+    prefsChanged = true;
+  }
+
+  if (body.sessionId !== undefined) {
+    nextPrefs.sessionId = validateSafeString(body.sessionId, 'sessionId', MAX_STRING_FIELD_LEN);
+    prefsChanged = true;
+  }
+
+  const secretPatch = {};
+  let secretsChanged = false;
+
+  if (body.groqKey !== undefined) {
+    secretPatch.groqKey = validateSafeString(body.groqKey, 'groqKey', MAX_API_KEY_LEN);
+    secretsChanged = true;
+  }
+
+  if (body.deepseekKey !== undefined) {
+    secretPatch.deepseekKey = validateSafeString(body.deepseekKey, 'deepseekKey', MAX_API_KEY_LEN);
+    secretsChanged = true;
+  }
+
+  const secrets = secretsChanged ? writeVoiceSecrets(ws, secretPatch) : readVoiceSecrets(ws);
+  if (prefsChanged) {
+    writeStoredVoicePrefs(ws, nextPrefs);
+  }
+
+  return buildSafeVoiceSettings(nextPrefs, secrets);
+}
+
+/**
+ * Decodes raw base64 audio and validates that it is a mono 16kHz 16-bit PCM WAV file of at most 60 seconds.
+ */
+export function decodeAndValidateWavBase64(rawAudio) {
+  if (typeof rawAudio !== 'string') {
+    throw httpError(400, 'audio must be a base64-encoded WAV string');
+  }
+  const trimmed = rawAudio.trim();
+  if (!trimmed) {
+    throw httpError(400, 'audio is required');
+  }
+  if (/^data:/i.test(trimmed)) {
+    throw httpError(400, 'audio must be raw base64 without a data URI prefix');
+  }
+  if (trimmed.length % 4 !== 0 || !BASE64_RE.test(trimmed)) {
+    throw httpError(400, 'audio must be valid base64');
+  }
+
+  const buffer = Buffer.from(trimmed, 'base64');
+  if (buffer.length < 44) {
+    throw httpError(400, 'audio WAV payload is too short');
+  }
+  if (buffer.length > WAV_MAX_FILE_BYTES) {
+    throw httpError(400, 'audio WAV payload exceeds maximum allowed size');
+  }
+
+  if (buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WAVE') {
+    throw httpError(400, 'audio must be a valid RIFF WAVE file');
+  }
+
+  let offset = 12;
+  let fmt = null;
+  let dataChunk = null;
+
+  while (offset + 8 <= buffer.length) {
+    const chunkId = buffer.toString('ascii', offset, offset + 4);
+    const chunkSize = buffer.readUInt32LE(offset + 4);
+    const chunkDataStart = offset + 8;
+    const chunkDataEnd = chunkDataStart + chunkSize;
+
+    if (chunkDataEnd > buffer.length) {
+      throw httpError(400, 'audio WAV chunk is truncated');
+    }
+
+    if (chunkId === 'fmt ') {
+      if (fmt) throw httpError(400, 'Duplicate WAV fmt chunk');
+      if (chunkSize < 16) {
+        throw httpError(400, 'audio WAV fmt chunk is invalid');
+      }
+      fmt = {
+        audioFormat: buffer.readUInt16LE(chunkDataStart),
+        numChannels: buffer.readUInt16LE(chunkDataStart + 2),
+        sampleRate: buffer.readUInt32LE(chunkDataStart + 4),
+        bitsPerSample: buffer.readUInt16LE(chunkDataStart + 14),
+      };
+    } else if (chunkId === 'data') {
+      if (dataChunk) throw httpError(400, 'Duplicate WAV data chunk');
+      dataChunk = { offset: chunkDataStart, size: chunkSize };
+    }
+
+    // WAV chunks are padded to even byte boundaries.
+    offset = chunkDataEnd + (chunkSize % 2);
+  }
+
+  if (!fmt) {
+    throw httpError(400, 'audio WAV is missing fmt chunk');
+  }
+  if (fmt.audioFormat !== 1) {
+    throw httpError(400, 'audio WAV must be uncompressed PCM (format 1)');
+  }
+  if (fmt.numChannels !== WAV_CHANNELS) {
+    throw httpError(400, 'audio WAV must be mono (1 channel)');
+  }
+  if (fmt.sampleRate !== WAV_SAMPLE_RATE) {
+    throw httpError(400, `audio WAV must be ${WAV_SAMPLE_RATE} Hz`);
+  }
+  if (fmt.bitsPerSample !== WAV_BITS_PER_SAMPLE) {
+    throw httpError(400, `audio WAV must be ${WAV_BITS_PER_SAMPLE}-bit PCM`);
+  }
+  if (!dataChunk || dataChunk.size === 0) {
+    throw httpError(400, 'audio WAV contains no audio data');
+  }
+  if (dataChunk.size % 2 !== 0) {
+    throw httpError(400, 'audio WAV data length is not aligned to 16-bit samples');
+  }
+  if (dataChunk.size > WAV_MAX_DATA_BYTES) {
+    throw httpError(400, `audio exceeds maximum duration of ${WAV_MAX_DURATION_SECONDS} seconds`);
+  }
+
+  return buffer;
+}
+
+async function handleGetVoiceSettings({ workspace }) {
+  return getVoiceSettings(workspace);
+}
+
+async function handlePostVoiceSettings({ workspace, body }) {
+  return updateVoiceSettings(workspace, body);
+}
+
+function requireVoiceBinding(workspace, expected) {
+  const fields = ['sessionId', 'stt', 'tts', 'voice'];
+  if (!expected || typeof expected !== 'object' || Array.isArray(expected) ||
+      fields.some(field => typeof expected[field] !== 'string')) {
+    throw httpError(400, 'expected must include sessionId, stt, tts and voice as strings');
+  }
+  const prefs = readStoredVoicePrefs(workspace);
+  if (fields.some(field => expected[field] !== prefs[field])) {
+    throw httpError(409, 'Voice settings have changed');
+  }
+  return prefs;
+}
+
+function handleVoiceMessage({ api, workspace, body }) {
+  const prompt = body?.prompt;
+  if (typeof prompt !== 'string' || !prompt.trim()) {
+    throw httpError(400, 'prompt must be a nonempty string');
+  }
+  // Keep the binding check and dispatch in the same synchronous turn.
+  const { sessionId } = requireVoiceBinding(requireWorkspace(workspace), body.expected);
+  if (!sessionId) throw httpError(400, 'A voice session is required');
+  return api.sendMessage(sessionId, prompt, { author: 'human' });
+}
+
+async function handleVoiceTranscribe({ workspace, body, voice }) {
+  const ws = requireWorkspace(workspace);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw httpError(400, 'Request body must be a JSON object');
+  }
+
+  const audioBuffer = decodeAndValidateWavBase64(body.audio);
+  const prefs = requireVoiceBinding(ws, body.expected);
+  const secrets = readVoiceSecrets(ws);
+  const fetchImpl = voice?.fetchImpl ?? fetch;
+  const timeoutMs = voice?.timeoutMs ?? DEFAULT_PROVIDER_TIMEOUT_MS;
+
+  try {
+    if (prefs.stt === 'groq') {
+      if (!secrets.groqKey) {
+        throw httpError(400, 'Groq API key is not configured');
+      }
+      return await transcribeWithGroq({
+        audioBuffer,
+        apiKey: secrets.groqKey,
+        fetchImpl,
+        timeoutMs,
+      });
+    }
+
+    if (prefs.stt === 'deepseek') {
+      if (!secrets.deepseekKey) {
+        throw httpError(400, 'DeepSeek API key is not configured');
+      }
+      return await transcribeWithDeepSeek({
+        audioBuffer,
+        apiKey: secrets.deepseekKey,
+        fetchImpl,
+        timeoutMs,
+      });
+    }
+
+    throw httpError(400, `Unsupported stt provider: ${prefs.stt}`);
+  } catch (err) {
+    const safeMsg = redactSecrets(err?.message || 'Transcription failed', [secrets.groqKey, secrets.deepseekKey]);
+    throw httpError(Number.isInteger(err?.status) ? err.status : 502, safeMsg);
+  }
+}
+
+async function handleVoiceSpeak({ workspace, body, voice }) {
+  const ws = requireWorkspace(workspace);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw httpError(400, 'Request body must be a JSON object');
+  }
+  if (typeof body.text !== 'string') {
+    throw httpError(400, 'text must be a string');
+  }
+  const text = body.text.trim();
+  if (!text) {
+    throw httpError(400, 'text is required');
+  }
+
+  const prefs = requireVoiceBinding(ws, body.expected);
+  const secrets = readVoiceSecrets(ws);
+  const fetchImpl = voice?.fetchImpl ?? fetch;
+  const timeoutMs = voice?.timeoutMs ?? DEFAULT_PROVIDER_TIMEOUT_MS;
+
+  if (prefs.tts === 'windows') {
+    throw httpError(400, 'TTS provider is set to windows; select groq or deepseek for cloud speech');
+  }
+
+  try {
+    if (prefs.tts === 'groq') {
+      if (!secrets.groqKey) {
+        throw httpError(400, 'Groq API key is not configured');
+      }
+      return await speakWithGroq({
+        text,
+        voice: prefs.voice,
+        apiKey: secrets.groqKey,
+        fetchImpl,
+        timeoutMs,
+      });
+    }
+
+    if (prefs.tts === 'deepseek') {
+      if (!secrets.deepseekKey) {
+        throw httpError(400, 'DeepSeek API key is not configured');
+      }
+      return await speakWithDeepSeek({
+        text,
+        voice: prefs.voice,
+        apiKey: secrets.deepseekKey,
+        fetchImpl,
+        timeoutMs,
+      });
+    }
+
+    throw httpError(400, `Unsupported tts provider: ${prefs.tts}`);
+  } catch (err) {
+    const safeMsg = redactSecrets(err?.message || 'Speech synthesis failed', [secrets.groqKey, secrets.deepseekKey]);
+    throw httpError(Number.isInteger(err?.status) ? err.status : 502, safeMsg);
+  }
+}
+
+export const VOICE_ROUTES = [
+  ['GET', '/api/voice/settings', handleGetVoiceSettings],
+  ['POST', '/api/voice/settings', handlePostVoiceSettings],
+  ['POST', '/api/voice/message', handleVoiceMessage],
+  ['POST', '/api/voice/transcribe', handleVoiceTranscribe],
+  ['POST', '/api/voice/speak', handleVoiceSpeak],
+];

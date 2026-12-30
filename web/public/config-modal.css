@@ -1278,3 +1278,150 @@
   font-weight: 600;
   color: var(--color-muted);
 }
+
+/* ---------- Voice & Island settings panel ---------- */
+
+.config-voice-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  margin-top: var(--space-sm);
+  padding: var(--space-lg);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--config-surface-elevated);
+  box-shadow: var(--glow-panel);
+}
+
+.config-voice-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-md);
+  flex-wrap: wrap;
+  padding-bottom: var(--space-sm);
+  border-bottom: 1px solid var(--config-divider);
+}
+
+.config-voice-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.config-voice-title {
+  margin: 0;
+  font-size: var(--text-title-sm);
+  line-height: var(--lh-title-sm);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.config-voice-subtitle {
+  margin: 0;
+  font-size: var(--text-body-sm);
+  line-height: var(--lh-body-sm);
+  color: var(--color-muted);
+}
+
+.config-voice-header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  flex-shrink: 0;
+}
+
+.config-voice-header-actions a.btn {
+  text-decoration: none;
+}
+
+.config-voice-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-md);
+}
+
+.config-voice-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  padding: var(--space-md);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-paper);
+  min-width: 0;
+}
+
+.config-voice-card-title {
+  margin: 0;
+  font-size: var(--text-label-sm);
+  line-height: var(--lh-label-sm);
+  font-weight: 600;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+.config-voice-note {
+  margin: 0;
+  font-size: var(--text-body-sm);
+  line-height: var(--lh-body-sm);
+  color: var(--color-muted);
+}
+
+.config-voice-key-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.config-voice-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+}
+
+.config-voice-session-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  flex-wrap: wrap;
+}
+
+.config-voice-session-row .config-select {
+  flex: 1 1 220px;
+}
+
+.config-voice-guidance {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  padding: var(--space-md);
+  border: 1px solid var(--color-azure-line);
+  border-radius: var(--radius-md);
+  background: var(--color-azure-soft);
+}
+
+.config-voice-guidance .config-voice-card-title {
+  color: var(--color-azure-text);
+}
+
+.config-voice-steps {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--text-body-sm);
+  line-height: var(--lh-body-sm);
+  color: var(--color-ink);
+}
+
+@media (max-width: 860px) {
+  .config-voice-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -5,6 +5,7 @@ import path from 'node:path';
 
 const MAX_JSON_BYTES = 1024 * 1024; // 1 MiB
 const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024; // 15 MiB for pasted images/files
+export const MAX_VOICE_TRANSCRIBE_BYTES = 4 * 1024 * 1024; // 4 MiB for base64 60s 16kHz 16-bit mono WAV JSON payload
 const DEFAULT_HEARTBEAT_MS = 15_000;
 const COOKIE_NAME = 'relie_token';
 const COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 30; // 30 days
@@ -179,11 +180,41 @@ class PayloadTooLargeError extends Error {
   }
 }
 
+// Closing mid-upload can reset the socket before the client receives its 413.
+// Discard modest overruns without buffering or waiting for an endless upload.
+async function drainRejectedBody(req, budget) {
+  if (req.readableEnded || req.destroyed) return;
+  await new Promise((resolve) => {
+    let discarded = 0;
+    const timer = setTimeout(finish, 2000);
+    function finish() {
+      clearTimeout(timer);
+      req.pause();
+      req.off('data', discard);
+      req.off('end', finish);
+      req.off('close', finish);
+      req.off('error', finish);
+      resolve();
+    }
+    function discard(chunk) {
+      discarded += chunk.length;
+      if (discarded > budget) finish();
+    }
+    req.once('end', finish);
+    req.once('close', finish);
+    req.once('error', finish);
+    req.on('data', discard);
+    req.resume();
+  });
+}
+
 async function readBody(req, maxBytes = MAX_JSON_BYTES) {
+  const maxOverrun = 1024 * 1024;
   const contentLengthHeader = req.headers['content-length'];
   if (contentLengthHeader !== undefined) {
     const len = Number(contentLengthHeader);
     if (Number.isFinite(len) && len > maxBytes) {
+      if (len <= maxBytes + maxOverrun) await drainRejectedBody(req, len);
       throw new PayloadTooLargeError();
     }
   }
@@ -191,14 +222,18 @@ async function readBody(req, maxBytes = MAX_JSON_BYTES) {
   const chunks = [];
   let totalBytes = 0;
 
-  for await (const chunk of req) {
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     totalBytes += chunk.length;
     if (totalBytes > maxBytes) {
-      throw new PayloadTooLargeError();
+      break;
     }
     chunks.push(chunk);
   }
 
+  if (totalBytes > maxBytes) {
+    await drainRejectedBody(req, maxOverrun);
+    throw new PayloadTooLargeError();
+  }
   return Buffer.concat(chunks);
 }
 
@@ -461,14 +496,16 @@ export async function startWebServer({
       let body;
       const hasBody = method !== 'GET' && method !== 'HEAD';
       if (hasBody) {
-        const maxBodyBytes = method === 'POST' && pathname === '/api/attachments'
-          ? MAX_ATTACHMENT_BYTES
-          : MAX_JSON_BYTES;
+        const maxBodyBytes =
+          method === 'POST' && pathname === '/api/attachments'
+            ? MAX_ATTACHMENT_BYTES
+            : method === 'POST' && pathname === '/api/voice/transcribe'
+              ? MAX_VOICE_TRANSCRIBE_BYTES
+              : MAX_JSON_BYTES;
         try {
           rawBody = await readBody(req, maxBodyBytes);
         } catch (err) {
           if (err instanceof PayloadTooLargeError) {
-            req.resume();
             sendJson(res, 413, { error: 'Payload too large' }, { ...extraHeaders, connection: 'close' });
             return;
           }
