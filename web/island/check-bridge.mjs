@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import { startWebServer } from '../server/http.mjs';
 import { createRoutes } from '../server/routes.mjs';
 import { updateVoiceSettings } from '../server/voice.mjs';
-import { GROQ_TRANSCRIBE_URL, GROQ_SPEECH_URL } from '../server/voice-providers.mjs';
+import { DEEPSEEK_TTS_URL, GROQ_TRANSCRIBE_URL, GROQ_SPEECH_URL } from '../server/voice-providers.mjs';
 
 const workspace = mkdtempSync(join(tmpdir(), 'relie-bridge-'));
 const token = randomUUID();
@@ -17,6 +17,7 @@ const sent = [];
 const messages = [];
 const messageStatuses = [];
 const calls = [];
+const clips = [];
 let server;
 let wav;
 try {
@@ -29,6 +30,10 @@ try {
       if (url === GROQ_TRANSCRIBE_URL) {
         wav = await body.get('file').arrayBuffer();
         return Response.json({ text: messages.length ? 'stale transcript' : 'test prompt' });
+      }
+      if (url === DEEPSEEK_TTS_URL) {
+        clips.push(JSON.parse(body).text);
+        return new Response(wav, { headers: { "content-type": "audio/wav" } });
       }
       assert.equal(url, GROQ_SPEECH_URL);
       assert.equal(JSON.parse(body).input, 'test reply');
@@ -43,7 +48,7 @@ try {
       messages.push(body);
       res.once('finish', () => messageStatuses.push(res.statusCode));
       if (messages.length === 2) {
-        updateVoiceSettings(workspace, { sessionId: 'other-session' });
+        updateVoiceSettings(workspace, { sessionId: 'other-session', tts: 'deepseek', deepseekKey: 'fixture-key' });
       }
     }
     return routes(req, res, url, body);
@@ -61,7 +66,8 @@ try {
   ]);
   assert.deepEqual(messageStatuses, [200, 409]);
   assert.deepEqual(sent, [[sessionId, 'test prompt']]);
-  assert.deepEqual(calls, [GROQ_TRANSCRIBE_URL, GROQ_SPEECH_URL, GROQ_TRANSCRIBE_URL]);
+  assert.deepEqual(calls, [GROQ_TRANSCRIBE_URL, GROQ_SPEECH_URL, GROQ_TRANSCRIBE_URL, DEEPSEEK_TTS_URL, DEEPSEEK_TTS_URL]);
+  assert.deepEqual(clips, ['漢'.repeat(4998) + '時々', '。']);
   console.log('Rust to Node voice bridge passed');
 } finally {
   await server?.close();

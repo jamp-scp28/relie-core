@@ -6,6 +6,10 @@
  * - DeepSeek TTS (`/v1/tools/tts`) for TTS
  */
 
+// Shared inclusive Unicode 17 Script=Han ranges, also embedded in the island.
+import { readFileSync } from "node:fs";
+const hanRanges = JSON.parse(readFileSync(new URL("./han-17.json", import.meta.url), "utf8"));
+
 export const GROQ_TRANSCRIBE_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
 export const GROQ_SPEECH_URL = 'https://api.groq.com/openai/v1/audio/speech';
 export const GROQ_STT_MODEL = 'whisper-large-v3-turbo';
@@ -348,7 +352,8 @@ export async function speakWithDeepSeek({
 } = {}) {
   let billedChars = 0;
   for (const point of text) {
-    billedChars += /\p{Script=Han}/u.test(point) ? 2 : 1;
+    const code = point.codePointAt(0);
+    billedChars += hanRanges.some(([lo, hi]) => lo <= code && code <= hi) ? 2 : 1;
     if (billedChars > MAX_DEEPSEEK_TTS_CHARS) {
       throw httpError(400, `DeepSeek TTS supports at most ${MAX_DEEPSEEK_TTS_CHARS} billed characters per request`);
     }

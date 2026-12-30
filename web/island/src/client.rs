@@ -187,18 +187,12 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn deepseek_units(ch: char) -> usize {
-    // Unified ideographs, extensions A–J and compatibility ideographs.
-    match ch as u32 {
-        0x3007
-        | 0x3400..=0x4DBF
-        | 0x4E00..=0x9FFF
-        | 0xF900..=0xFAFF
-        | 0x20000..=0x2A6DF
-        | 0x2A700..=0x2EE5F
-        | 0x2F800..=0x2FA1F
-        | 0x30000..=0x3347F => 2,
-        _ => 1,
-    }
+    static HAN: std::sync::OnceLock<Vec<[u32; 2]>> = std::sync::OnceLock::new();
+    let ranges = HAN.get_or_init(|| {
+        serde_json::from_str(include_str!("../../server/han-17.json")).expect("embedded Han ranges")
+    });
+    let code = ch as u32;
+    1 + usize::from(ranges.iter().any(|&[lo, hi]| (lo..=hi).contains(&code)))
 }
 
 fn spoken_chunks(mut text: &str, provider: &str) -> Vec<String> {
@@ -691,5 +685,15 @@ async fn node_voice_bridge() {
             .await,
         Err(Phase::Error)
     ));
-    assert_eq!(api.settings().await.unwrap().id, "other-session");
+    let rebound = api.settings().await.unwrap();
+    assert_eq!(rebound.id, "other-session");
+    let input = "漢".repeat(4998) + "時々。";
+    let chunks = spoken_chunks(&input, &rebound.tts);
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks.concat(), input);
+    for text in chunks {
+        api.request("voice/speak", Some(json!({"text":text,"expected":rebound})))
+            .await
+            .unwrap();
+    }
 }
