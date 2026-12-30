@@ -183,6 +183,56 @@ export const SETTINGS_REOPEN_SETUP_ACTION = Object.freeze({
   title: 'Reopen workspace and agent setup',
 });
 
+export const VOICE_ISLAND_RELEASE_URL =
+  'https://github.com/jamp-scp28/relie-core/releases/latest';
+
+export const VOICE_STT_PROVIDERS = Object.freeze(['groq', 'deepseek']);
+export const VOICE_TTS_PROVIDERS = Object.freeze(['windows', 'groq', 'deepseek']);
+
+export const VOICE_STT_OPTIONS = Object.freeze([
+  Object.freeze({ value: 'groq', label: 'Groq (cloud)' }),
+  Object.freeze({ value: 'deepseek', label: 'DeepSeek (cloud)' }),
+]);
+
+export const VOICE_TTS_OPTIONS = Object.freeze([
+  Object.freeze({ value: 'windows', label: 'Windows (local)' }),
+  Object.freeze({ value: 'groq', label: 'Groq (cloud)' }),
+  Object.freeze({ value: 'deepseek', label: 'DeepSeek (cloud)' }),
+]);
+
+export const VOICE_SETTINGS_DEFAULTS = Object.freeze({
+  stt: 'groq',
+  tts: 'windows',
+  voice: '',
+  groqConfigured: false,
+  deepseekConfigured: false,
+  sessionId: '',
+});
+
+const VOICE_QUERY_KEYWORDS = Object.freeze([
+  'voice',
+  'island',
+  'stt',
+  'tts',
+  'speech',
+  'speak',
+  'transcribe',
+  'groq',
+  'deepseek',
+  'windows',
+  'push-to-talk',
+  'push to talk',
+  'ptt',
+  'session',
+  'bind',
+  'download',
+  'release',
+  'audio',
+  'microphone',
+  'mic',
+  'key',
+]);
+
 const SECTION_BY_ID = new Map(CONFIG_SECTIONS.map((sec) => [sec.id, sec]));
 
 function resolveSectionId(section) {
@@ -1450,4 +1500,145 @@ export function formatBrainImportNotice(result = {}, { dryRun = false } = {}) {
   if (review > 0) parts.push(`${review} to review (goal-scoped → inbox)`);
   if (skipped > 0) parts.push(`${skipped} duplicate${skipped === 1 ? '' : 's'}`);
   return `${prefix}${parts.join(', ')}`;
+}
+
+/**
+ * Normalizes a `/api/voice/settings` response into the safe flat contract.
+ * Never retains write-only key fields.
+ *
+ * @param {Record<string, any> | null | undefined} raw
+ */
+export function normalizeVoiceSettings(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const rawStt = typeof src.stt === 'string' ? src.stt.trim().toLowerCase() : '';
+  const rawTts = typeof src.tts === 'string' ? src.tts.trim().toLowerCase() : '';
+  return {
+    stt: VOICE_STT_PROVIDERS.includes(rawStt) ? rawStt : VOICE_SETTINGS_DEFAULTS.stt,
+    tts: VOICE_TTS_PROVIDERS.includes(rawTts) ? rawTts : VOICE_SETTINGS_DEFAULTS.tts,
+    voice: typeof src.voice === 'string' ? src.voice.trim() : '',
+    groqConfigured: Boolean(src.groqConfigured),
+    deepseekConfigured: Boolean(src.deepseekConfigured),
+    sessionId: typeof src.sessionId === 'string' ? src.sessionId.trim() : '',
+  };
+}
+
+/**
+ * Checks whether a response object looks like a `/api/voice/settings` payload.
+ *
+ * @param {any} raw
+ */
+export function isVoiceSettingsPayload(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  return (
+    'stt' in raw ||
+    'tts' in raw ||
+    'voice' in raw ||
+    'groqConfigured' in raw ||
+    'deepseekConfigured' in raw ||
+    'sessionId' in raw
+  );
+}
+
+/**
+ * Builds and validates a partial `POST /api/voice/settings` payload.
+ * Write-only keys (`groqKey`, `deepseekKey`) are omitted when undefined and
+ * passed as `''` only when explicitly cleared.
+ *
+ * @param {Record<string, any>} patch
+ */
+export function buildVoiceSettingsPatch(patch = {}) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new Error('Voice settings patch must be an object');
+  }
+  const out = {};
+
+  if (patch.stt !== undefined) {
+    const stt = String(patch.stt ?? '').trim().toLowerCase();
+    if (!VOICE_STT_PROVIDERS.includes(stt)) {
+      throw new Error(`Invalid STT provider "${stt}": expected ${VOICE_STT_PROVIDERS.join(' or ')}`);
+    }
+    out.stt = stt;
+  }
+
+  if (patch.tts !== undefined) {
+    const tts = String(patch.tts ?? '').trim().toLowerCase();
+    if (!VOICE_TTS_PROVIDERS.includes(tts)) {
+      throw new Error(`Invalid TTS provider "${tts}": expected ${VOICE_TTS_PROVIDERS.join(', ')}`);
+    }
+    out.tts = tts;
+  }
+
+  if (patch.voice !== undefined) {
+    out.voice = String(patch.voice ?? '').trim();
+  }
+
+  if (patch.sessionId !== undefined) {
+    out.sessionId = String(patch.sessionId ?? '').trim();
+  }
+
+  if (patch.groqKey !== undefined) {
+    out.groqKey = String(patch.groqKey ?? '').trim();
+  }
+
+  if (patch.deepseekKey !== undefined) {
+    out.deepseekKey = String(patch.deepseekKey ?? '').trim();
+  }
+
+  return out;
+}
+
+/**
+ * Returns provider-specific placeholder and hint text for the voice name input.
+ *
+ * @param {string} tts
+ * @returns {{ placeholder: string, hint: string }}
+ */
+export function voiceHintForProvider(tts) {
+  const provider = String(tts ?? '').trim().toLowerCase();
+  if (provider === 'groq') {
+    return {
+      placeholder: 'e.g. autumn (blank = Groq default)',
+      hint: 'Groq cloud voice name. Leave blank to use the provider default.',
+    };
+  }
+  if (provider === 'deepseek') {
+    return {
+      placeholder: 'e.g. stella (blank = DeepSeek default)',
+      hint: 'DeepSeek cloud voice name. Leave blank to use the provider default.',
+    };
+  }
+  return {
+    placeholder: 'e.g. Microsoft Zira Desktop (blank = system default)',
+    hint: 'Windows local SAPI voice name. Leave blank to use the Windows default voice.',
+  };
+}
+
+/**
+ * Formats a session record from `/api/sessions` for the Island session selector.
+ *
+ * @param {Record<string, any> | null | undefined} session
+ * @returns {string}
+ */
+export function formatVoiceSessionOption(session) {
+  if (!session || typeof session !== 'object') return '';
+  const id = String(session.id ?? '').trim();
+  const title = clip(session.shortTitle || session.title || id || '(unnamed session)', 56);
+  const meta = [];
+  if (session.project) meta.push(`@${String(session.project).trim()}`);
+  if (session.status && session.status !== 'idle') meta.push(String(session.status).trim());
+  const shortId = id.length > 10 ? id.slice(0, 8) : id;
+  if (shortId && !title.includes(shortId)) meta.push(shortId);
+  return meta.length > 0 ? `${title} (${meta.join(' · ')})` : title;
+}
+
+/**
+ * Returns true if the Settings search query should include the Voice & Island panel.
+ *
+ * @param {string} query
+ * @returns {boolean}
+ */
+export function matchesVoiceSettingsQuery(query) {
+  const needle = String(query ?? '').trim().toLowerCase();
+  if (!needle) return true;
+  return VOICE_QUERY_KEYWORDS.some((kw) => kw.includes(needle) || needle.includes(kw));
 }
