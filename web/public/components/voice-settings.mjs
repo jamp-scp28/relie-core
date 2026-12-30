@@ -452,7 +452,7 @@ export function createVoiceSettingsSection({ doc, requester, onRender = null, on
       );
 
       // Search full titles and IDs even when their displayed labels are clipped.
-      const sessionOptions = [{ value: '', label: 'Unbound (no session)' }];
+      const sessionOptions = [{ value: '', label: 'Standalone assistant' }];
       const seenIds = new Set();
       for (const s of sessions) {
         const sid = String(s?.id ?? '').trim();
@@ -490,7 +490,7 @@ export function createVoiceSettingsSection({ doc, requester, onRender = null, on
               { sessionId: next },
               {
                 busyKey: 'sessionId',
-                successLabel: next ? `Bound Island to session ${next}` : 'Unbound Island session',
+                successLabel: next ? `Bound Island to session ${next}` : 'Switched Island to standalone mode',
               },
             );
           },
@@ -540,7 +540,7 @@ export function createVoiceSettingsSection({ doc, requester, onRender = null, on
                   { sessionId: '' },
                   {
                     busyKey: 'sessionId',
-                    successLabel: 'Unbound Island session',
+                    successLabel: 'Switched Island to standalone mode',
                   },
                 ),
             },
@@ -636,7 +636,7 @@ export function createVoiceSettingsSection({ doc, requester, onRender = null, on
                   ],
                   'data-voice-binding-badge': 'true',
                 },
-                settings.sessionId ? 'Bound' : 'Unbound',
+                settings.sessionId ? 'Bound' : 'Standalone',
               ),
             ),
             h(
@@ -762,9 +762,9 @@ export function createVoiceSettingsSection({ doc, requester, onRender = null, on
           h(
             'span',
             { class: 'config-field-hint' },
-            sessions.length > 0
+            settings.sessionId
               ? 'Island reads and sends messages to the selected session using your authenticated Relie connection.'
-              : 'No open sessions found yet. Start a session in Relie and click Refresh to bind Island.',
+              : 'Island can start its own conversation on your first voice request.',
           ),
         ),
         h(
@@ -782,7 +782,7 @@ export function createVoiceSettingsSection({ doc, requester, onRender = null, on
             h(
               'li',
               null,
-              'Bind a target session from your session list so Island knows where to post your voice prompts.',
+              'Use standalone mode or select an existing session to receive voice prompts.',
             ),
             h(
               'li',
@@ -792,7 +792,7 @@ export function createVoiceSettingsSection({ doc, requester, onRender = null, on
             h(
               'li',
               null,
-              'Hold Ctrl+Alt+S in Relie Island to record (mono 16 kHz WAV, up to 60 seconds), then release to transcribe, send to the bound session, and hear the reply.',
+              'Hold Ctrl+Alt+S in Relie Island to record (mono 16 kHz WAV, up to 60 seconds), then release to transcribe, send to the assistant or selected session, and hear the reply.',
             ),
           ),
         ),

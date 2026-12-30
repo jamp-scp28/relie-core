@@ -2,12 +2,12 @@
 
 This optional GPUI companion uses the running Relie Core web server. It does not run a second backend.
 
-1. Start Relie Web. In Voice settings save a Groq or DeepSeek transcription key and select a session. Windows speech uses the local SAPI default or a matching installed voice name. For cloud speech, choose the provider and supply its key. Its voice identifier is provider-specific.
+1. Start Relie Web. In Voice settings save a Groq or DeepSeek transcription key and leave Standalone assistant selected, or choose a specific session. Windows speech uses the local SAPI default or a matching installed voice name. For cloud speech, choose the provider and supply its key. Its voice identifier is provider-specific.
 2. From this directory run `cargo build --locked --release` with the Windows MSVC Rust toolchain and Windows SDK installed. Launch `target\release\relie-island.exe --workspace "C:\path\to\workspace"` or launch the executable and pick the workspace folder containing `.relie-core\web.json`.
-3. Hold **Ctrl+Alt+S** to record up to 60 seconds. Releasing sends the clip for transcription and submits the transcript immediately to the selected session. Stop cancels local capture or playback, not an already submitted agent request. Exit closes the companion.
-4. The amber offline indicator means the local connection is unavailable. The island retries automatically. No session means you need to bind a session in Settings.
+3. Hold **Ctrl+Alt+S** to record up to 60 seconds. Releasing sends the clip for transcription and sends the transcript immediately. Hover and click the square to cancel local capture or playback. Submitted requests continue. Close the island from the taskbar.
+4. The amber offline indicator means the local connection is unavailable. The island retries automatically. In standalone mode the first request starts a regular Relie conversation using the quota router. Follow-ups reuse it until the conversation closes or Relie Web restarts. Ask for workspace information, session launches, or updates on sessions and goals. Monitoring depends on the agent and its tools.
 
-New completed assistant replies in the selected session are read aloud. With cloud speech, reply text goes to the selected provider. Only use trusted workspaces. Keep .relie-core private and out of source control and shared backups. Local encrypted credentials and key material reside in the workspace.
+New completed assistant replies in the active conversation are read aloud. With cloud speech, reply text goes to the selected provider. Only use trusted workspaces. Keep .relie-core private and out of source control and shared backups. Local encrypted credentials and key material reside in the workspace.
 
 ## Verification
 

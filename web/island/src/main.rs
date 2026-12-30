@@ -14,6 +14,9 @@ pub enum Phase {
     Offline,
     Idle,
     Recording,
+    /// Local work the Island can still cancel: transcription, dispatch or synthesis.
+    Sending,
+    /// The destination session is running; Stop cannot cancel it.
     Working,
     Speaking,
     Error,

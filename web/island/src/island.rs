@@ -1,10 +1,10 @@
 use crate::{
     client,
-    face::{self, FaceAnim, FaceRaster, IslandPhase},
+    face::{self, FaceAlert, FaceAnim, FaceRaster, IslandPhase},
     hotkey, Command, Phase,
 };
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Bounds, MouseButton, TitlebarOptions, Window,
+    div, prelude::*, px, rgb, rgba, size, App, Bounds, MouseButton, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -18,8 +18,9 @@ use windows::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
-const WIDTH: f32 = 246.;
-const HEIGHT: f32 = 52.;
+const WIDTH: f32 = 68.;
+const HEIGHT: f32 = 54.;
+const LOGO_SIZE: f32 = 44.;
 
 pub fn open(cx: &mut App, folder: PathBuf) {
     let options = WindowOptions {
@@ -34,7 +35,7 @@ pub fn open(cx: &mut App, folder: PathBuf) {
         }),
         focus: false,
         show: false,
-        kind: WindowKind::PopUp,
+        kind: WindowKind::Normal,
         is_resizable: false,
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
@@ -56,21 +57,23 @@ fn hwnd(window: &Window) -> HWND {
     HWND(handle.hwnd.get() as _)
 }
 
+/// Borderless popup pill that preserves `WS_SYSMENU` so Windows taskbar close (`SC_CLOSE`/`WM_CLOSE`) works.
+const fn island_window_style(current: u32) -> u32 {
+    let frame = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
+    (current & !frame) | WS_POPUP.0 | WS_SYSMENU.0
+}
+
+/// Taskbar-visible (`WS_EX_APPWINDOW`, no `WS_EX_TOOLWINDOW`) floating window that does not steal focus.
+const fn island_window_ex_style(current: u32) -> u32 {
+    (current | WS_EX_APPWINDOW.0 | WS_EX_NOACTIVATE.0) & !WS_EX_TOOLWINDOW.0
+}
+
 fn show(window: HWND, scale: f32) {
     unsafe {
         let style = GetWindowLongPtrW(window, GWL_STYLE) as u32;
-        let frame = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
-        SetWindowLongPtrW(
-            window,
-            GWL_STYLE,
-            ((style & !frame.0) | WS_POPUP.0) as isize,
-        );
+        SetWindowLongPtrW(window, GWL_STYLE, island_window_style(style) as isize);
         let ex = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
-        SetWindowLongPtrW(
-            window,
-            GWL_EXSTYLE,
-            ((ex | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) & !WS_EX_APPWINDOW.0) as isize,
-        );
+        SetWindowLongPtrW(window, GWL_EXSTYLE, island_window_ex_style(ex) as isize);
         let _ = SetWindowPos(
             window,
             Some(HWND_TOPMOST),
@@ -83,10 +86,43 @@ fn show(window: HWND, scale: f32) {
     }
 }
 
+fn start_drag(window: &Window) {
+    unsafe {
+        // Post rather than entering the modal move loop inside a GPUI callback.
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        let _ = PostMessageW(
+            Some(hwnd(window)),
+            WM_SYSCOMMAND,
+            WPARAM((SC_MOVE | HTCAPTION) as usize),
+            LPARAM(0),
+        );
+    }
+}
+
+/// Hover stop icon is offered while the Island owns cancellable work:
+/// capture, pending transcription/dispatch, synthesis and playback.
+const fn is_stoppable(phase: Phase) -> bool {
+    matches!(phase, Phase::Recording | Phase::Sending | Phase::Speaking)
+}
+
+/// Maps runtime `Phase` and hotkey binding state to `(IslandPhase, FaceAlert, pill_border_hex)`.
+const fn visual_state(phase: Phase, bound: bool) -> (IslandPhase, FaceAlert, u32) {
+    match phase {
+        Phase::Recording => (IslandPhase::Listening, FaceAlert::None, 0xf43f5e),
+        Phase::Sending | Phase::Working => (IslandPhase::Thinking, FaceAlert::None, 0x818cf8),
+        Phase::Speaking => (IslandPhase::Speaking, FaceAlert::None, 0x22d3ee),
+        Phase::Offline => (IslandPhase::Idle, FaceAlert::Offline, 0xf59e0b),
+        Phase::Error => (IslandPhase::Idle, FaceAlert::Error, 0xfb7185),
+        _ if !bound => (IslandPhase::Idle, FaceAlert::HotkeyBusy, 0xfbbf24),
+        Phase::Idle | Phase::Unbound => (IslandPhase::Idle, FaceAlert::None, 0x2a354b),
+    }
+}
+
 struct Island {
     commands: mpsc::Sender<Command>,
     bound: bool,
     phase: Phase,
+    hovered: bool,
     anim: FaceAnim,
     raster: FaceRaster,
 }
@@ -133,10 +169,10 @@ impl Island {
                         view.phase = Phase::Offline;
                     }
                     let now = Instant::now();
-                    let phase = view.display().0;
-                    view.anim.step(phase, 0., now);
+                    let (face_phase, _, _) = visual_state(view.phase, view.bound);
+                    view.anim.step(face_phase, 0., now);
                     cx.notify();
-                    view.anim.next_wake(phase, now) - now
+                    view.anim.next_wake(face_phase, now) - now
                 }) else {
                     break;
                 };
@@ -148,85 +184,185 @@ impl Island {
             commands,
             bound,
             phase: Phase::Offline,
+            hovered: false,
             anim: FaceAnim::new(Instant::now()),
             raster: FaceRaster::default(),
         }
     }
 
-    fn display(&self) -> (IslandPhase, &'static str, u32) {
-        use IslandPhase::*;
-        match self.phase {
-            Phase::Recording => (Listening, "Recording", 0xfb7185),
-            Phase::Working => (Thinking, "Working", 0xb4bafa),
-            Phase::Speaking => (Speaking, "Speaking", 0x67e8f9),
-            Phase::Offline => (Idle, "Offline", 0xfbbf24),
-            Phase::Error => (Idle, "Voice error", 0xfb7185),
-            _ if !self.bound => (Idle, "Hotkey busy", 0xfbbf24),
-            Phase::Unbound => (Idle, "No session", 0xcbd5e1),
-            Phase::Idle => (Idle, "Ctrl+Alt+S", 0xd0bcff),
-        }
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        let _ = self.commands.send(Command::Stop);
+        cx.notify();
     }
 }
 
 impl Render for Island {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (phase, label, color) = self.display();
+        let (face_phase, alert, border_color) = visual_state(self.phase, self.bound);
+        let show_stop = self.hovered && is_stoppable(self.phase);
         let logo = face::render_face(
             &self.anim,
-            phase,
-            self.phase == Phase::Offline,
-            self.phase == Phase::Unbound,
-            44.,
+            face_phase,
+            alert,
+            LOGO_SIZE,
             &mut self.raster,
             window,
         );
-        let button = |label: &'static str| {
-            div()
-                .id(label)
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(32.))
-                .w(px(43.))
-                .rounded_full()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(0x34415b)))
-                .child(label)
-        };
-        div()
+
+        let mut pill = div()
+            .id("relie-island-pill")
+            .relative()
             .size_full()
             .flex()
             .items_center()
+            .justify_center()
             .rounded_full()
             .border_1()
-            .border_color(rgb(0x37425b))
+            .border_color(rgb(border_color))
             .bg(rgb(0x0b1220))
-            .text_color(rgb(0xe2e8f0))
-            .text_size(px(13.))
-            .px(px(5.))
-            .child(
+            .cursor_move()
+            .on_hover(cx.listener(|view, hovered, _, cx| {
+                if view.hovered != *hovered {
+                    view.hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, window, _| start_drag(window))
+            .child(logo);
+
+        if show_stop {
+            let accent = if self.phase == Phase::Recording {
+                0xfb7185
+            } else {
+                0x67e8f9
+            };
+            pill = pill.child(
                 div()
-                    .flex_1()
+                    .absolute()
+                    .inset_0()
                     .flex()
                     .items_center()
-                    .gap(px(5.))
-                    .cursor_move()
-                    .on_mouse_down(MouseButton::Left, |_, window, _| unsafe {
-                        // Post rather than entering the modal move loop inside a GPUI callback.
-                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-                        let _ = PostMessageW(
-                            Some(hwnd(window)),
-                            WM_SYSCOMMAND,
-                            WPARAM((SC_MOVE | HTCAPTION) as usize),
-                            LPARAM(0),
-                        );
-                    })
-                    .child(logo)
-                    .child(div().text_color(rgb(color)).child(label)),
-            )
-            .child(button("Stop").on_click(cx.listener(|view, _, _, _| {
-                let _ = view.commands.send(Command::Stop);
-            })))
-            .child(button("Exit").on_click(|_, _, cx| cx.quit()))
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("relie-island-stop")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(36.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(accent))
+                            .bg(rgba(0x0b1220d9))
+                            .hover(|s| s.bg(rgba(0x1e293beb)))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _, _, cx| {
+                                    cx.stop_propagation();
+                                    view.stop(cx);
+                                }),
+                            )
+                            .child(div().size(px(12.)).rounded(px(3.)).bg(rgb(0xf8fafc))),
+                    ),
+            );
+        }
+
+        pill
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_pill_dimensions_fit_logo_cleanly() {
+        assert!(WIDTH < 100.0 && HEIGHT < 80.0);
+        assert!(LOGO_SIZE < HEIGHT && LOGO_SIZE < WIDTH);
+    }
+
+    #[test]
+    fn window_styles_enable_frameless_pill_and_taskbar_close() {
+        let style = island_window_style(WS_OVERLAPPEDWINDOW.0 | WS_VISIBLE.0);
+        assert_ne!(style & WS_POPUP.0, 0, "must be borderless popup");
+        assert_ne!(
+            style & WS_SYSMENU.0,
+            0,
+            "WS_SYSMENU must be preserved for taskbar close"
+        );
+        assert_eq!(style & WS_CAPTION.0, 0, "caption must be stripped");
+        assert_eq!(style & WS_THICKFRAME.0, 0, "resize frame must be stripped");
+
+        let ex = island_window_ex_style(WS_EX_TOOLWINDOW.0);
+        assert_eq!(
+            ex & WS_EX_TOOLWINDOW.0,
+            0,
+            "toolwindow flag must be cleared so island appears on taskbar"
+        );
+        assert_ne!(
+            ex & WS_EX_APPWINDOW.0,
+            0,
+            "appwindow flag must be set so taskbar close is available"
+        );
+        assert_ne!(
+            ex & WS_EX_NOACTIVATE.0,
+            0,
+            "floating pill should not steal focus"
+        );
+    }
+
+    #[test]
+    fn hover_stop_only_enabled_during_cancellable_island_work() {
+        assert!(is_stoppable(Phase::Recording));
+        assert!(is_stoppable(Phase::Sending));
+        assert!(is_stoppable(Phase::Speaking));
+        for phase in [
+            Phase::Idle,
+            Phase::Unbound,
+            Phase::Working,
+            Phase::Offline,
+            Phase::Error,
+        ] {
+            assert!(!is_stoppable(phase), "{phase:?} should not show stop icon");
+        }
+    }
+
+    #[test]
+    fn visual_state_preserves_clean_idle_and_error_offline_feedback() {
+        assert_eq!(
+            visual_state(Phase::Idle, true),
+            (IslandPhase::Idle, FaceAlert::None, 0x2a354b)
+        );
+        assert_eq!(
+            visual_state(Phase::Unbound, true),
+            (IslandPhase::Idle, FaceAlert::None, 0x2a354b)
+        );
+        assert_eq!(
+            visual_state(Phase::Speaking, true),
+            (IslandPhase::Speaking, FaceAlert::None, 0x22d3ee)
+        );
+        assert_eq!(
+            visual_state(Phase::Recording, true),
+            (IslandPhase::Listening, FaceAlert::None, 0xf43f5e)
+        );
+        for phase in [Phase::Sending, Phase::Working] {
+            assert_eq!(
+                visual_state(phase, true),
+                (IslandPhase::Thinking, FaceAlert::None, 0x818cf8)
+            );
+        }
+        assert_eq!(
+            visual_state(Phase::Offline, true),
+            (IslandPhase::Idle, FaceAlert::Offline, 0xf59e0b)
+        );
+        assert_eq!(
+            visual_state(Phase::Error, true),
+            (IslandPhase::Idle, FaceAlert::Error, 0xfb7185)
+        );
+        assert_eq!(
+            visual_state(Phase::Idle, false),
+            (IslandPhase::Idle, FaceAlert::HotkeyBusy, 0xfbbf24)
+        );
     }
 }

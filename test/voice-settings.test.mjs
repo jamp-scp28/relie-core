@@ -778,7 +778,7 @@ describe('Voice & Island Settings UI (voice-settings.mjs + config-modal.mjs)', (
         collectText(
           findOne(modal.elements.paneBody, (n) => n.getAttribute('data-voice-binding-badge') === 'true'),
         ).trim(),
-        'Unbound',
+        'Standalone',
       );
     } finally {
       modal?.close();

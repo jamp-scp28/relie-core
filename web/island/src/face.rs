@@ -3,11 +3,12 @@
 //! `logo.svg` uses CSS `color-mix(in srgb, #D0BCFF P%, #4D8EFF)` and a CSS `@keyframes spin`
 //! animation that `resvg`/`usvg` does not evaluate directly. This module preprocesses the
 //! embedded SVG into concrete sRGB hex colors, strips the `<style>` block, drives tasteful
-//! state-dependent rotation and halo animations, and rasterizes frames into an LRU-cached
-//! GPUI `RenderImage`.
+//! state-dependent rotation, idle float, and continuous speech animations, and rasterizes
+//! frames into an LRU-cached GPUI `RenderImage`.
 
 use gpui::{div, img, prelude::*, px, ObjectFit, RenderImage, Window};
 use std::collections::VecDeque;
+use std::f32::consts::TAU;
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -16,7 +17,8 @@ use std::time::{Duration, Instant};
 /// Embedded source of `web/public/icons/logo.svg`.
 pub const RAW_LOGO_SVG: &str = include_str!("../../public/icons/logo.svg");
 
-const FRAME_CACHE: usize = 192;
+const FRAME_CACHE: usize = 384;
+const SPEECH_WAVE_STEPS: u8 = 24;
 pub const ANIM_FRAME: Duration = Duration::from_millis(20);
 pub const IDLE_FRAME: Duration = Duration::from_millis(50);
 
@@ -30,6 +32,16 @@ pub enum IslandPhase {
     Speaking,
 }
 
+/// Non-intrusive visual alert state overlaid on the logo emblem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FaceAlert {
+    #[default]
+    None,
+    Offline,
+    Error,
+    HotkeyBusy,
+}
+
 impl IslandPhase {
     /// `(halo_hex, ring_hex, prompt_hex)` for the state overlay.
     pub const fn palette(self) -> (&'static str, &'static str, &'static str) {
@@ -41,13 +53,13 @@ impl IslandPhase {
         }
     }
 
-    /// Ribbon rotation speed in degrees per second (Idle matches `logo.svg`'s 72s orbit = 5 deg/s).
+    /// Ribbon rotation speed in degrees per second.
     pub const fn spin_dps(self) -> f32 {
         match self {
-            IslandPhase::Idle => 5.0,
+            IslandPhase::Idle => 8.0,
             IslandPhase::Listening => 28.0,
-            IslandPhase::Thinking => 42.0,
-            IslandPhase::Speaking => 18.0,
+            IslandPhase::Thinking => 44.0,
+            IslandPhase::Speaking => 26.0,
         }
     }
 
@@ -258,12 +270,29 @@ impl FaceAnim {
         now + step
     }
 
-    /// Quantized rotation angle in degrees (2-degree steps keep the LRU frame cache warm).
+    /// Quantized rotation angle in degrees.
     pub fn snapped_angle(&self) -> i32 {
         if self.reduced_motion {
             return 0;
         }
-        ((self.angle_deg / 2.0).round() as i32 * 2).rem_euclid(360)
+        (self.angle_deg.round() as i32).rem_euclid(360)
+    }
+
+    /// Subtle quantized vertical drift in SVG units for calm idle life.
+    pub fn snapped_drift(&self, phase: IslandPhase) -> i8 {
+        if self.reduced_motion || phase != IslandPhase::Idle {
+            return 0;
+        }
+        let raw = (self.t * 1.15).sin() * 8.0;
+        ((raw / 2.0).round() as i8 * 2).clamp(-8, 8)
+    }
+
+    /// Quantized continuous speech wave step in `0..SPEECH_WAVE_STEPS`.
+    pub fn snapped_wave(&self, phase: IslandPhase) -> u8 {
+        if self.reduced_motion || phase != IslandPhase::Speaking {
+            return 0;
+        }
+        ((self.t * 16.0).floor() as u32 % u32::from(SPEECH_WAVE_STEPS)) as u8
     }
 
     /// Quantized pulse factor in `0..=16` for halo / ring breathing.
@@ -273,16 +302,16 @@ impl FaceAnim {
                 if self.reduced_motion {
                     0.2
                 } else {
-                    0.2 + 0.15 * (self.t * 1.4).sin().abs()
+                    0.20 + 0.25 * (0.5 + 0.5 * (self.t * 1.45).sin())
                 }
             }
             IslandPhase::Listening => {
                 let beat = 0.35 + 0.25 * (self.t * 5.0).sin().abs();
                 (beat + self.smoothed_level * 0.65).clamp(0.0, 1.0)
             }
-            IslandPhase::Thinking => 0.3 + 0.55 * (0.5 + 0.5 * (self.t * 3.8).sin()),
+            IslandPhase::Thinking => 0.30 + 0.55 * (0.5 + 0.5 * (self.t * 3.8).sin()),
             IslandPhase::Speaking => {
-                let wave = 0.35 + 0.55 * (self.t * 6.5).sin().abs();
+                let wave = 0.38 + 0.58 * (0.5 + 0.5 * (self.t * 7.2).sin());
                 (wave.max(self.smoothed_level)).clamp(0.0, 1.0)
             }
         };
@@ -291,49 +320,57 @@ impl FaceAnim {
 }
 
 /// Composes the animated SVG document for the current island state.
-pub fn compose_logo_svg(
-    anim: &FaceAnim,
-    phase: IslandPhase,
-    offline: bool,
-    unbound: bool,
-) -> String {
+pub fn compose_logo_svg(anim: &FaceAnim, phase: IslandPhase, alert: FaceAlert) -> String {
     let parts = logo_parts();
     let angle = anim.snapped_angle();
     let pulse_q = anim.snapped_pulse(phase);
     let pulse = pulse_q as f32 / 16.0;
-    let (halo_hex, ring_hex, _prompt_hex) = if offline {
-        ("#64748B", "#94A3B8", "#CBD5E1")
-    } else {
-        phase.palette()
+    let drift_y = anim.snapped_drift(phase);
+    let wave = anim.snapped_wave(phase);
+
+    let (halo_hex, ring_hex, _prompt_hex) = match alert {
+        FaceAlert::Offline => ("#64748B", "#F59E0B", "#CBD5E1"),
+        FaceAlert::Error => ("#F43F5E", "#FB7185", "#FFF1F2"),
+        FaceAlert::HotkeyBusy => ("#F59E0B", "#FBBF24", "#FEF3C7"),
+        FaceAlert::None => phase.palette(),
     };
 
     let scale = match phase {
         IslandPhase::Listening => 0.94 + pulse * 0.06,
-        IslandPhase::Speaking => 0.95 + pulse * 0.05,
-        IslandPhase::Thinking => 0.94 + pulse * 0.03,
-        IslandPhase::Idle => 0.94,
+        IslandPhase::Speaking => 0.92 + pulse * 0.08,
+        IslandPhase::Thinking => 0.94 + pulse * 0.04,
+        IslandPhase::Idle => 0.935 + pulse * 0.03,
     };
 
-    let halo_opacity = if offline {
-        0.14
-    } else {
-        match phase {
-            IslandPhase::Idle => 0.16 + pulse * 0.08,
+    let halo_opacity = match alert {
+        FaceAlert::Offline => 0.16,
+        FaceAlert::Error => 0.24 + pulse * 0.22,
+        FaceAlert::HotkeyBusy => 0.20 + pulse * 0.14,
+        FaceAlert::None => match phase {
+            IslandPhase::Idle => 0.14 + pulse * 0.12,
             IslandPhase::Listening => 0.28 + pulse * 0.34,
             IslandPhase::Thinking => 0.22 + pulse * 0.26,
-            IslandPhase::Speaking => 0.24 + pulse * 0.32,
-        }
+            IslandPhase::Speaking => 0.28 + pulse * 0.36,
+        },
     };
 
-    let ring_r = 392.0 + pulse * 26.0;
+    let ring_r = match phase {
+        IslandPhase::Speaking => 386.0 + pulse * 24.0,
+        IslandPhase::Idle => 388.0 + pulse * 8.0,
+        _ => 390.0 + pulse * 24.0,
+    };
     let ring_stroke = match phase {
         IslandPhase::Listening => 14.0 + pulse * 10.0,
-        IslandPhase::Speaking => 11.0 + pulse * 8.0,
+        IslandPhase::Speaking => 12.0 + pulse * 9.0,
         IslandPhase::Thinking => 9.0 + pulse * 5.0,
-        IslandPhase::Idle => 6.0,
+        IslandPhase::Idle => match alert {
+            FaceAlert::None => 6.0,
+            FaceAlert::Error => 10.0 + pulse * 6.0,
+            FaceAlert::Offline | FaceAlert::HotkeyBusy => 8.0,
+        },
     };
 
-    let mut svg = String::with_capacity(parts.ribbon_markup.len() + 1024);
+    let mut svg = String::with_capacity(parts.ribbon_markup.len() + 2048);
     let _ = write!(
         svg,
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-460 -460 920 920" width="512" height="512">"#
@@ -346,31 +383,85 @@ pub fn compose_logo_svg(
     );
     let _ = write!(
         svg,
-        r##"<circle cx="0" cy="0" r="372" fill="#0B1220" fill-opacity="0.90"/>"##
+        r##"<circle cx="0" cy="0" r="372" fill="#0B1220" fill-opacity="0.92"/>"##
     );
 
-    // State ring around the pill.
-    if phase.is_active() || !offline {
-        let ring_op = if phase.is_active() {
-            0.45 + pulse * 0.45
-        } else {
-            0.28
-        };
-        let _ = write!(
-            svg,
-            r#"<circle cx="0" cy="0" r="{ring_r:.1}" fill="none" stroke="{ring_hex}" stroke-width="{ring_stroke:.1}" stroke-opacity="{ring_op:.2}"/>"#
-        );
+    // Expanding dual acoustic ripple rings during Speaking.
+    if phase == IslandPhase::Speaking {
+        let p1 = wave as f32 / SPEECH_WAVE_STEPS as f32;
+        let p2 =
+            ((wave + SPEECH_WAVE_STEPS / 2) % SPEECH_WAVE_STEPS) as f32 / SPEECH_WAVE_STEPS as f32;
+        let _ = write!(svg, r#"<g id="relie-speech-waves" fill="none">"#);
+        for (p, color) in [(p1, "#22D3EE"), (p2, "#67E8F9")] {
+            let r = 354.0 + p * 88.0;
+            let op = ((1.0 - p) * 0.78).clamp(0.08, 0.78);
+            let sw = 15.0 - p * 7.0;
+            let _ = write!(
+                svg,
+                r#"<circle cx="0" cy="0" r="{r:.1}" stroke="{color}" stroke-width="{sw:.1}" stroke-opacity="{op:.2}"/>"#
+            );
+        }
+        svg.push_str("</g>");
     }
 
-    // Rotating `logo.svg` ribbon + crisp prompt glyph.
-    let logo_opacity = if offline { "0.62" } else { "1.0" };
+    // State ring around the emblem.
+    let ring_op = match alert {
+        FaceAlert::Error => 0.55 + pulse * 0.35,
+        FaceAlert::Offline | FaceAlert::HotkeyBusy => 0.52,
+        FaceAlert::None => {
+            if phase.is_active() {
+                0.48 + pulse * 0.44
+            } else {
+                0.24 + pulse * 0.14
+            }
+        }
+    };
     let _ = write!(
         svg,
-        r#"<g opacity="{logo_opacity}" transform="scale({scale:.3})"><g transform="rotate({angle})">{}</g>{}</g>"#,
+        r#"<circle cx="0" cy="0" r="{ring_r:.1}" fill="none" stroke="{ring_hex}" stroke-width="{ring_stroke:.1}" stroke-opacity="{ring_op:.2}"/>"#
+    );
+
+    // Rotating `logo.svg` ribbon + crisp prompt glyph with subtle idle float.
+    let logo_opacity = if alert == FaceAlert::Offline {
+        "0.56"
+    } else {
+        "1.0"
+    };
+    let _ = write!(
+        svg,
+        r#"<g opacity="{logo_opacity}" transform="translate(0 {drift_y}) scale({scale:.3})"><g transform="rotate({angle})">{}</g>{}</g>"#,
         parts.ribbon_markup, parts.prompt_markup
     );
 
-    // Visible recording dot (top-right) while Listening.
+    // Animated 5-bar voice equalizer overlay while Speaking.
+    if phase == IslandPhase::Speaking {
+        let theta = (wave as f32 / SPEECH_WAVE_STEPS as f32) * TAU;
+        let bars: [(f32, f32, f32, &str); 5] = [
+            (-124.0, 2.0, 0.4, "#67E8F9"),
+            (-62.0, 3.0, 1.5, "#67E8F9"),
+            (0.0, 2.0, 2.6, "#ECFEFF"),
+            (62.0, 3.0, 3.8, "#67E8F9"),
+            (124.0, 2.0, 5.0, "#67E8F9"),
+        ];
+        let _ = write!(
+            svg,
+            r##"<g id="relie-speech-bars"><rect x="-172" y="180" width="344" height="156" rx="78" fill="#0B1220" fill-opacity="0.78"/>"##
+        );
+        for (x, freq, offset, fill) in bars {
+            let amp = 0.5 + 0.5 * (theta * freq + offset).sin();
+            let max_extra = if x == 0.0 { 106.0 } else { 90.0 };
+            let h = 38.0 + amp * max_extra;
+            let y = 258.0 - h * 0.5;
+            let _ = write!(
+                svg,
+                r#"<rect x="{:.1}" y="{y:.1}" width="32" height="{h:.1}" rx="16" fill="{fill}"/>"#,
+                x - 16.0
+            );
+        }
+        svg.push_str("</g>");
+    }
+
+    // State indicator badges (never shown in clean Idle).
     if phase == IslandPhase::Listening {
         let rec_r = 46.0 + pulse * 12.0;
         let _ = write!(
@@ -382,18 +473,22 @@ pub fn compose_logo_svg(
             svg,
             r##"<circle cx="295" cy="-295" r="{rec_r:.1}" fill="#F43F5E" stroke="#0B1220" stroke-width="18"/>"##
         );
-    } else if offline {
-        // Small offline indicator dot (bottom-right).
-        let _ = write!(
-            svg,
-            r##"<circle cx="295" cy="295" r="56" fill="#F59E0B" stroke="#0B1220" stroke-width="20"/>"##
-        );
-    } else if unbound {
-        // Subtle slate dot when connected but no session is bound yet.
-        let _ = write!(
-            svg,
-            r##"<circle cx="295" cy="295" r="44" fill="#94A3B8" stroke="#0B1220" stroke-width="18"/>"##
-        );
+    } else {
+        match alert {
+            FaceAlert::None => {}
+            FaceAlert::Offline | FaceAlert::HotkeyBusy => {
+                let _ = write!(
+                    svg,
+                    r##"<circle id="relie-alert-offline" cx="295" cy="295" r="58" fill="#F59E0B" stroke="#0B1220" stroke-width="20"/>"##
+                );
+            }
+            FaceAlert::Error => {
+                let _ = write!(
+                    svg,
+                    r##"<g id="relie-alert-error"><circle cx="295" cy="295" r="64" fill="#F43F5E" stroke="#0B1220" stroke-width="20"/><line x1="295" y1="264" x2="295" y2="300" stroke="#FFF1F2" stroke-width="18" stroke-linecap="round"/><circle cx="295" cy="326" r="10" fill="#FFF1F2"/></g>"##
+                );
+            }
+        }
     }
 
     svg.push_str("</svg>");
@@ -438,13 +533,21 @@ impl FaceRaster {
     }
 }
 
-fn frame_key(phase: IslandPhase, angle: i32, pulse: u8, offline: bool, unbound: bool) -> u64 {
+fn frame_key(
+    phase: IslandPhase,
+    angle: i32,
+    pulse: u8,
+    drift_y: i8,
+    wave: u8,
+    alert: FaceAlert,
+) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     phase.hash(&mut h);
     angle.hash(&mut h);
     pulse.hash(&mut h);
-    offline.hash(&mut h);
-    unbound.hash(&mut h);
+    drift_y.hash(&mut h);
+    wave.hash(&mut h);
+    alert.hash(&mut h);
     h.finish()
 }
 
@@ -487,8 +590,7 @@ pub fn rasterize(svg: &str, px: u32) -> Option<RenderImage> {
 pub fn render_face(
     anim: &FaceAnim,
     phase: IslandPhase,
-    offline: bool,
-    unbound: bool,
+    alert: FaceAlert,
     size: f32,
     raster: &mut FaceRaster,
     window: &mut Window,
@@ -496,8 +598,10 @@ pub fn render_face(
     let device_px = (size * window.scale_factor()).round().max(16.0) as u32;
     let angle = anim.snapped_angle();
     let pulse = anim.snapped_pulse(phase);
-    let key = frame_key(phase, angle, pulse, offline, unbound);
-    let svg = || compose_logo_svg(anim, phase, offline, unbound);
+    let drift_y = anim.snapped_drift(phase);
+    let wave = anim.snapped_wave(phase);
+    let key = frame_key(phase, angle, pulse, drift_y, wave, alert);
+    let svg = || compose_logo_svg(anim, phase, alert);
     let mut el = div().relative().size(px(size)).flex_none();
     if let Some(image) = raster.get(key, svg, device_px, window) {
         el = el.child(img(image).size(px(size)).object_fit(ObjectFit::Contain));
@@ -555,7 +659,7 @@ mod tests {
         ] {
             let mut anim = FaceAnim::new(t0);
             anim.step(phase, 0.7, t0 + Duration::from_millis(250));
-            let svg = compose_logo_svg(&anim, phase, false, false);
+            let svg = compose_logo_svg(&anim, phase, FaceAlert::None);
             let (w, h, rgba) = rasterize_rgba(&svg, 96).expect("logo svg rasterizes");
             assert_eq!((w, h), (96, 96));
 
@@ -578,16 +682,103 @@ mod tests {
     }
 
     #[test]
-    fn offline_and_listening_indicators_are_present() {
+    fn idle_has_subtle_continuous_movement_without_extra_badges() {
         let t0 = Instant::now();
-        let anim = FaceAnim::new(t0);
-        let offline_svg = compose_logo_svg(&anim, IslandPhase::Idle, true, false);
+        let mut anim = FaceAnim::new(t0);
+        anim.step(IslandPhase::Idle, 0.0, t0);
+        let svg_a = compose_logo_svg(&anim, IslandPhase::Idle, FaceAlert::None);
+        assert!(!svg_a.contains("relie-alert-"));
+        assert!(!svg_a.contains("relie-speech-"));
+
+        // Advance smoothly in 50ms idle steps over 1.2s.
+        let mut t = t0;
+        let mut angles = std::collections::HashSet::new();
+        let mut drifts = std::collections::HashSet::new();
+        for _ in 0..24 {
+            t += IDLE_FRAME;
+            anim.step(IslandPhase::Idle, 0.0, t);
+            angles.insert(anim.snapped_angle());
+            drifts.insert(anim.snapped_drift(IslandPhase::Idle));
+        }
+        assert!(angles.len() >= 5, "idle rotation should advance smoothly");
+        assert!(drifts.len() >= 3, "idle drift should breathe subtly");
+        let svg_b = compose_logo_svg(&anim, IslandPhase::Idle, FaceAlert::None);
+        assert_ne!(svg_a, svg_b, "idle logo SVG should animate subtly");
+
+        anim.reduced_motion = true;
+        assert_eq!(anim.snapped_angle(), 0);
+        assert_eq!(anim.snapped_drift(IslandPhase::Idle), 0);
+    }
+
+    #[test]
+    fn speaking_produces_unmistakable_continuous_animation_without_audio_level() {
+        let t0 = Instant::now();
+        let mut anim = FaceAnim::new(t0);
+        anim.step(IslandPhase::Speaking, 0.0, t0);
+        let svg_0 = compose_logo_svg(&anim, IslandPhase::Speaking, FaceAlert::None);
+        assert!(svg_0.contains(r#"id="relie-speech-waves""#));
+        assert!(svg_0.contains(r#"id="relie-speech-bars""#));
+
+        let (_, _, px_0) = rasterize_rgba(&svg_0, 88).expect("speaking frame 0 rasterizes");
+
+        let mut t = t0;
+        let mut waves = std::collections::HashSet::new();
+        for _ in 0..16 {
+            t += ANIM_FRAME;
+            anim.step(IslandPhase::Speaking, 0.0, t);
+            waves.insert(anim.snapped_wave(IslandPhase::Speaking));
+        }
         assert!(
-            offline_svg.contains("#F59E0B"),
-            "offline indicator dot missing"
+            waves.len() >= 4,
+            "speaking wave should continuously advance even with level=0"
         );
 
-        let rec_svg = compose_logo_svg(&anim, IslandPhase::Listening, false, false);
+        let svg_1 = compose_logo_svg(&anim, IslandPhase::Speaking, FaceAlert::None);
+        assert_ne!(svg_0, svg_1, "speaking frames must evolve continuously");
+        let (_, _, px_1) = rasterize_rgba(&svg_1, 88).expect("speaking frame 1 rasterizes");
+
+        let changed_pixels = px_0
+            .chunks_exact(4)
+            .zip(px_1.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            changed_pixels > 250,
+            "speaking animation must produce an unmistakable visual change, got {changed_pixels} changed pixels"
+        );
+    }
+
+    #[test]
+    fn offline_error_and_listening_indicators_are_present_and_distinct() {
+        let t0 = Instant::now();
+        let anim = FaceAnim::new(t0);
+
+        let offline_svg = compose_logo_svg(&anim, IslandPhase::Idle, FaceAlert::Offline);
+        assert!(
+            offline_svg.contains("relie-alert-offline") && offline_svg.contains("#F59E0B"),
+            "offline indicator missing"
+        );
+        assert!(
+            offline_svg.contains(r#"opacity="0.56""#),
+            "offline logo should be visibly dimmed"
+        );
+
+        let error_svg = compose_logo_svg(&anim, IslandPhase::Idle, FaceAlert::Error);
+        assert!(
+            error_svg.contains("relie-alert-error") && error_svg.contains("#F43F5E"),
+            "error indicator missing"
+        );
+        assert_ne!(offline_svg, error_svg);
+
+        let busy_svg = compose_logo_svg(&anim, IslandPhase::Idle, FaceAlert::HotkeyBusy);
+        assert!(busy_svg.contains("relie-alert-offline"));
+
+        let rec_svg = compose_logo_svg(&anim, IslandPhase::Listening, FaceAlert::None);
         assert!(rec_svg.contains("#F43F5E"), "recording indicator missing");
+        assert!(!rec_svg.contains("relie-alert-"));
+
+        for svg in [offline_svg, error_svg, busy_svg, rec_svg] {
+            assert!(rasterize_rgba(&svg, 64).is_some());
+        }
     }
 }

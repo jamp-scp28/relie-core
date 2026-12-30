@@ -48,13 +48,28 @@ struct Api {
     server: Server,
 }
 
-#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct Binding {
     #[serde(rename = "sessionId")]
     id: String,
     tts: String,
     voice: String,
     stt: String,
+    /// Effective conversation: the bound session, else the standalone Island
+    /// conversation (empty before it starts). Part of equality so recordings,
+    /// queued speech and the reply cursor never cross destinations.
+    #[serde(skip)]
+    target: String,
+}
+
+impl Binding {
+    /// The Island just started its own conversation for this binding.
+    fn adopted_by(&self, next: &Binding) -> bool {
+        self.id.is_empty()
+            && self.target.is_empty()
+            && !next.target.is_empty()
+            && Binding { target: next.target.clone(), ..self.clone() } == *next
+    }
 }
 
 struct Snapshot {
@@ -88,26 +103,46 @@ impl Api {
     }
 
     async fn settings(&self) -> Result<Binding> {
+        self.destination().await
+    }
+
+    async fn destination(&self) -> Result<Binding> {
         let v = self.request("voice/settings", None).await?;
         let id = v["sessionId"]
             .as_str()
-            .filter(|s| valid_id(s))
+            .filter(|s| s.is_empty() || valid_id(s))
             .ok_or(Phase::Unbound)?;
+        let target = if id.is_empty() {
+            v["islandSessionId"].as_str().unwrap_or_default()
+        } else {
+            id
+        };
+        if !target.is_empty() && !valid_id(target) {
+            return Err(Phase::Error);
+        }
         Ok(Binding {
             id: id.into(),
             tts: v["tts"].as_str().ok_or(Phase::Error)?.into(),
             voice: v["voice"].as_str().unwrap_or_default().into(),
             stt: v["stt"].as_str().ok_or(Phase::Error)?.into(),
+            target: target.into(),
         })
     }
 
     async fn snapshot(self) -> Result<Snapshot> {
-        let binding = self.settings().await?;
-        let mut data = self
-            .request(&format!("sessions/{}", binding.id), None)
-            .await?;
+        let binding = self.destination().await?;
+        let target = binding.target.clone();
+        if target.is_empty() {
+            return Ok(Snapshot {
+                binding,
+                running: false,
+                failed: false,
+                turns: vec![],
+            });
+        }
+        let mut data = self.request(&format!("sessions/{target}"), None).await?;
         let session = &data["session"];
-        if session["id"] != binding.id {
+        if session["id"] != target {
             return Err(Phase::Unbound);
         }
         let state = session["status"].as_str().ok_or(Phase::Error)?;
@@ -129,7 +164,7 @@ impl Api {
         Ok(())
     }
 
-    async fn dictate(self, original: Binding, wav: Vec<u8>) -> Result<Option<Playback>> {
+    async fn dictate(self, original: Binding, wav: Vec<u8>) -> Result<Done> {
         self.verify(&original).await?;
         let result = self
             .request(
@@ -147,16 +182,27 @@ impl Api {
         if current.binding != original {
             return Err(Phase::Unbound);
         }
-        // The server checks the recording's binding again at dispatch.
-        self.request(
-            "voice/message",
-            Some(json!({"prompt": prompt, "expected": original})),
-        )
-        .await?;
-        Ok(None)
+        // The server checks the recording's binding and conversation again at dispatch.
+        let sent = self
+            .request(
+                "voice/message",
+                Some(json!({
+                    "prompt": prompt,
+                    "expected": original,
+                    "standalone": original.id.is_empty(),
+                    "island": original.target,
+                })),
+            )
+            .await?;
+        // A standalone message with no conversation yet started one; adopt it now
+        // so a quick follow-up does not wait for the next poll.
+        let island = (original.id.is_empty() && original.target.is_empty())
+            .then(|| sent["id"].as_str().filter(|id| valid_id(id)).map(String::from))
+            .flatten();
+        Ok(Done { player: None, island })
     }
 
-    async fn speak(self, original: Binding, text: String) -> Result<Option<Playback>> {
+    async fn speak(self, original: Binding, text: String) -> Result<Done> {
         self.verify(&original).await?;
         let playback = match original.tts.as_str() {
             "windows" => Playback::windows(&text, &original.voice),
@@ -175,7 +221,8 @@ impl Api {
             }
             _ => None,
         };
-        playback.map(Some).ok_or(Phase::Error)
+        let player = playback.ok_or(Phase::Error)?;
+        Ok(Done { player: Some(player), island: None })
     }
 }
 
@@ -279,20 +326,46 @@ fn replies(cursor: &mut Option<u64>, snapshot: &Snapshot) -> Vec<String> {
         .collect()
 }
 
+/// Result of an Island job: audio to play, or the standalone conversation
+/// the server just started for a dictation.
+struct Done {
+    player: Option<Playback>,
+    island: Option<String>,
+}
+
 #[derive(Default)]
 struct Activity {
     mic: Option<Capture>,
     capped: Option<Vec<u8>>,
-    job: Option<Job<Option<Playback>>>,
+    job: Option<Job<Done>>,
+    /// Text of the in-flight speech job, requeued if the server is briefly unreachable.
+    speaking: Option<String>,
     player: Option<Playback>,
     queue: std::collections::VecDeque<String>,
 }
 
 impl Activity {
-    fn finish_job(&mut self, result: Result<Option<Playback>>) -> Result<()> {
+    /// Returns a newly started standalone conversation id, if any.
+    fn finish_job(&mut self, result: Result<Done>) -> Result<Option<String>> {
         self.job = None;
-        self.player = result.inspect_err(|_| self.queue.clear())?;
-        Ok(())
+        let text = self.speaking.take();
+        match result {
+            Ok(done) => {
+                self.player = done.player;
+                Ok(done.island)
+            }
+            // Transient: keep the reply and retry this chunk once the server is back.
+            Err(Phase::Offline) => {
+                if let Some(text) = text {
+                    self.queue.push_front(text);
+                }
+                Err(Phase::Offline)
+            }
+            Err(phase) => {
+                self.queue.clear();
+                Err(phase)
+            }
+        }
     }
 
     fn playback_status(&mut self, done: Option<bool>) -> Result<()> {
@@ -313,7 +386,9 @@ impl Activity {
         } else if self.player.is_some() {
             Phase::Speaking
         } else if self.capped.is_some() || self.job.is_some() {
-            Phase::Working
+            // Local work Stop can cancel. If the message POST already reached the
+            // server, Stop only drops the Island's side; the reply still arrives.
+            Phase::Sending
         } else {
             base
         }
@@ -384,8 +459,13 @@ async fn run(file: PathBuf, commands: Receiver<Command>, status: async_channel::
     let mut poll: Option<Job<Snapshot>> = None;
     let mut next = Instant::now();
     let mut activity = Activity::default();
+    // The reply cursor belongs to one effective destination. It survives
+    // transient poll failures so replies finished meanwhile are still spoken.
     let mut cursor = None;
+    let mut cursor_for: Option<Binding> = None;
     let mut base = Phase::Offline;
+    // Keeps a dropped-recording Error visible; the immediate re-poll would hide it.
+    let mut alert_until: Option<Instant> = None;
     let mut previous = None;
     let mut ticks = interval(Duration::from_millis(15));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -394,8 +474,10 @@ async fn run(file: PathBuf, commands: Receiver<Command>, status: async_channel::
             return;
         }
         if let (Some(server), Some(bound)) = (&api, &binding) {
-            if activity.phase(Phase::Idle) == Phase::Idle {
+            // Hold queued speech while offline instead of burning chunks on failures.
+            if base != Phase::Offline && activity.phase(Phase::Idle) == Phase::Idle {
                 if let Some(text) = activity.queue.pop_front() {
+                    activity.speaking = Some(text.clone());
                     activity.job = Some(Box::pin(server.clone().speak(bound.clone(), text)));
                 }
             }
@@ -417,6 +499,7 @@ async fn run(file: PathBuf, commands: Receiver<Command>, status: async_channel::
                         Ok(Command::Press)=>{
                             if binding.is_some() && activity.mic.is_none() && activity.capped.is_none() {
                                 activity=Activity::default();
+                                alert_until=None;
                                 activity.mic=Capture::start();
                                 if activity.mic.is_none(){base=Phase::Error;}
                             }
@@ -437,7 +520,7 @@ async fn run(file: PathBuf, commands: Receiver<Command>, status: async_channel::
                     if api.as_ref().map(|a|&a.server)!=server.as_ref(){
                         activity=Activity::default();
                         binding=None;
-                        cursor=None;
+                        alert_until=None;
                         base=Phase::Offline;
                         api=server.map(|server|Api{http:http.clone(),server,file:file.clone()});
                     }
@@ -449,11 +532,25 @@ async fn run(file: PathBuf, commands: Receiver<Command>, status: async_channel::
                 match result {
                     Ok(snapshot)=>{
                         if binding.as_ref()!=Some(&snapshot.binding) {
-                            activity=Activity::default();
-                            cursor=None;
+                            // Starting the standalone conversation is not a rebind.
+                            if !binding.as_ref().is_some_and(|b| b.adopted_by(&snapshot.binding)) {
+                                activity=Activity::default();
+                            }
                             binding=Some(snapshot.binding.clone());
                         }
-                        base=if snapshot.running {Phase::Working} else if snapshot.failed {Phase::Error} else {Phase::Idle};
+                        if cursor_for.as_ref()!=Some(&snapshot.binding) {
+                            // A conversation the Island just started has no history to skip.
+                            cursor=cursor_for.as_ref()
+                                .filter(|b| b.adopted_by(&snapshot.binding))
+                                .map(|_| 0);
+                            cursor_for=Some(snapshot.binding.clone());
+                        }
+                        if alert_until.is_some_and(|t| Instant::now()<t) {
+                            base=Phase::Error;
+                        } else {
+                            alert_until=None;
+                            base=if snapshot.running {Phase::Working} else if snapshot.failed {Phase::Error} else {Phase::Idle};
+                        }
                         for reply in replies(&mut cursor, &snapshot) {
                             activity.queue.extend(spoken_chunks(&reply, &snapshot.binding.tts)
                                 .into_iter().filter(|chunk| !chunk.trim().is_empty()));
@@ -461,20 +558,41 @@ async fn run(file: PathBuf, commands: Receiver<Command>, status: async_channel::
                     }
                     Err(phase)=>{
                         base=phase;
-                        activity=Activity::default();
-                        binding=None;
-                        cursor=None;
+                        // Only a lost destination cancels local work. A slow or failed
+                        // poll must not cut off playback; each speech job re-verifies
+                        // the binding, and the next good poll catches a real rebind.
+                        if phase==Phase::Unbound {
+                            activity=Activity::default();
+                            binding=None;
+                        }
                     }
                 }
             }
             result=wait(&mut activity.job)=>{
-                if let Err(phase)=activity.finish_job(result) {
-                    base=phase;
-                    if phase!=Phase::Error {
-                        binding=None;
-                        cursor=None;
-                        poll=None;
-                        next=Instant::now();
+                match activity.finish_job(result) {
+                    Ok(Some(island))=>{
+                        if let Some(b)=binding.as_mut().filter(|b| b.id.is_empty() && b.target.is_empty()) {
+                            b.target=island;
+                            cursor_for=Some(b.clone());
+                            cursor=Some(0);
+                            // A poll started before the conversation existed would undo this.
+                            poll=None;
+                            next=Instant::now();
+                        }
+                    }
+                    Ok(None)=>{}
+                    Err(phase)=>{
+                        // A recording dropped because its destination changed gets
+                        // visible feedback instead of a silent idle face.
+                        base=if phase==Phase::Unbound {Phase::Error} else {phase};
+                        if phase==Phase::Unbound {
+                            binding=None;
+                            alert_until=Some(Instant::now()+Duration::from_millis(1500));
+                        }
+                        if phase!=Phase::Error {
+                            poll=None;
+                            next=Instant::now();
+                        }
                     }
                 }
             }
@@ -531,6 +649,26 @@ mod tests {
     }
 
     #[test]
+    fn offline_synthesis_requeues_the_chunk_in_order() {
+        let mut activity = Activity::default();
+        activity.speaking = Some("first".into());
+        activity.queue.push_back("second".into());
+        assert_eq!(activity.finish_job(Err(Phase::Offline)), Err(Phase::Offline));
+        assert_eq!(activity.queue, ["first", "second"]);
+        assert!(activity.speaking.is_none());
+        activity.speaking = Some("first".into());
+        assert_eq!(activity.finish_job(Err(Phase::Unbound)), Err(Phase::Unbound));
+        assert!(activity.queue.is_empty());
+    }
+
+    #[test]
+    fn dictation_reports_started_conversation() {
+        let mut activity = Activity::default();
+        let done = Done { player: None, island: Some("island-1".into()) };
+        assert_eq!(activity.finish_job(Ok(done)), Ok(Some("island-1".into())));
+    }
+
+    #[test]
     fn playback_only_discards_pending_chunks_on_error() {
         let mut activity = Activity::default();
         activity.queue.push_back("second".into());
@@ -548,6 +686,7 @@ mod tests {
                 tts: "windows".into(),
                 voice: String::new(),
                 stt: "groq".into(),
+                target: "sess-1".into(),
             },
             failed: false,
             running: false,
@@ -626,6 +765,34 @@ mod tests {
     }
 
     #[test]
+    fn destination_is_part_of_binding_identity() {
+        let bound = snapshot_with_history().binding;
+        let standalone = Binding { id: String::new(), target: String::new(), ..bound.clone() };
+        let started = Binding { target: "island-1".into(), ..standalone.clone() };
+        let replaced = Binding { target: "island-2".into(), ..standalone.clone() };
+        assert_ne!(standalone, started);
+        assert_ne!(started, replaced);
+        assert!(standalone.adopted_by(&started));
+        assert!(!started.adopted_by(&replaced));
+        assert!(!started.adopted_by(&standalone));
+        assert!(!bound.adopted_by(&started));
+        let changed_voice = Binding { voice: "other".into(), ..started.clone() };
+        assert!(!standalone.adopted_by(&changed_voice));
+    }
+
+    #[test]
+    fn adopted_conversation_speaks_reply_that_finished_before_first_poll() {
+        let mut snapshot = snapshot_with_history();
+        snapshot.turns = vec![
+            json!({"id":7,"role":"user","text":"question"}),
+            json!({"id":8,"role":"assistant","text":"answer"}),
+        ];
+        let mut cursor = Some(0);
+        assert_eq!(replies(&mut cursor, &snapshot), ["answer"]);
+        assert!(replies(&mut cursor, &snapshot).is_empty());
+    }
+
+    #[test]
     fn session_is_one_path_component() {
         assert!(valid_id("sess-1_2"));
         for id in ["", "..", "x/y", "x?y", "x%2Fy", "a#b"] {
@@ -696,4 +863,37 @@ async fn node_voice_bridge() {
             .await
             .unwrap();
     }
+    let initial = api.clone().snapshot().await.unwrap();
+    assert!(initial.binding.id.is_empty());
+    assert!(initial.binding.target.is_empty());
+    let mut cursor = None;
+    assert!(replies(&mut cursor, &initial).is_empty());
+    let mut current = initial.binding.clone();
+    for prompt in ["show goals", "follow up"] {
+        api.request(
+            "voice/message",
+            Some(json!({"prompt":prompt,"expected":current,"standalone":true,"island":current.target})),
+        )
+        .await
+        .unwrap();
+        let snapshot = api.clone().snapshot().await.unwrap();
+        assert!(snapshot.binding.id.is_empty());
+        assert!(!snapshot.binding.target.is_empty());
+        current = snapshot.binding.clone();
+        let spoken = replies(&mut cursor, &snapshot);
+        if prompt == "show goals" {
+            assert_eq!(spoken, ["Ready"]);
+        } else {
+            assert!(spoken.is_empty());
+        }
+    }
+    // A recording made before the conversation started must not join it.
+    assert!(matches!(
+        api.request(
+            "voice/message",
+            Some(json!({"prompt":"stale","expected":initial.binding,"standalone":true,"island":""})),
+        )
+        .await,
+        Err(Phase::Error)
+    ));
 }
