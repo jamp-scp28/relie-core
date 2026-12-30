@@ -4,7 +4,7 @@ import { createStandaloneApi } from '../src/infra/standalone-api.mjs';
 import { createFixture } from './fixtures/schema.mjs';
 import { createSession, addTurn } from '../src/infra/db/sessions.mjs';
 import { addGoal } from '../src/infra/db/goals.mjs';
-import { awaitChild, cancelReturns, deliverReturns, pendingDelegates, requestTurn, stopWaiting } from '../src/app/delegate-results.mjs';
+import { awaitChild, cancelReturns, DEFAULT_DELEGATE_TIMEOUT_MS, deliverReturns, pendingDelegates, requestTurn, stopWaiting } from '../src/app/delegate-results.mjs';
 import { dispatchCommand } from '../src/api/cli/commands.mjs';
 import { parseCliArgs } from '../src/api/cli/args.mjs';
 import { runWeb } from '../web/server/index.mjs';
@@ -148,9 +148,9 @@ test('siblings return together, failed and timed out work is identified',async t
   const {db,api,request,child,messages} = setup(t);
   for(const id of ['a','b']) { child(id); awaitChild(db,'p',request,id,0); }
   db.exec("UPDATE sessions SET status='error' WHERE id='a'");
-  await deliverReturns(db,api,100);
-  assert.equal(messages.length,0);
   await deliverReturns(db,api,240001);
+  assert.equal(messages.length,0,'must not prematurely time out before DEFAULT_DELEGATE_TIMEOUT_MS');
+  await deliverReturns(db,api,DEFAULT_DELEGATE_TIMEOUT_MS + 1);
   assert.equal(messages.length,1);
   assert.match(messages[0][1],/failed.*timeout/s);
 });

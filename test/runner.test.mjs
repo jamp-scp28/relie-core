@@ -1159,3 +1159,45 @@ describe('buildCodexArgs relie PreToolUse hook', () => {
     }
   });
 });
+
+describe('worktree Cargo cache and stopped agy turn visibility', () => {
+  it('sharedWorktreeCargoTargetDir resolves sibling .cargo-target only for worktree checkouts', async () => {
+    const { sharedWorktreeCargoTargetDir } = await import('../src/infra/runner.mjs');
+    const base = join(tmpdir(), 'relie-cargo-test');
+    const wt = join(base, '.relie-worktrees', 'writer-abc');
+    assert.equal(
+      sharedWorktreeCargoTargetDir(wt, {}),
+      join(base, '.relie-worktrees', '.cargo-target'),
+    );
+    assert.equal(sharedWorktreeCargoTargetDir(wt, { CARGO_TARGET_DIR: '/custom/target' }), null);
+    assert.equal(sharedWorktreeCargoTargetDir(join(base, 'relie-core'), {}), null);
+    assert.equal(sharedWorktreeCargoTargetDir(join(base, '.relie-worktrees'), {}), null);
+  });
+
+  it('passes shared CARGO_TARGET_DIR for worktree turns and records a stopped note when interrupted before response', async () => {
+    const db = createFixture();
+    try {
+      createSession(db, { id: 's-agy-stop', title: 'Agy Stop', engine: 'agy' });
+      const { spawn, calls } = makeFakeSpawn();
+      const runner = createRunner({ db, spawn, env: {} });
+      const base = join(tmpdir(), 'relie-cargo-test');
+      const wt = join(base, '.relie-worktrees', 'writer-123');
+
+      const p = runner.send('s-agy-stop', 'Build island', { cwd: wt });
+      assert.equal(calls.length, 1);
+      assert.equal(
+        calls[0].opts.env.CARGO_TARGET_DIR,
+        join(base, '.relie-worktrees', '.cargo-target'),
+      );
+
+      assert.equal(runner.stop('s-agy-stop'), true);
+      const res = await p;
+      assert.equal(res.stopped, true);
+      const assistantTurns = getTurns(db, 's-agy-stop').filter((t) => t.role === 'assistant');
+      assert.equal(assistantTurns.length, 1);
+      assert.match(assistantTurns[0].text, /^\[stopped\]/);
+    } finally {
+      db.close();
+    }
+  });
+});

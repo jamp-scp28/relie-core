@@ -45,6 +45,29 @@ import {
 export { DEFAULT_PERMISSION_MODE, readWorkspacePermissionMode };
 
 /**
+ * Returns a shared `CARGO_TARGET_DIR` inside `.relie-worktrees/.cargo-target`
+ * when a session runs inside an isolated `.relie-worktrees/<checkout>` folder
+ * and the caller has not explicitly configured `CARGO_TARGET_DIR`.
+ */
+export function sharedWorktreeCargoTargetDir(cwd, env = null) {
+  if (!cwd || env?.CARGO_TARGET_DIR) return null;
+  const normalized = resolvePath(String(cwd));
+  const parts = normalized.split(/[\\/]+/);
+  let idx = -1;
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    if (parts[i].toLowerCase() === '.relie-worktrees') {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0 || idx === parts.length - 1) return null;
+  const marker = '.relie-worktrees';
+  const markerPos = normalized.toLowerCase().lastIndexOf(marker);
+  if (markerPos < 0) return null;
+  return join(normalized.slice(0, markerPos + marker.length), '.cargo-target');
+}
+
+/**
  * Built-in Claude Code tools a headless Relie turn cannot use; excluding them
  * saves ~2.9k tokens of tool schemas on every request.
  */
@@ -1326,9 +1349,11 @@ export function createRunner({
         : null;
 
     const providerSecrets = readProviderSecrets(workspace);
+    const worktreeCargoTarget = sharedWorktreeCargoTargetDir(cwd, env);
     let acpEnv = {
       ...(env || {}),
       RELIE_SESSION_ID: id,
+      ...(worktreeCargoTarget ? { CARGO_TARGET_DIR: worktreeCargoTarget } : {}),
       ...(providerSecrets.deepseekApiKey && !env?.DEEPSEEK_API_KEY
         ? { DEEPSEEK_API_KEY: providerSecrets.deepseekApiKey }
         : {}),
@@ -1542,6 +1567,17 @@ export function createRunner({
       }
 
       if (state.stopped) {
+        const flushedText = String(turnRef.streamTextBuf || '').trim();
+        if (flushedText) {
+          recordAcpAssistantTurn(id, flushedText);
+          turnRef.streamTextBuf = '';
+        } else if (!(queues.get(id)?.length > 0)) {
+          const step = String(turnRef.currentActivity?.activeStep || '').trim();
+          const note = step
+            ? `[stopped] Turn stopped before a final response (last step: ${step}).`
+            : '[stopped] Turn stopped before a final response.';
+          appendTurn(id, 'assistant', note, 'system');
+        }
         if (current && current.status !== 'closed') setStatus(db, id, 'idle');
         const usage = acp.getUsage?.() ?? null;
         safeRecordTurnMetric({
@@ -1947,6 +1983,10 @@ export function createRunner({
 
     const childEnv = cleanChildEnv(env);
     childEnv.RELIE_SESSION_ID = id;
+    const worktreeCargoTarget = sharedWorktreeCargoTargetDir(cwd, childEnv);
+    if (worktreeCargoTarget) {
+      childEnv.CARGO_TARGET_DIR = worktreeCargoTarget;
+    }
     if (engine === 'agy') {
       childEnv.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
     }
@@ -2540,6 +2580,12 @@ export function createRunner({
           .filter(Boolean)
           .join(': ');
         appendTurn(id, 'assistant', `[error] ${cmd} stopped unexpectedly${why ? ` (${why})` : ''}`, 'system');
+      } else if (state.stopped && !hasAssistantTurn && !(queues.get(id)?.length > 0)) {
+        const step = String(currentActivity?.activeStep || '').trim();
+        const note = step
+          ? `[stopped] Turn stopped before a final response (last step: ${step}).`
+          : '[stopped] Turn stopped before a final response.';
+        appendTurn(id, 'assistant', note, 'system');
       }
 
       const finalStatus = state.stopped

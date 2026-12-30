@@ -10,10 +10,12 @@ export function ensureReturns(db) {
   CREATE INDEX IF NOT EXISTS delegate_pending ON delegate_returns(state,parent,request)`);
 }
 
-export function awaitChild(db, parent, request, child, now = Date.now()) {
+export const DEFAULT_DELEGATE_TIMEOUT_MS = 600000;
+
+export function awaitChild(db, parent, request, child, now = Date.now(), timeoutMs = DEFAULT_DELEGATE_TIMEOUT_MS) {
   ensureReturns(db);
   db.prepare('INSERT OR IGNORE INTO delegate_returns(child,parent,request,expires) VALUES (?,?,?,?)')
-    .run(child, parent, request, now + 240000);
+    .run(child, parent, request, now + timeoutMs);
 }
 
 export function cancelReturns(db, id) {
