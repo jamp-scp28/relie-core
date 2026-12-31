@@ -3,10 +3,13 @@
  * and HTTP route handlers for:
  * - GET  /api/voice/settings
  * - POST /api/voice/settings
+ * - GET  /api/voice/metrics
+ * - POST /api/voice/interrupt
+ * - POST /api/voice/message
  * - POST /api/voice/transcribe
  * - POST /api/voice/speak
  */
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID, scryptSync } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, scryptSync } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -20,7 +23,8 @@ import {
   dropSilenceHallucination,
 } from './voice-providers.mjs';
 
-import { getSession } from '../../src/infra/db/sessions.mjs';
+import { addTurn, getSession } from '../../src/infra/db/sessions.mjs';
+import { recordTurnAuthor } from '../../src/infra/db/provenance.mjs';
 import { selectRouteForTask } from '../../src/infra/quota-router.mjs';
 import {
   answerIsland,
@@ -50,11 +54,21 @@ export const WAV_BITS_PER_SAMPLE = 16;
 export const WAV_MAX_DURATION_SECONDS = 60;
 export const WAV_MAX_DATA_BYTES = WAV_SAMPLE_RATE * WAV_CHANNELS * (WAV_BITS_PER_SAMPLE / 8) * WAV_MAX_DURATION_SECONDS; // 1,920,000 bytes
 export const WAV_MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB max decoded WAV file
+export const LIVE_STREAM_TTL_MS = 30_000;
+export const VOICE_PROBE_TTL_MS = 15_000;
+export const MAX_LIVE_STREAM_CHUNKS = 1_200;
+export const MAX_FINAL_TRANSCRIPT_CACHE = 32;
+export const INTERRUPT_MODES = Object.freeze(['probe', 'resume', 'commit', 'stop']);
 
 const MAX_STRING_FIELD_LEN = 128;
 const MAX_API_KEY_LEN = 512;
 const CONTROL_CHAR_RE = /[\r\n\0]/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const WAKE_UNIT = '(?:(?:(?:hey|hi|hello|ok|okay|oye|hola|yo)\\s+)?relie|(?:hey|hi|hello|ok|okay|oye|hola)\\s+(?:riley|reli))';
+const WAKE_ONLY_RE = new RegExp(`^${WAKE_UNIT}(?:\\s+${WAKE_UNIT})*$`);
+const EXPLICIT_STOP_RE = new RegExp(
+  `^(?:${WAKE_UNIT}\\s+)*(?:stop|cancel|abort|never\\s*mind|forget\\s+it|para|detente|cancela)(?:\\s+(?:relie|riley|reli))?$`,
+);
 
 function httpError(status, message) {
   const err = new Error(message);
@@ -383,10 +397,7 @@ export function updateVoiceSettings(workspace, body) {
   return buildSafeVoiceSettings(nextPrefs, secrets);
 }
 
-/**
- * Decodes raw base64 audio and validates that it is a mono 16kHz 16-bit PCM WAV file of at most 60 seconds.
- */
-export function decodeAndValidateWavBase64(rawAudio) {
+function parseAndValidateWavBase64(rawAudio) {
   if (typeof rawAudio !== 'string') {
     throw httpError(400, 'audio must be a base64-encoded WAV string');
   }
@@ -472,7 +483,342 @@ export function decodeAndValidateWavBase64(rawAudio) {
     throw httpError(400, `audio exceeds maximum duration of ${WAV_MAX_DURATION_SECONDS} seconds`);
   }
 
-  return buffer;
+  return {
+    buffer,
+    pcm: buffer.subarray(dataChunk.offset, dataChunk.offset + dataChunk.size),
+  };
+}
+
+/**
+ * Decodes raw base64 audio and validates that it is a mono 16kHz 16-bit PCM WAV file of at most 60 seconds.
+ */
+export function decodeAndValidateWavBase64(rawAudio) {
+  return parseAndValidateWavBase64(rawAudio).buffer;
+}
+
+function buildPcmWav(pcmBuffer) {
+  if (!Buffer.isBuffer(pcmBuffer) || pcmBuffer.length === 0) {
+    throw httpError(400, 'audio WAV contains no audio data');
+  }
+  if (pcmBuffer.length % 2 !== 0) {
+    throw httpError(400, 'audio WAV data length is not aligned to 16-bit samples');
+  }
+  if (pcmBuffer.length > WAV_MAX_DATA_BYTES) {
+    throw httpError(400, `audio exceeds maximum duration of ${WAV_MAX_DURATION_SECONDS} seconds`);
+  }
+  const bytesPerSample = WAV_BITS_PER_SAMPLE / 8;
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 4, 'ascii');
+  header.writeUInt32LE(36 + pcmBuffer.length, 4);
+  header.write('WAVE', 8, 4, 'ascii');
+  header.write('fmt ', 12, 4, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(WAV_CHANNELS, 22);
+  header.writeUInt32LE(WAV_SAMPLE_RATE, 24);
+  header.writeUInt32LE(WAV_SAMPLE_RATE * WAV_CHANNELS * bytesPerSample, 28);
+  header.writeUInt16LE(WAV_CHANNELS * bytesPerSample, 32);
+  header.writeUInt16LE(WAV_BITS_PER_SAMPLE, 34);
+  header.write('data', 36, 4, 'ascii');
+  header.writeUInt32LE(pcmBuffer.length, 40);
+  return Buffer.concat([header, pcmBuffer]);
+}
+
+function parseEpoch(value, { required = false } = {}) {
+  if (value === undefined) {
+    if (required) throw httpError(400, 'epoch must be a positive safe integer');
+    return null;
+  }
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw httpError(400, 'epoch must be a positive safe integer');
+  }
+  return value;
+}
+
+function ensureIslandState(island) {
+  const target = island && typeof island === 'object' ? island : {};
+  if (typeof target.epoch !== 'number') target.epoch = 0;
+  if (target.stream === undefined) target.stream = null;
+  if (target.probe === undefined) target.probe = null;
+  if (target.speechGate === undefined) target.speechGate = null;
+  if (!(target.activeStt instanceof Set)) target.activeStt = new Set();
+  if (!(target.finalTranscripts instanceof Map)) target.finalTranscripts = new Map();
+  if (target.activeRun === undefined) target.activeRun = null;
+  if (target.ownedAgent === undefined) target.ownedAgent = null;
+  return target;
+}
+
+function hashPcm(pcm) {
+  return createHash('sha256').update(pcm).digest('hex');
+}
+
+function clearStreamObject(stream) {
+  if (stream?.timer) {
+    clearTimeout(stream.timer);
+    stream.timer = null;
+  }
+}
+
+function clearStream(state) {
+  clearStreamObject(state.stream);
+  state.stream = null;
+}
+
+function releaseSpeechGate(state) {
+  const gate = state.speechGate;
+  if (!gate) return;
+  state.speechGate = null;
+  gate.resolve();
+}
+
+function ensureSpeechGate(state) {
+  if (!state.speechGate) {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    state.speechGate = { promise, resolve };
+  }
+  return state.speechGate;
+}
+
+function clearProbe(state, { releaseGate = false, abortStt = false, reason = 'Superseded by newer voice epoch' } = {}) {
+  const probe = state.probe;
+  if (probe) {
+    if (probe.timer) {
+      clearTimeout(probe.timer);
+      probe.timer = null;
+    }
+    clearStreamObject(probe.stream);
+    probe.stream = null;
+    const probeEpoch = probe.epoch;
+    state.probe = null;
+    if (abortStt) {
+      for (const entry of state.activeStt) {
+        if (entry.tentative && (entry.epoch === null || entry.epoch <= probeEpoch)) {
+          entry.controller.abort(httpError(409, reason));
+        }
+      }
+    }
+  }
+  if (releaseGate && !state.probe) {
+    releaseSpeechGate(state);
+  }
+}
+
+function refreshProbeTimer(state, probe, ttlMs) {
+  if (probe.timer) {
+    clearTimeout(probe.timer);
+  }
+  probe.timer = setTimeout(() => {
+    if (state.probe === probe) {
+      clearProbe(state, { releaseGate: true, abortStt: true, reason: 'Voice probe expired' });
+    }
+  }, ttlMs);
+  probe.timer.unref?.();
+}
+
+function pruneExpiredProbe(state, ttlMs, now) {
+  if (state.probe && now() - state.probe.updatedAt > ttlMs) {
+    clearProbe(state, { releaseGate: true, abortStt: true, reason: 'Voice probe expired' });
+  }
+}
+
+function activateProbe(state, epoch, { ttlMs, now }) {
+  if (epoch <= state.epoch) return false;
+  if (state.probe && epoch < state.probe.epoch) return false;
+  if (state.probe && state.probe.epoch === epoch) {
+    state.probe.updatedAt = now();
+    ensureSpeechGate(state);
+    refreshProbeTimer(state, state.probe, ttlMs);
+    return true;
+  }
+  // Newer probe replaces old probe without cancelling activeRun or releasing speechGate.
+  if (state.probe) {
+    clearProbe(state, { releaseGate: false, abortStt: true, reason: 'Superseded by newer voice probe' });
+  }
+  ensureSpeechGate(state);
+  const probe = {
+    epoch,
+    stream: null,
+    startedAt: now(),
+    updatedAt: now(),
+    timer: null,
+  };
+  state.probe = probe;
+  refreshProbeTimer(state, probe, ttlMs);
+  return true;
+}
+
+function resumeProbe(state, epoch) {
+  if (epoch <= state.epoch) return;
+  if (state.probe) {
+    if (epoch < state.probe.epoch) return;
+    clearProbe(state, { releaseGate: true, abortStt: true, reason: 'Voice probe resumed' });
+    return;
+  }
+  releaseSpeechGate(state);
+}
+
+function pruneExpiredStream(state, ttlMs, now) {
+  if (state.stream && now() - state.stream.updatedAt > ttlMs) {
+    clearStream(state);
+  }
+}
+
+async function stopOwnedStandaloneAgent(state, api, predicate) {
+  const owned = state.ownedAgent;
+  if (!owned || !owned.id) return;
+  if (predicate && !predicate(owned)) return;
+  state.ownedAgent = null;
+  if (typeof api?.stopSession === 'function') {
+    try {
+      await Promise.resolve(api.stopSession(owned.id));
+    } catch {
+      // Best-effort stop of superseded standalone agent.
+    }
+  }
+}
+
+async function cleanupOrphanAgent(api, id) {
+  if (!id) return;
+  if (typeof api?.stopSession === 'function') {
+    try {
+      await Promise.resolve(api.stopSession(id));
+    } catch {
+      // Best-effort stop of orphan agent.
+    }
+  }
+  if (typeof api?.closeSession === 'function') {
+    try {
+      await Promise.resolve(api.closeSession(id));
+    } catch {
+      // Best-effort close of orphan agent.
+    }
+  }
+}
+
+function cacheFinalTranscript(state, epoch, entry, maxEntries = MAX_FINAL_TRANSCRIPT_CACHE) {
+  state.finalTranscripts.delete(epoch);
+  state.finalTranscripts.set(epoch, entry);
+  while (state.finalTranscripts.size > maxEntries) {
+    const oldestKey = state.finalTranscripts.keys().next().value;
+    state.finalTranscripts.delete(oldestKey);
+  }
+}
+
+async function commitEpoch(state, epoch, api) {
+  if (epoch <= state.epoch) return;
+  state.epoch = epoch;
+  if (state.stream && state.stream.epoch < epoch) {
+    clearStream(state);
+  }
+  if (state.probe) {
+    if (state.probe.epoch < epoch) {
+      clearProbe(state, { releaseGate: false, abortStt: true, reason: 'Superseded by newer voice epoch' });
+    } else if (state.probe.epoch === epoch) {
+      const promotedStream = state.probe.stream;
+      if (state.probe.timer) {
+        clearTimeout(state.probe.timer);
+        state.probe.timer = null;
+      }
+      state.probe.stream = null;
+      state.probe = null;
+      if (promotedStream && (!state.stream || state.stream.epoch < epoch)) {
+        state.stream = promotedStream;
+      }
+      for (const entry of state.activeStt) {
+        if (entry.epoch === epoch) entry.tentative = false;
+      }
+    }
+  }
+  for (const entry of state.activeStt) {
+    if (entry.epoch === null || entry.epoch < epoch) {
+      entry.controller.abort(httpError(409, 'Superseded by newer voice epoch'));
+    }
+  }
+  // Abort old run BEFORE releasing speechGate so waitForSpeech wakes up seeing signal.aborted === true.
+  if (state.activeRun && (state.activeRun.epoch === null || state.activeRun.epoch < epoch)) {
+    state.activeRun.controller.abort(httpError(409, 'Superseded by newer voice epoch'));
+  }
+  await stopOwnedStandaloneAgent(state, api, (owned) => owned.epoch === null || owned.epoch < epoch);
+  if (!state.probe) {
+    releaseSpeechGate(state);
+  }
+}
+
+async function stopEpoch(state, epoch, island, api) {
+  if (epoch !== null && epoch < state.epoch) return;
+  if (epoch !== null && epoch > state.epoch) {
+    state.epoch = epoch;
+  }
+  island.confirmations?.clear?.();
+  if (state.stream && (epoch === null || state.stream.epoch <= epoch)) {
+    clearStream(state);
+  }
+  if (state.probe && (epoch === null || state.probe.epoch <= epoch)) {
+    clearProbe(state, { releaseGate: false, abortStt: true, reason: 'Cancelled by user' });
+  }
+  for (const entry of state.activeStt) {
+    if (epoch === null || entry.epoch === null || entry.epoch <= epoch) {
+      entry.controller.abort(httpError(409, 'Cancelled by user'));
+    }
+  }
+  // Abort old run BEFORE releasing speechGate.
+  if (state.activeRun && (epoch === null || state.activeRun.epoch === null || state.activeRun.epoch <= epoch)) {
+    state.activeRun.controller.abort(httpError(409, 'Cancelled by user'));
+  }
+  await stopOwnedStandaloneAgent(state, api, (owned) => epoch === null || owned.epoch === null || owned.epoch <= epoch);
+  if (!state.probe) {
+    releaseSpeechGate(state);
+  }
+}
+
+function attachDisconnectAbort(req, res, controller) {
+  let disconnected = false;
+  const onDisconnect = () => {
+    disconnected = true;
+    controller.abort(httpError(499, 'Client disconnected'));
+  };
+  const onResClose = () => {
+    if (res && !res.writableEnded) onDisconnect();
+  };
+  res?.on?.('close', onResClose);
+  req?.on?.('aborted', onDisconnect);
+  return {
+    isDisconnected: () => disconnected,
+    cleanup() {
+      res?.off?.('close', onResClose);
+      req?.off?.('aborted', onDisconnect);
+    },
+  };
+}
+
+function sleepWithSignal(ms, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason || httpError(499, 'Aborted'));
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason || httpError(499, 'Aborted'));
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+function normalizeTranscript(text) {
+  return String(text ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+export function classifyIslandTranscript(prompt) {
+  const norm = normalizeTranscript(prompt);
+  if (!norm) return 'punctuation';
+  if (WAKE_ONLY_RE.test(norm)) return 'wake_only';
+  if (EXPLICIT_STOP_RE.test(norm)) return 'stop';
+  return 'command';
 }
 
 function activeIsland({ island, db }) {
@@ -514,8 +860,39 @@ function readGroqKey(workspace) {
   }
 }
 
+async function handleVoiceInterrupt({ workspace, body, island, api, voice }) {
+  const ws = requireWorkspace(workspace);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw httpError(400, 'Request body must be a JSON object');
+  }
+  const prefs = requireVoiceBinding(ws, body.expected);
+  const epoch = parseEpoch(body.epoch, { required: true });
+  const mode = body.mode === undefined ? 'commit' : body.mode;
+  if (typeof mode !== 'string' || !INTERRUPT_MODES.includes(mode)) {
+    throw httpError(400, `Invalid interrupt mode; expected one of: ${INTERRUPT_MODES.join(', ')}`);
+  }
+  if (!prefs.sessionId) {
+    const state = ensureIslandState(island);
+    const now = voice?.now ?? Date.now;
+    const probeTtlMs = Number.isFinite(voice?.probeTtlMs) && voice.probeTtlMs > 0
+      ? voice.probeTtlMs
+      : VOICE_PROBE_TTL_MS;
+    pruneExpiredProbe(state, probeTtlMs, now);
+    if (mode === 'probe') {
+      activateProbe(state, epoch, { ttlMs: probeTtlMs, now });
+    } else if (mode === 'resume') {
+      resumeProbe(state, epoch);
+    } else if (mode === 'stop') {
+      await stopEpoch(state, epoch, island, api);
+    } else {
+      await commitEpoch(state, epoch, api);
+    }
+  }
+  return { ok: true };
+}
+
 async function handleVoiceMessage(ctx) {
-  const { api, workspace, body, island, db } = ctx;
+  const { api, workspace, body, island, db, req, res } = ctx;
   const prompt = body?.prompt;
   if (typeof prompt !== 'string' || !prompt.trim()) {
     throw httpError(400, 'prompt must be a nonempty string');
@@ -524,6 +901,7 @@ async function handleVoiceMessage(ctx) {
   // Starting a new Island conversation awaits createSession after the check; a rebind
   // during that await still sends the prompt where it was recorded (standalone).
   const { sessionId } = requireVoiceBinding(requireWorkspace(workspace), body.expected);
+  const epoch = parseEpoch(body.epoch, { required: false });
   if (!sessionId && body.standalone !== true) throw httpError(400, 'Choose standalone mode or a session');
   if (!sessionId) {
     // The recording was made for one Island conversation; never let it start or join another.
@@ -531,36 +909,160 @@ async function handleVoiceMessage(ctx) {
     if (typeof expectedIsland !== 'string') throw httpError(400, 'island must be a string');
     if ((activeIsland(ctx) ?? '') !== expectedIsland) throw httpError(409, 'Island conversation has changed');
   }
-  const current = sessionId ? null : activeIsland(ctx);
+
+  // Bound sessions preserve legacy behavior without standalone Island state.
+  if (sessionId) {
+    return api.sendMessage(sessionId, prompt, { author: 'human' });
+  }
+
+  const state = ensureIslandState(island);
+  const now = ctx.voice?.now ?? Date.now;
+  const probeTtlMs = Number.isFinite(ctx.voice?.probeTtlMs) && ctx.voice.probeTtlMs > 0
+    ? ctx.voice.probeTtlMs
+    : VOICE_PROBE_TTL_MS;
+  pruneExpiredProbe(state, probeTtlMs, now);
+  if (epoch !== null) {
+    if (epoch < state.epoch) {
+      throw httpError(409, 'Superseded by newer voice epoch');
+    }
+    if (epoch > state.epoch) {
+      await commitEpoch(state, epoch, api);
+    }
+  }
+
+  const current = activeIsland(ctx);
+  const transcriptKind = classifyIslandTranscript(prompt);
+  if (transcriptKind === 'punctuation' || transcriptKind === 'wake_only') {
+    return {
+      ...(current ? { id: current } : {}),
+      reply: '',
+      ignored: true,
+      reason: transcriptKind,
+      continueListening: true,
+    };
+  }
+  if (transcriptKind === 'stop') {
+    await stopEpoch(state, epoch, island, api);
+    return {
+      ...(current ? { id: current } : {}),
+      reply: '',
+      cancelled: true,
+      continueListening: false,
+    };
+  }
+
   const islandRecord = current && db ? isIslandRecord(getSession(db, current)) : false;
-  if (!sessionId && db) {
+  if (db) {
     // Fast path: answer with the Groq brain when a key is configured.
     // On a transient error (before any tool acted), retry Groq once; if it still fails,
     // speak a short error and stay on Groq instead of trapping the Island in a slow agent session.
     const groqKey = readGroqKey(workspace);
     if (groqKey && (!current || islandRecord)) {
-      if (island.starting) throw httpError(409, 'Island is starting');
+      if (state.activeRun && !state.activeRun.controller.signal.aborted) {
+        if (epoch !== null && (state.activeRun.epoch === null || state.activeRun.epoch < epoch)) {
+          state.activeRun.controller.abort(httpError(409, 'Superseded by newer voice epoch'));
+        } else {
+          throw httpError(409, 'Island is starting');
+        }
+      } else if (!state.activeRun && island.starting) {
+        throw httpError(409, 'Island is starting');
+      }
+
+      const runId = randomUUID();
+      const turnController = new AbortController();
+      const disconnect = attachDisconnectAbort(req, res, turnController);
+      state.activeRun = { id: runId, epoch, controller: turnController };
       island.starting = true;
+      const isOwner = () => state.activeRun?.id === runId && (epoch === null || state.epoch <= epoch);
+      const isAborted = () => !isOwner() || turnController.signal.aborted;
+      const acted = [];
+      let auditRecorded = false;
+      const persistAbortAudit = () => {
+        if (auditRecorded || !acted.length) return;
+        auditRecorded = true;
+        const id = current || island.id || createIslandRecord(db);
+        if (!island.id) island.id = id;
+        const userTurn = addTurn(db, { session: id, role: 'user', text: prompt });
+        const assistantTurn = addTurn(db, {
+          session: id,
+          role: 'assistant',
+          text: `[interrupted; already ran: ${acted.join(', ')}]`,
+        });
+        try {
+          recordTurnAuthor(db, { turnId: userTurn, author: 'human' });
+          // System-authored audit note is visible in history but skipped by voice pollers.
+          recordTurnAuthor(db, { turnId: assistantTurn, author: 'system' });
+        } catch {
+          // Provenance is best-effort.
+        }
+      };
+      const throwIfAborted = () => {
+        if (!isAborted()) return;
+        persistAbortAudit();
+        if (disconnect.isDisconnected()) throw httpError(499, 'Client disconnected');
+        throw httpError(409, 'Superseded by newer voice epoch');
+      };
+
       const msgStart = Date.now();
       try {
         const history = current ? islandHistory(db, current) : [];
-        const acted = [];
         // Desktop actions (bring Relie Web forward) the Island app runs after this reply.
         const host = [];
-        const confirmations = (island.confirmations ??= createConfirmations());
+        const confirmationStore = (island.confirmations ??= createConfirmations());
         const turn = randomUUID();
-        // Open the confirmation turn once per user message so a retry never drops a pending yes/no.
-        confirmations.begin(turn);
+        const proposedThisTurn = [];
+        // Guard confirmation mutations so aborted/superseded turns never leak stale proposals
+        // and never consume pending confirmations after losing ownership.
+        const guardedConfirmations = {
+          begin() {},
+          propose(name, args, t, summary) {
+            if (!isAborted()) proposedThisTurn.push([name, args, t, summary]);
+          },
+          take(name, args, t) {
+            if (isAborted()) return false;
+            return confirmationStore.take(name, args, t);
+          },
+          list() {
+            return isAborted() ? [] : confirmationStore.list();
+          },
+          clear() {
+            if (!isAborted()) {
+              proposedThisTurn.length = 0;
+              confirmationStore.clear();
+            }
+          },
+        };
         const deadline = AbortSignal.timeout(30_000);
+        const brainSignal = AbortSignal.any([deadline, turnController.signal]);
+        const waitForSpeech = async (waitSignal) => {
+          while (true) {
+            pruneExpiredProbe(state, probeTtlMs, now);
+            if (isAborted() || brainSignal.aborted || waitSignal?.aborted) return;
+            const gate = state.speechGate;
+            if (!gate) return;
+            await new Promise((resolve) => {
+              const done = () => {
+                brainSignal.removeEventListener('abort', done);
+                waitSignal?.removeEventListener?.('abort', done);
+                resolve();
+              };
+              brainSignal.addEventListener('abort', done, { once: true });
+              waitSignal?.addEventListener?.('abort', done, { once: true });
+              gate.promise.then(done);
+            });
+          }
+        };
         const isTransient = (err) => {
-          if (!err || err.timedOut || err.exhausted || deadline.aborted) return false;
+          if (!err || err.timedOut || err.exhausted || deadline.aborted || isAborted()) return false;
           if (err.status == null) return true; // network error
           return err.status === 429 || err.status >= 500;
         };
-        const runBrain = () => answerIsland({
+        const answerIslandFn = ctx.voice?.answerIsland ?? answerIsland;
+        const runBrain = () => answerIslandFn({
           db, api, groqKey, history, prompt, fetchImpl: ctx.voice?.fetchImpl ?? fetch,
           pinsFile: ctx.pinsFile ?? null, ui: ctx.islandUi ?? null,
-          confirmations, acted, host, turn, signal: deadline,
+          confirmations: guardedConfirmations, acted, host, turn, signal: brainSignal,
+          waitForSpeech,
           windowsHost: ctx.windowsHost ?? createWindowsHostClient({ workspace }),
           // Groq's Orpheus voice only speaks English.
           language: readStoredVoicePrefs(workspace).tts === 'groq' ? 'en' : '',
@@ -572,18 +1074,28 @@ async function handleVoiceMessage(ctx) {
         try {
           ({ text: reply, metrics } = await runBrain());
         } catch (firstErr) {
+          throwIfAborted();
           lastErr = firstErr;
           if (!acted.length && isTransient(firstErr)) {
             retried = true;
-            await new Promise((r) => setTimeout(r, 250));
+            try {
+              await sleepWithSignal(250, turnController.signal);
+            } catch {
+              throwIfAborted();
+            }
+            await waitForSpeech();
+            throwIfAborted();
             try {
               ({ text: reply, metrics } = await runBrain());
               lastErr = null;
             } catch (secondErr) {
+              throwIfAborted();
               lastErr = secondErr;
             }
           }
         }
+        await waitForSpeech();
+        throwIfAborted();
         if (lastErr) {
           const safeErr = redactSecrets(lastErr?.message || 'Island brain failed', [groqKey]);
           console.warn(`Island brain failed (retried=${retried}, acted=${acted.length}): ${safeErr}`);
@@ -610,6 +1122,13 @@ async function handleVoiceMessage(ctx) {
             totalMs: Date.now() - msgStart,
           });
         }
+        throwIfAborted();
+        // Commit confirmation state only when this turn still owns the Island and is about to reply.
+        confirmationStore.clear();
+        confirmationStore.begin(turn);
+        for (const [name, args, t, summary] of proposedThisTurn) {
+          confirmationStore.propose(name, args, t, summary);
+        }
         const id = current || createIslandRecord(db);
         island.id = id;
         const storedReply = lastErr && acted.length
@@ -620,16 +1139,40 @@ async function handleVoiceMessage(ctx) {
           ? { id, reply, turnId: assistantTurn, host }
           : { id, reply, turnId: assistantTurn };
       } finally {
-        island.starting = false;
+        disconnect.cleanup();
+        if (state.activeRun?.id === runId) {
+          state.activeRun = null;
+          island.starting = false;
+        }
       }
     }
   }
   // A Groq-backed record cannot run agent turns; the fallback starts a fresh agent conversation.
-  const target = sessionId || (islandRecord ? null : current);
-  if (target) return api.sendMessage(target, prompt, { author: 'human' });
-  if (island.starting) throw httpError(409, 'Island is starting');
+  const target = islandRecord ? null : current;
+  if (target) {
+    state.ownedAgent = { id: target, epoch };
+    const out = await api.sendMessage(target, prompt, { author: 'human' });
+    return {
+      ...(out && typeof out === 'object' ? out : {}),
+      id: out?.id ?? target,
+      pollReply: true,
+    };
+  }
+  if (state.activeRun && !state.activeRun.controller.signal.aborted) {
+    if (epoch !== null && (state.activeRun.epoch === null || state.activeRun.epoch < epoch)) {
+      state.activeRun.controller.abort(httpError(409, 'Superseded by newer voice epoch'));
+    } else {
+      throw httpError(409, 'Island is starting');
+    }
+  } else if (!state.activeRun && island.starting) {
+    throw httpError(409, 'Island is starting');
+  }
   const route = selectRouteForTask({ db, task: { role: 'execute' } });
   if (!route.launchWorker) throw httpError(503, 'No model available for Island');
+  const runId = randomUUID();
+  const turnController = new AbortController();
+  const disconnect = attachDisconnectAbort(req, res, turnController);
+  state.activeRun = { id: runId, epoch, controller: turnController };
   island.starting = true;
   try {
     const result = await api.createSession({
@@ -642,69 +1185,332 @@ async function handleVoiceMessage(ctx) {
         '', prompt,
       ].join('\n'),
     });
+    if (state.activeRun?.id !== runId || (epoch !== null && state.epoch > epoch) || turnController.signal.aborted) {
+      if (result?.id) {
+        await cleanupOrphanAgent(api, result.id);
+      }
+      if (disconnect.isDisconnected()) throw httpError(499, 'Client disconnected');
+      throw httpError(409, 'Superseded by newer voice epoch');
+    }
     if (!result?.id) throw httpError(502, 'Island could not start');
     island.id = result.id;
-    return { id: island.id };
+    state.ownedAgent = { id: result.id, epoch };
+    return {
+      ...result,
+      id: island.id,
+      pollReply: true,
+    };
   } finally {
-    island.starting = false;
+    disconnect.cleanup();
+    if (state.activeRun?.id === runId) {
+      state.activeRun = null;
+      island.starting = false;
+    }
   }
 }
 
-async function handleVoiceTranscribe({ workspace, body, voice }) {
+async function handleVoiceTranscribe({ workspace, body, voice, island, api, req, res }) {
   const ws = requireWorkspace(workspace);
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw httpError(400, 'Request body must be a JSON object');
   }
 
-  const audioBuffer = decodeAndValidateWavBase64(body.audio);
   const prefs = requireVoiceBinding(ws, body.expected);
-  const secrets = readVoiceSecrets(ws);
-  const fetchImpl = voice?.fetchImpl ?? fetch;
-  const timeoutMs = voice?.timeoutMs ?? DEFAULT_PROVIDER_TIMEOUT_MS;
-
-  const sttStart = Date.now();
-  try {
-    if (prefs.stt === 'groq') {
-      if (!secrets.groqKey) {
-        throw httpError(400, 'Groq API key is not configured');
-      }
-      const { text } = await transcribeWithGroq({
-        audioBuffer,
-        apiKey: secrets.groqKey,
-        fetchImpl,
-        timeoutMs,
-        // Groq's Orpheus voice only speaks English, so the conversation is English.
-        language: prefs.tts === 'groq' ? 'en' : '',
-      });
-      const cleaned = dropSilenceHallucination(text);
-      recordVoiceMetric(ws, { kind: 'stt', provider: 'groq', ms: Date.now() - sttStart, chars: cleaned.length });
-      return { text: cleaned };
-    }
-
-    if (prefs.stt === 'deepseek') {
-      if (!secrets.deepseekKey) {
-        throw httpError(400, 'DeepSeek API key is not configured');
-      }
-      const { text } = await transcribeWithDeepSeek({
-        audioBuffer,
-        apiKey: secrets.deepseekKey,
-        fetchImpl,
-        timeoutMs,
-      });
-      const cleaned = dropSilenceHallucination(text);
-      recordVoiceMetric(ws, { kind: 'stt', provider: 'deepseek', ms: Date.now() - sttStart, chars: cleaned.length });
-      return { text: cleaned };
-    }
-
-    throw httpError(400, `Unsupported stt provider: ${prefs.stt}`);
-  } catch (err) {
-    const safeMsg = redactSecrets(err?.message || 'Transcription failed', [secrets.groqKey, secrets.deepseekKey]);
-    recordVoiceMetric(ws, { kind: 'stt', provider: prefs.stt, ms: Date.now() - sttStart, error: safeMsg });
-    throw httpError(Number.isInteger(err?.status) ? err.status : 502, safeMsg);
+  if (body.tentative !== undefined && typeof body.tentative !== 'boolean') {
+    throw httpError(400, 'tentative must be a boolean');
   }
+  const tentative = body.tentative === true;
+  const isLive = body.seq !== undefined || body.final !== undefined || tentative;
+  const now = voice?.now ?? Date.now;
+  const ttlMs = Number.isFinite(voice?.streamTtlMs) && voice.streamTtlMs > 0
+    ? voice.streamTtlMs
+    : LIVE_STREAM_TTL_MS;
+  const probeTtlMs = Number.isFinite(voice?.probeTtlMs) && voice.probeTtlMs > 0
+    ? voice.probeTtlMs
+    : VOICE_PROBE_TTL_MS;
+  const maxFinalCache = Number.isInteger(voice?.maxFinalCache) && voice.maxFinalCache > 0
+    ? voice.maxFinalCache
+    : MAX_FINAL_TRANSCRIPT_CACHE;
+
+  let audioBuffer;
+  let epoch = null;
+  let state = null;
+  let activeStream = null;
+  let finalMeta = null;
+
+  const armStreamTimer = (streamObj, isProbeStream) => {
+    clearStreamObject(streamObj);
+    streamObj.timer = setTimeout(() => {
+      if (isProbeStream) {
+        if (state.probe?.stream === streamObj) {
+          clearStreamObject(streamObj);
+          state.probe.stream = null;
+        }
+      } else if (state.stream === streamObj) {
+        clearStream(state);
+      }
+    }, ttlMs);
+    streamObj.timer.unref?.();
+  };
+
+  if (isLive) {
+    if (prefs.sessionId) {
+      throw httpError(400, 'Live transcription is only supported in standalone Island mode');
+    }
+    epoch = parseEpoch(body.epoch, { required: true });
+    if (typeof body.seq !== 'number' || !Number.isSafeInteger(body.seq) || body.seq < 0) {
+      throw httpError(400, 'seq must be a non-negative safe integer');
+    }
+    if (typeof body.final !== 'boolean') {
+      throw httpError(400, 'final must be a boolean');
+    }
+    const { pcm } = parseAndValidateWavBase64(body.audio);
+    const pcmHash = hashPcm(pcm);
+    state = ensureIslandState(island);
+    pruneExpiredProbe(state, probeTtlMs, now);
+    pruneExpiredStream(state, ttlMs, now);
+
+    if (tentative) {
+      if (epoch <= state.epoch) {
+        throw httpError(409, 'Superseded by newer voice epoch');
+      }
+      if (state.probe && epoch < state.probe.epoch) {
+        throw httpError(409, 'Superseded by newer voice epoch');
+      }
+      if (!state.probe || epoch > state.probe.epoch) {
+        activateProbe(state, epoch, { ttlMs: probeTtlMs, now });
+      } else {
+        state.probe.updatedAt = now();
+        refreshProbeTimer(state, state.probe, probeTtlMs);
+      }
+    } else {
+      if (epoch < state.epoch) {
+        throw httpError(409, 'Superseded by newer voice epoch');
+      }
+      if (epoch > state.epoch) {
+        await commitEpoch(state, epoch, api);
+      }
+    }
+
+    const cached = state.finalTranscripts.get(epoch);
+    if (cached) {
+      if (body.final === true && body.seq === cached.seq && pcmHash === cached.finalHash) {
+        return { text: cached.text };
+      }
+      throw httpError(409, 'Voice stream already finalized');
+    }
+
+    let stream = tentative
+      ? (state.probe?.epoch === epoch ? state.probe.stream : null)
+      : (state.stream && state.stream.epoch === epoch ? state.stream : null);
+
+    if (!stream) {
+      if (body.seq !== 0) {
+        throw httpError(409, 'Expected seq 0 for new voice stream');
+      }
+      stream = {
+        epoch,
+        nextSeq: 0,
+        chunks: [],
+        hashes: [],
+        totalBytes: 0,
+        updatedAt: now(),
+        timer: null,
+        finalSeq: null,
+        finalHash: null,
+        finalInFlight: null,
+      };
+    } else if (stream.finalSeq !== null) {
+      if (body.final === true && body.seq === stream.finalSeq && pcmHash === stream.finalHash) {
+        if (stream.finalInFlight) {
+          return await stream.finalInFlight;
+        }
+        // Retry after transient failure using preserved stream chunks.
+        stream.updatedAt = now();
+      } else {
+        throw httpError(409, 'Conflicting duplicate audio chunk');
+      }
+    } else if (body.seq < stream.nextSeq) {
+      if (body.final === false && pcmHash === stream.hashes[body.seq]) {
+        stream.updatedAt = now();
+        armStreamTimer(stream, tentative);
+        return { ok: true };
+      }
+      throw httpError(409, 'Conflicting duplicate audio chunk');
+    } else if (body.seq > stream.nextSeq) {
+      throw httpError(409, `Missing audio chunk; expected seq ${stream.nextSeq}`);
+    }
+
+    if (stream.finalSeq === null) {
+      if (stream.chunks.length + 1 > MAX_LIVE_STREAM_CHUNKS) {
+        clearStreamObject(stream);
+        if (tentative) {
+          if (state.probe?.stream === stream) state.probe.stream = null;
+        } else if (state.stream === stream) {
+          state.stream = null;
+        }
+        throw httpError(400, 'audio stream exceeds maximum chunk count');
+      }
+      if (stream.totalBytes + pcm.length > WAV_MAX_DATA_BYTES) {
+        clearStreamObject(stream);
+        if (tentative) {
+          if (state.probe?.stream === stream) state.probe.stream = null;
+        } else if (state.stream === stream) {
+          state.stream = null;
+        }
+        throw httpError(400, `audio exceeds maximum duration of ${WAV_MAX_DURATION_SECONDS} seconds`);
+      }
+
+      stream.chunks.push(pcm);
+      stream.hashes.push(pcmHash);
+      stream.totalBytes += pcm.length;
+      stream.nextSeq += 1;
+      stream.updatedAt = now();
+      if (body.final) {
+        stream.finalSeq = body.seq;
+        stream.finalHash = pcmHash;
+      }
+    }
+
+    if (tentative) {
+      state.probe.stream = stream;
+    } else {
+      state.stream = stream;
+    }
+    armStreamTimer(stream, tentative);
+
+    if (!body.final) {
+      return { ok: true };
+    }
+
+    const completePcm = stream.chunks.length === 1
+      ? stream.chunks[0]
+      : Buffer.concat(stream.chunks, stream.totalBytes);
+    audioBuffer = buildPcmWav(completePcm);
+    activeStream = stream;
+    finalMeta = { seq: body.seq, finalHash: pcmHash };
+  } else {
+    epoch = parseEpoch(body.epoch, { required: false });
+    ({ buffer: audioBuffer } = parseAndValidateWavBase64(body.audio));
+    if (!prefs.sessionId) {
+      state = ensureIslandState(island);
+      pruneExpiredProbe(state, probeTtlMs, now);
+      if (epoch !== null) {
+        if (epoch < state.epoch) {
+          throw httpError(409, 'Superseded by newer voice epoch');
+        }
+        if (epoch > state.epoch) {
+          await commitEpoch(state, epoch, api);
+        }
+      }
+    }
+  }
+
+  const isSttSuperseded = () => {
+    if (!state || epoch === null) return false;
+    if (state.epoch > epoch) return true;
+    if (tentative) {
+      if (state.probe && state.probe.epoch > epoch) return true;
+      if (state.epoch < epoch && !state.probe) return true;
+    }
+    return false;
+  };
+
+  const runStt = async () => {
+    const secrets = readVoiceSecrets(ws);
+    const fetchImpl = voice?.fetchImpl ?? fetch;
+    const timeoutMs = voice?.timeoutMs ?? DEFAULT_PROVIDER_TIMEOUT_MS;
+    const sttController = new AbortController();
+    const disconnect = attachDisconnectAbort(req, res, sttController);
+    const sttEntry = state ? { epoch, tentative, controller: sttController } : null;
+    if (sttEntry) state.activeStt.add(sttEntry);
+
+    const sttStart = Date.now();
+    try {
+      let rawText = '';
+      if (prefs.stt === 'groq') {
+        if (!secrets.groqKey) {
+          throw httpError(400, 'Groq API key is not configured');
+        }
+        const { text } = await transcribeWithGroq({
+          audioBuffer,
+          apiKey: secrets.groqKey,
+          fetchImpl,
+          timeoutMs,
+          signal: sttController.signal,
+          // Groq's Orpheus voice only speaks English, so the conversation is English.
+          language: prefs.tts === 'groq' ? 'en' : '',
+        });
+        rawText = text;
+      } else if (prefs.stt === 'deepseek') {
+        if (!secrets.deepseekKey) {
+          throw httpError(400, 'DeepSeek API key is not configured');
+        }
+        const { text } = await transcribeWithDeepSeek({
+          audioBuffer,
+          apiKey: secrets.deepseekKey,
+          fetchImpl,
+          timeoutMs,
+          signal: sttController.signal,
+        });
+        rawText = text;
+      } else {
+        throw httpError(400, `Unsupported stt provider: ${prefs.stt}`);
+      }
+
+      if (isSttSuperseded()) {
+        throw httpError(409, 'Superseded by newer voice epoch');
+      }
+      if (disconnect.isDisconnected()) {
+        throw httpError(499, 'Client disconnected');
+      }
+
+      let cleaned = dropSilenceHallucination(rawText);
+      if (!prefs.sessionId && classifyIslandTranscript(cleaned) === 'wake_only') {
+        cleaned = '';
+      }
+      if (state && activeStream && finalMeta) {
+        cacheFinalTranscript(state, epoch, {
+          seq: finalMeta.seq,
+          finalHash: finalMeta.finalHash,
+          text: cleaned,
+          updatedAt: now(),
+        }, maxFinalCache);
+        clearStreamObject(activeStream);
+        if (state.stream === activeStream) state.stream = null;
+        if (state.probe?.stream === activeStream) state.probe.stream = null;
+      }
+      recordVoiceMetric(ws, { kind: 'stt', provider: prefs.stt, ms: Date.now() - sttStart, chars: cleaned.length });
+      return { text: cleaned };
+    } catch (err) {
+      if (isSttSuperseded()) {
+        throw httpError(409, 'Superseded by newer voice epoch');
+      }
+      if (disconnect.isDisconnected() || err?.aborted) {
+        throw httpError(499, 'Client disconnected');
+      }
+      const safeMsg = redactSecrets(err?.message || 'Transcription failed', [secrets.groqKey, secrets.deepseekKey]);
+      recordVoiceMetric(ws, { kind: 'stt', provider: prefs.stt, ms: Date.now() - sttStart, error: safeMsg });
+      throw httpError(Number.isInteger(err?.status) ? err.status : 502, safeMsg);
+    } finally {
+      disconnect.cleanup();
+      if (sttEntry) state.activeStt.delete(sttEntry);
+      if (activeStream && activeStream.finalInFlight === inFlightPromise) {
+        activeStream.finalInFlight = null;
+      }
+    }
+  };
+
+  let inFlightPromise = null;
+  inFlightPromise = runStt();
+  if (activeStream) {
+    activeStream.finalInFlight = inFlightPromise;
+    inFlightPromise.catch(() => {});
+  }
+  return await inFlightPromise;
 }
 
-async function handleVoiceSpeak({ workspace, body, voice }) {
+async function handleVoiceSpeak({ workspace, body, voice, req, res }) {
   const ws = requireWorkspace(workspace);
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw httpError(400, 'Request body must be a JSON object');
@@ -726,6 +1532,8 @@ async function handleVoiceSpeak({ workspace, body, voice }) {
     throw httpError(400, 'TTS provider is set to windows; select groq or deepseek for cloud speech');
   }
 
+  const ttsController = new AbortController();
+  const disconnect = attachDisconnectAbort(req, res, ttsController);
   const ttsStart = Date.now();
   try {
     if (prefs.tts === 'groq') {
@@ -738,6 +1546,7 @@ async function handleVoiceSpeak({ workspace, body, voice }) {
         apiKey: secrets.groqKey,
         fetchImpl,
         timeoutMs,
+        signal: ttsController.signal,
       });
       recordVoiceMetric(ws, { kind: 'tts', provider: 'groq', ms: Date.now() - ttsStart, chars: text.length });
       return out;
@@ -753,6 +1562,7 @@ async function handleVoiceSpeak({ workspace, body, voice }) {
         apiKey: secrets.deepseekKey,
         fetchImpl,
         timeoutMs,
+        signal: ttsController.signal,
       });
       recordVoiceMetric(ws, { kind: 'tts', provider: 'deepseek', ms: Date.now() - ttsStart, chars: text.length });
       return out;
@@ -760,9 +1570,14 @@ async function handleVoiceSpeak({ workspace, body, voice }) {
 
     throw httpError(400, `Unsupported tts provider: ${prefs.tts}`);
   } catch (err) {
+    if (disconnect.isDisconnected() || err?.aborted) {
+      throw httpError(499, 'Client disconnected');
+    }
     const safeMsg = redactSecrets(err?.message || 'Speech synthesis failed', [secrets.groqKey, secrets.deepseekKey]);
     recordVoiceMetric(ws, { kind: 'tts', provider: prefs.tts, ms: Date.now() - ttsStart, error: safeMsg });
     throw httpError(Number.isInteger(err?.status) ? err.status : 502, safeMsg);
+  } finally {
+    disconnect.cleanup();
   }
 }
 
@@ -775,6 +1590,7 @@ export const VOICE_ROUTES = [
   ['GET', '/api/voice/settings', handleGetVoiceSettings],
   ['POST', '/api/voice/settings', handlePostVoiceSettings],
   ['GET', '/api/voice/metrics', handleGetVoiceMetrics],
+  ['POST', '/api/voice/interrupt', handleVoiceInterrupt],
   ['POST', '/api/voice/message', handleVoiceMessage],
   ['POST', '/api/voice/transcribe', handleVoiceTranscribe],
   ['POST', '/api/voice/speak', handleVoiceSpeak],

@@ -3,12 +3,16 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
+import { SCHEMA_SQL, SCHEMA_VERSION } from '../src/infra/db/schema.mjs';
+import { createSession, getTurns } from '../src/infra/db/sessions.mjs';
 import { buildSettingsItems } from '../src/infra/settings.mjs';
 import * as configSections from '../web/public/lib/config-sections.mjs';
 import { MAX_VOICE_TRANSCRIBE_BYTES, startWebServer } from '../web/server/http.mjs';
 import { createRoutes } from '../web/server/routes.mjs';
 import { voiceSecretsPath, voiceSettingsPath } from '../web/server/voice.mjs';
+import { ISLAND_BRAIN_URL } from '../web/server/voice-brain.mjs';
 import {
   DEEPSEEK_ASR_URL,
   DEEPSEEK_TTS_URL,
@@ -20,6 +24,7 @@ import {
   MAX_AUDIO_RESPONSE_BYTES,
   MAX_GROQ_TTS_CHARS,
   redactSecrets,
+  transcribeWithGroq,
 } from '../web/server/voice-providers.mjs';
 
 const defaults = { sessionId: '', stt: 'groq', tts: 'windows', voice: '' };
@@ -32,6 +37,7 @@ function buildWav({
   audioFormat = 1,
   durationMs = 100,
   extraChunk = null,
+  fillByte = 0,
 } = {}) {
   const bytesPerSample = bitsPerSample / 8;
   const numSamples = Math.floor((sampleRate * durationMs) / 1000);
@@ -58,7 +64,7 @@ function buildWav({
   const dataHeader = Buffer.alloc(8);
   dataHeader.write('data', 0, 4, 'ascii');
   dataHeader.writeUInt32LE(dataSize, 4);
-  const pcmData = Buffer.alloc(dataSize);
+  const pcmData = Buffer.alloc(dataSize, fillByte);
   chunks.push(dataHeader, pcmData);
 
   const body = Buffer.concat(chunks);
@@ -69,13 +75,39 @@ function buildWav({
   return Buffer.concat([riff, body]);
 }
 
-async function startVoiceTestServer({ api = {}, fetchImpl, timeoutMs = 5_000, token = 'voice-test-token-123456' } = {}) {
+async function startVoiceTestServer({
+  api = {},
+  db = null,
+  fetchImpl,
+  timeoutMs = 5_000,
+  streamTtlMs,
+  probeTtlMs,
+  maxFinalCache,
+  answerIsland,
+  now,
+  token = 'voice-test-token-123456',
+} = {}) {
   const workspace = mkdtempSync(path.join(os.tmpdir(), 'relie-voice-test-'));
+  let ownedDb = null;
+  if (db === true) {
+    ownedDb = new DatabaseSync(path.join(workspace, 'relie.db'));
+    ownedDb.exec(SCHEMA_SQL);
+    ownedDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  }
+  const activeDb = ownedDb ?? db;
   const routes = createRoutes({
     api,
-    db: null,
+    db: activeDb,
     workspace,
-    voice: { fetchImpl, timeoutMs },
+    voice: {
+      fetchImpl,
+      timeoutMs,
+      ...(streamTtlMs !== undefined ? { streamTtlMs } : {}),
+      ...(probeTtlMs !== undefined ? { probeTtlMs } : {}),
+      ...(maxFinalCache !== undefined ? { maxFinalCache } : {}),
+      ...(answerIsland ? { answerIsland } : {}),
+      ...(now ? { now } : {}),
+    },
   });
   const server = await startWebServer({
     token,
@@ -83,10 +115,12 @@ async function startVoiceTestServer({ api = {}, fetchImpl, timeoutMs = 5_000, to
   });
   return {
     workspace,
+    db: activeDb,
     token,
     url: server.url,
     close: async () => {
       await server.close();
+      ownedDb?.close();
       rmSync(workspace, { recursive: true, force: true });
     },
   };
@@ -102,6 +136,7 @@ describe('Voice API (/api/voice/*)', () => {
         ['POST', '/api/voice/transcribe', { expected: defaults, audio: buildWav().toString('base64') }],
         ['POST', '/api/voice/speak', { expected: defaults, text: 'hello' }],
         ['POST', '/api/voice/message', { expected: defaults, prompt: 'hello' }],
+        ['POST', '/api/voice/interrupt', { expected: defaults, epoch: 1_000 }],
       ]) {
         const noAuth = await fetch(`${ctx.url}${endpoint}`, {
           method,
@@ -340,6 +375,7 @@ describe('Voice API (/api/voice/*)', () => {
         ['speak', { text: 'hello' }],
         ['transcribe', { audio: buildWav().toString('base64') }],
         ['message', { prompt: 'hello' }],
+        ['interrupt', { epoch: 1_000 }],
       ]) {
         assert.equal((await post(route, payload)).status, 400);
         for (const field of Object.keys(current)) {
@@ -866,6 +902,801 @@ describe('Voice API (/api/voice/*)', () => {
         redactSecrets('Authorization: Bearer abc.def.ghi api_key=secret123456', ['my-key']),
         'Authorization: Bearer [REDACTED] api_key=[REDACTED]',
       );
+
+      // Accurate provider errors (no double-wrapping, external abort distinct from 504 timeout)
+      assert.equal(JSON.parse(authBody).error, 'Groq STT authentication failed');
+      assert.match(JSON.parse(leakBody).error, /^Groq STT error \(500\):/);
+      const externalAc = new AbortController();
+      externalAc.abort();
+      await assert.rejects(
+        () => transcribeWithGroq({
+          audioBuffer: buildWav(),
+          apiKey: groqSecret,
+          fetchImpl: async () => new Response('{}'),
+          signal: externalAc.signal,
+        }),
+        (err) => err.aborted === true && err.status !== 504 && /cancelled/i.test(err.message),
+      );
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('assembles sequential live PCM16 WAV chunks, enforces bounds/TTL/ordering, and preserves legacy single WAV', async () => {
+    let clock = 10_000;
+    const sttInputs = [];
+    const mockFetch = async (url, init) => {
+      assert.equal(url, GROQ_TRANSCRIBE_URL);
+      const file = init.body.get('file');
+      sttInputs.push(Buffer.from(await file.arrayBuffer()));
+      return Response.json({ text: `assembled ${sttInputs.length}` });
+    };
+
+    const ctx = await startVoiceTestServer({
+      fetchImpl: mockFetch,
+      streamTtlMs: 500,
+      now: () => clock,
+    });
+    const post = (route, body) => fetch(`${ctx.url}/api/voice/${route}`, {
+      method: 'POST',
+      headers: { 'x-relie-token': ctx.token, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    try {
+      assert.equal((await post('settings', { stt: 'groq', groqKey: 'gsk_live_stream_12345678' })).status, 200);
+
+      // Chunked sequential live assembly (0 -> 1 -> 2 final)
+      const c0 = buildWav({ durationMs: 100, fillByte: 0x11 });
+      const c1 = buildWav({ durationMs: 100, fillByte: 0x22 });
+      const c2 = buildWav({ durationMs: 100, fillByte: 0x33 });
+      const epoch1 = 1_700_000_000_000_001;
+
+      assert.equal((await post('interrupt', { expected: defaults, epoch: epoch1 })).status, 200);
+      const r0 = await post('transcribe', { expected: defaults, epoch: epoch1, seq: 0, final: false, audio: c0.toString('base64') });
+      assert.equal(r0.status, 200);
+      assert.deepEqual(await r0.json(), { ok: true });
+      assert.equal(sttInputs.length, 0, 'non-final chunk must never invoke STT');
+
+      const r1 = await post('transcribe', { expected: defaults, epoch: epoch1, seq: 1, final: false, audio: c1.toString('base64') });
+      assert.equal(r1.status, 200);
+      assert.deepEqual(await r1.json(), { ok: true });
+      assert.equal(sttInputs.length, 0, 'non-final chunk must never invoke STT');
+
+      // Identical duplicate non-final chunk is idempotent (200), while conflicting replay and gap return 409
+      const dupOk = await post('transcribe', { expected: defaults, epoch: epoch1, seq: 1, final: false, audio: c1.toString('base64') });
+      assert.equal(dupOk.status, 200);
+      assert.deepEqual(await dupOk.json(), { ok: true });
+      assert.equal((await post('transcribe', { expected: defaults, epoch: epoch1, seq: 1, final: false, audio: c0.toString('base64') })).status, 409);
+      assert.equal((await post('transcribe', { expected: defaults, epoch: epoch1, seq: 1, final: true, audio: c1.toString('base64') })).status, 409);
+      assert.equal((await post('transcribe', { expected: defaults, epoch: epoch1, seq: 3, final: true, audio: c2.toString('base64') })).status, 409);
+
+      const r2 = await post('transcribe', { expected: defaults, epoch: epoch1, seq: 2, final: true, audio: c2.toString('base64') });
+      assert.equal(r2.status, 200);
+      assert.deepEqual(await r2.json(), { text: 'assembled 1' });
+      assert.equal(sttInputs.length, 1);
+
+      // Identical final replay returns cached transcript without re-invoking STT; conflicting replay returns 409
+      const r2Replay = await post('transcribe', { expected: defaults, epoch: epoch1, seq: 2, final: true, audio: c2.toString('base64') });
+      assert.equal(r2Replay.status, 200);
+      assert.deepEqual(await r2Replay.json(), { text: 'assembled 1' });
+      assert.equal(sttInputs.length, 1, 'cached final replay must not re-invoke STT');
+      assert.equal((await post('transcribe', { expected: defaults, epoch: epoch1, seq: 2, final: true, audio: c0.toString('base64') })).status, 409);
+      assert.equal((await post('transcribe', { expected: defaults, epoch: epoch1, seq: 2, final: false, audio: c2.toString('base64') })).status, 409);
+
+      // Verify assembled WAV header and exact concatenated PCM bytes
+      const assembled = sttInputs[0];
+      assert.equal(assembled.toString('ascii', 0, 4), 'RIFF');
+      assert.equal(assembled.toString('ascii', 8, 12), 'WAVE');
+      const expectedPcm = Buffer.concat([c0.subarray(44), c1.subarray(44), c2.subarray(44)]);
+      assert.equal(assembled.readUInt32LE(40), expectedPcm.length);
+      assert.deepEqual(assembled.subarray(44), expectedPcm);
+
+      // Late packet for already-finalized epoch -> 409
+      assert.equal((await post('transcribe', { expected: defaults, epoch: epoch1, seq: 3, final: true, audio: c2.toString('base64') })).status, 409);
+
+      // Buffer TTL expiration
+      const epoch2 = epoch1 + 100;
+      assert.equal((await post('transcribe', { expected: defaults, epoch: epoch2, seq: 0, final: false, audio: c0.toString('base64') })).status, 200);
+      clock += 600;
+      assert.equal((await post('transcribe', { expected: defaults, epoch: epoch2, seq: 1, final: true, audio: c1.toString('base64') })).status, 409);
+
+      // Bounded total duration (> 60s across chunks rejected with 400)
+      const epoch3 = epoch2 + 100;
+      const big40s = buildWav({ durationMs: 40_000, fillByte: 0x01 }).toString('base64');
+      assert.equal((await post('transcribe', { expected: defaults, epoch: epoch3, seq: 0, final: false, audio: big40s })).status, 200);
+      assert.equal((await post('transcribe', { expected: defaults, epoch: epoch3, seq: 1, final: true, audio: big40s })).status, 400);
+
+      // Invalid epoch/seq/final rejected with 400
+      for (const bad of [
+        { epoch: 0, seq: 0, final: true },
+        { epoch: -1, seq: 0, final: true },
+        { epoch: 1.5, seq: 0, final: true },
+        { epoch: Number.MAX_SAFE_INTEGER + 1, seq: 0, final: true },
+        { epoch: epoch3 + 10, seq: -1, final: true },
+        { epoch: epoch3 + 10, seq: 0, final: 'yes' },
+      ]) {
+        assert.equal((await post('transcribe', { expected: defaults, audio: c0.toString('base64'), ...bad })).status, 400);
+      }
+
+      // Legacy single WAV (no epoch/seq/final) still works
+      const legacy = await post('transcribe', { expected: defaults, audio: c0.toString('base64') });
+      assert.equal(legacy.status, 200);
+      assert.deepEqual(await legacy.json(), { text: 'assembled 2' });
+
+      // Bound session rejects live chunks (standalone Island only) while preserving legacy single WAV
+      const bound = { ...defaults, sessionId: 'sess-bound-1' };
+      assert.equal((await post('settings', { sessionId: 'sess-bound-1' })).status, 200);
+      assert.equal((await post('transcribe', { expected: bound, epoch: epoch3 + 20, seq: 0, final: true, audio: c0.toString('base64') })).status, 400);
+      const boundLegacy = await post('transcribe', { expected: bound, audio: c0.toString('base64') });
+      assert.equal(boundLegacy.status, 200);
+      assert.deepEqual(await boundLegacy.json(), { text: 'assembled 3' });
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('aborts superseded and disconnected STT, validates binding before interrupt, and handles reordered epochs', async () => {
+    const signals = [];
+    let callCount = 0;
+    const mockFetch = async (_url, init) => {
+      callCount += 1;
+      const idx = callCount;
+      signals.push(init.signal);
+      if (idx === 1 || idx === 3) {
+        return await new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      return Response.json({ text: `ok-${idx}` });
+    };
+
+    const ctx = await startVoiceTestServer({ fetchImpl: mockFetch, timeoutMs: 5_000 });
+    const post = (route, body, extra = {}) => fetch(`${ctx.url}/api/voice/${route}`, {
+      method: 'POST',
+      headers: { 'x-relie-token': ctx.token, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      ...extra,
+    });
+    const wavBase64 = buildWav({ durationMs: 100 }).toString('base64');
+
+    try {
+      assert.equal((await post('settings', { stt: 'groq', groqKey: 'gsk_race_stt_12345678' })).status, 200);
+
+      // Start STT for epoch 1000
+      const epoch1 = 1_700_000_000_001_000;
+      const req1 = post('transcribe', { expected: defaults, epoch: epoch1, seq: 0, final: true, audio: wavBase64 });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(signals.length, 1);
+      assert.equal(signals[0].aborted, false);
+
+      // Stale binding on /api/voice/interrupt must fail (409) BEFORE interrupting epoch 1000
+      const badInterrupt = await post('interrupt', { expected: { ...defaults, stt: 'deepseek' }, epoch: epoch1 + 500 });
+      assert.equal(badInterrupt.status, 409);
+      assert.equal(signals[0].aborted, false, 'stale binding must not abort in-flight STT');
+
+      // Reordered packet: live transcribe for epoch 2000 arrives BEFORE interrupt(2000)
+      const epoch2 = epoch1 + 1_000;
+      const req2 = post('transcribe', { expected: defaults, epoch: epoch2, seq: 0, final: true, audio: wavBase64 });
+      const [res1, res2] = await Promise.all([req1, req2]);
+      assert.equal(signals[0].aborted, true, 'newer epoch must abort old STT');
+      assert.equal(res1.status, 409);
+      assert.equal(res2.status, 200);
+      assert.deepEqual(await res2.json(), { text: 'ok-2' });
+
+      // Delayed interrupt for epoch 1000 or same epoch 2000 returns {ok:true} and does not downgrade epoch
+      const lateInterrupt = await post('interrupt', { expected: defaults, epoch: epoch1 });
+      assert.equal(lateInterrupt.status, 200);
+      assert.deepEqual(await lateInterrupt.json(), { ok: true });
+      assert.equal((await post('transcribe', { expected: defaults, epoch: epoch1 + 1, seq: 0, final: true, audio: wavBase64 })).status, 409);
+
+      // Client disconnect aborts upstream STT fetch
+      const epoch3 = epoch2 + 1_000;
+      const clientAc = new AbortController();
+      const req3 = post(
+        'transcribe',
+        { expected: defaults, epoch: epoch3, seq: 0, final: true, audio: wavBase64 },
+        { signal: clientAc.signal },
+      ).catch((err) => err);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(signals.length, 3);
+      assert.equal(signals[2].aborted, false);
+      clientAc.abort();
+      await req3;
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(signals[2].aborted, true, 'client disconnect must abort upstream STT');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('aborts superseded brain turns/retries, guards writes/lock ownership, and prevents stale confirmations', async () => {
+    const brainCalls = [];
+    let mode = 'supersede-hang';
+    const mockFetch = async (url, init) => {
+      assert.equal(url, ISLAND_BRAIN_URL);
+      const body = JSON.parse(init.body);
+      const prompt = body.messages.at(-1)?.content ?? '';
+      const entry = { body, signal: init.signal, prompt };
+      brainCalls.push(entry);
+
+      if (mode === 'supersede-hang' && prompt === 'first turn') {
+        return await new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      if (mode === 'retry-abort' && prompt === 'retry me') {
+        return new Response('temporary outage', { status: 500 });
+      }
+      if (mode === 'stale-confirm') {
+        const hasToolMsg = body.messages.some((m) => m.role === 'tool');
+        if (!hasToolMsg) {
+          return Response.json({
+            choices: [{
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [{
+                  id: 'tc-close',
+                  type: 'function',
+                  function: { name: 'close_session', arguments: JSON.stringify({ id: 'work-1' }) },
+                }],
+              },
+            }],
+          });
+        }
+        // Hang on the second round so epoch2 can supersede before the confirmation is spoken
+        return await new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      return Response.json({
+        choices: [{ message: { role: 'assistant', content: `Reply to ${prompt}` } }],
+      });
+    };
+
+    const ctx = await startVoiceTestServer({
+      db: true,
+      api: { closeSession: () => ({ closed: true }) },
+      fetchImpl: mockFetch,
+    });
+    const post = (route, body) => fetch(`${ctx.url}/api/voice/${route}`, {
+      method: 'POST',
+      headers: { 'x-relie-token': ctx.token, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    try {
+      assert.equal((await post('settings', { stt: 'groq', groqKey: 'gsk_brain_race_12345678' })).status, 200);
+      createSession(ctx.db, { id: 'work-1', title: 'Work session', engine: 'claude' });
+
+      // 1. Supersede in-flight brain turn: old turn aborts, never writes DB, never clears new turn's lock
+      const e1 = 1_700_000_000_100_000;
+      const e2 = e1 + 1_000;
+      const p1 = post('message', { expected: defaults, standalone: true, epoch: e1, prompt: 'first turn' });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(brainCalls.length, 1);
+      assert.equal(brainCalls[0].signal.aborted, false);
+
+      assert.equal((await post('interrupt', { expected: defaults, epoch: e2 })).status, 200);
+      const p2 = post('message', { expected: defaults, standalone: true, epoch: e2, prompt: 'second turn' });
+      const [r1, r2] = await Promise.all([p1, p2]);
+      assert.equal(brainCalls[0].signal.aborted, true, 'superseded brain call must receive abort signal');
+      assert.equal(r1.status, 409);
+      assert.equal(r2.status, 200);
+      const body2 = await r2.json();
+      assert.equal(body2.reply, 'Reply to second turn');
+
+      const turnsAfterRace = getTurns(ctx.db, body2.id);
+      assert.equal(turnsAfterRace.length, 2, 'only winning turn exchange may be persisted');
+      assert.equal(turnsAfterRace[0].text, 'second turn');
+
+      // 2. Abort retry backoff on supersession (must not perform second Groq attempt)
+      mode = 'retry-abort';
+      const e3 = e2 + 1_000;
+      const e4 = e3 + 1_000;
+      const callsBeforeRetry = brainCalls.length;
+      const p3 = post('message', { expected: defaults, standalone: true, island: body2.id, epoch: e3, prompt: 'retry me' });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(brainCalls.length, callsBeforeRetry + 1);
+      assert.equal((await post('interrupt', { expected: defaults, epoch: e4 })).status, 200);
+      const r3 = await p3;
+      assert.equal(r3.status, 409);
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(brainCalls.length, callsBeforeRetry + 1, 'aborted retry must never issue second request');
+
+      // 3. Stale confirmation from an aborted turn must never leak into the next turn
+      mode = 'stale-confirm';
+      const e5 = e4 + 1_000;
+      const e6 = e5 + 1_000;
+      const p5 = post('message', { expected: defaults, standalone: true, island: body2.id, epoch: e5, prompt: 'close work session' });
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal((await post('interrupt', { expected: defaults, epoch: e6 })).status, 200);
+      assert.equal((await p5).status, 409);
+
+      mode = 'normal';
+      const r6 = await post('message', { expected: defaults, standalone: true, island: body2.id, epoch: e6, prompt: 'yes' });
+      assert.equal(r6.status, 200);
+      const lastSystemMsgs = brainCalls.at(-1).body.messages
+        .filter((m) => m.role === 'system')
+        .map((m) => m.content)
+        .join('\n');
+      assert.doesNotMatch(lastSystemMsgs, /Waiting for the user's yes or no/i, 'unheard confirmation must not leak');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('ignores punctuation and wake-only transcripts, allows continuation, and cancels on explicit stop', async () => {
+    let brainCalls = 0;
+    const mockFetch = async (url, init) => {
+      if (url === GROQ_TRANSCRIBE_URL) {
+        return Response.json({ text: '...' });
+      }
+      brainCalls += 1;
+      const body = JSON.parse(init.body);
+      const prompt = body.messages.at(-1)?.content ?? '';
+      return Response.json({
+        choices: [{ message: { role: 'assistant', content: `Answered: ${prompt}` } }],
+      });
+    };
+
+    const ctx = await startVoiceTestServer({ db: true, fetchImpl: mockFetch });
+    const post = (route, body) => fetch(`${ctx.url}/api/voice/${route}`, {
+      method: 'POST',
+      headers: { 'x-relie-token': ctx.token, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    try {
+      assert.equal((await post('settings', { stt: 'groq', groqKey: 'gsk_wake_only_12345678' })).status, 200);
+
+      // Punctuation-only STT returns empty text
+      const sttRes = await post('transcribe', { expected: defaults, audio: buildWav().toString('base64') });
+      assert.equal(sttRes.status, 200);
+      assert.deepEqual(await sttRes.json(), { text: '' });
+
+      // Punctuation-only and wake-only (including repeated Hey Relie) never call brain and allow continuation
+      let epoch = 1_700_000_000_200_000;
+      for (const prompt of ['...', '?!', 'Hey Relie', 'Hey, Relie!', 'Hey Relie, hey Relie.', 'Relie', 'Okay Relie']) {
+        epoch += 100;
+        const res = await post('message', { expected: defaults, standalone: true, epoch, prompt });
+        assert.equal(res.status, 200);
+        const data = await res.json();
+        assert.equal(data.reply, '');
+        assert.equal(data.ignored, true);
+        assert.equal(data.continueListening, true);
+      }
+      assert.equal(brainCalls, 0, 'punctuation and wake-only transcripts must never invoke brain');
+
+      // Continuation works seamlessly
+      epoch += 100;
+      const realRes = await post('message', { expected: defaults, standalone: true, epoch, prompt: 'Hey Relie, check my goals' });
+      assert.equal(realRes.status, 200);
+      const realData = await realRes.json();
+      assert.equal(realData.reply, 'Answered: Hey Relie, check my goals');
+      assert.equal(brainCalls, 1);
+
+      // Explicit stop cancels without invoking brain
+      for (const stopPrompt of ['stop', 'Hey Relie, stop', 'never mind']) {
+        epoch += 100;
+        const stopRes = await post('message', { expected: defaults, standalone: true, island: realData.id, epoch, prompt: stopPrompt });
+        assert.equal(stopRes.status, 200);
+        const stopData = await stopRes.json();
+        assert.equal(stopData.reply, '');
+        assert.equal(stopData.cancelled, true);
+        assert.equal(stopData.continueListening, false);
+      }
+      assert.equal(brainCalls, 1, 'explicit stop must never invoke brain');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('supports probe/resume/commit/stop protocol, waitForSpeech gate, wake-only empty final, and probe expiry', async () => {
+    const sttCalls = [];
+    let sttResponse = 'Hey Relie';
+    let hangSttForEpoch = null;
+    const mockFetch = async (url, init) => {
+      assert.equal(url, GROQ_TRANSCRIBE_URL);
+      sttCalls.push({ signal: init.signal });
+      if (hangSttForEpoch) {
+        hangSttForEpoch = null;
+        return await new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      return Response.json({ text: sttResponse });
+    };
+
+    let gateEnteredResolve = null;
+    let waitForSpeechObservations = [];
+    let holdBrainUntil = null;
+    const stubAnswerIsland = async ({ prompt, signal, waitForSpeech }) => {
+      assert.equal(typeof waitForSpeech, 'function', 'answerIsland must receive waitForSpeech async function');
+      if (holdBrainUntil) {
+        const ready = holdBrainUntil;
+        holdBrainUntil = null;
+        await ready;
+      }
+      if (gateEnteredResolve) {
+        const notify = gateEnteredResolve;
+        gateEnteredResolve = null;
+        notify();
+      }
+      await waitForSpeech();
+      waitForSpeechObservations.push({ prompt, abortedAfterWait: signal.aborted });
+      if (signal.aborted) {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      return { text: `Done: ${prompt}`, metrics: { model: 'stub', toolRounds: 0, tools: [] } };
+    };
+
+    const ctx = await startVoiceTestServer({
+      db: true,
+      fetchImpl: mockFetch,
+      probeTtlMs: 120,
+      answerIsland: stubAnswerIsland,
+    });
+    const post = (route, body) => fetch(`${ctx.url}/api/voice/${route}`, {
+      method: 'POST',
+      headers: { 'x-relie-token': ctx.token, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const wavBase64 = buildWav({ durationMs: 100 }).toString('base64');
+
+    try {
+      assert.equal((await post('settings', { stt: 'groq', groqKey: 'gsk_probe_proto_12345678' })).status, 200);
+
+      // Invalid interrupt mode rejected with 400
+      assert.equal((await post('interrupt', { expected: defaults, epoch: 100, mode: 'bogus' })).status, 400);
+
+      // 1. Probe pauses old run without aborting; newer probe replaces old probe; wake-only final -> {text:''}; resume releases old run
+      const e1 = 1_700_000_001_000_000;
+      const p1 = e1 + 100;
+      const p2 = e1 + 200;
+
+      let releaseHold1;
+      holdBrainUntil = new Promise((r) => { releaseHold1 = r; });
+      const entered1 = new Promise((r) => { gateEnteredResolve = r; });
+
+      const msg1 = post('message', { expected: defaults, standalone: true, epoch: e1, prompt: 'long task 1' });
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Start probe p1 on VAD start (pauses waitForSpeech, does not abort e1)
+      assert.equal((await post('interrupt', { expected: defaults, epoch: p1, mode: 'probe' })).status, 200);
+      releaseHold1();
+      await entered1;
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(waitForSpeechObservations.length, 0, 'old run must remain paused at waitForSpeech while probing');
+
+      // Start tentative STT on p1 that hangs, then replace with newer probe p2
+      hangSttForEpoch = p1;
+      const staleProbeStt = post('transcribe', {
+        expected: defaults, epoch: p1, seq: 0, final: true, tentative: true, audio: wavBase64,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(sttCalls.at(-1).signal.aborted, false);
+
+      assert.equal((await post('interrupt', { expected: defaults, epoch: p2, mode: 'probe' })).status, 200);
+      assert.equal((await staleProbeStt).status, 409, 'newer probe must replace and abort old probe STT');
+      assert.equal(sttCalls.at(-1).signal.aborted, true);
+      assert.equal(waitForSpeechObservations.length, 0, 'old run must remain paused across probe replacement');
+
+      // Delayed resume for old probe p1 must NOT release active probe p2
+      assert.equal((await post('interrupt', { expected: defaults, epoch: p1, mode: 'resume' })).status, 200);
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(waitForSpeechObservations.length, 0, 'stale resume must not release newer probe');
+
+      // Probe p2 final wake-only transcript returns {text:''} without aborting e1
+      sttResponse = 'Hey, Relie!';
+      const p2Res = await post('transcribe', {
+        expected: defaults, epoch: p2, seq: 0, final: true, tentative: true, audio: wavBase64,
+      });
+      assert.equal(p2Res.status, 200);
+      assert.deepEqual(await p2Res.json(), { text: '' });
+
+      // Resume p2 releases old run cleanly (not aborted)
+      assert.equal((await post('interrupt', { expected: defaults, epoch: p2, mode: 'resume' })).status, 200);
+      const r1 = await msg1;
+      assert.equal(r1.status, 200);
+      const d1 = await r1.json();
+      assert.equal(d1.reply, 'Done: long task 1');
+      assert.deepEqual(waitForSpeechObservations.at(-1), { prompt: 'long task 1', abortedAfterWait: false });
+
+      // 2. Bounded probe expiry releases paused run without deadlock
+      const e2 = e1 + 1_000;
+      const p3 = e2 + 100;
+      let releaseHold2;
+      holdBrainUntil = new Promise((r) => { releaseHold2 = r; });
+      const entered2 = new Promise((r) => { gateEnteredResolve = r; });
+
+      const msg2 = post('message', { expected: defaults, standalone: true, island: d1.id, epoch: e2, prompt: 'expiry task' });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal((await post('interrupt', { expected: defaults, epoch: p3, mode: 'probe' })).status, 200);
+      releaseHold2();
+      await entered2;
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(waitForSpeechObservations.length, 1, 'paused before probeTtlMs expiry');
+
+      // Wait for bounded expiry (probeTtlMs = 120ms)
+      const r2 = await msg2;
+      assert.equal(r2.status, 200);
+      assert.equal((await r2.json()).reply, 'Done: expiry task');
+      assert.deepEqual(waitForSpeechObservations.at(-1), { prompt: 'expiry task', abortedAfterWait: false });
+
+      // 3. Commit aborts old run BEFORE releasing waitForSpeech
+      const e3 = e2 + 1_000;
+      const p4 = e3 + 100;
+      let releaseHold3;
+      holdBrainUntil = new Promise((r) => { releaseHold3 = r; });
+      const entered3 = new Promise((r) => { gateEnteredResolve = r; });
+
+      const msg3 = post('message', { expected: defaults, standalone: true, island: d1.id, epoch: e3, prompt: 'commit-abort task' });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal((await post('interrupt', { expected: defaults, epoch: p4, mode: 'probe' })).status, 200);
+      releaseHold3();
+      await entered3;
+      await new Promise((r) => setTimeout(r, 25));
+
+      assert.equal((await post('interrupt', { expected: defaults, epoch: p4, mode: 'commit' })).status, 200);
+      const r3 = await msg3;
+      assert.equal(r3.status, 409);
+      assert.deepEqual(waitForSpeechObservations.at(-1), { prompt: 'commit-abort task', abortedAfterWait: true });
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('allows transient final STT retry and enforces bounded final transcript cache', async () => {
+    let sttAttempts = 0;
+    let failNext = true;
+    const mockFetch = async (url) => {
+      assert.equal(url, GROQ_TRANSCRIBE_URL);
+      sttAttempts += 1;
+      if (failNext) {
+        failNext = false;
+        return new Response('temporary upstream error', { status: 503 });
+      }
+      return Response.json({ text: `transcribed-${sttAttempts}` });
+    };
+
+    const ctx = await startVoiceTestServer({ fetchImpl: mockFetch, maxFinalCache: 2 });
+    const post = (route, body) => fetch(`${ctx.url}/api/voice/${route}`, {
+      method: 'POST',
+      headers: { 'x-relie-token': ctx.token, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    try {
+      assert.equal((await post('settings', { stt: 'groq', groqKey: 'gsk_retry_cache_12345678' })).status, 200);
+
+      const c0 = buildWav({ durationMs: 100, fillByte: 0x41 }).toString('base64');
+      const c1 = buildWav({ durationMs: 100, fillByte: 0x42 }).toString('base64');
+      const e1 = 1_700_000_002_000_000;
+
+      assert.equal((await post('transcribe', { expected: defaults, epoch: e1, seq: 0, final: false, audio: c0 })).status, 200);
+      // First final attempt fails transiently (502/503) — stream must remain retryable
+      const failRes = await post('transcribe', { expected: defaults, epoch: e1, seq: 1, final: true, audio: c1 });
+      assert.equal(failRes.status, 502);
+      assert.equal(sttAttempts, 1);
+
+      // Conflicting final retry is rejected with 409
+      assert.equal((await post('transcribe', { expected: defaults, epoch: e1, seq: 1, final: true, audio: c0 })).status, 409);
+
+      // Identical final retry succeeds without re-uploading chunk 0
+      const okRes = await post('transcribe', { expected: defaults, epoch: e1, seq: 1, final: true, audio: c1 });
+      assert.equal(okRes.status, 200);
+      assert.deepEqual(await okRes.json(), { text: 'transcribed-2' });
+      assert.equal(sttAttempts, 2);
+
+      // Identical replay after success hits final transcript cache
+      const cachedRes = await post('transcribe', { expected: defaults, epoch: e1, seq: 1, final: true, audio: c1 });
+      assert.equal(cachedRes.status, 200);
+      assert.deepEqual(await cachedRes.json(), { text: 'transcribed-2' });
+      assert.equal(sttAttempts, 2);
+
+      // Bounded cache (maxFinalCache: 2) accepts newer epochs without unbounded growth
+      const e2 = e1 + 100;
+      const e3 = e1 + 200;
+      assert.equal((await post('transcribe', { expected: defaults, epoch: e2, seq: 0, final: true, audio: c0 })).status, 200);
+      assert.equal((await post('transcribe', { expected: defaults, epoch: e3, seq: 0, final: true, audio: c0 })).status, 200);
+      assert.equal((await post('transcribe', { expected: defaults, epoch: e3, seq: 0, final: true, audio: c0 })).status, 200);
+      assert.equal(sttAttempts, 4, 'latest epoch remains cached');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('preserves system-authored audit on abort after tools and clears confirmations on stop only', async () => {
+    let seenWaiting = [];
+    let toolRunDone = null;
+    const stubAnswerIsland = async ({ prompt, confirmations, acted, signal }) => {
+      seenWaiting.push(confirmations.list().map((w) => w.summary));
+      if (prompt === 'propose close') {
+        confirmations.propose('close_session', { id: 'w1' }, 't1', 'close work session');
+        return { text: 'Should I close work session?', metrics: { model: 'stub', toolRounds: 1, tools: [] } };
+      }
+      if (prompt === 'act then abort') {
+        acted.push('created goal Alpha');
+        if (toolRunDone) toolRunDone();
+        await new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          }, { once: true });
+        });
+      }
+      return { text: `Handled: ${prompt}`, metrics: { model: 'stub', toolRounds: 0, tools: [] } };
+    };
+
+    const ctx = await startVoiceTestServer({
+      db: true,
+      api: { getActivity: async () => null },
+      answerIsland: stubAnswerIsland,
+    });
+    const post = (route, body) => fetch(`${ctx.url}/api/voice/${route}`, {
+      method: 'POST',
+      headers: { 'x-relie-token': ctx.token, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    try {
+      assert.equal((await post('settings', { stt: 'groq', groqKey: 'gsk_audit_confirm_12345678' })).status, 200);
+
+      // 1. Propose a confirmation, then verify probe/resume/commit do NOT clear it
+      const e1 = 1_700_000_003_000_000;
+      const r1 = await post('message', { expected: defaults, standalone: true, epoch: e1, prompt: 'propose close' });
+      assert.equal(r1.status, 200);
+      const { id: islandId } = await r1.json();
+
+      assert.equal((await post('interrupt', { expected: defaults, epoch: e1 + 50, mode: 'probe' })).status, 200);
+      assert.equal((await post('interrupt', { expected: defaults, epoch: e1 + 50, mode: 'resume' })).status, 200);
+      assert.equal((await post('interrupt', { expected: defaults, epoch: e1 + 100, mode: 'commit' })).status, 200);
+
+      const r2 = await post('message', { expected: defaults, standalone: true, island: islandId, epoch: e1 + 100, prompt: 'yes' });
+      assert.equal(r2.status, 200);
+      assert.deepEqual(seenWaiting.at(-1), ['close work session'], 'commit must NOT clear pending confirmations');
+
+      // 2. Propose again, then verify mode='stop' DOES clear confirmations
+      const e3 = e1 + 200;
+      assert.equal((await post('message', { expected: defaults, standalone: true, island: islandId, epoch: e3, prompt: 'propose close' })).status, 200);
+      assert.equal((await post('interrupt', { expected: defaults, epoch: e3 + 100, mode: 'stop' })).status, 200);
+      assert.equal((await post('message', { expected: defaults, standalone: true, island: islandId, epoch: e3 + 200, prompt: 'yes' })).status, 200);
+      assert.deepEqual(seenWaiting.at(-1), [], 'stop MUST clear pending confirmations');
+
+      // 3. Abort after tool acted preserves audit turn with author='system' (no stale poll speech)
+      const e4 = e3 + 300;
+      const toolRan = new Promise((r) => { toolRunDone = r; });
+      const pAct = post('message', { expected: defaults, standalone: true, island: islandId, epoch: e4, prompt: 'act then abort' });
+      await toolRan;
+      assert.equal((await post('interrupt', { expected: defaults, epoch: e4 + 100, mode: 'commit' })).status, 200);
+      assert.equal((await pAct).status, 409);
+
+      const sessionRes = await fetch(`${ctx.url}/api/sessions/${islandId}`, {
+        headers: { 'x-relie-token': ctx.token },
+      });
+      assert.equal(sessionRes.status, 200);
+      const sessionData = await sessionRes.json();
+      const auditTurn = sessionData.turns.at(-1);
+      assert.equal(auditTurn.role, 'assistant');
+      assert.equal(auditTurn.author, 'system', 'audit turn must be system-authored so poller does not speak it');
+      assert.match(auditTurn.text, /already ran: created goal Alpha/);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('returns pollReply:true for agent-backed standalone, stops only owned superseded agent, and cleans orphans', async () => {
+    const stopped = [];
+    const closed = [];
+    const sent = [];
+    let createCount = 0;
+    let resolveSlowCreate = null;
+
+    let ctx;
+    const api = {
+      async createSession(opts) {
+        createCount += 1;
+        const id = `agent-standalone-${createCount}`;
+        if (createCount === 2) {
+          await new Promise((r) => { resolveSlowCreate = r; });
+        }
+        createSession(ctx.db, { id, title: 'Island Agent', engine: 'claude' });
+        return { id, status: 'running', echoPrompt: opts.prompt.slice(-10) };
+      },
+      async sendMessage(id, prompt, opts) {
+        sent.push({ id, prompt, opts });
+        return { id, queued: false, replyPreview: 'ack' };
+      },
+      async stopSession(id) {
+        stopped.push(id);
+        return { ok: true };
+      },
+      async closeSession(id) {
+        closed.push(id);
+        return { ok: true };
+      },
+    };
+
+    ctx = await startVoiceTestServer({ db: true, api });
+    const post = (route, body) => fetch(`${ctx.url}/api/voice/${route}`, {
+      method: 'POST',
+      headers: { 'x-relie-token': ctx.token, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    try {
+      // No Groq key configured -> agent-backed standalone path
+      const e1 = 1_700_000_004_000_000;
+      const r1 = await post('message', { expected: defaults, standalone: true, epoch: e1, prompt: 'start agent task' });
+      assert.equal(r1.status, 200);
+      const d1 = await r1.json();
+      assert.equal(d1.id, 'agent-standalone-1');
+      assert.equal(d1.pollReply, true);
+      assert.equal(d1.status, 'running', 'agent reply fields must be preserved');
+
+      // Probe must NOT stop the owned standalone agent
+      assert.equal((await post('interrupt', { expected: defaults, epoch: e1 + 50, mode: 'probe' })).status, 200);
+      assert.deepEqual(stopped, []);
+
+      // Commit with newer epoch stops ONLY the owned superseded standalone agent
+      assert.equal((await post('interrupt', { expected: defaults, epoch: e1 + 100, mode: 'commit' })).status, 200);
+      assert.deepEqual(stopped, ['agent-standalone-1']);
+
+      // Follow-up message to existing standalone agent returns pollReply:true and preserves reply fields
+      const r2 = await post('message', { expected: defaults, standalone: true, island: 'agent-standalone-1', epoch: e1 + 100, prompt: 'follow up' });
+      assert.equal(r2.status, 200);
+      const d2 = await r2.json();
+      assert.equal(d2.id, 'agent-standalone-1');
+      assert.equal(d2.pollReply, true);
+      assert.equal(d2.replyPreview, 'ack');
+
+      // Stop mode stops owned standalone agent
+      assert.equal((await post('interrupt', { expected: defaults, epoch: e1 + 200, mode: 'stop' })).status, 200);
+      assert.deepEqual(stopped, ['agent-standalone-1', 'agent-standalone-1']);
+
+      // Bound session interrupt must NEVER stop bound session
+      const bound = { ...defaults, sessionId: 'user-bound-session' };
+      assert.equal((await post('settings', { sessionId: 'user-bound-session' })).status, 200);
+      assert.equal((await post('interrupt', { expected: bound, epoch: e1 + 300, mode: 'stop' })).status, 200);
+      assert.deepEqual(stopped, ['agent-standalone-1', 'agent-standalone-1']);
+
+      // Orphan cleanup when slow createSession resolves AFTER supersession
+      assert.equal((await post('settings', { sessionId: '' })).status, 200);
+      // Mark agent-standalone-1 closed in DB so standalone starts a fresh session
+      ctx.db.prepare("UPDATE sessions SET status = 'closed' WHERE id = 'agent-standalone-1'").run();
+
+      const eOrphan = e1 + 400;
+      const pSlow = post('message', { expected: defaults, standalone: true, epoch: eOrphan, prompt: 'slow start' });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(resolveSlowCreate, 'second createSession must be in flight');
+
+      assert.equal((await post('interrupt', { expected: defaults, epoch: eOrphan + 100, mode: 'commit' })).status, 200);
+      resolveSlowCreate();
+      const orphanRes = await pSlow;
+      assert.equal(orphanRes.status, 409);
+      assert.ok(stopped.includes('agent-standalone-2'), 'orphan agent must be stopped');
+      assert.ok(closed.includes('agent-standalone-2'), 'orphan agent must be closed');
     } finally {
       await ctx.close();
     }

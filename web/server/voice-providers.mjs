@@ -21,10 +21,11 @@ const SILENCE_HALLUCINATIONS = new Set([
   'bye', 'okay', 'so', 'uh', 'um', 'hmm',
 ]);
 
-/** Empties a transcript that is only a known silence hallucination. */
+/** Empties a transcript that is punctuation-only or a known silence hallucination. */
 export function dropSilenceHallucination(text) {
   const key = String(text ?? '').toLowerCase().replace(/[^\p{L}\p{N}' ]+/gu, ' ').replace(/\s+/g, ' ').trim();
-  return SILENCE_HALLUCINATIONS.has(key) ? '' : String(text ?? '');
+  if (!key || SILENCE_HALLUCINATIONS.has(key)) return '';
+  return String(text ?? '');
 }
 export const GROQ_TTS_ENGLISH_MODEL = 'canopylabs/orpheus-v1-english';
 export const GROQ_TTS_ARABIC_MODEL = 'canopylabs/orpheus-arabic-saudi';
@@ -95,16 +96,42 @@ function normalizeAudioMime(contentTypeHeader, fallback = 'audio/wav') {
   return fallback;
 }
 
-async function fetchWithTimeout(fetchImpl, url, init, { timeoutMs, secrets, providerLabel }, consume) {
+async function fetchWithTimeout(fetchImpl, url, init, { timeoutMs, secrets, providerLabel, signal }, consume) {
   const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_PROVIDER_TIMEOUT_MS;
+  const cancelledError = () => {
+    const err = httpError(499, `${providerLabel} request cancelled`);
+    err.name = 'AbortError';
+    err.aborted = true;
+    return err;
+  };
+  if (signal?.aborted) {
+    throw cancelledError();
+  }
+
   const controller = new AbortController();
   let timer;
+  let timedOut = false;
+  let cancelled = false;
+  let onExternalAbort = null;
+
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => {
+      timedOut = true;
       controller.abort();
       reject(httpError(504, providerLabel + ' request timed out'));
     }, effectiveTimeout);
   });
+
+  const externalAbort = signal
+    ? new Promise((_, reject) => {
+        onExternalAbort = () => {
+          cancelled = true;
+          controller.abort(signal.reason);
+          reject(cancelledError());
+        };
+        signal.addEventListener('abort', onExternalAbort, { once: true });
+      })
+    : null;
 
   async function request() {
     const response = await fetchImpl(url, {
@@ -118,16 +145,23 @@ async function fetchWithTimeout(fetchImpl, url, init, { timeoutMs, secrets, prov
 
   try {
     // Some transports ignore abort, including during body reads.
-    return await Promise.race([request(), deadline]);
+    const racers = externalAbort ? [request(), deadline, externalAbort] : [request(), deadline];
+    return await Promise.race(racers);
   } catch (err) {
-    if (controller.signal.aborted || err?.name === 'AbortError') {
+    if (cancelled || signal?.aborted) {
+      throw cancelledError();
+    }
+    if (timedOut) {
       throw httpError(504, `${providerLabel} request timed out`);
     }
-    if (err?.status === 429 || err?.status === 504) throw err;
+    if (Number.isInteger(err?.status)) throw err;
     const detail = sanitizeErrorSnippet(err?.message || 'network error', secrets);
     throw httpError(502, `${providerLabel} request failed: ${detail}`);
   } finally {
     clearTimeout(timer);
+    if (signal && onExternalAbort) {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
@@ -248,6 +282,7 @@ export async function transcribeWithGroq({
   fetchImpl = fetch,
   timeoutMs = DEFAULT_PROVIDER_TIMEOUT_MS,
   language = '',
+  signal,
 } = {}) {
   const form = new FormData();
   form.append('file', new Blob([audioBuffer], { type: 'audio/wav' }), 'audio.wav');
@@ -270,7 +305,7 @@ export async function transcribeWithGroq({
       },
       body: form,
     },
-    { timeoutMs, secrets: [apiKey], providerLabel: 'Groq STT' },
+    { timeoutMs, secrets: [apiKey], providerLabel: 'Groq STT', signal },
     parseJsonResponse,
   );
   if (typeof data?.text !== 'string') {
@@ -287,6 +322,7 @@ export async function transcribeWithDeepSeek({
   apiKey,
   fetchImpl = fetch,
   timeoutMs = DEFAULT_PROVIDER_TIMEOUT_MS,
+  signal,
 } = {}) {
   const form = new FormData();
   form.append('file', new Blob([audioBuffer], { type: 'audio/wav' }), 'audio.wav');
@@ -302,7 +338,7 @@ export async function transcribeWithDeepSeek({
       },
       body: form,
     },
-    { timeoutMs, secrets: [apiKey], providerLabel: 'DeepSeek ASR' },
+    { timeoutMs, secrets: [apiKey], providerLabel: 'DeepSeek ASR', signal },
     parseJsonResponse,
   );
   if (typeof data?.text !== 'string') {
@@ -320,6 +356,7 @@ export async function speakWithGroq({
   apiKey,
   fetchImpl = fetch,
   timeoutMs = DEFAULT_PROVIDER_TIMEOUT_MS,
+  signal,
 } = {}) {
   if (text.length > MAX_GROQ_TTS_CHARS) {
     throw httpError(400, `Groq Orpheus supports at most ${MAX_GROQ_TTS_CHARS} characters per request`);
@@ -346,7 +383,7 @@ export async function speakWithGroq({
         response_format: 'wav',
       }),
     },
-    { timeoutMs, secrets: [apiKey], providerLabel: 'Groq TTS' },
+    { timeoutMs, secrets: [apiKey], providerLabel: 'Groq TTS', signal },
     parseAudioResponse,
   );
   if (audioBytes.includes(apiKey)) throw httpError(502, 'Groq TTS returned invalid audio');
@@ -368,6 +405,7 @@ export async function speakWithDeepSeek({
   apiKey,
   fetchImpl = fetch,
   timeoutMs = DEFAULT_PROVIDER_TIMEOUT_MS,
+  signal,
 } = {}) {
   let billedChars = 0;
   for (const point of text) {
@@ -395,7 +433,7 @@ export async function speakWithDeepSeek({
         format: 'wav',
       }),
     },
-    { timeoutMs, secrets: [apiKey], providerLabel: 'DeepSeek TTS' },
+    { timeoutMs, secrets: [apiKey], providerLabel: 'DeepSeek TTS', signal },
     parseAudioResponse,
   );
   if (audioBytes.includes(apiKey)) throw httpError(502, 'DeepSeek TTS returned invalid audio');
