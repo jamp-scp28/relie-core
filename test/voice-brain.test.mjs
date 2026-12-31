@@ -8,7 +8,18 @@ import { DatabaseSync } from 'node:sqlite';
 import { SCHEMA_SQL, SCHEMA_VERSION } from '../src/infra/db/schema.mjs';
 import { addTurn, createSession, getSession, getTurns } from '../src/infra/db/sessions.mjs';
 import { updateVoiceSettings, VOICE_ROUTES } from '../web/server/voice.mjs';
-import { ISLAND_BRAIN_MODEL, ISLAND_BRAIN_MODELS, ISLAND_BRAIN_URL, MAX_TOOL_ROUNDS, answerIsland, brainTools, resetBrainModelCooldowns } from '../web/server/voice-brain.mjs';
+import {
+  ISLAND_BRAIN_MODEL,
+  ISLAND_BRAIN_MODELS,
+  ISLAND_BRAIN_URL,
+  MAX_TOOL_ROUNDS,
+  answerIsland,
+  brainTools,
+  isCorrectionPrompt,
+  isIncompleteTranscript,
+  isReferentialCorrectionPrompt,
+  resetBrainModelCooldowns,
+} from '../web/server/voice-brain.mjs';
 
 const KEY = 'gsk_test_secret_key_1234567890';
 const handleMessage = VOICE_ROUTES.find(([method, path]) => method === 'POST' && path === '/api/voice/message')[2];
@@ -271,6 +282,332 @@ describe('answerIsland', () => {
     const pureCore = brainTools('list my goals for this project');
     assert.ok(pureCore.some((t) => t.function.name === 'list_goals'));
     assert.ok(pureCore.every((t) => !t.function.name.startsWith('win_')));
+  });
+
+  it('aborts immediately before tool dispatch and after awaits even when fetch or tools ignore abort', async () => {
+    const { dir, db } = setup();
+    try {
+      // 1. Pre-aborted signal never calls Groq.
+      const pre = new AbortController();
+      pre.abort();
+      let fetchCalls = 0;
+      await assert.rejects(
+        answerIsland({
+          db, api: {}, groqKey: KEY, prompt: 'list goals', signal: pre.signal,
+          fetchImpl: async () => { fetchCalls += 1; return chat({ role: 'assistant', content: 'hi' }); },
+        }),
+        (err) => err.aborted === true && err.name === 'AbortError',
+      );
+      assert.equal(fetchCalls, 0);
+
+      // 2. Abort during fetch (where fetch ignores abort and still returns a tool call) must NOT dispatch tools.
+      const midFetch = new AbortController();
+      const created = [];
+      const api = { createSession: async (o) => { created.push(o); return { id: 's1' }; } };
+      await assert.rejects(
+        answerIsland({
+          db, api, groqKey: KEY, prompt: 'create a goal', signal: midFetch.signal,
+          fetchImpl: async () => {
+            midFetch.abort();
+            return chat({ role: 'assistant', content: null, tool_calls: [toolCall('create_goal', { title: 'Should not run' })] });
+          },
+        }),
+        (err) => err.aborted === true && err.name === 'AbortError',
+      );
+      assert.equal(created.length, 0, 'tool must not dispatch after abort');
+
+      // 3. Abort during first tool call (which ignores abort) stops second tool call and next round,
+      // while retaining the completed first tool in `acted`.
+      const midTool = new AbortController();
+      const sent = [];
+      const acted = [];
+      let roundCalls = 0;
+      createSession(db, { id: 'sess-a', title: 'A', engine: 'claude' });
+      createSession(db, { id: 'sess-b', title: 'B', engine: 'claude' });
+      const apiMulti = {
+        sendMessage: async (id, text) => {
+          sent.push([id, text]);
+          midTool.abort();
+          return { ok: true };
+        },
+      };
+      await assert.rejects(
+        answerIsland({
+          db, api: apiMulti, groqKey: KEY, prompt: 'message both', signal: midTool.signal, acted,
+          fetchImpl: async () => {
+            roundCalls += 1;
+            return chat({
+              role: 'assistant',
+              content: null,
+              tool_calls: [
+                toolCall('send_to_session', { id: 'sess-a', prompt: 'first' }, 'tc_1'),
+                toolCall('send_to_session', { id: 'sess-b', prompt: 'second' }, 'tc_2'),
+              ],
+            });
+          },
+        }),
+        (err) => err.aborted === true && err.name === 'AbortError',
+      );
+      assert.deepEqual(sent, [['sess-a', 'first']], 'second tool call must not dispatch after abort');
+      assert.deepEqual(acted, ['send_to_session'], 'completed tool effect must be retained in acted even on abort');
+      assert.equal(roundCalls, 1, 'must not start another LLM round after abort');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('pauses tool dispatch and nested side effects on waitForSpeech and rechecks abort signal', async () => {
+    const { dir, db } = setup();
+    try {
+      // 1. Speech probe pauses tool dispatch; when probe clears without abort, tool runs normally.
+      let releaseProbe;
+      let probeActive = new Promise((resolve) => { releaseProbe = resolve; });
+      let dispatched = false;
+      const api = {
+        createSession: async () => {
+          dispatched = true;
+          return { id: 's-after-probe' };
+        },
+      };
+      const groq1 = fakeGroq([
+        { role: 'assistant', content: null, tool_calls: [toolCall('create_goal', { title: 'After Probe' })] },
+        { role: 'assistant', content: 'Created.' },
+      ]);
+      const acted1 = [];
+      const pending = answerIsland({
+        db, api, groqKey: KEY, prompt: 'create a goal called After Probe',
+        fetchImpl: groq1.fetchImpl, acted: acted1,
+        waitForSpeech: () => probeActive,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(dispatched, false, 'tool must pause while waitForSpeech is pending');
+      releaseProbe();
+      const out1 = await pending;
+      assert.equal(out1.text, 'Created.');
+      assert.equal(dispatched, true);
+      assert.deepEqual(acted1, ['create_goal']);
+
+      // 2. Abort during waitForSpeech (even if waitForSpeech resolves) blocks dispatch and leaves acted empty.
+      const abortCtrl = new AbortController();
+      let releaseProbe2;
+      const probe2 = new Promise((resolve) => { releaseProbe2 = resolve; });
+      const created2 = [];
+      const acted2 = [];
+      const groq2 = fakeGroq([
+        { role: 'assistant', content: null, tool_calls: [toolCall('create_goal', { title: 'Never Run' })] },
+      ]);
+      const pending2 = answerIsland({
+        db,
+        api: { createSession: async (o) => { created2.push(o); return { id: 's2' }; } },
+        groqKey: KEY,
+        prompt: 'create a goal called Never Run',
+        fetchImpl: groq2.fetchImpl,
+        signal: abortCtrl.signal,
+        acted: acted2,
+        waitForSpeech: () => probe2,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      abortCtrl.abort();
+      releaseProbe2();
+      await assert.rejects(pending2, (err) => err.aborted === true && err.name === 'AbortError');
+      assert.equal(created2.length, 0);
+      assert.deepEqual(acted2, []);
+
+      // 3. waitForSpeech is passed into hands so nested side effects (win_click after get_window) pause and abort cleanly.
+      const nestedCtrl = new AbortController();
+      let nestedGate = Promise.resolve();
+      let releaseNestedGate;
+      const hostCalls = [];
+      const acted3 = [];
+      const windowsHost = {
+        async request(method, params) {
+          hostCalls.push(method);
+          if (method === 'get_window') {
+            nestedGate = new Promise((resolve) => { releaseNestedGate = resolve; });
+            return { id: params.window.id, app: 'notepad.exe', title: 'Notes', minimized: false, bounds: { x: 0, y: 0, width: 1000, height: 800 } };
+          }
+          return { ok: true };
+        },
+      };
+      const groq3 = fakeGroq([
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [toolCall('win_click', {
+            windowId: 10, x: 100, y: 100,
+            screenshotWidth: 500, screenshotHeight: 400, frameWidth: 1000, frameHeight: 800,
+          })],
+        },
+      ]);
+      const pending3 = answerIsland({
+        db, api: {}, groqKey: KEY, prompt: 'click the button in Notepad',
+        fetchImpl: groq3.fetchImpl,
+        signal: nestedCtrl.signal,
+        windowsHost,
+        acted: acted3,
+        waitForSpeech: () => nestedGate,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.deepEqual(hostCalls, ['get_window'], 'nested click must pause on waitForSpeech after get_window');
+      nestedCtrl.abort();
+      releaseNestedGate();
+      await assert.rejects(pending3, (err) => err.aborted === true && err.name === 'AbortError');
+      assert.deepEqual(hostCalls, ['get_window'], 'click must not dispatch after abort during nested waitForSpeech');
+      assert.deepEqual(acted3, []);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('avoids stale history replay on corrections, incomplete transcripts, and failed turns', async () => {
+    const { dir, db } = setup();
+    try {
+      // Classifier checks
+      assert.equal(isCorrectionPrompt('no, wait, take a screenshot of Chrome'), true);
+      assert.equal(isCorrectionPrompt('actually, list my goals'), true);
+      assert.equal(isCorrectionPrompt('olvida eso, abre la calculadora'), true);
+      assert.equal(isCorrectionPrompt('no, the other one'), true);
+      assert.equal(isCorrectionPrompt('and now?'), false);
+
+      assert.equal(isReferentialCorrectionPrompt('no, the other one'), true);
+      assert.equal(isReferentialCorrectionPrompt('no, not that one'), true);
+      assert.equal(isReferentialCorrectionPrompt('actually, the second one'), true);
+      assert.equal(isReferentialCorrectionPrompt('no, el otro'), true);
+      assert.equal(isReferentialCorrectionPrompt('no, wait, take a screenshot of Chrome'), false);
+      assert.equal(isReferentialCorrectionPrompt('actually, list my goals'), false);
+
+      // Valid unpunctuated spoken prompts must NOT be rejected as incomplete
+      for (const complete of [
+        'close that',
+        'turn autopilot on',
+        'what are you working on',
+        'open that',
+        'switch it on',
+        'who are you talking to',
+        'Hey Relie, close that',
+        'Hey Relie, turn autopilot on',
+        'Hey Relie, what are you working on',
+        'and now?',
+        'list my goals',
+        'no, the other one',
+      ]) {
+        assert.equal(isIncompleteTranscript(complete), false, `should accept complete prompt: ${complete}`);
+      }
+
+      // Genuinely incomplete fragments and wake-only utterances MUST be guarded
+      for (const incompletePrompt of [
+        'open the...',
+        'open the',
+        'can you',
+        'um',
+        'abre la',
+        'send a message to',
+        'create a goal for',
+        'tell me about',
+        'focus on',
+        'Relie',
+        'Hey Relie',
+        'hey, relie!',
+        'Oye Relie',
+        'Hey Riley',
+        'Hey Relie, open the',
+        'Hey Relie, um',
+      ]) {
+        assert.equal(isIncompleteTranscript(incompletePrompt), true, `should reject incomplete/wake-only: ${incompletePrompt}`);
+      }
+
+      const staleHistory = [
+        { role: 'user', content: 'create a goal called Old Task' },
+        { role: 'assistant', content: 'Created Old Task.' },
+      ];
+
+      // 1. Non-referential correction drops stale history and routes tools to the new intent only.
+      const groqCorr = fakeGroq([{ role: 'assistant', content: 'Checking Chrome.' }]);
+      await answerIsland({
+        db, api: {}, groqKey: KEY, history: staleHistory,
+        prompt: 'no, wait, take a screenshot of Chrome',
+        fetchImpl: groqCorr.fetchImpl,
+      });
+      assert.deepEqual(
+        groqCorr.requests[0].messages.slice(1).map((m) => [m.role, m.content]),
+        [['user', 'no, wait, take a screenshot of Chrome']],
+      );
+      assert.ok(groqCorr.requests[0].tools.every((t) => t.function.name.startsWith('win_')));
+
+      // 1b. Referential correction ("no, the other one") preserves background context in a system note
+      // without passing raw prior user turns that could cause stale action replay.
+      const refHistory = [
+        { role: 'user', content: 'create a goal called Old Task and focus Goal A' },
+        { role: 'assistant', content: 'Created Old Task and focused Goal A. You also have Goal B.' },
+      ];
+      const groqRef = fakeGroq([{ role: 'assistant', content: 'Focusing Goal B.' }]);
+      await answerIsland({
+        db, api: {}, groqKey: KEY, history: refHistory,
+        prompt: 'no, the other one',
+        fetchImpl: groqRef.fetchImpl,
+      });
+      const refMsgs = groqRef.requests[0].messages;
+      assert.deepEqual(
+        refMsgs.filter((m) => m.role === 'user').map((m) => m.content),
+        ['no, the other one'],
+        'must not include stale prior user turns as live conversation messages',
+      );
+      const refSystem = refMsgs.find((m) => m.role === 'system' && /referential correction/i.test(m.content));
+      assert.ok(refSystem, 'must include referential correction background note');
+      assert.match(refSystem.content, /Goal B/);
+      assert.match(refSystem.content, /NEVER replay/i);
+      assert.ok(Array.isArray(groqRef.requests[0].tools) && groqRef.requests[0].tools.length > 0);
+
+      // 1c. Unpunctuated valid prompts keep tools enabled in answerIsland; wake-only drops history and tools.
+      for (const validSpoken of ['close that', 'turn autopilot on', 'what are you working on']) {
+        const groqValid = fakeGroq([{ role: 'assistant', content: 'On it.' }]);
+        await answerIsland({ db, api: {}, groqKey: KEY, prompt: validSpoken, fetchImpl: groqValid.fetchImpl });
+        assert.ok(Array.isArray(groqValid.requests[0].tools) && groqValid.requests[0].tools.length > 0, `tools should stay enabled for: ${validSpoken}`);
+      }
+      const groqWake = fakeGroq([{ role: 'assistant', content: 'Yes? How can I help?' }]);
+      await answerIsland({ db, api: {}, groqKey: KEY, history: staleHistory, prompt: 'Hey Relie', fetchImpl: groqWake.fetchImpl });
+      assert.equal(groqWake.requests[0].tools, undefined, 'wake-only must omit tools');
+      assert.deepEqual(groqWake.requests[0].messages.slice(1).map((m) => [m.role, m.content]), [['user', 'Hey Relie']]);
+
+      // 2. Incomplete transcript drops stale history, omits tools, and never dispatches tools even if model emits one.
+      const created = [];
+      const groqInc = fakeGroq([
+        { role: 'assistant', content: 'Could you finish that?', tool_calls: [toolCall('create_goal', { title: 'Old Task' })] },
+      ]);
+      const out = await answerIsland({
+        db,
+        api: { createSession: async (o) => { created.push(o); return { id: 's1' }; } },
+        groqKey: KEY,
+        history: staleHistory,
+        prompt: 'open the...',
+        fetchImpl: groqInc.fetchImpl,
+      });
+      assert.equal(out.text, 'Could you finish that?');
+      assert.deepEqual(
+        groqInc.requests[0].messages.slice(1).map((m) => [m.role, m.content]),
+        [['user', 'open the...']],
+      );
+      assert.equal(groqInc.requests[0].tools, undefined);
+      assert.equal(created.length, 0);
+
+      // 3. Stale failed-brain error exchange is pruned when user moves on, but kept if user asks to try again.
+      const failedHistory = [
+        { role: 'user', content: 'open the composer' },
+        { role: 'assistant', content: 'Sorry, I had trouble reaching my brain just now. Try saying that again.' },
+      ];
+      const groqNew = fakeGroq([{ role: 'assistant', content: 'All good.' }]);
+      await answerIsland({ db, api: {}, groqKey: KEY, history: failedHistory, prompt: "what's up", fetchImpl: groqNew.fetchImpl });
+      assert.deepEqual(groqNew.requests[0].messages.slice(1).map((m) => [m.role, m.content]), [['user', "what's up"]]);
+
+      const groqRetry = fakeGroq([{ role: 'assistant', content: 'Opening it.' }]);
+      await answerIsland({ db, api: {}, groqKey: KEY, history: failedHistory, prompt: 'try again', fetchImpl: groqRetry.fetchImpl });
+      assert.equal(groqRetry.requests[0].messages.slice(1).length, 3);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

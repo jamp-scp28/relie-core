@@ -103,12 +103,41 @@ function launchRoute(db) {
   return { engine: route.engine, model: route.model };
 }
 
+function throwIfAborted(ctx) {
+  if (!ctx?.signal?.aborted) return;
+  const err = new Error('Island tool aborted');
+  err.name = 'AbortError';
+  err.aborted = true;
+  throw err;
+}
+
+function isAbortError(err, ctx) {
+  return Boolean(ctx?.signal?.aborted || err?.aborted || err?.name === 'AbortError');
+}
+
+async function waitForSpeechGate(ctx) {
+  throwIfAborted(ctx);
+  if (typeof ctx?.waitForSpeech === 'function') {
+    try {
+      await ctx.waitForSpeech(ctx.signal);
+    } catch (err) {
+      if (isAbortError(err, ctx)) {
+        throwIfAborted(ctx);
+        throw err;
+      }
+      throw err;
+    }
+    throwIfAborted(ctx);
+  }
+}
+
 /**
  * Sends one UI action to every connected cockpit and asks the Island to bring
  * Relie Web to the front (a page cannot raise its own browser window). `hash`
  * is where a freshly opened tab should land when no cockpit is connected.
  */
-function ui(ctx, action, { hash = '', opens = false } = {}) {
+async function ui(ctx, action, { hash = '', opens = false } = {}) {
+  await waitForSpeechGate(ctx);
   const delivered = typeof ctx.ui?.send === 'function' ? ctx.ui.send(action) : 0;
   if (!delivered && !opens) return { error: 'Relie Web is not open; ask me to show a goal or session first' };
   showWeb(ctx, hash);
@@ -117,7 +146,7 @@ function ui(ctx, action, { hash = '', opens = false } = {}) {
 
 /** Queues one desktop action for the Island; the latest destination wins. */
 function showWeb(ctx, hash) {
-  if (!Array.isArray(ctx.host)) return;
+  if (ctx?.signal?.aborted || !Array.isArray(ctx.host)) return;
   const at = ctx.host.findIndex((h) => h.type === 'show_web');
   const next = { type: 'show_web', hash: hash || (at >= 0 ? ctx.host[at].hash : '') };
   if (at >= 0) ctx.host.splice(at, 1);
@@ -125,13 +154,20 @@ function showWeb(ctx, hash) {
 }
 
 /** Calls the Relie Island native Windows host over its named pipe. */
-async function winHost(ctx, method, params = {}) {
+async function winHost(ctx, method, params = {}, { readOnly = false } = {}) {
+  await waitForSpeechGate(ctx);
   if (typeof ctx.windowsHost?.request !== 'function') {
     return { error: 'Windows desktop controls require Relie Island on Windows' };
   }
   try {
-    return await ctx.windowsHost.request(method, params);
+    const res = await ctx.windowsHost.request(method, params);
+    if (readOnly) throwIfAborted(ctx);
+    return res;
   } catch (err) {
+    if (isAbortError(err, ctx)) {
+      throwIfAborted(ctx);
+      throw err;
+    }
     return { error: clip(err?.message || `Windows action ${method} failed`, 200) };
   }
 }
@@ -228,7 +264,8 @@ async function resolveWindowCoordinates(ctx, id, points, a) {
     };
   }
 
-  const info = await winHost(ctx, 'get_window', { window: { id } });
+  const info = await winHost(ctx, 'get_window', { window: { id } }, { readOnly: true });
+  throwIfAborted(ctx);
   if (info?.error) return info;
   if (info?.minimized) {
     return { error: 'target window is minimized; restore it before using screenshot coordinates' };
@@ -347,11 +384,13 @@ const CORE_TOOLS = [
       { title: str('short goal title'), details: str('what to do; becomes the first prompt'), project: str(), start: { type: 'boolean' } },
       ['title'],
     ),
-    async run({ db, api }, a) {
+    async run(ctx, a) {
+      const { db, api } = ctx;
       const title = text(a.title, 200);
       if (!title) return { error: 'title is required' };
       const project = text(a.project, 120) || null;
       const details = text(a.details);
+      await waitForSpeechGate(ctx);
       if (a.start === false) return { goalId: addGoal(db, { title, project, doneWhen: '' }), started: false };
       const prompt = `goal: ${title}${details ? `\n${details}` : ''}`;
       const res = await needApi(api, 'createSession').createSession({
@@ -366,10 +405,12 @@ const CORE_TOOLS = [
     surface: 'core',
     description: 'Start a new coding/research session for real work, inside a goal when goalId is given. Returns the new session id.',
     parameters: obj({ prompt: str(), goalId: int(), project: str() }, ['prompt']),
-    async run({ db, api }, a) {
+    async run(ctx, a) {
+      const { db, api } = ctx;
       const prompt = text(a.prompt);
       if (!prompt) return { error: 'prompt is required' };
       const route = launchRoute(db);
+      await waitForSpeechGate(ctx);
       if (a.goalId != null) {
         const goal = goalOf(db, a.goalId);
         if (!goal) return { error: 'goal not found' };
@@ -388,11 +429,13 @@ const CORE_TOOLS = [
     surface: 'core',
     description: 'Send a follow-up message to an existing session (queued if it is busy).',
     parameters: obj({ id: str(), prompt: str() }, ['id', 'prompt']),
-    async run({ db, api }, a) {
+    async run(ctx, a) {
+      const { db, api } = ctx;
       const session = workSession(db, a.id);
       if (!session) return { error: 'session not found' };
       const prompt = text(a.prompt);
       if (!prompt) return { error: 'prompt is required' };
+      await waitForSpeechGate(ctx);
       await needApi(api, 'sendMessage').sendMessage(session.id, prompt, { author: 'human' });
       return { id: session.id, sent: true };
     },
@@ -402,9 +445,11 @@ const CORE_TOOLS = [
     surface: 'core',
     description: 'Interrupt the running turn of a session. The session stays open and can be messaged again.',
     parameters: obj({ id: str() }, ['id']),
-    async run({ db, api }, a) {
+    async run(ctx, a) {
+      const { db, api } = ctx;
       const session = workSession(db, a.id);
       if (!session) return { error: 'session not found' };
+      await waitForSpeechGate(ctx);
       await needApi(api, 'stopSession').stopSession(session.id);
       return { id: session.id, stopped: true };
     },
@@ -416,9 +461,11 @@ const CORE_TOOLS = [
     description: 'Close a session for good (stops it and archives it).',
     parameters: obj({ id: str() }, ['id']),
     describe: ({ db }, a) => `close the session "${clip(workSession(db, a.id)?.title, TITLE_CHARS)}"`,
-    async run({ db, api }, a) {
+    async run(ctx, a) {
+      const { db, api } = ctx;
       const session = workSession(db, a.id);
       if (!session) return { error: 'session not found' };
+      await waitForSpeechGate(ctx);
       await needApi(api, 'closeSession').closeSession(session.id);
       return { id: session.id, closed: true };
     },
@@ -430,7 +477,8 @@ const CORE_TOOLS = [
     parameters: obj({ id: int(), title: str(), autopilot: { type: 'boolean' }, status: { type: 'string', enum: GOAL_STATUSES } }, ['id']),
     confirm: (a) => a.status === 'done' || a.status === 'dropped',
     describe: ({ db }, a) => `mark the goal "${clip(goalOf(db, a.id)?.title, TITLE_CHARS)}" as ${a.status}`,
-    async run({ db, api }, a) {
+    async run(ctx, a) {
+      const { db, api } = ctx;
       const goal = goalOf(db, a.id);
       if (!goal) return { error: 'goal not found' };
       const patch = {};
@@ -438,6 +486,7 @@ const CORE_TOOLS = [
       if (typeof a.autopilot === 'boolean') patch.autopilot = a.autopilot;
       if (GOAL_STATUSES.includes(a.status)) patch.status = a.status;
       if (!Object.keys(patch).length) return { error: 'nothing to change' };
+      await waitForSpeechGate(ctx);
       const res = await needApi(api, 'updateGoal').updateGoal(goal.id, patch);
       return { id: goal.id, updated: true, status: res?.goal?.status ?? null };
     },
@@ -447,9 +496,11 @@ const CORE_TOOLS = [
     surface: 'core',
     description: 'Pause a goal so its autopilot stops starting work.',
     parameters: obj({ id: int(), reason: str() }, ['id']),
-    async run({ db, api }, a) {
+    async run(ctx, a) {
+      const { db, api } = ctx;
       const goal = goalOf(db, a.id);
       if (!goal) return { error: 'goal not found' };
+      await waitForSpeechGate(ctx);
       await needApi(api, 'pauseGoal').pauseGoal(goal.id, { reason: text(a.reason, 300) || 'paused from Relie Island' });
       return { id: goal.id, paused: true };
     },
@@ -459,9 +510,11 @@ const CORE_TOOLS = [
     surface: 'core',
     description: 'Resume a paused goal, optionally with instructions for the next step.',
     parameters: obj({ id: int(), instructions: str() }, ['id']),
-    async run({ db, api }, a) {
+    async run(ctx, a) {
+      const { db, api } = ctx;
       const goal = goalOf(db, a.id);
       if (!goal) return { error: 'goal not found' };
+      await waitForSpeechGate(ctx);
       await needApi(api, 'resumeGoal').resumeGoal(goal.id, { instructions: text(a.instructions) || null });
       return { id: goal.id, resumed: true };
     },
@@ -471,12 +524,15 @@ const CORE_TOOLS = [
     surface: 'core',
     description: 'Pin a goal to the top of the cockpit (pinned=true) or unpin it.',
     parameters: obj({ id: int(), pinned: { type: 'boolean' } }, ['id', 'pinned']),
-    run({ db, pinsFile }, a) {
+    async run(ctx, a) {
+      const { db, pinsFile } = ctx;
       const goal = goalOf(db, a.id);
       if (!goal) return { error: 'goal not found' };
+      if (typeof a.pinned !== 'boolean') return { error: 'pinned must be a boolean' };
       if (!pinsFile) return { error: 'pins are unavailable' };
+      await waitForSpeechGate(ctx);
       const store = createPinsStore({ file: pinsFile });
-      const want = a.pinned !== false;
+      const want = a.pinned;
       if (store.ids().map(Number).includes(goal.id) !== want) store.toggle(goal.id);
       return { id: goal.id, pinned: want };
     },
@@ -487,8 +543,10 @@ const CORE_TOOLS = [
     readOnly: true,
     description: 'List permission requests and questions waiting for the user.',
     parameters: obj(),
-    async run({ api }) {
-      const res = await needApi(api, 'listApprovals').listApprovals();
+    async run(ctx) {
+      await waitForSpeechGate(ctx);
+      const res = await needApi(ctx.api, 'listApprovals').listApprovals();
+      throwIfAborted(ctx);
       const list = Array.isArray(res) ? res : (res?.approvals ?? []);
       return {
         approvals: list.slice(0, 10).map((p) => ({
@@ -503,10 +561,12 @@ const CORE_TOOLS = [
     surface: 'core',
     description: 'Allow or deny one pending permission request.',
     parameters: obj({ id: str(), allow: { type: 'boolean' } }, ['id', 'allow']),
-    async run({ api }, a) {
+    async run(ctx, a) {
       if (typeof a.id !== 'string' || !a.id) return { error: 'id is required' };
-      await needApi(api, 'answerApproval').answerApproval(a.id, { allow: a.allow === true });
-      return { id: a.id, allowed: a.allow === true };
+      if (typeof a.allow !== 'boolean') return { error: 'allow must be a boolean' };
+      await waitForSpeechGate(ctx);
+      await needApi(ctx.api, 'answerApproval').answerApproval(a.id, { allow: a.allow });
+      return { id: a.id, allowed: a.allow };
     },
   },
 ];
@@ -540,7 +600,8 @@ const UI_TOOLS = [
     description: 'Open the Relie Web composer to start a new goal, a quick chat, or a session inside a goal.',
     parameters: obj({ kind: { type: 'string', enum: ['goal', 'chat', 'session'] }, goalId: int(), project: str() }, ['kind']),
     run(ctx, a) {
-      const kind = ['goal', 'chat', 'session'].includes(a.kind) ? a.kind : 'goal';
+      if (!['goal', 'chat', 'session'].includes(a.kind)) return { error: 'kind must be goal, chat, or session' };
+      const kind = a.kind;
       if (kind === 'session' && !goalOf(ctx.db, a.goalId)) return { error: 'goalId is required for a session' };
       return ui(ctx, {
         type: 'open_composer', kind,
@@ -616,13 +677,21 @@ export function isClosingChord(key) {
 
 /** Always queries live window metadata so recycled HWNDs never reuse stale entries. */
 async function resolveWindowMeta(ctx, id) {
+  await waitForSpeechGate(ctx);
   if (!id || typeof ctx?.windowsHost?.request !== 'function') return null;
   try {
     const info = await ctx.windowsHost.request('get_window', { window: { id } });
+    throwIfAborted(ctx);
     if (info && !info.error && typeof info === 'object') {
       return { app: String(info.app ?? ''), title: String(info.title ?? '') };
     }
-  } catch { /* fail closed: caller treats null as unknown */ }
+  } catch (err) {
+    if (isAbortError(err, ctx)) {
+      throwIfAborted(ctx);
+      throw err;
+    }
+    /* fail closed: caller treats null as unknown */
+  }
   return null;
 }
 
@@ -652,7 +721,7 @@ const HOST_TOOLS = [
     description: 'List open visible Windows desktop windows (id, app, title, minimized, maximized).',
     parameters: obj({ limit: { type: 'integer', minimum: 1, maximum: 30 } }),
     async run(ctx, a) {
-      const res = await winHost(ctx, 'list_windows');
+      const res = await winHost(ctx, 'list_windows', {}, { readOnly: true });
       if (res?.error) return res;
       const limit = clampLimit(a.limit, 15, 30);
       const windows = (Array.isArray(res) ? res : []).slice(0, limit).map((w) => ({
@@ -672,7 +741,7 @@ const HOST_TOOLS = [
     description: 'List running and installed Windows apps with their open windows.',
     parameters: obj({ query: str('optional filter substring'), limit: { type: 'integer', minimum: 1, maximum: 30 } }),
     async run(ctx, a) {
-      const res = await winHost(ctx, 'list_apps');
+      const res = await winHost(ctx, 'list_apps', {}, { readOnly: true });
       if (res?.error) return res;
       const q = text(a.query, 80).toLowerCase();
       const limit = clampLimit(a.limit, 12, 30);
@@ -733,7 +802,7 @@ const HOST_TOOLS = [
     async run(ctx, a) {
       const id = windowIdArg(a);
       if (!id) return { error: 'windowId must be a positive integer' };
-      const res = await winHost(ctx, 'get_window_state', { window: { id }, include_text: true });
+      const res = await winHost(ctx, 'get_window_state', { window: { id }, include_text: true }, { readOnly: true });
       if (res?.accessibility?.tree && res.accessibility.tree.length > 1800) {
         return {
           ...res,
@@ -765,7 +834,7 @@ const HOST_TOOLS = [
         requestedId = windowIdArg(a);
         if (!requestedId) return { error: 'windowId must be a positive integer' };
       }
-      const shot = await winHost(ctx, 'capture_screenshot', requestedId ? { window: { id: requestedId } } : {});
+      const shot = await winHost(ctx, 'capture_screenshot', requestedId ? { window: { id: requestedId } } : {}, { readOnly: true });
       if (shot?.error) return shot;
       if (typeof shot?.data_url !== 'string' || !shot.data_url.startsWith('data:image/')) {
         return { error: 'window screenshot capture returned no image' };
@@ -799,6 +868,7 @@ const HOST_TOOLS = [
       if (physicalBounds) dimsParts.push(`physical window frame: ${physicalBounds.width}x${physicalBounds.height}px`);
       const dimsContext = dimsParts.length ? ` [${dimsParts.join(', ')}]` : '';
       let res;
+      await waitForSpeechGate(ctx);
       try {
         res = await fetchImpl('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
@@ -827,8 +897,13 @@ const HOST_TOOLS = [
           signal: ctx.signal,
         });
       } catch (err) {
+        if (isAbortError(err, ctx)) {
+          throwIfAborted(ctx);
+          throw err;
+        }
         return { error: clip(err?.message || 'screen vision request failed', 200) };
       }
+      throwIfAborted(ctx);
       if (!res.ok) {
         return { error: `screen vision HTTP ${res.status}` };
       }
@@ -836,8 +911,10 @@ const HOST_TOOLS = [
       try {
         data = await res.json();
       } catch {
+        throwIfAborted(ctx);
         return { error: 'screen vision returned invalid JSON' };
       }
+      throwIfAborted(ctx);
       const guidance = clip(data?.choices?.[0]?.message?.content ?? '', 1200);
       return {
         windowId: capturedWindowId,
@@ -1120,18 +1197,37 @@ async function needsConfirm(def, args, ctx) {
   return typeof def.confirm === 'function' ? Boolean(await def.confirm(args, ctx)) : def.confirm === true;
 }
 
-function compactParameters(schema) {
-  if (!schema || typeof schema !== 'object') return obj();
+function nullablePropertySchema(prop) {
+  if (!prop || typeof prop !== 'object') return prop;
+  const next = { ...prop };
+  if (typeof next.type === 'string' && next.type !== 'null') {
+    next.type = [next.type, 'null'];
+  } else if (Array.isArray(next.type) && !next.type.includes('null')) {
+    next.type = [...next.type, 'null'];
+  }
+  if (Array.isArray(next.enum) && !next.enum.includes(null)) {
+    next.enum = [...next.enum, null];
+  }
+  return next;
+}
+
+function normalizeParametersSchema(schema, { compact = false, gated = false } = {}) {
+  const base = schema && typeof schema === 'object' ? schema : obj();
+  const required = Array.isArray(base.required) ? base.required : [];
+  const requiredSet = new Set(required);
   const props = {};
-  for (const [k, v] of Object.entries(schema.properties ?? {})) {
+  for (const [k, v] of Object.entries(base.properties ?? {})) {
     if (!v || typeof v !== 'object') continue;
-    const { description: _drop, ...rest } = v;
-    props[k] = rest;
+    const cleaned = compact ? (() => { const { description: _drop, ...rest } = v; return rest; })() : { ...v };
+    props[k] = requiredSet.has(k) ? cleaned : nullablePropertySchema(cleaned);
+  }
+  if (gated) {
+    props.confirmed = nullablePropertySchema({ type: 'boolean' });
   }
   return {
     type: 'object',
     properties: props,
-    ...(Array.isArray(schema.required) && schema.required.length ? { required: schema.required } : {}),
+    ...(required.length ? { required } : {}),
   };
 }
 
@@ -1141,7 +1237,6 @@ export function islandTools({ surfaces = null, compact = false } = {}) {
   return [...registry.values()]
     .filter((def) => !allow || allow.has(def.surface))
     .map((def) => {
-      const baseParams = compact ? compactParameters(def.parameters) : (def.parameters ?? obj());
       const gated = def.confirm != null;
       const desc = compact ? clip(def.description, 150) : def.description;
       return {
@@ -1151,12 +1246,21 @@ export function islandTools({ surfaces = null, compact = false } = {}) {
           description: gated
             ? `${desc} Needs the user's spoken yes: call once, ask, then repeat with confirmed=true.`
             : desc,
-          parameters: gated
-            ? { ...baseParams, properties: { ...baseParams.properties, confirmed: { type: 'boolean' } } }
-            : baseParams,
+          parameters: normalizeParametersSchema(def.parameters, { compact, gated }),
         },
       };
     });
+}
+
+function normalizeToolArgs(def, rawArgs) {
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return {};
+  const requiredSet = new Set(Array.isArray(def?.parameters?.required) ? def.parameters.required : []);
+  const normalized = {};
+  for (const [k, v] of Object.entries(rawArgs)) {
+    if ((v === null || v === undefined) && !requiredSet.has(k)) continue;
+    normalized[k] = v;
+  }
+  return normalized;
 }
 
 function canonical(value) {
@@ -1217,24 +1321,30 @@ export function createConfirmations({ now = () => Date.now() } = {}) {
 }
 
 /**
- * Runs one tool call. `ctx` holds { db, api, pinsFile, ui, host, confirmations, turn, acted }.
+ * Runs one tool call. `ctx` holds { db, api, pinsFile, ui, host, confirmations, turn, acted, signal }.
  * Unknown tools and bad arguments come back as `{ error }` for the model.
  */
-export async function runIslandTool(name, rawArgs, ctx) {
+export async function runIslandTool(name, rawArgs, ctx = {}) {
+  await waitForSpeechGate(ctx);
   const def = registry.get(name);
   if (!def) return { error: `unknown tool ${clip(name, 40)}` };
-  const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
+  const args = normalizeToolArgs(def, rawArgs);
   if (await needsConfirm(def, args, ctx)) {
+    await waitForSpeechGate(ctx);
     const { confirmations, turn } = ctx;
     if (!confirmations) return { error: 'confirmation is unavailable' };
     if (args.confirmed !== true || !confirmations.take(name, args, turn)) {
       const summary = typeof def.describe === 'function' ? await def.describe(ctx, args) : `run ${name}`;
+      await waitForSpeechGate(ctx);
       confirmations.propose(name, args, turn, summary);
       return { needsConfirmation: true, ask: `Ask the user to confirm: ${summary}?` };
     }
   }
+  await waitForSpeechGate(ctx);
   const result = await def.run(ctx, withoutConfirmed(args));
-  // Callers use this to avoid replaying a request whose side effects already happened.
+  // Callers use this to avoid replaying a request whose side effects already happened,
+  // even if the turn was aborted while the side effect was finishing.
   if (!def.readOnly && Array.isArray(ctx.acted) && !result?.error) ctx.acted.push(name);
+  throwIfAborted(ctx);
   return result;
 }

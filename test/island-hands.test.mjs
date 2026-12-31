@@ -204,6 +204,261 @@ describe('Island hands registry', () => {
       t.close();
     }
   });
+
+  it('exposes provider-compatible nullable schemas for optional fields while keeping required fields non-null', () => {
+    for (const compact of [false, true]) {
+      const tools = Object.fromEntries(islandTools({ compact }).map((t) => [t.function.name, t.function.parameters]));
+      // Specific Groq HTTP 400 regressions: win_see_screen.windowId, ui_open_composer.goalId/project
+      assert.deepEqual(tools.win_see_screen.properties.windowId.type, ['integer', 'null']);
+      assert.equal(tools.win_see_screen.properties.question.type, 'string');
+      assert.deepEqual(tools.ui_open_composer.properties.goalId.type, ['integer', 'null']);
+      assert.deepEqual(tools.ui_open_composer.properties.project.type, ['string', 'null']);
+      assert.equal(tools.ui_open_composer.properties.kind.type, 'string');
+      assert.ok(!tools.ui_open_composer.properties.kind.enum.includes(null));
+
+      // Optional enum fields must also allow null in enum
+      assert.deepEqual(tools.list_sessions.properties.status.type, ['string', 'null']);
+      assert.ok(tools.list_sessions.properties.status.enum.includes(null));
+      assert.deepEqual(tools.ui_type.properties.target.type, ['string', 'null']);
+      assert.ok(tools.ui_type.properties.target.enum.includes(null));
+      assert.deepEqual(tools.win_click.properties.mouseButton.type, ['string', 'null']);
+      assert.ok(tools.win_click.properties.mouseButton.enum.includes(null));
+      assert.deepEqual(tools.close_session.properties.confirmed.type, ['boolean', 'null']);
+
+      // Invariant across all tools: required properties never allow null; optional properties do.
+      for (const [name, schema] of Object.entries(tools)) {
+        const req = new Set(schema.required ?? []);
+        for (const [propName, prop] of Object.entries(schema.properties ?? {})) {
+          if (req.has(propName)) {
+            assert.equal(typeof prop.type, 'string', `${name}.${propName} (required) should not be nullable`);
+            if (Array.isArray(prop.enum)) {
+              assert.ok(!prop.enum.includes(null), `${name}.${propName} (required enum) should not allow null`);
+            }
+          } else {
+            assert.ok(Array.isArray(prop.type) && prop.type.includes('null'), `${name}.${propName} (optional) should be nullable`);
+            if (Array.isArray(prop.enum)) {
+              assert.ok(prop.enum.includes(null), `${name}.${propName} (optional enum) should allow null`);
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it('normalizes null optional arguments safely while preserving required validation', async () => {
+    const t = setup();
+    try {
+      const goalId = addGoal(t.db, { title: 'G' });
+      const sent = [];
+      const ui = { send: (a) => { sent.push(a); return 1; } };
+
+      // ui_open_composer accepts null optional goalId/project for goal/chat
+      const openGoal = await runIslandTool('ui_open_composer', { kind: 'goal', goalId: null, project: null }, { db: t.db, ui });
+      assert.deepEqual(openGoal, { done: true, delivered: 1 });
+      assert.deepEqual(sent.pop(), { type: 'open_composer', kind: 'goal' });
+
+      // ui_open_composer still requires valid goalId when kind=session and valid required kind
+      assert.match((await runIslandTool('ui_open_composer', { kind: 'session', goalId: null, project: null }, { db: t.db, ui })).error, /goalId is required/);
+      assert.match((await runIslandTool('ui_open_composer', { kind: null, goalId: null, project: null }, { db: t.db, ui })).error, /kind must be/);
+
+      // win_see_screen accepts windowId: null (captures foreground), still rejects question: null
+      const hostCalls = [];
+      const windowsHost = {
+        async request(method, params) {
+          hostCalls.push([method, params]);
+          if (method === 'capture_screenshot') {
+            return {
+              data_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+              window: { id: 77, app: 'notepad.exe', title: 'Notes', bounds: { x: 0, y: 0, width: 800, height: 600 } },
+            };
+          }
+          return { ok: true };
+        },
+      };
+      const visionFetch = async () => Response.json({ choices: [{ message: { content: 'A blank notepad window.' } }] });
+      const see = await runIslandTool(
+        'win_see_screen',
+        { question: 'what is on my screen?', windowId: null },
+        { windowsHost, groqKey: KEY, fetchImpl: visionFetch },
+      );
+      assert.equal(see.windowId, 77);
+      assert.deepEqual(hostCalls[0], ['capture_screenshot', {}]);
+      assert.match((await runIslandTool('win_see_screen', { question: null, windowId: null }, { windowsHost, groqKey: KEY, fetchImpl: visionFetch })).error, /question is required/);
+
+      // Other tools normalize optional nulls and preserve required validation
+      const listed = await runIslandTool('list_sessions', { status: null, goalId: null, limit: null }, { db: t.db });
+      assert.deepEqual(listed, { sessions: [] });
+      assert.match((await runIslandTool('pin_goal', { id: goalId, pinned: null }, { db: t.db, pinsFile: join(t.dir, 'pins.json') })).error, /pinned must be a boolean/);
+      assert.match((await runIslandTool('answer_approval', { id: 'req-1', allow: null }, { api: { answerApproval: async () => {} } })).error, /allow must be a boolean/);
+
+      // Confirmation matching is stable when optional fields are null in proposal and omitted on confirm
+      const patches = [];
+      const api = { updateGoal: async (_id, p) => { patches.push(p); return { goal: { status: p.status } }; } };
+      const confirmations = createConfirmations();
+      const ask = await runIslandTool('update_goal', { id: goalId, status: 'done', title: null, autopilot: null }, { db: t.db, api, confirmations, turn: 't1' });
+      assert.equal(ask.needsConfirmation, true);
+      const done = await runIslandTool('update_goal', { id: goalId, status: 'done', confirmed: true }, { db: t.db, api, confirmations, turn: 't2' });
+      assert.equal(done.updated, true);
+      assert.deepEqual(patches, [{ status: 'done' }]);
+    } finally {
+      t.close();
+    }
+  });
+
+  it('guards aborted signals before dispatch, before nested side effects, and after awaits including ignored aborts', async () => {
+    const t = setup();
+    try {
+      const goalId = addGoal(t.db, { title: 'G' });
+
+      // Pre-aborted signal blocks UI and host dispatch immediately.
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const uiSent = [];
+      const host = [];
+      await assert.rejects(
+        runIslandTool('ui_focus_goal', { id: goalId }, { db: t.db, ui: { send: (a) => { uiSent.push(a); return 1; } }, host, signal: preAborted.signal }),
+        (err) => err.aborted === true && err.name === 'AbortError',
+      );
+      assert.deepEqual(uiSent, []);
+      assert.deepEqual(host, []);
+
+      // Nested side effect: abort during get_window (which ignores abort) prevents win_click from dispatching click.
+      const clickController = new AbortController();
+      const winCalls = [];
+      const clickHost = {
+        async request(method, params) {
+          winCalls.push(method);
+          if (method === 'get_window') {
+            clickController.abort();
+            return { id: params.window.id, app: 'notepad.exe', title: 'Notes', minimized: false, bounds: { x: 0, y: 0, width: 1000, height: 800 } };
+          }
+          return { ok: true };
+        },
+      };
+      const acted = [];
+      await assert.rejects(
+        runIslandTool(
+          'win_click',
+          { windowId: 12, x: 50, y: 50, screenshotWidth: 500, screenshotHeight: 400, frameWidth: 1000, frameHeight: 800 },
+          { windowsHost: clickHost, confirmations: createConfirmations(), turn: 't1', acted, signal: clickController.signal },
+        ),
+        (err) => err.aborted === true && err.name === 'AbortError',
+      );
+      assert.deepEqual(winCalls, ['get_window'], 'must not dispatch click after abort during nested get_window');
+      assert.deepEqual(acted, []);
+
+      // Ignored abort during win_see_screen vision fetch still rejects and does not return stale guidance.
+      const seeController = new AbortController();
+      let visionCalled = 0;
+      const seeHost = {
+        async request(method) {
+          if (method === 'capture_screenshot') {
+            return {
+              data_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+              window: { id: 12, app: 'notepad.exe', title: 'Notes', bounds: { x: 0, y: 0, width: 800, height: 600 } },
+            };
+          }
+          return { ok: true };
+        },
+      };
+      await assert.rejects(
+        runIslandTool(
+          'win_see_screen',
+          { question: 'describe this' },
+          {
+            windowsHost: seeHost,
+            groqKey: KEY,
+            signal: seeController.signal,
+            fetchImpl: async () => {
+              visionCalled += 1;
+              seeController.abort();
+              // Deliberately ignore abort signal and resolve normally
+              return Response.json({ choices: [{ message: { content: 'Should be ignored' } }] });
+            },
+          },
+        ),
+        (err) => err.aborted === true && err.name === 'AbortError',
+      );
+      assert.equal(visionCalled, 1);
+
+      // Ignored abort during async API call retains completed tool effect in acted and still rejects.
+      const apiController = new AbortController();
+      const actedAfterAbort = [];
+      await assert.rejects(
+        runIslandTool(
+          'create_goal',
+          { title: 'Should abort' },
+          {
+            db: t.db,
+            api: {
+              createSession: async () => {
+                apiController.abort();
+                return { id: 'completed-session' };
+              },
+            },
+            acted: actedAfterAbort,
+            signal: apiController.signal,
+          },
+        ),
+        (err) => err.aborted === true && err.name === 'AbortError',
+      );
+      assert.deepEqual(actedAfterAbort, ['create_goal']);
+
+      // waitForSpeech pauses dispatch and nested side effects; abort during probe blocks dispatch cleanly,
+      // while abort during completed nested side effect (click) retains acted.
+      const probeCtrl = new AbortController();
+      let releaseUiProbe;
+      const uiProbe = new Promise((resolve) => { releaseUiProbe = resolve; });
+      const uiSentDuringProbe = [];
+      const actedDuringProbe = [];
+      const uiPending = runIslandTool(
+        'ui_focus_goal',
+        { id: goalId },
+        {
+          db: t.db,
+          ui: { send: (a) => { uiSentDuringProbe.push(a); return 1; } },
+          host: [],
+          acted: actedDuringProbe,
+          signal: probeCtrl.signal,
+          waitForSpeech: () => uiProbe,
+        },
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(uiSentDuringProbe, [], 'ui dispatch must pause while waitForSpeech is pending');
+      probeCtrl.abort();
+      releaseUiProbe();
+      await assert.rejects(uiPending, (err) => err.aborted === true && err.name === 'AbortError');
+      assert.deepEqual(uiSentDuringProbe, []);
+      assert.deepEqual(actedDuringProbe, []);
+
+      // Abort during completed win_click retains 'win_click' in acted and rejects.
+      const clickAbortCtrl = new AbortController();
+      const clickActed = [];
+      const clickCompleteHost = {
+        async request(method, params) {
+          if (method === 'get_window') {
+            return { id: params.window.id, app: 'notepad.exe', title: 'Notes', minimized: false, bounds: { x: 0, y: 0, width: 1000, height: 800 } };
+          }
+          if (method === 'click') {
+            clickAbortCtrl.abort();
+            return { ok: true };
+          }
+          return { ok: true };
+        },
+      };
+      await assert.rejects(
+        runIslandTool(
+          'win_click',
+          { windowId: 12, x: 50, y: 50, screenshotWidth: 500, screenshotHeight: 400, frameWidth: 1000, frameHeight: 800 },
+          { windowsHost: clickCompleteHost, confirmations: createConfirmations(), turn: 't1', acted: clickActed, signal: clickAbortCtrl.signal },
+        ),
+        (err) => err.aborted === true && err.name === 'AbortError',
+      );
+      assert.deepEqual(clickActed, ['win_click']);
+    } finally {
+      t.close();
+    }
+  });
 });
 
 describe('Island brain with hands', () => {
