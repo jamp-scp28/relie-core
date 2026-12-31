@@ -12,6 +12,7 @@ import { ISLAND_ENGINE, isIslandRecord, islandTools, runIslandTool } from './isl
 
 export const ISLAND_BRAIN_URL = 'https://api.groq.com/openai/v1/chat/completions';
 export const ISLAND_BRAIN_MODEL = 'openai/gpt-oss-120b';
+export const ISLAND_VISION_MODEL = 'qwen/qwen3.8-27b';
 export { ISLAND_ENGINE };
 export const ISLAND_TITLE = 'Relie Island';
 // Enough for "create a goal, open it, type a follow-up" in one spoken request.
@@ -26,7 +27,8 @@ export const SYSTEM_PROMPT = [
   'Never read ids aloud; refer to sessions and goals by a short natural name of their title. Summarize long lists to the top few.',
   'You can act: create goals, start and message sessions, stop or close them, pause, resume, pin or finish goals, answer approvals,',
   'drive Relie Web on screen with the ui_ tools (focus a goal, open a session, open the composer, type, go back),',
-  'and control Windows desktop apps and windows with the win_ tools (list windows or apps, launch apps, focus/minimize/maximize/restore/close windows, inspect UI elements with win_get_window_state, click, set values, type, press key chords, scroll, drag, paste).',
+  'and control Windows desktop apps and windows with the win_ tools (list windows or apps, launch apps, focus/minimize/maximize/restore/close windows, inspect UI elements with win_get_window_state, see the current window visually with win_see_screen, click, set values, type, press key chords, scroll, drag, paste).',
+  'When the user asks what is on their screen or asks for visual guidance on their current window, call win_see_screen with their question.',
   'For Windows desktop actions, look up open windows with win_list_windows first and prefer win_get_window_state + elementIndex over raw coordinates.',
   'When the user asks to see, open, show or pull up something, also use the matching ui_ tool. Do what was asked in as few calls as possible.',
   'For real work (coding, research, multi-step tasks) start a session and say it was started.',
@@ -75,21 +77,28 @@ function anySignal(signals) {
  * (or turns with `text`). Throws on network/HTTP/timeout failure; the caller decides the fallback.
  */
 export async function answerIsland({
-  db, api, groqKey, history = [], prompt, fetchImpl = fetch, signal, pinsFile = null, ui = null, confirmations = null, acted = [], language = '', host = [], windowsHost = null,
+  db, api, groqKey, history = [], prompt, fetchImpl = fetch, signal, pinsFile = null, ui = null, confirmations = null, acted = [], language = '', host = [], windowsHost = null, turn = null,
 } = {}) {
   if (typeof groqKey !== 'string' || !groqKey.trim()) throw new Error('Groq API key is not configured');
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt must be a nonempty string');
   const timeout = AbortSignal.timeout(BRAIN_TIMEOUT_MS);
   const sig = anySignal([timeout, signal]);
 
-  const turn = randomUUID();
-  const hands = { db, api, pinsFile, ui, host, windowsHost, confirmations, turn, acted };
+  const startedAt = Date.now();
+  const toolMetrics = [];
+  const callerManagedTurn = typeof turn === 'string' && turn.length > 0;
+  const effectiveTurn = callerManagedTurn ? turn : randomUUID();
+  const hands = {
+    db, api, pinsFile, ui, host, windowsHost, confirmations, turn: effectiveTurn, acted,
+    groqKey: groqKey.trim(), fetchImpl, signal: sig, visionModel: ISLAND_VISION_MODEL,
+  };
   const tools = brainTools();
   // A declined or ignored question expires after one turn.
-  confirmations?.begin?.(turn);
+  if (!callerManagedTurn) confirmations?.begin?.(effectiveTurn);
   const waiting = confirmations?.list?.() ?? [];
+  const nowLine = `Current local date/time: ${new Date().toLocaleString()}.`;
   const messages = [
-    { role: 'system', content: `${SYSTEM_PROMPT} ${languageRule(language)}` },
+    { role: 'system', content: `${SYSTEM_PROMPT} ${nowLine} ${languageRule(language)}` },
     ...(waiting.length
       ? [{ role: 'system', content: `Waiting for the user's yes or no on: ${waiting.map((w) => w.summary).join('; ')}. If they agree, repeat that exact tool call with confirmed=true.` }]
       : []),
@@ -117,7 +126,9 @@ export async function answerIsland({
         signal: sig,
       });
     } catch (err) {
-      throw new Error(redactSecrets(sig.aborted ? 'Island brain timed out' : (err?.message || 'Island brain request failed'), [groqKey]));
+      const wrapped = new Error(redactSecrets(sig.aborted ? 'Island brain timed out' : (err?.message || 'Island brain request failed'), [groqKey]));
+      if (sig.aborted) wrapped.timedOut = true;
+      throw wrapped;
     }
     if (!res.ok) {
       let detail = '';
@@ -143,6 +154,7 @@ export async function answerIsland({
     if (calls.length && round < MAX_TOOL_ROUNDS) {
       messages.push({ role: 'assistant', content: message.content ?? null, tool_calls: calls });
       for (const call of calls) {
+        const toolStart = Date.now();
         let result;
         try {
           const args = call?.function?.arguments ? JSON.parse(call.function.arguments) : {};
@@ -150,12 +162,24 @@ export async function answerIsland({
         } catch (err) {
           result = { error: clip(redactSecrets(err?.message || 'tool failed', [groqKey]), 200) };
         }
+        toolMetrics.push({
+          name: String(call?.function?.name ?? 'unknown'),
+          ms: Date.now() - toolStart,
+          ok: !result?.error,
+        });
         messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
       }
       continue;
     }
     const text = speakable(message.content);
-    return { text: text || "Sorry, I couldn't put together an answer for that." };
+    return {
+      text: text || "Sorry, I couldn't put together an answer for that.",
+      metrics: {
+        brainMs: Date.now() - startedAt,
+        toolRounds: round,
+        tools: toolMetrics,
+      },
+    };
   }
 }
 
@@ -186,6 +210,7 @@ export function appendIslandExchange(db, id, { prompt, reply }) {
     recordTurnAuthor(db, { turnId: userTurn, author: 'human' });
     recordTurnAuthor(db, { turnId: assistantTurn, author: 'agent' });
   } catch { /* provenance is best-effort */ }
+  return { userTurn, assistantTurn };
 }
 
 export { isIslandRecord };

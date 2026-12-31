@@ -22,6 +22,8 @@ import {
   runIslandTool,
 } from '../web/server/island-hands.mjs';
 import { ISLAND_BRAIN_URL, answerIsland } from '../web/server/voice-brain.mjs';
+import { getVoiceSettings, updateVoiceSettings, VOICE_ROUTES } from '../web/server/voice.mjs';
+import { recordVoiceMetric } from '../web/server/voice-metrics.mjs';
 
 function makePipePath() {
   const id = `relie-test-pipe-${process.pid}-${randomUUID().slice(0, 8)}`;
@@ -344,6 +346,61 @@ describe('Island Windows host tools', () => {
       );
     } finally {
       db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('win_see_screen captures a screenshot and analyzes it with Groq Vision', async () => {
+    const visionCalls = [];
+    const windowsHost = {
+      async request(method, params) {
+        assert.equal(method, 'capture_screenshot');
+        assert.deepEqual(params, {});
+        return {
+          window: { id: 42, app: 'C:\\Program Files\\Brave\\brave.exe', title: 'Relie - Brave' },
+          width: 1024,
+          height: 640,
+          data_url: 'data:image/png;base64,iVBORw0KGgo=',
+        };
+      },
+    };
+    const fetchImpl = async (url, init) => {
+      visionCalls.push({ url, body: JSON.parse(init.body) });
+      return Response.json({
+        choices: [{ message: { content: 'You have the Relie settings modal open. Click Save to apply.' } }],
+      });
+    };
+    const res = await runIslandTool(
+      'win_see_screen',
+      { question: 'What button should I click?' },
+      { windowsHost, groqKey: 'gsk_test_vision_1234', fetchImpl },
+    );
+    assert.equal(visionCalls.length, 1);
+    assert.equal(visionCalls[0].body.model, 'qwen/qwen3.8-27b');
+    assert.equal(res.guidance, 'You have the Relie settings modal open. Click Save to apply.');
+    assert.equal(res.window.title, 'Relie - Brave');
+  });
+
+  it('persists listenMode in voice.json and summarizes /api/voice/metrics', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relie-voice-live-'));
+    try {
+      assert.equal(getVoiceSettings(dir).listenMode, 'ptt');
+      const updated = updateVoiceSettings(dir, { listenMode: 'live' });
+      assert.equal(updated.listenMode, 'live');
+      assert.equal(getVoiceSettings(dir).listenMode, 'live');
+      assert.throws(() => updateVoiceSettings(dir, { listenMode: 'invalid' }), /Invalid listenMode/);
+
+      recordVoiceMetric(dir, { kind: 'stt', provider: 'groq', ms: 180 });
+      recordVoiceMetric(dir, { kind: 'message', engine: 'groq', brainMs: 620, totalMs: 650, retried: false });
+      recordVoiceMetric(dir, { kind: 'tts', provider: 'groq', ms: 210 });
+      const metricsHandler = VOICE_ROUTES.find(([m, p]) => m === 'GET' && p === '/api/voice/metrics')[2];
+      const summary = await metricsHandler({ workspace: dir });
+      assert.equal(summary.count, 3);
+      assert.equal(summary.avgSttMs, 180);
+      assert.equal(summary.avgBrainMs, 620);
+      assert.equal(summary.avgTtsMs, 210);
+      assert.equal(summary.errorCount, 0);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

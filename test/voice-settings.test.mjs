@@ -284,6 +284,7 @@ describe('Voice & Island pure helpers (config-sections.mjs)', () => {
       groqConfigured: false,
       deepseekConfigured: false,
       sessionId: '',
+      listenMode: 'ptt',
     });
   });
 
@@ -307,6 +308,7 @@ describe('Voice & Island pure helpers (config-sections.mjs)', () => {
         groqConfigured: true,
         deepseekConfigured: false,
         sessionId: 'sess-1',
+        listenMode: 'ptt',
       },
     );
     assert.equal(isVoiceSettingsPayload({ stt: 'groq' }), true);

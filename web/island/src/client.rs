@@ -1,5 +1,5 @@
 use crate::{
-    audio::{Capture, Playback},
+    audio::{Capture, LiveCapture, Playback},
     Command, Phase,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -55,6 +55,10 @@ struct Binding {
     tts: String,
     voice: String,
     stt: String,
+    /// Persistent listening mode ("ptt" or "live"); omitted from `expected` so
+    /// toggling live listening does not invalidate an in-flight dictation.
+    #[serde(skip)]
+    listen_mode: String,
     /// Effective conversation: the bound session, else the standalone Island
     /// conversation (empty before it starts). Part of equality so recordings,
     /// queued speech and the reply cursor never cross destinations.
@@ -63,12 +67,26 @@ struct Binding {
 }
 
 impl Binding {
+    /// True when the speech destination (session/providers/voice) matches,
+    /// ignoring `listen_mode` changes.
+    fn same_destination(&self, other: &Binding) -> bool {
+        self.id == other.id
+            && self.tts == other.tts
+            && self.voice == other.voice
+            && self.stt == other.stt
+            && self.target == other.target
+    }
+
     /// The Island just started its own conversation for this binding.
     fn adopted_by(&self, next: &Binding) -> bool {
         self.id.is_empty()
             && self.target.is_empty()
             && !next.target.is_empty()
-            && Binding { target: next.target.clone(), ..self.clone() } == *next
+            && Binding {
+                target: next.target.clone(),
+                listen_mode: next.listen_mode.clone(),
+                ..self.clone()
+            } == *next
     }
 }
 
@@ -120,11 +138,16 @@ impl Api {
         if !target.is_empty() && !valid_id(target) {
             return Err(Phase::Error);
         }
+        let listen_mode = match v["listenMode"].as_str() {
+            Some("live") => "live",
+            _ => "ptt",
+        };
         Ok(Binding {
             id: id.into(),
             tts: v["tts"].as_str().ok_or(Phase::Error)?.into(),
             voice: v["voice"].as_str().unwrap_or_default().into(),
             stt: v["stt"].as_str().ok_or(Phase::Error)?.into(),
+            listen_mode: listen_mode.into(),
             target: target.into(),
         })
     }
@@ -158,13 +181,13 @@ impl Api {
     }
 
     async fn verify(&self, original: &Binding) -> Result<()> {
-        if &self.settings().await? != original {
+        if !self.settings().await?.same_destination(original) {
             return Err(Phase::Unbound);
         }
         Ok(())
     }
 
-    async fn dictate(self, original: Binding, wav: Vec<u8>) -> Result<Done> {
+    async fn dictate(self, original: Binding, wav: Vec<u8>, live: bool) -> Result<Done> {
         self.verify(&original).await?;
         let result = self
             .request(
@@ -172,14 +195,26 @@ impl Api {
                 Some(json!({"audio": STANDARD.encode(wav), "expected": original})),
             )
             .await?;
-        let prompt = result["text"]
+        let Some(prompt) = result["text"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or(Phase::Error)?;
+        else {
+            // In live VAD mode, background noise (cough, door, typing) yields an empty
+            // transcript: treat it as a silent no-op instead of flashing an error face.
+            if live {
+                return Ok(Done {
+                    player: None,
+                    island: None,
+                    reply: None,
+                    turn_id: None,
+                });
+            }
+            return Err(Phase::Error);
+        };
         // The server can restart or the user can rebind during transcription.
         let current = self.clone().snapshot().await?;
-        if current.binding != original {
+        if !current.binding.same_destination(&original) {
             return Err(Phase::Unbound);
         }
         // The server checks the recording's binding and conversation again at dispatch.
@@ -200,7 +235,17 @@ impl Api {
         let island = (original.id.is_empty() && original.target.is_empty())
             .then(|| sent["id"].as_str().filter(|id| valid_id(id)).map(String::from))
             .flatten();
-        Ok(Done { player: None, island })
+        let reply = sent["reply"]
+            .as_str()
+            .map(speakable)
+            .filter(|s| !s.is_empty());
+        let turn_id = sent["turnId"].as_u64();
+        Ok(Done {
+            player: None,
+            island,
+            reply,
+            turn_id,
+        })
     }
 
     /// Desktop actions the brain asked for alongside its reply.
@@ -241,7 +286,12 @@ impl Api {
             _ => None,
         };
         let player = playback.ok_or(Phase::Error)?;
-        Ok(Done { player: Some(player), island: None })
+        Ok(Done {
+            player: Some(player),
+            island: None,
+            reply: None,
+            turn_id: None,
+        })
     }
 
     async fn cloud_speech(&self, original: &Binding, text: &str) -> Result<Vec<u8>> {
@@ -438,33 +488,57 @@ fn replies(cursor: &mut Option<u64>, snapshot: &Snapshot) -> Vec<String> {
         .collect()
 }
 
+/// Advances `cursor` to `turn_id` and returns `reply` only if `turn_id` has not
+/// already been spoken by an intervening snapshot poll.
+fn take_immediate_reply(
+    cursor: &mut Option<u64>,
+    reply: Option<String>,
+    turn_id: Option<u64>,
+) -> Option<String> {
+    let tid = turn_id?;
+    let prev = cursor.unwrap_or(0);
+    if tid <= prev {
+        return None;
+    }
+    *cursor = Some(tid);
+    reply
+}
+
 /// Result of an Island job: audio to play, or the standalone conversation
-/// the server just started for a dictation.
+/// and immediate reply the server just produced for a dictation.
 struct Done {
     player: Option<Playback>,
     island: Option<String>,
+    reply: Option<String>,
+    turn_id: Option<u64>,
 }
 
 #[derive(Default)]
 struct Activity {
     mic: Option<Capture>,
+    live_mic: Option<LiveCapture>,
     capped: Option<Vec<u8>>,
     job: Option<Job<Done>>,
     /// Text of the in-flight speech job, requeued if the server is briefly unreachable.
     speaking: Option<String>,
     player: Option<Playback>,
     queue: std::collections::VecDeque<String>,
+    /// Cooldown after playback finishes so speaker echo settles before re-arming live VAD.
+    vad_resume_at: Option<Instant>,
 }
 
 impl Activity {
-    /// Returns a newly started standalone conversation id, if any.
-    fn finish_job(&mut self, result: Result<Done>) -> Result<Option<String>> {
+    /// Returns `(started_island_id, immediate_reply, immediate_turn_id)` if any.
+    fn finish_job(
+        &mut self,
+        result: Result<Done>,
+    ) -> Result<(Option<String>, Option<String>, Option<u64>)> {
         self.job = None;
         let text = self.speaking.take();
         match result {
             Ok(done) => {
                 self.player = done.player;
-                Ok(done.island)
+                Ok((done.island, done.reply, done.turn_id))
             }
             // Transient: keep the reply and retry this chunk once the server is back.
             Err(Phase::Offline) => {
@@ -483,7 +557,10 @@ impl Activity {
     fn playback_status(&mut self, done: Option<bool>) -> Result<()> {
         match done {
             Some(false) => return Ok(()),
-            Some(true) => self.player = None,
+            Some(true) => {
+                self.player = None;
+                self.vad_resume_at = Some(Instant::now() + Duration::from_millis(350));
+            }
             None => {
                 *self = Self::default();
                 return Err(Phase::Error);
@@ -493,7 +570,7 @@ impl Activity {
     }
 
     fn phase(&self, base: Phase) -> Phase {
-        if self.mic.is_some() {
+        if self.mic.is_some() || self.live_mic.as_ref().is_some_and(LiveCapture::is_speaking) {
             Phase::Recording
         } else if self.player.is_some() {
             Phase::Speaking
@@ -518,6 +595,11 @@ impl Activity {
                         .and_then(Capture::finish)
                         .ok_or(Phase::Error)?,
                 );
+            }
+        }
+        if let Some(live) = &self.live_mic {
+            if live.failed() {
+                self.live_mic = None;
             }
         }
         if let Some(player) = &self.player {
@@ -620,12 +702,34 @@ async fn run(file: PathBuf, commands: Receiver<Command>, status: async_channel::
                             if activity.mic.is_none() && activity.capped.is_none(){continue;}
                             let wav=activity.capped.take().or_else(||activity.mic.take().and_then(Capture::finish));
                             if let (Some(server),Some(bound),Some(bytes))=(&api,&binding,wav) {
-                                activity.job=Some(Box::pin(server.clone().dictate(bound.clone(),bytes)));
+                                activity.job=Some(Box::pin(server.clone().dictate(bound.clone(),bytes,false)));
                             } else {base=Phase::Error;}
                         }
                     }
                 }
                 if activity.tick().is_err(){activity=Activity::default();base=Phase::Error;}
+                // Persistent live VAD mode: keep mic armed only while idle (never during speaking/sending).
+                let want_live = binding.as_ref().is_some_and(|b| b.listen_mode == "live")
+                    && base == Phase::Idle
+                    && activity.mic.is_none()
+                    && activity.capped.is_none()
+                    && activity.job.is_none()
+                    && activity.player.is_none()
+                    && activity.queue.is_empty()
+                    && activity.vad_resume_at.is_none_or(|t| Instant::now() >= t);
+                if want_live {
+                    if activity.live_mic.is_none() {
+                        activity.live_mic = LiveCapture::start();
+                    }
+                    if let Some(wav) = activity.live_mic.as_mut().and_then(LiveCapture::take_utterance) {
+                        activity.live_mic = None;
+                        if let (Some(server), Some(bound)) = (&api, &binding) {
+                            activity.job = Some(Box::pin(server.clone().dictate(bound.clone(), wav, true)));
+                        }
+                    }
+                } else if activity.live_mic.is_some() {
+                    activity.live_mic = None;
+                }
                 if poll.is_none() && Instant::now()>=next {
                     next=Instant::now()+Duration::from_secs(2);
                     let server=discover(&file).ok();
@@ -643,14 +747,16 @@ async fn run(file: PathBuf, commands: Receiver<Command>, status: async_channel::
                 poll=None;
                 match result {
                     Ok(snapshot)=>{
-                        if binding.as_ref()!=Some(&snapshot.binding) {
+                        if binding.as_ref().is_none_or(|b| !b.same_destination(&snapshot.binding)) {
                             // Starting the standalone conversation is not a rebind.
                             if !binding.as_ref().is_some_and(|b| b.adopted_by(&snapshot.binding)) {
                                 activity=Activity::default();
                             }
                             binding=Some(snapshot.binding.clone());
+                        } else if let Some(b) = binding.as_mut() {
+                            b.listen_mode = snapshot.binding.listen_mode.clone();
                         }
-                        if cursor_for.as_ref()!=Some(&snapshot.binding) {
+                        if cursor_for.as_ref().is_none_or(|b| !b.same_destination(&snapshot.binding)) {
                             // A conversation the Island just started has no history to skip.
                             cursor=cursor_for.as_ref()
                                 .filter(|b| b.adopted_by(&snapshot.binding))
@@ -682,17 +788,27 @@ async fn run(file: PathBuf, commands: Receiver<Command>, status: async_channel::
             }
             result=wait(&mut activity.job)=>{
                 match activity.finish_job(result) {
-                    Ok(Some(island))=>{
-                        if let Some(b)=binding.as_mut().filter(|b| b.id.is_empty() && b.target.is_empty()) {
-                            b.target=island;
-                            cursor_for=Some(b.clone());
-                            cursor=Some(0);
-                            // A poll started before the conversation existed would undo this.
-                            poll=None;
-                            next=Instant::now();
+                    Ok((island, immediate_reply, immediate_turn_id))=>{
+                        if let Some(island) = island {
+                            if let Some(b)=binding.as_mut().filter(|b| b.id.is_empty() && b.target.is_empty()) {
+                                b.target=island;
+                                cursor_for=Some(b.clone());
+                                cursor=Some(0);
+                                // A poll started before the conversation existed would undo this.
+                                poll=None;
+                                next=Instant::now();
+                            }
+                        }
+                        if let Some(reply) = take_immediate_reply(&mut cursor, immediate_reply, immediate_turn_id) {
+                            if let Some(bound) = &binding {
+                                activity.queue.extend(
+                                    spoken_chunks(&reply, &bound.tts)
+                                        .into_iter()
+                                        .filter(|chunk| !chunk.trim().is_empty()),
+                                );
+                            }
                         }
                     }
-                    Ok(None)=>{}
                     Err(phase)=>{
                         // A recording dropped because its destination changed gets
                         // visible feedback instead of a silent idle face.
@@ -776,8 +892,24 @@ mod tests {
     #[test]
     fn dictation_reports_started_conversation() {
         let mut activity = Activity::default();
-        let done = Done { player: None, island: Some("island-1".into()) };
-        assert_eq!(activity.finish_job(Ok(done)), Ok(Some("island-1".into())));
+        let done = Done { player: None, island: Some("island-1".into()), reply: Some("Hi.".into()), turn_id: Some(2) };
+        assert_eq!(activity.finish_job(Ok(done)), Ok((Some("island-1".into()), Some("Hi.".into()), Some(2))));
+    }
+
+    #[test]
+    fn immediate_reply_deduplicates_against_intervening_poll() {
+        let mut cursor = Some(0);
+        assert_eq!(
+            take_immediate_reply(&mut cursor, Some("Hello.".into()), Some(2)),
+            Some("Hello.".into())
+        );
+        assert_eq!(cursor, Some(2));
+        // If a poll already advanced the cursor to 2, immediate reply must not double-speak.
+        assert_eq!(
+            take_immediate_reply(&mut cursor, Some("Hello.".into()), Some(2)),
+            None
+        );
+        assert_eq!(cursor, Some(2));
     }
 
     #[test]
@@ -798,6 +930,7 @@ mod tests {
                 tts: "windows".into(),
                 voice: String::new(),
                 stt: "groq".into(),
+                listen_mode: "ptt".into(),
                 target: "sess-1".into(),
             },
             failed: false,
@@ -963,7 +1096,7 @@ async fn node_voice_bridge() {
     assert_eq!(binding.id, "test-session");
     assert!(api
         .clone()
-        .dictate(binding.clone(), crate::audio::synthetic_wav())
+        .dictate(binding.clone(), crate::audio::synthetic_wav(), false)
         .await
         .is_ok());
     let response = api
@@ -992,7 +1125,7 @@ async fn node_voice_bridge() {
     // The fixture rebinds after all client checks, just before routing this POST.
     assert!(matches!(
         api.clone()
-            .dictate(binding, crate::audio::synthetic_wav())
+            .dictate(binding, crate::audio::synthetic_wav(), false)
             .await,
         Err(Phase::Error)
     ));

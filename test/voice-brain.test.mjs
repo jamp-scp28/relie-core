@@ -224,34 +224,66 @@ describe('handleVoiceMessage standalone brain', () => {
     }
   });
 
-  it('falls back to the agent path when Groq returns 500', async () => {
+  it('retries Groq once on 500, then speaks a short error and stays on Groq (never traps in agy)', async () => {
     const t = context();
     try {
-      t.ctx.voice = { fetchImpl: async () => new Response('boom', { status: 500 }) };
+      let calls = 0;
+      t.ctx.voice = {
+        fetchImpl: async () => {
+          calls += 1;
+          return new Response('boom', { status: 500 });
+        },
+      };
       const out = await send(t.ctx, 'hello');
-      assert.deepEqual(out, { id: 'agent-session' });
-      assert.equal(t.created.length, 1);
-      assert.ok(t.created[0].prompt.endsWith('hello'));
-      assert.equal(t.ctx.island.id, 'agent-session');
+      assert.equal(calls, 2, 'should retry Groq once');
+      assert.ok(out.id);
+      assert.match(out.reply, /trouble reaching my brain/i);
+      assert.equal(t.created.length, 0, 'must never fall back to coding-agent session');
+      assert.equal(getSession(t.ctx.db, out.id).engine, 'groq');
+      assert.equal(t.ctx.island.id, out.id);
       assert.equal(t.ctx.island.starting, false);
-      assert.equal(t.ctx.db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE engine = 'groq'").get().n, 0);
     } finally {
       t.close();
     }
   });
 
-  it('falls back to a fresh agent session when Groq fails on a follow-up', async () => {
+  it('recovers cleanly on the Groq retry when the second attempt succeeds', async () => {
     const t = context();
     try {
       let calls = 0;
       t.ctx.voice = {
-        fetchImpl: async () => (++calls === 1 ? chat({ role: 'assistant', content: 'Hello.' }) : new Response('down', { status: 503 })),
+        fetchImpl: async () => {
+          calls += 1;
+          if (calls === 1) return chat({ role: 'assistant', content: 'Hello.' });
+          if (calls === 2) return new Response('down', { status: 503 });
+          return chat({ role: 'assistant', content: 'Back online.' });
+        },
       };
       const first = await send(t.ctx, 'hi');
-      const out = await send(t.ctx, 'again', first.id);
-      assert.equal(out.id, 'agent-session');
+      const second = await send(t.ctx, 'again', first.id);
+      assert.equal(second.id, first.id);
+      assert.equal(second.reply, 'Back online.');
+      assert.equal(t.created.length, 0);
       assert.equal(t.sent.length, 0);
-      assert.equal(t.created.length, 1);
+    } finally {
+      t.close();
+    }
+  });
+
+  it('does not retry permanent 401 errors', async () => {
+    const t = context();
+    try {
+      let calls = 0;
+      t.ctx.voice = {
+        fetchImpl: async () => {
+          calls += 1;
+          return new Response('unauthorized', { status: 401 });
+        },
+      };
+      const out = await send(t.ctx, 'hello');
+      assert.equal(calls, 1, 'must not retry permanent 401');
+      assert.match(out.reply, /trouble reaching my brain/i);
+      assert.equal(t.created.length, 0);
     } finally {
       t.close();
     }

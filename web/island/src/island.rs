@@ -74,6 +74,7 @@ fn show(window: HWND, scale: f32) {
         SetWindowLongPtrW(window, GWL_STYLE, island_window_style(style) as isize);
         let ex = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
         SetWindowLongPtrW(window, GWL_EXSTYLE, island_window_ex_style(ex) as isize);
+        let _ = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
         let _ = SetWindowPos(
             window,
             Some(HWND_TOPMOST),

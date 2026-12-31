@@ -6,7 +6,7 @@
  * - POST /api/voice/transcribe
  * - POST /api/voice/speak
  */
-import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID, scryptSync } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -31,14 +31,17 @@ import {
 } from './voice-brain.mjs';
 import { createConfirmations } from './island-hands.mjs';
 import { createWindowsHostClient } from './windows-host.mjs';
+import { readVoiceMetrics, recordVoiceMetric, summarizeVoiceMetrics } from './voice-metrics.mjs';
 
 export const STT_PROVIDERS = Object.freeze(['groq', 'deepseek']);
 export const TTS_PROVIDERS = Object.freeze(['windows', 'groq', 'deepseek']);
+export const LISTEN_MODES = Object.freeze(['ptt', 'live']);
 export const DEFAULT_VOICE_SETTINGS = Object.freeze({
   stt: 'groq',
   tts: 'windows',
   voice: '',
   sessionId: '',
+  listenMode: 'ptt',
 });
 
 export const WAV_SAMPLE_RATE = 16_000;
@@ -239,6 +242,7 @@ function readStoredVoicePrefs(workspace) {
       tts: TTS_PROVIDERS.includes(raw.tts) ? raw.tts : DEFAULT_VOICE_SETTINGS.tts,
       voice: typeof raw.voice === 'string' ? raw.voice.trim() : DEFAULT_VOICE_SETTINGS.voice,
       sessionId: typeof raw.sessionId === 'string' ? raw.sessionId.trim() : DEFAULT_VOICE_SETTINGS.sessionId,
+      listenMode: LISTEN_MODES.includes(raw.listenMode) ? raw.listenMode : DEFAULT_VOICE_SETTINGS.listenMode,
     };
   } catch {
     return { ...DEFAULT_VOICE_SETTINGS };
@@ -252,6 +256,7 @@ function writeStoredVoicePrefs(workspace, prefs) {
     tts: prefs.tts,
     voice: prefs.voice,
     sessionId: prefs.sessionId,
+    listenMode: LISTEN_MODES.includes(prefs.listenMode) ? prefs.listenMode : DEFAULT_VOICE_SETTINGS.listenMode,
   };
   writeFileAtomic(voiceSettingsPath(ws), `${JSON.stringify(payload, null, 2)}\n`, 0o600);
   return payload;
@@ -265,6 +270,7 @@ function buildSafeVoiceSettings(prefs, secrets) {
     groqConfigured: Boolean(secrets.groqKey),
     deepseekConfigured: Boolean(secrets.deepseekKey),
     sessionId: prefs.sessionId,
+    listenMode: LISTEN_MODES.includes(prefs.listenMode) ? prefs.listenMode : DEFAULT_VOICE_SETTINGS.listenMode,
   };
 }
 
@@ -341,6 +347,18 @@ export function updateVoiceSettings(workspace, body) {
 
   if (body.sessionId !== undefined) {
     nextPrefs.sessionId = validateSafeString(body.sessionId, 'sessionId', MAX_STRING_FIELD_LEN);
+    prefsChanged = true;
+  }
+
+  if (body.listenMode !== undefined) {
+    if (typeof body.listenMode !== 'string') {
+      throw httpError(400, `Invalid listenMode; expected one of: ${LISTEN_MODES.join(', ')}`);
+    }
+    const listenMode = body.listenMode.trim().toLowerCase();
+    if (!LISTEN_MODES.includes(listenMode)) {
+      throw httpError(400, `Invalid listenMode; expected one of: ${LISTEN_MODES.join(', ')}`);
+    }
+    nextPrefs.listenMode = listenMode;
     prefsChanged = true;
   }
 
@@ -516,39 +534,81 @@ async function handleVoiceMessage(ctx) {
   const current = sessionId ? null : activeIsland(ctx);
   const islandRecord = current && db ? isIslandRecord(getSession(db, current)) : false;
   if (!sessionId && db) {
-    // Fast path: answer with the Groq brain when a key is configured. Any failure falls back to the agent path.
+    // Fast path: answer with the Groq brain when a key is configured.
+    // On a transient error (before any tool acted), retry Groq once; if it still fails,
+    // speak a short error and stay on Groq instead of trapping the Island in a slow agent session.
     const groqKey = readGroqKey(workspace);
     if (groqKey && (!current || islandRecord)) {
       if (island.starting) throw httpError(409, 'Island is starting');
       island.starting = true;
+      const msgStart = Date.now();
       try {
         const history = current ? islandHistory(db, current) : [];
         const acted = [];
         // Desktop actions (bring Relie Web forward) the Island app runs after this reply.
         const host = [];
-        let reply;
+        const confirmations = (island.confirmations ??= createConfirmations());
+        const turn = randomUUID();
+        // Open the confirmation turn once per user message so a retry never drops a pending yes/no.
+        confirmations.begin(turn);
+        const deadline = AbortSignal.timeout(30_000);
+        const isTransient = (err) => {
+          if (!err || err.timedOut || deadline.aborted) return false;
+          if (err.status == null) return true; // network error
+          return err.status === 429 || err.status >= 500;
+        };
+        const runBrain = () => answerIsland({
+          db, api, groqKey, history, prompt, fetchImpl: ctx.voice?.fetchImpl ?? fetch,
+          pinsFile: ctx.pinsFile ?? null, ui: ctx.islandUi ?? null,
+          confirmations, acted, host, turn, signal: deadline,
+          windowsHost: ctx.windowsHost ?? createWindowsHostClient({ workspace }),
+          // Groq's Orpheus voice only speaks English.
+          language: readStoredVoicePrefs(workspace).tts === 'groq' ? 'en' : '',
+        });
+        let reply = '';
+        let metrics = null;
+        let retried = false;
+        let lastErr = null;
         try {
-          ({ text: reply } = await answerIsland({
-            db, api, groqKey, history, prompt, fetchImpl: ctx.voice?.fetchImpl ?? fetch,
-            pinsFile: ctx.pinsFile ?? null, ui: ctx.islandUi ?? null,
-            confirmations: (island.confirmations ??= createConfirmations()), acted, host,
-            windowsHost: ctx.windowsHost ?? createWindowsHostClient({ workspace }),
-            // Groq's Orpheus voice only speaks English.
-            language: readStoredVoicePrefs(workspace).tts === 'groq' ? 'en' : '',
-          }));
-        } catch (err) {
-          // Once a tool changed something, the agent fallback would repeat it. Report instead.
-          if (!acted.length) throw err;
-          console.warn(`Island brain failed after acting: ${redactSecrets(err?.message, [groqKey])}`);
-          reply = `I did ${acted.length === 1 ? 'that' : 'part of that'}, but lost my connection before finishing. Check Relie Web.`;
+          ({ text: reply, metrics } = await runBrain());
+        } catch (firstErr) {
+          lastErr = firstErr;
+          if (!acted.length && isTransient(firstErr)) {
+            retried = true;
+            await new Promise((r) => setTimeout(r, 250));
+            try {
+              ({ text: reply, metrics } = await runBrain());
+              lastErr = null;
+            } catch (secondErr) {
+              lastErr = secondErr;
+            }
+          }
         }
-        // Nothing is written until Groq answered (or acted), so a failure leaves no half-recorded exchange.
+        if (lastErr) {
+          const safeErr = redactSecrets(lastErr?.message || 'Island brain failed', [groqKey]);
+          console.warn(`Island brain failed (retried=${retried}, acted=${acted.length}): ${safeErr}`);
+          reply = acted.length
+            ? `I did ${acted.length === 1 ? 'that' : 'part of that'}, but lost my connection before finishing. Check Relie Web.`
+            : 'Sorry, I had trouble reaching my brain just now. Try saying that again.';
+          recordVoiceMetric(workspace, {
+            kind: 'message', engine: 'groq', retried, acted: acted.length,
+            totalMs: Date.now() - msgStart, error: safeErr,
+          });
+        } else {
+          recordVoiceMetric(workspace, {
+            kind: 'message', engine: 'groq', retried,
+            brainMs: metrics?.brainMs ?? null,
+            toolRounds: metrics?.toolRounds ?? 0,
+            tools: metrics?.tools ?? [],
+            totalMs: Date.now() - msgStart,
+          });
+        }
         const id = current || createIslandRecord(db);
         island.id = id;
-        appendIslandExchange(db, id, { prompt, reply });
-        return host.length ? { id, host } : { id };
-      } catch (err) {
-        console.warn(`Island brain unavailable, using agent: ${redactSecrets(err?.message, [groqKey])}`);
+        const { assistantTurn } = appendIslandExchange(db, id, { prompt, reply });
+        return host.length
+          ? { id, reply, turnId: assistantTurn, host }
+          : { id, reply, turnId: assistantTurn };
       } finally {
         island.starting = false;
       }
@@ -592,6 +652,7 @@ async function handleVoiceTranscribe({ workspace, body, voice }) {
   const fetchImpl = voice?.fetchImpl ?? fetch;
   const timeoutMs = voice?.timeoutMs ?? DEFAULT_PROVIDER_TIMEOUT_MS;
 
+  const sttStart = Date.now();
   try {
     if (prefs.stt === 'groq') {
       if (!secrets.groqKey) {
@@ -605,7 +666,9 @@ async function handleVoiceTranscribe({ workspace, body, voice }) {
         // Groq's Orpheus voice only speaks English, so the conversation is English.
         language: prefs.tts === 'groq' ? 'en' : '',
       });
-      return { text: dropSilenceHallucination(text) };
+      const cleaned = dropSilenceHallucination(text);
+      recordVoiceMetric(ws, { kind: 'stt', provider: 'groq', ms: Date.now() - sttStart, chars: cleaned.length });
+      return { text: cleaned };
     }
 
     if (prefs.stt === 'deepseek') {
@@ -618,12 +681,15 @@ async function handleVoiceTranscribe({ workspace, body, voice }) {
         fetchImpl,
         timeoutMs,
       });
-      return { text: dropSilenceHallucination(text) };
+      const cleaned = dropSilenceHallucination(text);
+      recordVoiceMetric(ws, { kind: 'stt', provider: 'deepseek', ms: Date.now() - sttStart, chars: cleaned.length });
+      return { text: cleaned };
     }
 
     throw httpError(400, `Unsupported stt provider: ${prefs.stt}`);
   } catch (err) {
     const safeMsg = redactSecrets(err?.message || 'Transcription failed', [secrets.groqKey, secrets.deepseekKey]);
+    recordVoiceMetric(ws, { kind: 'stt', provider: prefs.stt, ms: Date.now() - sttStart, error: safeMsg });
     throw httpError(Number.isInteger(err?.status) ? err.status : 502, safeMsg);
   }
 }
@@ -650,43 +716,55 @@ async function handleVoiceSpeak({ workspace, body, voice }) {
     throw httpError(400, 'TTS provider is set to windows; select groq or deepseek for cloud speech');
   }
 
+  const ttsStart = Date.now();
   try {
     if (prefs.tts === 'groq') {
       if (!secrets.groqKey) {
         throw httpError(400, 'Groq API key is not configured');
       }
-      return await speakWithGroq({
+      const out = await speakWithGroq({
         text,
         voice: prefs.voice,
         apiKey: secrets.groqKey,
         fetchImpl,
         timeoutMs,
       });
+      recordVoiceMetric(ws, { kind: 'tts', provider: 'groq', ms: Date.now() - ttsStart, chars: text.length });
+      return out;
     }
 
     if (prefs.tts === 'deepseek') {
       if (!secrets.deepseekKey) {
         throw httpError(400, 'DeepSeek API key is not configured');
       }
-      return await speakWithDeepSeek({
+      const out = await speakWithDeepSeek({
         text,
         voice: prefs.voice,
         apiKey: secrets.deepseekKey,
         fetchImpl,
         timeoutMs,
       });
+      recordVoiceMetric(ws, { kind: 'tts', provider: 'deepseek', ms: Date.now() - ttsStart, chars: text.length });
+      return out;
     }
 
     throw httpError(400, `Unsupported tts provider: ${prefs.tts}`);
   } catch (err) {
     const safeMsg = redactSecrets(err?.message || 'Speech synthesis failed', [secrets.groqKey, secrets.deepseekKey]);
+    recordVoiceMetric(ws, { kind: 'tts', provider: prefs.tts, ms: Date.now() - ttsStart, error: safeMsg });
     throw httpError(Number.isInteger(err?.status) ? err.status : 502, safeMsg);
   }
+}
+
+async function handleGetVoiceMetrics({ workspace }) {
+  const ws = requireWorkspace(workspace);
+  return summarizeVoiceMetrics(readVoiceMetrics(ws, 60));
 }
 
 export const VOICE_ROUTES = [
   ['GET', '/api/voice/settings', handleGetVoiceSettings],
   ['POST', '/api/voice/settings', handlePostVoiceSettings],
+  ['GET', '/api/voice/metrics', handleGetVoiceMetrics],
   ['POST', '/api/voice/message', handleVoiceMessage],
   ['POST', '/api/voice/transcribe', handleVoiceTranscribe],
   ['POST', '/api/voice/speak', handleVoiceSpeak],

@@ -1,6 +1,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rodio::{Decoder, OutputStream, Sink};
 use std::{
+    collections::VecDeque,
     io::Cursor,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -54,22 +55,204 @@ impl Mono {
         if self.failed || self.samples.is_empty() {
             return None;
         }
-        let size = self.samples.len() as u32 * 2;
-        let mut out = Vec::with_capacity(44 + size as usize);
-        out.extend(b"RIFF");
-        out.extend((36 + size).to_le_bytes());
-        out.extend(b"WAVEfmt ");
-        out.extend(16u32.to_le_bytes());
-        out.extend(1u16.to_le_bytes()); // PCM
-        out.extend(1u16.to_le_bytes()); // mono
-        out.extend(RATE.to_le_bytes());
-        out.extend((RATE * 2).to_le_bytes());
-        out.extend(2u16.to_le_bytes());
-        out.extend(16u16.to_le_bytes());
-        out.extend(b"data");
-        out.extend(size.to_le_bytes());
-        out.extend(self.samples.iter().flat_map(|x| x.to_le_bytes()));
-        Some(out)
+        Some(encode_pcm16_wav(&self.samples))
+    }
+}
+
+fn encode_pcm16_wav(samples: &[i16]) -> Vec<u8> {
+    let size = samples.len() as u32 * 2;
+    let mut out = Vec::with_capacity(44 + size as usize);
+    out.extend(b"RIFF");
+    out.extend((36 + size).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16u32.to_le_bytes());
+    out.extend(1u16.to_le_bytes()); // PCM
+    out.extend(1u16.to_le_bytes()); // mono
+    out.extend(RATE.to_le_bytes());
+    out.extend((RATE * 2).to_le_bytes());
+    out.extend(2u16.to_le_bytes());
+    out.extend(16u16.to_le_bytes());
+    out.extend(b"data");
+    out.extend(size.to_le_bytes());
+    out.extend(samples.iter().flat_map(|x| x.to_le_bytes()));
+    out
+}
+
+const VAD_FRAME_SAMPLES: usize = 640; // 40ms at 16kHz
+const VAD_PREROLL_SAMPLES: usize = 4_800; // 300ms pre-roll
+const VAD_MIN_UTTERANCE_SAMPLES: usize = 4_000; // 250ms minimum speech
+const VAD_MAX_UTTERANCE_SAMPLES: usize = RATE as usize * 30; // 30s max live utterance
+const VAD_START_RMS: f32 = 0.018;
+const VAD_STOP_RMS: f32 = 0.012;
+const VAD_START_FRAMES: usize = 3; // 120ms above start threshold
+const VAD_SILENCE_FRAMES: usize = 20; // 800ms trailing silence
+
+#[derive(Default)]
+struct VadState {
+    phase: u64,
+    sum: f32,
+    count: u32,
+    frame_buf: Vec<i16>,
+    pre_roll: VecDeque<i16>,
+    utterance: Vec<i16>,
+    speaking: bool,
+    loud_frames: usize,
+    silent_frames: usize,
+    ready: Option<Vec<u8>>,
+    failed: bool,
+}
+
+impl VadState {
+    fn push_resampled(&mut self, frame: f32, rate: u32) {
+        if self.ready.is_some() {
+            return;
+        }
+        self.sum += frame;
+        self.count += 1;
+        self.phase += RATE as u64;
+        if self.phase >= rate as u64 {
+            let value = (self.sum / self.count as f32).clamp(-1., 1.);
+            let sample = (value * 32768.).round() as i16;
+            while self.phase >= rate as u64 && self.ready.is_none() {
+                self.push_16k(sample);
+                self.phase -= rate as u64;
+            }
+            self.sum = 0.;
+            self.count = 0;
+        }
+    }
+
+    fn push_16k(&mut self, sample: i16) {
+        self.frame_buf.push(sample);
+        if self.frame_buf.len() < VAD_FRAME_SAMPLES {
+            return;
+        }
+        let rms = frame_rms(&self.frame_buf);
+        if !self.speaking {
+            for &s in &self.frame_buf {
+                if self.pre_roll.len() >= VAD_PREROLL_SAMPLES {
+                    self.pre_roll.pop_front();
+                }
+                self.pre_roll.push_back(s);
+            }
+            if rms >= VAD_START_RMS {
+                self.loud_frames += 1;
+                if self.loud_frames >= VAD_START_FRAMES {
+                    self.speaking = true;
+                    self.silent_frames = 0;
+                    self.utterance.clear();
+                    self.utterance.extend(self.pre_roll.drain(..));
+                }
+            } else {
+                self.loud_frames = 0;
+            }
+        } else {
+            self.utterance.extend_from_slice(&self.frame_buf);
+            if rms < VAD_STOP_RMS {
+                self.silent_frames += 1;
+            } else {
+                self.silent_frames = 0;
+            }
+            if self.silent_frames >= VAD_SILENCE_FRAMES
+                || self.utterance.len() >= VAD_MAX_UTTERANCE_SAMPLES
+            {
+                self.speaking = false;
+                self.loud_frames = 0;
+                self.silent_frames = 0;
+                if self.utterance.len() >= VAD_MIN_UTTERANCE_SAMPLES {
+                    self.ready = Some(encode_pcm16_wav(&self.utterance));
+                }
+                self.utterance.clear();
+            }
+        }
+        self.frame_buf.clear();
+    }
+}
+
+fn frame_rms(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.;
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let v = s as f64 / 32768.0;
+            v * v
+        })
+        .sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+pub struct LiveCapture {
+    _stream: cpal::Stream,
+    vad: Arc<Mutex<VadState>>,
+}
+
+impl LiveCapture {
+    pub fn start() -> Option<Self> {
+        let device = cpal::default_host().default_input_device()?;
+        let supported = device.default_input_config().ok()?;
+        let config = supported.config();
+        let channels = config.channels as usize;
+        let rate = config.sample_rate.0;
+        if channels == 0 || rate == 0 {
+            return None;
+        }
+        let vad = Arc::new(Mutex::new(VadState::default()));
+        let input = vad.clone();
+        let errors = vad.clone();
+        let stream = device
+            .build_input_stream_raw(
+                &config,
+                supported.sample_format(),
+                move |data, _| {
+                    let Ok(mut state) = input.lock() else { return };
+                    macro_rules! mix {
+                        ($ty:ty) => {
+                            if let Some(samples) = data.as_slice::<$ty>() {
+                                for frame in samples.chunks_exact(channels) {
+                                    let sum: f32 = frame
+                                        .iter()
+                                        .map(|&s| cpal::Sample::to_sample::<f32>(s))
+                                        .sum();
+                                    state.push_resampled(sum / channels as f32, rate);
+                                }
+                                return;
+                            }
+                        };
+                    }
+                    mix!(f32);
+                    mix!(i16);
+                    mix!(u16);
+                    mix!(i32);
+                    mix!(f64);
+                    mix!(i8);
+                    mix!(u8);
+                    mix!(u32);
+                    state.failed = true;
+                },
+                move |_| {
+                    if let Ok(mut state) = errors.lock() {
+                        state.failed = true;
+                    }
+                },
+                None,
+            )
+            .ok()?;
+        stream.play().ok()?;
+        Some(Self { _stream: stream, vad })
+    }
+
+    pub fn failed(&self) -> bool {
+        self.vad.lock().map_or(true, |s| s.failed)
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.vad.lock().map_or(false, |s| s.speaking)
+    }
+
+    pub fn take_utterance(&mut self) -> Option<Vec<u8>> {
+        self.vad.lock().ok()?.ready.take()
     }
 }
 
@@ -389,6 +572,30 @@ mod tests {
         assert_eq!(m.wav().unwrap().len(), 1_920_044);
         m.failed = true;
         assert!(m.wav().is_none());
+    }
+
+    #[test]
+    fn vad_emits_wav_after_speech_and_trailing_silence_and_ignores_clicks() {
+        let mut vad = VadState::default();
+        // Single short loud click (40ms) should not trigger speech.
+        for _ in 0..VAD_FRAME_SAMPLES {
+            vad.push_16k(4_000);
+        }
+        assert!(!vad.speaking);
+        assert!(vad.ready.is_none());
+
+        // 400ms of speech followed by 840ms of silence should emit a valid WAV.
+        for _ in 0..(VAD_FRAME_SAMPLES * 10) {
+            vad.push_16k(4_000);
+        }
+        assert!(vad.speaking);
+        for _ in 0..(VAD_FRAME_SAMPLES * (VAD_SILENCE_FRAMES + 1)) {
+            vad.push_16k(0);
+        }
+        assert!(!vad.speaking);
+        let wav = vad.ready.take().expect("expected completed WAV utterance");
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
     }
 }
 

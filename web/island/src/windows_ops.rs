@@ -8,9 +8,12 @@
 //! - Coordinate-level mouse (`click`, `scroll`, `drag`), Unicode `type_text`, key chords (`press_key`),
 //!   and clipboard-preserving `paste` via `SendInput`.
 
+use base64::{engine::general_purpose::STANDARD, Engine};
+use image::{imageops::FilterType, ImageFormat, RgbImage};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
+    io::Cursor,
     mem::size_of,
     path::{Path, PathBuf},
     thread,
@@ -20,7 +23,14 @@ use windows::{
     core::{BOOL, BSTR, PCWSTR, PWSTR},
     Win32::{
         Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, RECT, WPARAM},
-        Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
+        Graphics::{
+            Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
+            Gdi::{
+                BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+                GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+                BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+            },
+        },
         System::{
             Com::{
                 CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER,
@@ -128,6 +138,14 @@ pub struct AccessibilityState {
 pub struct WindowStateResult {
     pub window: WindowInfo,
     pub accessibility: Option<AccessibilityState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenshotResult {
+    pub window: WindowInfo,
+    pub width: u32,
+    pub height: u32,
+    pub data_url: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,6 +319,30 @@ impl WindowsEngine {
         Ok(WindowStateResult {
             window: info,
             accessibility: Some(state),
+        })
+    }
+
+    pub fn capture_window_screenshot(
+        &self,
+        id: Option<u64>,
+    ) -> Result<ScreenshotResult, String> {
+        let hwnd = match id {
+            Some(win_id) => hwnd_from_id(win_id)?,
+            None => active_non_island_hwnd(&self.list_windows())?,
+        };
+        let info = window_info(hwnd).ok_or_else(|| "target window is no longer open".to_string())?;
+        if info.minimized || info.bounds.width <= 0 || info.bounds.height <= 0 {
+            return Err(format!(
+                "window \"{}\" is minimized or has empty bounds",
+                info.title
+            ));
+        }
+        let (width, height, png_bytes) = capture_rect_png(&info.bounds, 1024)?;
+        Ok(ScreenshotResult {
+            window: info,
+            width,
+            height,
+            data_url: format!("data:image/png;base64,{}", STANDARD.encode(png_bytes)),
         })
     }
 
@@ -1342,6 +1384,108 @@ pub const fn rect_center(left: i32, top: i32, right: i32, bottom: i32) -> Option
     Some((left + (right - left) / 2, top + (bottom - top) / 2))
 }
 
+pub fn downscale_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+    if width <= max_width || max_width == 0 {
+        return (width.max(1), height.max(1));
+    }
+    let scaled_h = ((height as u64) * (max_width as u64) / (width as u64)).max(1) as u32;
+    (max_width, scaled_h)
+}
+
+fn active_non_island_hwnd(open: &[WindowInfo]) -> Result<HWND, String> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() && IsWindow(Some(fg)).as_bool() && !IsIconic(fg).as_bool() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid != GetCurrentProcessId() {
+                return Ok(fg);
+            }
+        }
+    }
+    open.iter()
+        .find(|w| !w.minimized && w.bounds.width > 0 && w.bounds.height > 0)
+        .map(|w| HWND(w.id as usize as *mut _))
+        .ok_or_else(|| "no visible active window to capture".to_string())
+}
+
+fn capture_rect_png(bounds: &WindowBounds, max_width: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let w = bounds.width.clamp(1, 7680);
+    let h = bounds.height.clamp(1, 4320);
+    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return Err("GetDC(screen) failed".to_string());
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return Err("CreateCompatibleDC failed".to_string());
+        }
+        let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+        if bmp.is_invalid() {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return Err("CreateCompatibleBitmap failed".to_string());
+        }
+        let prev = SelectObject(mem_dc, bmp.into());
+        let blt_ok = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), bounds.x, bounds.y, SRCCOPY).is_ok();
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let lines = if blt_ok {
+            GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                h as u32,
+                Some(bgra.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+        let _ = SelectObject(mem_dc, prev);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+        if lines == 0 {
+            return Err("window screenshot capture failed".to_string());
+        }
+    }
+
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for px in bgra.chunks_exact(4) {
+        rgb.push(px[2]);
+        rgb.push(px[1]);
+        rgb.push(px[0]);
+    }
+    let img = RgbImage::from_raw(w as u32, h as u32, rgb)
+        .ok_or_else(|| "screenshot buffer size mismatch".to_string())?;
+    let (out_w, out_h) = downscale_dimensions(w as u32, h as u32, max_width);
+    let final_img = if out_w != w as u32 || out_h != h as u32 {
+        image::imageops::resize(&img, out_w, out_h, FilterType::Triangle)
+    } else {
+        img
+    };
+    let mut png = Cursor::new(Vec::new());
+    final_img
+        .write_to(&mut png, ImageFormat::Png)
+        .map_err(|e| format!("PNG encoding failed: {e}"))?;
+    Ok((out_w, out_h, png.into_inner()))
+}
+
 pub fn app_display_name(app: &str) -> String {
     let base = Path::new(app)
         .file_stem()
@@ -1483,6 +1627,8 @@ mod tests {
         assert_eq!(window_to_screen(&b, 25, 40), (125, 90));
         assert_eq!(rect_center(10, 20, 50, 80), Some((30, 50)));
         assert_eq!(rect_center(50, 20, 50, 80), None);
+        assert_eq!(downscale_dimensions(2048, 1024, 1024), (1024, 512));
+        assert_eq!(downscale_dimensions(800, 600, 1024), (800, 600));
     }
 
     #[test]

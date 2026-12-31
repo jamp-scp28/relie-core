@@ -403,6 +403,7 @@ pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Decodes one 4-byte little-endian length-prefixed frame from a buffer.
+#[cfg(test)]
 pub fn decode_frame(buf: &[u8]) -> Result<Option<(&[u8], usize)>, String> {
     if buf.len() < 4 {
         return Ok(None);
@@ -518,6 +519,10 @@ fn dispatch_method(engine: &mut WindowsEngine, method: &str, params: &Value) -> 
             let id = extract_window_id(params)?;
             let include_text = params["include_text"].as_bool().unwrap_or(true);
             Ok(json!(engine.get_window_state(id, include_text)?))
+        }
+        "capture_screenshot" => {
+            let id = extract_window_id(params).ok();
+            Ok(json!(engine.capture_window_screenshot(id)?))
         }
         "click_element" => {
             let id = extract_window_id(params)?;

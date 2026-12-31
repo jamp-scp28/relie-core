@@ -207,6 +207,7 @@ export const VOICE_SETTINGS_DEFAULTS = Object.freeze({
   groqConfigured: false,
   deepseekConfigured: false,
   sessionId: '',
+  listenMode: 'ptt',
 });
 
 const VOICE_QUERY_KEYWORDS = Object.freeze([
@@ -1508,10 +1509,13 @@ export function formatBrainImportNotice(result = {}, { dryRun = false } = {}) {
  *
  * @param {Record<string, any> | null | undefined} raw
  */
+export const VOICE_LISTEN_MODES = Object.freeze(['ptt', 'live']);
+
 export function normalizeVoiceSettings(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const rawStt = typeof src.stt === 'string' ? src.stt.trim().toLowerCase() : '';
   const rawTts = typeof src.tts === 'string' ? src.tts.trim().toLowerCase() : '';
+  const rawListen = typeof src.listenMode === 'string' ? src.listenMode.trim().toLowerCase() : '';
   return {
     stt: VOICE_STT_PROVIDERS.includes(rawStt) ? rawStt : VOICE_SETTINGS_DEFAULTS.stt,
     tts: VOICE_TTS_PROVIDERS.includes(rawTts) ? rawTts : VOICE_SETTINGS_DEFAULTS.tts,
@@ -1519,6 +1523,7 @@ export function normalizeVoiceSettings(raw) {
     groqConfigured: Boolean(src.groqConfigured),
     deepseekConfigured: Boolean(src.deepseekConfigured),
     sessionId: typeof src.sessionId === 'string' ? src.sessionId.trim() : '',
+    listenMode: VOICE_LISTEN_MODES.includes(rawListen) ? rawListen : 'ptt',
   };
 }
 
@@ -1574,6 +1579,14 @@ export function buildVoiceSettingsPatch(patch = {}) {
 
   if (patch.sessionId !== undefined) {
     out.sessionId = String(patch.sessionId ?? '').trim();
+  }
+
+  if (patch.listenMode !== undefined) {
+    const mode = String(patch.listenMode ?? '').trim().toLowerCase();
+    if (!VOICE_LISTEN_MODES.includes(mode)) {
+      throw new Error(`Invalid listen mode "${mode}": expected ${VOICE_LISTEN_MODES.join(' or ')}`);
+    }
+    out.listenMode = mode;
   }
 
   if (patch.groqKey !== undefined) {

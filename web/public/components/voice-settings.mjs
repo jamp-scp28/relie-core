@@ -188,6 +188,7 @@ export function createVoiceSettingsSection({ doc, requester, onRender = null, on
         if (payload.tts !== undefined) next.tts = payload.tts;
         if (payload.voice !== undefined) next.voice = payload.voice;
         if (payload.sessionId !== undefined) next.sessionId = payload.sessionId;
+        if (payload.listenMode !== undefined) next.listenMode = payload.listenMode;
         if (payload.groqKey !== undefined) next.groqConfigured = payload.groqKey.length > 0;
         if (payload.deepseekKey !== undefined) next.deepseekConfigured = payload.deepseekKey.length > 0;
         settings = normalizeVoiceSettings(next);
@@ -690,6 +691,49 @@ export function createVoiceSettingsSection({ doc, requester, onRender = null, on
                   settings.tts === 'windows'
                     ? 'Uses local Windows SAPI voices. Enter part of a voice name or leave blank for the default.'
                     : 'Synthesizes audio in Node using the selected cloud provider.',
+                ),
+              ),
+              h(
+                'label',
+                { class: 'config-field config-field--full' },
+                h(
+                  'span',
+                  { class: 'config-field-label' },
+                  'Island listening mode',
+                  h(
+                    'span',
+                    { class: 'config-badge', 'data-voice-listen-badge': 'true' },
+                    settings.listenMode === 'live' ? 'Live (VAD)' : 'Push-to-talk',
+                  ),
+                ),
+                h(
+                  'select',
+                  {
+                    class: 'config-select',
+                    name: 'voice_listen_mode',
+                    'aria-label': 'Island listening mode',
+                    'data-voice-field': 'listenMode',
+                    disabled: busy.has('listenMode'),
+                    onChange: (ev) => {
+                      const val = String(ev?.target?.value ?? 'ptt');
+                      void savePatch(
+                        { listenMode: val },
+                        {
+                          busyKey: 'listenMode',
+                          successLabel: val === 'live'
+                            ? 'Live hands-free listening enabled.'
+                            : 'Switched back to push-to-talk (Ctrl+Alt+S).',
+                        },
+                      );
+                    },
+                  },
+                  h('option', { value: 'ptt', selected: settings.listenMode !== 'live' }, 'Push-to-talk (hold Ctrl+Alt+S)'),
+                  h('option', { value: 'live', selected: settings.listenMode === 'live' }, 'Live hands-free (continuous VAD, paused while speaking)'),
+                ),
+                h(
+                  'span',
+                  { class: 'config-field-hint' },
+                  'Persisted in voice.json. Live mode keeps the mic open with local voice-activity detection and automatically pauses while Relie speaks.',
                 ),
               ),
               h(

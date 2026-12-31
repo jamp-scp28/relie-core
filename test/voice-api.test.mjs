@@ -158,6 +158,7 @@ describe('Voice API (/api/voice/*)', () => {
         groqConfigured: false,
         deepseekConfigured: false,
         sessionId: '',
+        listenMode: 'ptt',
       });
 
       // Set partial fields + both keys
@@ -188,6 +189,7 @@ describe('Voice API (/api/voice/*)', () => {
         groqConfigured: true,
         deepseekConfigured: true,
         sessionId: 'sess-voice-42',
+        listenMode: 'ptt',
       });
 
       // Encrypted on disk inside <workspace>/.relie-core/ and NOT in settings.json / config exports
@@ -220,6 +222,7 @@ describe('Voice API (/api/voice/*)', () => {
         groqConfigured: true,
         deepseekConfigured: true,
         sessionId: 'sess-voice-42',
+        listenMode: 'ptt',
       });
 
       // Empty string clears only the specified key
@@ -236,6 +239,7 @@ describe('Voice API (/api/voice/*)', () => {
         groqConfigured: false,
         deepseekConfigured: true,
         sessionId: '',
+        listenMode: 'ptt',
       });
 
       // Clearing the last key removes the encrypted secrets file
@@ -252,6 +256,7 @@ describe('Voice API (/api/voice/*)', () => {
         groqConfigured: false,
         deepseekConfigured: false,
         sessionId: '',
+        listenMode: 'ptt',
       });
       assert.ok(!existsSync(encFile), 'encrypted secrets file should be removed when all keys are cleared');
 
