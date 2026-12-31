@@ -107,8 +107,14 @@ fn open_url(url: &str) {
 pub fn show_web(port: u16, token: String, hash: String) {
     std::thread::spawn(move || match find_relie_window() {
         Some(hwnd) => focus(hwnd),
-        None => open_url(&format!("http://127.0.0.1:{port}/?token={token}{}", safe_hash(&hash))),
+        None => open_url(&web_url(port, &token, &hash)),
     });
+}
+
+/// `?t=` is the server's one-time login parameter; it sets the session cookie
+/// and the page removes it from the address bar.
+pub fn web_url(port: u16, token: &str, hash: &str) -> String {
+    format!("http://127.0.0.1:{port}/?t={token}{}", safe_hash(hash))
 }
 
 #[cfg(test)]
@@ -123,6 +129,12 @@ mod tests {
         for title in ["Relie Island", "relie-core - Visual Studio Code", "Relief map - Chrome", "My Relie - Chrome", ""] {
             assert!(!is_relie_web_title(title), "{title}");
         }
+    }
+
+    #[test]
+    fn opens_with_the_login_parameter_the_server_reads() {
+        assert_eq!(web_url(4317, "abc", "#g=179"), "http://127.0.0.1:4317/?t=abc#g=179");
+        assert_eq!(web_url(4317, "abc", "#x=1"), "http://127.0.0.1:4317/?t=abc");
     }
 
     #[test]
