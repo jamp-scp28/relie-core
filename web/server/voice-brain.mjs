@@ -36,10 +36,12 @@ function orderedBrainModels(now = Date.now()) {
   const ready = [];
   const cooling = [];
   for (const model of ISLAND_BRAIN_MODELS) {
-    if ((modelCooldownUntil.get(model) ?? 0) > now) cooling.push(model);
+    const until = modelCooldownUntil.get(model) ?? 0;
+    if (until > now) cooling.push({ model, until });
     else ready.push(model);
   }
-  return [...ready, ...cooling];
+  cooling.sort((a, b) => a.until - b.until);
+  return [...ready, ...cooling.map((c) => c.model)];
 }
 
 function parseRetryAfterMs(res) {
@@ -89,9 +91,27 @@ export function languageRule(language) {
     : "Reply in the language of the user's latest message, not the language of earlier messages. If it looks mis-heard or garbled, ask the user to repeat it.";
 }
 
-/** Brain tool list; built from the Island hands registry. */
-export function brainTools() {
-  return islandTools();
+const WIN_INTENT_RE = /\b(window|windows|ventana|ventanas|desktop|escritorio|screen|pantalla|screenshot|captura|chrome|brave|edge|firefox|steam|notepad|spotify|vscode|slack|discord|teams|click|clic|paste|pega|scroll|drag|keystroke|hotkey|tecla|minimize|minimiza|maximize|maximiza|launch)\b/i;
+const CORE_INTENT_RE = /\b(goal|goals|meta|metas|session|sessions|sesi[oó]n|sesiones|approval|approvals|aprobaci[oó]n|autopilot|composer|pin|relie web|cockpit|workspace|project|proyecto)\b/i;
+
+/** Picks compact tool schemas, narrowing by surface only when the prompt itself is unambiguous and history does not conflict. */
+export function brainTools(prompt = '', waiting = [], history = []) {
+  if (typeof prompt === 'string' && prompt.trim() && !waiting.length) {
+    const promptWantsWin = WIN_INTENT_RE.test(prompt);
+    const promptWantsCore = CORE_INTENT_RE.test(prompt);
+    if (promptWantsWin !== promptWantsCore) {
+      const recent = Array.isArray(history)
+        ? history.slice(-2).map((h) => String(h?.content ?? h?.text ?? '')).join(' ')
+        : '';
+      if (promptWantsWin && !CORE_INTENT_RE.test(recent)) {
+        return islandTools({ surfaces: ['host'], compact: true });
+      }
+      if (promptWantsCore && !WIN_INTENT_RE.test(recent)) {
+        return islandTools({ surfaces: ['core', 'ui'], compact: true });
+      }
+    }
+  }
+  return islandTools({ compact: true });
 }
 
 function clip(value, max) {
@@ -135,10 +155,10 @@ export async function answerIsland({
     db, api, pinsFile, ui, host, windowsHost, confirmations, turn: effectiveTurn, acted,
     groqKey: groqKey.trim(), fetchImpl, signal: sig, visionModel: ISLAND_VISION_MODEL,
   };
-  const tools = brainTools();
   // A declined or ignored question expires after one turn.
   if (!callerManagedTurn) confirmations?.begin?.(effectiveTurn);
   const waiting = confirmations?.list?.() ?? [];
+  const tools = brainTools(prompt, waiting, history);
   const nowLine = `Current local date/time: ${new Date().toLocaleString()}.`;
   const messages = [
     { role: 'system', content: `${SYSTEM_PROMPT} ${nowLine} ${languageRule(language)}` },
@@ -152,6 +172,7 @@ export async function answerIsland({
   ];
 
   let usedModel = ISLAND_BRAIN_MODEL;
+  let remainingTokens = null;
 
   async function complete(toolChoice) {
     const candidates = orderedBrainModels();
@@ -161,8 +182,7 @@ export async function answerIsland({
       const payload = {
         model,
         messages,
-        tools,
-        tool_choice: toolChoice,
+        ...(toolChoice !== 'none' ? { tools, tool_choice: toolChoice } : {}),
         temperature: 0.3,
         max_completion_tokens: 600,
         ...(supportsReasoningEffort(model) ? { reasoning_effort: 'low' } : {}),
@@ -189,10 +209,12 @@ export async function answerIsland({
           modelCooldownUntil.set(model, Date.now() + parseRetryAfterMs(res));
           lastErr = err;
           if (i + 1 < candidates.length && !sig.aborted) continue;
+          err.exhausted = true;
         } else if (isModelUnavailable(res.status, detail)) {
           modelCooldownUntil.set(model, Date.now() + MODEL_GONE_COOLDOWN_MS);
           lastErr = err;
           if (i + 1 < candidates.length && !sig.aborted) continue;
+          err.exhausted = true;
         }
         throw err;
       }
@@ -204,6 +226,8 @@ export async function answerIsland({
       }
       const message = data?.choices?.[0]?.message;
       if (!message) throw new Error('Island brain returned no message');
+      const rem = Number(res.headers?.get?.('x-ratelimit-remaining-tokens'));
+      if (Number.isFinite(rem)) remainingTokens = rem;
       usedModel = model;
       return message;
     }
@@ -238,6 +262,7 @@ export async function answerIsland({
       text: text || "Sorry, I couldn't put together an answer for that.",
       metrics: {
         model: usedModel,
+        remainingTokens,
         brainMs: Date.now() - startedAt,
         toolRounds: round,
         tools: toolMetrics,

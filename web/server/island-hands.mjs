@@ -530,19 +530,18 @@ const HOST_TOOLS = [
     name: 'win_list_windows',
     surface: 'host',
     readOnly: true,
-    description: 'List open visible Windows desktop windows (id, app, title, minimized, maximized, bounds).',
-    parameters: obj({ limit: { type: 'integer', minimum: 1, maximum: 40 } }),
+    description: 'List open visible Windows desktop windows (id, app, title, minimized, maximized).',
+    parameters: obj({ limit: { type: 'integer', minimum: 1, maximum: 30 } }),
     async run(ctx, a) {
       const res = await winHost(ctx, 'list_windows');
       if (res?.error) return res;
-      const limit = clampLimit(a.limit, 20, 40);
+      const limit = clampLimit(a.limit, 15, 30);
       const windows = (Array.isArray(res) ? res : []).slice(0, limit).map((w) => ({
         id: w.id,
-        app: w.app,
-        title: clip(w.title, 80),
-        minimized: Boolean(w.minimized),
-        maximized: Boolean(w.maximized),
-        bounds: w.bounds,
+        app: appStem(w.app) || w.app,
+        title: clip(w.title, 60),
+        ...(w.minimized ? { minimized: true } : {}),
+        ...(w.maximized ? { maximized: true } : {}),
       }));
       return { windows };
     },
@@ -552,15 +551,22 @@ const HOST_TOOLS = [
     surface: 'host',
     readOnly: true,
     description: 'List running and installed Windows apps with their open windows.',
-    parameters: obj({ query: str('optional filter substring'), limit: { type: 'integer', minimum: 1, maximum: 40 } }),
+    parameters: obj({ query: str('optional filter substring'), limit: { type: 'integer', minimum: 1, maximum: 30 } }),
     async run(ctx, a) {
       const res = await winHost(ctx, 'list_apps');
       if (res?.error) return res;
       const q = text(a.query, 80).toLowerCase();
-      const limit = clampLimit(a.limit, 20, 40);
+      const limit = clampLimit(a.limit, 12, 30);
       const apps = (Array.isArray(res) ? res : [])
         .filter((app) => !q || String(app.displayName ?? app.id ?? '').toLowerCase().includes(q))
-        .slice(0, limit);
+        .slice(0, limit)
+        .map((app) => ({
+          name: app.displayName || appStem(app.id),
+          running: Boolean(app.isRunning),
+          ...(Array.isArray(app.windows) && app.windows.length
+            ? { windows: app.windows.slice(0, 4).map((w) => ({ id: w.id, title: clip(w.title, 50) })) }
+            : {}),
+        }));
       return { apps };
     },
   },
@@ -608,7 +614,17 @@ const HOST_TOOLS = [
     async run(ctx, a) {
       const id = windowIdArg(a);
       if (!id) return { error: 'windowId must be a positive integer' };
-      return winHost(ctx, 'get_window_state', { window: { id }, include_text: true });
+      const res = await winHost(ctx, 'get_window_state', { window: { id }, include_text: true });
+      if (res?.accessibility?.tree && res.accessibility.tree.length > 1800) {
+        return {
+          ...res,
+          accessibility: {
+            ...res.accessibility,
+            tree: `${res.accessibility.tree.slice(0, 1800)}\n…(truncated)`,
+          },
+        };
+      }
+      return res;
     },
   },
   {
@@ -920,22 +936,43 @@ async function needsConfirm(def, args, ctx) {
   return typeof def.confirm === 'function' ? Boolean(await def.confirm(args, ctx)) : def.confirm === true;
 }
 
+function compactParameters(schema) {
+  if (!schema || typeof schema !== 'object') return obj();
+  const props = {};
+  for (const [k, v] of Object.entries(schema.properties ?? {})) {
+    if (!v || typeof v !== 'object') continue;
+    const { description: _drop, ...rest } = v;
+    props[k] = rest;
+  }
+  return {
+    type: 'object',
+    properties: props,
+    ...(Array.isArray(schema.required) && schema.required.length ? { required: schema.required } : {}),
+  };
+}
+
 /** OpenAI-style function list for the brain. Gated tools get a `confirmed` flag. */
-export function islandTools() {
-  return [...registry.values()].map((def) => {
-    const parameters = def.parameters ?? obj();
-    const gated = def.confirm != null;
-    return {
-      type: 'function',
-      function: {
-        name: def.name,
-        description: gated ? `${def.description} Needs the user's spoken yes: call once, ask, then repeat with confirmed=true.` : def.description,
-        parameters: gated
-          ? { ...parameters, properties: { ...parameters.properties, confirmed: { type: 'boolean' } } }
-          : parameters,
-      },
-    };
-  });
+export function islandTools({ surfaces = null, compact = false } = {}) {
+  const allow = Array.isArray(surfaces) ? new Set(surfaces) : null;
+  return [...registry.values()]
+    .filter((def) => !allow || allow.has(def.surface))
+    .map((def) => {
+      const baseParams = compact ? compactParameters(def.parameters) : (def.parameters ?? obj());
+      const gated = def.confirm != null;
+      const desc = compact ? clip(def.description, 150) : def.description;
+      return {
+        type: 'function',
+        function: {
+          name: def.name,
+          description: gated
+            ? `${desc} Needs the user's spoken yes: call once, ask, then repeat with confirmed=true.`
+            : desc,
+          parameters: gated
+            ? { ...baseParams, properties: { ...baseParams.properties, confirmed: { type: 'boolean' } } }
+            : baseParams,
+        },
+      };
+    });
 }
 
 function canonical(value) {

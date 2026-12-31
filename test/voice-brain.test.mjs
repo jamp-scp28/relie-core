@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { SCHEMA_SQL, SCHEMA_VERSION } from '../src/infra/db/schema.mjs';
 import { addTurn, createSession, getSession, getTurns } from '../src/infra/db/sessions.mjs';
 import { updateVoiceSettings, VOICE_ROUTES } from '../web/server/voice.mjs';
-import { ISLAND_BRAIN_MODEL, ISLAND_BRAIN_MODELS, ISLAND_BRAIN_URL, MAX_TOOL_ROUNDS, answerIsland, resetBrainModelCooldowns } from '../web/server/voice-brain.mjs';
+import { ISLAND_BRAIN_MODEL, ISLAND_BRAIN_MODELS, ISLAND_BRAIN_URL, MAX_TOOL_ROUNDS, answerIsland, brainTools, resetBrainModelCooldowns } from '../web/server/voice-brain.mjs';
 
 const KEY = 'gsk_test_secret_key_1234567890';
 const handleMessage = VOICE_ROUTES.find(([method, path]) => method === 'POST' && path === '/api/voice/message')[2];
@@ -139,7 +139,8 @@ describe('answerIsland', () => {
       const out = await answerIsland({ db, api: {}, groqKey: KEY, prompt: 'loop forever', fetchImpl: groq.fetchImpl });
       assert.equal(out.text, 'Here is what I found.');
       assert.equal(groq.requests.length, MAX_TOOL_ROUNDS + 1);
-      assert.equal(groq.requests.at(-1).tool_choice, 'none');
+      assert.equal(groq.requests.at(-1).tools, undefined);
+      assert.equal(groq.requests.at(-1).tool_choice, undefined);
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });
@@ -199,6 +200,29 @@ describe('answerIsland', () => {
       db.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('routes tool surfaces accurately for English/Spanish prompts and preserves core tools on ambiguous prompts', () => {
+    const winEn = brainTools('take a screenshot of Chrome');
+    assert.ok(winEn.every((t) => t.function.name.startsWith('win_')));
+    const winEs = brainTools('qué hay en mi pantalla');
+    assert.ok(winEs.every((t) => t.function.name.startsWith('win_')));
+    const coreEs = brainTools('crea una meta nueva');
+    assert.ok(coreEs.some((t) => t.function.name === 'create_goal'));
+    assert.ok(coreEs.every((t) => !t.function.name.startsWith('win_')));
+
+    // Ambiguous prompts or topic switches after history must keep the full tool set.
+    const openGoalByName = brainTools('open the apartment search');
+    assert.ok(openGoalByName.some((t) => t.function.name === 'list_goals'));
+    assert.ok(openGoalByName.some((t) => t.function.name === 'win_list_windows'));
+
+    const closeFollowup = brainTools('close it', [], [{ role: 'assistant', content: 'Your session is idle.' }]);
+    assert.ok(closeFollowup.some((t) => t.function.name === 'close_session'));
+    assert.ok(closeFollowup.some((t) => t.function.name === 'win_window_action'));
+
+    const topicSwitch = brainTools('play some music', [], [{ role: 'assistant', content: 'You have 3 goals open.' }]);
+    assert.ok(topicSwitch.some((t) => t.function.name === 'win_launch_app'));
+    assert.ok(topicSwitch.some((t) => t.function.name === 'list_goals'));
   });
 });
 
@@ -326,6 +350,57 @@ describe('handleVoiceMessage standalone brain', () => {
       assert.match(out.reply, /trouble reaching my brain/i);
       assert.equal(t.created.length, 0);
     } finally {
+      t.close();
+    }
+  });
+
+  it('skips outer retry when all Groq models return 429 and speaks a clear rate-limit message', async () => {
+    resetBrainModelCooldowns();
+    const t = context();
+    try {
+      let calls = 0;
+      t.ctx.voice = {
+        fetchImpl: async () => {
+          calls += 1;
+          return new Response('rate limited', { status: 429 });
+        },
+      };
+      const out = await send(t.ctx, 'hello');
+      assert.equal(calls, ISLAND_BRAIN_MODELS.length, 'should try each model once without outer retry');
+      assert.match(out.reply, /rate limit/i);
+    } finally {
+      resetBrainModelCooldowns();
+      t.close();
+    }
+  });
+
+  it('reports partial progress on mid-turn 429 and records already-ran tools in history', async () => {
+    resetBrainModelCooldowns();
+    const t = context();
+    try {
+      let calls = 0;
+      t.ctx.voice = {
+        fetchImpl: async () => {
+          calls += 1;
+          if (calls === 1) {
+            return chat({
+              role: 'assistant',
+              content: null,
+              tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'create_goal', arguments: JSON.stringify({ title: 'Ship v2' }) } }],
+            });
+          }
+          return new Response('rate limited', { status: 429 });
+        },
+      };
+      const out = await send(t.ctx, 'create a goal called Ship v2');
+      assert.equal(calls, 1 + ISLAND_BRAIN_MODELS.length, 'should not run outer retry after partial action');
+      assert.match(out.reply, /part of that.*rate limit/i);
+      assert.doesNotMatch(out.reply, /already ran/i, 'spoken reply must stay clean for TTS');
+      const turns = getTurns(t.ctx.db, out.id);
+      const savedAssistant = turns.find((x) => x.role === 'assistant');
+      assert.match(savedAssistant.text, /\[already ran: create_goal\]/);
+    } finally {
+      resetBrainModelCooldowns();
       t.close();
     }
   });

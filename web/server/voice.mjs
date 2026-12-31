@@ -553,7 +553,7 @@ async function handleVoiceMessage(ctx) {
         confirmations.begin(turn);
         const deadline = AbortSignal.timeout(30_000);
         const isTransient = (err) => {
-          if (!err || err.timedOut || deadline.aborted) return false;
+          if (!err || err.timedOut || err.exhausted || deadline.aborted) return false;
           if (err.status == null) return true; // network error
           return err.status === 429 || err.status >= 500;
         };
@@ -587,9 +587,15 @@ async function handleVoiceMessage(ctx) {
         if (lastErr) {
           const safeErr = redactSecrets(lastErr?.message || 'Island brain failed', [groqKey]);
           console.warn(`Island brain failed (retried=${retried}, acted=${acted.length}): ${safeErr}`);
-          reply = acted.length
-            ? `I did ${acted.length === 1 ? 'that' : 'part of that'}, but lost my connection before finishing. Check Relie Web.`
-            : 'Sorry, I had trouble reaching my brain just now. Try saying that again.';
+          if (acted.length && lastErr.status === 429) {
+            reply = "I ran part of that, then hit Groq's rate limit. Check Relie Web before continuing.";
+          } else if (acted.length) {
+            reply = `I did ${acted.length === 1 ? 'that' : 'part of that'}, but lost my connection before finishing. Check Relie Web.`;
+          } else if (lastErr.status === 429) {
+            reply = 'Groq rate limit reached for a moment. Give me a few seconds and try again.';
+          } else {
+            reply = 'Sorry, I had trouble reaching my brain just now. Try saying that again.';
+          }
           recordVoiceMetric(workspace, {
             kind: 'message', engine: 'groq', retried, acted: acted.length,
             totalMs: Date.now() - msgStart, error: safeErr,
@@ -597,6 +603,7 @@ async function handleVoiceMessage(ctx) {
         } else {
           recordVoiceMetric(workspace, {
             kind: 'message', engine: 'groq', model: metrics?.model ?? null, retried,
+            remainingTokens: metrics?.remainingTokens ?? null,
             brainMs: metrics?.brainMs ?? null,
             toolRounds: metrics?.toolRounds ?? 0,
             tools: metrics?.tools ?? [],
@@ -605,7 +612,10 @@ async function handleVoiceMessage(ctx) {
         }
         const id = current || createIslandRecord(db);
         island.id = id;
-        const { assistantTurn } = appendIslandExchange(db, id, { prompt, reply });
+        const storedReply = lastErr && acted.length
+          ? `${reply} [already ran: ${acted.join(', ')}]`
+          : reply;
+        const { assistantTurn } = appendIslandExchange(db, id, { prompt, reply: storedReply });
         return host.length
           ? { id, reply, turnId: assistantTurn, host }
           : { id, reply, turnId: assistantTurn };
