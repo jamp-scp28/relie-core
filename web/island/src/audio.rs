@@ -177,8 +177,14 @@ impl Playback {
     pub fn windows(text: &str, name: &str) -> Option<Self> {
         // All SAPI operations and destruction stay on the worker's COM thread.
         unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
-            let apartment = Apartment;
+            // cpal already made this thread STA when the microphone opened, so MTA
+            // init fails with RPC_E_CHANGED_MODE. SAPI works in either apartment:
+            // reuse the existing one and only balance an init we performed.
+            let apartment = match CoInitializeEx(None, COINIT_MULTITHREADED) {
+                hr if hr.is_ok() => Some(Apartment),
+                hr if hr == windows::Win32::Foundation::RPC_E_CHANGED_MODE => None,
+                _ => return None,
+            };
             let voice: ISpVoice = CoCreateInstance(&SpVoice, None, CLSCTX_ALL).ok()?;
             if !name.trim().is_empty() {
                 use windows::{
@@ -228,7 +234,8 @@ impl Playback {
 
 pub struct Sapi {
     voice: ISpVoice,
-    _apartment: Apartment,
+    /// Dropped after `voice` (field order), so COM outlives the voice.
+    _apartment: Option<Apartment>,
 }
 
 impl Drop for Sapi {
@@ -251,6 +258,32 @@ impl Drop for Apartment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_voice_works_after_capture_made_the_thread_sta() {
+        // cpal initializes COM as STA on the thread that opens the microphone,
+        // which is the same thread that later speaks replies.
+        std::thread::spawn(|| unsafe {
+            use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let playback = Playback::windows(" ", "");
+            let playback = playback.expect("SAPI must speak on an STA thread");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match playback.done() {
+                    Some(true) => break,
+                    Some(false) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(20))
+                    }
+                    other => panic!("SAPI status on STA must finish cleanly, got {other:?}"),
+                }
+            }
+            drop(playback);
+            CoUninitialize();
+        })
+        .join()
+        .unwrap();
+    }
     #[test]
     fn wav_is_mono_pcm16_and_averages_frames() {
         let mut m = Mono::default();
