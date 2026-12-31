@@ -536,8 +536,7 @@ describe('answerIsland', () => {
       );
       assert.ok(groqCorr.requests[0].tools.every((t) => t.function.name.startsWith('win_')));
 
-      // 1b. Referential correction ("no, the other one") preserves background context in a system note
-      // without passing raw prior user turns that could cause stale action replay.
+      // Quoted background retains its original roles and cannot become a system instruction.
       const refHistory = [
         { role: 'user', content: 'create a goal called Old Task and focus Goal A' },
         { role: 'assistant', content: 'Created Old Task and focused Goal A. You also have Goal B.' },
@@ -551,12 +550,15 @@ describe('answerIsland', () => {
       const refMsgs = groqRef.requests[0].messages;
       assert.deepEqual(
         refMsgs.filter((m) => m.role === 'user').map((m) => m.content),
-        ['no, the other one'],
+        ['Superseded context: ' + JSON.stringify(refHistory[0].content), 'no, the other one'],
         'must not include stale prior user turns as live conversation messages',
       );
       const refSystem = refMsgs.find((m) => m.role === 'system' && /referential correction/i.test(m.content));
       assert.ok(refSystem, 'must include referential correction background note');
-      assert.match(refSystem.content, /Goal B/);
+      assert.match(refMsgs.find((m) => m.role === 'assistant').content, /Goal B/);
+      for (const m of refMsgs.filter((m) => m.role === 'system')) {
+        assert.doesNotMatch(m.content, /Old Task|Goal B/);
+      }
       assert.match(refSystem.content, /NEVER replay/i);
       assert.ok(Array.isArray(groqRef.requests[0].tools) && groqRef.requests[0].tools.length > 0);
 
@@ -795,7 +797,7 @@ describe('handleVoiceMessage standalone brain', () => {
     try {
       updateVoiceSettings(t.ctx.workspace, { groqKey: '' });
       t.ctx.voice = { fetchImpl: async () => { throw new Error('Groq must not be called'); } };
-      assert.deepEqual(await send(t.ctx, 'hello'), { id: 'agent-session' });
+      assert.deepEqual(await send(t.ctx, 'hello'), { id: 'agent-session', pollReply: true });
       assert.equal(t.created.length, 1);
     } finally {
       t.close();
