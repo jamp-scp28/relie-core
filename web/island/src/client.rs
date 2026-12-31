@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{redirect, Client};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     future::{pending, Future},
     path::{Path, PathBuf},
     pin::Pin,
@@ -23,8 +23,8 @@ const MAX_INTERRUPT_RETRIES: usize = 2;
 const MAX_CHUNK_RETRIES: usize = 2;
 const MAX_SPEAK_RETRIES: u8 = 3;
 const MAX_LIVE_CHUNKS_QUEUED: usize = 64;
-const ECHO_TAIL_WINDOW: Duration = Duration::from_secs(4);
-const ECHO_HISTORY_WINDOW: Duration = Duration::from_secs(20);
+const ECHO_TAIL_WINDOW: Duration = Duration::from_millis(500);
+const PROBE_IDLE_LIMIT: Duration = Duration::from_secs(14);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InterruptMode {
@@ -58,27 +58,14 @@ fn is_explicit_stop_word(word: &str) -> bool {
 
 #[derive(Default)]
 struct TranscriptEchoGuard {
-    recent: VecDeque<(Instant, Vec<String>)>,
+    spoken: Vec<String>,
     last_playback_ended_at: Option<Instant>,
 }
 
 impl TranscriptEchoGuard {
-    fn prune(&mut self, now: Instant) {
-        while let Some((at, _)) = self.recent.front() {
-            if now.saturating_duration_since(*at) > ECHO_HISTORY_WINDOW {
-                self.recent.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn record_spoken(&mut self, text: &str, now: Instant) {
-        self.prune(now);
-        let tokens = tokenize_echo(text);
-        if !tokens.is_empty() {
-            self.recent.push_back((now, tokens));
-        }
+    fn record_spoken(&mut self, text: &str) {
+        self.spoken = tokenize_echo(text);
+        self.last_playback_ended_at = None;
     }
 
     fn mark_playback_ended(&mut self, now: Instant) {
@@ -92,54 +79,19 @@ impl TranscriptEchoGuard {
                 .is_some_and(|t| now.saturating_duration_since(t) <= ECHO_TAIL_WINDOW)
     }
 
-    fn is_echo(&mut self, candidate: &str, now: Instant) -> bool {
-        self.prune(now);
-        let cand = tokenize_echo(candidate);
-        if cand.is_empty() {
-            return true;
-        }
-        if cand.len() == 1 && is_explicit_stop_word(&cand[0]) {
+    fn is_echo(&self, candidate: &str) -> bool {
+        // Audio correlation is primary. Never infer echo from shared vocabulary
+        // or a short answer to a question Island just asked.
+        let words = tokenize_echo(candidate);
+        if words.len() < 4 || is_explicit_stop_word(&words[0])
+            || matches!(words[0].as_str(), "yes" | "no" | "yeah" | "nope" | "sí" | "si") {
             return false;
         }
-        let spoken: Vec<&str> = self
-            .recent
-            .iter()
-            .flat_map(|(_, toks)| toks.iter().map(String::as_str))
-            .collect();
-        if spoken.is_empty() {
-            return false;
-        }
-        // Contiguous phrase match against recent TTS playback.
-        if cand.len() >= 2
-            && spoken
-                .windows(cand.len())
-                .any(|w| w.iter().zip(&cand).all(|(a, b)| *a == b.as_str()))
-        {
-            return true;
-        }
-        // Multiset token overlap (handles minor STT transcription differences).
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for &tok in &spoken {
-            *counts.entry(tok).or_insert(0) += 1;
-        }
-        let mut matched = 0usize;
-        for tok in &cand {
-            if let Some(c) = counts.get_mut(tok.as_str()) {
-                if *c > 0 {
-                    *c -= 1;
-                    matched += 1;
-                }
-            }
-        }
-        match cand.len() {
-            1 => matched == 1,
-            2 => matched == 2,
-            n => (matched as f32 / n as f32) >= 0.75,
-        }
+        self.spoken.windows(words.len()).any(|phrase| phrase == words)
     }
 
     fn clear(&mut self) {
-        self.recent.clear();
+        self.spoken.clear();
         self.last_playback_ended_at = None;
     }
 }
@@ -810,7 +762,20 @@ struct LiveChunkResult {
     text: Option<String>,
 }
 
+struct ProbeProgress {
+    last_chunk: Instant,
+    complete: bool,
+}
+
+impl ProbeProgress {
+    fn abandoned(&self, capture_available: bool, now: Instant) -> bool {
+        (!self.complete && !capture_available)
+            || now.saturating_duration_since(self.last_chunk) >= PROBE_IDLE_LIMIT
+    }
+}
+
 struct LiveStreamState {
+    progress: ProbeProgress,
     utterance_id: u64,
     epoch: u64,
     binding: Binding,
@@ -998,6 +963,9 @@ impl Activity {
                     self.speak_retries = 0;
                 }
                 if let Some(player) = done.player.take() {
+                    if let Some(chunk) = text.as_deref() {
+                        self.echo_guard.record_spoken(chunk);
+                    }
                     self.player = Some(player);
                     self.sync_playback_echo();
                 }
@@ -1365,7 +1333,6 @@ async fn run_inner(
                 && activity.phase(Phase::Idle) == Phase::Idle
             {
                 if let Some(text) = activity.queue.pop_front() {
-                    activity.echo_guard.record_spoken(&text, Instant::now());
                     activity.speaking = Some(text.clone());
                     let speak_epoch = bound
                         .is_standalone()
@@ -1510,6 +1477,15 @@ async fn run_inner(
                     && activity.queue.is_empty()
                     && activity.vad_resume_at.is_none_or(|t| Instant::now() >= t);
 
+                // Check before reopening a failed mic. A new capture cannot finish its predecessor.
+                let capturing = standalone_live && (synthetic_live.is_some() || activity.live_mic.is_some());
+                if activity.live_stream.as_ref().is_some_and(|s| s.progress.abandoned(capturing, Instant::now())) {
+                    resume_from_probe(
+                        &mut activity, &api, &mut binding, &mut cursor, &mut cursor_for,
+                        &mut poll, &mut next, &mut base, &mut alert_until,
+                        &mut suppress_poll_replies, &mut awaiting_poll_reply, committed_epoch, &host_log,
+                    );
+                }
                 if standalone_live {
                     let mut live_events = Vec::new();
                     if let Some(rx) = &synthetic_live {
@@ -1556,12 +1532,9 @@ async fn run_inner(
                                 alert_until = None;
                                 let now = Instant::now();
                                 let playback_overlap = activity.echo_guard.within_playback_or_tail(
-                                    activity.player.is_some() || activity.speaking.is_some(),
+                                    activity.player.is_some(),
                                     now,
-                                ) || activity
-                                    .live_stream
-                                    .as_ref()
-                                    .is_some_and(|s| s.check_transcript_echo);
+                                );
                                 // Pause playback without cancelling older job/queue; newer probe replaces old probe.
                                 activity.pause_for_probe();
                                 activity.probe_job = None;
@@ -1577,6 +1550,7 @@ async fn run_inner(
                                         utterance_id,
                                         epoch,
                                         binding: bound.clone(),
+                                        progress: ProbeProgress { last_chunk: now, complete: false },
                                         probe_acked: false,
                                         next_seq: 0,
                                         expected_enqueued_seq: 0,
@@ -1604,6 +1578,7 @@ async fn run_inner(
                                     } else {
                                         stream.expected_enqueued_seq =
                                             stream.expected_enqueued_seq.saturating_add(1);
+                                        stream.progress = ProbeProgress { last_chunk: Instant::now(), complete: final_chunk };
                                         stream.pending_chunks.push_back((seq, final_chunk, wav));
                                     }
                                 }
@@ -1814,7 +1789,7 @@ async fn run_inner(
                                 .as_ref()
                                 .is_some_and(|s| s.check_transcript_echo);
                             let is_echo = chunk_res.text.as_deref().is_some_and(|t| {
-                                check_echo && activity.echo_guard.is_echo(t, Instant::now())
+                                check_echo && activity.echo_guard.is_echo(t)
                             });
                             match chunk_res.text {
                                 Some(prompt) if !is_echo => {
@@ -2997,22 +2972,33 @@ mod tests {
     fn transcript_echo_guard_handles_playback_tail_and_genuine_interruption() {
         let mut guard = TranscriptEchoGuard::default();
         let t0 = Instant::now();
-        guard.record_spoken("All checks passed and the build is green.", t0);
+        guard.record_spoken("All checks passed and the build is green.");
         assert!(guard.within_playback_or_tail(true, t0));
-        assert!(guard.is_echo("the build is green", t0));
-        assert!(guard.is_echo("all checks passed build green", t0));
-        assert!(!guard.is_echo("check my calendar", t0));
-        assert!(!guard.is_echo("stop", t0));
-
-        // During playback tail (2s after end <= 4s window): still guarded.
+        assert!(guard.is_echo("the build is green"));
+        assert!(!guard.is_echo("all checks passed build green"));
+        assert!(!guard.is_echo("stop"));
         guard.mark_playback_ended(t0);
-        let t_tail = t0 + Duration::from_secs(2);
-        assert!(guard.within_playback_or_tail(false, t_tail));
-        assert!(guard.is_echo("the build is green", t_tail));
+        assert!(guard.within_playback_or_tail(false, t0 + Duration::from_millis(200)));
+        assert!(!guard.within_playback_or_tail(false, t0 + Duration::from_secs(1)));
+        guard.record_spoken("Do you want me to close the session Fix login?");
+        for answer in ["yes, close the session", "close the session", "close the login session"] {
+            assert!(!guard.is_echo(answer));
+        }
+        assert!(!guard.is_echo("the build is green"));
+        guard.record_spoken("No pending approvals. Should I pause goal 12?");
+        assert!(!guard.is_echo("no"));
+        assert!(guard.is_echo("Should I pause goal 12?"));
+    }
 
-        // Past playback tail (5s after end > 4s window): no longer guarded.
-        let t_after = t0 + Duration::from_secs(5);
-        assert!(!guard.within_playback_or_tail(false, t_after));
+    #[test]
+    fn lost_capture_releases_partial_probe_but_allows_final_transcription() {
+        let now = Instant::now();
+        let mut p = ProbeProgress { last_chunk: now, complete: false };
+        assert!(p.abandoned(false, now));
+        assert!(!p.abandoned(true, now));
+        p.complete = true;
+        assert!(!p.abandoned(false, now));
+        assert!(p.abandoned(true, now + PROBE_IDLE_LIMIT));
     }
 
     #[tokio::test(flavor = "current_thread")]
