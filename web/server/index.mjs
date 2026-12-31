@@ -153,7 +153,10 @@ export async function runWeb({
     usageTimer.unref?.();
     last = '';
 
-    const routes = createRoutes({ api: activeApi, db: activeDb, workspace: activeWorkspace, supervisor: activeSupervisor });
+    const routes = createRoutes({
+      api: activeApi, db: activeDb, workspace: activeWorkspace, supervisor: activeSupervisor,
+      pinsFile, broadcast: (event, data) => server?.broadcast(event, data),
+    });
     const goalRoutes = createGoalRoutes({ db: activeDb, api: activeApi, pinsFile, seenFile });
     const configRoutes = createConfigRoutes({ db: activeDb, workspace: activeWorkspace });
 

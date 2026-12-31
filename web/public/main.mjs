@@ -25,6 +25,7 @@ import { renderRight as renderRightView } from './components/study/outputs.mjs';
 import { buildActivityStream, buildMilestones, computeGoalProgress, describeGoalProgress, goalTitle, paletteItems, sessionTitle } from './components/study/shared.mjs';
 import { createStudyCockpit, STUDY_DEFAULT } from './components/study/cockpit.mjs';
 import { isResumePending } from './lib/study-model.mjs';
+import { createIslandActions } from './lib/island-actions.mjs';
 
 // Re-exported for callers and tests that import them from main.mjs.
 export { paletteItems, describeGoalProgress, computeGoalProgress, buildMilestones, buildActivityStream };
@@ -1273,6 +1274,17 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
     onPasteError: (msg) => store.setState({ omniError: msg }),
   });
 
+  // Relie Island drives the cockpit through `island` SSE actions.
+  const islandActions = createIslandActions({
+    doc, win, store, selectGoal, openSession, openOmnibar, updateDraft, submitOmnibar, back, toast,
+    studyDefault: STUDY_DEFAULT,
+  });
+  const offIsland = store.onIslandAction?.(islandActions);
+  const unsubscribeIsland = () => {
+    offIsland?.();
+    islandActions.cancel();
+  };
+
   const omniMatches = (st) => {
     const q = String(st.draft.title || st.draft.message || '').split('\n')[0].trim();
     return q.length >= 3 ? paletteItems(st, q).filter((it) => it.score > 1).slice(0, 5) : [];
@@ -1928,6 +1940,7 @@ export function createApp({ root, store = createStore(), doc = globalThis.docume
   return () => {
     destroyed = true;
     clearInterval(poll);
+    unsubscribeIsland();
     closeOnboarding();
     unsubscribe();
     closeActiveModal();

@@ -28,6 +28,7 @@ import {
   isIslandRecord,
   islandHistory,
 } from './voice-brain.mjs';
+import { createConfirmations } from './island-hands.mjs';
 
 export const STT_PROVIDERS = Object.freeze(['groq', 'deepseek']);
 export const TTS_PROVIDERS = Object.freeze(['windows', 'groq', 'deepseek']);
@@ -520,13 +521,24 @@ async function handleVoiceMessage(ctx) {
       island.starting = true;
       try {
         const history = current ? islandHistory(db, current) : [];
-        const { text } = await answerIsland({
-          db, api, groqKey, history, prompt, fetchImpl: ctx.voice?.fetchImpl ?? fetch,
-        });
-        // Nothing is written until Groq answered, so a failure leaves no half-recorded exchange.
+        const acted = [];
+        let reply;
+        try {
+          ({ text: reply } = await answerIsland({
+            db, api, groqKey, history, prompt, fetchImpl: ctx.voice?.fetchImpl ?? fetch,
+            pinsFile: ctx.pinsFile ?? null, ui: ctx.islandUi ?? null,
+            confirmations: (island.confirmations ??= createConfirmations()), acted,
+          }));
+        } catch (err) {
+          // Once a tool changed something, the agent fallback would repeat it. Report instead.
+          if (!acted.length) throw err;
+          console.warn(`Island brain failed after acting: ${redactSecrets(err?.message, [groqKey])}`);
+          reply = `I did ${acted.length === 1 ? 'that' : 'part of that'}, but lost my connection before finishing. Check Relie Web.`;
+        }
+        // Nothing is written until Groq answered (or acted), so a failure leaves no half-recorded exchange.
         const id = current || createIslandRecord(db);
         island.id = id;
-        appendIslandExchange(db, id, { prompt, reply: text });
+        appendIslandExchange(db, id, { prompt, reply });
         return { id };
       } catch (err) {
         console.warn(`Island brain unavailable, using agent: ${redactSecrets(err?.message, [groqKey])}`);

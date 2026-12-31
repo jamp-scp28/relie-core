@@ -53,9 +53,10 @@ describe('answerIsland', () => {
       assert.equal(groq.requests[0].model, ISLAND_BRAIN_MODEL);
       assert.equal(groq.requests[0].messages[0].role, 'system');
       assert.equal(groq.requests[0].messages.at(-1).content, "what's up");
-      assert.deepEqual(groq.requests[0].tools.map((t) => t.function.name).sort(), [
-        'get_session', 'launch_session', 'list_goals', 'list_sessions', 'send_to_session',
-      ]);
+      const names = groq.requests[0].tools.map((t) => t.function.name);
+      for (const name of ['get_session', 'launch_session', 'list_goals', 'list_sessions', 'send_to_session', 'create_goal', 'close_session', 'ui_open_session', 'ui_type']) {
+        assert.ok(names.includes(name), name);
+      }
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });
@@ -78,7 +79,7 @@ describe('answerIsland', () => {
       assert.equal(toolMsg.tool_call_id, 'call_list_sessions');
       const result = JSON.parse(toolMsg.content);
       assert.deepEqual(result.sessions.map((s) => s.id), ['sess-1']);
-      assert.deepEqual(Object.keys(result.sessions[0]).sort(), ['engine', 'id', 'status', 'title', 'updatedAt']);
+      assert.deepEqual(Object.keys(result.sessions[0]).sort(), ['engine', 'goalId', 'id', 'status', 'title', 'updatedAt']);
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });
@@ -129,7 +130,7 @@ describe('answerIsland', () => {
     }
   });
 
-  it('stops after four tool rounds and forces a text answer', async () => {
+  it('stops after MAX_TOOL_ROUNDS tool rounds and forces a text answer', async () => {
     const { dir, db } = setup();
     try {
       const groq = fakeGroq((n) => (n <= MAX_TOOL_ROUNDS

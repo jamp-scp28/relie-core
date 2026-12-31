@@ -244,8 +244,10 @@ function matchRoute(method, pathname) {
  * Creates an async HTTP request handler for `/api/*` routes.
  * Mirrors every `/api` path and verb in `src/infra/api.mjs` plus read endpoints for sessions and goals.
  */
-export function createRoutes({ api, db, workspace, supervisor = null, voice = null } = {}) {
+export function createRoutes({ api, db, workspace, supervisor = null, voice = null, pinsFile = null, broadcast = null } = {}) {
   const island = { id: null, starting: false };
+  // Island UI actions reach every open cockpit as an `island` SSE event.
+  const islandUi = typeof broadcast === 'function' ? { send: (action) => broadcast('island', action) ?? 0 } : null;
   return async (req, res, url, body) => {
     const parsedUrl = typeof url === 'string' ? new URL(url, 'http://localhost') : url;
     const pathname = parsedUrl?.pathname ?? '';
@@ -260,7 +262,7 @@ export function createRoutes({ api, db, workspace, supervisor = null, voice = nu
         sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
         return true;
       }
-      const result = await matched.handler({ island, api, db, workspace, supervisor, voice, req, res, url: parsedUrl, body }, matched.params);
+      const result = await matched.handler({ island, islandUi, pinsFile, api, db, workspace, supervisor, voice, req, res, url: parsedUrl, body }, matched.params);
       sendJson(res, 200, result);
       return true;
     } catch (err) {

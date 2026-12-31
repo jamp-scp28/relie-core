@@ -354,8 +354,10 @@ export async function startWebServer({
 
   let actualPort = Number(port) || 0;
 
+  /** Writes one SSE message to every client; returns how many received it. */
   const broadcast = (event, data) => {
     const payload = formatSseMessage(event, data);
+    let delivered = 0;
     for (const client of sseClients) {
       if (client.res.writableEnded || client.res.destroyed) {
         clearInterval(client.timer);
@@ -364,11 +366,13 @@ export async function startWebServer({
       }
       try {
         client.res.write(payload);
+        delivered += 1;
       } catch {
         clearInterval(client.timer);
         sseClients.delete(client);
       }
     }
+    return delivered;
   };
 
   const server = createServer(async (req, res) => {

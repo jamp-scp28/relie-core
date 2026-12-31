@@ -179,7 +179,32 @@ export function createStore({
     es.onmessage = (event) => {
       handleServerEvent(event?.data);
     };
+    es.addEventListener?.('island', (event) => handleIslandEvent(event?.data));
     return es;
+  }
+
+  const islandListeners = new Set();
+  /** Subscribes to Relie Island UI actions (focus goal, open session, type...). */
+  function onIslandAction(fn) {
+    islandListeners.add(fn);
+    return () => islandListeners.delete(fn);
+  }
+
+  function handleIslandEvent(rawData) {
+    let action;
+    try {
+      action = typeof rawData === 'string' ? JSON.parse(rawData) : rawData;
+    } catch {
+      return;
+    }
+    if (!action || typeof action !== 'object' || typeof action.type !== 'string') return;
+    for (const fn of islandListeners) {
+      try {
+        fn(action);
+      } catch {
+        // One broken listener must not stop the others.
+      }
+    }
   }
 
   function disconnect() {
@@ -286,5 +311,7 @@ export function createStore({
     toggleTheme,
     handleKeyAction,
     handleServerEvent,
+    handleIslandEvent,
+    onIslandAction,
   };
 }
