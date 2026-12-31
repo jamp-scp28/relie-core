@@ -21,6 +21,13 @@ import {
 
 import { getSession } from '../../src/infra/db/sessions.mjs';
 import { selectRouteForTask } from '../../src/infra/quota-router.mjs';
+import {
+  answerIsland,
+  appendIslandExchange,
+  createIslandRecord,
+  isIslandRecord,
+  islandHistory,
+} from './voice-brain.mjs';
 
 export const STT_PROVIDERS = Object.freeze(['groq', 'deepseek']);
 export const TTS_PROVIDERS = Object.freeze(['windows', 'groq', 'deepseek']);
@@ -478,6 +485,14 @@ function requireVoiceBinding(workspace, expected) {
   return prefs;
 }
 
+function readGroqKey(workspace) {
+  try {
+    return readVoiceSecrets(workspace).groqKey || '';
+  } catch {
+    return '';
+  }
+}
+
 async function handleVoiceMessage(ctx) {
   const { api, workspace, body, island, db } = ctx;
   const prompt = body?.prompt;
@@ -495,7 +510,33 @@ async function handleVoiceMessage(ctx) {
     if (typeof expectedIsland !== 'string') throw httpError(400, 'island must be a string');
     if ((activeIsland(ctx) ?? '') !== expectedIsland) throw httpError(409, 'Island conversation has changed');
   }
-  const target = sessionId || activeIsland(ctx);
+  const current = sessionId ? null : activeIsland(ctx);
+  const islandRecord = current && db ? isIslandRecord(getSession(db, current)) : false;
+  if (!sessionId && db) {
+    // Fast path: answer with the Groq brain when a key is configured. Any failure falls back to the agent path.
+    const groqKey = readGroqKey(workspace);
+    if (groqKey && (!current || islandRecord)) {
+      if (island.starting) throw httpError(409, 'Island is starting');
+      island.starting = true;
+      try {
+        const history = current ? islandHistory(db, current) : [];
+        const { text } = await answerIsland({
+          db, api, groqKey, history, prompt, fetchImpl: ctx.voice?.fetchImpl ?? fetch,
+        });
+        // Nothing is written until Groq answered, so a failure leaves no half-recorded exchange.
+        const id = current || createIslandRecord(db);
+        island.id = id;
+        appendIslandExchange(db, id, { prompt, reply: text });
+        return { id };
+      } catch (err) {
+        console.warn(`Island brain unavailable, using agent: ${redactSecrets(err?.message, [groqKey])}`);
+      } finally {
+        island.starting = false;
+      }
+    }
+  }
+  // A Groq-backed record cannot run agent turns; the fallback starts a fresh agent conversation.
+  const target = sessionId || (islandRecord ? null : current);
   if (target) return api.sendMessage(target, prompt, { author: 'human' });
   if (island.starting) throw httpError(409, 'Island is starting');
   const route = selectRouteForTask({ db, task: { role: 'execute' } });

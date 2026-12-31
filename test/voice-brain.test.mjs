@@ -1,0 +1,270 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import { SCHEMA_SQL, SCHEMA_VERSION } from '../src/infra/db/schema.mjs';
+import { addTurn, createSession, getSession, getTurns } from '../src/infra/db/sessions.mjs';
+import { updateVoiceSettings, VOICE_ROUTES } from '../web/server/voice.mjs';
+import { ISLAND_BRAIN_MODEL, ISLAND_BRAIN_URL, MAX_TOOL_ROUNDS, answerIsland } from '../web/server/voice-brain.mjs';
+
+const KEY = 'gsk_test_secret_key_1234567890';
+const handleMessage = VOICE_ROUTES.find(([method, path]) => method === 'POST' && path === '/api/voice/message')[2];
+
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), 'relie-brain-'));
+  const db = new DatabaseSync(join(dir, 'relie.db'));
+  db.exec(SCHEMA_SQL);
+  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  return { dir, db };
+}
+
+function chat(message) {
+  return Response.json({ choices: [{ message }] });
+}
+
+function toolCall(name, args, id = `call_${name}`) {
+  return { id, type: 'function', function: { name, arguments: JSON.stringify(args) } };
+}
+
+/** Fake Groq: pops scripted responses and records every request body. */
+function fakeGroq(script) {
+  const requests = [];
+  const fetchImpl = async (url, init) => {
+    assert.equal(url, ISLAND_BRAIN_URL);
+    assert.equal(init.headers.authorization, `Bearer ${KEY}`);
+    requests.push(JSON.parse(init.body));
+    const next = typeof script === 'function' ? script(requests.length) : script.shift();
+    return next instanceof Response ? next : chat(next);
+  };
+  return { fetchImpl, requests };
+}
+
+describe('answerIsland', () => {
+  it('returns a plain answer without tools', async () => {
+    const { dir, db } = setup();
+    try {
+      const groq = fakeGroq([{ role: 'assistant', content: "**Not much**, `all quiet`." }]);
+      const out = await answerIsland({ db, api: {}, groqKey: KEY, prompt: "what's up", fetchImpl: groq.fetchImpl });
+      assert.equal(out.text, 'Not much, all quiet.');
+      assert.equal(groq.requests.length, 1);
+      assert.equal(groq.requests[0].model, ISLAND_BRAIN_MODEL);
+      assert.equal(groq.requests[0].messages[0].role, 'system');
+      assert.equal(groq.requests[0].messages.at(-1).content, "what's up");
+      assert.deepEqual(groq.requests[0].tools.map((t) => t.function.name).sort(), [
+        'get_session', 'launch_session', 'list_goals', 'list_sessions', 'send_to_session',
+      ]);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('runs one list_sessions tool round then answers', async () => {
+    const { dir, db } = setup();
+    try {
+      createSession(db, { id: 'sess-1', title: 'Fix the login bug', engine: 'claude' });
+      createSession(db, { id: 'sess-island', title: 'Relie Island', engine: 'groq' });
+      const groq = fakeGroq([
+        { role: 'assistant', content: null, tool_calls: [toolCall('list_sessions', { status: 'open', limit: 3 })] },
+        { role: 'assistant', content: 'You have one session about the login bug.' },
+      ]);
+      const out = await answerIsland({ db, api: {}, groqKey: KEY, prompt: 'what sessions are open', fetchImpl: groq.fetchImpl });
+      assert.equal(out.text, 'You have one session about the login bug.');
+      assert.equal(groq.requests.length, 2);
+      const toolMsg = groq.requests[1].messages.find((m) => m.role === 'tool');
+      assert.equal(toolMsg.tool_call_id, 'call_list_sessions');
+      const result = JSON.parse(toolMsg.content);
+      assert.deepEqual(result.sessions.map((s) => s.id), ['sess-1']);
+      assert.deepEqual(Object.keys(result.sessions[0]).sort(), ['engine', 'id', 'status', 'title', 'updatedAt']);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('get_session returns the last three truncated turns', async () => {
+    const { dir, db } = setup();
+    try {
+      createSession(db, { id: 'sess-1', title: 'Work', engine: 'claude' });
+      for (let i = 0; i < 5; i++) addTurn(db, { session: 'sess-1', role: i % 2 ? 'assistant' : 'user', text: `${i}`.repeat(1000) });
+      const groq = fakeGroq([
+        { role: 'assistant', content: null, tool_calls: [toolCall('get_session', { id: 'sess-1' })] },
+        { role: 'assistant', content: 'Done.' },
+      ]);
+      await answerIsland({ db, api: {}, groqKey: KEY, prompt: 'status of sess-1', fetchImpl: groq.fetchImpl });
+      const result = JSON.parse(groq.requests[1].messages.find((m) => m.role === 'tool').content);
+      assert.equal(result.turns.length, 3);
+      assert.ok(result.turns.every((t) => t.text.length <= 400));
+      assert.equal(result.turns[0].text[0], '2');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('launch_session starts a session through api.createSession', async () => {
+    const { dir, db } = setup();
+    try {
+      const launches = [];
+      const api = { createSession: async (opts) => { launches.push(opts); return { id: 'new-session' }; } };
+      const groq = fakeGroq([
+        { role: 'assistant', content: null, tool_calls: [toolCall('launch_session', { prompt: 'refactor the parser', project: 'Engineering' })] },
+        { role: 'assistant', content: 'I started a session for that.' },
+      ]);
+      const out = await answerIsland({ db, api, groqKey: KEY, prompt: 'refactor the parser', fetchImpl: groq.fetchImpl });
+      assert.equal(out.text, 'I started a session for that.');
+      assert.equal(launches.length, 1);
+      assert.equal(launches[0].prompt, 'refactor the parser');
+      assert.equal(launches[0].project, 'Engineering');
+      assert.equal(launches[0].origin, 'user');
+      assert.equal(launches[0].author, 'human');
+      assert.ok(launches[0].engine && launches[0].model);
+      assert.equal(JSON.parse(groq.requests[1].messages.find((m) => m.role === 'tool').content).id, 'new-session');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('stops after four tool rounds and forces a text answer', async () => {
+    const { dir, db } = setup();
+    try {
+      const groq = fakeGroq((n) => (n <= MAX_TOOL_ROUNDS
+        ? { role: 'assistant', content: null, tool_calls: [toolCall('list_goals', {}, `call_${n}`)] }
+        : { role: 'assistant', content: 'Here is what I found.' }));
+      const out = await answerIsland({ db, api: {}, groqKey: KEY, prompt: 'loop forever', fetchImpl: groq.fetchImpl });
+      assert.equal(out.text, 'Here is what I found.');
+      assert.equal(groq.requests.length, MAX_TOOL_ROUNDS + 1);
+      assert.equal(groq.requests.at(-1).tool_choice, 'none');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never leaks the key in errors', async () => {
+    const { dir, db } = setup();
+    try {
+      const fetchImpl = async () => new Response(`bad key ${KEY}`, { status: 500 });
+      await assert.rejects(
+        answerIsland({ db, api: {}, groqKey: KEY, prompt: 'hi', fetchImpl }),
+        (err) => err.status === 500 && !err.message.includes(KEY),
+      );
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('handleVoiceMessage standalone brain', () => {
+  const binding = { sessionId: '', stt: 'groq', tts: 'windows', voice: '' };
+
+  async function send(ctx, prompt, island = '') {
+    return handleMessage({ ...ctx, body: { prompt, expected: binding, standalone: true, island } });
+  }
+
+  function context(extra = {}) {
+    const { dir, db } = setup();
+    updateVoiceSettings(dir, { groqKey: KEY });
+    const created = [];
+    const sent = [];
+    const api = {
+      createSession: async (opts) => { created.push(opts); return { id: 'agent-session' }; },
+      sendMessage: async (id, text) => { sent.push([id, text]); return { ok: true }; },
+    };
+    const ctx = { api, db, workspace: dir, island: { id: null, starting: false }, ...extra };
+    return { ctx, created, sent, close: () => { db.close(); rmSync(dir, { recursive: true, force: true }); } };
+  }
+
+  it('stores the exchange in a plain groq session record and reuses it with history', async () => {
+    const t = context();
+    try {
+      const groq = fakeGroq([
+        { role: 'assistant', content: 'All good.' },
+        { role: 'assistant', content: 'Still good.' },
+      ]);
+      t.ctx.voice = { fetchImpl: groq.fetchImpl };
+      const first = await send(t.ctx, "what's up");
+      assert.ok(first.id);
+      assert.equal(t.ctx.island.id, first.id);
+      const record = getSession(t.ctx.db, first.id);
+      assert.equal(record.engine, 'groq');
+      assert.equal(record.model, ISLAND_BRAIN_MODEL);
+      assert.equal(record.status, 'idle');
+      assert.equal(record.title, 'Relie Island');
+      assert.deepEqual(getTurns(t.ctx.db, first.id).map((x) => [x.role, x.text]), [['user', "what's up"], ['assistant', 'All good.']]);
+      const authors = t.ctx.db.prepare('SELECT author FROM turn_authors ORDER BY turn_id').all().map((r) => r.author);
+      assert.deepEqual(authors, ['human', 'agent']);
+
+      const second = await send(t.ctx, 'and now?', first.id);
+      assert.equal(second.id, first.id);
+      assert.deepEqual(groq.requests[1].messages.slice(1).map((m) => [m.role, m.content]), [
+        ['user', "what's up"], ['assistant', 'All good.'], ['user', 'and now?'],
+      ]);
+      assert.equal(getTurns(t.ctx.db, first.id).length, 4);
+      assert.equal(t.created.length, 0);
+      assert.equal(t.sent.length, 0);
+    } finally {
+      t.close();
+    }
+  });
+
+  it('still rejects a stale island expectation with 409', async () => {
+    const t = context();
+    try {
+      t.ctx.voice = { fetchImpl: fakeGroq([{ role: 'assistant', content: 'Hi.' }]).fetchImpl };
+      await assert.rejects(send(t.ctx, 'hello', 'old-island'), (err) => err.status === 409);
+    } finally {
+      t.close();
+    }
+  });
+
+  it('falls back to the agent path when Groq returns 500', async () => {
+    const t = context();
+    try {
+      t.ctx.voice = { fetchImpl: async () => new Response('boom', { status: 500 }) };
+      const out = await send(t.ctx, 'hello');
+      assert.deepEqual(out, { id: 'agent-session' });
+      assert.equal(t.created.length, 1);
+      assert.ok(t.created[0].prompt.endsWith('hello'));
+      assert.equal(t.ctx.island.id, 'agent-session');
+      assert.equal(t.ctx.island.starting, false);
+      assert.equal(t.ctx.db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE engine = 'groq'").get().n, 0);
+    } finally {
+      t.close();
+    }
+  });
+
+  it('falls back to a fresh agent session when Groq fails on a follow-up', async () => {
+    const t = context();
+    try {
+      let calls = 0;
+      t.ctx.voice = {
+        fetchImpl: async () => (++calls === 1 ? chat({ role: 'assistant', content: 'Hello.' }) : new Response('down', { status: 503 })),
+      };
+      const first = await send(t.ctx, 'hi');
+      const out = await send(t.ctx, 'again', first.id);
+      assert.equal(out.id, 'agent-session');
+      assert.equal(t.sent.length, 0);
+      assert.equal(t.created.length, 1);
+    } finally {
+      t.close();
+    }
+  });
+
+  it('uses the agent path without a Groq key', async () => {
+    const t = context();
+    try {
+      updateVoiceSettings(t.ctx.workspace, { groqKey: '' });
+      t.ctx.voice = { fetchImpl: async () => { throw new Error('Groq must not be called'); } };
+      assert.deepEqual(await send(t.ctx, 'hello'), { id: 'agent-session' });
+      assert.equal(t.created.length, 1);
+    } finally {
+      t.close();
+    }
+  });
+});
