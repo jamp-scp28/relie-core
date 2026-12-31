@@ -210,7 +210,8 @@ impl Api {
             "groq" | "deepseek" => match self.cloud_speech(&original, &text).await {
                 Ok(bytes) => {
                     self.verify(&original).await?;
-                    Playback::cloud(bytes)
+                    // Audio we cannot decode or play still gets spoken locally.
+                    Playback::cloud(bytes).or_else(|| Playback::windows(&text, ""))
                 }
                 // The provider refused (terms not accepted, quota, outage). Keep
                 // talking with the local Windows voice and skip the cloud a while.

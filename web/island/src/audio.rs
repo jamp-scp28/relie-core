@@ -157,13 +157,44 @@ impl Capture {
     }
 }
 
+/// Streaming TTS (Groq) writes `0xFFFFFFFF` as the RIFF and data chunk sizes
+/// because the length is unknown while streaming. rodio's WAV decoder then
+/// reads past the end and fails with "end of stream". Rewrite those sizes from
+/// the actual buffer length; well-formed WAVs are left untouched.
+fn fix_streaming_wav(bytes: &mut [u8]) {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return;
+    }
+    let total = bytes.len();
+    let riff = u32::try_from(total - 8).unwrap_or(u32::MAX);
+    bytes[4..8].copy_from_slice(&riff.to_le_bytes());
+    let mut at = 12;
+    while at + 8 <= total {
+        let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        let body = at + 8;
+        if &bytes[at..at + 4] == b"data" {
+            if size > total - body {
+                let real = u32::try_from(total - body).unwrap_or(u32::MAX);
+                bytes[at + 4..at + 8].copy_from_slice(&real.to_le_bytes());
+            }
+            return;
+        }
+        // Chunks are word-aligned; a bogus size ends the walk safely.
+        match size.checked_add(size & 1).and_then(|padded| body.checked_add(padded)) {
+            Some(next) if next <= total => at = next,
+            _ => return,
+        }
+    }
+}
+
 pub enum Playback {
     Cloud { sink: Sink, _stream: OutputStream },
     Windows(Sapi),
 }
 
 impl Playback {
-    pub fn cloud(bytes: Vec<u8>) -> Option<Self> {
+    pub fn cloud(mut bytes: Vec<u8>) -> Option<Self> {
+        fix_streaming_wav(&mut bytes);
         let source = Decoder::new(Cursor::new(bytes)).ok()?;
         let (stream, handle) = OutputStream::try_default().ok()?;
         let sink = Sink::try_new(&handle).ok()?;
@@ -258,6 +289,54 @@ impl Drop for Apartment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn streaming_wav(samples: usize) -> Vec<u8> {
+        // Same layout Groq returns: RIFF/data sizes 0xFFFFFFFF plus a LIST chunk.
+        let mut v = b"RIFF\xFF\xFF\xFF\xFFWAVEfmt ".to_vec();
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&[1, 0, 1, 0]);
+        v.extend_from_slice(&24_000u32.to_le_bytes());
+        v.extend_from_slice(&48_000u32.to_le_bytes());
+        v.extend_from_slice(&[2, 0, 16, 0]);
+        v.extend_from_slice(b"LIST");
+        v.extend_from_slice(&4u32.to_le_bytes());
+        v.extend_from_slice(b"INFO");
+        v.extend_from_slice(b"data\xFF\xFF\xFF\xFF");
+        v.extend((0..samples).flat_map(|i| ((i as i16).wrapping_mul(97)).to_le_bytes()));
+        v
+    }
+
+    #[test]
+    fn groq_streaming_wav_decodes_after_header_repair() {
+        let raw = streaming_wav(2400);
+        assert!(Decoder::new(Cursor::new(raw.clone())).is_err(), "fixture must reproduce the bug");
+        let mut fixed = raw;
+        fix_streaming_wav(&mut fixed);
+        let decoder = Decoder::new(Cursor::new(fixed)).expect("repaired WAV decodes");
+        assert_eq!(decoder.count(), 2400);
+    }
+
+    #[test]
+    fn well_formed_and_foreign_audio_is_untouched() {
+        let mut good = streaming_wav(10);
+        fix_streaming_wav(&mut good);
+        let once = good.clone();
+        fix_streaming_wav(&mut good);
+        assert_eq!(good, once);
+        let mut mp3 = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
+        let copy = mp3.clone();
+        fix_streaming_wav(&mut mp3);
+        assert_eq!(mp3, copy);
+    }
+
+    #[test]
+    #[ignore = "needs ISLAND_TTS_SAMPLE pointing at a real Groq TTS response"]
+    fn real_groq_wav_decodes() {
+        let mut bytes = std::fs::read(std::env::var("ISLAND_TTS_SAMPLE").unwrap()).unwrap();
+        fix_streaming_wav(&mut bytes);
+        let decoded = Decoder::new(Cursor::new(bytes));
+        assert!(decoded.is_ok(), "rodio rejected Groq WAV: {:?}", decoded.err());
+    }
 
     #[test]
     fn windows_voice_works_after_capture_made_the_thread_sta() {
