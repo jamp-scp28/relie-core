@@ -3,6 +3,8 @@
 mod audio;
 mod client;
 mod face;
+#[cfg(windows)]
+mod host;
 mod hotkey;
 mod island;
 

@@ -523,12 +523,14 @@ async function handleVoiceMessage(ctx) {
       try {
         const history = current ? islandHistory(db, current) : [];
         const acted = [];
+        // Desktop actions (bring Relie Web forward) the Island app runs after this reply.
+        const host = [];
         let reply;
         try {
           ({ text: reply } = await answerIsland({
             db, api, groqKey, history, prompt, fetchImpl: ctx.voice?.fetchImpl ?? fetch,
             pinsFile: ctx.pinsFile ?? null, ui: ctx.islandUi ?? null,
-            confirmations: (island.confirmations ??= createConfirmations()), acted,
+            confirmations: (island.confirmations ??= createConfirmations()), acted, host,
             // Groq's Orpheus voice only speaks English.
             language: readStoredVoicePrefs(workspace).tts === 'groq' ? 'en' : '',
           }));
@@ -542,7 +544,7 @@ async function handleVoiceMessage(ctx) {
         const id = current || createIslandRecord(db);
         island.id = id;
         appendIslandExchange(db, id, { prompt, reply });
-        return { id };
+        return host.length ? { id, host } : { id };
       } catch (err) {
         console.warn(`Island brain unavailable, using agent: ${redactSecrets(err?.message, [groqKey])}`);
       } finally {

@@ -73,7 +73,7 @@ function anySignal(signals) {
  * (or turns with `text`). Throws on network/HTTP/timeout failure; the caller decides the fallback.
  */
 export async function answerIsland({
-  db, api, groqKey, history = [], prompt, fetchImpl = fetch, signal, pinsFile = null, ui = null, confirmations = null, acted = [], language = '',
+  db, api, groqKey, history = [], prompt, fetchImpl = fetch, signal, pinsFile = null, ui = null, confirmations = null, acted = [], language = '', host = [],
 } = {}) {
   if (typeof groqKey !== 'string' || !groqKey.trim()) throw new Error('Groq API key is not configured');
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt must be a nonempty string');
@@ -81,7 +81,7 @@ export async function answerIsland({
   const sig = anySignal([timeout, signal]);
 
   const turn = randomUUID();
-  const hands = { db, api, pinsFile, ui, confirmations, turn, acted };
+  const hands = { db, api, pinsFile, ui, host, confirmations, turn, acted };
   const tools = brainTools();
   // A declined or ignored question expires after one turn.
   confirmations?.begin?.(turn);

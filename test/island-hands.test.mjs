@@ -186,6 +186,24 @@ describe('Island hands registry', () => {
       t.close();
     }
   });
+
+  it('ui tools ask the Island to raise Relie Web, or open it at the goal/session', async () => {
+    const t = setup();
+    try {
+      createSession(t.db, { id: 'work', title: 'W', engine: 'claude' });
+      const goalId = addGoal(t.db, { title: 'G' });
+      const host = [];
+      const closed = { send: () => 0 };
+      assert.deepEqual(await runIslandTool('ui_focus_goal', { id: goalId }, { db: t.db, ui: closed, host }), { done: true, opening: true });
+      assert.deepEqual(host, [{ type: 'show_web', hash: `#g=${goalId}` }]);
+      await runIslandTool('ui_open_session', { id: 'work' }, { db: t.db, ui: { send: () => 1 }, host });
+      await runIslandTool('ui_type', { text: 'hi' }, { db: t.db, ui: { send: () => 1 }, host });
+      // One raise per reply, aimed at the latest destination.
+      assert.deepEqual(host, [{ type: 'show_web', hash: '#s=work' }]);
+    } finally {
+      t.close();
+    }
+  });
 });
 
 describe('Island brain with hands', () => {

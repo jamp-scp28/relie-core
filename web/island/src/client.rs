@@ -194,12 +194,26 @@ impl Api {
                 })),
             )
             .await?;
+        self.run_host_actions(&sent);
         // A standalone message with no conversation yet started one; adopt it now
         // so a quick follow-up does not wait for the next poll.
         let island = (original.id.is_empty() && original.target.is_empty())
             .then(|| sent["id"].as_str().filter(|id| valid_id(id)).map(String::from))
             .flatten();
         Ok(Done { player: None, island })
+    }
+
+    /// Desktop actions the brain asked for alongside its reply.
+    fn run_host_actions(&self, sent: &Value) {
+        for action in sent["host"].as_array().into_iter().flatten() {
+            if action["type"] == "show_web" {
+                let hash = action["hash"].as_str().unwrap_or_default().to_owned();
+                #[cfg(windows)]
+                crate::host::show_web(self.server.port, self.server.token.clone(), hash);
+                #[cfg(not(windows))]
+                let _ = hash;
+            }
+        }
     }
 
     async fn speak(self, original: Binding, text: String) -> Result<Done> {

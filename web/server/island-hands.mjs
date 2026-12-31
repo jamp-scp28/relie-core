@@ -102,11 +102,25 @@ function launchRoute(db) {
   return { engine: route.engine, model: route.model };
 }
 
-/** Sends one UI action to every connected cockpit. */
-function ui(ctx, action) {
+/**
+ * Sends one UI action to every connected cockpit and asks the Island to bring
+ * Relie Web to the front (a page cannot raise its own browser window). `hash`
+ * is where a freshly opened tab should land when no cockpit is connected.
+ */
+function ui(ctx, action, { hash = '', opens = false } = {}) {
   const delivered = typeof ctx.ui?.send === 'function' ? ctx.ui.send(action) : 0;
-  if (!delivered) return { error: 'Relie Web is not open; open it in a browser to see this' };
-  return { done: true, delivered };
+  if (!delivered && !opens) return { error: 'Relie Web is not open; ask me to show a goal or session first' };
+  showWeb(ctx, hash);
+  return delivered ? { done: true, delivered } : { done: true, opening: true };
+}
+
+/** Queues one desktop action for the Island; the latest destination wins. */
+function showWeb(ctx, hash) {
+  if (!Array.isArray(ctx.host)) return;
+  const at = ctx.host.findIndex((h) => h.type === 'show_web');
+  const next = { type: 'show_web', hash: hash || (at >= 0 ? ctx.host[at].hash : '') };
+  if (at >= 0) ctx.host.splice(at, 1);
+  ctx.host.push(next);
 }
 
 const obj = (properties = {}, required = []) => ({ type: 'object', properties, ...(required.length ? { required } : {}) });
@@ -369,7 +383,7 @@ const UI_TOOLS = [
     run(ctx, a) {
       const goal = goalOf(ctx.db, a.id);
       if (!goal) return { error: 'goal not found' };
-      return ui(ctx, { type: 'focus_goal', goalId: goal.id });
+      return ui(ctx, { type: 'focus_goal', goalId: goal.id }, { hash: `#g=${goal.id}`, opens: true });
     },
   },
   {
@@ -380,7 +394,7 @@ const UI_TOOLS = [
     run(ctx, a) {
       const session = workSession(ctx.db, a.id);
       if (!session) return { error: 'session not found' };
-      return ui(ctx, { type: 'open_session', sessionId: session.id });
+      return ui(ctx, { type: 'open_session', sessionId: session.id }, { hash: `#s=${encodeURIComponent(session.id)}`, opens: true });
     },
   },
   {
@@ -515,7 +529,7 @@ export function createConfirmations({ now = () => Date.now() } = {}) {
 }
 
 /**
- * Runs one tool call. `ctx` holds { db, api, pinsFile, ui, confirmations, turn, acted }.
+ * Runs one tool call. `ctx` holds { db, api, pinsFile, ui, host, confirmations, turn, acted }.
  * Unknown tools and bad arguments come back as `{ error }` for the model.
  */
 export async function runIslandTool(name, rawArgs, ctx) {
