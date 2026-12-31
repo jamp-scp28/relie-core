@@ -105,16 +105,26 @@ const fn is_stoppable(phase: Phase) -> bool {
     matches!(phase, Phase::Recording | Phase::Sending | Phase::Speaking)
 }
 
-/// Maps runtime `Phase` and hotkey binding state to `(IslandPhase, FaceAlert, pill_border_hex)`.
-const fn visual_state(phase: Phase, bound: bool) -> (IslandPhase, FaceAlert, u32) {
+/// Maps runtime `Phase` and hotkey binding state to `(IslandPhase, FaceAlert)`.
+/// Colors (including the pill border) are cross-faded by `FaceAnim`.
+const fn visual_state(phase: Phase, bound: bool) -> (IslandPhase, FaceAlert) {
     match phase {
-        Phase::Recording => (IslandPhase::Listening, FaceAlert::None, 0xf43f5e),
-        Phase::Sending | Phase::Working => (IslandPhase::Thinking, FaceAlert::None, 0x818cf8),
-        Phase::Speaking => (IslandPhase::Speaking, FaceAlert::None, 0x22d3ee),
-        Phase::Offline => (IslandPhase::Idle, FaceAlert::Offline, 0xf59e0b),
-        Phase::Error => (IslandPhase::Idle, FaceAlert::Error, 0xfb7185),
-        _ if !bound => (IslandPhase::Idle, FaceAlert::HotkeyBusy, 0xfbbf24),
-        Phase::Idle | Phase::Unbound => (IslandPhase::Idle, FaceAlert::None, 0x2a354b),
+        Phase::Recording => (IslandPhase::Listening, FaceAlert::None),
+        Phase::Sending | Phase::Working => (IslandPhase::Thinking, FaceAlert::None),
+        Phase::Speaking => (IslandPhase::Speaking, FaceAlert::None),
+        Phase::Offline => (IslandPhase::Idle, FaceAlert::Offline),
+        Phase::Error => (IslandPhase::Idle, FaceAlert::Error),
+        _ if !bound => (IslandPhase::Idle, FaceAlert::HotkeyBusy),
+        Phase::Idle | Phase::Unbound => (IslandPhase::Idle, FaceAlert::None),
+    }
+}
+
+/// Hover stop-button accent: brand lavender while listening, brand blue otherwise.
+const fn stop_accent(phase: Phase) -> u32 {
+    if matches!(phase, Phase::Recording) {
+        0xd0bcff
+    } else {
+        0x8fb4ff
     }
 }
 
@@ -161,6 +171,9 @@ impl Island {
             show(handle, scale);
             let _ = this.update_in(cx, |_, window, _| window.refresh());
             loop {
+                // Polls status and keeps a baseline redraw cadence. The animation clock is
+                // advanced in `render` from the real time of each frame, and active states also
+                // request vsync-aligned frames, so coarse OS timer granularity cannot cause judder.
                 let Ok(delay) = this.update(cx, |view, cx| {
                     while let Ok(phase) = status.try_recv() {
                         view.phase = phase;
@@ -168,11 +181,9 @@ impl Island {
                     if status.is_closed() {
                         view.phase = Phase::Offline;
                     }
-                    let now = Instant::now();
-                    let (face_phase, _, _) = visual_state(view.phase, view.bound);
-                    view.anim.step(face_phase, 0., now);
                     cx.notify();
-                    view.anim.next_wake(face_phase, now) - now
+                    let now = Instant::now();
+                    view.anim.next_wake(now) - now
                 }) else {
                     break;
                 };
@@ -198,16 +209,13 @@ impl Island {
 
 impl Render for Island {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (face_phase, alert, border_color) = visual_state(self.phase, self.bound);
+        let (face_phase, alert) = visual_state(self.phase, self.bound);
+        if self.anim.step(face_phase, alert, 0., Instant::now()) {
+            window.request_animation_frame();
+        }
+        let border_color = self.anim.border_rgb();
         let show_stop = self.hovered && is_stoppable(self.phase);
-        let logo = face::render_face(
-            &self.anim,
-            face_phase,
-            alert,
-            LOGO_SIZE,
-            &mut self.raster,
-            window,
-        );
+        let logo = face::render_face(&self.anim, LOGO_SIZE, &mut self.raster, window);
 
         let mut pill = div()
             .id("relie-island-pill")
@@ -231,11 +239,7 @@ impl Render for Island {
             .child(logo);
 
         if show_stop {
-            let accent = if self.phase == Phase::Recording {
-                0xfb7185
-            } else {
-                0x67e8f9
-            };
+            let accent = stop_accent(self.phase);
             pill = pill.child(
                 div()
                     .absolute()
@@ -332,37 +336,59 @@ mod tests {
     fn visual_state_preserves_clean_idle_and_error_offline_feedback() {
         assert_eq!(
             visual_state(Phase::Idle, true),
-            (IslandPhase::Idle, FaceAlert::None, 0x2a354b)
+            (IslandPhase::Idle, FaceAlert::None)
         );
         assert_eq!(
             visual_state(Phase::Unbound, true),
-            (IslandPhase::Idle, FaceAlert::None, 0x2a354b)
+            (IslandPhase::Idle, FaceAlert::None)
         );
         assert_eq!(
             visual_state(Phase::Speaking, true),
-            (IslandPhase::Speaking, FaceAlert::None, 0x22d3ee)
+            (IslandPhase::Speaking, FaceAlert::None)
         );
         assert_eq!(
             visual_state(Phase::Recording, true),
-            (IslandPhase::Listening, FaceAlert::None, 0xf43f5e)
+            (IslandPhase::Listening, FaceAlert::None)
         );
         for phase in [Phase::Sending, Phase::Working] {
             assert_eq!(
                 visual_state(phase, true),
-                (IslandPhase::Thinking, FaceAlert::None, 0x818cf8)
+                (IslandPhase::Thinking, FaceAlert::None)
             );
         }
         assert_eq!(
             visual_state(Phase::Offline, true),
-            (IslandPhase::Idle, FaceAlert::Offline, 0xf59e0b)
+            (IslandPhase::Idle, FaceAlert::Offline)
         );
         assert_eq!(
             visual_state(Phase::Error, true),
-            (IslandPhase::Idle, FaceAlert::Error, 0xfb7185)
+            (IslandPhase::Idle, FaceAlert::Error)
         );
         assert_eq!(
             visual_state(Phase::Idle, false),
-            (IslandPhase::Idle, FaceAlert::HotkeyBusy, 0xfbbf24)
+            (IslandPhase::Idle, FaceAlert::HotkeyBusy)
         );
+    }
+
+    #[test]
+    fn recording_never_uses_red_accents() {
+        let reddish = |c: u32| {
+            let (r, g, b) = ((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff);
+            r > g + 30 && r > b + 30
+        };
+        for phase in [Phase::Recording, Phase::Sending, Phase::Speaking] {
+            assert!(!reddish(stop_accent(phase)), "{phase:?} stop accent is red");
+        }
+        let t0 = Instant::now();
+        let mut anim = FaceAnim::new(t0);
+        let (face_phase, alert) = visual_state(Phase::Recording, true);
+        for i in 0..40 {
+            anim.step(face_phase, alert, 0., t0 + Duration::from_millis(20 * i));
+            assert!(
+                !reddish(anim.border_rgb()),
+                "recording border {:06x} is red",
+                anim.border_rgb()
+            );
+        }
     }
 }

@@ -206,24 +206,122 @@ impl Api {
         self.verify(&original).await?;
         let playback = match original.tts.as_str() {
             "windows" => Playback::windows(&text, &original.voice),
-            "groq" | "deepseek" => {
-                let result = self
-                    .request(
-                        "voice/speak",
-                        Some(json!({"text": text, "expected": original})),
-                    )
-                    .await?;
-                let bytes = STANDARD
-                    .decode(result["audio"].as_str().ok_or(Phase::Error)?)
-                    .map_err(|_| Phase::Error)?;
-                self.verify(&original).await?;
-                Playback::cloud(bytes)
-            }
+            "groq" | "deepseek" if cloud_voice_paused() => Playback::windows(&text, ""),
+            "groq" | "deepseek" => match self.cloud_speech(&original, &text).await {
+                Ok(bytes) => {
+                    self.verify(&original).await?;
+                    Playback::cloud(bytes)
+                }
+                // The provider refused (terms not accepted, quota, outage). Keep
+                // talking with the local Windows voice and skip the cloud a while.
+                Err(Phase::Error) => {
+                    // A rebind also answers with an error (409); never speak or
+                    // pause the cloud voice for a binding that is gone.
+                    self.verify(&original).await?;
+                    pause_cloud_voice();
+                    Playback::windows(&text, "")
+                }
+                Err(phase) => return Err(phase),
+            },
             _ => None,
         };
         let player = playback.ok_or(Phase::Error)?;
         Ok(Done { player: Some(player), island: None })
     }
+
+    async fn cloud_speech(&self, original: &Binding, text: &str) -> Result<Vec<u8>> {
+        let result = self
+            .request("voice/speak", Some(json!({"text": text, "expected": original})))
+            .await?;
+        STANDARD
+            .decode(result["audio"].as_str().ok_or(Phase::Error)?)
+            .map_err(|_| Phase::Error)
+    }
+}
+
+/// Unix seconds until which cloud TTS is skipped after a provider refusal.
+static CLOUD_VOICE_PAUSED_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const CLOUD_VOICE_PAUSE_SECS: u64 = 300;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn cloud_voice_paused() -> bool {
+    unix_now() < CLOUD_VOICE_PAUSED_UNTIL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn pause_cloud_voice() {
+    CLOUD_VOICE_PAUSED_UNTIL.store(
+        unix_now() + CLOUD_VOICE_PAUSE_SECS,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Turns an agent reply into what should be read aloud: the `<tldr>` of a
+/// sectioned `<reply>` block, with markup, protocol blocks and Markdown removed.
+fn speakable(text: &str) -> String {
+    let tldr = text.find("<tldr>").map(|start| {
+        let rest = &text[start + "<tldr>".len()..];
+        &rest[..rest.find("</tldr>").or_else(|| rest.find("</")).unwrap_or(rest.len())]
+    });
+    let spoken = tldr.map(strip_markup).unwrap_or_default();
+    if !spoken.is_empty() {
+        return spoken;
+    }
+    // No (or an empty) TL;DR: speak the body. Protocol and review JSON
+    // blocks are never read aloud.
+    let end = ["<next-steps>", "<wave-plan>", "<loop-questions>", "<review>"]
+        .iter()
+        .filter_map(|tag| text.find(tag))
+        .min()
+        .unwrap_or(text.len());
+    strip_markup(&text[..end])
+}
+
+fn strip_markup(body: &str) -> String {
+    let mut plain = String::with_capacity(body.len());
+    let mut in_tag = false;
+    let mut chars = body.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            // Only a closed `<tag…>` or `</tag…>` is markup; "latency < 200ms" and
+            // "if x<y then retry" stay prose.
+            '<' if !in_tag
+                && chars.peek().is_some_and(|(_, c)| c.is_ascii_alphabetic() || *c == '/')
+                && body[i..].contains('>') =>
+            {
+                in_tag = true
+            }
+            '>' if in_tag => {
+                in_tag = false;
+                plain.push(' ');
+            }
+            _ if in_tag => {}
+            '*' | '`' | '#' | '_' | '|' | '>' => {}
+            _ => plain.push(ch),
+        }
+    }
+    // Markdown links [label](url) read as their label.
+    let mut out = String::with_capacity(plain.len());
+    let mut rest = plain.as_str();
+    while let Some(open) = rest.find('[') {
+        let Some(close) = rest[open..].find("](").map(|i| open + i) else { break };
+        let Some(end) = rest[close..].find(')').map(|i| close + i) else { break };
+        out.push_str(&rest[..open]);
+        out.push_str(&rest[open + 1..close]);
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    let words: Vec<&str> = out
+        .lines()
+        .map(|l| l.trim().trim_start_matches("- ").trim())
+        .map(|l| l.strip_prefix("TL;DR:").unwrap_or(l).trim())
+        .flat_map(str::split_whitespace)
+        .collect();
+    words.join(" ")
 }
 
 fn valid_id(id: &str) -> bool {
@@ -320,9 +418,8 @@ fn replies(cursor: &mut Option<u64>, snapshot: &Snapshot) -> Vec<String> {
                 && t["author"] != "system"
         })
         .filter_map(|t| t["text"].as_str())
-        .map(str::trim)
+        .map(speakable)
         .filter(|s| !s.is_empty())
-        .map(String::from)
         .collect()
 }
 
@@ -790,6 +887,38 @@ mod tests {
         let mut cursor = Some(0);
         assert_eq!(replies(&mut cursor, &snapshot), ["answer"]);
         assert!(replies(&mut cursor, &snapshot).is_empty());
+    }
+
+    #[test]
+    fn speaks_only_the_tldr_of_a_sectioned_reply() {
+        let reply = "<reply id=\"greeting_2\" rev=\"1\" sections=\"tldr,bullets\">\n<tldr>\nHey! I'm **right here**.\n</tldr>\n<bullets>\n- one\n</bullets>\n</reply>\n<next-steps>x</next-steps>";
+        assert_eq!(speakable(reply), "Hey! I'm right here.");
+        assert_eq!(speakable("<reply><tldr>Unclosed answer"), "Unclosed answer");
+    }
+
+    #[test]
+    fn plain_replies_drop_markdown_labels_and_protocol_blocks() {
+        assert_eq!(speakable("TL;DR:\n  Hey! All good here."), "Hey! All good here.");
+        assert_eq!(
+            speakable("## Status\n- Goal `#179` is [working](http://x)\n<next-steps>\n[]\n</next-steps>"),
+            "Status Goal 179 is working"
+        );
+        assert_eq!(speakable("<reply></reply>"), "");
+    }
+
+    #[test]
+    fn speech_skips_review_json_and_keeps_literal_angle_brackets() {
+        assert_eq!(
+            speakable("Shipped it.\n<review>{\"v\":1,\"thesis\":\"x\"}</review>"),
+            "Shipped it."
+        );
+        assert_eq!(speakable("<tldr>latency < 200ms, all good</tldr>"), "latency < 200ms, all good");
+        assert_eq!(speakable("if x<y then retry"), "if x<y then retry");
+        assert_eq!(speakable("> quoted note"), "quoted note");
+        assert_eq!(
+            speakable("<reply><tldr></tldr><bullets>- Build passed</bullets></reply>"),
+            "Build passed"
+        );
     }
 
     #[test]
