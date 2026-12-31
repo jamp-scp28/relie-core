@@ -1,4 +1,4 @@
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use crate::capture::{open_mic, EchoMode, MicStream, SystemLoopback};
 use rodio::{Decoder, OutputStream, Sink, Source};
 use std::{
     collections::VecDeque,
@@ -96,6 +96,9 @@ const VAD_PLAYBACK_WARMUP_FRAMES: usize = 3; // 120ms initial echo-floor calibra
 const VAD_ECHO_TAIL_FRAMES: usize = 8; // 320ms post-playback room-reverb rejection
 const PLAYBACK_REF_WINDOW_SAMPLES: usize = 9_600; // 600ms at 16kHz for echo lag + room tail
 const ECHO_CORR_STRONG: f32 = 0.72; // strong correlation with playback reference
+const VAD_SYSTEM_AUDIO_RMS: f32 = 0.035; // start floor while only other laptop audio plays
+const SYSTEM_AUDIO_LOUD_RMS: f32 = 0.004; // loopback level that counts as "laptop is playing"
+const SYSTEM_AUDIO_HOLD: Duration = Duration::from_millis(400); // keep guard through short gaps
 
 /// Shared 16kHz mono playback reference ring buffer used by live VAD to cancel
 /// speaker echo via normalized cross-correlation and residual projection.
@@ -105,6 +108,7 @@ pub struct PlaybackRef {
     phase: u64,
     sum: f32,
     count: u32,
+    last_loud: Option<Instant>,
 }
 
 pub type SharedPlaybackRef = Arc<Mutex<PlaybackRef>>;
@@ -145,6 +149,25 @@ impl PlaybackRef {
         self.phase = 0;
         self.sum = 0.;
         self.count = 0;
+    }
+
+    /// Push a batch of system-loopback frames and record whether it was audible.
+    fn push_system_batch(&mut self, frames: &[f32], rate: u32, now: Instant) {
+        if frames.is_empty() {
+            return;
+        }
+        let energy: f32 = frames.iter().map(|f| f * f).sum();
+        if (energy / frames.len() as f32).sqrt() >= SYSTEM_AUDIO_LOUD_RMS {
+            self.last_loud = Some(now);
+        }
+        for &frame in frames {
+            self.push_resampled(frame, rate);
+        }
+    }
+
+    fn system_active(&self, now: Instant) -> bool {
+        self.last_loud
+            .is_some_and(|t| now.saturating_duration_since(t) < SYSTEM_AUDIO_HOLD)
     }
 
     fn snapshot(&self) -> Vec<i16> {
@@ -389,6 +412,10 @@ struct VadState {
     echo_tail_frames: usize,
     echo_floor_rms: f32,
     playback_ref: Option<SharedPlaybackRef>,
+    /// Loopback of everything the laptop renders; set only when Windows has no AEC.
+    system_ref: Option<SharedPlaybackRef>,
+    tts_active: bool,
+    system_active: bool,
     events: VecDeque<LiveEvent>,
     ready: Option<Vec<u8>>,
     failed: bool,
@@ -408,6 +435,20 @@ impl VadState {
     }
 
     fn set_playback_active(&mut self, active: bool) {
+        self.tts_active = active;
+        self.apply_playback(active || self.system_active);
+    }
+
+    /// Poll the system loopback once per VAD frame and fold it into the guard.
+    fn refresh_system_audio(&mut self, now: Instant) {
+        let Some(system) = &self.system_ref else {
+            return;
+        };
+        self.system_active = system.lock().is_ok_and(|g| g.system_active(now));
+        self.apply_playback(self.tts_active || self.system_active);
+    }
+
+    fn apply_playback(&mut self, active: bool) {
         if active == self.playback_active {
             return;
         }
@@ -485,6 +526,7 @@ impl VadState {
             return;
         }
         let rms = frame_rms(&self.frame_buf);
+        self.refresh_system_audio(Instant::now());
         if !self.speaking {
             for &s in &self.frame_buf {
                 if self.pre_roll.len() >= VAD_PREROLL_SAMPLES {
@@ -507,8 +549,14 @@ impl VadState {
             }
             let (effective_rms, start_rms, start_frames) = if echo_guarded {
                 let (residual_rms, corr) = self.echo_residual(rms);
-                let mut thresh =
-                    VAD_BARGE_IN_RMS.max(self.echo_floor_rms * VAD_BARGE_IN_ECHO_RATIO);
+                // Our own TTS keeps the strict barge-in floor; other laptop
+                // audio (videos) only needs to beat its residual.
+                let base = if self.system_ref.is_some() && !self.tts_active {
+                    VAD_SYSTEM_AUDIO_RMS
+                } else {
+                    VAD_BARGE_IN_RMS
+                };
+                let mut thresh = base.max(self.echo_floor_rms * VAD_BARGE_IN_ECHO_RATIO);
                 if corr >= ECHO_CORR_STRONG {
                     thresh = thresh.max(rms * 0.45);
                 }
@@ -591,7 +639,8 @@ impl VadState {
     }
 
     fn echo_residual(&self, raw_rms: f32) -> (f32, f32) {
-        let Some(ref_arc) = &self.playback_ref else {
+        // Loopback already contains our TTS, so it supersedes the TTS tap.
+        let Some(ref_arc) = self.system_ref.as_ref().or(self.playback_ref.as_ref()) else {
             return (raw_rms, 0.0);
         };
         let Ok(guard) = ref_arc.lock() else {
@@ -621,9 +670,33 @@ fn frame_rms(samples: &[i16]) -> f32 {
 }
 
 pub struct LiveCapture {
-    _stream: cpal::Stream,
+    _mic: MicStream,
+    _loopback: Option<SystemLoopback>,
     vad: Arc<Mutex<VadState>>,
     streaming: bool,
+    echo_mode: EchoMode,
+}
+
+/// Start a loopback of the laptop's output that feeds `system` in small batches.
+fn start_system_loopback(system: SharedPlaybackRef) -> Option<SystemLoopback> {
+    let mut batch: Vec<f32> = Vec::with_capacity(256);
+    SystemLoopback::start(move |frame, rate| {
+        batch.push(frame);
+        if batch.len() >= 256 {
+            if let Ok(mut g) = system.lock() {
+                g.push_system_batch(&batch, rate, Instant::now());
+            }
+            batch.clear();
+        }
+    })
+}
+
+fn report_echo_mode(mode: EchoMode) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
+    if LAST.swap(mode as u8, Ordering::Relaxed) != mode as u8 {
+        eprintln!("relie-island: mic echo mode = {}", mode.label());
+    }
 }
 
 impl LiveCapture {
@@ -641,65 +714,53 @@ impl LiveCapture {
     }
 
     fn start_with_mode(streaming: bool, playback_ref: Option<SharedPlaybackRef>) -> Option<Self> {
-        let device = cpal::default_host().default_input_device()?;
-        let supported = device.default_input_config().ok()?;
-        let config = supported.config();
-        let channels = config.channels as usize;
-        let rate = config.sample_rate.0;
-        if channels == 0 || rate == 0 {
-            return None;
-        }
         let vad = Arc::new(Mutex::new(VadState::new_with_ref(streaming, playback_ref)));
         let input = vad.clone();
         let errors = vad.clone();
-        let stream = device
-            .build_input_stream_raw(
-                &config,
-                supported.sample_format(),
-                move |data, _| {
-                    let Ok(mut state) = input.lock() else { return };
-                    macro_rules! mix {
-                        ($ty:ty) => {
-                            if let Some(samples) = data.as_slice::<$ty>() {
-                                for frame in samples.chunks_exact(channels) {
-                                    let sum: f32 = frame
-                                        .iter()
-                                        .map(|&s| cpal::Sample::to_sample::<f32>(s))
-                                        .sum();
-                                    state.push_resampled(sum / channels as f32, rate);
-                                }
-                                return;
-                            }
-                        };
-                    }
-                    mix!(f32);
-                    mix!(i16);
-                    mix!(u16);
-                    mix!(i32);
-                    mix!(f64);
-                    mix!(i8);
-                    mix!(u8);
-                    mix!(u32);
+        let mic = open_mic(
+            Box::new(move |frame, rate| {
+                if let Ok(mut state) = input.lock() {
+                    state.push_resampled(frame, rate);
+                }
+            }),
+            Box::new(move || {
+                if let Ok(mut state) = errors.lock() {
                     state.failed = true;
-                },
-                move |_| {
-                    if let Ok(mut state) = errors.lock() {
-                        state.failed = true;
+                }
+            }),
+        )?;
+        // Windows AEC already strips laptop audio; otherwise gate on loopback.
+        let (loopback, echo_mode) = if mic.has_os_aec() {
+            (None, EchoMode::WindowsAec)
+        } else {
+            let system = new_playback_ref();
+            match start_system_loopback(system.clone()) {
+                Some(lb) => {
+                    if let Ok(mut state) = vad.lock() {
+                        state.system_ref = Some(system);
                     }
-                },
-                None,
-            )
-            .ok()?;
-        stream.play().ok()?;
+                    (Some(lb), EchoMode::LoopbackGate)
+                }
+                None => (None, EchoMode::TtsOnly),
+            }
+        };
+        report_echo_mode(echo_mode);
         Some(Self {
-            _stream: stream,
+            _mic: mic,
+            _loopback: loopback,
             vad,
             streaming,
+            echo_mode,
         })
     }
 
     pub fn is_streaming(&self) -> bool {
         self.streaming
+    }
+
+    #[allow(dead_code)]
+    pub fn echo_mode(&self) -> EchoMode {
+        self.echo_mode
     }
 
     pub fn failed(&self) -> bool {
@@ -735,21 +796,13 @@ impl LiveCapture {
 }
 
 pub struct Capture {
-    stream: cpal::Stream,
+    stream: MicStream,
     mono: Arc<Mutex<Mono>>,
     deadline: Instant,
 }
 
 impl Capture {
     pub fn start() -> Option<Self> {
-        let device = cpal::default_host().default_input_device()?;
-        let supported = device.default_input_config().ok()?;
-        let config = supported.config();
-        let channels = config.channels as usize;
-        let rate = config.sample_rate.0;
-        if channels == 0 || rate == 0 {
-            return None;
-        }
         let mono = Arc::new(Mutex::new(Mono {
             samples: Vec::with_capacity(LIMIT),
             ..Mono::default()
@@ -757,48 +810,22 @@ impl Capture {
         let input = mono.clone();
         let errors = mono.clone();
         let deadline = Instant::now() + Duration::from_secs(60);
-        let stream = device
-            .build_input_stream_raw(
-                &config,
-                supported.sample_format(),
-                move |data, _| {
-                    if Instant::now() >= deadline {
-                        return;
-                    }
-                    let Ok(mut buf) = input.lock() else { return };
-                    macro_rules! mix {
-                        ($ty:ty) => {
-                            if let Some(samples) = data.as_slice::<$ty>() {
-                                for frame in samples.chunks_exact(channels) {
-                                    let sum: f32 = frame
-                                        .iter()
-                                        .map(|&s| cpal::Sample::to_sample::<f32>(s))
-                                        .sum();
-                                    buf.push(sum / channels as f32, rate);
-                                }
-                                return;
-                            }
-                        };
-                    }
-                    mix!(f32);
-                    mix!(i16);
-                    mix!(u16);
-                    mix!(i32);
-                    mix!(f64);
-                    mix!(i8);
-                    mix!(u8);
-                    mix!(u32);
+        // Push-to-talk also benefits from Windows AEC when available.
+        let stream = open_mic(
+            Box::new(move |frame, rate| {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                if let Ok(mut buf) = input.lock() {
+                    buf.push(frame, rate);
+                }
+            }),
+            Box::new(move || {
+                if let Ok(mut buf) = errors.lock() {
                     buf.failed = true;
-                },
-                move |_| {
-                    if let Ok(mut buf) = errors.lock() {
-                        buf.failed = true;
-                    }
-                },
-                None,
-            )
-            .ok()?;
-        stream.play().ok()?;
+                }
+            }),
+        )?;
         Some(Self {
             stream,
             mono,
@@ -1388,6 +1415,65 @@ mod tests {
             vad.events.pop_front(),
             Some(LiveEvent::SpeechStart { utterance_id: 1 })
         );
+    }
+
+    #[test]
+    fn system_loopback_gate_ignores_laptop_video_and_hears_the_user() {
+        // No Windows AEC: a loopback of laptop output guards the VAD even
+        // though the island itself is not speaking (client says no playback).
+        let system = new_playback_ref();
+        let mut vad = VadState::new_with_ref(true, Some(new_playback_ref()));
+        vad.system_ref = Some(system.clone());
+        vad.set_playback_active(false);
+
+        let video = |i: usize| {
+            (synth_tone(i, 240.0, 0.20) as i32 + synth_tone(i, 660.0, 0.12) as i32)
+                .clamp(-32768, 32767) as i16
+        };
+        let delay = 800usize; // 50ms speaker -> mic
+        let mut line: VecDeque<i16> = VecDeque::from(vec![0i16; delay]);
+        let mut step = |vad: &mut VadState, i: usize, human: f32| {
+            let spk = video(i);
+            system
+                .lock()
+                .unwrap()
+                .push_system_batch(&[spk as f32 / 32768.0], RATE, Instant::now());
+            line.push_back(spk);
+            let echo = line.pop_front().unwrap() as f32 * 0.6;
+            vad.push_16k((echo + human).clamp(-32768.0, 32767.0) as i16);
+        };
+
+        // 1.2s of loud video audio leaking into the mic must not start a turn.
+        let video_len = VAD_FRAME_SAMPLES * 30;
+        for i in 0..video_len {
+            step(&mut vad, i, 0.0);
+        }
+        assert!(vad.system_active, "loopback must mark the laptop as playing");
+        assert!(!vad.speaking, "laptop video audio must not trigger speech");
+        assert!(vad.events.is_empty());
+
+        // The user talks over the video at normal volume (~0.12 RMS).
+        for i in video_len..video_len + VAD_FRAME_SAMPLES * (VAD_BARGE_IN_START_FRAMES + 2) {
+            let human = synth_tone(i, 180.0, 0.13) as f32 + synth_tone(i, 1250.0, 0.10) as f32;
+            step(&mut vad, i, human);
+        }
+        assert!(vad.speaking, "user speech over a video must still be heard");
+        assert_eq!(
+            vad.events.pop_front(),
+            Some(LiveEvent::SpeechStart { utterance_id: 1 })
+        );
+    }
+
+    #[test]
+    fn system_audio_guard_expires_after_laptop_goes_quiet() {
+        let mut r = PlaybackRef::default();
+        let t0 = Instant::now();
+        r.push_system_batch(&[0.2; 64], 48_000, t0);
+        assert!(r.system_active(t0 + Duration::from_millis(100)));
+        assert!(!r.system_active(t0 + SYSTEM_AUDIO_HOLD + Duration::from_millis(1)));
+        let mut quiet = PlaybackRef::default();
+        quiet.push_system_batch(&[0.0005; 64], 48_000, t0);
+        assert!(!quiet.system_active(t0));
     }
 
     #[test]
