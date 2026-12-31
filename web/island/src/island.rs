@@ -141,6 +141,8 @@ impl Island {
     fn new(folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (commands, rx) = mpsc::channel();
         let (tx, status) = async_channel::unbounded();
+        #[cfg(windows)]
+        let mut host_pipe = crate::host_pipe::HostPipeServer::start(&folder);
         client::start(folder, rx, tx);
         let mut key = hotkey::register(commands.clone());
         let bound = key.is_some();
@@ -149,6 +151,10 @@ impl Island {
         App::on_app_quit(cx, move |_| {
             // Stop accepting edges before asking the worker to cancel an outstanding hold.
             drop(key.take());
+            #[cfg(windows)]
+            if let Some(mut pipe) = host_pipe.take() {
+                pipe.shutdown();
+            }
             let _ = shutdown.send(Command::Stop);
             let _ = shutdown.send(Command::Quit);
             let finished = finished.clone();

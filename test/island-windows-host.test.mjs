@@ -1,0 +1,350 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:net';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+
+import { SCHEMA_SQL, SCHEMA_VERSION } from '../src/infra/db/schema.mjs';
+import {
+  createWindowsHostClient,
+  decodeFrame,
+  encodeFrame,
+  hostDescriptorPath,
+} from '../web/server/windows-host.mjs';
+import {
+  createConfirmations,
+  isClosingChord,
+  isTerminalApp,
+  islandTools,
+  runIslandTool,
+} from '../web/server/island-hands.mjs';
+import { ISLAND_BRAIN_URL, answerIsland } from '../web/server/voice-brain.mjs';
+
+function makePipePath() {
+  const id = `relie-test-pipe-${process.pid}-${randomUUID().slice(0, 8)}`;
+  return process.platform === 'win32' ? `\\\\.\\pipe\\${id}` : join(tmpdir(), `${id}.sock`);
+}
+
+function startMockPipeServer(pipePath, handler) {
+  return new Promise((resolve, reject) => {
+    const server = createServer((socket) => {
+      let rx = Buffer.alloc(0);
+      socket.on('data', async (chunk) => {
+        rx = Buffer.concat([rx, chunk]);
+        while (true) {
+          const decoded = decodeFrame(rx);
+          if (!decoded) break;
+          rx = decoded.rest;
+          const reply = await handler(decoded.message);
+          if (reply !== undefined) {
+            socket.write(encodeFrame(reply));
+          }
+        }
+      });
+    });
+    server.once('error', reject);
+    server.listen(pipePath, () => resolve(server));
+  });
+}
+
+describe('Windows host named-pipe transport', () => {
+  it('encodes and decodes 4-byte LE length-prefixed frames across partial chunks', () => {
+    const msg = { jsonrpc: '2.0', id: 42, method: 'list_windows', params: {} };
+    const frame = encodeFrame(msg);
+    assert.equal(frame.readUInt32LE(0), frame.length - 4);
+    assert.equal(decodeFrame(frame.subarray(0, 3)), null);
+    assert.equal(decodeFrame(frame.subarray(0, frame.length - 1)), null);
+    const decoded = decodeFrame(frame);
+    assert.deepEqual(decoded.message, msg);
+    assert.equal(decoded.rest.length, 0);
+    assert.throws(() => decodeFrame(Buffer.from([0, 0, 0, 0])), /Invalid Windows host frame length/);
+  });
+
+  it('round-trips JSON-RPC over a named pipe and enforces token auth', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relie-winhost-'));
+    const pipe = makePipePath();
+    const token = 'test-secret-token-abc';
+    const seen = [];
+    const server = await startMockPipeServer(pipe, (req) => {
+      seen.push(req);
+      if (req.token !== token) {
+        return { jsonrpc: '2.0', id: req.id, error: { code: -32001, message: 'unauthorized' } };
+      }
+      if (req.method === 'list_windows') {
+        return {
+          jsonrpc: '2.0',
+          id: req.id,
+          result: [{ id: 101, app: 'C:\\Windows\\notepad.exe', title: 'Notes - Notepad', minimized: false, maximized: false, bounds: { x: 0, y: 0, width: 800, height: 600 } }],
+        };
+      }
+      return { jsonrpc: '2.0', id: req.id, result: { ok: true } };
+    });
+
+    try {
+      mkdirSync(join(dir, '.relie-core'), { recursive: true });
+      writeFileSync(hostDescriptorPath(dir), JSON.stringify({ pid: process.pid, pipe, token }));
+
+      const client = createWindowsHostClient({ workspace: dir, timeoutMs: 3000 });
+      const wins = await client.request('list_windows');
+      assert.equal(wins.length, 1);
+      assert.equal(wins[0].id, 101);
+      assert.equal(seen[0].token, token);
+
+      writeFileSync(hostDescriptorPath(dir), JSON.stringify({ pid: process.pid, pipe, token: 'bad' }));
+      await assert.rejects(() => client.request('list_windows'), /unauthorized/);
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports a clear error when island-host.json is missing', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relie-winhost-empty-'));
+    try {
+      const client = createWindowsHostClient({ workspace: dir, timeoutMs: 1000 });
+      await assert.rejects(() => client.request('list_windows'), /not running/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Island Windows host tools', () => {
+  it('registers all Skydive-modeled win_* tools and gates window close behind confirmation', async () => {
+    const tools = Object.fromEntries(islandTools().map((t) => [t.function.name, t.function]));
+    for (const name of [
+      'win_list_windows',
+      'win_list_apps',
+      'win_launch_app',
+      'win_window_action',
+      'win_get_window_state',
+      'win_click',
+      'win_set_value',
+      'win_perform_action',
+      'win_type_text',
+      'win_press_key',
+      'win_scroll',
+      'win_drag',
+      'win_paste',
+    ]) {
+      assert.ok(tools[name], `missing tool ${name}`);
+    }
+    assert.ok(tools.win_window_action.parameters.properties.confirmed);
+    assert.equal(tools.win_list_windows.parameters.properties.confirmed, undefined);
+
+    const calls = [];
+    const windowsHost = {
+      async request(method, params) {
+        calls.push([method, params]);
+        return { ok: true };
+      },
+    };
+    const confirmations = createConfirmations();
+
+    // Activate runs immediately without confirmation.
+    const act = await runIslandTool(
+      'win_window_action',
+      { windowId: 55, action: 'activate' },
+      { windowsHost, confirmations, turn: 't1', acted: [] },
+    );
+    assert.deepEqual(act, { ok: true });
+    assert.deepEqual(calls.pop(), ['activate_window', { window: { id: 55 } }]);
+
+    // Close requires confirmation in a subsequent turn and names the window title & app.
+    const metaHost = {
+      async request(method, params) {
+        if (method === 'get_window') {
+          return { id: params.window.id, app: 'C:\\Windows\\notepad.exe', title: 'Notes - Notepad' };
+        }
+        calls.push([method, params]);
+        return { ok: true };
+      },
+    };
+    const first = await runIslandTool(
+      'win_window_action',
+      { windowId: 55, action: 'close' },
+      { windowsHost: metaHost, confirmations, turn: 't1', acted: [] },
+    );
+    assert.equal(first.needsConfirmation, true);
+    assert.match(first.ask, /Notes - Notepad/);
+    assert.match(first.ask, /notepad/);
+    assert.equal(calls.length, 0);
+
+    const confirmed = await runIslandTool(
+      'win_window_action',
+      { windowId: 55, action: 'close', confirmed: true },
+      { windowsHost: metaHost, confirmations, turn: 't2', acted: [] },
+    );
+    assert.deepEqual(confirmed, { ok: true });
+    assert.deepEqual(calls.pop(), ['window_action', { window: { id: 55 }, action: 'close' }]);
+  });
+
+  it('gates Win-key chords, closing chords, terminal/IDE/Explorer/unknown windows across input tools', async () => {
+    assert.equal(isClosingChord('Alt+F4'), true);
+    assert.equal(isClosingChord('Control_L+w'), true);
+    assert.equal(isClosingChord('Ctrl+F4'), true);
+    assert.equal(isClosingChord('Win+r'), true);
+    assert.equal(isClosingChord('Meta_L+l'), true);
+    assert.equal(isClosingChord('Command+l'), true);
+    assert.equal(isClosingChord('Ctrl+s'), false);
+    assert.equal(isTerminalApp('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'), true);
+    assert.equal(isTerminalApp('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell_ise.exe'), true);
+    assert.equal(isTerminalApp('C:\\Program Files\\WindowsApps\\WindowsTerminal.exe'), true);
+    assert.equal(isTerminalApp('C:\\Windows\\explorer.exe'), true);
+    assert.equal(isTerminalApp('C:\\Windows\\System32\\taskmgr.exe'), true);
+    assert.equal(isTerminalApp('C:\\Users\\me\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe'), true);
+    assert.equal(isTerminalApp('C:\\Python312\\pythonw.exe'), true);
+    assert.equal(isTerminalApp('C:\\Python312\\python3.12.exe'), true);
+    assert.equal(isTerminalApp('C:\\Program Files\\nodejs\\node.exe'), true);
+    assert.equal(isTerminalApp('C:\\Program Files\\Git\\git-cmd.exe'), true);
+    assert.equal(isTerminalApp('C:\\Windows\\notepad.exe'), false);
+
+    const calls = [];
+    const windowsHost = {
+      async request(method, params) {
+        if (method === 'get_window') {
+          if (params.window.id === 99) return { id: 99, app: 'C:\\Windows\\System32\\cmd.exe', title: 'Command Prompt' };
+          if (params.window.id === 98) return { id: 98, app: 'C:\\Windows\\explorer.exe', title: 'Run' };
+          if (params.window.id === 404) throw new Error('window not found');
+          return { id: params.window.id, app: 'C:\\Windows\\notepad.exe', title: 'Notes - Notepad' };
+        }
+        calls.push([method, params]);
+        return { ok: true };
+      },
+    };
+    const confirmations = createConfirmations();
+
+    // Win+R and Alt+F4 in Notepad both require confirmation.
+    assert.equal(
+      (await runIslandTool('win_press_key', { windowId: 12, key: 'Alt+F4' }, { windowsHost, confirmations, turn: 't1', acted: [] })).needsConfirmation,
+      true,
+    );
+    assert.equal(
+      (await runIslandTool('win_press_key', { windowId: 12, key: 'Win+R' }, { windowsHost, confirmations, turn: 't1', acted: [] })).needsConfirmation,
+      true,
+    );
+    assert.equal(calls.length, 0);
+
+    // Typing, clicking, and pasting in cmd.exe, explorer.exe (Run), and unknown windows all require confirmation.
+    const termType = await runIslandTool('win_type_text', { windowId: 99, text: 'dir' }, { windowsHost, confirmations, turn: 't1', acted: [] });
+    assert.equal(termType.needsConfirmation, true);
+    assert.match(termType.ask, /Command Prompt/);
+
+    assert.equal(
+      (await runIslandTool('win_click', { windowId: 99, x: 10, y: 10, mouseButton: 'right' }, { windowsHost, confirmations, turn: 't1', acted: [] })).needsConfirmation,
+      true,
+    );
+    assert.equal(
+      (await runIslandTool('win_type_text', { windowId: 98, text: 'cmd' }, { windowsHost, confirmations, turn: 't1', acted: [] })).needsConfirmation,
+      true,
+    );
+    assert.equal(
+      (await runIslandTool('win_type_text', { windowId: 404, text: 'hi' }, { windowsHost, confirmations, turn: 't1', acted: [] })).needsConfirmation,
+      true,
+    );
+    assert.equal(
+      (await runIslandTool('win_paste', { windowId: 99, text: 'whoami' }, { windowsHost, confirmations, turn: 't1', acted: [] })).needsConfirmation,
+      true,
+    );
+
+    // Safe Notepad typing runs without confirmation.
+    const notepadType = await runIslandTool(
+      'win_type_text',
+      { windowId: 12, text: 'hello' },
+      { windowsHost, confirmations, turn: 't1', acted: [] },
+    );
+    assert.deepEqual(notepadType, { ok: true });
+    assert.deepEqual(calls.pop(), ['type_text', { window: { id: 12 }, text: 'hello' }]);
+  });
+
+  it('routes win_click by elementIndex vs coordinates and forwards other Windows ops', async () => {
+    const calls = [];
+    const windowsHost = {
+      async request(method, params) {
+        if (method === 'get_window') {
+          return { id: params.window.id, app: 'C:\\Windows\\notepad.exe', title: 'Notes - Notepad' };
+        }
+        calls.push([method, params]);
+        return { ok: true };
+      },
+    };
+    const ctx = { windowsHost, confirmations: createConfirmations(), turn: 't1', acted: [] };
+
+    await runIslandTool('win_click', { windowId: 10, elementIndex: 3 }, ctx);
+    assert.deepEqual(calls.pop(), ['click_element', { window: { id: 10 }, element_index: 3, mouse_button: 'left', click_count: 1 }]);
+
+    await runIslandTool('win_click', { windowId: 10, x: 40, y: 60, mouseButton: 'right', clickCount: 2 }, ctx);
+    assert.deepEqual(calls.pop(), ['click', { window: { id: 10 }, x: 40, y: 60, mouse_button: 'right', click_count: 2 }]);
+
+    await runIslandTool('win_set_value', { windowId: 10, elementIndex: 1, value: 'hello' }, ctx);
+    assert.deepEqual(calls.pop(), ['set_value', { window: { id: 10 }, element_index: 1, value: 'hello' }]);
+
+    await runIslandTool('win_perform_action', { windowId: 10, elementIndex: 2, action: 'Expand' }, ctx);
+    assert.deepEqual(calls.pop(), ['perform_secondary_action', { window: { id: 10 }, element_index: 2, action: 'Expand' }]);
+
+    await runIslandTool('win_press_key', { windowId: 10, key: 'Control+s' }, ctx);
+    assert.deepEqual(calls.pop(), ['press_key', { window: { id: 10 }, key: 'Control+s' }]);
+
+    await runIslandTool('win_scroll', { windowId: 10, x: 50, y: 50, scrollY: 3 }, ctx);
+    assert.deepEqual(calls.pop(), ['scroll', { window: { id: 10 }, x: 50, y: 50, scrollX: 0, scrollY: 3 }]);
+
+    await runIslandTool('win_drag', { windowId: 10, fromX: 1, fromY: 2, toX: 30, toY: 40 }, ctx);
+    assert.deepEqual(calls.pop(), ['drag', { window: { id: 10 }, from_x: 1, from_y: 2, to_x: 30, to_y: 40 }]);
+
+    await runIslandTool('win_paste', { windowId: 10, text: 'pasted' }, ctx);
+    assert.deepEqual(calls.pop(), ['paste', { window: { id: 10 }, text: 'pasted' }]);
+  });
+
+  it('lets the Island brain inspect a window via UIA and click an element in one turn', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relie-brain-win-'));
+    const db = new DatabaseSync(join(dir, 'relie.db'));
+    db.exec(SCHEMA_SQL);
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    const hostCalls = [];
+    const windowsHost = {
+      async request(method, params) {
+        hostCalls.push([method, params]);
+        if (method === 'list_windows') {
+          return [{ id: 777, app: 'notepad.exe', title: 'Untitled - Notepad', minimized: false, maximized: false, bounds: { x: 0, y: 0, width: 600, height: 400 } }];
+        }
+        if (method === 'get_window') {
+          return { id: 777, app: 'notepad.exe', title: 'Untitled - Notepad' };
+        }
+        if (method === 'get_window_state') {
+          return { window: { id: 777, app: 'notepad.exe', title: 'Untitled - Notepad' }, accessibility: { tree: '[0] Button "Save"', element_count: 1 } };
+        }
+        return { ok: true };
+      },
+    };
+    const script = [
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'win_list_windows', arguments: '{}' } }] },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c2', type: 'function', function: { name: 'win_get_window_state', arguments: '{"windowId":777}' } }] },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c3', type: 'function', function: { name: 'win_click', arguments: '{"windowId":777,"elementIndex":0}' } }] },
+      { role: 'assistant', content: 'I clicked Save in Notepad.' },
+    ];
+    const fetchImpl = async (url) => {
+      assert.equal(url, ISLAND_BRAIN_URL);
+      return Response.json({ choices: [{ message: script.shift() }] });
+    };
+    try {
+      const res = await answerIsland({
+        db,
+        groqKey: 'gsk_test_1234567890',
+        prompt: 'Click Save in Notepad',
+        fetchImpl,
+        windowsHost,
+      });
+      assert.equal(res.text, 'I clicked Save in Notepad.');
+      assert.deepEqual(
+        hostCalls.map(([m]) => m),
+        ['list_windows', 'get_window_state', 'get_window', 'click_element'],
+      );
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -14,6 +14,7 @@
  * earlier Island turn and is repeated with `confirmed: true`, so the user has to
  * answer the question out loud in between.
  */
+import { readFileSync } from 'node:fs';
 import { addGoal, getGoal, listGoals } from '../../src/infra/db/goals.mjs';
 import { getSession, getTurns, listSessions } from '../../src/infra/db/sessions.mjs';
 import { createPinsStore } from '../../src/app/pins.mjs';
@@ -121,6 +122,23 @@ function showWeb(ctx, hash) {
   const next = { type: 'show_web', hash: hash || (at >= 0 ? ctx.host[at].hash : '') };
   if (at >= 0) ctx.host.splice(at, 1);
   ctx.host.push(next);
+}
+
+/** Calls the Relie Island native Windows host over its named pipe. */
+async function winHost(ctx, method, params = {}) {
+  if (typeof ctx.windowsHost?.request !== 'function') {
+    return { error: 'Windows desktop controls require Relie Island on Windows' };
+  }
+  try {
+    return await ctx.windowsHost.request(method, params);
+  } catch (err) {
+    return { error: clip(err?.message || `Windows action ${method} failed`, 200) };
+  }
+}
+
+function windowIdArg(a) {
+  const id = Number(a?.windowId ?? a?.id);
+  return Number.isInteger(id) && id > 0 ? id : null;
 }
 
 const obj = (properties = {}, required = []) => ({ type: 'object', properties, ...(required.length ? { required } : {}) });
@@ -436,6 +454,383 @@ const UI_TOOLS = [
   },
 ];
 
+const WINDOW_ACTIONS = ['activate', 'minimize', 'maximize', 'restore', 'close'];
+const MOUSE_BUTTONS = ['left', 'right', 'middle'];
+const BLOCKED_HOSTS = JSON.parse(
+  readFileSync(new URL('../island/blocked-hosts.json', import.meta.url), 'utf8'),
+);
+const TERMINAL_APPS = new Set([
+  ...BLOCKED_HOSTS.exact,
+  'explorer', 'taskmgr', 'regedit', 'mmc', 'msconfig',
+  'code', 'cursor', 'windsurf', 'zed', 'devenv', 'idea64', 'pycharm64', 'webstorm64',
+  'rider64', 'goland64',
+]);
+const TERMINAL_APP_PREFIXES = BLOCKED_HOSTS.prefixes;
+
+function appStem(appPath) {
+  const base = String(appPath ?? '').split(/[\\/]/).pop() || '';
+  return base.toLowerCase().replace(/\.exe$/i, '');
+}
+
+export function isTerminalApp(appPath) {
+  const stem = appStem(appPath);
+  return TERMINAL_APPS.has(stem) || TERMINAL_APP_PREFIXES.some((p) => stem.startsWith(p));
+}
+
+export function isClosingChord(key) {
+  const parts = String(key ?? '')
+    .split('+')
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  const norm = new Set(parts.map((p) => {
+    if (p === 'control' || p === 'control_l' || p === 'control_r' || p === 'lctrl' || p === 'rctrl') return 'ctrl';
+    if (p === 'alt_l' || p === 'alt_r' || p === 'lalt' || p === 'ralt' || p === 'menu') return 'alt';
+    if (['super', 'super_l', 'super_r', 'win', 'lwin', 'rwin', 'meta', 'meta_l', 'meta_r', 'cmd', 'command'].includes(p)) return 'win';
+    return p;
+  }));
+  return (
+    norm.has('win') ||
+    (norm.has('alt') && norm.has('f4')) ||
+    (norm.has('ctrl') && (norm.has('w') || norm.has('f4') || norm.has('q')))
+  );
+}
+
+/** Always queries live window metadata so recycled HWNDs never reuse stale entries. */
+async function resolveWindowMeta(ctx, id) {
+  if (!id || typeof ctx?.windowsHost?.request !== 'function') return null;
+  try {
+    const info = await ctx.windowsHost.request('get_window', { window: { id } });
+    if (info && !info.error && typeof info === 'object') {
+      return { app: String(info.app ?? ''), title: String(info.title ?? '') };
+    }
+  } catch { /* fail closed: caller treats null as unknown */ }
+  return null;
+}
+
+/** Fails closed: requires confirmation for terminal/shell/IDE/Explorer windows and unknown windows. */
+async function requiresWindowInputConfirm(a, ctx) {
+  const id = windowIdArg(a);
+  if (!id) return false;
+  const meta = await resolveWindowMeta(ctx, id);
+  return !meta || isTerminalApp(meta.app);
+}
+
+function formatWindowLabel(meta, id) {
+  if (!meta) return `unknown window ${id}`;
+  const title = clip(meta.title, 50);
+  const app = appStem(meta.app);
+  if (title && app) return `"${title}" (${app})`;
+  if (title) return `"${title}"`;
+  if (app) return app;
+  return `window ${id}`;
+}
+
+const HOST_TOOLS = [
+  {
+    name: 'win_list_windows',
+    surface: 'host',
+    readOnly: true,
+    description: 'List open visible Windows desktop windows (id, app, title, minimized, maximized, bounds).',
+    parameters: obj({ limit: { type: 'integer', minimum: 1, maximum: 40 } }),
+    async run(ctx, a) {
+      const res = await winHost(ctx, 'list_windows');
+      if (res?.error) return res;
+      const limit = clampLimit(a.limit, 20, 40);
+      const windows = (Array.isArray(res) ? res : []).slice(0, limit).map((w) => ({
+        id: w.id,
+        app: w.app,
+        title: clip(w.title, 80),
+        minimized: Boolean(w.minimized),
+        maximized: Boolean(w.maximized),
+        bounds: w.bounds,
+      }));
+      return { windows };
+    },
+  },
+  {
+    name: 'win_list_apps',
+    surface: 'host',
+    readOnly: true,
+    description: 'List running and installed Windows apps with their open windows.',
+    parameters: obj({ query: str('optional filter substring'), limit: { type: 'integer', minimum: 1, maximum: 40 } }),
+    async run(ctx, a) {
+      const res = await winHost(ctx, 'list_apps');
+      if (res?.error) return res;
+      const q = text(a.query, 80).toLowerCase();
+      const limit = clampLimit(a.limit, 20, 40);
+      const apps = (Array.isArray(res) ? res : [])
+        .filter((app) => !q || String(app.displayName ?? app.id ?? '').toLowerCase().includes(q))
+        .slice(0, limit);
+      return { apps };
+    },
+  },
+  {
+    name: 'win_launch_app',
+    surface: 'host',
+    description: 'Launch an installed Windows app by display name or Start Menu shortcut (scripting hosts are blocked).',
+    parameters: obj({ app: str('installed app name') }, ['app']),
+    async run(ctx, a) {
+      const app = text(a.app, 260);
+      if (!app) return { error: 'app is required' };
+      return winHost(ctx, 'launch_app', { app });
+    },
+  },
+  {
+    name: 'win_window_action',
+    surface: 'host',
+    description: 'Activate (focus), minimize, maximize, restore, or close a Windows window by id. Closing asks for confirmation.',
+    parameters: obj({
+      windowId: int('window id from win_list_windows'),
+      action: { type: 'string', enum: WINDOW_ACTIONS },
+    }, ['windowId', 'action']),
+    confirm: (a) => a.action === 'close',
+    async describe(ctx, a) {
+      const id = windowIdArg(a);
+      const meta = await resolveWindowMeta(ctx, id);
+      return `close ${formatWindowLabel(meta, id ?? a.windowId)}`;
+    },
+    async run(ctx, a) {
+      const id = windowIdArg(a);
+      if (!id) return { error: 'windowId must be a positive integer' };
+      if (!WINDOW_ACTIONS.includes(a.action)) return { error: 'invalid window action' };
+      if (a.action === 'activate') {
+        return winHost(ctx, 'activate_window', { window: { id } });
+      }
+      return winHost(ctx, 'window_action', { window: { id }, action: a.action });
+    },
+  },
+  {
+    name: 'win_get_window_state',
+    surface: 'host',
+    readOnly: true,
+    description: 'Inspect a Windows window via UI Automation to get its indexed interactive elements and focused control.',
+    parameters: obj({ windowId: int('window id from win_list_windows') }, ['windowId']),
+    async run(ctx, a) {
+      const id = windowIdArg(a);
+      if (!id) return { error: 'windowId must be a positive integer' };
+      return winHost(ctx, 'get_window_state', { window: { id }, include_text: true });
+    },
+  },
+  {
+    name: 'win_click',
+    surface: 'host',
+    description: 'Click an indexed UIA element from win_get_window_state (preferred, no coordinates needed) or window-relative (x, y). Clicking in a terminal, IDE, Explorer, or unknown window asks for confirmation.',
+    parameters: obj({
+      windowId: int('window id'),
+      elementIndex: int('element index from win_get_window_state'),
+      x: int('window-relative x'),
+      y: int('window-relative y'),
+      mouseButton: { type: 'string', enum: MOUSE_BUTTONS },
+      clickCount: { type: 'integer', minimum: 1, maximum: 3 },
+    }, ['windowId']),
+    confirm: requiresWindowInputConfirm,
+    async describe(ctx, a) {
+      const id = windowIdArg(a);
+      const meta = await resolveWindowMeta(ctx, id);
+      return `click in ${formatWindowLabel(meta, id ?? a.windowId)}`;
+    },
+    async run(ctx, a) {
+      const id = windowIdArg(a);
+      if (!id) return { error: 'windowId must be a positive integer' };
+      const mouse_button = MOUSE_BUTTONS.includes(a.mouseButton) ? a.mouseButton : 'left';
+      const click_count = clampLimit(a.clickCount, 1, 3);
+      if (Number.isInteger(a.elementIndex) && a.elementIndex >= 0) {
+        return winHost(ctx, 'click_element', {
+          window: { id },
+          element_index: a.elementIndex,
+          mouse_button,
+          click_count,
+        });
+      }
+      if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) {
+        return { error: 'provide either elementIndex or x and y' };
+      }
+      return winHost(ctx, 'click', {
+        window: { id },
+        x: Math.round(a.x),
+        y: Math.round(a.y),
+        mouse_button,
+        click_count,
+      });
+    },
+  },
+  {
+    name: 'win_set_value',
+    surface: 'host',
+    description: 'Set the text value of an indexed editable UIA element in a window. Editing in a terminal, IDE, Explorer, or unknown window asks for confirmation.',
+    parameters: obj({
+      windowId: int('window id'),
+      elementIndex: int('element index from win_get_window_state'),
+      value: str('new text value'),
+    }, ['windowId', 'elementIndex', 'value']),
+    confirm: requiresWindowInputConfirm,
+    async describe(ctx, a) {
+      const id = windowIdArg(a);
+      const meta = await resolveWindowMeta(ctx, id);
+      return `set a value in ${formatWindowLabel(meta, id ?? a.windowId)}`;
+    },
+    async run(ctx, a) {
+      const id = windowIdArg(a);
+      if (!id) return { error: 'windowId must be a positive integer' };
+      if (!Number.isInteger(a.elementIndex) || a.elementIndex < 0) return { error: 'elementIndex must be >= 0' };
+      if (typeof a.value !== 'string') return { error: 'value is required' };
+      return winHost(ctx, 'set_value', {
+        window: { id },
+        element_index: a.elementIndex,
+        value: a.value.slice(0, MAX_TYPED_CHARS),
+      });
+    },
+  },
+  {
+    name: 'win_perform_action',
+    surface: 'host',
+    description: 'Invoke a secondary UIA action (Expand, Collapse, Scroll Up, Scroll Down, Scroll Left, Scroll Right, Toggle, Select, Invoke, Raise) on an indexed element.',
+    parameters: obj({
+      windowId: int('window id'),
+      elementIndex: int('element index from win_get_window_state'),
+      action: str('UIA action name'),
+    }, ['windowId', 'elementIndex', 'action']),
+    confirm: requiresWindowInputConfirm,
+    async describe(ctx, a) {
+      const id = windowIdArg(a);
+      const meta = await resolveWindowMeta(ctx, id);
+      return `run ${clip(a.action, 30)} in ${formatWindowLabel(meta, id ?? a.windowId)}`;
+    },
+    async run(ctx, a) {
+      const id = windowIdArg(a);
+      if (!id) return { error: 'windowId must be a positive integer' };
+      if (!Number.isInteger(a.elementIndex) || a.elementIndex < 0) return { error: 'elementIndex must be >= 0' };
+      const action = text(a.action, 40);
+      if (!action) return { error: 'action is required' };
+      return winHost(ctx, 'perform_secondary_action', {
+        window: { id },
+        element_index: a.elementIndex,
+        action,
+      });
+    },
+  },
+  {
+    name: 'win_type_text',
+    surface: 'host',
+    description: 'Focus a window and type Unicode text into its current focus. Typing into a terminal, IDE, Explorer, or unknown window asks for confirmation.',
+    parameters: obj({ windowId: int('window id'), text: str('text to type') }, ['windowId', 'text']),
+    confirm: requiresWindowInputConfirm,
+    async describe(ctx, a) {
+      const id = windowIdArg(a);
+      const meta = await resolveWindowMeta(ctx, id);
+      return `type into ${formatWindowLabel(meta, id ?? a.windowId)}`;
+    },
+    async run(ctx, a) {
+      const id = windowIdArg(a);
+      if (!id) return { error: 'windowId must be a positive integer' };
+      if (typeof a.text !== 'string' || !a.text) return { error: 'text is required' };
+      return winHost(ctx, 'type_text', { window: { id }, text: a.text.slice(0, MAX_TYPED_CHARS) });
+    },
+  },
+  {
+    name: 'win_press_key',
+    surface: 'host',
+    description: 'Focus a window and press a +-separated key chord (e.g. Control+s, Alt+Tab, Return, Escape). Win-key chords, closing chords, and terminal/IDE/Explorer/unknown windows ask for confirmation.',
+    parameters: obj({ windowId: int('window id'), key: str('key or chord') }, ['windowId', 'key']),
+    async confirm(a, ctx) {
+      if (isClosingChord(a.key)) return true;
+      return requiresWindowInputConfirm(a, ctx);
+    },
+    async describe(ctx, a) {
+      const id = windowIdArg(a);
+      const meta = await resolveWindowMeta(ctx, id);
+      return `press ${clip(a.key, 30)} in ${formatWindowLabel(meta, id ?? a.windowId)}`;
+    },
+    async run(ctx, a) {
+      const id = windowIdArg(a);
+      if (!id) return { error: 'windowId must be a positive integer' };
+      const key = text(a.key, 80);
+      if (!key) return { error: 'key is required' };
+      return winHost(ctx, 'press_key', { window: { id }, key });
+    },
+  },
+  {
+    name: 'win_scroll',
+    surface: 'host',
+    description: 'Scroll in a window at window-relative (x, y). Negative scrollY scrolls up; positive scrolls down.',
+    parameters: obj({
+      windowId: int('window id'),
+      x: int('window-relative x'),
+      y: int('window-relative y'),
+      scrollX: int('horizontal wheel notches'),
+      scrollY: int('vertical wheel notches'),
+    }, ['windowId', 'x', 'y']),
+    confirm: requiresWindowInputConfirm,
+    async describe(ctx, a) {
+      const id = windowIdArg(a);
+      const meta = await resolveWindowMeta(ctx, id);
+      return `scroll in ${formatWindowLabel(meta, id ?? a.windowId)}`;
+    },
+    async run(ctx, a) {
+      const id = windowIdArg(a);
+      if (!id) return { error: 'windowId must be a positive integer' };
+      if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) return { error: 'x and y are required' };
+      return winHost(ctx, 'scroll', {
+        window: { id },
+        x: Math.round(a.x),
+        y: Math.round(a.y),
+        scrollX: Number.isFinite(a.scrollX) ? Math.round(a.scrollX) : 0,
+        scrollY: Number.isFinite(a.scrollY) ? Math.round(a.scrollY) : 0,
+      });
+    },
+  },
+  {
+    name: 'win_drag',
+    surface: 'host',
+    description: 'Drag from (fromX, fromY) to (toX, toY) in window-relative coordinates.',
+    parameters: obj({
+      windowId: int('window id'),
+      fromX: int(),
+      fromY: int(),
+      toX: int(),
+      toY: int(),
+    }, ['windowId', 'fromX', 'fromY', 'toX', 'toY']),
+    confirm: requiresWindowInputConfirm,
+    async describe(ctx, a) {
+      const id = windowIdArg(a);
+      const meta = await resolveWindowMeta(ctx, id);
+      return `drag in ${formatWindowLabel(meta, id ?? a.windowId)}`;
+    },
+    async run(ctx, a) {
+      const id = windowIdArg(a);
+      if (!id) return { error: 'windowId must be a positive integer' };
+      if (![a.fromX, a.fromY, a.toX, a.toY].every(Number.isFinite)) {
+        return { error: 'fromX, fromY, toX, toY are required' };
+      }
+      return winHost(ctx, 'drag', {
+        window: { id },
+        from_x: Math.round(a.fromX),
+        from_y: Math.round(a.fromY),
+        to_x: Math.round(a.toX),
+        to_y: Math.round(a.toY),
+      });
+    },
+  },
+  {
+    name: 'win_paste',
+    surface: 'host',
+    description: 'Paste text into a window via Ctrl+V and best-effort restore previous plain-text clipboard (images/rich formats are not preserved). Pasting into a terminal, IDE, Explorer, or unknown window asks for confirmation.',
+    parameters: obj({ windowId: int('window id'), text: str('text to paste') }, ['windowId', 'text']),
+    confirm: requiresWindowInputConfirm,
+    async describe(ctx, a) {
+      const id = windowIdArg(a);
+      const meta = await resolveWindowMeta(ctx, id);
+      return `paste into ${formatWindowLabel(meta, id ?? a.windowId)}`;
+    },
+    async run(ctx, a) {
+      const id = windowIdArg(a);
+      if (!id) return { error: 'windowId must be a positive integer' };
+      if (typeof a.text !== 'string' || !a.text) return { error: 'text is required' };
+      return winHost(ctx, 'paste', { window: { id }, text: a.text.slice(0, MAX_TYPED_CHARS) });
+    },
+  },
+];
+
 const registry = new Map();
 
 /** Adds tools to the Island's hands. Later registrations replace same-named tools. */
@@ -448,9 +843,10 @@ export function registerIslandTools(defs) {
 
 registerIslandTools(CORE_TOOLS);
 registerIslandTools(UI_TOOLS);
+registerIslandTools(HOST_TOOLS);
 
-function needsConfirm(def, args) {
-  return typeof def.confirm === 'function' ? Boolean(def.confirm(args)) : def.confirm === true;
+async function needsConfirm(def, args, ctx) {
+  return typeof def.confirm === 'function' ? Boolean(await def.confirm(args, ctx)) : def.confirm === true;
 }
 
 /** OpenAI-style function list for the brain. Gated tools get a `confirmed` flag. */
@@ -536,11 +932,11 @@ export async function runIslandTool(name, rawArgs, ctx) {
   const def = registry.get(name);
   if (!def) return { error: `unknown tool ${clip(name, 40)}` };
   const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
-  if (needsConfirm(def, args)) {
+  if (await needsConfirm(def, args, ctx)) {
     const { confirmations, turn } = ctx;
     if (!confirmations) return { error: 'confirmation is unavailable' };
     if (args.confirmed !== true || !confirmations.take(name, args, turn)) {
-      const summary = typeof def.describe === 'function' ? def.describe(ctx, args) : `run ${name}`;
+      const summary = typeof def.describe === 'function' ? await def.describe(ctx, args) : `run ${name}`;
       confirmations.propose(name, args, turn, summary);
       return { needsConfirmation: true, ask: `Ask the user to confirm: ${summary}?` };
     }

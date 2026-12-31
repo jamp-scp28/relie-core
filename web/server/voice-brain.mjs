@@ -25,7 +25,9 @@ export const SYSTEM_PROMPT = [
   'Use tools for any fact about sessions or goals and never invent ids; look them up first.',
   'Never read ids aloud; refer to sessions and goals by a short natural name of their title. Summarize long lists to the top few.',
   'You can act: create goals, start and message sessions, stop or close them, pause, resume, pin or finish goals, answer approvals,',
-  'and drive Relie Web on screen with the ui_ tools (focus a goal, open a session, open the composer, type, go back).',
+  'drive Relie Web on screen with the ui_ tools (focus a goal, open a session, open the composer, type, go back),',
+  'and control Windows desktop apps and windows with the win_ tools (list windows or apps, launch apps, focus/minimize/maximize/restore/close windows, inspect UI elements with win_get_window_state, click, set values, type, press key chords, scroll, drag, paste).',
+  'For Windows desktop actions, look up open windows with win_list_windows first and prefer win_get_window_state + elementIndex over raw coordinates.',
   'When the user asks to see, open, show or pull up something, also use the matching ui_ tool. Do what was asked in as few calls as possible.',
   'For real work (coding, research, multi-step tasks) start a session and say it was started.',
   'A tool answering needsConfirmation means: ask the user that yes/no question and stop; only repeat it with confirmed=true after they say yes in their next message.',
@@ -73,7 +75,7 @@ function anySignal(signals) {
  * (or turns with `text`). Throws on network/HTTP/timeout failure; the caller decides the fallback.
  */
 export async function answerIsland({
-  db, api, groqKey, history = [], prompt, fetchImpl = fetch, signal, pinsFile = null, ui = null, confirmations = null, acted = [], language = '', host = [],
+  db, api, groqKey, history = [], prompt, fetchImpl = fetch, signal, pinsFile = null, ui = null, confirmations = null, acted = [], language = '', host = [], windowsHost = null,
 } = {}) {
   if (typeof groqKey !== 'string' || !groqKey.trim()) throw new Error('Groq API key is not configured');
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt must be a nonempty string');
@@ -81,7 +83,7 @@ export async function answerIsland({
   const sig = anySignal([timeout, signal]);
 
   const turn = randomUUID();
-  const hands = { db, api, pinsFile, ui, host, confirmations, turn, acted };
+  const hands = { db, api, pinsFile, ui, host, windowsHost, confirmations, turn, acted };
   const tools = brainTools();
   // A declined or ignored question expires after one turn.
   confirmations?.begin?.(turn);

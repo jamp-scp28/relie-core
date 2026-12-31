@@ -5,8 +5,12 @@ mod client;
 mod face;
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+mod host_pipe;
 mod hotkey;
 mod island;
+#[cfg(windows)]
+mod windows_ops;
 
 use gpui::{Application, PathPromptOptions};
 use std::path::PathBuf;

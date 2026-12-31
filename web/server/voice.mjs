@@ -30,6 +30,7 @@ import {
   islandHistory,
 } from './voice-brain.mjs';
 import { createConfirmations } from './island-hands.mjs';
+import { createWindowsHostClient } from './windows-host.mjs';
 
 export const STT_PROVIDERS = Object.freeze(['groq', 'deepseek']);
 export const TTS_PROVIDERS = Object.freeze(['windows', 'groq', 'deepseek']);
@@ -531,6 +532,7 @@ async function handleVoiceMessage(ctx) {
             db, api, groqKey, history, prompt, fetchImpl: ctx.voice?.fetchImpl ?? fetch,
             pinsFile: ctx.pinsFile ?? null, ui: ctx.islandUi ?? null,
             confirmations: (island.confirmations ??= createConfirmations()), acted, host,
+            windowsHost: ctx.windowsHost ?? createWindowsHostClient({ workspace }),
             // Groq's Orpheus voice only speaks English.
             language: readStoredVoicePrefs(workspace).tts === 'groq' ? 'en' : '',
           }));
