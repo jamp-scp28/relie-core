@@ -17,6 +17,7 @@ import {
   speakWithGroq,
   transcribeWithDeepSeek,
   transcribeWithGroq,
+  dropSilenceHallucination,
 } from './voice-providers.mjs';
 
 import { getSession } from '../../src/infra/db/sessions.mjs';
@@ -528,6 +529,8 @@ async function handleVoiceMessage(ctx) {
             db, api, groqKey, history, prompt, fetchImpl: ctx.voice?.fetchImpl ?? fetch,
             pinsFile: ctx.pinsFile ?? null, ui: ctx.islandUi ?? null,
             confirmations: (island.confirmations ??= createConfirmations()), acted,
+            // Groq's Orpheus voice only speaks English.
+            language: readStoredVoicePrefs(workspace).tts === 'groq' ? 'en' : '',
           }));
         } catch (err) {
           // Once a tool changed something, the agent fallback would repeat it. Report instead.
@@ -590,24 +593,28 @@ async function handleVoiceTranscribe({ workspace, body, voice }) {
       if (!secrets.groqKey) {
         throw httpError(400, 'Groq API key is not configured');
       }
-      return await transcribeWithGroq({
+      const { text } = await transcribeWithGroq({
         audioBuffer,
         apiKey: secrets.groqKey,
         fetchImpl,
         timeoutMs,
+        // Groq's Orpheus voice only speaks English, so the conversation is English.
+        language: prefs.tts === 'groq' ? 'en' : '',
       });
+      return { text: dropSilenceHallucination(text) };
     }
 
     if (prefs.stt === 'deepseek') {
       if (!secrets.deepseekKey) {
         throw httpError(400, 'DeepSeek API key is not configured');
       }
-      return await transcribeWithDeepSeek({
+      const { text } = await transcribeWithDeepSeek({
         audioBuffer,
         apiKey: secrets.deepseekKey,
         fetchImpl,
         timeoutMs,
       });
+      return { text: dropSilenceHallucination(text) };
     }
 
     throw httpError(400, `Unsupported stt provider: ${prefs.stt}`);

@@ -456,6 +456,10 @@ describe('Voice API (/api/voice/*)', () => {
       assert.equal(calls[0].headers.authorization, 'Bearer gsk_test_groq_11111111');
       assert.equal(calls[0].formEntries.model, GROQ_STT_MODEL);
       assert.equal(calls[0].formEntries.response_format, 'json');
+      assert.equal(calls[0].formEntries.temperature, '0');
+      assert.match(calls[0].formEntries.prompt, /Relie Island/);
+      // The default Windows voice can speak any language, so detection stays automatic.
+      assert.equal(calls[0].formEntries.language, undefined);
       assert.equal(calls[0].formEntries.file.name, 'audio.wav');
       assert.deepEqual(calls[0].formEntries.file.bytes, wav);
 

@@ -13,6 +13,19 @@ const hanRanges = JSON.parse(readFileSync(new URL("./han-17.json", import.meta.u
 export const GROQ_TRANSCRIBE_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
 export const GROQ_SPEECH_URL = 'https://api.groq.com/openai/v1/audio/speech';
 export const GROQ_STT_MODEL = 'whisper-large-v3-turbo';
+export const GROQ_STT_HINT = 'Relie, Relie Island, Relie Core, Relie Web, goal, session, autopilot.';
+
+/** Phrases Whisper invents for silence or noise; never send them as a request. */
+const SILENCE_HALLUCINATIONS = new Set([
+  'you', 'thank you', 'thanks', 'thank you very much', 'thanks for watching', 'thank you for watching',
+  'bye', 'okay', 'so', 'uh', 'um', 'hmm',
+]);
+
+/** Empties a transcript that is only a known silence hallucination. */
+export function dropSilenceHallucination(text) {
+  const key = String(text ?? '').toLowerCase().replace(/[^\p{L}\p{N}' ]+/gu, ' ').replace(/\s+/g, ' ').trim();
+  return SILENCE_HALLUCINATIONS.has(key) ? '' : String(text ?? '');
+}
 export const GROQ_TTS_ENGLISH_MODEL = 'canopylabs/orpheus-v1-english';
 export const GROQ_TTS_ARABIC_MODEL = 'canopylabs/orpheus-arabic-saudi';
 export const GROQ_TTS_DEFAULT_VOICE = 'autumn';
@@ -234,11 +247,17 @@ export async function transcribeWithGroq({
   apiKey,
   fetchImpl = fetch,
   timeoutMs = DEFAULT_PROVIDER_TIMEOUT_MS,
+  language = '',
 } = {}) {
   const form = new FormData();
   form.append('file', new Blob([audioBuffer], { type: 'audio/wav' }), 'audio.wav');
   form.append('model', GROQ_STT_MODEL);
   form.append('response_format', 'json');
+  // Auto-detection guesses wildly on short clips (English heard as Chinese).
+  // The vocabulary hint also spells the assistant's name right ("Relie", not "Riley").
+  form.append('temperature', '0');
+  form.append('prompt', GROQ_STT_HINT);
+  if (language) form.append('language', language);
 
   const data = await fetchWithTimeout(
     fetchImpl,

@@ -310,3 +310,35 @@ describe('cockpit island actions', () => {
     assert.deepEqual(seen, [{ type: 'back' }]);
   });
 });
+
+describe('Island language handling', () => {
+  it('drops silence hallucinations but keeps real requests', async () => {
+    const { dropSilenceHallucination } = await import('../web/server/voice-providers.mjs');
+    for (const noise of ['you', ' You. ', 'Thank you.', 'Thanks for watching!']) assert.equal(dropSilenceHallucination(noise), '');
+    for (const real of ['Open the last session', 'thank you, now close it', '我已經在最後一集了']) assert.equal(dropSilenceHallucination(real), real);
+  });
+
+  it('pins Whisper to a language only when asked', async () => {
+    const { transcribeWithGroq } = await import('../web/server/voice-providers.mjs');
+    const forms = [];
+    const fetchImpl = async (_url, init) => { forms.push(init.body); return Response.json({ text: 'hi' }); };
+    await transcribeWithGroq({ audioBuffer: Buffer.alloc(4), apiKey: 'k', fetchImpl, language: 'en' });
+    await transcribeWithGroq({ audioBuffer: Buffer.alloc(4), apiKey: 'k', fetchImpl });
+    assert.equal(forms[0].get('language'), 'en');
+    assert.equal(forms[1].get('language'), null);
+  });
+
+  it('the brain keeps English after a mis-heard non-English turn', async () => {
+    const t = setup();
+    try {
+      const groq = fakeGroq([{ role: 'assistant', content: 'Sure.' }]);
+      await answerIsland({
+        db: t.db, api: {}, groqKey: KEY, prompt: 'what is up', fetchImpl: groq.fetchImpl, language: 'en',
+        history: [{ role: 'user', content: '我已經在最後一集了' }, { role: 'assistant', content: '已打开最新的会话。' }],
+      });
+      assert.match(groq.requests[0].messages[0].content, /Always reply in English/);
+    } finally {
+      t.close();
+    }
+  });
+});
