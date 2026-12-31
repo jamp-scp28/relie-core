@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { SCHEMA_SQL, SCHEMA_VERSION } from '../src/infra/db/schema.mjs';
 import { addTurn, createSession, getSession, getTurns } from '../src/infra/db/sessions.mjs';
 import { updateVoiceSettings, VOICE_ROUTES } from '../web/server/voice.mjs';
-import { ISLAND_BRAIN_MODEL, ISLAND_BRAIN_URL, MAX_TOOL_ROUNDS, answerIsland } from '../web/server/voice-brain.mjs';
+import { ISLAND_BRAIN_MODEL, ISLAND_BRAIN_MODELS, ISLAND_BRAIN_URL, MAX_TOOL_ROUNDS, answerIsland, resetBrainModelCooldowns } from '../web/server/voice-brain.mjs';
 
 const KEY = 'gsk_test_secret_key_1234567890';
 const handleMessage = VOICE_ROUTES.find(([method, path]) => method === 'POST' && path === '/api/voice/message')[2];
@@ -155,6 +155,47 @@ describe('answerIsland', () => {
         (err) => err.status === 500 && !err.message.includes(KEY),
       );
     } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back across active Groq models on 429 and 404, honoring retry-after cooldowns', async () => {
+    resetBrainModelCooldowns();
+    const { dir, db } = setup();
+    try {
+      const seen = [];
+      const fetchImpl = async (_url, init) => {
+        const body = JSON.parse(init.body);
+        seen.push(body);
+        if (body.model === ISLAND_BRAIN_MODELS[0]) {
+          return new Response('rate limited', { status: 429, headers: { 'retry-after': '120' } });
+        }
+        if (body.model === ISLAND_BRAIN_MODELS[1]) {
+          return new Response('model decommissioned', { status: 400 });
+        }
+        return chat({ role: 'assistant', content: 'Handled by third model.' });
+      };
+      const out = await answerIsland({ db, api: {}, groqKey: KEY, prompt: 'hi', fetchImpl });
+      assert.equal(out.text, 'Handled by third model.');
+      assert.equal(out.metrics.model, ISLAND_BRAIN_MODELS[2]);
+      assert.deepEqual(seen.map((b) => b.model), [...ISLAND_BRAIN_MODELS]);
+      assert.equal(seen[0].reasoning_effort, 'low');
+      assert.equal(seen[1].reasoning_effort, 'low');
+
+      // Next turn should start with the cooling-free third model first.
+      const nextSeen = [];
+      const out2 = await answerIsland({
+        db, api: {}, groqKey: KEY, prompt: 'again',
+        fetchImpl: async (_url, init) => {
+          nextSeen.push(JSON.parse(init.body).model);
+          return chat({ role: 'assistant', content: 'Still fast.' });
+        },
+      });
+      assert.equal(out2.text, 'Still fast.');
+      assert.deepEqual(nextSeen, [ISLAND_BRAIN_MODELS[2]]);
+    } finally {
+      resetBrainModelCooldowns();
       db.close();
       rmSync(dir, { recursive: true, force: true });
     }

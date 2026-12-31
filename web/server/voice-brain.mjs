@@ -11,14 +11,57 @@ import { recordSessionOrigin, recordTurnAuthor } from '../../src/infra/db/proven
 import { ISLAND_ENGINE, isIslandRecord, islandTools, runIslandTool } from './island-hands.mjs';
 
 export const ISLAND_BRAIN_URL = 'https://api.groq.com/openai/v1/chat/completions';
-export const ISLAND_BRAIN_MODEL = 'openai/gpt-oss-120b';
+export const ISLAND_BRAIN_MODEL = 'openai/gpt-oss-20b';
+export const ISLAND_BRAIN_MODELS = Object.freeze([
+  'openai/gpt-oss-20b',
+  'qwen/qwen3.8-27b',
+  'openai/gpt-oss-120b',
+]);
 export const ISLAND_VISION_MODEL = 'qwen/qwen3.8-27b';
 export { ISLAND_ENGINE };
 export const ISLAND_TITLE = 'Relie Island';
 // Enough for "create a goal, open it, type a follow-up" in one spoken request.
 export const MAX_TOOL_ROUNDS = 8;
 export const BRAIN_TIMEOUT_MS = 30_000;
-export const HISTORY_TURNS = 12;
+export const HISTORY_TURNS = 6;
+const MODEL_429_COOLDOWN_MS = 60_000;
+const MODEL_GONE_COOLDOWN_MS = 60 * 60_000;
+const modelCooldownUntil = new Map();
+
+export function resetBrainModelCooldowns() {
+  modelCooldownUntil.clear();
+}
+
+function orderedBrainModels(now = Date.now()) {
+  const ready = [];
+  const cooling = [];
+  for (const model of ISLAND_BRAIN_MODELS) {
+    if ((modelCooldownUntil.get(model) ?? 0) > now) cooling.push(model);
+    else ready.push(model);
+  }
+  return [...ready, ...cooling];
+}
+
+function parseRetryAfterMs(res) {
+  const raw = res?.headers?.get?.('retry-after');
+  const sec = Number(raw);
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.min(Math.max(Math.round(sec * 1000), 5_000), 3_600_000);
+  }
+  return MODEL_429_COOLDOWN_MS;
+}
+
+function isModelUnavailable(status, detail) {
+  if (status === 404) return true;
+  if (status === 400 && /decommission|model_not_found|does not exist|not found/i.test(detail)) {
+    return true;
+  }
+  return false;
+}
+
+function supportsReasoningEffort(model) {
+  return model.startsWith('openai/gpt-oss-') || model.startsWith('qwen/qwen3.8-');
+}
 
 export const SYSTEM_PROMPT = [
   'You are Relie Island, a voice assistant with hands on this Relie Core workspace.',
@@ -108,44 +151,63 @@ export async function answerIsland({
     { role: 'user', content: prompt },
   ];
 
+  let usedModel = ISLAND_BRAIN_MODEL;
+
   async function complete(toolChoice) {
-    let res;
-    try {
-      res = await fetchImpl(ISLAND_BRAIN_URL, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${groqKey.trim()}`, 'content-type': 'application/json' },
-        body: JSON.stringify({
-          model: ISLAND_BRAIN_MODEL,
-          messages,
-          tools,
-          tool_choice: toolChoice,
-          temperature: 0.3,
-          reasoning_effort: 'low',
-          max_completion_tokens: 600,
-        }),
-        signal: sig,
-      });
-    } catch (err) {
-      const wrapped = new Error(redactSecrets(sig.aborted ? 'Island brain timed out' : (err?.message || 'Island brain request failed'), [groqKey]));
-      if (sig.aborted) wrapped.timedOut = true;
-      throw wrapped;
+    const candidates = orderedBrainModels();
+    let lastErr = null;
+    for (let i = 0; i < candidates.length; i++) {
+      const model = candidates[i];
+      const payload = {
+        model,
+        messages,
+        tools,
+        tool_choice: toolChoice,
+        temperature: 0.3,
+        max_completion_tokens: 600,
+        ...(supportsReasoningEffort(model) ? { reasoning_effort: 'low' } : {}),
+      };
+      let res;
+      try {
+        res = await fetchImpl(ISLAND_BRAIN_URL, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${groqKey.trim()}`, 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: sig,
+        });
+      } catch (err) {
+        const wrapped = new Error(redactSecrets(sig.aborted ? 'Island brain timed out' : (err?.message || 'Island brain request failed'), [groqKey]));
+        if (sig.aborted) wrapped.timedOut = true;
+        throw wrapped;
+      }
+      if (!res.ok) {
+        let detail = '';
+        try { detail = clip(await res.text(), 200); } catch { /* ignore */ }
+        const err = new Error(redactSecrets(`Island brain HTTP ${res.status}${detail ? `: ${detail}` : ''}`, [groqKey]));
+        err.status = res.status;
+        if (res.status === 429) {
+          modelCooldownUntil.set(model, Date.now() + parseRetryAfterMs(res));
+          lastErr = err;
+          if (i + 1 < candidates.length && !sig.aborted) continue;
+        } else if (isModelUnavailable(res.status, detail)) {
+          modelCooldownUntil.set(model, Date.now() + MODEL_GONE_COOLDOWN_MS);
+          lastErr = err;
+          if (i + 1 < candidates.length && !sig.aborted) continue;
+        }
+        throw err;
+      }
+      let data;
+      try {
+        data = await res.json();
+      } catch {
+        throw new Error('Island brain returned invalid JSON');
+      }
+      const message = data?.choices?.[0]?.message;
+      if (!message) throw new Error('Island brain returned no message');
+      usedModel = model;
+      return message;
     }
-    if (!res.ok) {
-      let detail = '';
-      try { detail = clip(await res.text(), 200); } catch { /* ignore */ }
-      const err = new Error(redactSecrets(`Island brain HTTP ${res.status}${detail ? `: ${detail}` : ''}`, [groqKey]));
-      err.status = res.status;
-      throw err;
-    }
-    let data;
-    try {
-      data = await res.json();
-    } catch {
-      throw new Error('Island brain returned invalid JSON');
-    }
-    const message = data?.choices?.[0]?.message;
-    if (!message) throw new Error('Island brain returned no message');
-    return message;
+    throw lastErr || new Error('Island brain exhausted all fallback models');
   }
 
   for (let round = 0; ; round++) {
@@ -175,6 +237,7 @@ export async function answerIsland({
     return {
       text: text || "Sorry, I couldn't put together an answer for that.",
       metrics: {
+        model: usedModel,
         brainMs: Date.now() - startedAt,
         toolRounds: round,
         tools: toolMetrics,

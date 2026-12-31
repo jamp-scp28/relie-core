@@ -596,7 +596,7 @@ async function handleVoiceMessage(ctx) {
           });
         } else {
           recordVoiceMetric(workspace, {
-            kind: 'message', engine: 'groq', retried,
+            kind: 'message', engine: 'groq', model: metrics?.model ?? null, retried,
             brainMs: metrics?.brainMs ?? null,
             toolRounds: metrics?.toolRounds ?? 0,
             tools: metrics?.tools ?? [],
