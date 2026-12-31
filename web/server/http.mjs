@@ -105,7 +105,7 @@ function isAllowedHostAndOrigin(req, allowedHosts, actualPort) {
 }
 
 function sendJson(res, status, data, extraHeaders = {}) {
-  if (res.writableEnded) return;
+  if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(data);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -516,6 +516,10 @@ export async function startWebServer({
           throw err;
         }
 
+        if (req.aborted || !req.complete || res.destroyed || res.writableEnded) {
+          return;
+        }
+
         const contentType = String(req.headers['content-type'] || '').toLowerCase();
         if (rawBody.length > 0 && contentType.includes('application/json')) {
           try {
@@ -557,9 +561,10 @@ export async function startWebServer({
 
       sendJson(res, 404, { error: 'Not found' }, extraHeaders);
     } catch (err) {
-      if (!res.headersSent && !res.writableEnded) {
+      if (res.destroyed || res.writableEnded) return;
+      if (!res.headersSent) {
         sendJson(res, 500, { error: err?.message || 'Internal server error' });
-      } else if (!res.writableEnded) {
+      } else {
         res.end();
       }
     }
