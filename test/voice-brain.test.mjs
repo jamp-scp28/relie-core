@@ -223,6 +223,54 @@ describe('answerIsland', () => {
     const topicSwitch = brainTools('play some music', [], [{ role: 'assistant', content: 'You have 3 goals open.' }]);
     assert.ok(topicSwitch.some((t) => t.function.name === 'win_launch_app'));
     assert.ok(topicSwitch.some((t) => t.function.name === 'list_goals'));
+
+    // Mixed prompts (English and Spanish) must keep both Windows and Core/UI tools.
+    for (const mixed of [
+      'restore Calculator for this project',
+      'focus Relie Web',
+      'restaura la calculadora para este proyecto',
+      'enfoca Relie Web',
+      'trae al frente Relie Web',
+    ]) {
+      const tools = brainTools(mixed);
+      assert.ok(tools.some((t) => t.function.name === 'win_window_action'), `missing win_window_action for: ${mixed}`);
+      assert.ok(tools.some((t) => t.function.name === 'win_list_windows'), `missing win_list_windows for: ${mixed}`);
+      assert.ok(tools.some((t) => t.function.name === 'list_goals'), `missing list_goals for: ${mixed}`);
+      assert.ok(tools.some((t) => t.function.name === 'ui_focus_goal'), `missing ui_focus_goal for: ${mixed}`);
+    }
+
+    // Ambiguous phrases alone must never exclude core/UI tools.
+    for (const ambiguous of [
+      'focus on the roadmap',
+      "in a word what's next",
+      'switch to the other item',
+      'activate the new plan',
+      'cambia a la otra tarea',
+      'activa el modo nuevo',
+    ]) {
+      const tools = brainTools(ambiguous);
+      assert.ok(tools.some((t) => t.function.name === 'list_goals'), `missing list_goals for: ${ambiguous}`);
+      assert.ok(tools.some((t) => t.function.name === 'ui_focus_goal'), `missing ui_focus_goal for: ${ambiguous}`);
+      assert.ok(tools.some((t) => t.function.name === 'win_list_windows'), `missing win_list_windows for: ${ambiguous}`);
+    }
+
+    // Pure Windows restore/focus/switch/activate prompts with unambiguous desktop targets narrow to win_* tools;
+    // pure core prompts keep core/ui only.
+    for (const desktopOnly of [
+      'restore Calculator',
+      'restaura la calculadora',
+      'switch to Chrome',
+      'activate Notepad',
+      'focus the Firefox window',
+      'enfoca la ventana',
+      'open Microsoft Word',
+    ]) {
+      const tools = brainTools(desktopOnly);
+      assert.ok(tools.length > 0 && tools.every((t) => t.function.name.startsWith('win_')), `expected win_* only for: ${desktopOnly}`);
+    }
+    const pureCore = brainTools('list my goals for this project');
+    assert.ok(pureCore.some((t) => t.function.name === 'list_goals'));
+    assert.ok(pureCore.every((t) => !t.function.name.startsWith('win_')));
   });
 });
 

@@ -73,8 +73,9 @@ export const SYSTEM_PROMPT = [
   'You can act: create goals, start and message sessions, stop or close them, pause, resume, pin or finish goals, answer approvals,',
   'drive Relie Web on screen with the ui_ tools (focus a goal, open a session, open the composer, type, go back),',
   'and control Windows desktop apps and windows with the win_ tools (list windows or apps, launch apps, focus/minimize/maximize/restore/close windows, inspect UI elements with win_get_window_state, see the current window visually with win_see_screen, click, set values, type, press key chords, scroll, drag, paste).',
-  'When the user asks what is on their screen or asks for visual guidance on their current window, call win_see_screen with their question.',
+  'When the user asks what is on their screen or asks for visual guidance on their current or specific window, call win_see_screen with their question (and optional windowId).',
   'For Windows desktop actions, look up open windows with win_list_windows first and prefer win_get_window_state + elementIndex over raw coordinates.',
+  'When using coordinates in win_click, win_scroll, or win_drag, coordinates default to physical full-frame window-relative pixels; if using pixels from win_see_screen, also pass screenshotWidth, screenshotHeight, frameWidth, and frameHeight from that screenshot.',
   'When the user asks to see, open, show or pull up something, also use the matching ui_ tool. Do what was asked in as few calls as possible.',
   'For real work (coding, research, multi-step tasks) start a session and say it was started.',
   'A tool answering needsConfirmation means: ask the user that yes/no question and stop; only repeat it with confirmed=true after they say yes in their next message.',
@@ -91,7 +92,8 @@ export function languageRule(language) {
     : "Reply in the language of the user's latest message, not the language of earlier messages. If it looks mis-heard or garbled, ask the user to repeat it.";
 }
 
-const WIN_INTENT_RE = /\b(window|windows|ventana|ventanas|desktop|escritorio|screen|pantalla|screenshot|captura|chrome|brave|edge|firefox|steam|notepad|spotify|vscode|slack|discord|teams|click|clic|paste|pega|scroll|drag|keystroke|hotkey|tecla|minimize|minimiza|maximize|maximiza|launch)\b/i;
+const WIN_INTENT_RE = /\b(window|windows|ventana|ventanas|desktop|escritorio|screen|pantalla|screenshot|captura|chrome|brave|edge|firefox|steam|notepad|spotify|vscode|slack|discord|teams|calculator|calculadora|explorer|explorador|browser|navegador|terminal|powershell|outlook|excel|microsoft word|ms word|paint|click|clic|paste|pega|pegar|scroll|desplaza|desplazar|drag|arrastra|arrastrar|keystroke|hotkey|tecla|minimize|minimiza|minimizar|maximize|maximiza|maximizar|restore|restaura|restaurar|foreground|primer plano|al frente|bring to front|launch|lanza|lanzar)\b/i;
+const AMBIGUOUS_WINDOW_VERB_RE = /\b(focus|enfoca|enfocar|activate|activa|activar|switch to|cambia a|cambiar a)\b/i;
 const CORE_INTENT_RE = /\b(goal|goals|meta|metas|session|sessions|sesi[oó]n|sesiones|approval|approvals|aprobaci[oó]n|autopilot|composer|pin|relie web|cockpit|workspace|project|proyecto)\b/i;
 
 /** Picks compact tool schemas, narrowing by surface only when the prompt itself is unambiguous and history does not conflict. */
@@ -99,6 +101,7 @@ export function brainTools(prompt = '', waiting = [], history = []) {
   if (typeof prompt === 'string' && prompt.trim() && !waiting.length) {
     const promptWantsWin = WIN_INTENT_RE.test(prompt);
     const promptWantsCore = CORE_INTENT_RE.test(prompt);
+    const promptHasAmbiguousWinVerb = AMBIGUOUS_WINDOW_VERB_RE.test(prompt);
     if (promptWantsWin !== promptWantsCore) {
       const recent = Array.isArray(history)
         ? history.slice(-2).map((h) => String(h?.content ?? h?.text ?? '')).join(' ')
@@ -106,7 +109,7 @@ export function brainTools(prompt = '', waiting = [], history = []) {
       if (promptWantsWin && !CORE_INTENT_RE.test(recent)) {
         return islandTools({ surfaces: ['host'], compact: true });
       }
-      if (promptWantsCore && !WIN_INTENT_RE.test(recent)) {
+      if (promptWantsCore && !promptHasAmbiguousWinVerb && !WIN_INTENT_RE.test(recent)) {
         return islandTools({ surfaces: ['core', 'ui'], compact: true });
       }
     }

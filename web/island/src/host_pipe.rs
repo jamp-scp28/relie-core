@@ -10,7 +10,10 @@
 //!   never disappears between requests.
 //! - Disconnects immediately on failed auth and never blocks UI shutdown indefinitely.
 
-use crate::windows_ops::{MouseButtonKind, WindowAction, WindowsEngine};
+use crate::windows_ops::{
+    is_thread_per_monitor_dpi_aware, MouseButtonKind, ScopedThreadDpiAwareness, WindowAction,
+    WindowsEngine,
+};
 use serde_json::{json, Value};
 use std::{
     mem::size_of,
@@ -63,6 +66,8 @@ const OWNER_ONLY_SDDL: &str = "D:P(A;;GA;;;OW)";
 pub struct HostPipeServer {
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    worker_dpi_aware: Arc<AtomicBool>,
     pipe_name: String,
     descriptor_path: Option<PathBuf>,
     pid: u32,
@@ -95,14 +100,16 @@ impl HostPipeServer {
     ) -> Option<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
+        let worker_dpi_aware = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let done_flag = done.clone();
+        let dpi_flag = worker_dpi_aware.clone();
         let pipe_for_thread = pipe_name.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
         let worker = thread::Builder::new()
             .name("relie-host-pipe".into())
             .spawn(move || {
-                serve_loop(&pipe_for_thread, &token, &stop_flag, ready_tx);
+                serve_loop(&pipe_for_thread, &token, &stop_flag, &dpi_flag, ready_tx);
                 done_flag.store(true, Ordering::SeqCst);
             })
             .ok()?;
@@ -114,6 +121,7 @@ impl HostPipeServer {
         Some(Self {
             stop,
             done,
+            worker_dpi_aware,
             pipe_name,
             descriptor_path,
             pid,
@@ -291,7 +299,18 @@ fn create_pipe_instance(wide_name: &[u16], first: bool) -> HANDLE {
     handle
 }
 
-fn serve_loop(pipe_name: &str, token: &str, stop: &AtomicBool, ready: mpsc::SyncSender<bool>) {
+fn serve_loop(
+    pipe_name: &str,
+    token: &str,
+    stop: &AtomicBool,
+    worker_dpi_aware: &AtomicBool,
+    ready: mpsc::SyncSender<bool>,
+) {
+    let Ok(_dpi_guard) = ScopedThreadDpiAwareness::enter() else {
+        let _ = ready.send(false);
+        return;
+    };
+    worker_dpi_aware.store(is_thread_per_monitor_dpi_aware(), Ordering::SeqCst);
     let mut engine = WindowsEngine::new();
     let wide = to_wide(pipe_name);
     let mut current = create_pipe_instance(&wide, true);
@@ -475,18 +494,29 @@ pub fn handle_jsonrpc_bytes(
     (bytes, true)
 }
 
+fn optional_window_id(params: &Value) -> Result<Option<u64>, String> {
+    let fields = params.as_object().ok_or("expected window parameters")?;
+    let mut target = None;
+    for key in ["window", "id", "window_id"] {
+        let Some(value) = fields.get(key) else { continue };
+        let raw = if key == "window" { &value["id"] } else { value };
+        let id = raw.as_u64().filter(|v| (1..=u32::MAX as u64).contains(v))
+            .ok_or("invalid window id")?;
+        if target.is_some_and(|previous| previous != id) {
+            return Err("conflicting window ids".into());
+        }
+        target = Some(id);
+    }
+    Ok(target)
+}
+
 fn extract_window_id(params: &Value) -> Result<u64, String> {
-    params["window"]["id"]
-        .as_u64()
-        .or_else(|| params["id"].as_u64())
-        .or_else(|| params["window_id"].as_u64())
-        .ok_or_else(|| "window.id is required".to_string())
+    optional_window_id(params)?.ok_or_else(|| "window.id is required".to_string())
 }
 
 fn req_i32(params: &Value, key: &str) -> Result<i32, String> {
     params[key]
         .as_i64()
-        .or_else(|| params[key].as_f64().map(|f| f.round() as i64))
         .and_then(|v| i32::try_from(v).ok())
         .ok_or_else(|| format!("{key} must be an integer"))
 }
@@ -521,7 +551,7 @@ fn dispatch_method(engine: &mut WindowsEngine, method: &str, params: &Value) -> 
             Ok(json!(engine.get_window_state(id, include_text)?))
         }
         "capture_screenshot" => {
-            let id = extract_window_id(params).ok();
+            let id = optional_window_id(params)?;
             Ok(json!(engine.capture_window_screenshot(id)?))
         }
         "click_element" => {
@@ -610,6 +640,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn screenshot_only_defaults_for_absent_target() {
+        assert_eq!(optional_window_id(&json!({})).unwrap(), None);
+        assert_eq!(optional_window_id(&json!({"window":{"id":42}})).unwrap(), Some(42));
+        for params in [
+            json!(null), json!({"window":{}}), json!({"window":null,"id":1}),
+            json!({"window":{"id":"1"}}), json!({"id":0}), json!({"window_id":-1}),
+            json!({"id":4294967297u64}), json!({"id":2,"window_id":1}), json!({"id":1.5}),
+        ] {
+            assert!(optional_window_id(&params).is_err(), "{params}");
+        }
+        assert!(req_i32(&json!({"x":-0.1}), "x").is_err());
+    }
+
+    #[test]
     fn frames_encode_and_decode_with_4_byte_le_prefix() {
         let payload = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
         let frame = encode_frame(payload).unwrap();
@@ -685,5 +729,40 @@ mod tests {
             let _ = CloseHandle(client);
         }
         server.shutdown();
+    }
+
+    #[test]
+    fn host_pipe_worker_uses_scoped_per_monitor_dpi_awareness_without_mutating_caller() {
+        use windows::Win32::UI::HiDpi::{
+            AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext,
+            SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_UNAWARE,
+        };
+        let handle = thread::spawn(|| {
+            let orig = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
+            assert!(!orig.0.is_null());
+
+            let suffix = random_hex(8).unwrap();
+            let pipe = format!(r"\\.\pipe\relie-island-dpi-test-{suffix}");
+            let mut server =
+                HostPipeServer::start_named(pipe, "dpi-token".into(), None, std::process::id())
+                    .expect("start named pipe server");
+            assert!(
+                server.worker_dpi_aware.load(Ordering::SeqCst),
+                "host pipe worker thread must run with per-monitor DPI awareness"
+            );
+            let caller_ctx = unsafe { GetThreadDpiAwarenessContext() };
+            assert!(
+                unsafe {
+                    AreDpiAwarenessContextsEqual(caller_ctx, DPI_AWARENESS_CONTEXT_UNAWARE)
+                        .as_bool()
+                },
+                "starting host pipe server must not mutate caller thread DPI awareness"
+            );
+            server.shutdown();
+            unsafe {
+                let _ = SetThreadDpiAwarenessContext(orig);
+            }
+        });
+        handle.join().expect("dpi worker test thread panicked");
     }
 }

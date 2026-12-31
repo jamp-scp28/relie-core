@@ -16,19 +16,19 @@ use std::{
     io::Cursor,
     mem::size_of,
     path::{Path, PathBuf},
+    sync::{atomic::{AtomicBool, Ordering}, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     core::{BOOL, BSTR, PCWSTR, PWSTR},
     Win32::{
-        Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, RECT, WPARAM},
+        Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
             Gdi::{
-                BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-                GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
-                BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+                CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, HDC,
+                SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
             },
         },
         System::{
@@ -67,6 +67,12 @@ use windows::{
                 UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
                 UIA_TreeItemControlTypeId, UIA_ValuePatternId,
             },
+            HiDpi::{
+                AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext,
+                SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            },
             Input::KeyboardAndMouse::{
                 SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
                 KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
@@ -83,7 +89,7 @@ use windows::{
             },
             Shell::{IShellLinkW, ShellExecuteW, ShellLink, SLGP_RAWPATH},
             WindowsAndMessaging::{
-                BringWindowToTop, EnumWindows, GetAncestor, GetForegroundWindow,
+                BringWindowToTop, EnumWindows, GetAncestor, GetCursorPos, GetForegroundWindow, WindowFromPoint,
                 GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
                 IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetCursorPos,
                 SetForegroundWindow, ShowWindow, GA_ROOT, GWL_EXSTYLE, SW_MAXIMIZE, SW_MINIMIZE,
@@ -95,8 +101,59 @@ use windows::{
 
 const MAX_UIA_ELEMENTS: usize = 160;
 const MAX_UIA_DEPTH: usize = 10;
+const MAX_UIA_ANCESTOR_STEPS: usize = 64;
 const WHEEL_DELTA: i32 = 120;
 const DRAG_STEPS: i32 = 10;
+const WINDOW_STATE_READBACK_TIMEOUT: Duration = Duration::from_millis(500);
+const WINDOW_CLOSE_READBACK_TIMEOUT: Duration = Duration::from_millis(1500);
+const WINDOW_READBACK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// RAII guard that temporarily switches the current thread to Per-Monitor DPI Awareness
+/// (V2 with fallback to V1) so DWM bounds, `GetWindowRect` fallback, GDI capture,
+/// `SetCursorPos`, and UIA bounding rectangles all operate in consistent physical pixels
+/// without mutating GPUI's UI thread or the process-wide DPI mode.
+pub struct ScopedThreadDpiAwareness {
+    previous: DPI_AWARENESS_CONTEXT,
+}
+
+impl ScopedThreadDpiAwareness {
+    pub fn enter() -> Result<Self, String> {
+        if is_thread_per_monitor_dpi_aware() {
+            return Ok(Self { previous: DPI_AWARENESS_CONTEXT::default() });
+        }
+        unsafe {
+            let mut prev =
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            if prev.0.is_null() {
+                prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+            }
+            let guard = Self { previous: prev };
+            if prev.0.is_null() || !is_thread_per_monitor_dpi_aware() {
+                return Err("could not enable per-monitor DPI awareness".into());
+            }
+            Ok(guard)
+        }
+    }
+}
+
+impl Drop for ScopedThreadDpiAwareness {
+    fn drop(&mut self) {
+        if !self.previous.0.is_null() {
+            unsafe {
+                let _ = SetThreadDpiAwarenessContext(self.previous);
+            }
+        }
+    }
+}
+
+pub fn is_thread_per_monitor_dpi_aware() -> bool {
+    unsafe {
+        let current = GetThreadDpiAwarenessContext();
+        AreDpiAwarenessContextsEqual(current, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool()
+            || AreDpiAwarenessContextsEqual(current, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE)
+                .as_bool()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowBounds {
@@ -209,10 +266,12 @@ impl WindowsEngine {
     }
 
     pub fn list_windows(&self) -> Vec<WindowInfo> {
+        let Ok(_dpi) = ScopedThreadDpiAwareness::enter() else { return Vec::new() };
         list_windows_raw()
     }
 
     pub fn get_window(&self, id: u64) -> Result<WindowInfo, String> {
+        let _dpi = ScopedThreadDpiAwareness::enter()?;
         let hwnd = hwnd_from_id(id)?;
         window_info(hwnd).ok_or_else(|| format!("window {id} is no longer open"))
     }
@@ -267,31 +326,77 @@ impl WindowsEngine {
     }
 
     pub fn activate_window(&self, id: u64) -> Result<WindowInfo, String> {
+        let _dpi = ScopedThreadDpiAwareness::enter()?;
         let hwnd = hwnd_from_id(id)?;
         focus_hwnd(hwnd)?;
         window_info(hwnd).ok_or_else(|| format!("window {id} could not be activated"))
     }
 
     pub fn window_action(&mut self, id: u64, action: WindowAction) -> Result<(), String> {
+        let _dpi = ScopedThreadDpiAwareness::enter()?;
         let hwnd = hwnd_from_id(id)?;
-        unsafe {
-            match action {
-                WindowAction::Activate => focus_hwnd(hwnd)?,
-                WindowAction::Minimize => {
+        match action {
+            WindowAction::Activate => focus_hwnd(hwnd)?,
+            WindowAction::Minimize => {
+                let initial = read_window_visibility_state(hwnd);
+                unsafe {
                     let _ = ShowWindow(hwnd, SW_MINIMIZE);
                 }
-                WindowAction::Maximize => {
-                    focus_hwnd(hwnd)?;
+                verify_window_action_readback(
+                    id,
+                    WindowAction::Minimize,
+                    initial,
+                    WINDOW_STATE_READBACK_TIMEOUT,
+                    WINDOW_READBACK_POLL_INTERVAL,
+                    || read_window_visibility_state(hwnd),
+                    thread::sleep,
+                )?;
+            }
+            WindowAction::Maximize => {
+                focus_hwnd(hwnd)?;
+                let initial = read_window_visibility_state(hwnd);
+                unsafe {
                     let _ = ShowWindow(hwnd, SW_MAXIMIZE);
                 }
-                WindowAction::Restore => {
+                verify_window_action_readback(
+                    id,
+                    WindowAction::Maximize,
+                    initial,
+                    WINDOW_STATE_READBACK_TIMEOUT,
+                    WINDOW_READBACK_POLL_INTERVAL,
+                    || read_window_visibility_state(hwnd),
+                    thread::sleep,
+                )?;
+            }
+            WindowAction::Restore => {
+                let initial = read_window_visibility_state(hwnd);
+                unsafe {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
-                    focus_hwnd(hwnd)?;
                 }
-                WindowAction::Close => {
-                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    self.elements.remove(&id);
-                }
+                verify_window_action_readback(
+                    id,
+                    WindowAction::Restore,
+                    initial,
+                    WINDOW_STATE_READBACK_TIMEOUT,
+                    WINDOW_READBACK_POLL_INTERVAL,
+                    || read_window_visibility_state(hwnd),
+                    thread::sleep,
+                )?;
+                focus_hwnd(hwnd)?;
+            }
+            WindowAction::Close => {
+                close_window_with(
+                    &mut self.elements,
+                    id,
+                    WINDOW_CLOSE_READBACK_TIMEOUT,
+                    WINDOW_READBACK_POLL_INTERVAL,
+                    || {
+                        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+                            .map_err(|e| format!("failed to send WM_CLOSE to window {id}: {e}"))
+                    },
+                    || read_window_visibility_state(hwnd),
+                    thread::sleep,
+                )?;
             }
         }
         Ok(())
@@ -302,6 +407,7 @@ impl WindowsEngine {
         id: u64,
         include_text: bool,
     ) -> Result<WindowStateResult, String> {
+        let _dpi = ScopedThreadDpiAwareness::enter()?;
         let hwnd = hwnd_from_id(id)?;
         let info = window_info(hwnd).ok_or_else(|| format!("window {id} is no longer open"))?;
         if !include_text {
@@ -326,24 +432,8 @@ impl WindowsEngine {
         &self,
         id: Option<u64>,
     ) -> Result<ScreenshotResult, String> {
-        let hwnd = match id {
-            Some(win_id) => hwnd_from_id(win_id)?,
-            None => active_non_island_hwnd(&self.list_windows())?,
-        };
-        let info = window_info(hwnd).ok_or_else(|| "target window is no longer open".to_string())?;
-        if info.minimized || info.bounds.width <= 0 || info.bounds.height <= 0 {
-            return Err(format!(
-                "window \"{}\" is minimized or has empty bounds",
-                info.title
-            ));
-        }
-        let (width, height, png_bytes) = capture_rect_png(&info.bounds, 1024)?;
-        Ok(ScreenshotResult {
-            window: info,
-            width,
-            height,
-            data_url: format!("data:image/png;base64,{}", STANDARD.encode(png_bytes)),
-        })
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        bounded_capture(&BUSY, Duration::from_secs(5), move || capture_target(id))
     }
 
     pub fn click_element(
@@ -353,17 +443,18 @@ impl WindowsEngine {
         button: MouseButtonKind,
         click_count: u32,
     ) -> Result<(), String> {
+        let _dpi = ScopedThreadDpiAwareness::enter()?;
         let el = self.cached_element(id, element_index)?;
         if button == MouseButtonKind::Left && click_count == 1 && try_uia_primary_action(&el) {
             return Ok(());
         }
+        let hwnd = hwnd_from_id(id)?;
+        focus_and_settle(hwnd)?;
         let rect = unsafe { el.CurrentBoundingRectangle() }
             .map_err(|_| format!("element {element_index} has no bounding rectangle"))?;
         let (cx, cy) = rect_center(rect.left, rect.top, rect.right, rect.bottom)
             .ok_or_else(|| format!("element {element_index} has empty bounds"))?;
-        let hwnd = hwnd_from_id(id)?;
-        focus_and_settle(hwnd)?;
-        send_mouse_clicks(cx, cy, button, click_count)
+        send_mouse_clicks(hwnd, cx, cy, button, click_count)
     }
 
     pub fn click_point(
@@ -374,11 +465,15 @@ impl WindowsEngine {
         button: MouseButtonKind,
         click_count: u32,
     ) -> Result<(), String> {
+        let _dpi = ScopedThreadDpiAwareness::enter()?;
         let hwnd = hwnd_from_id(id)?;
         focus_and_settle(hwnd)?;
         let bounds = window_bounds(hwnd)?;
-        let (sx, sy) = window_to_screen(&bounds, x, y);
-        send_mouse_clicks(sx, sy, button, click_count)
+        if bounds.width <= 0 || bounds.height <= 0 {
+            return Err(format!("window {id} has empty bounds"));
+        }
+        let (sx, sy) = window_to_screen(&bounds, x, y)?;
+        send_mouse_clicks(hwnd, sx, sy, button, click_count)
     }
 
     pub fn set_value(&self, id: u64, element_index: usize, value: &str) -> Result<(), String> {
@@ -406,8 +501,7 @@ impl WindowsEngine {
                 "raise" | "focus" => {
                     let hwnd = hwnd_from_id(id)?;
                     focus_hwnd(hwnd)?;
-                    let _ = el.SetFocus();
-                    Ok(())
+                    el.SetFocus().map_err(|e| format!("SetFocus failed: {e}"))
                 }
                 "invoke" | "press" => {
                     let pat: IUIAutomationInvokePattern = el
@@ -475,24 +569,25 @@ impl WindowsEngine {
         scroll_x: i32,
         scroll_y: i32,
     ) -> Result<(), String> {
+        let _dpi = ScopedThreadDpiAwareness::enter()?;
         let hwnd = hwnd_from_id(id)?;
         focus_and_settle(hwnd)?;
         let bounds = window_bounds(hwnd)?;
-        let (sx, sy) = window_to_screen(&bounds, x, y);
-        unsafe {
-            let _ = SetCursorPos(sx, sy);
+        if bounds.width <= 0 || bounds.height <= 0 {
+            return Err(format!("window {id} has empty bounds"));
         }
-        let mut inputs = Vec::new();
-        if scroll_y != 0 {
-            // Skydive convention: negative scrollY = up (positive WHEEL_DELTA), positive = down.
-            let delta = (-scroll_y).saturating_mul(WHEEL_DELTA);
-            inputs.push(mouse_wheel_input(MOUSEEVENTF_WHEEL, delta));
-        }
-        if scroll_x != 0 {
-            let delta = scroll_x.saturating_mul(WHEEL_DELTA);
-            inputs.push(mouse_wheel_input(MOUSEEVENTF_HWHEEL, delta));
-        }
-        send_inputs(&inputs)
+        let (sx, sy) = window_to_screen(&bounds, x, y)?;
+        perform_scroll_with(
+            sx,
+            sy,
+            scroll_x,
+            scroll_y,
+            |px, py| position_pointer(hwnd, px, py),
+            |inputs| {
+                verify_pointer(hwnd, sx, sy)?;
+                send_inputs(inputs)
+            },
+        )
     }
 
     pub fn drag(
@@ -503,24 +598,28 @@ impl WindowsEngine {
         to_x: i32,
         to_y: i32,
     ) -> Result<(), String> {
+        let _dpi = ScopedThreadDpiAwareness::enter()?;
         let hwnd = hwnd_from_id(id)?;
         focus_and_settle(hwnd)?;
         let bounds = window_bounds(hwnd)?;
-        let (sx0, sy0) = window_to_screen(&bounds, from_x, from_y);
-        let (sx1, sy1) = window_to_screen(&bounds, to_x, to_y);
-        unsafe {
-            let _ = SetCursorPos(sx0, sy0);
+        if bounds.width <= 0 || bounds.height <= 0 {
+            return Err(format!("window {id} has empty bounds"));
         }
-        send_inputs(&[mouse_button_input(MOUSEEVENTF_LEFTDOWN)])?;
-        for step in 1..=DRAG_STEPS {
-            let nx = sx0 + ((sx1 - sx0) * step) / DRAG_STEPS;
-            let ny = sy0 + ((sy1 - sy0) * step) / DRAG_STEPS;
-            unsafe {
-                let _ = SetCursorPos(nx, ny);
-            }
-            thread::sleep(Duration::from_millis(12));
-        }
-        send_inputs(&[mouse_button_input(MOUSEEVENTF_LEFTUP)])
+        let (sx0, sy0) = window_to_screen(&bounds, from_x, from_y)?;
+        let (sx1, sy1) = window_to_screen(&bounds, to_x, to_y)?;
+        perform_drag_with(
+            sx0,
+            sy0,
+            sx1,
+            sy1,
+            |px, py, _| position_pointer(hwnd, px, py),
+            || {
+                verify_pointer(hwnd, sx0, sy0)?;
+                send_inputs(&[mouse_button_input(MOUSEEVENTF_LEFTDOWN)])
+            },
+            || send_inputs(&[mouse_button_input(MOUSEEVENTF_LEFTUP)]),
+            || thread::sleep(Duration::from_millis(12)),
+        )
     }
 
     pub fn paste(&self, id: u64, text: &str) -> Result<(), String> {
@@ -618,7 +717,170 @@ fn is_cloaked(hwnd: HWND) -> bool {
     hr.is_ok() && cloaked != 0
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowVisibilityState {
+    exists: bool,
+    minimized: bool,
+    maximized: bool,
+}
+
+fn read_window_visibility_state(hwnd: HWND) -> WindowVisibilityState {
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return WindowVisibilityState {
+                exists: false,
+                minimized: false,
+                maximized: false,
+            };
+        }
+        WindowVisibilityState {
+            exists: true,
+            minimized: IsIconic(hwnd).as_bool(),
+            maximized: IsZoomed(hwnd).as_bool(),
+        }
+    }
+}
+
+fn wait_for_condition<FCheck, FSleep>(
+    timeout: Duration,
+    poll_interval: Duration,
+    mut check: FCheck,
+    mut sleep_fn: FSleep,
+) -> bool
+where
+    FCheck: FnMut() -> bool,
+    FSleep: FnMut(Duration),
+{
+    let start = Instant::now();
+    loop {
+        if check() {
+            return true;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            return false;
+        }
+        let remaining = timeout.saturating_sub(elapsed);
+        sleep_fn(poll_interval.min(remaining));
+    }
+}
+
+fn verify_window_action_readback<FRead, FSleep>(
+    id: u64,
+    action: WindowAction,
+    initial: WindowVisibilityState,
+    timeout: Duration,
+    poll_interval: Duration,
+    mut read_state: FRead,
+    mut sleep_fn: FSleep,
+) -> Result<(), String>
+where
+    FRead: FnMut() -> WindowVisibilityState,
+    FSleep: FnMut(Duration),
+{
+    let mut last_state = initial;
+    let matched = wait_for_condition(
+        timeout,
+        poll_interval,
+        || {
+            last_state = read_state();
+            match action {
+                WindowAction::Close => !last_state.exists,
+                WindowAction::Minimize => !last_state.exists || last_state.minimized,
+                WindowAction::Maximize => !last_state.exists || last_state.maximized,
+                WindowAction::Restore => {
+                    if !last_state.exists {
+                        true
+                    } else if initial.minimized {
+                        !last_state.minimized
+                    } else {
+                        !last_state.minimized && !last_state.maximized
+                    }
+                }
+                WindowAction::Activate => true,
+            }
+        },
+        &mut sleep_fn,
+    );
+
+    match action {
+        WindowAction::Close => {
+            if matched {
+                Ok(())
+            } else {
+                Err(format!(
+                    "window {id} did not close within {}ms",
+                    timeout.as_millis()
+                ))
+            }
+        }
+        WindowAction::Minimize => {
+            if !last_state.exists {
+                Err(format!("window {id} closed while minimizing"))
+            } else if last_state.minimized {
+                Ok(())
+            } else {
+                Err(format!("window {id} failed to minimize"))
+            }
+        }
+        WindowAction::Maximize => {
+            if !last_state.exists {
+                Err(format!("window {id} closed while maximizing"))
+            } else if last_state.maximized {
+                Ok(())
+            } else {
+                Err(format!("window {id} failed to maximize"))
+            }
+        }
+        WindowAction::Restore => {
+            if !last_state.exists {
+                Err(format!("window {id} closed while restoring"))
+            } else if (initial.minimized && !last_state.minimized)
+                || (!initial.minimized && !last_state.minimized && !last_state.maximized)
+            {
+                Ok(())
+            } else {
+                Err(format!("window {id} failed to restore"))
+            }
+        }
+        WindowAction::Activate => Ok(()),
+    }
+}
+
+fn close_window_with<T, FPost, FRead, FSleep>(
+    elements: &mut HashMap<u64, Vec<T>>,
+    id: u64,
+    timeout: Duration,
+    poll_interval: Duration,
+    post_close: FPost,
+    read_state: FRead,
+    sleep_fn: FSleep,
+) -> Result<(), String>
+where
+    FPost: FnOnce() -> Result<(), String>,
+    FRead: FnMut() -> WindowVisibilityState,
+    FSleep: FnMut(Duration),
+{
+    post_close()?;
+    verify_window_action_readback(
+        id,
+        WindowAction::Close,
+        WindowVisibilityState {
+            exists: true,
+            minimized: false,
+            maximized: false,
+        },
+        timeout,
+        poll_interval,
+        read_state,
+        sleep_fn,
+    )?;
+    elements.remove(&id);
+    Ok(())
+}
+
 fn window_bounds(hwnd: HWND) -> Result<WindowBounds, String> {
+    let _dpi = ScopedThreadDpiAwareness::enter()?;
     let mut rect = RECT::default();
     let ok = unsafe {
         DwmGetWindowAttribute(
@@ -636,8 +898,8 @@ fn window_bounds(hwnd: HWND) -> Result<WindowBounds, String> {
     Ok(WindowBounds {
         x: rect.left,
         y: rect.top,
-        width: (rect.right - rect.left).max(0),
-        height: (rect.bottom - rect.top).max(0),
+        width: rect.right.saturating_sub(rect.left).max(0),
+        height: rect.bottom.saturating_sub(rect.top).max(0),
     })
 }
 
@@ -732,10 +994,71 @@ fn list_windows_raw() -> Vec<WindowInfo> {
     state.windows
 }
 
+fn hwnd_matches_target_with<FRoot>(candidate: HWND, target: HWND, mut root_of: FRoot) -> bool
+where
+    FRoot: FnMut(HWND) -> HWND,
+{
+    if candidate.0.is_null() || target.0.is_null() {
+        return false;
+    }
+    if candidate == target {
+        return true;
+    }
+    let target_root = root_of(target);
+    let cand_root = root_of(candidate);
+    !target_root.0.is_null() && cand_root == target_root
+}
+
+fn hwnd_matches_target(candidate: HWND, target: HWND) -> bool {
+    hwnd_matches_target_with(candidate, target, |h| unsafe { GetAncestor(h, GA_ROOT) })
+}
+
+unsafe fn uia_element_belongs_to_window(
+    automation: &IUIAutomation,
+    walker: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
+    element: &IUIAutomationElement,
+    root: &IUIAutomationElement,
+    target_hwnd: HWND,
+) -> bool {
+    if automation
+        .CompareElements(element, root)
+        .map(|b| b.as_bool())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Ok(el_hwnd) = element.CurrentNativeWindowHandle() {
+        if !el_hwnd.0.is_null() {
+            return hwnd_matches_target(el_hwnd, target_hwnd);
+        }
+    }
+    let mut cur = element.clone();
+    for _ in 0..MAX_UIA_ANCESTOR_STEPS {
+        let Ok(parent) = walker.GetParentElement(&cur) else {
+            break;
+        };
+        if automation
+            .CompareElements(&parent, root)
+            .map(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if let Ok(p_hwnd) = parent.CurrentNativeWindowHandle() {
+            if !p_hwnd.0.is_null() {
+                return hwnd_matches_target(p_hwnd, target_hwnd);
+            }
+        }
+        cur = parent;
+    }
+    false
+}
+
 fn capture_uia_tree(
     automation: &IUIAutomation,
     hwnd: HWND,
 ) -> Result<(AccessibilityState, Vec<IUIAutomationElement>), String> {
+    let _dpi = ScopedThreadDpiAwareness::enter()?;
     unsafe {
         let root = automation
             .ElementFromHandle(hwnd)
@@ -747,7 +1070,12 @@ fn capture_uia_tree(
         let mut cached = Vec::new();
         walk_uia(&walker, &root, 0, &mut lines, &mut cached);
 
+        let raw_walker = automation.RawViewWalker().ok();
+        let ancestor_walker = raw_walker.as_ref().unwrap_or(&walker);
         let focused_element = automation.GetFocusedElement().ok().and_then(|f| {
+            if !uia_element_belongs_to_window(automation, ancestor_walker, &f, &root, hwnd) {
+                return None;
+            }
             let name = f.CurrentName().ok().map(|b| b.to_string()).unwrap_or_default();
             let role = control_type_label(f.CurrentControlType().ok().unwrap_or_default());
             if name.trim().is_empty() {
@@ -938,28 +1266,159 @@ fn mouse_wheel_input(
     }
 }
 
+fn check_pointer(hwnd: HWND, expected: (i32, i32), cursor: POINT, root: HWND) -> Result<(), String> {
+    if (cursor.x, cursor.y) != expected || root != hwnd || root.0.is_null() {
+        return Err("cursor moved or target window is obscured".into());
+    }
+    Ok(())
+}
+
+fn check_screen_bounds(hwnd: HWND, x: i32, y: i32) -> Result<(), String> {
+    let bounds = window_bounds(hwnd)?;
+    let dx = x.checked_sub(bounds.x).ok_or("cursor x overflow")?;
+    let dy = y.checked_sub(bounds.y).ok_or("cursor y overflow")?;
+    window_to_screen(&bounds, dx, dy).map(|_| ())
+}
+
+fn verify_pointer(hwnd: HWND, x: i32, y: i32) -> Result<(), String> {
+    verify_foreground(hwnd)?;
+    check_screen_bounds(hwnd, x, y)?;
+    let mut cursor = POINT::default();
+    unsafe {
+        GetCursorPos(&mut cursor).map_err(|e| format!("GetCursorPos failed: {e}"))?;
+        let root = GetAncestor(WindowFromPoint(cursor), GA_ROOT);
+        check_pointer(hwnd, (x, y), cursor, root)
+    }
+}
+
+fn position_pointer(hwnd: HWND, x: i32, y: i32) -> Result<(), String> {
+    verify_foreground(hwnd)?;
+    check_screen_bounds(hwnd, x, y)?;
+    set_cursor_pos(x, y)?;
+    verify_pointer(hwnd, x, y)
+}
+
+fn set_cursor_pos(screen_x: i32, screen_y: i32) -> Result<(), String> {
+    unsafe { SetCursorPos(screen_x, screen_y) }
+        .map_err(|e| format!("SetCursorPos({screen_x}, {screen_y}) failed: {e}"))
+}
+
+fn perform_mouse_clicks_with<FMove, FSend, FSleep>(
+    screen_x: i32,
+    screen_y: i32,
+    button: MouseButtonKind,
+    click_count: u32,
+    mut move_cursor: FMove,
+    mut send_click: FSend,
+    mut sleep_between: FSleep,
+) -> Result<(), String>
+where
+    FMove: FnMut(i32, i32) -> Result<(), String>,
+    FSend: FnMut(MouseButtonKind) -> Result<(), String>,
+    FSleep: FnMut(),
+{
+    move_cursor(screen_x, screen_y)?;
+    let count = click_count.clamp(1, 3);
+    for i in 0..count {
+        send_click(button)?;
+        if i + 1 < count {
+            sleep_between();
+        }
+    }
+    Ok(())
+}
+
+fn perform_scroll_with<FMove, FSend>(
+    screen_x: i32,
+    screen_y: i32,
+    scroll_x: i32,
+    scroll_y: i32,
+    mut move_cursor: FMove,
+    mut send_wheel: FSend,
+) -> Result<(), String>
+where
+    FMove: FnMut(i32, i32) -> Result<(), String>,
+    FSend: FnMut(&[INPUT]) -> Result<(), String>,
+{
+    move_cursor(screen_x, screen_y)?;
+    let mut inputs = Vec::new();
+    if scroll_y != 0 {
+        // Skydive convention: negative scrollY = up (positive WHEEL_DELTA), positive = down.
+        let delta = scroll_y.saturating_neg().saturating_mul(WHEEL_DELTA);
+        inputs.push(mouse_wheel_input(MOUSEEVENTF_WHEEL, delta));
+    }
+    if scroll_x != 0 {
+        let delta = scroll_x.saturating_mul(WHEEL_DELTA);
+        inputs.push(mouse_wheel_input(MOUSEEVENTF_HWHEEL, delta));
+    }
+    send_wheel(&inputs)
+}
+
+fn perform_drag_with<FMove, FDown, FUp, FSleep>(
+    sx0: i32,
+    sy0: i32,
+    sx1: i32,
+    sy1: i32,
+    mut move_cursor: FMove,
+    mut send_down: FDown,
+    mut send_up: FUp,
+    mut sleep_step: FSleep,
+) -> Result<(), String>
+where
+    FMove: FnMut(i32, i32, bool) -> Result<(), String>,
+    FDown: FnMut() -> Result<(), String>,
+    FUp: FnMut() -> Result<(), String>,
+    FSleep: FnMut(),
+{
+    move_cursor(sx0, sy0, true)?;
+    send_down()?;
+    let mut move_err: Option<String> = None;
+    for step in 1..=DRAG_STEPS {
+        let interpolate = |a: i32, b: i32| {
+            (a as i64 + (b as i64 - a as i64) * step as i64 / DRAG_STEPS as i64) as i32
+        };
+        let nx = interpolate(sx0, sx1);
+        let ny = interpolate(sy0, sy1);
+        if let Err(err) = move_cursor(nx, ny, false) {
+            move_err = Some(err);
+            break;
+        }
+        if step < DRAG_STEPS { sleep_step(); }
+    }
+    let up_res = send_up();
+    match (move_err, up_res) {
+        (Some(m_err), Ok(())) => Err(m_err),
+        (Some(m_err), Err(u_err)) => Err(format!("{m_err}; mouse-up cleanup also failed: {u_err}")),
+        (None, Err(u_err)) => Err(u_err),
+        (None, Ok(())) => Ok(()),
+    }
+}
+
 fn send_mouse_clicks(
+    hwnd: HWND,
     screen_x: i32,
     screen_y: i32,
     button: MouseButtonKind,
     click_count: u32,
 ) -> Result<(), String> {
+    let _dpi = ScopedThreadDpiAwareness::enter()?;
     let (down, up) = match button {
         MouseButtonKind::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         MouseButtonKind::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
         MouseButtonKind::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
     };
-    unsafe {
-        let _ = SetCursorPos(screen_x, screen_y);
-    }
-    let count = click_count.clamp(1, 3);
-    for i in 0..count {
-        send_inputs(&[mouse_button_input(down), mouse_button_input(up)])?;
-        if i + 1 < count {
-            thread::sleep(Duration::from_millis(35));
-        }
-    }
-    Ok(())
+    perform_mouse_clicks_with(
+        screen_x,
+        screen_y,
+        button,
+        click_count,
+        |x, y| position_pointer(hwnd, x, y),
+        |_| {
+            verify_pointer(hwnd, screen_x, screen_y)?;
+            send_inputs(&[mouse_button_input(down), mouse_button_input(up)])
+        },
+        || thread::sleep(Duration::from_millis(35)),
+    )
 }
 
 fn send_unicode_text(text: &str) -> Result<(), String> {
@@ -1373,15 +1832,25 @@ pub fn resolve_launch_target(query: &str, installed: &[(String, String)]) -> Res
 }
 
 /// Translates window-relative coordinates into desktop screen coordinates.
-pub const fn window_to_screen(bounds: &WindowBounds, x: i32, y: i32) -> (i32, i32) {
-    (bounds.x.saturating_add(x), bounds.y.saturating_add(y))
+fn window_to_screen(bounds: &WindowBounds, x: i32, y: i32) -> Result<(i32, i32), String> {
+    if !(0..bounds.width).contains(&x) || !(0..bounds.height).contains(&y) {
+        return Err("point outside target window bounds".into());
+    }
+    Ok((
+        bounds.x.checked_add(x).ok_or("screen x overflow")?,
+        bounds.y.checked_add(y).ok_or("screen y overflow")?,
+    ))
 }
 
 pub const fn rect_center(left: i32, top: i32, right: i32, bottom: i32) -> Option<(i32, i32)> {
     if right <= left || bottom <= top {
         return None;
     }
-    Some((left + (right - left) / 2, top + (bottom - top) / 2))
+    // Round toward the included edge even on monitors left of the origin.
+    Some((
+        left + ((right as i64 - left as i64) / 2) as i32,
+        top + ((bottom as i64 - top as i64) / 2) as i32,
+    ))
 }
 
 pub fn downscale_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u32) {
@@ -1409,33 +1878,86 @@ fn active_non_island_hwnd(open: &[WindowInfo]) -> Result<HWND, String> {
         .ok_or_else(|| "no visible active window to capture".to_string())
 }
 
-fn capture_rect_png(bounds: &WindowBounds, max_width: u32) -> Result<(u32, u32, Vec<u8>), String> {
-    let w = bounds.width.clamp(1, 7680);
-    let h = bounds.height.clamp(1, 4320);
-    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+// PrintWindow is synchronous and cannot safely be cancelled. The worker retains
+// its slot even after the caller times out, until all GDI resources are released.
+fn bounded_capture<T: Send + 'static>(
+    busy: &'static AtomicBool,
+    timeout: Duration,
+    capture: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    struct Slot(&'static AtomicBool);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    if busy.swap(true, Ordering::AcqRel) {
+        return Err("window capture busy".into());
+    }
+    let slot = Slot(busy);
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::Builder::new().name("window-capture".into()).spawn(move || {
+        let result = capture();
+        drop(slot);
+        let _ = tx.send(result);
+    }).map_err(|e| e.to_string())?;
+    rx.recv_timeout(timeout).map_err(|e| format!("window capture: {e}"))?
+}
+
+fn capture_target(id: Option<u64>) -> Result<ScreenshotResult, String> {
+    let _dpi = ScopedThreadDpiAwareness::enter()?;
+    let hwnd = match id {
+        Some(id) => hwnd_from_id(id)?,
+        None => active_non_island_hwnd(&list_windows_raw())?,
+    };
+    let info = window_info(hwnd).ok_or("target window is no longer open")?;
+    if info.minimized {
+        return Err("cannot capture minimized window".into());
+    }
+    let (width, height, png) = capture_window_png(hwnd, &info.bounds, 1024)?;
+    Ok(ScreenshotResult {
+        window: info,
+        width,
+        height,
+        data_url: format!("data:image/png;base64,{}", STANDARD.encode(png)),
+    })
+}
+
+// The windows crate gates PrintWindow behind Win32_Storage_Xps.
+#[link(name = "user32")]
+extern "system" {
+    fn PrintWindow(hwnd: HWND, dc: HDC, flags: u32) -> BOOL;
+}
+const PW_RENDERFULLCONTENT: u32 = 2;
+
+fn capture_layout(rect: RECT, frame: &WindowBounds) -> Result<(i32, i32, usize, usize), String> {
+    let width = rect.right.checked_sub(rect.left).ok_or("invalid window width")?;
+    let height = rect.bottom.checked_sub(rect.top).ok_or("invalid window height")?;
+    if !(1..=7680).contains(&width) || !(1..=4320).contains(&height) {
+        return Err("empty or oversized capture".into());
+    }
+    let x = frame.x.checked_sub(rect.left).ok_or("invalid frame x")?;
+    let y = frame.y.checked_sub(rect.top).ok_or("invalid frame y")?;
+    if x < 0 || y < 0 || frame.width <= 0 || frame.height <= 0
+        || frame.width > width - x || frame.height > height - y
+    {
+        return Err("DWM frame outside window bitmap".into());
+    }
+    Ok((width, height, x as usize, y as usize))
+}
+
+fn capture_window_png(hwnd: HWND, bounds: &WindowBounds, max_width: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.map_err(|e| e.to_string())?;
+    let (width, height, x, y) = capture_layout(rect, bounds)?;
+    let (w, h) = (bounds.width as usize, bounds.height as usize);
+    let mut rgb = Vec::with_capacity(w * h * 3);
     unsafe {
-        let screen_dc = GetDC(None);
-        if screen_dc.is_invalid() {
-            return Err("GetDC(screen) failed".to_string());
-        }
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        if mem_dc.is_invalid() {
-            let _ = ReleaseDC(None, screen_dc);
-            return Err("CreateCompatibleDC failed".to_string());
-        }
-        let bmp = CreateCompatibleBitmap(screen_dc, w, h);
-        if bmp.is_invalid() {
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(None, screen_dc);
-            return Err("CreateCompatibleBitmap failed".to_string());
-        }
-        let prev = SelectObject(mem_dc, bmp.into());
-        let blt_ok = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), bounds.x, bounds.y, SRCCOPY).is_ok();
-        let mut bmi = BITMAPINFO {
+        let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h, // top-down DIB
+                biWidth: width,
+                biHeight: -height,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -1443,33 +1965,39 @@ fn capture_rect_png(bounds: &WindowBounds, max_width: u32) -> Result<(u32, u32, 
             },
             ..Default::default()
         };
-        let lines = if blt_ok {
-            GetDIBits(
-                mem_dc,
-                bmp,
-                0,
-                h as u32,
-                Some(bgra.as_mut_ptr() as *mut _),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            )
-        } else {
-            0
-        };
-        let _ = SelectObject(mem_dc, prev);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(mem_dc);
-        let _ = ReleaseDC(None, screen_dc);
-        if lines == 0 {
-            return Err("window screenshot capture failed".to_string());
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            .map_err(|e| format!("CreateDIBSection failed: {e}"))?;
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() || bits.is_null() {
+            if !dc.is_invalid() { let _ = DeleteDC(dc); }
+            let _ = DeleteObject(bmp.into());
+            return Err("cannot allocate window capture surface".into());
         }
-    }
-
-    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-    for px in bgra.chunks_exact(4) {
-        rgb.push(px[2]);
-        rgb.push(px[1]);
-        rgb.push(px[0]);
+        let prev = SelectObject(dc, bmp.into());
+        let len = width as usize * height as usize * 4;
+        bits.cast::<u8>().write_bytes(0, len);
+        let ok = !prev.is_invalid() && PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT).as_bool()
+            && GdiFlush().as_bool();
+        if ok {
+            // PrintWindow starts at GetWindowRect, including invisible resize borders.
+            let pixels = std::slice::from_raw_parts(bits.cast::<u8>(), len);
+            for row in pixels.chunks_exact(width as usize * 4).skip(y).take(h) {
+                for px in row[x * 4..(x + w) * 4].chunks_exact(4) {
+                    rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+                }
+            }
+        }
+        if !prev.is_invalid() { let _ = SelectObject(dc, prev); }
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(bmp.into());
+        if !ok {
+            return Err("PrintWindow failed".into());
+        }
+        let mut after = RECT::default();
+        if GetWindowRect(hwnd, &mut after).is_err() || after != rect || window_bounds(hwnd)? != *bounds {
+            return Err("window moved during capture".into());
+        }
     }
     let img = RgbImage::from_raw(w as u32, h as u32, rgb)
         .ok_or_else(|| "screenshot buffer size mismatch".to_string())?;
@@ -1624,9 +2152,10 @@ mod tests {
             width: 800,
             height: 600,
         };
-        assert_eq!(window_to_screen(&b, 25, 40), (125, 90));
+        assert_eq!(window_to_screen(&b, 25, 40).unwrap(), (125, 90));
         assert_eq!(rect_center(10, 20, 50, 80), Some((30, 50)));
         assert_eq!(rect_center(50, 20, 50, 80), None);
+        assert_eq!(rect_center(-1, -1, 0, 0), Some((-1, -1)));
         assert_eq!(downscale_dimensions(2048, 1024, 1024), (1024, 512));
         assert_eq!(downscale_dimensions(800, 600, 1024), (800, 600));
     }
@@ -1736,5 +2265,438 @@ mod tests {
     fn enumerates_live_windows_without_panicking() {
         let engine = WindowsEngine::new();
         let _ = engine.list_windows();
+    }
+
+    #[test]
+    fn scoped_dpi_awareness_enables_per_monitor_and_restores_previous_context() {
+        use windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_UNAWARE;
+        // Run on a dedicated thread so we can safely verify transition from DPI-unaware
+        // to per-monitor DPI aware and restoration on Drop without affecting other tests.
+        let handle = thread::spawn(|| unsafe {
+            let orig = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+            assert!(!orig.0.is_null(), "test thread should enter DPI-unaware mode");
+            assert!(
+                !is_thread_per_monitor_dpi_aware(),
+                "thread should start DPI-unaware"
+            );
+
+            {
+                let _guard = ScopedThreadDpiAwareness::enter().unwrap();
+                assert!(
+                    is_thread_per_monitor_dpi_aware(),
+                    "guard must enable per-monitor DPI awareness"
+                );
+                {
+                    let _nested = ScopedThreadDpiAwareness::enter().unwrap();
+                    assert!(is_thread_per_monitor_dpi_aware());
+                }
+                assert!(
+                    is_thread_per_monitor_dpi_aware(),
+                    "nested guard drop must keep outer per-monitor DPI awareness active"
+                );
+            }
+
+            let restored = GetThreadDpiAwarenessContext();
+            assert!(
+                AreDpiAwarenessContextsEqual(restored, DPI_AWARENESS_CONTEXT_UNAWARE).as_bool(),
+                "dropping guard must restore previous DPI awareness context"
+            );
+            let _ = SetThreadDpiAwarenessContext(orig);
+        });
+        handle.join().expect("dpi awareness test thread panicked");
+    }
+
+    #[test]
+    fn click_positioning_failure_aborts_before_sending_input() {
+        let mut clicked = 0usize;
+        let res = perform_mouse_clicks_with(
+            725,
+            475,
+            MouseButtonKind::Left,
+            2,
+            |_, _| Err("SetCursorPos failed".to_string()),
+            |_| {
+                clicked += 1;
+                Ok(())
+            },
+            || {},
+        );
+        assert!(res.is_err());
+        assert_eq!(clicked, 0, "must not click when positioning fails");
+    }
+
+    #[test]
+    fn scroll_positioning_failure_aborts_before_sending_wheel_input() {
+        let mut wheel_calls = 0usize;
+        let res = perform_scroll_with(
+            725,
+            475,
+            0,
+            3,
+            |_, _| Err("SetCursorPos failed".to_string()),
+            |_| {
+                wheel_calls += 1;
+                Ok(())
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(wheel_calls, 0, "must not send wheel input when positioning fails");
+    }
+
+    #[test]
+    fn drag_initial_positioning_failure_aborts_without_press_or_release() {
+        let mut down_calls = 0usize;
+        let mut up_calls = 0usize;
+        let res = perform_drag_with(
+            100,
+            100,
+            200,
+            200,
+            |_, _, _| Err("SetCursorPos failed".to_string()),
+            || {
+                down_calls += 1;
+                Ok(())
+            },
+            || {
+                up_calls += 1;
+                Ok(())
+            },
+            || {},
+        );
+        assert!(res.is_err());
+        assert_eq!(down_calls, 0, "must not press mouse button on initial move failure");
+        assert_eq!(up_calls, 0, "must not send mouse-up if button was never pressed");
+    }
+
+    #[test]
+    fn drag_mid_step_failure_always_sends_mouse_up_and_propagates_error() {
+        let mut moves = 0usize;
+        let mut down_calls = 0usize;
+        let mut up_calls = 0usize;
+        let res = perform_drag_with(
+            100,
+            100,
+            200,
+            200,
+            |_, _, is_start| {
+                moves += 1;
+                if !is_start && moves == 4 {
+                    Err("SetCursorPos failed mid-drag".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                down_calls += 1;
+                Ok(())
+            },
+            || {
+                up_calls += 1;
+                Ok(())
+            },
+            || {},
+        );
+        assert!(res.is_err());
+        assert_eq!(down_calls, 1);
+        assert_eq!(up_calls, 1, "mouse-up MUST be sent when drag fails mid-step");
+    }
+
+    #[test]
+    fn drag_success_moves_through_all_steps_and_releases() {
+        let mut coords = Vec::new();
+        let mut down_calls = 0usize;
+        let mut up_calls = 0usize;
+        let res = perform_drag_with(
+            300,
+            200,
+            400,
+            300,
+            |x, y, _| {
+                coords.push((x, y));
+                Ok(())
+            },
+            || {
+                down_calls += 1;
+                Ok(())
+            },
+            || {
+                up_calls += 1;
+                Ok(())
+            },
+            || {},
+        );
+        assert!(res.is_ok());
+        assert_eq!(down_calls, 1);
+        assert_eq!(up_calls, 1);
+        assert_eq!(coords.first(), Some(&(300, 200)));
+        assert_eq!(coords.last(), Some(&(400, 300)));
+        assert_eq!(coords.len(), (DRAG_STEPS as usize) + 1);
+    }
+
+    #[test]
+    fn hwnd_target_matching_scopes_focused_element_to_target_root_only() {
+        let target = HWND(0x1000 as *mut _);
+        let child = HWND(0x1001 as *mut _);
+        let foreign = HWND(0x2000 as *mut _);
+        let foreign_child = HWND(0x2001 as *mut _);
+        let root_of = |h: HWND| match h.0 as usize {
+            0x1000 | 0x1001 => target,
+            0x2000 | 0x2001 => foreign,
+            _ => HWND(std::ptr::null_mut()),
+        };
+
+        assert!(hwnd_matches_target_with(target, target, root_of));
+        assert!(hwnd_matches_target_with(child, target, root_of));
+        assert!(!hwnd_matches_target_with(foreign, target, root_of));
+        assert!(!hwnd_matches_target_with(foreign_child, target, root_of));
+        assert!(!hwnd_matches_target_with(
+            HWND(std::ptr::null_mut()),
+            target,
+            root_of
+        ));
+    }
+
+    #[test]
+    fn window_action_readback_verifies_minimize_maximize_restore_and_timeouts() {
+        let normal = WindowVisibilityState {
+            exists: true,
+            minimized: false,
+            maximized: false,
+        };
+        let minimized = WindowVisibilityState {
+            exists: true,
+            minimized: true,
+            maximized: false,
+        };
+        let maximized = WindowVisibilityState {
+            exists: true,
+            minimized: false,
+            maximized: true,
+        };
+
+        // Minimize succeeds after delayed transition.
+        let mut polls = 0usize;
+        assert!(verify_window_action_readback(
+            42,
+            WindowAction::Minimize,
+            normal,
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+            || {
+                polls += 1;
+                if polls >= 3 { minimized } else { normal }
+            },
+            thread::sleep,
+        )
+        .is_ok());
+
+        // Minimize fails when window refuses to minimize.
+        assert!(verify_window_action_readback(
+            42,
+            WindowAction::Minimize,
+            normal,
+            Duration::from_millis(10),
+            Duration::from_millis(2),
+            || normal,
+            thread::sleep,
+        )
+        .is_err());
+
+        // Maximize succeeds when zoomed becomes true.
+        assert!(verify_window_action_readback(
+            42,
+            WindowAction::Maximize,
+            normal,
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+            || maximized,
+            thread::sleep,
+        )
+        .is_ok());
+
+        // Maximize fails when window stays un-maximized.
+        assert!(verify_window_action_readback(
+            42,
+            WindowAction::Maximize,
+            normal,
+            Duration::from_millis(10),
+            Duration::from_millis(2),
+            || normal,
+            thread::sleep,
+        )
+        .is_err());
+
+        // Restore from minimized succeeds when no longer iconic (even if restored to maximized).
+        assert!(verify_window_action_readback(
+            42,
+            WindowAction::Restore,
+            minimized,
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+            || maximized,
+            thread::sleep,
+        )
+        .is_ok());
+
+        // Restore from maximized requires leaving maximized state.
+        assert!(verify_window_action_readback(
+            42,
+            WindowAction::Restore,
+            maximized,
+            Duration::from_millis(10),
+            Duration::from_millis(2),
+            || maximized,
+            thread::sleep,
+        )
+        .is_err());
+        assert!(verify_window_action_readback(
+            42,
+            WindowAction::Restore,
+            maximized,
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+            || normal,
+            thread::sleep,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn window_close_propagates_post_failure_and_evicts_elements_only_after_confirmed_close() {
+        let open = WindowVisibilityState {
+            exists: true,
+            minimized: false,
+            maximized: false,
+        };
+        let closed = WindowVisibilityState {
+            exists: false,
+            minimized: false,
+            maximized: false,
+        };
+
+        // 1. WM_CLOSE PostMessageW failure propagates and keeps cached elements.
+        let mut cache: HashMap<u64, Vec<&str>> = HashMap::from([(99, vec!["btn"])]);
+        let post_err = close_window_with(
+            &mut cache,
+            99,
+            Duration::from_millis(15),
+            Duration::from_millis(2),
+            || Err("WM_CLOSE denied".to_string()),
+            || open,
+            thread::sleep,
+        );
+        assert!(post_err.is_err());
+        assert!(cache.contains_key(&99), "elements must not be evicted on WM_CLOSE error");
+
+        // 2. Window refuses to close (e.g. unsaved prompt): bounded timeout error & cache preserved.
+        let start = Instant::now();
+        let timeout_err = close_window_with(
+            &mut cache,
+            99,
+            Duration::from_millis(15),
+            Duration::from_millis(2),
+            || Ok(()),
+            || open,
+            thread::sleep,
+        );
+        assert!(timeout_err.is_err());
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "close verification must remain bounded"
+        );
+        assert!(
+            cache.contains_key(&99),
+            "elements must not be evicted while window is still open"
+        );
+
+        // 3. Window actually closes: succeeds and evicts cached elements.
+        let mut polls = 0usize;
+        let ok = close_window_with(
+            &mut cache,
+            99,
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+            || Ok(()),
+            || {
+                polls += 1;
+                if polls >= 2 { closed } else { open }
+            },
+            thread::sleep,
+        );
+        assert!(ok.is_ok());
+        assert!(
+            !cache.contains_key(&99),
+            "elements must be evicted once close is confirmed"
+        );
+    }
+
+    #[test]
+    fn capture_crops_invisible_borders_on_negative_monitor_and_rejects_oversize() {
+        let rect = RECT { left: -1008, top: -8, right: 8, bottom: 608 };
+        let frame = WindowBounds { x: -1000, y: 0, width: 1000, height: 600 };
+        assert_eq!(capture_layout(rect, &frame).unwrap(), (1016, 616, 8, 8));
+        for bad in [RECT { right: 8000, ..rect }, RECT { bottom: 5000, ..rect },
+                    RECT { left: -999, ..rect }, RECT { right: -1, ..rect },
+                    RECT { left: i32::MIN, ..rect }] {
+            assert!(capture_layout(bad, &frame).is_err());
+        }
+    }
+
+    #[test]
+    fn timed_out_capture_holds_slot_until_worker_exits() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        let result = bounded_capture(&BUSY, Duration::from_millis(20), move || {
+            rx.recv_timeout(Duration::from_secs(2)).map_err(|e| e.to_string())
+        });
+        assert!(result.is_err());
+        assert!(bounded_capture(&BUSY, Duration::from_secs(1), || Ok(())).unwrap_err().contains("busy"));
+        tx.send(()).unwrap();
+    }
+
+    #[test]
+    fn rejects_outside_points_clipped_cursor_and_overlays() {
+        let b = WindowBounds { x: -100, y: 10, width: 100, height: 80 };
+        assert_eq!(window_to_screen(&b, 99, 79).unwrap(), (-1, 89));
+        for (x, y) in [(-1, 0), (0, -1), (100, 0), (0, 80)] {
+            assert!(window_to_screen(&b, x, y).is_err());
+        }
+        let hwnd = HWND(1usize as _);
+        let p = POINT { x: -1, y: 89 };
+        assert!(check_pointer(hwnd, (-1, 89), p, hwnd).is_ok());
+        assert!(check_pointer(hwnd, (-2, 89), p, hwnd).is_err());
+        assert!(check_pointer(hwnd, (-1, 89), p, HWND(2usize as _)).is_err());
+        assert!(check_pointer(hwnd, (-1, 89), p, HWND::default()).is_err());
+    }
+
+    #[test]
+    fn screenshot_result_preserves_window_bounds_dimensions_and_data_url_fields() {
+        let shot = ScreenshotResult {
+            window: WindowInfo {
+                id: 1234,
+                app: r"C:\Apps\Demo.exe".to_string(),
+                title: "Demo".to_string(),
+                minimized: false,
+                maximized: false,
+                bounds: WindowBounds {
+                    x: 300,
+                    y: 200,
+                    width: 1000,
+                    height: 625,
+                },
+            },
+            width: 1000,
+            height: 625,
+            data_url: "data:image/png;base64,AAAA".to_string(),
+        };
+        let val = serde_json::to_value(&shot).unwrap();
+        assert_eq!(val["window"]["bounds"]["x"], 300);
+        assert_eq!(val["window"]["bounds"]["y"], 200);
+        assert_eq!(val["window"]["bounds"]["width"], 1000);
+        assert_eq!(val["window"]["bounds"]["height"], 625);
+        assert_eq!(val["width"], 1000);
+        assert_eq!(val["height"], 625);
+        assert_eq!(val["data_url"], "data:image/png;base64,AAAA");
+        assert_eq!(window_to_screen(&shot.window.bounds, 425, 275).unwrap(), (725, 475));
     }
 }

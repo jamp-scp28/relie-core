@@ -379,6 +379,278 @@ describe('Island Windows host tools', () => {
     assert.equal(visionCalls[0].body.model, 'qwen/qwen3.8-27b');
     assert.equal(res.guidance, 'You have the Relie settings modal open. Click Save to apply.');
     assert.equal(res.window.title, 'Relie - Brave');
+    assert.equal(res.windowId, 42);
+    assert.equal(res.imageWidth, 1024);
+    assert.equal(res.imageHeight, 640);
+  });
+
+  it('win_see_screen supports optional windowId, rejects wrong targets, and exposes PNG dimensions, physical bounds, and coordinate guidance', async () => {
+    // Minimal PNG header + IHDR chunk (width=1024, height=576).
+    const pngBuf = Buffer.alloc(24);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngBuf, 0);
+    pngBuf.writeUInt32BE(13, 8);
+    pngBuf.write('IHDR', 12, 'ascii');
+    pngBuf.writeUInt32BE(1024, 16);
+    pngBuf.writeUInt32BE(576, 20);
+    const pngDataUrl = `data:image/png;base64,${pngBuf.toString('base64')}`;
+
+    const captureCalls = [];
+    const visionCalls = [];
+    const windowsHost = {
+      async request(method, params) {
+        assert.equal(method, 'capture_screenshot');
+        captureCalls.push(params);
+        if (params?.window?.id === 88) {
+          // Simulate host returning a different window than requested.
+          return {
+            window: { id: 99, app: 'notepad.exe', title: 'Wrong Window', bounds: { x: 0, y: 0, width: 800, height: 600 } },
+            width: 800,
+            height: 600,
+            data_url: pngDataUrl,
+          };
+        }
+        return {
+          window: {
+            id: params?.window?.id ?? 42,
+            app: 'C:\\Windows\\System32\\calc.exe',
+            title: 'Calculator',
+            bounds: { x: 100, y: 50, width: 1920, height: 1080 },
+          },
+          width: 1024,
+          height: 576,
+          data_url: pngDataUrl,
+        };
+      },
+    };
+    const fetchImpl = async (_url, init) => {
+      visionCalls.push(JSON.parse(init.body));
+      return Response.json({ choices: [{ message: { content: 'Click the equals button near (800, 500).' } }] });
+    };
+
+    const targeted = await runIslandTool(
+      'win_see_screen',
+      { question: 'Where is equals?', windowId: 77 },
+      { windowsHost, groqKey: 'gsk_test_vision_1234', fetchImpl },
+    );
+    assert.deepEqual(captureCalls.pop(), { window: { id: 77 } });
+    assert.equal(targeted.windowId, 77);
+    assert.equal(targeted.imageWidth, 1024);
+    assert.equal(targeted.imageHeight, 576);
+    assert.equal(targeted.width, 1024);
+    assert.equal(targeted.height, 576);
+    assert.equal(targeted.frameWidth, 1920);
+    assert.equal(targeted.frameHeight, 1080);
+    assert.deepEqual(targeted.physicalBounds, { x: 100, y: 50, width: 1920, height: 1080 });
+    assert.match(targeted.guidance, /equals button/i);
+    assert.equal(visionCalls.length, 1);
+    assert.match(visionCalls[0].messages[0].content, /image-relative/i);
+    assert.match(visionCalls[0].messages[1].content[0].text, /1024x576px/);
+    assert.match(visionCalls[0].messages[1].content[0].text, /1920x1080px/);
+
+    // Invalid windowId must never silently fall back to foreground capture.
+    for (const badId of [0, -5, 1.5, 'abc']) {
+      const bad = await runIslandTool(
+        'win_see_screen',
+        { question: 'What is shown?', windowId: badId },
+        { windowsHost, groqKey: 'gsk_test_vision_1234', fetchImpl },
+      );
+      assert.match(bad.error, /windowId must be a positive integer/i);
+    }
+    assert.equal(captureCalls.length, 0);
+
+    // Host returning a different window id than requested must be rejected before vision.
+    const wrongTarget = await runIslandTool(
+      'win_see_screen',
+      { question: 'What is shown?', windowId: 88 },
+      { windowsHost, groqKey: 'gsk_test_vision_1234', fetchImpl },
+    );
+    assert.match(wrongTarget.error, /requested screenshot for window 88, but host returned 99/i);
+    assert.equal(visionCalls.length, 1);
+
+    // Compact schemas expose windowId and screenshot+frame scaling parameters + coordinate convention.
+    const compact = Object.fromEntries(
+      islandTools({ surfaces: ['host'], compact: true }).map((t) => [t.function.name, t.function]),
+    );
+    assert.ok(compact.win_see_screen.parameters.properties.windowId);
+    assert.match(compact.win_see_screen.description, /windowId/i);
+    assert.match(compact.win_see_screen.description, /frameWidth/i);
+    assert.match(compact.win_see_screen.description, /physicalBounds/i);
+    assert.ok(!compact.win_see_screen.description.endsWith('…'), 'win_see_screen compact description should not be truncated');
+    for (const name of ['win_click', 'win_scroll', 'win_drag']) {
+      assert.ok(compact[name].parameters.properties.screenshotWidth, `${name} missing screenshotWidth`);
+      assert.ok(compact[name].parameters.properties.screenshotHeight, `${name} missing screenshotHeight`);
+      assert.ok(compact[name].parameters.properties.frameWidth, `${name} missing frameWidth`);
+      assert.ok(compact[name].parameters.properties.frameHeight, `${name} missing frameHeight`);
+      assert.match(compact[name].description, /screenshotWidth/i);
+      assert.match(compact[name].description, /frameWidth/i);
+      assert.match(compact[name].description, /physical/i);
+      assert.ok(!compact[name].description.endsWith('…'), `${name} compact description should not be truncated`);
+    }
+  });
+
+  it('scales screenshot-relative coordinates to physical pixels for win_click, win_scroll, and win_drag and rejects unsafe/stale inputs', async () => {
+    const calls = [];
+    let windowState = {
+      id: 10,
+      app: 'C:\\Windows\\notepad.exe',
+      title: 'Notes - Notepad',
+      minimized: false,
+      bounds: { x: 100, y: 50, width: 1920, height: 1080 },
+    };
+    const windowsHost = {
+      async request(method, params) {
+        if (method === 'get_window') {
+          if (params.window.id === 99) {
+            return {
+              id: 99,
+              app: 'C:\\Windows\\System32\\cmd.exe',
+              title: 'Command Prompt',
+              minimized: false,
+              bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+            };
+          }
+          return { ...windowState, id: params.window.id };
+        }
+        calls.push([method, params]);
+        return { ok: true };
+      },
+    };
+    const confirmations = createConfirmations();
+    const ctx = { windowsHost, confirmations, turn: 't1', acted: [] };
+    const shotDims = { screenshotWidth: 1024, screenshotHeight: 576, frameWidth: 1920, frameHeight: 1080 };
+
+    // 1024x576 screenshot of a 1920x1080 frame -> physical full-frame window-relative pixels.
+    assert.deepEqual(
+      await runIslandTool('win_click', { windowId: 10, x: 512, y: 288, ...shotDims }, ctx),
+      { ok: true },
+    );
+    assert.deepEqual(calls.pop(), ['click', { window: { id: 10 }, x: 960, y: 540, mouse_button: 'left', click_count: 1 }]);
+
+    assert.deepEqual(
+      await runIslandTool('win_scroll', { windowId: 10, x: 256, y: 144, scrollY: -2, ...shotDims }, ctx),
+      { ok: true },
+    );
+    assert.deepEqual(calls.pop(), ['scroll', { window: { id: 10 }, x: 480, y: 270, scrollX: 0, scrollY: -2 }]);
+
+    assert.deepEqual(
+      await runIslandTool('win_drag', { windowId: 10, fromX: 100, fromY: 200, toX: 600, toY: 400, ...shotDims }, ctx),
+      { ok: true },
+    );
+    assert.deepEqual(calls.pop(), ['drag', { window: { id: 10 }, from_x: 188, from_y: 375, to_x: 1125, to_y: 750 }]);
+
+    // Physical coordinate callers and indexed clicks remain compatible.
+    assert.deepEqual(
+      await runIslandTool('win_click', { windowId: 10, x: 300, y: 200 }, ctx),
+      { ok: true },
+    );
+    assert.deepEqual(calls.pop(), ['click', { window: { id: 10 }, x: 300, y: 200, mouse_button: 'left', click_count: 1 }]);
+
+    assert.deepEqual(
+      await runIslandTool('win_click', { windowId: 10, elementIndex: 2 }, ctx),
+      { ok: true },
+    );
+    assert.deepEqual(calls.pop(), ['click_element', { window: { id: 10 }, element_index: 2, mouse_button: 'left', click_count: 1 }]);
+
+    // Confirmation protection still gates terminal windows with screenshot scaling.
+    const gated = await runIslandTool(
+      'win_click',
+      { windowId: 99, x: 512, y: 288, ...shotDims },
+      { windowsHost, confirmations, turn: 't1', acted: [] },
+    );
+    assert.equal(gated.needsConfirmation, true);
+    assert.equal(calls.length, 0);
+    const confirmed = await runIslandTool(
+      'win_click',
+      { windowId: 99, x: 512, y: 288, ...shotDims, confirmed: true },
+      { windowsHost, confirmations, turn: 't2', acted: [] },
+    );
+    assert.deepEqual(confirmed, { ok: true });
+    assert.deepEqual(calls.pop(), ['click', { window: { id: 99 }, x: 960, y: 540, mouse_button: 'left', click_count: 1 }]);
+
+    // Reject missing frameWidth/frameHeight, partial dimensions, invalid dimensions, out-of-bounds, and negative coordinates.
+    assert.match(
+      (await runIslandTool('win_click', { windowId: 10, x: 10, y: 10, screenshotWidth: 1024, screenshotHeight: 576 }, ctx)).error,
+      /all be provided together/i,
+    );
+    assert.match(
+      (await runIslandTool('win_scroll', { windowId: 10, x: 10, y: 10, screenshotWidth: 1024, screenshotHeight: 576 }, ctx)).error,
+      /all be provided together/i,
+    );
+    assert.match(
+      (await runIslandTool('win_drag', { windowId: 10, fromX: 10, fromY: 10, toX: 20, toY: 20, frameWidth: 1920, frameHeight: 1080 }, ctx)).error,
+      /all be provided together/i,
+    );
+    assert.match(
+      (await runIslandTool('win_click', { windowId: 10, x: 10, y: 10, screenshotWidth: 1024 }, ctx)).error,
+      /all be provided together/i,
+    );
+    assert.match(
+      (await runIslandTool('win_click', { windowId: 10, x: 10, y: 10, screenshotWidth: 0, screenshotHeight: 576, frameWidth: 1920, frameHeight: 1080 }, ctx)).error,
+      /positive integers/i,
+    );
+    assert.match(
+      (await runIslandTool('win_click', { windowId: 10, x: 10, y: 10, screenshotWidth: 1024, screenshotHeight: 576, frameWidth: 1920.5, frameHeight: 1080 }, ctx)).error,
+      /positive integers/i,
+    );
+    assert.match(
+      (await runIslandTool('win_click', { windowId: 10, x: 1024, y: 100, ...shotDims }, ctx)).error,
+      /outside screenshot bounds/i,
+    );
+    assert.match(
+      (await runIslandTool('win_drag', { windowId: 10, fromX: 10, fromY: 10, toX: 1024, toY: 100, ...shotDims }, ctx)).error,
+      /outside screenshot bounds/i,
+    );
+    assert.match(
+      (await runIslandTool('win_click', { windowId: 10, x: -5, y: 10 }, ctx)).error,
+      /non-negative/i,
+    );
+
+    // Reject mismatched screenshot vs captured frame aspect ratio (4:3 screenshot vs 16:9 frame).
+    assert.match(
+      (await runIslandTool('win_click', { windowId: 10, x: 100, y: 100, screenshotWidth: 800, screenshotHeight: 600, frameWidth: 1920, frameHeight: 1080 }, ctx)).error,
+      /aspect ratio/i,
+    );
+
+    // Reject screenshot larger than captured frame.
+    assert.match(
+      (await runIslandTool('win_click', { windowId: 10, x: 100, y: 100, screenshotWidth: 1024, screenshotHeight: 576, frameWidth: 640, frameHeight: 360 }, ctx)).error,
+      /exceed captured frame/i,
+    );
+
+    // Reject same-aspect resized stale frames (shrunk 1920x1080 -> 1280x720, both 16:9).
+    windowState = { ...windowState, bounds: { x: 100, y: 50, width: 1280, height: 720 } };
+    assert.match(
+      (await runIslandTool('win_click', { windowId: 10, x: 100, y: 100, ...shotDims }, ctx)).error,
+      /window frame changed from 1920x1080 to 1280x720/i,
+    );
+    assert.match(
+      (await runIslandTool('win_scroll', { windowId: 10, x: 100, y: 100, scrollY: -1, ...shotDims }, ctx)).error,
+      /window frame changed from 1920x1080 to 1280x720/i,
+    );
+    assert.match(
+      (await runIslandTool('win_drag', { windowId: 10, fromX: 10, fromY: 10, toX: 200, toY: 200, ...shotDims }, ctx)).error,
+      /window frame changed from 1920x1080 to 1280x720/i,
+    );
+
+    // Reject same-aspect resized stale frames (grown 1280x720 -> 1920x1080, both 16:9).
+    windowState = { ...windowState, bounds: { x: 100, y: 50, width: 1920, height: 1080 } };
+    assert.match(
+      (await runIslandTool('win_click', { windowId: 10, x: 100, y: 100, screenshotWidth: 1024, screenshotHeight: 576, frameWidth: 1280, frameHeight: 720 }, ctx)).error,
+      /window frame changed from 1280x720 to 1920x1080/i,
+    );
+
+    // Reject minimized window and missing bounds.
+    windowState = { ...windowState, minimized: true, bounds: { x: 100, y: 50, width: 1920, height: 1080 } };
+    assert.match(
+      (await runIslandTool('win_click', { windowId: 10, x: 100, y: 100, ...shotDims }, ctx)).error,
+      /minimized/i,
+    );
+    windowState = { ...windowState, minimized: false, bounds: null };
+    assert.match(
+      (await runIslandTool('win_click', { windowId: 10, x: 100, y: 100, ...shotDims }, ctx)).error,
+      /bounds are unavailable/i,
+    );
+    assert.equal(calls.length, 0);
   });
 
   it('persists listenMode in voice.json and summarizes /api/voice/metrics', async () => {
