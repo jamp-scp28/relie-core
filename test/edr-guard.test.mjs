@@ -54,6 +54,8 @@ function collectFiles(targetPath) {
   for (const entry of readdirSync(targetPath, { withFileTypes: true })) {
     const full = join(targetPath, entry.name);
     if (entry.isDirectory()) {
+      // Cargo build output (gitignored, e.g. web/island/target) is not shipped source.
+      if (entry.name === 'target' && statSync(join(targetPath, 'Cargo.toml'), { throwIfNoEntry: false })) continue;
       out.push(...collectFiles(full));
     } else if (entry.isFile()) {
       out.push(full);
