@@ -1946,11 +1946,51 @@ fn capture_layout(rect: RECT, frame: &WindowBounds) -> Result<(i32, i32, usize, 
     Ok((width, height, x as usize, y as usize))
 }
 
+// PrintWindow asks the target to paint in its own DPI units. DWM and input
+// use physical pixels, so map both crop edges before resizing the image.
+fn paint_extent(hwnd: HWND) -> Result<(i32, i32), String> {
+    use windows::Win32::UI::HiDpi::GetWindowDpiAwarenessContext;
+    let mut rect = RECT::default();
+    unsafe {
+        let previous = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd));
+        if previous.0.is_null() {
+            return Err("cannot measure target DPI".into());
+        }
+        let _restore = ScopedThreadDpiAwareness { previous };
+        GetWindowRect(hwnd, &mut rect).map_err(|e| e.to_string())?;
+    }
+    if !is_thread_per_monitor_dpi_aware() {
+        return Err("cannot restore capture DPI".into());
+    }
+    let w = rect.right.saturating_sub(rect.left);
+    let h = rect.bottom.saturating_sub(rect.top);
+    if !(1..=7680).contains(&w) || !(1..=4320).contains(&h) {
+        return Err("empty or oversized paint surface".into());
+    }
+    Ok((w, h))
+}
+
+fn paint_crop(start: usize, size: usize, physical: i32, painted: i32) -> (usize, usize) {
+    let scale = |edge: usize| (edge * painted as usize + physical as usize / 2) / physical as usize;
+    let first = scale(start);
+    (first, scale(start + size) - first)
+}
+
+#[test]
+fn paint_crop_maps_both_edges_at_125_percent() {
+    assert_eq!(paint_crop(0, 1250, 1250, 1000), (0, 1000));
+    assert_eq!(paint_crop(10, 1230, 1250, 1000), (8, 984));
+    assert_eq!(paint_crop(10, 1230, 1250, 1250), (10, 1230));
+}
+
 fn capture_window_png(hwnd: HWND, bounds: &WindowBounds, max_width: u32) -> Result<(u32, u32, Vec<u8>), String> {
     let mut rect = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut rect) }.map_err(|e| e.to_string())?;
-    let (width, height, x, y) = capture_layout(rect, bounds)?;
-    let (w, h) = (bounds.width as usize, bounds.height as usize);
+    let (pw, ph, left, top) = capture_layout(rect, bounds)?;
+    let (width, height) = paint_extent(hwnd)?;
+    let (x, w) = paint_crop(left, bounds.width as usize, pw, width);
+    let (y, h) = paint_crop(top, bounds.height as usize, ph, height);
+    if w == 0 || h == 0 { return Err("empty capture crop".into()); }
     let mut rgb = Vec::with_capacity(w * h * 3);
     unsafe {
         let bmi = BITMAPINFO {
@@ -2001,7 +2041,7 @@ fn capture_window_png(hwnd: HWND, bounds: &WindowBounds, max_width: u32) -> Resu
     }
     let img = RgbImage::from_raw(w as u32, h as u32, rgb)
         .ok_or_else(|| "screenshot buffer size mismatch".to_string())?;
-    let (out_w, out_h) = downscale_dimensions(w as u32, h as u32, max_width);
+    let (out_w, out_h) = downscale_dimensions(bounds.width as u32, bounds.height as u32, max_width);
     let final_img = if out_w != w as u32 || out_h != h as u32 {
         image::imageops::resize(&img, out_w, out_h, FilterType::Triangle)
     } else {
