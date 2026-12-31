@@ -316,7 +316,8 @@ describe('Island Windows host tools', () => {
           return { id: 777, app: 'notepad.exe', title: 'Untitled - Notepad' };
         }
         if (method === 'get_window_state') {
-          return { window: { id: 777, app: 'notepad.exe', title: 'Untitled - Notepad' }, accessibility: { tree: '[0] Button "Save"', element_count: 1 } };
+          const title = hostCalls.some(([name]) => name === 'click_element') ? 'Saved - Notepad' : 'Untitled - Notepad';
+          return { window: { id: 777, app: 'notepad.exe', title }, accessibility: { tree: '[0] Button "Save"', element_count: 1 } };
         }
         return { ok: true };
       },
@@ -326,6 +327,8 @@ describe('Island Windows host tools', () => {
       { role: 'assistant', content: null, tool_calls: [{ id: 'c2', type: 'function', function: { name: 'win_get_window_state', arguments: '{"windowId":777}' } }] },
       { role: 'assistant', content: null, tool_calls: [{ id: 'c3', type: 'function', function: { name: 'win_click', arguments: '{"windowId":777,"elementIndex":0}' } }] },
       { role: 'assistant', content: 'I clicked Save in Notepad.' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c4', type: 'function', function: { name: 'win_get_window_state', arguments: '{"windowId":777}' } }] },
+      { role: 'assistant', content: 'I clicked Save in Notepad and verified it completed.' },
     ];
     const fetchImpl = async (url) => {
       assert.equal(url, ISLAND_BRAIN_URL);
@@ -339,10 +342,12 @@ describe('Island Windows host tools', () => {
         fetchImpl,
         windowsHost,
       });
-      assert.equal(res.text, 'I clicked Save in Notepad.');
+      assert.equal(res.text, 'I clicked Save in Notepad and verified it completed.');
+      assert.equal(res.metrics.verified, true);
+      assert.equal(res.metrics.verificationNudges, 1);
       assert.deepEqual(
         hostCalls.map(([m]) => m),
-        ['list_windows', 'get_window_state', 'get_window', 'click_element'],
+        ['list_windows', 'get_window_state', 'get_window', 'click_element', 'get_window_state'],
       );
     } finally {
       db.close();

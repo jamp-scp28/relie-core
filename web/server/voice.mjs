@@ -27,6 +27,7 @@ import { addTurn, getSession } from '../../src/infra/db/sessions.mjs';
 import { recordTurnAuthor } from '../../src/infra/db/provenance.mjs';
 import { selectRouteForTask } from '../../src/infra/quota-router.mjs';
 import {
+  BRAIN_TIMEOUT_MS,
   answerIsland,
   appendIslandExchange,
   createIslandRecord,
@@ -1032,7 +1033,7 @@ async function handleVoiceMessage(ctx) {
             }
           },
         };
-        const deadline = AbortSignal.timeout(30_000);
+        const deadline = AbortSignal.timeout(BRAIN_TIMEOUT_MS);
         const brainSignal = AbortSignal.any([deadline, turnController.signal]);
         const waitForSpeech = async (waitSignal) => {
           while (true) {
@@ -1099,7 +1100,11 @@ async function handleVoiceMessage(ctx) {
         if (lastErr) {
           const safeErr = redactSecrets(lastErr?.message || 'Island brain failed', [groqKey]);
           console.warn(`Island brain failed (retried=${retried}, acted=${acted.length}): ${safeErr}`);
-          if (acted.length && lastErr.status === 429) {
+          if (acted.some(name => name.startsWith('win_'))) {
+            reply = lastErr.status === 429
+              ? "I ran part of that, then hit Groq's rate limit. I couldn't verify the desktop result."
+              : "I ran part of that, but couldn't verify the desktop result.";
+          } else if (acted.length && lastErr.status === 429) {
             reply = "I ran part of that, then hit Groq's rate limit. Check Relie Web before continuing.";
           } else if (acted.length) {
             reply = `I did ${acted.length === 1 ? 'that' : 'part of that'}, but lost my connection before finishing. Check Relie Web.`;
@@ -1109,7 +1114,7 @@ async function handleVoiceMessage(ctx) {
             reply = 'Sorry, I had trouble reaching my brain just now. Try saying that again.';
           }
           recordVoiceMetric(workspace, {
-            kind: 'message', engine: 'groq', retried, acted: acted.length,
+            kind: 'message', engine: 'groq', retried, acted: acted.length, verified: false,
             totalMs: Date.now() - msgStart, error: safeErr,
           });
         } else {
@@ -1119,6 +1124,8 @@ async function handleVoiceMessage(ctx) {
             brainMs: metrics?.brainMs ?? null,
             toolRounds: metrics?.toolRounds ?? 0,
             tools: metrics?.tools ?? [],
+            verified: metrics?.verified ?? null,
+            verificationNudges: metrics?.verificationNudges ?? 0,
             totalMs: Date.now() - msgStart,
           });
         }
@@ -1131,7 +1138,7 @@ async function handleVoiceMessage(ctx) {
         }
         const id = current || createIslandRecord(db);
         island.id = id;
-        const storedReply = lastErr && acted.length
+        const storedReply = (lastErr || metrics?.verified === false) && acted.length
           ? `${reply} [already ran: ${acted.join(', ')}]`
           : reply;
         const { assistantTurn } = appendIslandExchange(db, id, { prompt, reply: storedReply });

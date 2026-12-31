@@ -13,6 +13,7 @@ import {
   ISLAND_BRAIN_MODELS,
   ISLAND_BRAIN_URL,
   MAX_TOOL_ROUNDS,
+  BRAIN_TIMEOUT_MS,
   answerIsland,
   brainTools,
   isCorrectionPrompt,
@@ -38,6 +39,19 @@ function chat(message) {
 
 function toolCall(name, args, id = `call_${name}`) {
   return { id, type: 'function', function: { name, arguments: JSON.stringify(args) } };
+}
+
+// The host reports the current page separately from the focused address bar.
+function browserState(window, address, loaded = false, buttons = ['Home']) {
+  const controls = [
+    { role: 'Edit', name: 'Address and search bar', value: address, enabled: true, focused: !loaded, document: null },
+    { role: 'Document', name: window.title, value: loaded ? address : 'chrome://newtab/', document: null },
+    ...buttons.map(name => ({ role: 'Button', name, document: 1, enabled: true })),
+  ];
+  return { window: { ...window }, accessibility: {
+    controls, focused_element: loaded ? 'Document' : 'Edit "Address and search bar"',
+    tree: controls.map((c, index) => '[' + index + '] ' + c.role + ' "' + c.name + '"').join('\n'),
+  } };
 }
 
 /** Fake Groq: pops scripted responses and records every request body. */
@@ -606,6 +620,390 @@ describe('answerIsland', () => {
       const groqRetry = fakeGroq([{ role: 'assistant', content: 'Opening it.' }]);
       await answerIsland({ db, api: {}, groqKey: KEY, history: failedHistory, prompt: 'try again', fetchImpl: groqRetry.fetchImpl });
       assert.equal(groqRetry.requests[0].messages.slice(1).length, 3);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves headroom for the 40-second Island HTTP deadline', () => {
+    assert.ok(BRAIN_TIMEOUT_MS <= 30_000);
+  });
+
+  for (const [prompt, title] of [
+    ['Open GitHub in Edge', 'GitHub · Build software and 3 more pages - Personal - Microsoft Edge'],
+    ['Abre Gmail en Edge', 'Inbox (2) - test@example.com - Gmail y 2 páginas más - Personal - Microsoft Edge'],
+    ['Open YouTube in Edge', '(3) YouTube and 1 more page - Personal - Microsoft Edge'],
+  ]) {
+    it('recognizes multi-tab titles for ' + prompt, async () => {
+      const { dir, db } = setup();
+      let address = '';
+      const edge = { id: 7, app: 'msedge.exe', title: 'Relie - Personal - Microsoft Edge' };
+      const windowsHost = {
+        async request(method, params) {
+          if (method === 'list_windows') return [edge];
+          if (method === 'get_window') return edge;
+          if (method === 'type_text') address = params.text;
+          if (method === 'get_window_state') return browserState(edge, address, edge.title === title);
+          if (params.key === 'Control+t') edge.title = 'New tab and 3 more pages - Personal - Microsoft Edge';
+          if (params.key === 'Return') edge.title = title;
+          return { ok: true };
+        },
+      };
+      try {
+        const out = await answerIsland({ db, api: {}, groqKey: KEY, prompt, windowsHost, fetchImpl: fakeGroq([]).fetchImpl });
+        assert.equal(out.metrics.verified, true);
+      } finally {
+        db.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it('keeps project and research tools available when a site or filename is mentioned', () => {
+    for (const prompt of ['Check approvals for the GitHub PR', 'Pin the GitHub project',
+      'Research what Google announced this week', 'Have Claude fix the edge case in voice-brain.mjs',
+      'Review voice-brain.mjs', 'Open my GitHub project']) {
+      assert.ok(brainTools(prompt).some(t => t.function.name === 'launch_session'), prompt);
+    }
+    const waiting = [{ summary: 'close the session' }];
+    assert.ok(brainTools('Yes, then open YouTube', waiting).some(t => t.function.name === 'close_session'));
+    for (const prompt of ['Open YouTube', 'Hey Riley, up on YouTube.', 'Busca vídeos en YouTube', 'Visit example.com']) {
+      assert.ok(brainTools(prompt, waiting).every(t => t.function.name.startsWith('win_')), prompt);
+    }
+  });
+
+  it('blocks misrouted browser calls even if the model ignores its tool list', async () => {
+    const ui = [], acted = [];
+    const groq = fakeGroq([
+      { role: 'assistant', content: null, tool_calls: ['ui_type', 'ui_open_composer', 'send_to_session'].map(name =>
+        ({ id: name, type: 'function', function: { name, arguments: JSON.stringify({ text: 'https://www.youtube.com', submit: true, kind: 'chat' }) } })) },
+      { role: 'assistant', content: 'Unable to navigate.' },
+    ]);
+    const out = await answerIsland({ api: {}, groqKey: KEY, prompt: 'Hey Relie, search YouTube for jazz',
+      history: [{ role: 'user', content: 'Open my session' }], ui: { send: action => ui.push(action) }, acted, fetchImpl: groq.fetchImpl });
+    assert.ok(groq.requests[0].tools.every(t => t.function.name.startsWith('win_')));
+    assert.deepEqual(ui, []);
+    assert.deepEqual(acted, []);
+    assert.equal(out.metrics.tools.filter(t => !t.ok).length, 3);
+    assert.equal(out.metrics.verified, false);
+  });
+
+  it('requires a send instruction even when the chat tool is available', async () => {
+    for (const [prompt, allowed] of [
+      ['Read the last session message', false], ['Open my session and read the message', false],
+      ['Send hello to the open chat', true], ['Hey Riley, send hello to the chat', true],
+      ['Open my last session and tell it to run the tests', true], ['Ask the session to run tests', true],
+    ]) {
+      const ui = [];
+      const groq = fakeGroq([
+        { role: 'assistant', content: null, tool_calls: [{ id: 'a', type: 'function',
+          function: { name: 'ui_type', arguments: '{"text":"hello","submit":true}' } }] },
+        { role: 'assistant', content: 'Sent.' },
+      ]);
+      const out = await answerIsland({ api: {}, groqKey: KEY, prompt, ui: { send: action => ui.push(action) }, fetchImpl: groq.fetchImpl });
+      assert.equal(ui.length, allowed ? 1 : 0);
+      assert.equal(out.metrics.verified, allowed);
+    }
+  });
+
+  it('clarifies the misheard follow-up without touching a window or chat', async () => {
+    const out = await answerIsland({ api: {}, groqKey: KEY, prompt: 'Open yourself, open you too.', fetchImpl: fakeGroq([]).fetchImpl });
+    assert.match(out.text, /YouTube/);
+    assert.deepEqual(out.metrics.tools, []);
+  });
+
+  it('skips Chrome profile selection and verifies Brave after Return', async () => {
+    const { dir, db } = setup();
+    const picker = { id: 1, app: 'chrome.exe', title: "Who's using Chrome? - Google Chrome" };
+    const brave = { id: 2, app: 'brave.exe', title: 'Relie - Brave' };
+    const inputs = [];
+    const windowsHost = {
+      async request(method, params) {
+        if (method === 'list_windows') return [picker, brave];
+        assert.equal(params.window.id, 2);
+        if (method === 'get_window') return brave;
+        if (method === 'get_window_state') return browserState(brave, inputs.find(s => s.startsWith('https:')) ?? '', brave.title.startsWith('YouTube'));
+        inputs.push(params.key ?? params.text);
+        if (params.key === 'Control+t') brave.title = 'New Tab - Brave';
+        if (params.key === 'Return') brave.title = 'YouTube - Brave';
+        return { ok: true };
+      },
+    };
+    try {
+      const ask = prompt => answerIsland({ db, api: {}, groqKey: KEY, prompt, windowsHost, fetchImpl: fakeGroq([]).fetchImpl });
+      const blocked = await ask('Open YouTube in Chrome');
+      assert.equal(blocked.metrics.verified, false);
+      assert.match(blocked.text, /profile/);
+      assert.match((await ask('Hey Reli, open YouTube in Chrome')).text, /profile/);
+      assert.deepEqual(inputs, []);
+      const out = await ask('Hey Relie, up on YouTube.');
+      assert.deepEqual(inputs, ['Control+t', 'Control+l', 'https://www.youtube.com/', 'Return']);
+      assert.equal(out.metrics.verified, true);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects success when Return leaves a new tab and another window shows YouTube', async () => {
+    const { dir, db } = setup();
+    let address = '';
+    const tab = { id: 50, app: 'chrome.exe', title: 'New Tab - Google Chrome' };
+    const windowsHost = {
+      async request(method, params) {
+        if (method === 'type_text') address = params.text;
+        if (method === 'get_window_state') return browserState(tab, address);
+        if (method === 'list_windows') return [tab, { ...tab, id: 51, title: 'YouTube - Google Chrome' }];
+        if (method === 'get_window') return tab;
+        return { ok: true };
+      },
+    };
+    const call = (id, name, args) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
+    const groq = fakeGroq([
+      { role: 'assistant', content: null, tool_calls: [
+        call('a', 'win_press_key', { windowId: 50, key: 'Control+t' }),
+        call('b', 'win_type_text', { windowId: 50, text: 'https://www.youtube.com/' }),
+        call('c', 'win_press_key', { windowId: 50, key: 'Return' }),
+        call('d', 'win_list_windows', {}),
+      ] },
+      ...Array(3).fill({ role: 'assistant', content: 'YouTube is open.' }),
+    ]);
+    try {
+      const out = await answerIsland({ db, api: {}, groqKey: KEY, prompt: 'Open YouTube and check the title',
+        windowsHost, fetchImpl: groq.fetchImpl });
+      assert.equal(out.metrics.verified, false);
+      assert.match(out.text, /couldn’t verify navigation/);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces post-action verification for desktop commands and allows recovery of incomplete steps', async () => {
+    const { dir, db } = setup();
+    let tabOpened = false, address = '';
+    const windowsHost = {
+      async request(method, params) {
+        if (method === 'list_windows') {
+          return [{
+            id: 50,
+            app: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+            title: tabOpened ? 'YouTube - Google Chrome' : 'Relie - Google Chrome',
+          }];
+        }
+        if (method === 'get_window') {
+          return {
+            id: 50,
+            app: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+            title: tabOpened ? 'YouTube - Google Chrome' : 'Relie - Google Chrome',
+          };
+        }
+        if (method === 'type_text') address = params.text;
+        if (method === 'get_window_state') {
+          return browserState({ id: 50, app: 'chrome.exe', title: tabOpened ? 'YouTube - Google Chrome' : 'New Tab - Google Chrome' },
+            tabOpened ? 'https://www.youtube.com/' : address, tabOpened);
+        }
+        if (method === 'press_key' && params?.key === 'Return') {
+          tabOpened = true;
+        }
+        return { ok: true };
+      },
+    };
+    const groq = fakeGroq([
+      { role: 'assistant', content: null, tool_calls: [
+        { id: 'c0', type: 'function', function: { name: 'win_press_key', arguments: '{"windowId":50,"key":"Control+t"}' } },
+        { id: 'c1', type: 'function', function: { name: 'win_type_text', arguments: '{"windowId":50,"text":"youtube.com"}' } },
+        { id: 'c2', type: 'function', function: { name: 'win_list_windows', arguments: '{}' } },
+      ] },
+      { role: 'assistant', content: 'YouTube is open in Chrome.' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c3', type: 'function', function: { name: 'win_press_key', arguments: '{"windowId":50,"key":"Return"}' } }] },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c4', type: 'function', function: { name: 'win_get_window_state', arguments: '{"windowId":50}' } }] },
+      { role: 'assistant', content: 'YouTube is now open in a new Chrome tab.' },
+    ]);
+    try {
+      const out = await answerIsland({
+        db,
+        api: {},
+        groqKey: KEY,
+        prompt: 'Open YouTube in Chrome and check the tab title',
+        fetchImpl: groq.fetchImpl,
+        windowsHost,
+      });
+      assert.equal(out.text, 'YouTube is now open in a new Chrome tab.');
+      assert.equal(out.metrics.verified, true);
+      assert.equal(out.metrics.verificationNudges, 1);
+      assert.ok(
+        groq.requests[2].messages.some((m) => m.role === 'system' && /Verification required before replying/i.test(m.content)),
+        'expected verification gate system nudge after unverified host mutation',
+      );
+      assert.equal(tabOpened, true);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips verification gate when a desktop tool asks for confirmation or is already verified', async () => {
+    const { dir, db } = setup();
+    const windowsHost = {
+      async request(method) {
+        if (method === 'get_window') {
+          return { id: 88, app: 'C:\\Windows\\System32\\cmd.exe', title: 'Command Prompt' };
+        }
+        return { ok: true };
+      },
+    };
+    const groqConfirm = fakeGroq([
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'win_type_text', arguments: '{"windowId":88,"text":"dir"}' } }] },
+      { role: 'assistant', content: 'Should I type into Command Prompt?' },
+    ]);
+    const groqVerified = fakeGroq([
+      { role: 'assistant', content: null, tool_calls: [{ id: 'v1', type: 'function', function: { name: 'win_window_action', arguments: '{"windowId":50,"action":"activate"}' } }] },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'v2', type: 'function', function: { name: 'win_list_windows', arguments: '{}' } }] },
+      { role: 'assistant', content: 'Chrome is focused.' },
+    ]);
+    try {
+      const confirmOut = await answerIsland({
+        db,
+        api: {},
+        groqKey: KEY,
+        prompt: 'Type dir in Command Prompt',
+        fetchImpl: groqConfirm.fetchImpl,
+        windowsHost,
+        confirmations: { begin() {}, propose() {}, take: () => false, list: () => [], clear() {} },
+      });
+      assert.equal(confirmOut.text, 'Should I type into Command Prompt?');
+      assert.equal(confirmOut.metrics.verificationNudges, 0);
+
+      const verifiedOut = await answerIsland({
+        db,
+        api: {},
+        groqKey: KEY,
+        prompt: 'Focus Chrome',
+        fetchImpl: groqVerified.fetchImpl,
+        windowsHost: { async request() { return [{ id: 50, app: 'chrome.exe', title: 'Chrome' }]; } },
+      });
+      assert.equal(verifiedOut.text, 'Chrome is focused.');
+      assert.equal(verifiedOut.metrics.verified, true);
+      assert.equal(verifiedOut.metrics.verificationNudges, 0);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers gracefully when Groq returns 400 tool_use_failed on the final tool_choice=none round', async () => {
+    const { dir, db } = setup();
+    let calls = 0;
+    const seenBodies = [];
+    const acted = [];
+    const fetchImpl = async (_url, init) => {
+      calls += 1;
+      seenBodies.push(JSON.parse(init.body));
+      if (calls <= MAX_TOOL_ROUNDS) {
+        return Response.json({
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [{ id: `t${calls}`, type: 'function', function: { name: 'win_window_action', arguments: '{"windowId":50,"action":"activate"}' } }],
+            },
+          }],
+        });
+      }
+      return new Response(
+        JSON.stringify({ error: { message: 'Tool choice is none, but model called a tool', code: 'tool_use_failed' } }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      );
+    };
+    try {
+      const out = await answerIsland({
+        db,
+        api: {},
+        groqKey: KEY,
+        prompt: 'Activate Chrome',
+        fetchImpl,
+        acted,
+        windowsHost: { async request() { return { ok: true }; } },
+      });
+      assert.match(out.text, /step limit|verify/i);
+      assert.equal(out.metrics.verified, false);
+      assert.ok(acted.length > 0);
+      assert.ok(
+        seenBodies[MAX_TOOL_ROUNDS].messages.some((m) => m.role === 'system' && /Tool call limit reached/i.test(m.content)),
+        'expected tool-limit system message before final round',
+      );
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('qualifies unverified replies when nudges are ignored, rejects win_list_apps as verification, and skips wasted round-11 nudges', async () => {
+    const { dir, db } = setup();
+    const windowsHost = {
+      async request(method) {
+        if (method === 'list_apps') return [{ displayName: 'Chrome', isRunning: true }];
+        return { ok: true };
+      },
+    };
+    // 1. Model ignores both nudges after win_window_action + win_list_apps (win_list_apps must NOT count as verification).
+    const groqIgnored = fakeGroq([
+      { role: 'assistant', content: null, tool_calls: [{ id: 'a1', type: 'function', function: { name: 'win_window_action', arguments: '{"windowId":50,"action":"activate"}' } }] },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'a2', type: 'function', function: { name: 'win_list_apps', arguments: '{}' } }] },
+      { role: 'assistant', content: 'Done.' },
+      { role: 'assistant', content: 'Done.' },
+      { role: 'assistant', content: 'Done.' },
+    ]);
+    // 2. Final reply at round MAX_TOOL_ROUNDS - 1 must NOT waste an extra nudge into a tool-less final round.
+    let roundCalls = 0;
+    const groqLate = fakeGroq(() => {
+      roundCalls += 1;
+      if (roundCalls < MAX_TOOL_ROUNDS) {
+        return {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: `l${roundCalls}`, type: 'function', function: { name: 'win_window_action', arguments: '{"windowId":50,"action":"activate"}' } }],
+        };
+      }
+      return { role: 'assistant', content: 'Done.' };
+    });
+    // 3. Cut-off (incomplete) transcripts still throw on 400 tool_use_failed instead of masking as a normal reply.
+    const fetchIncomplete400 = async () => new Response(
+      JSON.stringify({ error: { message: 'Tool choice is none, but model called a tool', code: 'tool_use_failed' } }),
+      { status: 400, headers: { 'content-type': 'application/json' } },
+    );
+    try {
+      const ignoredOut = await answerIsland({
+        db,
+        api: {},
+        groqKey: KEY,
+        prompt: 'Focus Chrome',
+        fetchImpl: groqIgnored.fetchImpl,
+        windowsHost,
+      });
+      assert.equal(ignoredOut.metrics.verified, false);
+      assert.equal(ignoredOut.metrics.verificationNudges, 2);
+      assert.match(ignoredOut.text, /couldn't confirm that finished/i);
+
+      const lateOut = await answerIsland({
+        db,
+        api: {},
+        groqKey: KEY,
+        prompt: 'Focus Chrome',
+        fetchImpl: groqLate.fetchImpl,
+        windowsHost,
+      });
+      assert.equal(groqLate.requests.length, MAX_TOOL_ROUNDS);
+      assert.equal(lateOut.metrics.verificationNudges, 0);
+      assert.equal(lateOut.metrics.verified, false);
+      assert.match(lateOut.text, /couldn't confirm that finished/i);
+
+      await assert.rejects(
+        () => answerIsland({ db, api: {}, groqKey: KEY, prompt: 'open the...', fetchImpl: fetchIncomplete400 }),
+        /HTTP 400/,
+      );
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });

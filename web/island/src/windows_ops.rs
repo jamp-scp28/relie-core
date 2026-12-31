@@ -100,7 +100,9 @@ use windows::{
 };
 
 const MAX_UIA_ELEMENTS: usize = 160;
-const MAX_UIA_DEPTH: usize = 10;
+// Browsers often put web controls well below the toolbar and document.
+const MAX_UIA_DEPTH: usize = 32;
+const MAX_UIA_NODES: usize = 800;
 const MAX_UIA_ANCESTOR_STEPS: usize = 64;
 const WHEEL_DELTA: i32 = 120;
 const DRAG_STEPS: i32 = 10;
@@ -189,6 +191,21 @@ pub struct AccessibilityState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focused_element: Option<String>,
     pub element_count: usize,
+    /// Kept local to the host client. The array offset is the cached element index.
+    #[serde(default)]
+    pub controls: Vec<ControlInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlInfo {
+    role: String,
+    name: String,
+    value: String,
+    /// The nearest containing document, excluding browser chrome and other frames.
+    document: Option<usize>,
+    focused: bool,
+    enabled: bool,
+    state: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,6 +437,7 @@ impl WindowsEngine {
             .automation
             .as_ref()
             .ok_or_else(|| "Windows UI Automation is unavailable".to_string())?;
+        self.elements.remove(&id);
         let (state, cached) = capture_uia_tree(automation, hwnd)?;
         self.elements.insert(id, cached);
         Ok(WindowStateResult {
@@ -445,11 +463,23 @@ impl WindowsEngine {
     ) -> Result<(), String> {
         let _dpi = ScopedThreadDpiAwareness::enter()?;
         let el = self.cached_element(id, element_index)?;
+        let hwnd = hwnd_from_id(id)?;
+        focus_and_settle(hwnd)?;
+        let automation = self.automation.as_ref().ok_or("UI Automation unavailable")?;
+        unsafe {
+            let root = automation.ElementFromHandle(hwnd).map_err(|e| e.to_string())?;
+            let walker = automation.RawViewWalker().map_err(|e| e.to_string())?;
+            if !uia_element_belongs_to_window(automation, &walker, &el, &root, hwnd)
+                || !el.CurrentIsEnabled().is_ok_and(|b| b.as_bool())
+                || !el.CurrentIsOffscreen().is_ok_and(|b| !b.as_bool())
+            {
+                return Err("element is stale, disabled or offscreen; inspect the window again".into());
+            }
+        }
+        verify_foreground(hwnd)?;
         if button == MouseButtonKind::Left && click_count == 1 && try_uia_primary_action(&el) {
             return Ok(());
         }
-        let hwnd = hwnd_from_id(id)?;
-        focus_and_settle(hwnd)?;
         let rect = unsafe { el.CurrentBoundingRectangle() }
             .map_err(|_| format!("element {element_index} has no bounding rectangle"))?;
         let (cx, cy) = rect_center(rect.left, rect.top, rect.right, rect.bottom)
@@ -1066,9 +1096,9 @@ fn capture_uia_tree(
         let walker = automation
             .ControlViewWalker()
             .map_err(|e| format!("UI Automation walker unavailable: {e}"))?;
-        let mut lines = Vec::new();
-        let mut cached = Vec::new();
-        walk_uia(&walker, &root, 0, &mut lines, &mut cached);
+        let mut tree = UiaTree::default();
+        walk_uia(&walker, &root, 0, None, &mut tree);
+        let UiaTree { lines, cached, controls, .. } = tree;
 
         let raw_walker = automation.RawViewWalker().ok();
         let ancestor_walker = raw_walker.as_ref().unwrap_or(&walker);
@@ -1091,22 +1121,54 @@ fn capture_uia_tree(
                 tree: lines.join("\n"),
                 focused_element,
                 element_count,
+                controls,
             },
             cached,
         ))
     }
 }
 
+#[derive(Default)]
+struct UiaTree {
+    cached: Vec<IUIAutomationElement>,
+    controls: Vec<ControlInfo>,
+    lines: Vec<String>,
+    visited: usize,
+}
+
+impl UiaTree {
+    fn full(&self) -> bool {
+        self.cached.len() >= MAX_UIA_ELEMENTS || self.visited >= MAX_UIA_NODES
+    }
+}
+
+unsafe fn control_state(el: &IUIAutomationElement) -> String {
+    if let Ok(toggle) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+        if let Ok(value) = toggle.CurrentToggleState() {
+            return format!("toggle={}", value.0);
+        }
+    }
+    if let Ok(selection) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+        if let Ok(value) = selection.CurrentIsSelected() {
+            return format!("selected={}", value.as_bool());
+        }
+    }
+    let aria = el.CurrentAriaProperties().map(|s| s.to_string()).unwrap_or_default();
+    aria.split(';').find(|s| matches!(*s, "current=page" | "current=true" | "pressed=true" | "expanded=true"))
+        .unwrap_or_default().to_string()
+}
+
 unsafe fn walk_uia(
     walker: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
     node: &IUIAutomationElement,
     depth: usize,
-    lines: &mut Vec<String>,
-    cached: &mut Vec<IUIAutomationElement>,
+    mut document: Option<usize>,
+    tree: &mut UiaTree,
 ) {
-    if depth > MAX_UIA_DEPTH || cached.len() >= MAX_UIA_ELEMENTS {
+    if depth > MAX_UIA_DEPTH || tree.full() {
         return;
     }
+    tree.visited += 1;
     let offscreen = node.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
     if !offscreen {
         let ctype = node.CurrentControlType().unwrap_or_default();
@@ -1114,16 +1176,19 @@ unsafe fn walk_uia(
             .CurrentName()
             .map(|b| b.to_string())
             .unwrap_or_default();
-        let value = node
-            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            .ok()
-            .and_then(|p| p.CurrentValue().ok())
-            .map(|b| b.to_string())
-            .unwrap_or_default();
+        let value = if node.CurrentIsPassword().is_ok_and(|b| !b.as_bool()) {
+            node.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()
+                .and_then(|p| p.CurrentValue().ok())
+                .map(|b| b.to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let interesting = is_interactive_control(ctype) || !name.trim().is_empty() || !value.trim().is_empty();
         if interesting {
-            let idx = cached.len();
-            cached.push(node.clone());
+            let idx = tree.cached.len();
+            tree.cached.push(node.clone());
             let indent = "  ".repeat(depth.min(6));
             let role = control_type_label(ctype);
             let mut line = format!("{indent}[{idx}] {role}");
@@ -1133,16 +1198,40 @@ unsafe fn walk_uia(
             if !value.trim().is_empty() && value.trim() != name.trim() {
                 line.push_str(&format!(" value=\"{}\"", clip_text(&value, 80)));
             }
-            lines.push(line);
+            let state = if is_interactive_control(ctype) { control_state(node) } else { String::new() };
+            let enabled = node.CurrentIsEnabled().is_ok_and(|b| b.as_bool());
+            if !enabled {
+                line.push_str(" disabled");
+            }
+            if !state.is_empty() {
+                line.push(' ');
+                line.push_str(&state);
+            }
+            tree.lines.push(line);
+            tree.controls.push(ControlInfo {
+                role: role.to_string(),
+                name: clip_text(&name, 100),
+                value: clip_text(&value, 256),
+                document,
+                focused: node.CurrentHasKeyboardFocus().is_ok_and(|b| b.as_bool()),
+                enabled,
+                state,
+            });
+            if ctype == UIA_DocumentControlTypeId {
+                document = Some(idx);
+            }
         }
     }
 
+    if depth == MAX_UIA_DEPTH || tree.full() {
+        return;
+    }
     if let Ok(mut child) = walker.GetFirstChildElement(node) {
         loop {
-            if cached.len() >= MAX_UIA_ELEMENTS {
+            if tree.full() {
                 break;
             }
-            walk_uia(walker, &child, depth + 1, lines, cached);
+            walk_uia(walker, &child, depth + 1, document, tree);
             match walker.GetNextSiblingElement(&child) {
                 Ok(next) => child = next,
                 Err(_) => break,

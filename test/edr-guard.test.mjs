@@ -15,6 +15,15 @@ const DEP_FIELDS = [
   'bundleDependencies',
 ];
 
+// Host names are also data in the Island deny list and negative Rust tests.
+// Keep the checks on executable code, including the native launch functions.
+function isBlockedHostFixture(path, line, rustTest) {
+  if (path === 'web/island/blocked-hosts.json') return /^\s*"(?:powershell|pwsh)",?\s*$/i.test(line);
+  if (!rustTest) return false;
+  if (line.trim() === '("Windows PowerShell ISE".to_string(), ise_lnk.clone()),') return true;
+  return /^\s*(?:r?"[^"]*"(?:\.to_string\(\))?,?|let \w+ = make_lnk\("[^"]+", r"[^"]+"\);|(?:assert!\()?resolve_launch_target\("[^"]+", &installed\)\.is_err\(\)[,);]*)\s*$/.test(line);
+}
+
 const FORBIDDEN_PATTERNS = [
   {
     name: '.node addon reference',
@@ -26,9 +35,12 @@ const FORBIDDEN_PATTERNS = [
   },
   { name: 'shell: true', regex: /\bshell\s*:\s*true\b/ },
   // gates.mjs only classifies agent tool-call names (so brain checks like the force-push block also
-  // cover PowerShell tool calls); it never launches a shell. Every other file stays forbidden.
-  { name: 'powershell', regex: /\bpowershell\b/i, allowLine: (relPath) => relPath === 'src/domain/brain/gates.mjs' },
-  { name: 'pwsh', regex: /\bpwsh\b/i, allowLine: (relPath) => relPath === 'src/domain/brain/gates.mjs' },
+  // cover PowerShell tool calls). The Island intent regex only classifies speech.
+  { name: 'powershell', regex: /\bpowershell\b/i, allowLine: (path, line, rustTest) =>
+    path === 'src/domain/brain/gates.mjs' || isBlockedHostFixture(path, line, rustTest)
+    || (path === 'web/server/voice-brain.mjs' && /^const WIN_INTENT_RE = \/[^/]+\/i;$/.test(line)) },
+  { name: 'pwsh', regex: /\bpwsh\b/i, allowLine: (path, line, rustTest) =>
+    path === 'src/domain/brain/gates.mjs' || isBlockedHostFixture(path, line, rustTest) },
   {
     name: '.ps1 script',
     regex: /\.ps1\b/i,
@@ -36,7 +48,7 @@ const FORBIDDEN_PATTERNS = [
     allowLine: (relPath, line) =>
       relPath === 'src/app/brief.mjs' && line.includes('brief.ps1 --only declined'),
   },
-  { name: 'cmd.exe', regex: /\bcmd\.exe\b/i },
+  { name: 'cmd.exe', regex: /\bcmd\.exe\b/i, allowLine: isBlockedHostFixture },
   { name: "spawnSync('where'", regex: /\bspawnSync\s*\(\s*['"`]where\b/i },
   { name: 'windowsHide: true', regex: /\bwindowsHide\s*:\s*true\b/ },
 ];
@@ -99,8 +111,10 @@ describe('EDR guardrails', () => {
       for (const file of TARGET_FILES) {
         const relPath = relative(ROOT, file).replace(/\\/g, '/');
         const lines = readFileSync(file, 'utf8').split(/\r?\n/);
+        const rustTests = relPath === 'web/island/src/windows_ops.rs' ? lines.findIndex((line, i) =>
+          line === '#[cfg(test)]' && lines[i + 1] === 'mod tests {') : -1;
         lines.forEach((line, idx) => {
-          if (rule.regex.test(line) && !rule.allowLine?.(relPath, line)) {
+          if (rule.regex.test(line) && !rule.allowLine?.(relPath, line, rustTests >= 0 && idx > rustTests)) {
             hits.push(`${relPath}:${idx + 1}: ${line.trim()}`);
           }
         });
