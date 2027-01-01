@@ -23,7 +23,7 @@
     "nodejs"
   ],
   "author": "Jorge Molano",
-  "license": "GPL-3.0-or-later",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/jamp-scp28/relie-core.git"
